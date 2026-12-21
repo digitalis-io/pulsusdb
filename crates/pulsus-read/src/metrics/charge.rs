@@ -37,6 +37,9 @@ pub(super) enum ChargeRule {
     RangeSentinels,
     /// The merged listed read: each delivered copy, by its `CopyCharger`.
     PerCopy,
+    /// P4b: a level node's runs, one unit a run; never its built point or
+    /// `hist_n` row.
+    LevelRuns,
 }
 
 /// One statement's charging: its rule, the budget, and the rule's state.
@@ -230,6 +233,30 @@ pub(super) fn labelled_read_class(row: &LabelledPairedRow) -> LabelledClass {
     }
 }
 
+/// P4b: a level node's row, by what it is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum LevelClass {
+    /// Arm 5: a run.
+    Run,
+    /// Arm 0: the built point the scan observed.
+    Built(i64),
+    /// Arm 4: `hist_n`.
+    HistN(i64),
+    /// Any other row.
+    Unexpected,
+}
+
+/// P4b: a level node's row: arm 5 a run, arm 0 the built point (in `agg`),
+/// arm 4 `hist_n` (in `t`).
+pub(super) fn level_class(row: &super::grouped_rows::LevelRunRow) -> LevelClass {
+    match row.arm {
+        5 => LevelClass::Run,
+        0 => LevelClass::Built(row.agg as i64),
+        4 => LevelClass::HistN(row.t),
+        _ => LevelClass::Unexpected,
+    }
+}
+
 /// Statement R's row: arm 6 is the sentinel, arm 5 a run; anything else
 /// does not belong on the route.
 pub(super) fn mem_runs_class(row: &LabelledPairedRow) -> LabelledClass {
@@ -265,6 +292,25 @@ impl Metered for LabelledPairedRow {
                 Ok(class)
             }
             rule => Err(not_taken(rule, "a labelled row")),
+        }
+    }
+}
+
+impl Metered for super::grouped_rows::LevelRunRow {
+    type Class = LevelClass;
+    fn take(&self, meter: &mut Meter<'_>) -> Result<LevelClass, ReadError> {
+        match meter.rule {
+            ChargeRule::LevelRuns => {
+                let class = level_class(self);
+                if class == LevelClass::Run {
+                    meter
+                        .budget
+                        .charge_one()
+                        .map_err(ReadError::QueryTooBroad)?;
+                }
+                Ok(class)
+            }
+            rule => Err(not_taken(rule, "a level run row")),
         }
     }
 }
@@ -664,6 +710,7 @@ mod tests {
             "routed_is_labels",
             "routed_is_raw_float",
             "routed_is_hist_n",
+            "level_class",
             "keyed_class",
             "range_class",
             // P3-cut: the one reading of a key, under both classifiers.

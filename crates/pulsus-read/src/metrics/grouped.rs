@@ -152,6 +152,13 @@ pub enum GroupedOp {
 }
 
 impl GroupedOp {
+    /// P4b: whether this op's runs carry flags (a float member, a
+    /// histogram member): `min` and `max` do, `count` and `group` none. The
+    /// one rule the run statements' renderer and every run decoder read.
+    pub fn carries_flags(self) -> bool {
+        matches!(self, GroupedOp::Min | GroupedOp::Max)
+    }
+
     fn of(op: AggOp) -> Option<Self> {
         match op {
             AggOp::Min => Some(GroupedOp::Min),
@@ -1028,7 +1035,7 @@ pub fn push_from_mem(
         })
         .collect();
     // `min` and `max` carry their flags; `count` and `group` none.
-    let flagged = matches!(shape.op, GroupedOp::Min | GroupedOp::Max);
+    let flagged = shape.op.carries_flags();
     let runs = runs
         .into_iter()
         .map(|(gid, gi_start, gi_end, agg, flags)| Run {

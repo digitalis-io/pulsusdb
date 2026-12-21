@@ -1844,6 +1844,26 @@ impl MetricsEngine {
                     scope,
                     shards,
                 ),
+                // P4b: a grouped instant node over a level-routed list.
+                Shape::LevelInstant {
+                    node,
+                    push,
+                    route,
+                    series,
+                } => self.stage_level_instant(
+                    cq,
+                    sel,
+                    node.self_pos,
+                    push,
+                    route,
+                    series,
+                    (lower_excl, upper_incl),
+                    &plan_params,
+                    explain.as_deref_mut(),
+                    scope,
+                    shards,
+                    &mut pending,
+                ),
                 // Issue #579 part 4: a range node's level side is staged
                 // now; the node then reads the levels and the raw samples.
                 Shape::LevelRange {
@@ -2210,6 +2230,58 @@ impl MetricsEngine {
         let mut asks: Vec<VerdictAsk> = Vec::new();
         for result in pushed {
             let result = result?;
+            // P4b: a level node's rows decline it on any histogram its count
+            // saw; else it is kept on its level answer, read again raw if
+            // the query turns out raw.
+            let result = match result {
+                PushResult::Instant {
+                    self_pos,
+                    push,
+                    runs,
+                    level: Some(level),
+                } => {
+                    let LevelOutcome {
+                        selector,
+                        hist_n,
+                        built: b,
+                        fallback,
+                        stage,
+                    } = *level;
+                    if hist_n > 0 {
+                        scope.saw_histograms();
+                        let (declined, note) = HISTOGRAMS;
+                        if let Some(e) = explain.as_mut() {
+                            e.push(
+                                "pushed_aggregate",
+                                declined.to_string(),
+                                Some(note.to_string()),
+                            );
+                            push_fallback_stages(e, &fallback);
+                        }
+                        fallbacks.push((selector, fallback));
+                        continue;
+                    }
+                    built = Some(built.map_or(b, |x: i64| x.min(b)));
+                    if let Some(e) = explain.as_mut() {
+                        e.rollup = true;
+                        // As the routed read's stage: what the level served.
+                        if let (Some(i), SelectorFetchPlan::Rollup(rf)) = (stage, &fallback) {
+                            e.stages[i].note =
+                                Some(super::rollup::served_note(&rf.route, rf.window, b));
+                        }
+                    }
+                    if let SelectorFetchPlan::Rollup(rf) = fallback {
+                        kept_again.push((self_pos, vec![(selector, rf.into_again())]));
+                    }
+                    PushResult::Instant {
+                        self_pos,
+                        push,
+                        runs,
+                        level: None,
+                    }
+                }
+                other => other,
+            };
             // Issue #810 (D9): the node's own histogram count, and `hist_n`,
             // its `Level` sides' and the other listed routed selectors'.
             let (own, hist_n) = match &result {
@@ -2225,11 +2297,7 @@ impl MetricsEngine {
             // whose statement counted only another selector's keeps its
             // answer here, and is read again raw below, one statement a side.
             let reason = match &result {
-                PushResult::Range { .. } if own > 0.0 => Some((
-                    "declined: HistogramSamples",
-                    "issue #579: the window holds histogram samples; this selector \
-                     takes the sample fetch",
-                )),
+                PushResult::Range { .. } if own > 0.0 => Some(HISTOGRAMS),
                 // Part 5, F12: a step of the vector match raises today's
                 // matching error.
                 PushResult::Range { rows, .. } if rows.matched() => Some((
@@ -2430,8 +2498,10 @@ impl MetricsEngine {
             let reread: std::collections::HashSet<usize> =
                 kept_again.iter().map(|(pos, _)| *pos).collect();
             kept.retain(|r| match r {
-                PushResult::Range { self_pos, .. } => !reread.contains(self_pos),
-                PushResult::Instant { .. } | PushResult::Follow { .. } => true,
+                PushResult::Range { self_pos, .. } | PushResult::Instant { self_pos, .. } => {
+                    !reread.contains(self_pos)
+                }
+                PushResult::Follow { .. } => true,
             });
             again.extend(kept_again.into_iter().flat_map(|(_, a)| a));
             #[cfg(test)]
@@ -2761,8 +2831,96 @@ impl MetricsEngine {
             self_pos,
             push,
             sql,
+            level: None,
         });
         true
+    }
+
+    /// P4b: a grouped instant node over a level-routed selector's list, on
+    /// a grid that reads its built point: staged by [`Self::fit_node`] with
+    /// the selector's routed read as its fallback, which is the selector's
+    /// read when the node declines.
+    #[allow(clippy::too_many_arguments)]
+    fn stage_level_instant(
+        &self,
+        cq: &CompiledQuery<'_>,
+        sel: &SelectorSpec,
+        self_pos: usize,
+        push: super::grouped::GroupedPush,
+        route: &super::rollup::Route,
+        series: super::series::SelectorSeries<'_>,
+        window: (i64, i64),
+        p: &pulsus_promql::PlanParams,
+        mut explain: Option<&mut PlanExplain>,
+        scope: &HistScope,
+        shards: u32,
+        pending: &mut Vec<PendingPush>,
+    ) -> SelectorFetchPlan {
+        let fallback = self.rollup_fetch_plan(
+            cq,
+            sel,
+            route.clone(),
+            rollup_series(series.into_naming()),
+            window,
+            p,
+            explain.as_deref_mut(),
+            scope,
+            shards,
+        );
+        // The node counts its own list's histograms over the selector's
+        // window in the routing-off plan, as `hist_scope` writes a listed
+        // routed selector's condition, and the other listed routed
+        // selectors'.
+        // `push.fingerprints` is in member order, ascending fingerprint for
+        // one name (`assign_groups`): the list's order already.
+        let list = sample::render_fingerprint_list(&sql_literals(&push.fingerprints));
+        let own = super::render::routed::hist_part(
+            super::render::names::Set::List(&list),
+            scope.raw_window(sel.id).unwrap_or(window),
+        );
+        let own = own.as_str();
+        let others = scope.others(&[sel.id]);
+        let with = super::render::routed::hist_alternatives(&[own], &others);
+        let without = super::render::routed::hist_alternatives(&[own], &[]);
+        let inputs = FitInputs {
+            split: false,
+            listed: Some(push.fingerprints.len()),
+            level_on_range: true,
+            lower: own.len() as u64,
+            with: with.as_deref(),
+            without: without.as_deref(),
+            droppable: !others.is_empty(),
+        };
+        let tables = self.routed_tables(&route.table);
+        let mut steps = LevelSteps {
+            cq,
+            tables: &tables,
+            shards,
+            push: &push,
+            window,
+        };
+        match self.fit_node(inputs, &mut steps, explain.as_deref_mut()) {
+            Fit::Sent(stmt, _) => {
+                // The stage takes its note when its rows are in.
+                let stage = explain.map(|e| {
+                    e.push("grouped_fetch", stmt.sql().to_string(), None);
+                    e.stages.len() - 1
+                });
+                pending.push(PendingPush::Instant {
+                    self_pos,
+                    push,
+                    sql: Some(stmt),
+                    level: Some(Box::new(LevelPart {
+                        selector: sel.id,
+                        fallback,
+                        lo: window.0,
+                        stage,
+                    })),
+                });
+                SelectorFetchPlan::Empty
+            }
+            Fit::Declined | Fit::NoStatement => fallback,
+        }
     }
 
     /// Issue #85 (M6-08c): a name-less selector's groups read in ONE flat
@@ -3660,37 +3818,6 @@ impl MetricsEngine {
         let grid = node.grid();
         let self_pos = node.node.self_pos;
         let sides = node.sides.as_slice();
-        let limits = self.limits();
-        // Issue #18 part 2c, F13: a statement the dispatcher would refuse
-        // (`len >= cap` over its escaped text) declines the node; every
-        // selector takes today's route.
-        let too_large = |sql: &str| !limits.fits_text(sql);
-        // The one decline: its explain entry; the caller returns the
-        // node's sides, so each takes today's route.
-        let decline = |explain: Option<&mut PlanExplain>, (reason, note): (&str, &str)| {
-            if let Some(e) = explain {
-                e.push(
-                    "pushed_aggregate",
-                    reason.to_string(),
-                    Some(note.to_string()),
-                );
-            }
-        };
-        const TOO_LARGE: (&str, &str) = (
-            "declined: StatementTooLarge",
-            "issue #18: a statement of this node would pass the query text cap; \
-             the node takes today's route",
-        );
-        const SPLIT: (&str, &str) = (
-            "declined: SplitListedMembers",
-            "issue #904: the node lists too many members to push it split into \
-             several statements; the node takes today's route",
-        );
-        const NO_SERIES: (&str, &str) = (
-            "declined: NoSeriesListed",
-            "P3-cut: the node's sides list no series, so no statement observes \
-             its levels' built point; each side takes today's route",
-        );
         // Addendum r6: the node's statements count its `Level` sides'
         // series as they name them, and the other routed selectors the
         // label cache lists, those dropped from a statement that would pass
@@ -3704,8 +3831,6 @@ impl MetricsEngine {
             super::render::routed::hist_alternatives(&own, others)
         };
         let (with, without) = (hist_parts(true), hist_parts(false));
-        // The count with the others, and without them when there are any.
-        let others = with.as_deref();
         let droppable = !other_parts.is_empty();
         let known_nodes: usize = sides.iter().map(|s| s.known_nodes).sum();
         let listed: Option<usize> = sides.iter().map(|s| s.series).sum();
@@ -3729,21 +3854,17 @@ impl MetricsEngine {
         // P4c: the count stands in for `max_ast_elements`, which counts a
         // literal list as one element; a node of listed level sides on a
         // range grid is not counted (its fit is the text cap's).
-        let counted = !(reads_built_point(&node) && lists.iter().all(Option::is_some));
-        if counted
+        let counted = !(reads_built_point(grid) && lists.iter().all(Option::is_some));
+        let split = counted
             && listed_large
             && counted_series.is_none_or(|n| {
                 n.max(1).saturating_mul(grid.points as usize)
                     > super::grouped::LISTED_SPLIT_SERIES_STEPS
-            })
-        {
-            decline(explain, SPLIT);
-            return Ok(Some(node.sides));
-        }
+            });
         // P3-cut: with a level side on a grid that reads its built point,
         // the least window start of those sides, the node's point when its
         // scan sees no run row.
-        let level_lo = reads_built_point(&node)
+        let level_lo = reads_built_point(grid)
             .then(|| {
                 sides
                     .iter()
@@ -3751,60 +3872,35 @@ impl MetricsEngine {
                     .min()
             })
             .flatten();
-        // P3-cut: such a node whose sides list no series sends nothing that
-        // would observe its point; its sides take their routed reads.
-        if listed == Some(0) && level_lo.is_some() {
-            decline(explain, NO_SERIES);
-            return Ok(Some(node.sides));
-        }
-        let sql = if listed == Some(0) {
-            None
-        } else {
-            let render = |hist_parts: Option<&str>| {
-                self.render_node(
-                    cq,
-                    &node,
-                    &specs,
-                    &super::render::grouped::Counts { hist_parts },
-                )
-            };
-            // Issue #989 step 1: the rows are read in the form the
-            // statement was written in; step 5.1: and charged by it, a keyed
-            // statement's key rows never; step 6.3a: bound with the text by
-            // `render::node`, the sides' forms in written order.
-            // P4c: every table-less form writes each side's list at least
-            // once, so lists that reach the cap need no render of tries 1–2.
-            let lower: u64 = lists.iter().flatten().sum();
-            let mut stmt = if self.limits().cannot_fit(lower) {
-                None
-            } else {
-                let mut stmt = render(others);
-                if droppable && too_large(stmt.sql()) {
-                    stmt = render(without.as_deref());
+        // P4c: every table-less form writes each side's list at least
+        // once, so lists that reach the cap need no render of tries 1–2.
+        let lower: u64 = lists.iter().flatten().sum();
+        let inputs = FitInputs {
+            split,
+            listed,
+            level_on_range: level_lo.is_some(),
+            lower,
+            with: with.as_deref(),
+            without: without.as_deref(),
+            droppable,
+        };
+        let mut steps = RangeSteps {
+            engine: self,
+            cq,
+            node: &mut node,
+            specs: &specs,
+            scope,
+            droppable,
+        };
+        let sql = match self.fit_node(inputs, &mut steps, explain.as_deref_mut()) {
+            Fit::Declined => return Ok(Some(node.sides)),
+            Fit::NoStatement => None,
+            Fit::Sent(stmt, note) => {
+                if let Some(e) = explain.as_mut() {
+                    e.push("pushed_aggregate", stmt.sql().to_string(), note);
                 }
                 Some(stmt)
-            };
-            let mut note = None;
-            if stmt.as_ref().is_none_or(|stmt| too_large(stmt.sql())) {
-                // P3b, try 3: the node with each side's list read from its
-                // table, when it is the in-cap node with its lists moved.
-                drop(stmt.take());
-                match self.table_form(cq, &mut node, &specs, droppable, scope) {
-                    Some((t, n)) => {
-                        stmt = Some(t);
-                        note = Some(n);
-                    }
-                    None => {
-                        decline(explain, TOO_LARGE);
-                        return Ok(Some(node.sides));
-                    }
-                }
             }
-            let stmt = stmt.expect("a statement that fits, or the table form");
-            if let Some(e) = explain.as_mut() {
-                e.push("pushed_aggregate", stmt.sql().to_string(), note);
-            }
-            Some(stmt)
         };
         let sides = node.sides.as_slice();
         if explain.is_some() && sql.is_some() {
@@ -3866,6 +3962,78 @@ impl MetricsEngine {
         Ok(None)
     }
 
+    /// P4b: the one fit order every pushed node is staged by, and the one
+    /// record of a staging decline: the split rule (P4c), the empty list on
+    /// a level side of a range grid (P3-cut), then the node with the other
+    /// routed selectors' histogram conditions, without them, and the steps'
+    /// own last form (P3b's tables), each under its own limit; none fits:
+    /// `StatementTooLarge`, recorded once.
+    fn fit_node(
+        &self,
+        i: FitInputs<'_>,
+        steps: &mut impl NodeSteps,
+        explain: Option<&mut PlanExplain>,
+    ) -> Fit {
+        let decline = |explain: Option<&mut PlanExplain>, (reason, note): (&str, &str)| {
+            if let Some(e) = explain {
+                e.push(
+                    "pushed_aggregate",
+                    reason.to_string(),
+                    Some(note.to_string()),
+                );
+            }
+            Fit::Declined
+        };
+        const TOO_LARGE: (&str, &str) = (
+            "declined: StatementTooLarge",
+            "issue #18: a statement of this node would pass the query text cap; \
+             the node takes today's route",
+        );
+        const SPLIT: (&str, &str) = (
+            "declined: SplitListedMembers",
+            "issue #904: the node lists too many members to push it split into \
+             several statements; the node takes today's route",
+        );
+        const NO_SERIES: (&str, &str) = (
+            "declined: NoSeriesListed",
+            "P3-cut: the node's sides list no series, so no statement observes \
+             its levels' built point; each side takes today's route",
+        );
+        if i.split {
+            return decline(explain, SPLIT);
+        }
+        if i.listed == Some(0) {
+            return if i.level_on_range {
+                decline(explain, NO_SERIES)
+            } else {
+                Fit::NoStatement
+            };
+        }
+        let limits = self.limits();
+        let too_large = |sql: &str| !limits.fits_text(sql);
+        let mut stmt = if limits.cannot_fit(i.lower) {
+            None
+        } else {
+            let mut stmt = steps.render(i.with);
+            if i.droppable && too_large(stmt.sql()) {
+                stmt = steps.render(i.without);
+            }
+            Some(stmt)
+        };
+        let mut note = None;
+        if stmt.as_ref().is_none_or(|stmt| too_large(stmt.sql())) {
+            drop(stmt.take());
+            match steps.last() {
+                Some((t, n)) => {
+                    stmt = Some(t);
+                    note = Some(n);
+                }
+                None => return decline(explain, TOO_LARGE),
+            }
+        }
+        Fit::Sent(stmt.expect("a statement that fits"), note)
+    }
+
     /// P3b, try 3: the node's statement with each side read from its
     /// external table, and its explain note; `None` unless the node is the
     /// in-cap node with its lists moved (no other selector's part offered,
@@ -3879,7 +4047,7 @@ impl MetricsEngine {
         others_offered: bool,
         scope: &HistScope,
     ) -> Option<(Statement, String)> {
-        if others_offered || !reads_built_point(node) {
+        if others_offered || !reads_built_point(node.grid()) {
             return None;
         }
         let forms: Vec<super::render::names::SideForm> = node
@@ -3970,7 +4138,7 @@ impl MetricsEngine {
                             served: (l.window.0, grid_end.min(l.window.1)),
                             // Issue #836: on a range grid, no step after the
                             // side's built point.
-                            built: reads_built_point(node).then(|| {
+                            built: reads_built_point(node.grid()).then(|| {
                                 super::render::grouped::BuiltCut {
                                     shard: render::routed::shard_expr(self.config.distributed),
                                     shards: l.shards,
@@ -4137,7 +4305,7 @@ impl MetricsEngine {
         budget: &SampleBudget,
         scope: &HistScope,
     ) -> Result<FetchedWithTrace, ReadError> {
-        use super::rollup::{RoutedRow, Tagged, assemble, column_of};
+        use super::rollup::{RoutedRow, Tagged, assemble};
         let metric_name = concrete_name(sel)?;
         // The trace keeps the text; the send takes the one copy the base
         // made to send.
@@ -4232,11 +4400,7 @@ impl MetricsEngine {
         let trace = RollupTrace {
             stages: vec![(
                 plan.sql.into_sql(),
-                format!(
-                    "{}.{} served ({lo}, {hi}], built to {built}",
-                    plan.route.table,
-                    column_of(use_)
-                ),
+                super::rollup::served_note(&plan.route, (lo, hi), built),
             )],
             // D6: a selector read at a level marks the answer `rollup`.
             served_from_level: true,
@@ -4256,7 +4420,34 @@ impl MetricsEngine {
             PendingPush::Instant {
                 self_pos,
                 push,
+                sql: Some(sql),
+                level: Some(level),
+            } => {
+                let (runs, hist_n, carrier) = self.fetch_level_runs(&push, sql, budget).await?;
+                let LevelPart {
+                    selector,
+                    fallback,
+                    lo,
+                    stage,
+                } = *level;
+                Ok(PushResult::Instant {
+                    self_pos,
+                    push,
+                    runs,
+                    level: Some(Box::new(LevelOutcome {
+                        selector,
+                        hist_n,
+                        built: super::grouped::observed(carrier, lo),
+                        fallback,
+                        stage,
+                    })),
+                })
+            }
+            PendingPush::Instant {
+                self_pos,
+                push,
                 sql,
+                ..
             } => {
                 let runs = match sql {
                     Some(sql) => self.fetch_grouped_runs(&push, sql, budget).await?,
@@ -4266,6 +4457,7 @@ impl MetricsEngine {
                     self_pos,
                     push,
                     runs,
+                    level: None,
                 })
             }
             PendingPush::Mem {
@@ -4459,30 +4651,60 @@ impl MetricsEngine {
 
     /// Issue #549: runs the node's one grouped statement (issue #904
     /// part 2) and returns its runs. Its rows are charged as they drain.
+    /// P4b: a level node's rows: its runs (charged), `hist_n` and the built
+    /// point its scan observed.
+    async fn fetch_level_runs(
+        &self,
+        push: &super::grouped::GroupedPush,
+        sql: Statement,
+        budget: &SampleBudget,
+    ) -> Result<(Vec<super::grouped::Run>, i64, Option<i64>), ReadError> {
+        use super::charge::{LevelClass, level_class};
+        use super::grouped_rows::LevelRunRow;
+        let (sql, settings, mut meter) = self.charged(sql, budget)?;
+        let rows: Vec<LevelRunRow> = self.fetch_charged(sql, &settings, &mut meter).await?;
+        let flagged = push.op.carries_flags();
+        let (mut hist_n, mut built) = (0, None);
+        let mut runs = Vec::with_capacity(rows.len());
+        for r in rows {
+            match level_class(&r) {
+                LevelClass::Run => runs.push(super::grouped::Run {
+                    gid: r.gid,
+                    gi_start: r.gi_start,
+                    gi_end: r.gi_end,
+                    agg: r.agg,
+                    flags: flagged.then_some(r.flags),
+                }),
+                LevelClass::Built(b) => built = Some(b),
+                LevelClass::HistN(n) => hist_n = n,
+                LevelClass::Unexpected => {}
+            }
+        }
+        Ok((runs, hist_n, built))
+    }
+
     async fn fetch_grouped_runs(
         &self,
         push: &super::grouped::GroupedPush,
         sql: Statement,
         budget: &SampleBudget,
     ) -> Result<Vec<super::grouped::Run>, ReadError> {
-        use super::grouped::GroupedOp;
         use super::grouped_rows::{GroupedCountRow, GroupedRunRow};
 
         // Issue #989 step 6.3a: the rule `render::grouped` bound.
         let (sql, settings, mut meter) = self.charged(sql, budget)?;
-        Ok(match push.op {
-            GroupedOp::Min | GroupedOp::Max => self
-                .fetch_charged::<GroupedRunRow>(sql, &settings, &mut meter)
+        Ok(if push.op.carries_flags() {
+            self.fetch_charged::<GroupedRunRow>(sql, &settings, &mut meter)
                 .await?
                 .into_iter()
                 .map(GroupedRunRow::into_run)
-                .collect(),
-            GroupedOp::Count | GroupedOp::Group => self
-                .fetch_charged::<GroupedCountRow>(sql, &settings, &mut meter)
+                .collect()
+        } else {
+            self.fetch_charged::<GroupedCountRow>(sql, &settings, &mut meter)
                 .await?
                 .into_iter()
                 .map(GroupedCountRow::into_run)
-                .collect(),
+                .collect()
         })
     }
 
@@ -6190,8 +6412,8 @@ pub(super) struct LevelSide {
 /// built point: a grid of more than one point. A one-point grid (an instant
 /// query's, or a one-point range request) keeps main's statement and
 /// reports none. The one owner of that decision.
-fn reads_built_point(node: &NodePlan<'_>) -> bool {
-    node.grid().points > 1
+pub(super) fn reads_built_point(grid: super::grouped::Grid) -> bool {
+    grid.points > 1
 }
 
 /// One side of a [`NodePlan`], in side order.
@@ -6202,14 +6424,115 @@ pub(super) struct SideSpec<'a> {
     pub(super) metric_name: &'a str,
 }
 
+/// F6: a node declined because its window holds histogram samples.
+const HISTOGRAMS: (&str, &str) = (
+    "declined: HistogramSamples",
+    "issue #579: the window holds histogram samples; this selector \
+     takes the sample fetch",
+);
+
+/// P4b: [`MetricsEngine::fit_node`]'s inputs, decided by its caller.
+struct FitInputs<'a> {
+    /// P4c's split rule holds.
+    split: bool,
+    /// The node's listed series count; `None` when a side is not listed.
+    listed: Option<usize>,
+    /// A level side on a grid that reads its built point (P3-cut).
+    level_on_range: bool,
+    /// P4c: the literal list bytes every table-less form writes.
+    lower: u64,
+    /// The histogram conditions with the other routed selectors', and
+    /// without them.
+    with: Option<&'a str>,
+    without: Option<&'a str>,
+    droppable: bool,
+}
+
+/// P4b: what [`MetricsEngine::fit_node`] concluded.
+enum Fit {
+    /// The statement that fits, and the last step's note.
+    Sent(Statement, Option<String>),
+    /// A listed node with no series on no level side of a range grid: no
+    /// statement, an empty answer (main's path).
+    NoStatement,
+    /// Declined, its reason recorded: the node's selectors take today's
+    /// route.
+    Declined,
+}
+
+/// P4b: a node's renderings, as [`MetricsEngine::fit_node`] tries them.
+trait NodeSteps {
+    /// The node with these histogram conditions.
+    fn render(&mut self, hist_parts: Option<&str>) -> Statement;
+    /// The node's last form, under its own limit; `None` when it has none.
+    fn last(&mut self) -> Option<(Statement, String)>;
+}
+
+/// A range or join node's steps: its two renderings, then P3b's tables.
+struct RangeSteps<'e, 'q, 'n, 'p> {
+    engine: &'e MetricsEngine,
+    cq: &'e CompiledQuery<'q>,
+    node: &'e mut NodePlan<'n>,
+    specs: &'e [SideSpec<'p>],
+    scope: &'e HistScope,
+    /// Another selector's histogram condition was offered.
+    droppable: bool,
+}
+
+impl NodeSteps for RangeSteps<'_, '_, '_, '_> {
+    fn render(&mut self, hist_parts: Option<&str>) -> Statement {
+        self.engine.render_node(
+            self.cq,
+            self.node,
+            self.specs,
+            &super::render::grouped::Counts { hist_parts },
+        )
+    }
+    fn last(&mut self) -> Option<(Statement, String)> {
+        self.engine
+            .table_form(self.cq, self.node, self.specs, self.droppable, self.scope)
+    }
+}
+
+/// P4b: a level node's steps: its two renderings, no third form.
+struct LevelSteps<'e, 'q> {
+    cq: &'e CompiledQuery<'q>,
+    tables: &'e super::render::routed::RoutedTables<'e>,
+    shards: u32,
+    push: &'e super::grouped::GroupedPush,
+    window: (i64, i64),
+}
+
+impl NodeSteps for LevelSteps<'_, '_> {
+    fn render(&mut self, hist_parts: Option<&str>) -> Statement {
+        render::level_grouped(
+            self.cq,
+            self.tables,
+            self.shards,
+            hist_parts.unwrap_or_default(),
+            &sql_literals(&self.push.fingerprints),
+            &self.push.gids,
+            self.push.grid,
+            self.window,
+            self.push.op,
+            self.push.run_form(),
+        )
+    }
+    fn last(&mut self) -> Option<(Statement, String)> {
+        None
+    }
+}
+
 /// Issues #549 and #579: a pushed node whose resolution confirmed it, with
 /// the statements it renders.
 enum PendingPush {
-    /// Shape B: one run statement; none for an empty resolution.
+    /// Shape B: one run statement; none for an empty resolution. P4b: over
+    /// a level-routed selector, its level part.
     Instant {
         self_pos: usize,
         push: super::grouped::GroupedPush,
         sql: Option<Statement>,
+        level: Option<Box<LevelPart>>,
     },
     /// Shapes A and C: the node's one statement, and today's fetch for
     /// each selector of the node, sent only on F6.
@@ -6248,6 +6571,11 @@ impl PendingPush {
     /// P4a2: what an explain-only run cannot settle about this push.
     fn undetermined(&self) -> Option<render::Continuation> {
         match self {
+            PendingPush::Instant {
+                self_pos,
+                level: Some(_),
+                ..
+            } => Some(render::Continuation::Rereads(*self_pos)),
             PendingPush::Range {
                 self_pos,
                 sql: Some(_),
@@ -6263,12 +6591,33 @@ impl PendingPush {
     }
 }
 
+/// P4b: a level node's selector, its routed read (sent if the node's
+/// rows decline it) and its window's start (the point its scan observes
+/// when it sees no run row).
+struct LevelPart {
+    selector: SelectorId,
+    fallback: SelectorFetchPlan,
+    lo: i64,
+    /// Under explain, the node's `grouped_fetch` stage.
+    stage: Option<usize>,
+}
+
+/// P4b: what a level node's statement returned beside its runs.
+struct LevelOutcome {
+    selector: SelectorId,
+    hist_n: i64,
+    built: i64,
+    fallback: SelectorFetchPlan,
+    stage: Option<usize>,
+}
+
 /// A [`PendingPush`] whose statements have run.
 enum PushResult {
     Instant {
         self_pos: usize,
         push: super::grouped::GroupedPush,
         runs: Vec<super::grouped::Run>,
+        level: Option<Box<LevelOutcome>>,
     },
     /// P4a2: a statement-R-fed node whose first statement showed one
     /// member a group on a range grid; `follow_listed` sends its listed
@@ -6950,6 +7299,7 @@ fn follow_results(
                 self_pos,
                 push,
                 runs,
+                level: None,
             }),
             other => other,
         })
@@ -6996,6 +7346,7 @@ fn mem_result(
                 self_pos,
                 push,
                 runs,
+                level: None,
             })
         }
     }
@@ -8665,6 +9016,7 @@ mod tests {
             self_pos: 1,
             push: push(11),
             runs: vec![run(5.0)],
+            level: None,
         });
         let got = follow_results(
             vec![follow(0, 10), direct, follow(2, 12)],
@@ -8677,6 +9029,7 @@ mod tests {
                     self_pos,
                     push,
                     runs,
+                    ..
                 }) => (
                     self_pos,
                     push.fingerprints[0],

@@ -943,10 +943,12 @@ pub(crate) mod tests {
         "metrics/render/grouped.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n",
         "metrics/render/grouped.rs: step_ms,",
         "metrics/render/grouped.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, {lookback_ms} AS lookback,\\n\\",
+        "metrics/render/grouped.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, {lookback_ms} AS lookback,\\n\\",
         "metrics/render/grouped.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, {range_ms} AS range_ms{with_tail}",
         "metrics/render/grouped.rs: \"{start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n,\\n     {ids}\"",
         "metrics/render/grouped.rs: grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms,",
         "metrics/render/grouped.rs: let mut with = format!(\"{start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n\");",
+        "metrics/render/grouped.rs: step_ms,",
         "metrics/render/grouped.rs: step_ms,",
         "metrics/render/grouped.rs: step_ms,",
         "metrics/render/grouped.rs: step_ms,",
@@ -988,7 +990,7 @@ pub(crate) mod tests {
     /// #989 step P4a: statement R's charge rule carries no point count.
     const POINT_LINES: &[&str] = &[
         // P3-cut: the one owner of a node's built-point decision.
-        "metrics/exec.rs: node.grid().points > 1",
+        "metrics/exec.rs: grid.points > 1",
         "metrics/exec.rs: let grid_end = grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms;",
         "metrics/exec.rs: n.max(1).saturating_mul(grid.points as usize)",
     ];

@@ -70,6 +70,7 @@ impl Facts {
             Some(ChargeRule::MemRuns) => 6,
             Some(ChargeRule::RangeSentinels) => 7,
             Some(ChargeRule::PerCopy) => 8,
+            Some(ChargeRule::LevelRuns) => 9,
         };
         let form = |f: Form| match f {
             Form::Inline => 0,
@@ -110,7 +111,8 @@ impl Facts {
             5 => ChargeRule::KeyedValues,
             6 => ChargeRule::MemRuns,
             7 => ChargeRule::RangeSentinels,
-            _ => ChargeRule::PerCopy,
+            8 => ChargeRule::PerCopy,
+            _ => ChargeRule::LevelRuns,
         })
     }
 
@@ -496,6 +498,48 @@ pub(in crate::metrics) fn grouped(
             one(
                 ReadShape::Samples,
                 ChargeRule::Every,
+                Form::Array,
+                LabelSource::List,
+            ),
+        ),
+    )
+}
+
+/// P4b: a grouped instant push over a level-routed selector's list.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::metrics) fn level_grouped(
+    cq: &CompiledQuery<'_>,
+    tables: &routed::RoutedTables<'_>,
+    shards: u32,
+    hist_parts: &str,
+    fps: &[FpLiteral],
+    gids: &[u32],
+    grid: Grid,
+    window: (i64, i64),
+    op: GroupedOp,
+    form: super::grouped::RunForm,
+) -> Statement {
+    let sql = grouped::level_runs_fetch(
+        cq.tenant(),
+        tables.level,
+        tables.hist,
+        tables.shard,
+        shards,
+        hist_parts,
+        fps,
+        gids,
+        grid,
+        window,
+        op,
+        form,
+    );
+    built(
+        cq,
+        Statement::new(
+            sql,
+            one(
+                ReadShape::Samples,
+                ChargeRule::LevelRuns,
                 Form::Array,
                 LabelSource::List,
             ),
@@ -3304,6 +3348,8 @@ mod tests {
             ("rollup.rs", "duration_text"),
             ("rollup.rs", "promql_duration_text"),
             ("rollup.rs", "column_of"),
+            // P4b: an explain note, as `lattice_note`.
+            ("rollup.rs", "served_note"),
             ("series.rs", "into_inside"),
             ("sql.rs", "label_index_build_query"),
             ("sql.rs", "label_index_feed_query"),

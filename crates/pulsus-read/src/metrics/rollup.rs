@@ -968,6 +968,85 @@ pub const FLAG_STALE_END: u8 = 1;
 /// The bucket holds a NaN that is not a stale marker.
 pub const FLAG_NAN: u8 = 2;
 
+/// P4b: one event a level row gives its series under `Last`, in order: the
+/// one definition both the routed read's decoder (`level_points`) and the
+/// pushed level statement (`render::routed::last_events`) consume. Each
+/// event's presence condition ([`LastEvent::when`]) and time column
+/// ([`LastEvent::time`]) are defined here once, as data both paths read.
+#[derive(Debug, Clone, Copy)]
+pub enum LastEvent {
+    /// The bucket's last reading, at `t_last`, when the bucket has one.
+    Reading,
+    /// A stale marker at the bucket's end, when the bucket ended on one.
+    StaleEnd,
+}
+
+/// P4b: `Last`'s events, in the order a series meets them.
+pub const LAST_EVENTS: [LastEvent; 2] = [LastEvent::Reading, LastEvent::StaleEnd];
+
+/// P4b: a level row's time column an event reads (its text:
+/// `render::routed::level_time`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LevelTime {
+    /// `t_last`: the bucket's last reading.
+    Last,
+    /// `t_end`: the bucket's end.
+    End,
+}
+
+impl LevelTime {
+    fn of(self, row: &LevelRow) -> i64 {
+        match self {
+            LevelTime::Last => row.t_last,
+            LevelTime::End => row.t_end,
+        }
+    }
+}
+
+/// P4b: when a level row holds an event: a time column is set, or a flag
+/// bit is (its text: `render::routed::level_when`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LevelWhen {
+    /// The column is above 0.
+    Set(LevelTime),
+    /// `flags` has this bit.
+    Flag(u8),
+}
+
+impl LevelWhen {
+    fn holds(self, row: &LevelRow) -> bool {
+        match self {
+            LevelWhen::Set(t) => t.of(row) > 0,
+            LevelWhen::Flag(bit) => row.flags & bit != 0,
+        }
+    }
+}
+
+impl LastEvent {
+    /// When a row holds this event.
+    pub const fn when(self) -> LevelWhen {
+        match self {
+            LastEvent::Reading => LevelWhen::Set(LevelTime::Last),
+            LastEvent::StaleEnd => LevelWhen::Flag(FLAG_STALE_END),
+        }
+    }
+
+    /// The column this event's time is.
+    pub const fn time(self) -> LevelTime {
+        match self {
+            LastEvent::Reading => LevelTime::Last,
+            LastEvent::StaleEnd => LevelTime::End,
+        }
+    }
+
+    fn value(self, row: &LevelRow) -> f64 {
+        match self {
+            LastEvent::Reading => row.last,
+            LastEvent::StaleEnd => f64::from_bits(STALE_NAN_BITS),
+        }
+    }
+}
+
 /// Plan r9 section 3 and r10 section 1: the points one level row gives
 /// for a use other than the counter, so a stale marker and a NaN read as
 /// they do raw.
@@ -975,11 +1054,10 @@ fn level_points(use_: RollupUse, row: &LevelRow, out: &mut Vec<Sample>) {
     let nan = row.flags & FLAG_NAN != 0;
     match use_ {
         RollupUse::Last => {
-            if row.t_last > 0 {
-                out.push(Sample::float(row.t_last, row.last));
-            }
-            if row.flags & FLAG_STALE_END != 0 {
-                out.push(Sample::float(row.t_end, f64::from_bits(STALE_NAN_BITS)));
+            for e in LAST_EVENTS {
+                if e.when().holds(row) {
+                    out.push(Sample::float(e.time().of(row), e.value(row)));
+                }
             }
         }
         RollupUse::Max | RollupUse::Min => {
@@ -1118,6 +1196,17 @@ pub fn promql_duration_text(ms: i64) -> String {
 }
 
 /// The column a use reads, as explain names it.
+/// The note a level read's explain stage takes once its rows are in: the
+/// level column it served, its window and the built point its rows
+/// observed. The one text, for the routed read and the P4b level node.
+pub(super) fn served_note(route: &Route, (lo, hi): (i64, i64), built: i64) -> String {
+    format!(
+        "{}.{} served ({lo}, {hi}], built to {built}",
+        route.table,
+        column_of(route.use_)
+    )
+}
+
 pub fn column_of(use_: RollupUse) -> &'static str {
     match use_ {
         RollupUse::Last => "last",
@@ -1198,6 +1287,142 @@ mod tests {
         assert_eq!(slot.get().as_deref(), Some(&lv), "the levels are kept");
         assert_eq!(slot.replicas(), Some(rows2), "the replica rows still move");
         assert_eq!(slot.failures(), 1);
+    }
+
+    /// T-P4b-3's level rows `(t_end, t_last, last bits, flags)`: `flags` 0,
+    /// 1, 2 and 3, `t_last` 0, and a reading that is a stale marker; the
+    /// cluster suite sends the same rows through `last_events()`.
+    pub(crate) const P4B_3_ROWS: [(i64, i64, u64, u8); 7] = [
+        (60_000, 45_000, 0x3ff8_0000_0000_0000, 0),
+        (120_000, 105_000, 0x4004_0000_0000_0000, 1),
+        (180_000, 165_000, 0x7ff8_0000_0000_0001, 2),
+        (240_000, 225_000, 0x7ff8_0000_0000_0001, 3),
+        (300_000, 0, 0, 1),
+        (360_000, 0, 0, 0),
+        (420_000, 405_000, STALE_NAN_BITS, 0),
+    ];
+
+    /// T-P4b-3: each row's `Last` events `(time, value bits, stale)`, in
+    /// order: the reading at `t_last` when `t_last > 0` (stale iff its bits
+    /// are the stale marker), then a stale event at `t_end` when `flags & 1`.
+    pub(crate) const P4B_3_EVENTS: [&[(i64, u64, bool)]; 7] = [
+        &[(45_000, 0x3ff8_0000_0000_0000, false)],
+        &[
+            (105_000, 0x4004_0000_0000_0000, false),
+            (120_000, STALE_NAN_BITS, true),
+        ],
+        &[(165_000, 0x7ff8_0000_0000_0001, false)],
+        &[
+            (225_000, 0x7ff8_0000_0000_0001, false),
+            (240_000, STALE_NAN_BITS, true),
+        ],
+        &[(300_000, STALE_NAN_BITS, true)],
+        &[],
+        &[(405_000, STALE_NAN_BITS, true)],
+    ];
+
+    /// **T-P4b-3**: `level_points(Last)` gives each row's events as
+    /// [`P4B_3_EVENTS`] holds them: the same times, the value bits on value
+    /// rows, the stale events.
+    #[test]
+    fn t_p4b_3_last_gives_each_rows_events() {
+        let mut failures = Vec::new();
+        for (row, want) in P4B_3_ROWS.iter().zip(P4B_3_EVENTS) {
+            let (t_end, t_last, bits, flags) = *row;
+            let level = LevelRow {
+                fingerprint: Fingerprint::from_raw(7),
+                t_end,
+                t_last,
+                last: f64::from_bits(bits),
+                min: 0.0,
+                max: 0.0,
+                sum: 0.0,
+                count: 1,
+                inc: 0.0,
+                flags,
+            };
+            let mut out = Vec::new();
+            level_points(RollupUse::Last, &level, &mut out);
+            let got: Vec<(i64, u64, bool)> = out
+                .iter()
+                .map(|s| (s.t_ms, s.v.to_bits(), s.v.to_bits() == STALE_NAN_BITS))
+                .collect();
+            if got != want {
+                failures.push(format!("{row:?}: {got:x?}, want {want:x?}"));
+            }
+        }
+        assert!(failures.is_empty(), "T-P4b-3:\n{}", failures.join("\n"));
+    }
+
+    /// **T-P4b-3**: the statement's text of `Last`'s events, one element an
+    /// event of `LAST_EVENTS`, as plan-P4b §2 writes it.
+    #[test]
+    fn t_p4b_3_last_events_text() {
+        assert_eq!(
+            crate::metrics::render::routed::last_events(),
+            "arrayConcat(if(t_last > 0, [(t_last, last, toUInt8(reinterpretAsUInt64(last) = \
+             9218868437227405314), toUInt32(0))], []), if(bitAnd(flags, 1) != 0, \
+             [(t_end, last, toUInt8(1), toUInt32(0))], []))"
+        );
+    }
+
+    /// **T-P4b-3 (one definition)**: each `Last` event's condition and time
+    /// column are read from its definition on both paths. The decoder gives
+    /// a row's events exactly where `when()` holds, at `time()`'s column,
+    /// and the statement writes each event's element from the same two; a
+    /// path that picks either on its own fails here.
+    #[test]
+    fn t_p4b_3_both_paths_read_each_events_definition() {
+        let mut failures = Vec::new();
+        for (row, want) in P4B_3_ROWS.iter().zip(P4B_3_EVENTS) {
+            let (t_end, t_last, bits, flags) = *row;
+            let level = LevelRow {
+                fingerprint: Fingerprint::from_raw(7),
+                t_end,
+                t_last,
+                last: f64::from_bits(bits),
+                min: 0.0,
+                max: 0.0,
+                sum: 0.0,
+                count: 1,
+                inc: 0.0,
+                flags,
+            };
+            let defined: Vec<i64> = LAST_EVENTS
+                .iter()
+                .filter(|e| e.when().holds(&level))
+                .map(|e| e.time().of(&level))
+                .collect();
+            let mut out = Vec::new();
+            level_points(RollupUse::Last, &level, &mut out);
+            let decoded: Vec<i64> = out.iter().map(|s| s.t_ms).collect();
+            let pinned: Vec<i64> = want.iter().map(|w| w.0).collect();
+            if decoded != defined || defined != pinned {
+                failures.push(format!(
+                    "{row:?}: decoded {decoded:?}, defined {defined:?}, pinned {pinned:?}"
+                ));
+            }
+        }
+        let text = crate::metrics::render::routed::last_events();
+        let body = text
+            .strip_prefix("arrayConcat(")
+            .and_then(|t| t.strip_suffix(')'))
+            .unwrap_or("");
+        let parts: Vec<&str> = body.split("], []), ").collect();
+        if parts.len() != LAST_EVENTS.len() {
+            failures.push(format!("{} elements in {text}", parts.len()));
+        }
+        for (e, part) in LAST_EVENTS.iter().zip(&parts) {
+            let head = format!(
+                "if({}, [({}, last, ",
+                crate::metrics::render::routed::level_when(e.when()),
+                crate::metrics::render::routed::level_time(e.time())
+            );
+            if !part.starts_with(&head) {
+                failures.push(format!("{e:?}: {part:?} does not open with {head:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "T-P4b-3:\n{}", failures.join("\n"));
     }
 
     /// A UTC midnight: on every level's grid.

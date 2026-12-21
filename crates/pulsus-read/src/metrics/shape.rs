@@ -241,6 +241,15 @@ pub(super) enum Shape<'s, 'n> {
         route: &'n super::rollup::Route,
         series: SelectorSeries<'s>,
     },
+    /// P4b: a concrete name read at a rollup level under a pushed grouped
+    /// instant read, its members the cache's list, on a grid that reads its
+    /// built point.
+    LevelInstant {
+        node: &'n PushShape,
+        push: GroupedPush,
+        route: &'n super::rollup::Route,
+        series: SelectorSeries<'s>,
+    },
     /// A concrete name, the level side of a pushed range node.
     LevelRange {
         node: &'n PushShape,
@@ -354,6 +363,19 @@ pub(super) fn choose<'s, 'n>(
                 Some(Arm::Level(route)) => Some(route),
                 _ => None,
             };
+            // P4b: the naming, read once; a grouped instant read's push over
+            // the cache's list, made once: on the raw arm, or on a level arm on
+            // a grid that reads its built point (`reads_built_point`, the one
+            // owner).
+            let naming = series.naming_ref();
+            let listed_push = match (node, &naming) {
+                (Some((_, PushKind::Instant(shape))), NamingRef::Listed(list))
+                    if level.is_none() || super::exec::reads_built_point(shape.grid) =>
+                {
+                    Some(instant_push(shape, members_of(list, name)))
+                }
+                _ => None,
+            };
             match (node, level) {
                 // Issue #579 part 4: a range or join node's side whose arm
                 // is a level reads the level inside the node's statement.
@@ -373,23 +395,36 @@ pub(super) fn choose<'s, 'n>(
                         name,
                     })
                 }
-                // Issue #18 part B: a routed selector is never pushed below
-                // a grouped instant read.
+                // P4b: a listed selector routed to a level, under a grouped
+                // instant read on a grid that reads its built point.
+                (Some((node, PushKind::Instant(_))), Some(route)) if listed_push.is_some() => {
+                    let push = listed_push.expect("a listed push");
+                    chosen(Shape::LevelInstant {
+                        node,
+                        push,
+                        route,
+                        series,
+                    })
+                }
+                // Issue #18 part B: any other routed selector is read by its
+                // routed read.
                 (_, Some(route)) => chosen(Shape::Routed { route, series }),
                 // Issue #989 step P4a: the members are the naming's list, a
                 // split lookup's list included.
                 // P4a2: a lookup reads its members inside the statement.
-                (Some((node, PushKind::Instant(shape))), None) => match series.naming_ref() {
-                    NamingRef::Listed(list) => {
-                        let push = instant_push(shape, members_of(list, name));
-                        chosen(Shape::Instant { node, push, series })
-                    }
+                // The lookup's text is copied here only, as the base copied
+                // it.
+                (Some((node, PushKind::Instant(shape))), None) => match naming {
                     NamingRef::Lookup(ids) => chosen(Shape::LookupPush {
                         node,
                         shape,
                         ids: ids.to_string(),
                         name,
                     }),
+                    NamingRef::Listed(_) => {
+                        let push = listed_push.expect("the raw arm's listed push");
+                        chosen(Shape::Instant { node, push, series })
+                    }
                 },
                 (Some((node, PushKind::Range(shape))), None) => chosen(Shape::RawRange {
                     node,
@@ -428,6 +463,7 @@ pub(super) enum ShapeKind {
     GroupsRange,
     Plain,
     Routed,
+    LevelInstant,
     LevelRange,
     LevelJoinSide,
     Instant,
@@ -448,6 +484,7 @@ impl Shape<'_, '_> {
             Shape::GroupsRange { .. } => ShapeKind::GroupsRange,
             Shape::Plain { .. } => ShapeKind::Plain,
             Shape::Routed { .. } => ShapeKind::Routed,
+            Shape::LevelInstant { .. } => ShapeKind::LevelInstant,
             Shape::LevelRange { .. } => ShapeKind::LevelRange,
             Shape::LevelJoinSide { .. } => ShapeKind::LevelJoinSide,
             Shape::Instant { .. } => ShapeKind::Instant,
@@ -455,6 +492,17 @@ impl Shape<'_, '_> {
             Shape::RawJoinSide { .. } => ShapeKind::RawJoinSide,
         }
     }
+}
+
+/// Tests only: one selector's shape, whether its naming was a lookup, and
+/// the heap allocations `choose` made for it.
+#[cfg(test)]
+#[derive(Debug, PartialEq)]
+pub(super) struct ChoiceCount {
+    pub kind: ShapeKind,
+    pub declined: Option<DeclineReason>,
+    pub lookup: bool,
+    pub allocations: u64,
 }
 
 /// Tests only: each selector's shape for one request, without rendering.
@@ -468,7 +516,24 @@ impl super::exec::MetricsEngine {
         expr: &pulsus_promql::parser::Expr,
         p: &super::exec::MetricQueryParams,
     ) -> Result<Vec<(ShapeKind, Option<DeclineReason>)>, crate::ReadError> {
+        Ok(self
+            .shape_allocations_for(tenant, expr, p)
+            .await?
+            .into_iter()
+            .map(|c| (c.kind, c.declined))
+            .collect())
+    }
+
+    /// [`Self::shapes_for`], with each selector's naming form and the heap
+    /// allocations its `choose` call made (P4b, T-P4b-5).
+    pub(super) async fn shape_allocations_for(
+        &self,
+        tenant: &pulsus_model::Tenant,
+        expr: &pulsus_promql::parser::Expr,
+        p: &super::exec::MetricQueryParams,
+    ) -> Result<Vec<ChoiceCount>, crate::ReadError> {
         use super::matcher::DataWindow;
+        use super::promql_recent::tests::alloc_meter;
         let whole = self.compile_whole(expr, p);
         let front = self.compile_front(tenant, expr, &whole, p, super::compiled::MemoryMode::Off);
         let compiled = self.compile(p, front.tenant, front.planned?);
@@ -503,8 +568,20 @@ impl super::exec::MetricsEngine {
         let mut out = Vec::new();
         for (id, sel) in plan.selectors.iter().enumerate() {
             let taken = self.take_series(&compiled, &mut series, id, sel, window_of(sel))?;
+            let lookup = matches!(
+                &taken,
+                Taken::Concrete { series, .. } if matches!(series.naming_ref(), NamingRef::Lookup(_))
+            );
+            alloc_meter::watch();
             let Choice { shape, declined } = choose(taken, id, &candidates, &route.arms);
-            out.push((shape.kind(), declined));
+            let allocations = alloc_meter::count();
+            alloc_meter::stop();
+            out.push(ChoiceCount {
+                kind: shape.kind(),
+                declined,
+                lookup,
+                allocations,
+            });
         }
         Ok(out)
     }
