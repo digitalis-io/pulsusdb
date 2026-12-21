@@ -205,6 +205,17 @@ pub struct Grid {
     pub lookback_ms: i64,
 }
 
+impl Grid {
+    /// Issue #989 step P2: the one-point grid at index `index`.
+    pub fn point(self, index: u32) -> Grid {
+        Grid {
+            start_ms: self.start_ms + i64::from(index) * self.step_ms,
+            points: 1,
+            ..self
+        }
+    }
+}
+
 /// One partial run, as the reader holds it: a stretch of consecutive grid
 /// indices over which one group's answer from ONE statement does not
 /// change.
@@ -355,6 +366,34 @@ pub struct MatchSpec {
     pub on: bool,
     pub labels: Vec<String>,
     pub group: pulsus_promql::Group,
+}
+
+impl MatchSpec {
+    /// Issue #989 step P2: the one owner of the node's orientation: under
+    /// `group_right` the "one" side is the left operand, as the evaluator
+    /// swaps them; otherwise the right.
+    pub fn one_is_left(&self) -> bool {
+        matches!(self.group, pulsus_promql::Group::Right(_))
+    }
+
+    /// Issue #989 step P2: the one owner of which collision a step raises
+    /// beside many-to-many: `None` (one-to-one) raises many-to-one, the
+    /// `group_*` labels raise the grouping error.
+    pub fn grouping(&self) -> Option<&Vec<String>> {
+        match &self.group {
+            pulsus_promql::Group::OneToOne => None,
+            pulsus_promql::Group::Left(i) | pulsus_promql::Group::Right(i) => Some(i),
+        }
+    }
+
+    /// `(many, one)` of the written operands `(lhs, rhs)`.
+    pub fn many_one<T>(&self, lhs: T, rhs: T) -> (T, T) {
+        if self.one_is_left() {
+            (rhs, lhs)
+        } else {
+            (lhs, rhs)
+        }
+    }
 }
 
 /// Issue #579: the kinds of node the database answers.
@@ -1116,7 +1155,9 @@ pub struct RangeRows {
     cells: Vec<RangeCell>,
     histograms: f64,
     hist_n: f64,
-    matched: bool,
+    /// Issue #989 step P2: the first step, in grid order, at which the
+    /// matching sentinel came, stored plus one.
+    first_bad: Option<std::num::NonZeroU32>,
     /// P3-cut: the least point of the carrier rows that came.
     built: Option<i64>,
     /// A data row came with no value: refused when the node is read.
@@ -1139,7 +1180,10 @@ impl RangeRows {
             RangeClass::HistSentinel => self.histograms += row.agg.unwrap_or(0.0),
             RangeClass::HistNSentinel => self.hist_n += row.agg.unwrap_or(0.0),
             RangeClass::SeriesSentinel(_) => {}
-            RangeClass::MatchSentinel => self.matched = true,
+            RangeClass::MatchSentinel => {
+                let at = std::num::NonZeroU32::new(row.gi.saturating_add(1));
+                self.first_bad = self.first_bad.min(at).or(self.first_bad).or(at);
+            }
             RangeClass::Value => {
                 let Some(v) = row.agg else {
                     self.null_agg = true;
@@ -1227,7 +1271,13 @@ impl RangeRows {
 
     /// Whether a step raised the vector match's error (part 5, F12).
     pub fn matched(&self) -> bool {
-        self.matched
+        self.first_bad.is_some()
+    }
+
+    /// Issue #989 step P2: the first grid index at which the matching
+    /// sentinel came.
+    pub fn first_bad(&self) -> Option<u32> {
+        self.first_bad.map(|n| n.get() - 1)
     }
 
     /// No data cell and no count.
@@ -1235,7 +1285,7 @@ impl RangeRows {
         self.cells.is_empty()
             && self.histograms == 0.0
             && self.hist_n == 0.0
-            && !self.matched
+            && self.first_bad.is_none()
             && !self.null_agg
     }
 }
@@ -3645,6 +3695,37 @@ mod tests {
             Err(NodeDecline::Operator)
         );
     }
+
+    /// **U-P2-2 (issue #989 step P2): the first bad step is the least grid
+    /// index of the matching sentinel's rows, in any arrival order; the
+    /// rows keep their size.**
+    #[test]
+    fn u_p2_2_the_first_bad_step_is_the_least() {
+        let row = |gid: &[(&str, &str)], gi: u32, agg: Option<f64>| {
+            super::super::grouped_rows::RangeAggRow {
+                gid: gid
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                gi,
+                agg,
+            }
+        };
+        let mut rows = RangeRows::default();
+        rows.push_plain(row(&[("job", "x")], 0, Some(1.0)));
+        assert_eq!((rows.matched(), rows.first_bad()), (false, None));
+        for gi in [9, 4, 6] {
+            rows.push_plain(row(&[("", "match")], gi, Some(f64::NAN)));
+        }
+        assert_eq!((rows.matched(), rows.first_bad()), (true, Some(4)));
+        let mut zero = RangeRows::default();
+        zero.push_plain(row(&[("", "match")], 0, Some(f64::NAN)));
+        assert_eq!(zero.first_bad(), Some(0));
+        assert_eq!(std::mem::size_of::<RangeRows>(), RANGE_ROWS_SIZE);
+    }
+
+    /// `RangeRows`'s size on the entry (881f2e7d).
+    const RANGE_ROWS_SIZE: usize = 160;
 
     /// **U3 (issue #579 part 5): the match sentinel is its own key.**
     #[test]

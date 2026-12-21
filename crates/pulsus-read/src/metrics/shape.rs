@@ -43,6 +43,21 @@ impl Candidates {
             })
     }
 
+    /// Issue #989 step P2: the accepted join node at `self_pos` whose
+    /// vector match is explicit (`on`, `ignoring`, `group_*`), with its
+    /// matching: the one answer to whether the node can take a verdict.
+    pub(super) fn matching_join(
+        &self,
+        self_pos: usize,
+    ) -> Option<(&super::grouped::JoinShape, &super::grouped::MatchSpec)> {
+        self.nodes()
+            .find(|node| node.self_pos == self_pos)
+            .and_then(|node| match &node.kind {
+                PushKind::Join(j) => j.matching.as_ref().map(|spec| (j, spec)),
+                _ => None,
+            })
+    }
+
     /// The accepted nodes, in verdict (written) order.
     pub(super) fn nodes(&self) -> impl DoubleEndedIterator<Item = &PushShape> {
         self.verdicts.iter().filter_map(|(_, v)| v.as_ref().ok())
@@ -144,15 +159,7 @@ impl<'n> NodePlan<'n> {
         match self.form {
             NodeForm::RawRange(r) => vec![range_spec(r, None)],
             NodeForm::LevelRange(r, scale) => vec![range_spec(r, scale)],
-            NodeForm::Join(j) => [&j.lhs, &j.rhs]
-                .into_iter()
-                .map(|s| SideSpec {
-                    func: s.func,
-                    range_ms: s.range_ms,
-                    scale: s.scale,
-                    metric_name: &s.metric_name,
-                })
-                .collect(),
+            NodeForm::Join(j) => [&j.lhs, &j.rhs].into_iter().map(join_spec).collect(),
         }
     }
 
@@ -176,6 +183,17 @@ impl<'n> NodePlan<'n> {
                 j.bool_modifier,
             ),
         }
+    }
+}
+
+/// A join side's spec: the push's sides and the verdict's (issue #989
+/// step P2) read it here.
+pub(super) fn join_spec(s: &super::grouped::JoinSide) -> SideSpec<'_> {
+    SideSpec {
+        func: s.func,
+        range_ms: s.range_ms,
+        scale: s.scale,
+        metric_name: &s.metric_name,
     }
 }
 

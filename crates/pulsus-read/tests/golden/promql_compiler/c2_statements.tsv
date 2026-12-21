@@ -3359,14 +3359,12 @@ db12f72b2e49	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SE
 === case 22b	tenant 't2': {__name__="m_total",__name__=~"[a--b]"}
 -- statements 0
 === case 23	tenant '': sum(rate(m_total{job="x"}[5m]) / on(job) rate(n_total{job="x"}[5m]))
--- statements 3
+-- statements 2
 077c5f466e16	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-160c680c91d6	(SELECT toUInt8(0) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], '?	["''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-160c680c91d6	(SELECT toUInt8(0) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], '?	["''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+a14f6f984bd8	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT e1, sig, o[0].0 AS samp	["''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 23	tenant 't2': sum(rate(m_total{job="x"}[5m]) / on(job) rate(n_total{job="x"}[5m]))
--- statements 3
-03394ba81784	(SELECT toUInt8(0) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], '?	["'t2'", "'t2'"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-03394ba81784	(SELECT toUInt8(0) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], '?	["'t2'", "'t2'"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+-- statements 2
+44b207418ec2	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT e1, sig, o[0].0 AS samp	["'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 86a4a0d3d6f0	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 24	tenant '': sum(rate(w904_total[5m]))
 -- explain

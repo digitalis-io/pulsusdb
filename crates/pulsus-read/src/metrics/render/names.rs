@@ -313,6 +313,10 @@ pub enum SideRole {
     },
     /// A level side of a join node.
     LevelJoin,
+    /// Issue #989 step P2: a side of a matching node's verdict, named by
+    /// its fallback's series: its listed IDs where the ID statement was,
+    /// at most [`RAW_JOIN_LISTED_AT_MOST`] of them, or its lookup.
+    Verdict,
     /// A range node's side over a `__name__` regex: today's ID statement,
     /// whose members join ranks by name, then ID.
     NameRegex,
@@ -368,14 +372,21 @@ pub fn side_form(role: SideRole, listed: Option<usize>) -> FormKind {
         // Issue #989 step 8: a raw join side writes its IDs where its ID
         // statement was when they are few enough and their text is no
         // longer than the statement's.
-        (
-            SideRole::RawJoin {
-                whole: true,
-                list_len,
-                ids_len,
-            },
-            Some(n),
-        ) if n <= RAW_JOIN_LISTED_AT_MOST && list_len <= ids_len => FormKind::ListedIds,
+        // Step P2: a verdict's side names its fallback's list whatever its
+        // text, so the verdict reads the series the fallback reads.
+        (role @ (SideRole::RawJoin { .. } | SideRole::Verdict), Some(n))
+            if n <= RAW_JOIN_LISTED_AT_MOST
+                && match role {
+                    SideRole::RawJoin {
+                        whole,
+                        list_len,
+                        ids_len,
+                    } => whole && list_len <= ids_len,
+                    _ => true,
+                } =>
+        {
+            FormKind::ListedIds
+        }
         (SideRole::Range | SideRole::RawRange { whole: true }, Some(n))
             if n > SERIES_IDS_KNOWN_ABOVE =>
         {
@@ -386,9 +397,13 @@ pub fn side_form(role: SideRole, listed: Option<usize>) -> FormKind {
         }
         (SideRole::Range, None) => FormKind::LookupOnce,
         (SideRole::LevelJoin, None)
-        | (SideRole::RawRange { .. } | SideRole::RawJoin { .. } | SideRole::NameRegex, _) => {
-            FormKind::Lookup
-        }
+        | (
+            SideRole::RawRange { .. }
+            | SideRole::RawJoin { .. }
+            | SideRole::NameRegex
+            | SideRole::Verdict,
+            _,
+        ) => FormKind::Lookup,
     }
 }
 
@@ -1397,6 +1412,12 @@ mod tests {
             (join(false, 9, 9), Some(3), FormKind::Lookup),
             (join(true, 9, 9), Some(500), FormKind::ListedIds),
             (join(true, 9, 9), Some(501), FormKind::Lookup),
+            // Issue #989 step P2 (U-P2-4): a verdict's side names its
+            // fallback's list, of at most 500 series, whatever its text.
+            (SideRole::Verdict, Some(0), FormKind::ListedIds),
+            (SideRole::Verdict, Some(500), FormKind::ListedIds),
+            (SideRole::Verdict, Some(501), FormKind::Lookup),
+            (SideRole::Verdict, None, FormKind::Lookup),
             (SideRole::NameRegex, Some(3), FormKind::Lookup),
         ] {
             let got = side_form(role, listed);

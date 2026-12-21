@@ -2353,7 +2353,80 @@ pub fn match_aggregate_fetch(
     spec: &super::super::grouped::MatchSpec,
     counts: &Counts<'_>,
 ) -> String {
-    use pulsus_promql::Group;
+    let t = match_texts(many, one, grouping, bin, bool_modifier, spec);
+    let out = &t.out;
+    let carrier = carries(many) || carries(one);
+    let point = carrier_point([
+        (many, "notEmpty(many)", "many[1].2"),
+        (one, "notEmpty(one)", "one[1].2"),
+    ]);
+    let pairs = std::fmt::from_fn(|f| {
+        if carrier {
+            write!(
+                f,
+                "if({CARRIER_GI}, [({BUILT_SENTINEL_KEY}, toUInt64(0), {point})], "
+            )?;
+        }
+        write!(
+            f,
+            "if(bad, [({MATCH_SENTINEL_KEY}, toUInt64(0), nan)], {out})"
+        )?;
+        if carrier {
+            f.write_str(")")?;
+        }
+        Ok(())
+    });
+    // The relation's parts are dropped with it, before the aggregate is
+    // written around `inner`.
+    let inner = sql_text(format_args!(
+        "    SELECT o.1 AS gid, o.2 AS rank, gi, o.3 AS v
+    FROM (
+{}
+    )
+    ARRAY JOIN {pairs} AS o",
+        match_relation(many, one, grid, &t)
+    ));
+    // S3b's histogram condition, its sides in written order.
+    let (lhs, rhs) = if t.right { (one, many) } else { (many, one) };
+    let sentinel = sides_histograms(lhs, rhs);
+    aggregate_over(
+        lhs.tenant,
+        grid,
+        op,
+        &inner,
+        hist_samples_table,
+        &sentinel,
+        counts,
+        carrier,
+    )
+}
+
+/// Issue #989 step P2: S3c's texts, written once for the pushed statement
+/// and the verdict statement: each side's signature, the step's error
+/// condition, the outputs, and whether the sides are swapped.
+struct MatchTexts {
+    /// The many-to-many condition on one signature at one step: two
+    /// series on the "one" side while some many-side series is present.
+    e1: &'static str,
+    /// The match labels, quoted and joined.
+    labels: String,
+    /// `on (__name__, …)`: the signature carries the side's name.
+    name_on: bool,
+    on: bool,
+    bad: String,
+    out: String,
+    right: bool,
+}
+
+/// Issue #989 step P2: [`MatchTexts`] for one S3c node.
+fn match_texts(
+    many: &SideSql<'_>,
+    one: &SideSql<'_>,
+    grouping: Option<&Grouping>,
+    bin: JoinOp,
+    bool_modifier: bool,
+    spec: &super::super::grouped::MatchSpec,
+) -> MatchTexts {
     let list = |labels: &[String]| {
         labels
             .iter()
@@ -2362,23 +2435,8 @@ pub fn match_aggregate_fetch(
             .join(", ")
     };
     let labels = list(&spec.labels);
-    let sig = |name: &str| {
-        if spec.on && spec.labels.iter().any(|l| l == "__name__") {
-            format!(
-                "arrayConcat(arrayFilter(k -> k.1 IN ({labels}), m.kv), [('__name__', {})])",
-                ch_string(name)
-            )
-        } else if spec.on {
-            format!("arrayFilter(k -> k.1 IN ({labels}), m.kv)")
-        } else {
-            format!("arrayFilter(k -> k.1 NOT IN ({labels}), m.kv)")
-        }
-    };
-    let (right, include) = match &spec.group {
-        Group::OneToOne => (false, None),
-        Group::Left(i) => (false, Some(i)),
-        Group::Right(i) => (true, Some(i)),
-    };
+    let right = spec.one_is_left();
+    let include = spec.grouping();
     let (l, r) = if right {
         ("one[1].2", "x.2")
     } else {
@@ -2458,49 +2516,75 @@ pub fn match_aggregate_fetch(
         "if(length(one) = 1, arrayMap(x -> ({gkey}, x.1, {val}), arrayFilter(x -> {keep}, many)), \
          CAST([], 'Array(Tuple(Array(Tuple(String, String)), UInt64, Float64))'))"
     );
-    // P3-cut: a level side's carrier keeps its own signature, the carrier's
-    // key, so the two sides' carriers meet in one group and give one row,
-    // the least of their points.
-    let carrier = carries(many) || carries(one);
-    let side_rows = |k: u8, side: &SideSql<'_>, sig: String, steps: String, members: String| {
-        let c = carries(side);
-        std::fmt::from_fn(move |f| {
-            write!(
-                f,
-                "            SELECT toUInt8({k}) AS side, s.gi AS gi, m.rank AS rank, s.v AS v, m.kv AS kv, {} AS sig
+    MatchTexts {
+        e1,
+        name_on: spec.on && spec.labels.iter().any(|l| l == "__name__"),
+        on: spec.on,
+        labels,
+        bad,
+        out,
+        right,
+    }
+}
+
+impl MatchTexts {
+    /// A side's match signature over its members' label pairs `m.kv`.
+    fn sig(&self, name: &str) -> String {
+        let labels = &self.labels;
+        if self.name_on {
+            format!(
+                "arrayConcat(arrayFilter(k -> k.1 IN ({labels}), m.kv), [('__name__', {})])",
+                ch_string(name)
+            )
+        } else if self.on {
+            format!("arrayFilter(k -> k.1 IN ({labels}), m.kv)")
+        } else {
+            format!("arrayFilter(k -> k.1 NOT IN ({labels}), m.kv)")
+        }
+    }
+}
+
+/// Issue #989 step P2: S3c's step relation, one row per `(signature,
+/// step)` with both sides' members at that step and whether the step
+/// raises the evaluator's matching error, written once for the pushed
+/// statement and the verdict statement.
+fn match_relation<'a>(
+    many: &'a SideSql<'a>,
+    one: &'a SideSql<'a>,
+    grid: Grid,
+    t: &'a MatchTexts,
+) -> impl std::fmt::Display + 'a {
+    // Each side's parts are written once, here, and not again on each pass
+    // the caller's `sql_text` makes over the relation.
+    let parts = [many, one].map(|side| {
+        (
+            side,
+            t.sig(side.metric_name),
+            series_steps(side, grid),
+            members(side),
+        )
+    });
+    std::fmt::from_fn(move |f| {
+        let side_rows = |k: usize| {
+            let (side, sig, steps, members) = &parts[k];
+            let c = carries(side);
+            std::fmt::from_fn(move |f| {
+                write!(
+                    f,
+                    "            SELECT toUInt8({k}) AS side, s.gi AS gi, m.rank AS rank, s.v AS v, m.kv AS kv, {} AS sig
             FROM (
 {steps}
             ) AS s
             {}",
-                carrier_key(&sig, c),
-                members_join(&members, c, "            ")
-            )
-        })
-    };
-    let point = carrier_point([
-        (many, "notEmpty(many)", "many[1].2"),
-        (one, "notEmpty(one)", "one[1].2"),
-    ]);
-    let pairs = std::fmt::from_fn(|f| {
-        if carrier {
-            write!(
-                f,
-                "if({CARRIER_GI}, [({BUILT_SENTINEL_KEY}, toUInt64(0), {point})], "
-            )?;
-        }
+                    carrier_key(sig, c),
+                    members_join(members, c, "            ")
+                )
+            })
+        };
+        let bad = &t.bad;
         write!(
             f,
-            "if(bad, [({MATCH_SENTINEL_KEY}, toUInt64(0), nan)], {out})"
-        )?;
-        if carrier {
-            f.write_str(")")?;
-        }
-        Ok(())
-    });
-    let inner = sql_text(format_args!(
-        "    SELECT o.1 AS gid, o.2 AS rank, gi, o.3 AS v
-    FROM (
-      SELECT gi, sig, many, one, any_many, {bad} AS bad
+            "      SELECT gi, sig, many, one, any_many, {bad} AS bad
       FROM (
         SELECT sig, gi, many, one, max(notEmpty(many)) OVER (PARTITION BY gi) AS any_many
         FROM (
@@ -2514,37 +2598,48 @@ pub fn match_aggregate_fetch(
           )
           GROUP BY sig, gi
         )
-      )
-    )
-    ARRAY JOIN {pairs} AS o",
-        side_rows(
-            0,
-            many,
-            sig(many.metric_name),
-            series_steps(many, grid),
-            members(many)
-        ),
-        side_rows(
-            1,
-            one,
-            sig(one.metric_name),
-            series_steps(one, grid),
-            members(one)
-        ),
-    ));
-    // S3b's histogram condition, its sides in written order.
-    let (lhs, rhs) = if right { (one, many) } else { (many, one) };
-    let sentinel = sides_histograms(lhs, rhs);
-    aggregate_over(
-        lhs.tenant,
-        grid,
-        op,
-        &inner,
-        hist_samples_table,
-        &sentinel,
-        counts,
-        carrier,
-    )
+      )",
+            side_rows(0),
+            side_rows(1)
+        )
+    })
+}
+
+/// Issue #989 step P2: the verdict at one step of an S3c node whose pushed
+/// statement returned the matching sentinel: over the node's sides, on the
+/// one-point grid `at`, at most one row: `e1` (a duplicate signature on
+/// the "one" side), the signature, and the first duplicate pair in the
+/// evaluator's input order (rank order), `sample` the later, `duplicate`
+/// the earlier. No row: the step raises nothing.
+pub fn match_verdict_fetch(
+    many: &SideSql<'_>,
+    one: &SideSql<'_>,
+    at: Grid,
+    bin: JoinOp,
+    spec: &super::super::grouped::MatchSpec,
+) -> String {
+    let t = match_texts(many, one, None, bin, false, spec);
+    let relation = match_relation(many, one, at, &t);
+    let e1 = t.e1;
+    let Grid {
+        start_ms,
+        step_ms,
+        points,
+        ..
+    } = at;
+    sql_text(format_args!(
+        "WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n
+SELECT e1, sig, o[2].3 AS sample, o[1].3 AS duplicate
+FROM (
+  SELECT sig, {e1} AS e1, arraySort(x -> x.1, one) AS o
+  FROM (
+{relation}
+  )
+  WHERE bad
+)
+ORDER BY e1 DESC, o[2].1
+LIMIT 1"
+    ))
 }
 
 /// Issue #579 part 4: shape C (S3b): both sides' steps,
@@ -4458,6 +4553,48 @@ mod tests {
                 ),
                 want,
                 "{key}"
+            );
+            // U-P2-1 (issue #989 step P2): the verdict at grid index 5 reads
+            // the node's own relation, on that one point.
+            let at = Grid {
+                start_ms: T11_START + 5 * 120_000,
+                points: 1,
+                ..t11_grid()
+            };
+            let section = join_section(key);
+            let lines: Vec<&str> = section.lines().collect();
+            let from = lines
+                .iter()
+                .position(|l| l.starts_with("      SELECT gi, sig, many, one, any_many,"))
+                .expect("the relation");
+            let to = lines
+                .iter()
+                .position(|l| l.starts_with("    ARRAY JOIN if(bad"))
+                .expect("the outputs")
+                - 1;
+            let relation = lines[from..to]
+                .join("\n")
+                .replace("{SERIES_STEPS(M)}", &series_steps(many, at))
+                .replace("{MEMBERS(M)}", &members(many))
+                .replace("{SERIES_STEPS(O)}", &series_steps(one, at))
+                .replace("{MEMBERS(O)}", &members(one));
+            let verdict = format!(
+                "WITH {} AS grid_start, 120000 AS grid_step, 1 AS grid_n\n\
+                 SELECT e1, sig, o[2].3 AS sample, o[1].3 AS duplicate\n\
+                 FROM (\n  SELECT sig, (length(one) >= 2 AND any_many = 1) AS e1, arraySort(x -> x.1, one) AS o\n  FROM (\n{relation}\n  )\n  WHERE bad\n)\n\
+                 ORDER BY e1 DESC, o[2].1\nLIMIT 1",
+                T11_START + 5 * 120_000
+            );
+            assert_eq!(
+                match_verdict_fetch(
+                    many,
+                    one,
+                    at,
+                    JoinOp::of(*bin).expect("a pushed operator"),
+                    spec
+                ),
+                verdict,
+                "U-P2-1 {key}"
             );
         }
     }

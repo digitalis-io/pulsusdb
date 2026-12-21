@@ -64,6 +64,12 @@ pub enum Mode {
         reply: Reply,
         otherwise: Reply,
     },
+    /// The reply of the first `(needle, reply)` whose needle the query
+    /// text contains; `otherwise` to every other (issue #989 step P2).
+    Needles {
+        routes: Vec<(&'static str, Reply)>,
+        otherwise: Reply,
+    },
 }
 
 /// One request other than `SELECT 1`, as it arrived (issue #914): its
@@ -459,6 +465,10 @@ fn serve_connection(mut sock: TcpStream, shared: &Shared) {
                     otherwise.clone()
                 }
             }
+            Mode::Needles { routes, otherwise } => routes
+                .iter()
+                .find(|(needle, _)| query.contains(needle))
+                .map_or_else(|| otherwise.clone(), |(_, reply)| reply.clone()),
         };
         let sent = match reply {
             Reply::Code(n) => write_code(&mut sock, shared, n),
