@@ -72,7 +72,10 @@
 //! # The listed run statement's group key never enters SQL
 //!
 //! (The shape-A statement, [`range_aggregate_fetch`], computes its group
-//! key in the statement instead: issue #579 part 3.)
+//! key in the statement instead: issue #579 part 3. So does a read whose
+//! members statement R reads, the label index or a lookup,
+//! [`grouped_fetch_by_mem`]: it computes its keys and group IDs inside the
+//! statement, issue #989 step P4a2.)
 //!
 //! `gid` is assigned in our process by
 //! [`pulsus_promql::group_key_of`] over the label sets the resolver
@@ -176,7 +179,7 @@ pub fn grouped_fetch(
 }
 
 /// Addendum 2 (F3): a one-point grid whose window is exactly the lookback.
-fn is_instant(grid: Grid, lower_excl_ms: i64, upper_incl_ms: i64) -> bool {
+pub(in crate::metrics) fn is_instant(grid: Grid, lower_excl_ms: i64, upper_incl_ms: i64) -> bool {
     grid.points == 1
         && lower_excl_ms == grid.start_ms - grid.lookback_ms
         && upper_incl_ms == grid.start_ms
@@ -327,14 +330,14 @@ fn run_body(
     lower_excl_ms: i64,
     upper_incl_ms: i64,
     op: GroupedOp,
-    cap: Option<u64>,
+    guard: Option<&dyn std::fmt::Display>,
     instant: bool,
     form: RunForm,
 ) -> (String, &'static str) {
-    // Addendum 4, `grouped_fetch_by_mem` only (`cap` given): the cap guard
-    // inside the `IN` set.
-    let in_set = match cap {
-        Some(cap) => format!("if(series_n <= {cap}, fps, CAST([], 'Array(UInt128)'))"),
+    // Addendum 4 and P4a2, `grouped_fetch_by_mem` only: the cap guard and,
+    // on a range grid, the run-form gate inside the `IN` set.
+    let in_set = match guard {
+        Some(guard) => format!("if({guard}, fps, CAST([], 'Array(UInt128)'))"),
         None => "fps".to_string(),
     };
     // The four templates differ in exactly these four fragments. Every
@@ -554,24 +557,24 @@ pub fn grouped_fetch_by_mem(
     lower_excl_ms: i64,
     upper_incl_ms: i64,
     op: GroupedOp,
-    cap: u64,
+    cap: Option<u64>,
 ) -> String {
     use super::routed::HIST_TUPLE_L;
     let id_only = grouping.is_none() && matches!(op, GroupedOp::Count | GroupedOp::Group);
     let members = if id_only {
+        let limit = LimitLine(cap);
         format!(
             "  (SELECT tuple(groupArray(fingerprint)) FROM (\n\
              \x20   SELECT DISTINCT fingerprint FROM (\n\
              {ids_sql}\n\
              \x20   )\n\
-             \x20   LIMIT {}\n\
+             {limit}\
              \x20 )) AS ids,\n\
              \x20 ids.1 AS fps,\n\
              \x20 arrayMap(x -> toUInt32(0), fps) AS gids,\n\
              \x20 [CAST([], 'Array(Tuple(String, String))')] AS keys,\n\
              \x20 length(fps) AS series_n,\n\
-             \x20 if(series_n > 0, 1, 0) AS groups_n",
-            cap.saturating_add(1)
+             \x20 if(series_n > 0, 1, 0) AS groups_n"
         )
     } else {
         let key = match grouping {
@@ -596,6 +599,14 @@ pub fn grouped_fetch_by_mem(
              \x20 length(keys) AS groups_n"
         )
     };
+    let instant = is_instant(grid, lower_excl_ms, upper_incl_ms);
+    // P4a2: on a range grid nothing is read when every group has one
+    // member; the sentinel then also returns the members' IDs, in gid order.
+    let guard = MemGuard {
+        cap,
+        gated: !instant,
+    };
+    let guard_text = (cap.is_some() || guard.gated).then_some(&guard as &dyn std::fmt::Display);
     let (body, flags) = run_body(
         tenant,
         samples_table,
@@ -603,8 +614,8 @@ pub fn grouped_fetch_by_mem(
         lower_excl_ms,
         upper_incl_ms,
         op,
-        Some(cap),
-        is_instant(grid, lower_excl_ms, upper_incl_ms),
+        guard_text,
+        instant,
         RunForm::PerPoint,
     );
     let Grid {
@@ -625,8 +636,97 @@ pub fn grouped_fetch_by_mem(
          )\n\
          UNION ALL\n\
          (SELECT toUInt8(6), toUInt128(0), toInt64(series_n), toFloat64(groups_n), \
-         [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], 0, toJSONString(keys)), '{HIST_TUPLE_L}')])"
+         {open}[CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], 0, toJSONString(keys)), \
+         '{HIST_TUPLE_L}')]{ids})",
+        open = if guard.gated { "arrayConcat(" } else { "" },
+        ids = MemberIds { on: guard.gated },
     )
+}
+
+/// The `LIMIT` line of an ID-only member list: the cap plus one, none
+/// without a cap.
+struct LimitLine(Option<u64>);
+
+impl std::fmt::Display for LimitLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(cap) => writeln!(f, "\x20   LIMIT {}", cap.saturating_add(1)),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Addendum 4 and P4a2: the guard inside a by-mem statement's `IN` set:
+/// on a range grid the run-form gate, and the cap when there is one.
+struct MemGuard {
+    cap: Option<u64>,
+    gated: bool,
+}
+
+impl std::fmt::Display for MemGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut and = "";
+        if self.gated {
+            f.write_str(&sql_condition(RunForm::PerPoint))?;
+            and = " AND ";
+        }
+        match self.cap {
+            Some(cap) => write!(f, "{and}series_n <= {cap}"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// P4a2: on a range grid, the sentinel's second `h` element: the members'
+/// IDs in gid order, under the one-member-a-group condition; nothing on an
+/// instant grid.
+struct MemberIds {
+    on: bool,
+}
+
+impl std::fmt::Display for MemberIds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use super::routed::HIST_TUPLE_L;
+        if !self.on {
+            return Ok(());
+        }
+        write!(
+            f,
+            ", if({}, \
+             [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], 0, \
+             toJSONString(arrayMap(x -> toString(x), fps))), '{HIST_TUPLE_L}')], \
+             CAST([], 'Array({HIST_TUPLE_L})')))",
+            sql_condition(RunForm::PerSeries)
+        )
+    }
+}
+
+/// P4a2: a statement column a run form is judged over.
+struct SqlCount(&'static str);
+
+impl super::super::grouped::MemberCounts for SqlCount {
+    type B = String;
+    fn positive(&self) -> String {
+        format!("{} > 0", self.0)
+    }
+    fn equals(&self, other: &Self) -> String {
+        format!("{} = {}", self.0, other.0)
+    }
+    fn and(a: String, b: String) -> String {
+        format!("({a} AND {b})")
+    }
+}
+
+/// P4a2: the statement text of "the node's run form is `form`", over the
+/// sentinel's `series_n` and `groups_n`: [`RunForm::of`]'s rule, written
+/// by its one definition.
+pub fn sql_condition(form: RunForm) -> String {
+    let one =
+        super::super::grouped::every_group_one_member(SqlCount("series_n"), SqlCount("groups_n"));
+    match form {
+        RunForm::PerSeries => one,
+        RunForm::PerPoint => format!("NOT {one}"),
+    }
 }
 
 /// Issue #904 part 6: [`range_aggregate_fetch`] over a selector with no
@@ -4450,7 +4550,9 @@ mod tests {
     /// The name-less statements of [`P4R_OPS`], each under no grouping,
     /// `by (i)` and `by (__name__, i)` (the name in the key), on an instant
     /// grid and on P4r's range grid, one block each, headed `-- <op>
-    /// <grouping> <grid>`: what `p4r_by_mem.txt` holds (T-P4a-5).
+    /// <grouping> <grid>`, once with the cap 100 and once with no cap
+    /// (P4a2's lookup, headed `… nocap`): what `p4r_by_mem.txt` holds
+    /// (T-P4a-5, T-P4a2-4).
     fn p4r_by_mem_text() -> String {
         let (range, lo, hi) = p4r_range();
         let instant = Grid {
@@ -4482,7 +4584,10 @@ mod tests {
         let mut out = String::new();
         for op in P4R_OPS {
             for (gname, grouping, name_in_key) in groupings {
-                for (grid_name, grid, lo, hi) in grids {
+                for ((grid_name, grid, lo, hi), (cap, cap_name)) in grids
+                    .into_iter()
+                    .flat_map(|g| [(g, (Some(100), "")), (g, (None, " nocap"))])
+                {
                     let sql = grouped_fetch_by_mem(
                         &Tenant::from_header(None, false).expect("the empty tenant"),
                         "metric_samples",
@@ -4495,9 +4600,9 @@ mod tests {
                         lo,
                         hi,
                         op,
-                        100,
+                        cap,
                     );
-                    out.push_str(&format!("-- {op:?} {gname} {grid_name}\n{sql}\n"));
+                    out.push_str(&format!("-- {op:?} {gname} {grid_name}{cap_name}\n{sql}\n"));
                 }
             }
         }
@@ -4514,17 +4619,42 @@ mod tests {
         }
         let want = include_str!("../../../tests/golden/promql_compiler/p4r_by_mem.txt");
         assert_eq!(got, want, "T-P4a-5: the name-less texts");
-        let blocks: Vec<&str> = got.split("-- ").skip(1).collect();
-        assert_eq!(blocks.len(), 24);
+        let blocks: Vec<&str> = got.split("\n-- ").collect();
+        assert_eq!(blocks.len(), 48);
+        let one = "(series_n > 0 AND series_n = groups_n)";
         for b in blocks {
             for gone in ["series_n < 2 * groups_n", "'raw'", "gi = grid_n"] {
                 assert!(!b.contains(gone), "{gone}: {b}");
             }
+            let head = b.lines().next().unwrap_or("");
+            let range = head.contains(" range");
+            // P4a2: the gate on a range grid only; the cap where given.
+            let set = match (range, head.ends_with(" nocap")) {
+                (false, false) => Some("series_n <= 100".to_string()),
+                (false, true) => None,
+                (true, false) => Some(format!("NOT {one} AND series_n <= 100")),
+                (true, true) => Some(format!("NOT {one}")),
+            };
+            let in_set =
+                |g: &str| format!("fingerprint IN if({g}, fps, CAST([], 'Array(UInt128)'))");
+            match &set {
+                Some(g) => assert_eq!(b.matches(&in_set(g)).count(), 2, "the guard: {b}"),
+                None => {
+                    assert_eq!(b.matches("fingerprint IN fps").count(), 2, "no guard: {b}");
+                    assert!(!b.contains("LIMIT"), "no cap: {b}");
+                }
+            }
             assert_eq!(
-                b.matches("fingerprint IN if(series_n <= 100, fps, CAST([], 'Array(UInt128)'))")
+                b.matches("toJSONString(arrayMap(x -> toString(x), fps))")
                     .count(),
-                2,
-                "the cap guard: {b}"
+                usize::from(range),
+                "the IDs element: {b}"
+            );
+            // The two sample reads' gates and the IDs element.
+            assert_eq!(
+                b.matches(one).count(),
+                3 * usize::from(range),
+                "the rule: {b}"
             );
         }
     }
@@ -4561,7 +4691,8 @@ mod tests {
             without: false,
             labels: labels.iter().map(|l| l.to_string()).collect(),
         };
-        let guard = "series_n <= 100";
+        // P4a2: on a range grid the run-form gate, then the cap.
+        let guard = "NOT (series_n > 0 AND series_n = groups_n) AND series_n <= 100";
         for (name, other) in [("tnt-q", "tnt-r"), ("tnt-r", "tnt-q")] {
             let tenant = tenant_named(name);
             let own = format!("org_id = '{name}'");
@@ -4582,7 +4713,7 @@ mod tests {
                         lo,
                         hi,
                         op,
-                        100,
+                        Some(100),
                     )
                 };
                 // Today's run body, with the cap guard on both reads.
@@ -4633,7 +4764,7 @@ FROM (
 {body}
 )
 UNION ALL
-(SELECT toUInt8(6), toUInt128(0), toInt64(series_n), toFloat64(groups_n), [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], 0, toJSONString(keys)), '{HIST_TUPLE_L}')])"
+(SELECT toUInt8(6), toUInt128(0), toInt64(series_n), toFloat64(groups_n), arrayConcat([CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], 0, toJSONString(keys)), '{HIST_TUPLE_L}')], if((series_n > 0 AND series_n = groups_n), [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], 0, toJSONString(arrayMap(x -> toString(x), fps))), '{HIST_TUPLE_L}')], CAST([], 'Array({HIST_TUPLE_L})'))))"
                 );
                 let k1 = by(&["k1"]);
                 let counted = render(Some(&k1), false, GroupedOp::Count);
@@ -4705,7 +4836,7 @@ UNION ALL
                     }
                     assert!(
                         sql.ends_with(
-                            "0, toJSONString(keys)), '{HIST_TUPLE_L}')])"
+                            "toJSONString(arrayMap(x -> toString(x), fps))), '{HIST_TUPLE_L}')], CAST([], 'Array({HIST_TUPLE_L})'))))"
                                 .replace("{HIST_TUPLE_L}", HIST_TUPLE_L)
                                 .as_str()
                         ),
@@ -4748,7 +4879,7 @@ UNION ALL
                     lo,
                     hi,
                     GroupedOp::Max,
-                    100,
+                    Some(100),
                 ),
                 grouped_fetch(
                     &tenant,

@@ -22,7 +22,8 @@
 //!   `-- the phase-1 loop, for each selector a pushed node owns
 //!         resolution = resolver.resolve_labelled(...)   <- the ONE resolve
 //!         shape::choose (shape B): the naming's list, after any split
-//!           lookup, is the members; no list -> ResolutionNotFingerprints
+//!           lookup, is the members; a lookup -> the lookup inside the
+//!           statement (P4a2)
 //!         grouped::decide (shape B): gids from the members
 //!         grouped::decide_range (shape A)
 //!           any resolution -> the node's statements read the selector's
@@ -100,11 +101,39 @@ impl RunForm {
     /// The one decision of a run statement's form: `PerSeries` when every
     /// one of `groups` holds exactly one of `members`.
     pub fn of(members: usize, groups: usize) -> Self {
-        if members > 0 && members == groups {
+        if every_group_one_member(members, groups) {
             RunForm::PerSeries
         } else {
             RunForm::PerPoint
         }
+    }
+}
+
+/// P4a2: a count a run form is judged over: a number here, a statement's
+/// column in `render::grouped`. `B` is what a comparison of two counts is.
+pub trait MemberCounts {
+    type B;
+    fn positive(&self) -> Self::B;
+    fn equals(&self, other: &Self) -> Self::B;
+    fn and(a: Self::B, b: Self::B) -> Self::B;
+}
+
+/// P4a2: the one definition of "every group has exactly one member, and
+/// there is one", over numbers or statement columns.
+pub fn every_group_one_member<C: MemberCounts>(members: C, groups: C) -> C::B {
+    C::and(members.positive(), members.equals(&groups))
+}
+
+impl MemberCounts for usize {
+    type B = bool;
+    fn positive(&self) -> bool {
+        *self > 0
+    }
+    fn equals(&self, other: &Self) -> bool {
+        self == other
+    }
+    fn and(a: bool, b: bool) -> bool {
+        a && b
     }
 }
 
@@ -156,9 +185,6 @@ impl GroupedOp {
 /// after naming the line that returns it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeclineReason {
-    /// The resolver answered `SqlFallback` — a degraded or cold cache, so
-    /// there is no fingerprint list to assign group ids over.
-    ResolutionNotFingerprints,
     /// The node's one run statement would pass the query text cap; the
     /// selector takes the sample fetch. Set by `stage_instant_push`, not
     /// by `decide`.
@@ -789,9 +815,10 @@ fn verdict_of(
 }
 
 /// D4: `by (__name__)`, whose output name the statement's group key does
-/// not carry.
-fn by_name(grouping: Option<&Grouping>) -> bool {
-    grouping.is_some_and(|g| !g.without && g.labels.iter().any(|l| l == "__name__"))
+/// not carry; P4a2: the one test of whether a statement-R-fed node keeps
+/// the name in its key.
+pub(super) fn by_name(grouping: Option<&Grouping>) -> bool {
+    grouping.is_some_and(Grouping::keeps_name)
 }
 
 /// A selector's arm; one the caller did not decide is `Raw`.
@@ -841,23 +868,16 @@ pub struct Member {
     pub labels: pulsus_model::LabelSet,
 }
 
-/// Issue #579 part 2: a concrete-name selector's members. A `SqlFallback`
-/// resolution has no fingerprint list to assign groups over.
-pub fn members_of(
-    listed: Option<&[(Fingerprint, LabelSet)]>,
-    metric_name: &str,
-) -> Result<Vec<Member>, DeclineReason> {
-    let Some(pairs) = listed else {
-        return Err(DeclineReason::ResolutionNotFingerprints);
-    };
-    Ok(pairs
+/// Issue #579 part 2: a listed concrete-name selector's members.
+pub fn members_of(pairs: &[(Fingerprint, LabelSet)], metric_name: &str) -> Vec<Member> {
+    pairs
         .iter()
         .map(|(fp, labels)| Member {
             fingerprint: *fp,
             metric_name: metric_name.to_string(),
             labels: labels.clone(),
         })
-        .collect())
+        .collect()
 }
 
 /// Issue #579 part 2: a multi-name selector's members, from the name-keyed
@@ -925,8 +945,27 @@ pub fn is_series_sentinel(gid: &[(String, String)]) -> bool {
 pub fn push_from_mem(
     shape: &GroupedShape,
     keys_json: &str,
+    ids_json: Option<&str>,
     runs: Vec<(u32, u32, u32, f64, u8)>,
 ) -> Result<(GroupedPush, Vec<Run>), PromqlError> {
+    // P4a2: the members' IDs in gid order, one a group: gid `i` is ID `i`.
+    let fingerprints: Vec<Fingerprint> = match ids_json {
+        None => Vec::new(),
+        Some(text) => serde_json::from_str::<Vec<String>>(text)
+            .map_err(|e| PromqlError::Unsupported {
+                construct: format!("a pushed node's member IDs: {e}"),
+            })?
+            .iter()
+            .map(|id| {
+                id.parse::<u128>().map(Fingerprint::from_raw).map_err(|e| {
+                    PromqlError::Unsupported {
+                        construct: format!("a pushed node's member ID: {e}"),
+                    }
+                })
+            })
+            .collect::<Result<_, _>>()?,
+    };
+    let gids = (0..u32::try_from(fingerprints.len()).unwrap_or(u32::MAX)).collect();
     let keys: Vec<Vec<(String, String)>> =
         serde_json::from_str(keys_json).map_err(|e| PromqlError::Unsupported {
             construct: format!("a pushed node's group keys: {e}"),
@@ -966,8 +1005,8 @@ pub fn push_from_mem(
             op: shape.op,
             selector: shape.selector,
             metric_name: shape.metric_name.clone(),
-            fingerprints: Vec::new(),
-            gids: Vec::new(),
+            fingerprints,
+            gids,
             groups,
             grid: shape.grid,
             expr_pos: shape.expr_pos,
@@ -1783,15 +1822,12 @@ mod tests {
     /// The members of one concrete name, `m`, as `members_of` builds them.
     fn resolution(pairs: &[(u128, &[(&str, &str)])]) -> Vec<Member> {
         members_of(
-            Some(
-                &pairs
-                    .iter()
-                    .map(|(fp, l)| (Fingerprint::from_raw(*fp), ls(l)))
-                    .collect::<Vec<_>>(),
-            ),
+            &pairs
+                .iter()
+                .map(|(fp, l)| (Fingerprint::from_raw(*fp), ls(l)))
+                .collect::<Vec<_>>(),
             "m",
         )
-        .expect("a fingerprint list")
     }
 
     fn shape_for(q: &str) -> GroupedShape {
@@ -1865,13 +1901,33 @@ mod tests {
         grid_of(&range_params()).expect("grid")
     }
 
+    /// **T-P4a2-11**: the one-member-a-group rule has one text. No product
+    /// file of `metrics/` writes it outside `every_group_one_member` and
+    /// its two `MemberCounts` implementations, which spell it only through
+    /// `positive`, `equals` and `and`.
     #[test]
-    fn a_sql_fallback_resolution_declines() {
-        let s = shape_for("max by (status) (m)");
-        assert_eq!(
-            members_of(None, "m").map(|members| decide(&s, &members, s.grid)),
-            Err(DeclineReason::ResolutionNotFingerprints)
-        );
+    fn t_p4a2_11_one_member_a_group_is_written_once() {
+        use super::super::series::tests::metrics_product;
+        let mut hits = Vec::new();
+        for (name, lines) in metrics_product() {
+            for (i, l) in lines.iter().enumerate() {
+                let t = l.trim();
+                if t.starts_with("//") {
+                    continue;
+                }
+                for token in [
+                    "series_n = groups_n",
+                    "series_n > 0 AND",
+                    "members == groups",
+                    "members > 0 &&",
+                ] {
+                    if t.contains(token) {
+                        hits.push(format!("{name}:{}: {t}", i + 1));
+                    }
+                }
+            }
+        }
+        assert!(hits.is_empty(), "T-P4a2-11:\n{}", hits.join("\n"));
     }
 
     /// T-P4a-4: no threshold. Three series in two groups, once below the
@@ -3624,6 +3680,7 @@ mod tests {
         let (push, runs) = push_from_mem(
             &shape,
             r#"[[["__name__","a"],["k1","x"]],[["k1","y"]]]"#,
+            None,
             vec![(0, 0, 2, 3.0, 0), (1, 1, 1, 1.0, 0)],
         )
         .expect("keys");

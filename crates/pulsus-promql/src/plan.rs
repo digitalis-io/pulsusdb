@@ -507,6 +507,15 @@ pub struct Grouping {
     pub labels: Vec<String>,
 }
 
+impl Grouping {
+    /// `by (…)` naming `__name__`: the group key then carries the metric
+    /// name. The one test of it, for the evaluator's key and the pushed
+    /// reads' (issue #989 step P4a2).
+    pub fn keeps_name(&self) -> bool {
+        !self.without && self.labels.iter().any(|l| l == "__name__")
+    }
+}
+
 /// Binary arithmetic/comparison operators. `Atan2` (issue #70, M6-07) is
 /// arithmetic-class — upstream `changesMetricSchema` (`promql/engine.go`
 /// v3.13 @ 40af9c2) lists `ATAN2` alongside the six arithmetic operators,

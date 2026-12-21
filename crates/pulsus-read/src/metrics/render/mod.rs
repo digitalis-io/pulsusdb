@@ -503,6 +503,27 @@ pub(in crate::metrics) fn grouped(
     )
 }
 
+/// P4a2: what an explain-only run cannot settle about a pending push.
+pub(in crate::metrics) enum Continuation {
+    /// A node whose selectors are read again if its rows decline it.
+    Rereads(usize),
+    /// A node whose second statement follows if its rows show one series
+    /// a group.
+    Follows(usize),
+}
+
+/// P4a2: the `undetermined` entry of a pending push.
+pub(in crate::metrics) fn continuation_entry(c: Continuation) -> String {
+    match c {
+        Continuation::Rereads(p) => {
+            format!("node {p}: its selectors are read again if this statement's rows decline it")
+        }
+        Continuation::Follows(p) => format!(
+            "node {p}: a second statement follows if this statement's rows show one series a group"
+        ),
+    }
+}
+
 /// A grouped instant push reading statement R.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::metrics) fn grouped_by_mem(
@@ -517,7 +538,7 @@ pub(in crate::metrics) fn grouped_by_mem(
     lower_excl_ms: i64,
     upper_incl_ms: i64,
     op: GroupedOp,
-    cap: u64,
+    cap: Option<u64>,
 ) -> Statement {
     let sql = grouped::grouped_fetch_by_mem(
         cq.tenant(),
@@ -1047,7 +1068,7 @@ mod tests {
                 1,
                 2,
                 GroupedOp::Max,
-                9,
+                Some(9),
             ),
             (Series, Some(ChargeRule::MemRuns), one(Tuple), Rows),
             grouped::grouped_fetch_by_mem(
@@ -1062,7 +1083,7 @@ mod tests {
                 1,
                 2,
                 GroupedOp::Max,
-                9,
+                Some(9),
             ),
         );
         row(
@@ -1981,7 +2002,7 @@ mod tests {
                                     lo,
                                     hi,
                                     op,
-                                    50_000,
+                                    Some(50_000),
                                 ),
                             );
                         }
@@ -3206,7 +3227,6 @@ mod tests {
             ("dispatch.rs", "re2_reject_detail"),
             ("dispatch.rs", "regex_rejection_detail"),
             ("exec.rs", "selector_entry"),
-            ("exec.rs", "node_entry"),
             ("exec.rs", "render_node"),
             ("exec.rs", "routed_tables"),
             ("exec.rs", "lattice_note"),
