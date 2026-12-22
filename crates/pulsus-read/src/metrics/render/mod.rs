@@ -570,9 +570,10 @@ pub(in crate::metrics) struct Then(u8);
 
 impl Then {
     pub(in crate::metrics) const NONE: Then = Then(0);
-    /// A grouped instant over a level (P4b): F6 on its count, read again raw.
-    pub(in crate::metrics) const LEVEL_INSTANT: Then =
-        Then::of(&[Continuation::Histograms, Continuation::Reread]);
+    /// A grouped instant over a level (P4b): read again raw (pushed again
+    /// raw, issue #989 step P9). Its count's histograms never decline it:
+    /// shape B reads raw histograms itself, as a raw instant push does.
+    pub(in crate::metrics) const LEVEL_INSTANT: Then = Then::of(&[Continuation::Reread]);
     /// A routed read: read again raw.
     pub(in crate::metrics) const ROUTED: Then = Then::of(&[Continuation::Reread]);
     /// A statement-R-fed instant whose listed read may follow (P4a2).
