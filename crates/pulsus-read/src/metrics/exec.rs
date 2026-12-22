@@ -2874,6 +2874,12 @@ impl MetricsEngine {
             &push,
             lower_excl,
             upper_incl,
+            super::render::grouped::RunShape::of(
+                push.grid,
+                lower_excl,
+                upper_incl,
+                push.run_form(),
+            ),
         );
         if let Some(sql) = &sql
             && !self.limits().fits_text(sql.sql())
@@ -4646,9 +4652,12 @@ impl MetricsEngine {
         let stmts: Vec<Option<Statement>> = pushed
             .iter()
             .map(|r| match r {
+                // Step 9a: the form `mem_result` established, rendered as
+                // it is: the follow-up makes no decision of its own.
                 Ok(PushResult::Follow {
                     push,
                     window: (lo, hi),
+                    shape,
                     ..
                 }) => grouped_statement(
                     cq,
@@ -4657,6 +4666,7 @@ impl MetricsEngine {
                     push,
                     *lo,
                     *hi,
+                    *shape,
                 ),
                 _ => None,
             })
@@ -6739,6 +6749,10 @@ enum PushResult<'c> {
         self_pos: usize,
         push: super::grouped::GroupedPush,
         window: (i64, i64),
+        /// Step 9a: the follow-up's form, established by `mem_result`
+        /// from the first statement's counts (a range grid of one member a
+        /// group).
+        shape: super::render::grouped::RunShape,
         then: Then,
     },
     Range {
@@ -6783,11 +6797,13 @@ impl PushResult<'_> {
                 self_pos,
                 push,
                 window,
+                shape,
                 then,
             } => PushResult::Follow {
                 self_pos,
                 push,
                 window,
+                shape,
                 then,
             },
             PushResult::Range {
@@ -7637,6 +7653,7 @@ fn mem_result(
                 self_pos,
                 push,
                 window,
+                shape: super::render::grouped::RunShape::range(form),
                 then,
             })
         }
@@ -7904,6 +7921,7 @@ fn grouped_statement(
     push: &super::grouped::GroupedPush,
     lower_excl_ms: i64,
     upper_incl_ms: i64,
+    shape: super::render::grouped::RunShape,
 ) -> Option<Statement> {
     if push.fingerprints.is_empty() {
         return None;
@@ -7918,7 +7936,7 @@ fn grouped_statement(
         lower_excl_ms,
         upper_incl_ms,
         push.op,
-        push.run_form(),
+        shape,
     ))
 }
 
@@ -9279,12 +9297,14 @@ mod tests {
 
     /// **U9a-5**: `PushResult::kept`, the conversion of a kept range node,
     /// instant or follow-up for evaluation, keeps every field of each
-    /// variant and drops a range node's join.
+    /// variant, compared one by one, and drops a range node's present join.
     #[test]
     fn u9a_5_a_kept_result_keeps_its_fields() {
         use super::super::grouped::{
-            Grid, GroupedOp, GroupedPush, PushedRangeFn, RangeAggOp, RangePush, RangeRows, Run,
+            Arm, Grid, GroupedOp, GroupedPush, JoinOp, JoinShape, JoinSide, MatchSpec,
+            PushedRangeFn, RangeAggOp, RangePush, RangeRows, Run,
         };
+        use super::super::render::grouped::RunShape;
         let grid = Grid {
             start_ms: 0,
             step_ms: 60_000,
@@ -9309,7 +9329,13 @@ mod tests {
             agg: 7.0,
             flags: None,
         };
-        match (PushResult::Instant {
+        let PushResult::Instant {
+            self_pos,
+            push,
+            runs,
+            level,
+            then,
+        } = (PushResult::Instant {
             self_pos: 3,
             push: grouped.clone(),
             runs: vec![run],
@@ -9317,32 +9343,43 @@ mod tests {
             then: Then::FOLLOW,
         })
         .kept()
-        {
-            PushResult::Instant {
-                self_pos: 3,
-                runs,
-                level: None,
-                then: Then::FOLLOW,
-                ..
-            } if runs.len() == 1 && runs[0].agg.to_bits() == 7.0f64.to_bits() => {}
-            _ => panic!("U9a-5: an instant kept as it was"),
-        }
-        match (PushResult::Follow {
+        else {
+            panic!("U9a-5: an instant stays an instant");
+        };
+        assert_eq!(
+            (self_pos, &push, level.is_none(), then),
+            (3, &grouped, true, Then::FOLLOW),
+            "U9a-5: an instant's fields"
+        );
+        assert_eq!(
+            runs.iter()
+                .map(|r| (r.gid, r.gi_start, r.gi_end, r.agg.to_bits(), r.flags))
+                .collect::<Vec<_>>(),
+            [(0, 0, 2, 7.0f64.to_bits(), None)],
+            "U9a-5: an instant's runs"
+        );
+        let PushResult::Follow {
+            self_pos,
+            push,
+            window,
+            shape,
+            then,
+        } = (PushResult::Follow {
             self_pos: 4,
-            push: grouped,
+            push: grouped.clone(),
             window: (1, 2),
+            shape: RunShape::PerSeries,
             then: Then::FOLLOW,
         })
         .kept()
-        {
-            PushResult::Follow {
-                self_pos: 4,
-                window: (1, 2),
-                then: Then::FOLLOW,
-                ..
-            } => {}
-            _ => panic!("U9a-5: a follow-up kept as it was"),
-        }
+        else {
+            panic!("U9a-5: a follow-up stays a follow-up");
+        };
+        assert_eq!(
+            (self_pos, &push, window, shape, then),
+            (4, &grouped, (1, 2), RunShape::PerSeries, Then::FOLLOW),
+            "U9a-5: a follow-up's fields"
+        );
         let range = RangePush {
             op: RangeAggOp::Sum,
             func: PushedRangeFn::Rate,
@@ -9352,29 +9389,84 @@ mod tests {
             grid,
             range_ms: 300_000,
         };
-        match (PushResult::Range {
+        let side = |selector: usize, name: &str| JoinSide {
+            func: PushedRangeFn::Rate,
+            selector,
+            metric_name: name.to_string(),
+            range_ms: 300_000,
+            scale: None,
+            arm: Arm::Raw,
+        };
+        let spec = MatchSpec {
+            on: true,
+            labels: vec!["job".to_string()],
+            group: pulsus_promql::Group::OneToOne,
+        };
+        let shape = JoinShape {
+            op: RangeAggOp::Sum,
+            grouping: None,
+            bin: JoinOp::of(pulsus_promql::BinOp::Div).expect("a pushed operator"),
+            bool_modifier: false,
+            lhs: side(0, "a"),
+            rhs: side(1, "b"),
+            grid,
+            matching: Some(spec.clone()),
+        };
+        let rows = RangeRows::default();
+        let rows_text = format!("{rows:?}");
+        let PushResult::Range {
+            self_pos,
+            push,
+            rows,
+            fallbacks,
+            drop_name,
+            then,
+            join,
+            again,
+            built,
+        } = (PushResult::Range {
             self_pos: 5,
-            push: range,
-            rows: RangeRows::default(),
+            push: range.clone(),
+            rows,
             fallbacks: Vec::new(),
             drop_name: true,
             then: Then::for_node(true),
-            join: None,
+            join: Some(MatchJoin {
+                shape: &shape,
+                spec: &spec,
+            }),
             again: Vec::new(),
             built: Some(11),
         })
         .kept()
-        {
-            PushResult::Range {
-                self_pos: 5,
-                drop_name: true,
-                join: None,
-                built: Some(11),
+        else {
+            panic!("U9a-5: a range node stays a range node");
+        };
+        assert_eq!(
+            (
+                self_pos,
+                &push,
+                format!("{rows:?}"),
+                fallbacks.len(),
+                drop_name,
                 then,
-                ..
-            } if then == Then::for_node(true) => {}
-            _ => panic!("U9a-5: a range node kept with its fields, its join dropped"),
-        }
+                join.is_none(),
+                again.len(),
+                built
+            ),
+            (
+                5,
+                &range,
+                rows_text,
+                0,
+                true,
+                Then::for_node(true),
+                true,
+                0,
+                Some(11)
+            ),
+            "U9a-5: a range node's fields, its present join dropped"
+        );
     }
 
     /// **T-P4a2-13**: each follow-up's runs go to the node they were sent
@@ -9412,6 +9504,7 @@ mod tests {
                 self_pos: p,
                 push: push(n),
                 window: (0, 120_000),
+                shape: super::super::render::grouped::RunShape::PerSeries,
                 then: Then::FOLLOW,
             })
         };
@@ -9492,6 +9585,12 @@ mod tests {
             &push,
             -300_000,
             540_000,
+            super::super::render::grouped::RunShape::of(
+                push.grid,
+                -300_000,
+                540_000,
+                push.run_form(),
+            ),
         )
         .expect("four members send a statement");
         let sql = stmt.sql();
@@ -9538,6 +9637,12 @@ mod tests {
             &push,
             -300_000,
             540_000,
+            super::super::render::grouped::RunShape::of(
+                push.grid,
+                -300_000,
+                540_000,
+                push.run_form(),
+            ),
         )
         .expect("1,001 members send a statement");
         let sql = sql.sql();
@@ -9561,6 +9666,12 @@ mod tests {
                 &push,
                 -300_000,
                 540_000,
+                super::super::render::grouped::RunShape::of(
+                    push.grid,
+                    -300_000,
+                    540_000,
+                    push.run_form()
+                ),
             ),
             None,
             "an empty resolution sends nothing"
@@ -13070,6 +13181,12 @@ mod verdict_tests {
             &rest[..rest.find(end).expect("its end")]
         };
         for (fact, home, times, here) in [
+            // Step 9a r2 (code review r1): the follow-up's form, decided
+            // once where its rows are read and rendered as it is; the
+            // instant push's own, by its stager.
+            ("RunShape::range(", "\nfn mem_result(", Some(1), 1),
+            ("*shape", "    async fn follow_listed<", None, 1),
+            ("RunShape::of(", "    fn stage_instant_push(", Some(1), 1),
             ("rows.hist_n()", "    fn counted(", Some(1), 1),
             ("level.hist_n > 0", "    fn counted(", Some(1), 1),
             ("rows.histograms()", "    fn counted(", Some(1), 1),
@@ -13236,6 +13353,17 @@ mod verdict_tests {
             !by_mem.contains("is_instant("),
             "U9a-2: the renderer takes the decision"
         );
+        let follow = fn_text("    async fn follow_listed<");
+        let fetch = &grouped[grouped
+            .find("pub fn grouped_fetch(\n")
+            .expect("the renderer")..];
+        let fetch = &fetch[..fetch.find("\n}\n").expect("its end")];
+        for decision in ["is_instant(", "RunShape::of(", "RunForm::of(", "run_form("] {
+            assert!(
+                !follow.contains(decision) && !fetch.contains(decision),
+                "U9a-2: the follow-up's form decided again (`{decision}`)"
+            );
+        }
         assert_eq!(n(product, "level_sides"), 0, "U9a-2: no second record");
         assert_eq!(
             n(product, "continuation_entry("),

@@ -1273,7 +1273,12 @@ async fn pushed_rows_never_exceed_twice_the_raw_rows() {
                 case.lower_excl_ms,
                 case.upper_incl_ms,
                 op,
-                RunForm::of(gids.len(), keys.len()),
+                grouped::RunShape::of(
+                    case.grid,
+                    case.lower_excl_ms,
+                    case.upper_incl_ms,
+                    RunForm::of(gids.len(), keys.len()),
+                ),
             );
             let pushed = h
                 .count(&format!("SELECT toUInt64(count()) AS n FROM (\n{sql}\n)"))
@@ -1318,7 +1323,12 @@ async fn pushed_rows_never_exceed_twice_the_raw_rows() {
             case.lower_excl_ms,
             case.upper_incl_ms,
             GroupedOp::Max,
-            RunForm::PerPoint,
+            grouped::RunShape::of(
+                case.grid,
+                case.lower_excl_ms,
+                case.upper_incl_ms,
+                RunForm::PerPoint,
+            ),
         );
         let raw_sql = sample::sample_fetch(
             &no_tenant(),
@@ -1781,7 +1791,7 @@ async fn the_budget_answers_before_a_later_statements_failure() {
         params.start_ms - DEFAULT_LOOKBACK_MS,
         params.end_ms,
         GroupedOp::Max,
-        RunForm::PerPoint,
+        grouped::RunShape::PerPoint,
     );
     let first_charge = h
         .count(&format!("SELECT toUInt64(count()) AS n FROM (\n{sql}\n)"))
@@ -1826,7 +1836,7 @@ async fn the_budget_answers_before_a_later_statements_failure() {
         params.start_ms - DEFAULT_LOOKBACK_MS,
         params.end_ms,
         GroupedOp::Max,
-        RunForm::PerPoint,
+        grouped::RunShape::PerPoint,
     );
     const ROWS: u64 = 50_000;
     for (rows, light_ok, heavy_ok) in [
@@ -2044,7 +2054,12 @@ async fn the_grouped_fps_array_types_as_uint128_and_maps_each_boundary_value() {
         1_782_907_200_000,
         1_782_907_230_000,
         GroupedOp::Max,
-        RunForm::PerPoint,
+        grouped::RunShape::of(
+            grid,
+            1_782_907_200_000,
+            1_782_907_230_000,
+            RunForm::PerPoint,
+        ),
     );
     assert!(
         statement.contains(&format!("{rendered} AS fps")),
@@ -2431,7 +2446,7 @@ async fn t_p4r_4_one_member_a_group_returns_todays_rows() {
                         lo,
                         hi,
                         op,
-                        form,
+                        grouped::RunShape::of(*g, lo, hi, form),
                     )
                 };
                 let (per_series, per_point) = (render(form), render(RunForm::PerPoint));

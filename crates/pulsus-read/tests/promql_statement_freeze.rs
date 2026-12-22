@@ -331,7 +331,12 @@ fn render() -> String {
                             lo,
                             hi,
                             shape.op,
-                            grouped::RunForm::PerPoint,
+                            render::grouped::RunShape::of(
+                                shape.grid,
+                                lo,
+                                hi,
+                                grouped::RunForm::PerPoint,
+                            ),
                         ),
                     );
                 }
@@ -508,7 +513,7 @@ fn the_grouped_statement_in_schemas_md_is_the_one_the_builder_renders() {
         1_782_906_900_000,
         1_782_910_800_000,
         grouped::GroupedOp::Max,
-        grouped::RunForm::PerPoint,
+        render::grouped::RunShape::PerPoint,
     );
     assert!(
         schemas.contains(&rendered),

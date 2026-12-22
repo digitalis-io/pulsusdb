@@ -477,7 +477,7 @@ pub(in crate::metrics) fn grouped(
     lower_excl_ms: i64,
     upper_incl_ms: i64,
     op: GroupedOp,
-    form: super::grouped::RunForm,
+    shape: grouped::RunShape,
 ) -> Statement {
     let sql = grouped::grouped_fetch(
         cq.tenant(),
@@ -489,7 +489,7 @@ pub(in crate::metrics) fn grouped(
         lower_excl_ms,
         upper_incl_ms,
         op,
-        form,
+        shape,
     );
     built(
         cq,
@@ -1158,7 +1158,7 @@ mod tests {
                 1,
                 2,
                 GroupedOp::Max,
-                crate::metrics::grouped::RunForm::PerPoint,
+                grouped::RunShape::of(grid(), 1, 2, crate::metrics::grouped::RunForm::PerPoint),
             ),
             (Samples, Some(ChargeRule::Every), one(Array), List),
             grouped::grouped_fetch(
@@ -1171,7 +1171,7 @@ mod tests {
                 1,
                 2,
                 GroupedOp::Max,
-                crate::metrics::grouped::RunForm::PerPoint,
+                grouped::RunShape::of(grid(), 1, 2, crate::metrics::grouped::RunForm::PerPoint),
             ),
         );
         row(
@@ -2130,7 +2130,12 @@ mod tests {
                             lo,
                             hi,
                             op,
-                            crate::metrics::grouped::RunForm::PerPoint,
+                            grouped::RunShape::of(
+                                grid,
+                                lo,
+                                hi,
+                                crate::metrics::grouped::RunForm::PerPoint,
+                            ),
                         ),
                     );
                     for (gn, gr) in &groupings {
