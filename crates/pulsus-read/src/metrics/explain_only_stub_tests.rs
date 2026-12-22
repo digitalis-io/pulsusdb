@@ -4672,23 +4672,26 @@ mod split_lookup {
     /// live after the loop 470,926 → 376,512; AS count 114,727 → 118,731,
     /// bytes 13,137,317 → 14,013,598, live 368,026 → 275,602 (tenant `''`;
     /// `t2` the same shift).
+    /// Issue #989 step 9a: a staged push and its result 8 bytes smaller (a
+    /// node's continuations and its match join in place of its level-side
+    /// list): A and AS bytes −72, live after the loop −32, in both tenants.
     const WHOLE_A: [WholeWant; 2] = [
         want(
             None,
             242_897,
-            30_783_772,
+            30_783_700,
             7_182_122,
             [321_062, 313_178, 7_182_122],
-            376_512,
+            376_480,
             "series=200 points=72200 digest=c650259d1e065f02",
         ),
         want(
             Some("t2"),
             242_897,
-            30_783_804,
+            30_783_732,
             7_182_122,
             [321_062, 313_178, 7_182_122],
-            376_516,
+            376_484,
             "series=200 points=72200 digest=7bdb0f8dbbab9988",
         ),
     ];
@@ -4696,19 +4699,19 @@ mod split_lookup {
         want(
             None,
             118_731,
-            14_013_598,
+            14_013_526,
             3_557_146,
             [218_162, 210_278, 3_557_146],
-            275_602,
+            275_570,
             "series=1999 points=28443 digest=b1e99c826a630e31",
         ),
         want(
             Some("t2"),
             118_731,
-            14_013_630,
+            14_013_558,
             3_557_146,
             [218_162, 210_278, 3_557_146],
-            275_606,
+            275_574,
             "series=1999 points=28443 digest=88bef2e16714bddd",
         ),
     ];
@@ -4853,6 +4856,25 @@ mod split_lookup {
             failures.push(format!("(b): {got:?}, {} sent", sent.len()));
         }
         assert!(failures.is_empty(), "T64-3:\n{}", failures.join("\n"));
+    }
+
+    /// **T9a-4** (issue #989 step 9a): T4-3 (b)'s raw join node, its own
+    /// statement given another tenant, is refused with the read phase:
+    /// nothing is sent (`Phase::Read` checks every pending push's
+    /// statements).
+    #[tokio::test]
+    async fn t9a_4_a_pushed_statement_breach_sends_nothing() {
+        let (_, b) = push_cases()
+            .into_iter()
+            .find(|(k, _)| *k == "b")
+            .expect("T4-3 (b)");
+        let (got, sent) =
+            altered_run(b, &["SELECT gid, gi, agg"], "org_id = ''", "org_id = 't9'").await;
+        assert!(
+            tenancy_breach(&got) && sent.is_empty(),
+            "T9a-4: {got:?}, {} sent",
+            sent.len()
+        );
     }
 
     /// **U7-8** (issue #989 step 7): T4-3 (a)'s raw range node, its

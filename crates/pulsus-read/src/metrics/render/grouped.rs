@@ -143,7 +143,7 @@ pub fn grouped_fetch(
     lower_excl_ms: i64,
     upper_incl_ms: i64,
     op: GroupedOp,
-    form: RunForm,
+    shape: RunShape,
 ) -> String {
     let fp_array = sample::render_fingerprint_array(fps);
     let gid_list = gids
@@ -165,8 +165,7 @@ pub fn grouped_fetch(
         upper_incl_ms,
         op,
         None,
-        is_instant(grid, lower_excl_ms, upper_incl_ms),
-        form,
+        shape,
     );
     format!(
         "WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, \
@@ -176,6 +175,38 @@ pub fn grouped_fetch(
          {body}\n\
          ORDER BY gid, gi_start"
     )
+}
+
+/// Issue #989 step 9a: a run statement's body, decided by the caller once
+/// and rendered as given: [`grouped_fetch`] makes no decision of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunShape {
+    /// F3: a one-point grid whose window is exactly the lookback.
+    Instant,
+    /// A range grid: each reading copied onto every point it covers.
+    PerPoint,
+    /// P4r: a range grid of one member a group.
+    PerSeries,
+}
+
+impl RunShape {
+    /// A statement over a range grid in `form`.
+    pub fn range(form: RunForm) -> RunShape {
+        match form {
+            RunForm::PerPoint => RunShape::PerPoint,
+            RunForm::PerSeries => RunShape::PerSeries,
+        }
+    }
+
+    /// A statement over `grid` and its window in `form`: F3 on a one-point
+    /// grid whose window is exactly the lookback, else a range statement.
+    pub fn of(grid: Grid, lower_excl_ms: i64, upper_incl_ms: i64, form: RunForm) -> RunShape {
+        if is_instant(grid, lower_excl_ms, upper_incl_ms) {
+            RunShape::Instant
+        } else {
+            RunShape::range(form)
+        }
+    }
 }
 
 /// Addendum 2 (F3): a one-point grid whose window is exactly the lookback.
@@ -329,9 +360,9 @@ fn run_body(
     upper_incl_ms: i64,
     op: GroupedOp,
     guard: Option<&dyn std::fmt::Display>,
-    instant: bool,
-    form: RunForm,
+    shape: RunShape,
 ) -> (String, &'static str) {
+    let instant = shape == RunShape::Instant;
     // Addendum 4 and P4a2, `grouped_fetch_by_mem` only: the cap guard and,
     // on a range grid, the run-form gate inside the `IN` set.
     let in_set = match guard {
@@ -383,7 +414,7 @@ fn run_body(
     );
     // P4r: a range statement of one member a group answers each group from
     // its readings.
-    if !instant && form == RunForm::PerSeries {
+    if shape == RunShape::PerSeries {
         return (per_series_body(&samples, op, upper_incl_ms), flags);
     }
     let coverage = if instant {
@@ -854,6 +885,7 @@ pub fn grouped_fetch_by_mem(
     upper_incl_ms: i64,
     op: GroupedOp,
     cap: Option<u64>,
+    instant: bool,
 ) -> String {
     use super::routed::HIST_TUPLE_L;
     let id_only = grouping.is_none() && matches!(op, GroupedOp::Count | GroupedOp::Group);
@@ -895,7 +927,6 @@ pub fn grouped_fetch_by_mem(
              \x20 length(keys) AS groups_n"
         )
     };
-    let instant = is_instant(grid, lower_excl_ms, upper_incl_ms);
     // P4a2: on a range grid nothing is read when every group has one
     // member; the sentinel then also returns the members' IDs, in gid order.
     let guard = MemGuard {
@@ -911,8 +942,11 @@ pub fn grouped_fetch_by_mem(
         upper_incl_ms,
         op,
         guard_text,
-        instant,
-        RunForm::PerPoint,
+        if instant {
+            RunShape::Instant
+        } else {
+            RunShape::PerPoint
+        },
     );
     let Grid {
         start_ms,
@@ -3462,7 +3496,12 @@ mod tests {
             1_782_906_900_000,
             1_782_910_800_000,
             op,
-            RunForm::PerPoint,
+            RunShape::of(
+                grid(),
+                1_782_906_900_000,
+                1_782_910_800_000,
+                RunForm::PerPoint,
+            ),
         )
     }
 
@@ -3516,7 +3555,7 @@ mod tests {
                 1_782_906_900_000,
                 1_782_910_800_000,
                 op,
-                form,
+                RunShape::of(grid(), 1_782_906_900_000, 1_782_910_800_000, form),
             );
             let count = alloc_meter::count();
             let peak = alloc_meter::stop();
@@ -3743,7 +3782,7 @@ mod tests {
             0,
             100,
             GroupedOp::Max,
-            RunForm::PerPoint,
+            RunShape::of(grid(), 0, 100, RunForm::PerPoint),
         );
         let b = grouped_fetch(
             &no_tenant(),
@@ -3758,7 +3797,7 @@ mod tests {
             0,
             100,
             GroupedOp::Max,
-            RunForm::PerPoint,
+            RunShape::of(grid(), 0, 100, RunForm::PerPoint),
         );
         assert_ne!(a, b);
         assert_eq!(
@@ -5061,7 +5100,7 @@ mod tests {
             lo,
             hi,
             op,
-            form,
+            RunShape::of(grid, lo, hi, form),
         )
     }
 
@@ -5199,6 +5238,7 @@ mod tests {
                         hi,
                         op,
                         cap,
+                        is_instant(grid, lo, hi),
                     );
                     out.push_str(&format!("-- {op:?} {gname} {grid_name}{cap_name}\n{sql}\n"));
                 }
@@ -5312,6 +5352,7 @@ mod tests {
                         hi,
                         op,
                         Some(100),
+                        is_instant(*grid, lo, hi),
                     )
                 };
                 // Today's run body, with the cap guard on both reads.
@@ -5325,7 +5366,7 @@ mod tests {
                     lo,
                     hi,
                     GroupedOp::Count,
-                    RunForm::PerPoint,
+                    RunShape::of(*grid, lo, hi, RunForm::PerPoint),
                 );
                 // Addendum 4: the cap guard inside the set; issue #989 step
                 // P4a: nothing else differs from `grouped_fetch`'s body.
@@ -5478,6 +5519,7 @@ UNION ALL
                     hi,
                     GroupedOp::Max,
                     Some(100),
+                    is_instant(grid, lo, hi),
                 ),
                 grouped_fetch(
                     &tenant,
@@ -5489,7 +5531,7 @@ UNION ALL
                     lo,
                     hi,
                     GroupedOp::Count,
-                    RunForm::PerPoint,
+                    RunShape::of(grid, lo, hi, RunForm::PerPoint),
                 ),
             ]
         };

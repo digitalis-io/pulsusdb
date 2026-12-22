@@ -53,7 +53,7 @@ use super::matcher::{DataWindow, DiscoveryFilter};
 use super::promql_recent::{Kind, Recent};
 use super::render::names::LabelSource;
 use super::render::sample::{self, MultiSql, listed_statements, multi_statements};
-use super::render::{self, Statement};
+use super::render::{self, Continuation, Statement, Then};
 use super::sample_rows::{
     HistSampleRow, LabelledPairedRow, MultiHistSampleRow, MultiSampleRow, PairedSampleRow,
     SampleRow,
@@ -1594,7 +1594,7 @@ impl MetricsEngine {
         candidates.push_declined(explain.as_deref_mut());
         // The pushes a resolution has confirmed: the decision and the
         // statements it renders. A selector is owned by at most one node.
-        let mut pending: Vec<PendingPush> = Vec::new();
+        let mut pending: Vec<PendingPush<'_>> = Vec::new();
         // Part 4: each shape-C node's recorded sides, by `self_pos`.
         let mut joined: HashMap<usize, JoinSides<'_>> = HashMap::new();
         for (selector_id, sel) in plan.selectors.iter().enumerate() {
@@ -2111,13 +2111,16 @@ impl MetricsEngine {
                 }
             }
             for (i, fetch_plan) in fetch_plans.iter().enumerate() {
-                if matches!(fetch_plan, SelectorFetchPlan::Rollup(_)) {
+                if fetch_plan.then() != Then::NONE {
                     e.undetermined.push(selector_entry(i));
                 }
             }
             for push in &pending {
-                if let Some(c) = push.undetermined() {
-                    e.undetermined.push(render::continuation_entry(c));
+                if let Some(entry) = push
+                    .undetermined()
+                    .and_then(|(p, then)| render::continuation_entry(p, then))
+                {
+                    e.undetermined.push(entry);
                 }
             }
         }
@@ -2134,13 +2137,13 @@ impl MetricsEngine {
         // Issue #989 step 6.4a: the read phase, checked before any of it
         // is sent: every fetch plan's statements, every pending push's and
         // its fallbacks', and the merged read.
-        super::render::check::phase(
-            fetch_plans
-                .iter()
-                .flat_map(SelectorFetchPlan::statements)
-                .chain(pending.iter().flat_map(PendingPush::statements))
-                .chain(together.as_ref().map(|(_, stmt)| stmt)),
+        self.check_phase(
             cq,
+            Phase::Read {
+                plans: &fetch_plans,
+                pending: &pending,
+                together: together.as_ref().map(|(_, stmt)| stmt),
+            },
         )?;
         let mut merged = self
             .read_listed_together(together, &fetch_plans, budget, explain.as_deref_mut())
@@ -2155,6 +2158,28 @@ impl MetricsEngine {
                 });
         let pushes = pending.into_iter().map(|p| self.run_push(p, budget));
         let (fetched, pushed) = join(join_all(fetches), join_all(pushes)).await;
+        self.continue_reads(cq, plan, budget, scope, explain, fetched, pushed, piece_at)
+            .await
+    }
+
+    /// Issue #989 step 9a (design part 1 §4.3): the phases after the read
+    /// phase, each checked by [`Self::check_phase`] before it is sent: the
+    /// follow-up reads (P4a2), round 1 (the declined nodes' fallbacks and
+    /// the verdicts, P2), round 2 (the fallbacks of nodes whose verdict
+    /// found nothing) and the raw re-read (D9). What fires is each
+    /// statement's continuations as [`fired`] reads them, in node order.
+    #[allow(clippy::too_many_arguments)]
+    async fn continue_reads(
+        &self,
+        cq: &CompiledQuery<'_>,
+        plan: &pulsus_promql::QueryPlan,
+        budget: &SampleBudget,
+        scope: &HistScope,
+        mut explain: Option<&mut PlanExplain>,
+        fetched: Vec<Result<FetchedWithTrace, ReadError>>,
+        pushed: Vec<Result<PushResult<'_>, ReadError>>,
+        piece_at: Vec<Option<usize>>,
+    ) -> Result<Read, ReadError> {
         // P4a2: the listed reads the first statements showed are needed,
         // sent after the join; boxed, so a request with none holds nothing
         // more. Borrowed only inside this block, so the list is not held
@@ -2215,12 +2240,10 @@ impl MetricsEngine {
             data.insert(sel.id, series);
         }
 
-        // F6: a shape-A statement whose sentinel row counts a histogram
-        // sample is discarded, and its selector is fetched as it is without
-        // the push. Checked here, on the sentinel rows alone, because the
-        // fallback is another round trip. It moves every selector of the
-        // node to its fallback.
-        let mut kept = Vec::with_capacity(pushed.len());
+        // Issue #989 step 9a: each pushed node's rows, in node order, through
+        // its continuations; [`fired`] says which fires. A node none fires
+        // on keeps its answer.
+        let mut kept: Vec<PushResult<'static>> = Vec::with_capacity(pushed.len());
         let mut kept_again: Vec<(usize, Vec<(SelectorId, Again)>)> = Vec::new();
         // Addendum r6: a node kept on its level answer keeps its fallbacks,
         // its `Level` sides' re-reads.
@@ -2230,26 +2253,33 @@ impl MetricsEngine {
         let mut asks: Vec<VerdictAsk> = Vec::new();
         for result in pushed {
             let result = result?;
-            // P4b: a level node's rows decline it on any histogram its count
-            // saw; else it is kept on its level answer, read again raw if
-            // the query turns out raw.
-            let result = match result {
+            // Issue #810 (D9): a statement that counted a histogram turns the
+            // query raw; the same observation drives F6 (`fired`).
+            let counted = result.counted();
+            if counted.seen {
+                scope.saw_histograms();
+            }
+            let then = result.then();
+            let fired = fired(&result, counted);
+            match result {
+                // P4b: a level instant declined on any histogram its count
+                // saw; else kept on its level answer, read again raw if the
+                // query turns out raw.
                 PushResult::Instant {
                     self_pos,
                     push,
                     runs,
                     level: Some(level),
+                    ..
                 } => {
                     let LevelOutcome {
                         selector,
-                        hist_n,
                         built: b,
                         fallback,
                         stage,
+                        ..
                     } = *level;
-                    if hist_n > 0 {
-                        scope.saw_histograms();
-                        let (declined, note) = HISTOGRAMS;
+                    if let Fired::Declined((declined, note)) = fired {
                         if let Some(e) = explain.as_mut() {
                             e.push(
                                 "pushed_aggregate",
@@ -2270,155 +2300,147 @@ impl MetricsEngine {
                                 Some(super::rollup::served_note(&rf.route, rf.window, b));
                         }
                     }
-                    if let SelectorFetchPlan::Rollup(rf) = fallback {
+                    if then.has(Continuation::Reread)
+                        && let SelectorFetchPlan::Rollup(rf) = fallback
+                    {
                         kept_again.push((self_pos, vec![(selector, rf.into_again())]));
                     }
-                    PushResult::Instant {
+                    kept.push(PushResult::Instant {
                         self_pos,
                         push,
                         runs,
                         level: None,
-                    }
-                }
-                other => other,
-            };
-            // Issue #810 (D9): the node's own histogram count, and `hist_n`,
-            // its `Level` sides' and the other listed routed selectors'.
-            let (own, hist_n) = match &result {
-                PushResult::Range { rows, .. } => (rows.histograms(), rows.hist_n()),
-                PushResult::Instant { .. } | PushResult::Follow { .. } => (0.0, 0.0),
-            };
-            // `hist_n` counts the node's `Level` sides and the other listed
-            // routed selectors; its own sentinel also counts a `Raw` side.
-            if hist_n > 0.0 {
-                scope.saw_histograms();
-            }
-            // F6: a node falls back on its own sides' histograms alone. One
-            // whose statement counted only another selector's keeps its
-            // answer here, and is read again raw below, one statement a side.
-            let reason = match &result {
-                PushResult::Range { .. } if own > 0.0 => Some(HISTOGRAMS),
-                // Part 5, F12: a step of the vector match raises today's
-                // matching error.
-                PushResult::Range { rows, .. } if rows.matched() => Some((
-                    MATCH_DECLINE,
-                    "issue #579 part 5: a step of the vector match raises today's matching \
-                         error; the node's selectors take today's route",
-                )),
-                _ => None,
-            };
-            let PushResult::Range {
-                self_pos,
-                push,
-                rows,
-                fallbacks: node_fallbacks,
-                drop_name,
-                level_sides,
-                again: node_again,
-                built: node_built,
-            } = result
-            else {
-                kept.push(result);
-                continue;
-            };
-            // Issue #989 step P2: a matching node whose sides are both read
-            // raw asks for its verdict at its first bad step instead of
-            // reading its sides in.
-            if matches!(reason, Some((d, _)) if d == MATCH_DECLINE)
-                && let Some(at) = rows.first_bad()
-                && node_fallbacks
-                    .iter()
-                    .all(|(_, f)| matches!(f, Fallback::Raw { .. }))
-                && let Some((j, spec)) = candidates.matching_join(self_pos)
-            {
-                // The first bad step's one-point grid, built once: the
-                // verdict reads it and the request's errors are ordered by it.
-                let at = j.grid.point(at);
-                if let Some(stmt) = self.render_verdict(cq, j, spec, &node_fallbacks, at)
-                    && self.limits().fits_text(stmt.sql())
-                {
-                    let stage = match (explain.as_mut(), reason) {
-                        (Some(e), Some((declined, note))) => {
-                            e.push(
-                                "pushed_aggregate",
-                                declined.to_string(),
-                                Some(note.to_string()),
-                            );
-                            e.push("match_verdict", stmt.sql().to_string(), None);
-                            Some(e.stages.len())
-                        }
-                        _ => None,
-                    };
-                    asks.push(VerdictAsk {
-                        stmt,
-                        stage,
-                        t_ms: at.start_ms,
-                        spec: spec.clone(),
-                        one_name: spec.many_one(&j.lhs, &j.rhs).1.metric_name.clone(),
-                        fallbacks: node_fallbacks,
+                        then,
                     });
-                    continue;
                 }
-            }
-            let Some((declined, note)) = reason else {
-                // P3-cut: a kept node's observed point, folded as a routed
-                // read's (a pushed selector has no offset and no `@`).
-                if let Some(b) = node_built {
-                    built = Some(built.map_or(b, |x: i64| x.min(b)));
-                }
-                // Issue #810 (D6): a level side marks the answer `rollup`
-                // whatever rows it returned.
-                if let Some(e) = explain.as_mut() {
-                    e.rollup |= !level_sides.is_empty();
-                }
-                if !level_sides.is_empty() {
-                    let mut node_again = node_again;
-                    for (selector, fallback) in node_fallbacks {
-                        if let Fallback::Plan(SelectorFetchPlan::Rollup(rf)) = fallback {
-                            node_again.push((selector, rf.into_again()));
-                        }
-                    }
-                    kept_again.push((self_pos, node_again));
-                }
-                kept.push(PushResult::Range {
+                PushResult::Range {
                     self_pos,
                     push,
                     rows,
-                    fallbacks: Vec::new(),
+                    fallbacks: node_fallbacks,
                     drop_name,
-                    level_sides: Vec::new(),
-                    again: Vec::new(),
-                    built: None,
-                });
-                continue;
-            };
-            // Issue #989 step 7: the node's fallbacks are sent now, so
-            // written now.
-            let node_fallbacks: Vec<(SelectorId, SelectorFetchPlan)> = node_fallbacks
-                .into_iter()
-                .map(|(s, f)| (s, self.fallback_plan(cq, &plan.selectors[s], f)))
-                .collect();
-            if let Some(e) = explain.as_mut() {
-                e.push(
-                    "pushed_aggregate",
-                    declined.to_string(),
-                    Some(note.to_string()),
-                );
-                for (_, fallback) in &node_fallbacks {
-                    push_fallback_stages(e, fallback);
+                    join,
+                    again: node_again,
+                    built: node_built,
+                    ..
+                } => {
+                    let reason = match fired {
+                        Fired::Kept => None,
+                        Fired::Declined(reason) => Some(reason),
+                        // Issue #989 step P2: a matching node whose sides are
+                        // both read raw asks for its verdict at its first bad
+                        // step instead of reading its sides in.
+                        Fired::Matched(at, MatchJoin { shape: j, spec }) => {
+                            if node_fallbacks
+                                .iter()
+                                .all(|(_, f)| matches!(f, Fallback::Raw { .. }))
+                            {
+                                // The first bad step's one-point grid, built
+                                // once: the verdict reads it and the
+                                // request's errors are ordered by it.
+                                let at = j.grid.point(at);
+                                if let Some(stmt) =
+                                    self.render_verdict(cq, j, spec, &node_fallbacks, at)
+                                    && self.limits().fits_text(stmt.sql())
+                                {
+                                    let stage = explain.as_mut().map(|e| {
+                                        let (declined, note) = MATCHING;
+                                        e.push(
+                                            "pushed_aggregate",
+                                            declined.to_string(),
+                                            Some(note.to_string()),
+                                        );
+                                        e.push("match_verdict", stmt.sql().to_string(), None);
+                                        e.stages.len()
+                                    });
+                                    asks.push(VerdictAsk {
+                                        stmt,
+                                        stage,
+                                        t_ms: at.start_ms,
+                                        spec: spec.clone(),
+                                        one_name: spec
+                                            .many_one(&j.lhs, &j.rhs)
+                                            .1
+                                            .metric_name
+                                            .clone(),
+                                        fallbacks: node_fallbacks,
+                                    });
+                                    continue;
+                                }
+                            }
+                            Some(MATCHING)
+                        }
+                    };
+                    let Some((declined, note)) = reason else {
+                        // P3-cut: a kept node's observed point, folded as a
+                        // routed read's (a pushed selector has no offset and
+                        // no `@`).
+                        if let Some(b) = node_built {
+                            built = Some(built.map_or(b, |x: i64| x.min(b)));
+                        }
+                        // Issue #810 (D6): a level side marks the answer
+                        // `rollup` whatever rows it returned.
+                        let reread = then.has(Continuation::Reread);
+                        if let Some(e) = explain.as_mut() {
+                            e.rollup |= reread;
+                        }
+                        if reread {
+                            let mut node_again = node_again;
+                            for (selector, fallback) in node_fallbacks {
+                                if let Fallback::Plan(SelectorFetchPlan::Rollup(rf)) = fallback {
+                                    node_again.push((selector, rf.into_again()));
+                                }
+                            }
+                            kept_again.push((self_pos, node_again));
+                        }
+                        // Step 9a: kept for evaluation through the one
+                        // conversion, which drops the join.
+                        kept.push(
+                            PushResult::Range {
+                                self_pos,
+                                push,
+                                rows,
+                                fallbacks: Vec::new(),
+                                drop_name,
+                                then,
+                                join,
+                                again: Vec::new(),
+                                built: None,
+                            }
+                            .kept(),
+                        );
+                        continue;
+                    };
+                    // Issue #989 step 7: the node's fallbacks are sent now, so
+                    // written now.
+                    let node_fallbacks: Vec<(SelectorId, SelectorFetchPlan)> = node_fallbacks
+                        .into_iter()
+                        .map(|(s, f)| (s, self.fallback_plan(cq, &plan.selectors[s], f)))
+                        .collect();
+                    if let Some(e) = explain.as_mut() {
+                        e.push(
+                            "pushed_aggregate",
+                            declined.to_string(),
+                            Some(note.to_string()),
+                        );
+                        for (_, fallback) in &node_fallbacks {
+                            push_fallback_stages(e, fallback);
+                        }
+                    }
+                    fallbacks.extend(node_fallbacks);
                 }
+                other => kept.push(other.kept()),
             }
-            fallbacks.extend(node_fallbacks);
         }
         // Issue #989 step 6.4a: the fallbacks' phase, checked before any
         // fallback is sent (step 7: a raw side's is written at F6, above);
         // step P2: the round's verdicts with them.
-        super::render::check::phase(
-            fallbacks
-                .iter()
-                .flat_map(|(_, fallback)| fallback.statements())
-                .chain(asks.iter().map(|a| &a.stmt)),
+        self.check_phase(
             cq,
+            Phase::Round {
+                fallbacks: &fallbacks,
+                verdicts: &asks,
+            },
         )?;
         // Issue #989 step P2 (D6): the round's fallback reads and verdicts
         // go out together; the fallbacks' read errors are checked first, in
@@ -2478,7 +2500,13 @@ impl MetricsEngine {
             return Err(ReadError::Promql(e));
         }
         // Step 6.4a: round 2's phase, checked before it is sent.
-        super::render::check::phase(gap.iter().flat_map(|(_, f)| f.statements()), cq)?;
+        self.check_phase(
+            cq,
+            Phase::Round {
+                fallbacks: &gap,
+                verdicts: &[],
+            },
+        )?;
         let regap = self.send_fallbacks(plan, &mut gap, budget, scope).await;
         take_fallbacks(
             plan,
@@ -2514,10 +2542,13 @@ impl MetricsEngine {
             // any re-read is sent. Each statement is built, checked and
             // dropped in turn, so no second list is held; each is built
             // again where it is sent.
-            for (selector, a) in &again {
-                let stmt = self.render_again(cq, &plan.selectors[*selector], a)?;
-                super::render::check::phase(std::iter::once(&stmt), cq)?;
-            }
+            self.check_phase(
+                cq,
+                Phase::Reread {
+                    plan,
+                    again: &again,
+                },
+            )?;
             let selectors: Vec<SelectorId> = again.iter().map(|(selector, _)| *selector).collect();
             let read: Vec<Result<FetchedWithTrace, ReadError>> =
                 join_all(again.into_iter().map(|(selector, a)| {
@@ -2540,6 +2571,44 @@ impl MetricsEngine {
             }
         }
         Ok(Read { data, raw, built })
+    }
+
+    /// Issue #989 step 9a: the one place a phase is checked (6.4a) before
+    /// it is sent.
+    fn check_phase(&self, cq: &CompiledQuery<'_>, phase: Phase<'_>) -> Result<(), ReadError> {
+        use super::render::check;
+        match phase {
+            Phase::Read {
+                plans,
+                pending,
+                together,
+            } => check::phase(
+                plans
+                    .iter()
+                    .flat_map(SelectorFetchPlan::statements)
+                    .chain(pending.iter().flat_map(PendingPush::statements))
+                    .chain(together),
+                cq,
+            ),
+            Phase::Follow(stmts) => check::phase(stmts.iter().flatten(), cq),
+            Phase::Round {
+                fallbacks,
+                verdicts,
+            } => check::phase(
+                fallbacks
+                    .iter()
+                    .flat_map(|(_, fallback)| fallback.statements())
+                    .chain(verdicts.iter().map(|a| &a.stmt)),
+                cq,
+            ),
+            Phase::Reread { plan, again } => {
+                for (selector, a) in again {
+                    let stmt = self.render_again(cq, &plan.selectors[*selector], a)?;
+                    check::phase(std::iter::once(&stmt), cq)?;
+                }
+                Ok(())
+            }
+        }
     }
 
     /// The fetch plan of a concrete-name selector from its resolution —
@@ -2796,7 +2865,7 @@ impl MetricsEngine {
         (lower_excl, upper_incl): (i64, i64),
         explain: Option<&mut PlanExplain>,
         reads: &mut compile::SelectorReads,
-        pending: &mut Vec<PendingPush>,
+        pending: &mut Vec<PendingPush<'_>>,
     ) -> bool {
         let sql = grouped_statement(
             cq,
@@ -2805,6 +2874,12 @@ impl MetricsEngine {
             &push,
             lower_excl,
             upper_incl,
+            super::render::grouped::RunShape::of(
+                push.grid,
+                lower_excl,
+                upper_incl,
+                push.run_form(),
+            ),
         );
         if let Some(sql) = &sql
             && !self.limits().fits_text(sql.sql())
@@ -2832,6 +2907,7 @@ impl MetricsEngine {
             push,
             sql,
             level: None,
+            then: Then::NONE,
         });
         true
     }
@@ -2854,7 +2930,7 @@ impl MetricsEngine {
         mut explain: Option<&mut PlanExplain>,
         scope: &HistScope,
         shards: u32,
-        pending: &mut Vec<PendingPush>,
+        pending: &mut Vec<PendingPush<'_>>,
     ) -> SelectorFetchPlan {
         let fallback = self.rollup_fetch_plan(
             cq,
@@ -2916,6 +2992,7 @@ impl MetricsEngine {
                         lo: window.0,
                         stage,
                     })),
+                    then: Then::LEVEL_INSTANT,
                 });
                 SelectorFetchPlan::Empty
             }
@@ -3152,7 +3229,7 @@ impl MetricsEngine {
     /// Issue #904 part 6 and P4a2: a shape B node whose members statement
     /// R reads inside its statement. On a range grid the statement's sample
     /// reads are gated shut when every group has one member, and the
-    /// completion then sends the listed per-series read (`then_listed`).
+    /// completion then sends the listed per-series read (its `Follow`).
     #[allow(clippy::too_many_arguments)]
     fn stage_mem_instant(
         &self,
@@ -3164,7 +3241,7 @@ impl MetricsEngine {
         (lower_excl, upper_incl): (i64, i64),
         explain: Option<&mut PlanExplain>,
         reads: &mut compile::SelectorReads,
-        pending: &mut Vec<PendingPush>,
+        pending: &mut Vec<PendingPush<'_>>,
     ) {
         let name_in_key = super::grouped::by_name(shape.grouping.as_ref());
         let MemMembers {
@@ -3172,6 +3249,10 @@ impl MetricsEngine {
             r_sql,
             cap,
         } = members;
+        // Step 9a: decided once. On a range grid the statement's gate reads
+        // nothing when every group has one member, and the listed read
+        // follows (P4a2); the window is that read's payload.
+        let instant = super::render::grouped::is_instant(shape.grid, lower_excl, upper_incl);
         let sql = render::grouped_by_mem(
             cq,
             &self.config.samples_table,
@@ -3185,6 +3266,7 @@ impl MetricsEngine {
             upper_incl,
             shape.op,
             cap,
+            instant,
         );
         if let Some(e) = explain {
             reads.push(compile::SelectorRead {
@@ -3197,15 +3279,13 @@ impl MetricsEngine {
             });
             e.push("grouped_fetch", sql.sql().to_string(), None);
         }
-        // The same test the statement's gate is written under.
-        let then_listed = (!super::render::grouped::is_instant(shape.grid, lower_excl, upper_incl))
-            .then(|| Box::new((lower_excl, upper_incl)));
         pending.push(PendingPush::Mem {
             self_pos,
             shape: shape.clone(),
             sql,
             cap,
-            then_listed,
+            window: (lower_excl, upper_incl),
+            then: if instant { Then::NONE } else { Then::FOLLOW },
         });
     }
 
@@ -3224,7 +3304,7 @@ impl MetricsEngine {
         (lower_excl, upper_incl): (i64, i64),
         explain: Option<&mut PlanExplain>,
         reads: &mut compile::SelectorReads,
-        pending: &mut Vec<PendingPush>,
+        pending: &mut Vec<PendingPush<'_>>,
     ) {
         let IndexMembers {
             ids_sql: ids,
@@ -3286,7 +3366,8 @@ impl MetricsEngine {
             sql: Some(sql),
             fallbacks: vec![(selector_id, Fallback::Plan(fallback))],
             drop_name: true,
-            level_sides: Vec::new(),
+            then: Then::for_node(false),
+            join: None,
             again: Vec::new(),
             level_lo: None,
         });
@@ -3305,7 +3386,7 @@ impl MetricsEngine {
         node: NodePlan<'_>,
         explain: Option<&mut PlanExplain>,
         reads: &mut compile::SelectorReads,
-        pending: &mut Vec<PendingPush>,
+        pending: &mut Vec<PendingPush<'_>>,
     ) {
         let (push, drop_name) = node.push();
         let self_pos = node.node.self_pos;
@@ -3362,7 +3443,8 @@ impl MetricsEngine {
             sql,
             fallbacks: vec![(selector_id, side.fallback)],
             drop_name,
-            level_sides: Vec::new(),
+            then: Then::for_node(false),
+            join: None,
             again: Vec::new(),
             level_lo: None,
         });
@@ -3804,13 +3886,13 @@ impl MetricsEngine {
     /// node, whose sides phase 1 recorded — its one statement, its explain
     /// entry, and the pending push with every side's fallback.
     #[allow(clippy::too_many_arguments)]
-    async fn stage_pushed_node(
+    async fn stage_pushed_node<'n>(
         &self,
         cq: &CompiledQuery<'_>,
-        mut node: NodePlan<'_>,
+        mut node: NodePlan<'n>,
         explain: Option<&mut PlanExplain>,
         reads: &mut compile::SelectorReads,
-        pending: &mut Vec<PendingPush>,
+        pending: &mut Vec<PendingPush<'n>>,
         scope: &HistScope,
     ) -> Result<Option<Sides>, ReadError> {
         let mut explain = explain;
@@ -3921,15 +4003,21 @@ impl MetricsEngine {
             }
         }
         let (push, drop_name) = node.push();
-        let level_sides: Vec<SelectorId> = sides
-            .iter()
-            .filter(|s| s.level.is_some())
-            .map(|s| s.selector)
-            .collect();
+        // Issue #989 step 9a: whether the node is an explicit-match join,
+        // decided once (the verdict path takes its join and matching from
+        // here), and its continuations, from its sides, recorded once.
+        let join = match node.form {
+            NodeForm::Join(shape) => shape
+                .matching
+                .as_ref()
+                .map(|spec| MatchJoin { shape, spec }),
+            _ => None,
+        };
+        let then = Then::for_node(sides.iter().any(|s| s.level.is_some()));
         // Addendum r6: how each `Raw` side of a node with a `Level` side is
         // read again raw, should the node keep its level answer in a query
         // found raw; a `Level` side is read again from its fallback.
-        let again = if level_sides.is_empty() {
+        let again = if !then.has(Continuation::Reread) {
             Vec::new()
         } else {
             sides
@@ -3955,7 +4043,8 @@ impl MetricsEngine {
                 .map(|s| (s.selector, s.fallback))
                 .collect(),
             drop_name,
-            level_sides,
+            then,
+            join,
             again,
             level_lo,
         });
@@ -4229,6 +4318,7 @@ impl MetricsEngine {
             sql,
             window,
             raw_window,
+            then: Then::ROUTED,
         }))
     }
 
@@ -4307,6 +4397,10 @@ impl MetricsEngine {
     ) -> Result<FetchedWithTrace, ReadError> {
         use super::rollup::{RoutedRow, Tagged, assemble};
         let metric_name = concrete_name(sel)?;
+        // Issue #989 step 9a: whether its level answer is read again raw is
+        // its recorded continuation; its rows say whether it was a level
+        // answer.
+        let reread = plan.then.has(Continuation::Reread);
         // The trace keeps the text; the send takes the one copy the base
         // made to send.
         let (sent, settings, mut meter) = self.charged(plan.sql.clone(), budget)?;
@@ -4404,24 +4498,25 @@ impl MetricsEngine {
             )],
             // D6: a selector read at a level marks the answer `rollup`.
             served_from_level: true,
-            again: Some(Box::new(again)),
+            again: reread.then(|| Box::new(again)),
             built: Some(built),
         };
         Ok((series, Some(trace)))
     }
 
     /// Issues #549 and #579: runs one pushed node's statements.
-    async fn run_push(
+    async fn run_push<'c>(
         &self,
-        pending: PendingPush,
+        pending: PendingPush<'c>,
         budget: &SampleBudget,
-    ) -> Result<PushResult, ReadError> {
+    ) -> Result<PushResult<'c>, ReadError> {
         match pending {
             PendingPush::Instant {
                 self_pos,
                 push,
                 sql: Some(sql),
                 level: Some(level),
+                then,
             } => {
                 let (runs, hist_n, carrier) = self.fetch_level_runs(&push, sql, budget).await?;
                 let LevelPart {
@@ -4441,12 +4536,14 @@ impl MetricsEngine {
                         fallback,
                         stage,
                     })),
+                    then,
                 })
             }
             PendingPush::Instant {
                 self_pos,
                 push,
                 sql,
+                then,
                 ..
             } => {
                 let runs = match sql {
@@ -4458,6 +4555,7 @@ impl MetricsEngine {
                     push,
                     runs,
                     level: None,
+                    then,
                 })
             }
             PendingPush::Mem {
@@ -4465,7 +4563,8 @@ impl MetricsEngine {
                 shape,
                 sql,
                 cap,
-                then_listed,
+                window,
+                then,
             } => {
                 // Issue #904 part 6: each row charged as it arrives; the
                 // cap and the route judged after the stream.
@@ -4479,7 +4578,7 @@ impl MetricsEngine {
                     |row, class| read.row(row, class),
                 )
                 .await?;
-                mem_result(self_pos, &shape, read.finish(cap)?, then_listed)
+                mem_result(self_pos, &shape, read.finish(cap)?, window, then)
             }
             PendingPush::Range {
                 self_pos,
@@ -4487,7 +4586,8 @@ impl MetricsEngine {
                 sql,
                 fallbacks,
                 drop_name,
-                level_sides,
+                then,
+                join,
                 again,
                 level_lo,
             } => {
@@ -4504,7 +4604,8 @@ impl MetricsEngine {
                         rows: super::grouped::RangeRows::default(),
                         fallbacks,
                         drop_name,
-                        level_sides,
+                        then,
+                        join,
                         again,
                         built: None,
                     });
@@ -4528,7 +4629,8 @@ impl MetricsEngine {
                     rows: read,
                     fallbacks,
                     drop_name,
-                    level_sides,
+                    then,
+                    join,
                     again,
                     built,
                 })
@@ -4540,19 +4642,22 @@ impl MetricsEngine {
     /// statement showed one member a group, rendered from the push that
     /// statement's keys and IDs built, checked as one phase (6.4a), and
     /// sent together; a node with no member answers with no runs.
-    async fn follow_listed(
+    async fn follow_listed<'c>(
         &self,
         cq: &CompiledQuery<'_>,
-        pushed: Vec<Result<PushResult, ReadError>>,
+        pushed: Vec<Result<PushResult<'c>, ReadError>>,
         budget: &SampleBudget,
         mut explain: Option<&mut PlanExplain>,
-    ) -> Result<Vec<Result<PushResult, ReadError>>, ReadError> {
+    ) -> Result<Vec<Result<PushResult<'c>, ReadError>>, ReadError> {
         let stmts: Vec<Option<Statement>> = pushed
             .iter()
             .map(|r| match r {
+                // Step 9a: the form `mem_result` established, rendered as
+                // it is: the follow-up makes no decision of its own.
                 Ok(PushResult::Follow {
                     push,
                     window: (lo, hi),
+                    shape,
                     ..
                 }) => grouped_statement(
                     cq,
@@ -4561,11 +4666,12 @@ impl MetricsEngine {
                     push,
                     *lo,
                     *hi,
+                    *shape,
                 ),
                 _ => None,
             })
             .collect();
-        super::render::check::phase(stmts.iter().flatten(), cq)?;
+        self.check_phase(cq, Phase::Follow(&stmts))?;
         if let Some(e) = explain.as_mut() {
             for stmt in stmts.iter().flatten() {
                 e.push(
@@ -6424,6 +6530,14 @@ pub(super) struct SideSpec<'a> {
     pub(super) metric_name: &'a str,
 }
 
+/// F12: a node declined because a step of its vector match raises the
+/// matching error.
+const MATCHING: (&str, &str) = (
+    MATCH_DECLINE,
+    "issue #579 part 5: a step of the vector match raises today's matching \
+     error; the node's selectors take today's route",
+);
+
 /// F6: a node declined because its window holds histogram samples.
 const HISTOGRAMS: (&str, &str) = (
     "declined: HistogramSamples",
@@ -6525,7 +6639,7 @@ impl NodeSteps for LevelSteps<'_, '_> {
 
 /// Issues #549 and #579: a pushed node whose resolution confirmed it, with
 /// the statements it renders.
-enum PendingPush {
+enum PendingPush<'c> {
     /// Shape B: one run statement; none for an empty resolution. P4b: over
     /// a level-routed selector, its level part.
     Instant {
@@ -6533,6 +6647,8 @@ enum PendingPush {
         push: super::grouped::GroupedPush,
         sql: Option<Statement>,
         level: Option<Box<LevelPart>>,
+        /// Issue #989 step 9a: what the node's rows may decide.
+        then: Then,
     },
     /// Shapes A and C: the node's one statement, and today's fetch for
     /// each selector of the node, sent only on F6.
@@ -6545,8 +6661,10 @@ enum PendingPush {
         /// The output's delayed name drop: `true` over a range function,
         /// shape C's `bool` (part 4, plan section 5.3).
         drop_name: bool,
-        /// The node's `Level` sides.
-        level_sides: Vec<SelectorId>,
+        /// Issue #989 step 9a: what the node's rows may decide.
+        then: Then,
+        /// Step 9a: an explicit-match join, classified with `then`.
+        join: Option<MatchJoin<'c>>,
         /// Addendum r6: with a `Level` side, how each `Raw` side is read
         /// again raw.
         again: Vec<(SelectorId, Again)>,
@@ -6561,33 +6679,36 @@ enum PendingPush {
         shape: super::grouped::GroupedShape,
         sql: Statement,
         cap: Option<u64>,
-        /// P4a2: on a range grid, the window the listed per-series read
-        /// covers when the sentinel shows one member a group.
-        then_listed: Option<Box<(i64, i64)>>,
+        /// P4a2: the statement's window, which the listed per-series read
+        /// covers when the push follows (`then`'s Follow) and the sentinel
+        /// shows one member a group.
+        window: (i64, i64),
+        /// Issue #989 step 9a: what the node's rows may decide.
+        then: Then,
     },
 }
 
-impl PendingPush {
-    /// P4a2: what an explain-only run cannot settle about this push.
-    fn undetermined(&self) -> Option<render::Continuation> {
+impl PendingPush<'_> {
+    /// Issue #989 step 9a: what this push's rows may decide. The one reader
+    /// of where each staged push keeps its continuations.
+    fn then(&self) -> Then {
         match self {
-            PendingPush::Instant {
-                self_pos,
-                level: Some(_),
-                ..
-            } => Some(render::Continuation::Rereads(*self_pos)),
-            PendingPush::Range {
-                self_pos,
-                sql: Some(_),
-                ..
-            } => Some(render::Continuation::Rereads(*self_pos)),
-            PendingPush::Mem {
-                self_pos,
-                then_listed: Some(_),
-                ..
-            } => Some(render::Continuation::Follows(*self_pos)),
-            _ => None,
+            PendingPush::Instant { then, .. }
+            | PendingPush::Range { then, .. }
+            | PendingPush::Mem { then, .. } => *then,
         }
+    }
+
+    /// P4a2, step 9a: what an explain-only run cannot settle about this
+    /// push: its node and its statement's continuations, when it has a
+    /// statement.
+    fn undetermined(&self) -> Option<(usize, Then)> {
+        let (self_pos, own) = match self {
+            PendingPush::Instant { self_pos, sql, .. } => (*self_pos, sql.is_some()),
+            PendingPush::Range { self_pos, sql, .. } => (*self_pos, sql.is_some()),
+            PendingPush::Mem { self_pos, .. } => (*self_pos, true),
+        };
+        own.then(|| (self_pos, self.then()))
     }
 }
 
@@ -6612,12 +6733,14 @@ struct LevelOutcome {
 }
 
 /// A [`PendingPush`] whose statements have run.
-enum PushResult {
+enum PushResult<'c> {
     Instant {
         self_pos: usize,
         push: super::grouped::GroupedPush,
         runs: Vec<super::grouped::Run>,
         level: Option<Box<LevelOutcome>>,
+        /// Issue #989 step 9a: what the node's rows may decide.
+        then: Then,
     },
     /// P4a2: a statement-R-fed node whose first statement showed one
     /// member a group on a range grid; `follow_listed` sends its listed
@@ -6626,6 +6749,11 @@ enum PushResult {
         self_pos: usize,
         push: super::grouped::GroupedPush,
         window: (i64, i64),
+        /// Step 9a: the follow-up's form, established by `mem_result`
+        /// from the first statement's counts (a range grid of one member a
+        /// group).
+        shape: super::render::grouped::RunShape,
+        then: Then,
     },
     Range {
         self_pos: usize,
@@ -6635,12 +6763,182 @@ enum PushResult {
         rows: super::grouped::RangeRows,
         fallbacks: Vec<(SelectorId, Fallback)>,
         drop_name: bool,
-        /// The node's `Level` sides.
-        level_sides: Vec<SelectorId>,
+        /// Issue #989 step 9a: what the node's rows may decide.
+        then: Then,
+        join: Option<MatchJoin<'c>>,
         again: Vec<(SelectorId, Again)>,
         /// P3-cut: the built point the node's statement observed, for a
         /// node with a `Level` side on a range grid.
         built: Option<i64>,
+    },
+}
+
+impl PushResult<'_> {
+    /// Issue #989 step 9a: a kept result, for evaluation, its join dropped.
+    /// Every kept range node and every kept instant without a level part
+    /// pass through it; a kept level instant is kept with its level part
+    /// taken, directly.
+    fn kept(self) -> PushResult<'static> {
+        match self {
+            PushResult::Instant {
+                self_pos,
+                push,
+                runs,
+                level,
+                then,
+            } => PushResult::Instant {
+                self_pos,
+                push,
+                runs,
+                level,
+                then,
+            },
+            PushResult::Follow {
+                self_pos,
+                push,
+                window,
+                shape,
+                then,
+            } => PushResult::Follow {
+                self_pos,
+                push,
+                window,
+                shape,
+                then,
+            },
+            PushResult::Range {
+                self_pos,
+                push,
+                rows,
+                fallbacks,
+                drop_name,
+                then,
+                again,
+                built,
+                ..
+            } => PushResult::Range {
+                self_pos,
+                push,
+                rows,
+                fallbacks,
+                drop_name,
+                then,
+                join: None,
+                again,
+                built,
+            },
+        }
+    }
+
+    /// Issue #989 step 9a: what this node's rows may decide.
+    fn then(&self) -> Then {
+        match self {
+            PushResult::Instant { then, .. }
+            | PushResult::Range { then, .. }
+            | PushResult::Follow { then, .. } => *then,
+        }
+    }
+
+    /// Issue #810 (D9), step 9a: what the statement counted, each fact
+    /// observed once: a level instant's one count drives both; a range
+    /// node's own count (F6) and its count over its `Level` sides and the
+    /// other listed routed selectors (the request turns raw) are two.
+    fn counted(&self) -> Counted {
+        match self {
+            PushResult::Instant {
+                level: Some(level), ..
+            } => {
+                let seen = level.hist_n > 0;
+                Counted { own: seen, seen }
+            }
+            PushResult::Range { rows, .. } => Counted {
+                own: rows.histograms() > 0.0,
+                seen: rows.hist_n() > 0.0,
+            },
+            _ => Counted {
+                own: false,
+                seen: false,
+            },
+        }
+    }
+}
+
+/// Issue #989 step 9a: a pushed node's histogram counts, read once from its
+/// rows ([`PushResult::counted`]).
+#[derive(Clone, Copy)]
+struct Counted {
+    /// Its own sides hold histograms: F6 discards the node.
+    own: bool,
+    /// The statement counted a histogram: the request turns raw.
+    seen: bool,
+}
+
+/// Issue #989 step 9a: an explicit-match join, classified once by its stager
+/// ([`MetricsEngine::stage_pushed_node`]) and handed to the verdict path.
+#[derive(Clone, Copy)]
+struct MatchJoin<'c> {
+    shape: &'c super::grouped::JoinShape,
+    spec: &'c super::grouped::MatchSpec,
+}
+
+/// Issue #989 step 9a: what a pushed node's rows fired.
+enum Fired<'c> {
+    /// None: the node keeps its answer.
+    Kept,
+    /// F6: the node is discarded and its sides' fallbacks sent.
+    Declined((&'static str, &'static str)),
+    /// F12: the match sentinel's first bad step, and the join its stager
+    /// classified.
+    Matched(u32, MatchJoin<'c>),
+}
+
+/// Issue #989 step 9a: the one decision of what a node's rows fire, by its
+/// continuations: F6 on its own histogram count before the match sentinel
+/// (P2 D6).
+fn fired<'c>(result: &PushResult<'c>, counted: Counted) -> Fired<'c> {
+    let then = result.then();
+    match result {
+        PushResult::Instant { .. } | PushResult::Range { .. }
+            if then.has(Continuation::Histograms) && counted.own =>
+        {
+            Fired::Declined(HISTOGRAMS)
+        }
+        // The sentinel's least step is the one observation: its presence is
+        // the match, its value the verdict's step.
+        PushResult::Range {
+            rows,
+            join: Some(join),
+            ..
+        } => match rows.first_bad() {
+            Some(at) => Fired::Matched(at, *join),
+            None => Fired::Kept,
+        },
+        _ => Fired::Kept,
+    }
+}
+
+/// Issue #989 step 9a (6.4a): a phase of the executor's statements,
+/// checked by [`MetricsEngine::check_phase`] before any of it is sent.
+enum Phase<'p> {
+    /// Every fetch plan's statements, every pending push's and its
+    /// fallbacks', and the merged read.
+    Read {
+        plans: &'p [SelectorFetchPlan],
+        pending: &'p [PendingPush<'p>],
+        together: Option<&'p Statement>,
+    },
+    /// P4a2: the listed reads that follow.
+    Follow(&'p [Option<Statement>]),
+    /// P2: a round's fallback reads and verdicts.
+    Round {
+        fallbacks: &'p [(SelectorId, SelectorFetchPlan)],
+        verdicts: &'p [VerdictAsk],
+    },
+    /// D9: the raw re-reads, each built, checked and dropped in turn, so
+    /// no second list is held.
+    Reread {
+        plan: &'p pulsus_promql::QueryPlan,
+        again: &'p [(SelectorId, Again)],
     },
 }
 
@@ -6814,9 +7112,20 @@ struct RollupFetch {
     /// P3b: whether its statement took the first form offered (6.2b's
     /// `routed_fetch`), so a table node's fallback is the in-cap node's.
     first_form: bool,
+    /// Issue #989 step 9a: what its rows may decide.
+    then: Then,
 }
 
 impl SelectorFetchPlan {
+    /// Issue #989 step 9a: what this read's rows may decide: a routed read's
+    /// level answer is read again raw.
+    fn then(&self) -> Then {
+        match self {
+            SelectorFetchPlan::Rollup(rf) => rf.then,
+            _ => Then::NONE,
+        }
+    }
+
     /// P3b: whether this is a routed read that named the cache's list in
     /// the first form offered: the fallback a table side requires.
     fn first_listed(&self) -> bool {
@@ -6846,7 +7155,7 @@ impl SelectorFetchPlan {
     }
 }
 
-impl PendingPush {
+impl PendingPush<'_> {
     /// Issue #989 step 6.4a: the push's own statement, then its
     /// fallbacks', in place.
     fn statements(&self) -> impl Iterator<Item = &Statement> {
@@ -7077,7 +7386,7 @@ where
 /// 'static`; they are owned data with no pooled connection lease.
 async fn nodes_offloaded(
     gate: &crate::eval_gate::EvalGate,
-    results: Vec<PushResult>,
+    results: Vec<PushResult<'static>>,
 ) -> Result<Vec<(usize, pulsus_promql::PushedNode)>, ReadError> {
     let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let token = pulsus_promql::CancelToken::new(std::sync::Arc::clone(&flag));
@@ -7287,19 +7596,25 @@ impl MemMembers {
 /// P4a2: each pushed node's result after the follow-ups: a `Follow` takes
 /// the runs sent for it, by position, and becomes an `Instant`; every other
 /// result is kept as it was.
-fn follow_results(
-    pushed: Vec<Result<PushResult, ReadError>>,
+fn follow_results<'c>(
+    pushed: Vec<Result<PushResult<'c>, ReadError>>,
     runs: Vec<Result<Vec<super::grouped::Run>, ReadError>>,
-) -> Vec<Result<PushResult, ReadError>> {
+) -> Vec<Result<PushResult<'c>, ReadError>> {
     pushed
         .into_iter()
         .zip(runs)
         .map(|(r, runs)| match r {
-            Ok(PushResult::Follow { self_pos, push, .. }) => runs.map(|runs| PushResult::Instant {
+            Ok(PushResult::Follow {
+                self_pos,
+                push,
+                then,
+                ..
+            }) => runs.map(|runs| PushResult::Instant {
                 self_pos,
                 push,
                 runs,
                 level: None,
+                then,
             }),
             other => other,
         })
@@ -7313,8 +7628,9 @@ fn mem_result(
     self_pos: usize,
     shape: &super::grouped::GroupedShape,
     read: MemRead,
-    then_listed: Option<Box<(i64, i64)>>,
-) -> Result<PushResult, ReadError> {
+    window: (i64, i64),
+    then: Then,
+) -> Result<PushResult<'static>, ReadError> {
     use super::grouped::RunForm;
     let MemRead {
         series_n,
@@ -7327,8 +7643,8 @@ fn mem_result(
         usize::try_from(series_n).unwrap_or(usize::MAX),
         usize::try_from(groups_n).unwrap_or(usize::MAX),
     );
-    match (form, then_listed) {
-        (RunForm::PerSeries, Some(window)) => {
+    match (form, then.has(Continuation::Follow)) {
+        (RunForm::PerSeries, true) => {
             drop(runs);
             let (push, _) =
                 super::grouped::push_from_mem(shape, &keys_json, ids_json.as_deref(), Vec::new())
@@ -7336,7 +7652,9 @@ fn mem_result(
             Ok(PushResult::Follow {
                 self_pos,
                 push,
-                window: *window,
+                window,
+                shape: super::render::grouped::RunShape::range(form),
+                then,
             })
         }
         _ => {
@@ -7347,6 +7665,7 @@ fn mem_result(
                 push,
                 runs,
                 level: None,
+                then,
             })
         }
     }
@@ -7602,6 +7921,7 @@ fn grouped_statement(
     push: &super::grouped::GroupedPush,
     lower_excl_ms: i64,
     upper_incl_ms: i64,
+    shape: super::render::grouped::RunShape,
 ) -> Option<Statement> {
     if push.fingerprints.is_empty() {
         return None;
@@ -7616,7 +7936,7 @@ fn grouped_statement(
         lower_excl_ms,
         upper_incl_ms,
         push.op,
-        push.run_form(),
+        shape,
     ))
 }
 
@@ -8975,6 +9295,180 @@ mod tests {
         )
     }
 
+    /// **U9a-5**: `PushResult::kept`, the conversion of a kept range node,
+    /// instant or follow-up for evaluation, keeps every field of each
+    /// variant, compared one by one, and drops a range node's present join.
+    #[test]
+    fn u9a_5_a_kept_result_keeps_its_fields() {
+        use super::super::grouped::{
+            Arm, Grid, GroupedOp, GroupedPush, JoinOp, JoinShape, JoinSide, MatchSpec,
+            PushedRangeFn, RangeAggOp, RangePush, RangeRows, Run,
+        };
+        use super::super::render::grouped::RunShape;
+        let grid = Grid {
+            start_ms: 0,
+            step_ms: 60_000,
+            points: 3,
+            lookback_ms: 300_000,
+        };
+        let grouped = GroupedPush {
+            op: GroupedOp::Count,
+            selector: 0,
+            metric_name: Some("m".to_string()),
+            gids: vec![0],
+            fingerprints: vec![Fingerprint::from_raw(5)],
+            groups: vec![(pulsus_promql::Labels::default(), None::<String>)],
+            grid,
+            expr_pos: 0,
+            instant: false,
+        };
+        let run = Run {
+            gid: 0,
+            gi_start: 0,
+            gi_end: 2,
+            agg: 7.0,
+            flags: None,
+        };
+        let PushResult::Instant {
+            self_pos,
+            push,
+            runs,
+            level,
+            then,
+        } = (PushResult::Instant {
+            self_pos: 3,
+            push: grouped.clone(),
+            runs: vec![run],
+            level: None,
+            then: Then::FOLLOW,
+        })
+        .kept()
+        else {
+            panic!("U9a-5: an instant stays an instant");
+        };
+        assert_eq!(
+            (self_pos, &push, level.is_none(), then),
+            (3, &grouped, true, Then::FOLLOW),
+            "U9a-5: an instant's fields"
+        );
+        assert_eq!(
+            runs.iter()
+                .map(|r| (r.gid, r.gi_start, r.gi_end, r.agg.to_bits(), r.flags))
+                .collect::<Vec<_>>(),
+            [(0, 0, 2, 7.0f64.to_bits(), None)],
+            "U9a-5: an instant's runs"
+        );
+        let PushResult::Follow {
+            self_pos,
+            push,
+            window,
+            shape,
+            then,
+        } = (PushResult::Follow {
+            self_pos: 4,
+            push: grouped.clone(),
+            window: (1, 2),
+            shape: RunShape::PerSeries,
+            then: Then::FOLLOW,
+        })
+        .kept()
+        else {
+            panic!("U9a-5: a follow-up stays a follow-up");
+        };
+        assert_eq!(
+            (self_pos, &push, window, shape, then),
+            (4, &grouped, (1, 2), RunShape::PerSeries, Then::FOLLOW),
+            "U9a-5: a follow-up's fields"
+        );
+        let range = RangePush {
+            op: RangeAggOp::Sum,
+            func: PushedRangeFn::Rate,
+            selector: 0,
+            metric_name: Some("m".to_string()),
+            grouping: None,
+            grid,
+            range_ms: 300_000,
+        };
+        let side = |selector: usize, name: &str| JoinSide {
+            func: PushedRangeFn::Rate,
+            selector,
+            metric_name: name.to_string(),
+            range_ms: 300_000,
+            scale: None,
+            arm: Arm::Raw,
+        };
+        let spec = MatchSpec {
+            on: true,
+            labels: vec!["job".to_string()],
+            group: pulsus_promql::Group::OneToOne,
+        };
+        let shape = JoinShape {
+            op: RangeAggOp::Sum,
+            grouping: None,
+            bin: JoinOp::of(pulsus_promql::BinOp::Div).expect("a pushed operator"),
+            bool_modifier: false,
+            lhs: side(0, "a"),
+            rhs: side(1, "b"),
+            grid,
+            matching: Some(spec.clone()),
+        };
+        let rows = RangeRows::default();
+        let rows_text = format!("{rows:?}");
+        let PushResult::Range {
+            self_pos,
+            push,
+            rows,
+            fallbacks,
+            drop_name,
+            then,
+            join,
+            again,
+            built,
+        } = (PushResult::Range {
+            self_pos: 5,
+            push: range.clone(),
+            rows,
+            fallbacks: Vec::new(),
+            drop_name: true,
+            then: Then::for_node(true),
+            join: Some(MatchJoin {
+                shape: &shape,
+                spec: &spec,
+            }),
+            again: Vec::new(),
+            built: Some(11),
+        })
+        .kept()
+        else {
+            panic!("U9a-5: a range node stays a range node");
+        };
+        assert_eq!(
+            (
+                self_pos,
+                &push,
+                format!("{rows:?}"),
+                fallbacks.len(),
+                drop_name,
+                then,
+                join.is_none(),
+                again.len(),
+                built
+            ),
+            (
+                5,
+                &range,
+                rows_text,
+                0,
+                true,
+                Then::for_node(true),
+                true,
+                0,
+                Some(11)
+            ),
+            "U9a-5: a range node's fields, its present join dropped"
+        );
+    }
+
     /// **T-P4a2-13**: each follow-up's runs go to the node they were sent
     /// for. Two `Follow`s (nodes 0 and 2) around a node that answered
     /// directly (node 1): node 0 takes runs of 7, node 2 runs of 2, node 1
@@ -9010,6 +9504,8 @@ mod tests {
                 self_pos: p,
                 push: push(n),
                 window: (0, 120_000),
+                shape: super::super::render::grouped::RunShape::PerSeries,
+                then: Then::FOLLOW,
             })
         };
         let direct = Ok(PushResult::Instant {
@@ -9017,6 +9513,7 @@ mod tests {
             push: push(11),
             runs: vec![run(5.0)],
             level: None,
+            then: Then::NONE,
         });
         let got = follow_results(
             vec![follow(0, 10), direct, follow(2, 12)],
@@ -9088,6 +9585,12 @@ mod tests {
             &push,
             -300_000,
             540_000,
+            super::super::render::grouped::RunShape::of(
+                push.grid,
+                -300_000,
+                540_000,
+                push.run_form(),
+            ),
         )
         .expect("four members send a statement");
         let sql = stmt.sql();
@@ -9134,6 +9637,12 @@ mod tests {
             &push,
             -300_000,
             540_000,
+            super::super::render::grouped::RunShape::of(
+                push.grid,
+                -300_000,
+                540_000,
+                push.run_form(),
+            ),
         )
         .expect("1,001 members send a statement");
         let sql = sql.sql();
@@ -9157,6 +9666,12 @@ mod tests {
                 &push,
                 -300_000,
                 540_000,
+                super::super::render::grouped::RunShape::of(
+                    push.grid,
+                    -300_000,
+                    540_000,
+                    push.run_form()
+                ),
             ),
             None,
             "an empty resolution sends nothing"
@@ -11273,6 +11788,7 @@ mod tests {
             raw_window: (0, 300_000),
             shards: 1,
             first_form: false,
+            then: Then::ROUTED,
         }));
         let two = MultiSql::Two {
             sql: test_statement::fan_out(false),
@@ -12630,6 +13146,247 @@ mod verdict_tests {
         }
     }
 
+    /// **U9a-2**: each continuation decision has one place: every phase is
+    /// checked in `check_phase`; a node's rows are judged in `fired`; each
+    /// staged kind's set is written by its stager alone and read back as a
+    /// field; the explain-only entry is written once.
+    #[test]
+    fn u9a_2_each_continuation_decision_has_one_place() {
+        let text = include_str!("exec.rs");
+        let product = &text[..text.find("\nmod tests {").expect("the tests")];
+        let body = |head: &str| -> &str {
+            let from = product.find(head).unwrap_or_else(|| panic!("{head}"));
+            let rest = &product[from..];
+            &rest[..rest.find("\n}\n").expect("its end")]
+        };
+        let n = |hay: &str, needle: &str| hay.matches(needle).count();
+        let check = body("    fn check_phase(");
+        let check = &check[..check.find("\n    }\n").expect("its end")];
+        assert_eq!(
+            (n(product, "check::phase("), n(check, "check::phase(")),
+            (4, 4),
+            "U9a-2: check_phase is the one caller of check::phase"
+        );
+        // Step 9a r2: every fact an effect of `fired` or `continue_reads`
+        // rests on is computed in one place (the plan's §2.1): its text
+        // occurs that often in the product and inside that function.
+        let fn_text = |head: &str| -> &str {
+            let from = product.find(head).unwrap_or_else(|| panic!("{head}"));
+            let rest = &product[from..];
+            let end = if head.starts_with("    ") {
+                "\n    }\n"
+            } else {
+                "\n}\n"
+            };
+            &rest[..rest.find(end).expect("its end")]
+        };
+        for (fact, home, times, here) in [
+            // Step 9a r2 (code review r1): the follow-up's form, decided
+            // once where its rows are read and rendered as it is; the
+            // instant push's own, by its stager.
+            ("RunShape::range(", "\nfn mem_result(", Some(1), 1),
+            ("*shape", "    async fn follow_listed<", None, 1),
+            ("RunShape::of(", "    fn stage_instant_push(", Some(1), 1),
+            ("rows.hist_n()", "    fn counted(", Some(1), 1),
+            ("level.hist_n > 0", "    fn counted(", Some(1), 1),
+            ("rows.histograms()", "    fn counted(", Some(1), 1),
+            (".counted()", "    async fn continue_reads(", Some(1), 1),
+            (".first_bad()", "\nfn fired<", Some(1), 1),
+            (
+                "MatchJoin { shape, spec }",
+                "    async fn stage_pushed_node<",
+                Some(1),
+                1,
+            ),
+            (
+                "Fallback::Raw { .. }))",
+                "    async fn continue_reads(",
+                Some(1),
+                1,
+            ),
+            (
+                "fits_text(stmt.sql())",
+                "    async fn continue_reads(",
+                Some(1),
+                1,
+            ),
+            (
+                "rows?.into_iter().next()",
+                "    async fn continue_reads(",
+                Some(1),
+                1,
+            ),
+            ("scope.seen()", "    async fn continue_reads(", Some(1), 1),
+            (
+                "then.has(Continuation::Follow)",
+                "\nfn mem_result(",
+                Some(1),
+                1,
+            ),
+            ("reread.then(", "    async fn fetch_rollup(", Some(1), 1),
+            (
+                "continuation_entry(",
+                "    async fn read_selectors(",
+                Some(1),
+                1,
+            ),
+            (
+                "SelectorFetchPlan::Rollup(",
+                "    async fn read_selectors(",
+                None,
+                1,
+            ),
+            (
+                "SelectorFetchPlan::Rollup(",
+                "    async fn continue_reads(",
+                None,
+                3,
+            ),
+        ] {
+            if let Some(times) = times {
+                assert_eq!(n(product, fact), times, "U9a-2: `{fact}` computed {times}");
+            }
+            assert_eq!(
+                n(fn_text(home), fact),
+                here,
+                "U9a-2: `{fact}` in `{}`",
+                home.trim()
+            );
+        }
+        // One representation a decision: the follow-up on `then`'s Follow,
+        // its window only the payload; a level instant's F6 on `then` and
+        // its count, not on its level part's presence.
+        let words = |head: &str, word: &str| {
+            let code: String = fn_text(head)
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            regex::Regex::new(&format!(r"\b{word}\b"))
+                .expect("a pattern")
+                .find_iter(&code)
+                .count()
+        };
+        assert_eq!(
+            words("\nfn mem_result(", "window"),
+            2,
+            "U9a-2: the window decides"
+        );
+        assert_eq!(
+            words("\nfn fired<", "level"),
+            0,
+            "U9a-2: the level part decides"
+        );
+        // The match is the first bad step's presence, read once in `fired`.
+        assert_eq!(n(product, ".matched()"), 0, "U9a-2: the match read twice");
+        // The rows' readers in the driver: a range node's moved to `kept`
+        // or its fallbacks, a verdict's matched once.
+        let code: String = fn_text("    async fn continue_reads(")
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            regex::Regex::new(r"\brows\b")
+                .expect("a pattern")
+                .find_iter(&code)
+                .count(),
+            4,
+            "U9a-2: the driver reads the rows where it reads them today"
+        );
+        assert_eq!(
+            regex::Regex::new(r"\.matching\b")
+                .expect("a pattern")
+                .find_iter(product)
+                .count(),
+            1,
+            "U9a-2: the explicit-match join classified once"
+        );
+        // Each staged kind's set is written once, by its stager, and read
+        // back as a field: no reader maps a variant to a set.
+        for (set, writers) in [
+            ("Then::for_node(", 3),
+            ("Then::LEVEL_INSTANT", 1),
+            ("Then::FOLLOW", 1),
+            ("Then::ROUTED", 1),
+        ] {
+            assert_eq!(
+                n(product, set),
+                writers,
+                "U9a-2: {set} written once a stager"
+            );
+        }
+        let mut readers = 0;
+        for (at, _) in product.match_indices("    fn then(&self) -> Then {") {
+            let body = &product[at..];
+            let body = &body[..body.find("\n    }\n").expect("its end")];
+            assert!(
+                !body.replace("Then::NONE", "").contains("Then::"),
+                "U9a-2: a reader maps a set: {body}"
+            );
+            readers += 1;
+        }
+        assert_eq!(readers, 3, "U9a-2: three readers");
+        // The follow-up's one decision: the stager's `is_instant`, passed to
+        // the renderer that writes the statement's gate.
+        let mem = body("    fn stage_mem_instant(");
+        let mem = &mem[..mem.find("\n    }\n").expect("its end")];
+        assert_eq!(
+            (n(product, "is_instant("), n(mem, "is_instant(")),
+            (1, 1),
+            "U9a-2: the follow-up decided in stage_mem_instant"
+        );
+        // A routed read's re-read is its recorded continuation.
+        let rollup = body("    async fn fetch_rollup(");
+        let rollup = &rollup[..rollup.find("\n    }\n").expect("its end")];
+        assert!(
+            rollup.contains("plan.then.has(Continuation::Reread)")
+                && !rollup.contains("again: Some("),
+            "U9a-2: fetch_rollup reads its continuation"
+        );
+        let grouped = include_str!("render/grouped.rs");
+        let by_mem = &grouped[grouped
+            .find("pub fn grouped_fetch_by_mem(")
+            .expect("the renderer")..];
+        let by_mem = &by_mem[..by_mem.find("\n}\n").expect("its end")];
+        assert!(
+            !by_mem.contains("is_instant("),
+            "U9a-2: the renderer takes the decision"
+        );
+        let follow = fn_text("    async fn follow_listed<");
+        let fetch = &grouped[grouped
+            .find("pub fn grouped_fetch(\n")
+            .expect("the renderer")..];
+        let fetch = &fetch[..fetch.find("\n}\n").expect("its end")];
+        for decision in ["is_instant(", "RunShape::of(", "RunForm::of(", "run_form("] {
+            assert!(
+                !follow.contains(decision) && !fetch.contains(decision),
+                "U9a-2: the follow-up's form decided again (`{decision}`)"
+            );
+        }
+        assert_eq!(n(product, "level_sides"), 0, "U9a-2: no second record");
+        assert_eq!(
+            n(product, "continuation_entry("),
+            1,
+            "U9a-2: one entry writer"
+        );
+    }
+
+    /// **U9a-3** (sizes, this toolchain, the test profile): the staged push
+    /// and its result no larger than step 9a's (base 87e0c4f1: 240 and 376
+    /// bytes; the match join each range push carries is 16 of them).
+    #[test]
+    fn u9a_3_a_staged_push_is_no_larger() {
+        let (pending, result) = (
+            std::mem::size_of::<super::PendingPush>(),
+            std::mem::size_of::<super::PushResult>(),
+        );
+        assert!(
+            pending <= 232 && result <= 368,
+            "PendingPush {pending} (9a 232), PushResult {result} (9a 368)"
+        );
+    }
+
     /// **U-P2-5**: `render_verdict` takes every side's form from
     /// `names::side_form` through `SideForm::new`, and builds no variant
     /// itself.
@@ -13146,7 +13903,8 @@ pub(crate) mod statement_tests {
     /// futures of a request that sends none: `read_selectors` and
     /// `query_inner_facts` are no larger than the base's (2788450c, this
     /// toolchain, the test profile: 3,136 and 5,184 B). Issue #989 step P2:
-    /// its two rounds add 96 B to each (3,232 and 5,280 B).
+    /// its two rounds add 96 B to each (3,232 and 5,280 B). Step 9a: the
+    /// continuations' own future, 2,784 and 5,024 B.
     #[allow(unreachable_code, unused_variables, clippy::diverging_sub_expression)]
     #[tokio::test]
     async fn t_p4a2_14_the_follow_up_phase_keeps_the_futures() {
@@ -13160,8 +13918,8 @@ pub(crate) mod statement_tests {
         let qf = || e.query_inner_facts(todo!(), None, None);
         let (rs, qf) = (size(&rs), size(&qf));
         assert!(
-            rs <= 3_232 && qf <= 5_280,
-            "read_selectors {rs} (P2 3,232), query_inner_facts {qf} (P2 5,280)"
+            rs <= 2_784 && qf <= 5_024,
+            "read_selectors {rs} (9a 2,784), query_inner_facts {qf} (9a 5,024)"
         );
     }
 
@@ -13265,6 +14023,7 @@ pub(crate) mod statement_tests {
             raw_window: (0, 300_000),
             shards: 1,
             first_form: true,
+            then: Then::ROUTED,
         }))
     }
 
