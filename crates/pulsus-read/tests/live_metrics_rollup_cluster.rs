@@ -4222,6 +4222,8 @@ cut\tc12p5tail\t't2'\tmax_samples 1\tMetricSamples { cap: 1 }\n";
 /// T-Pcut-6's committed lines. P3b (T-P3b-16): `c12band`'s node, over the
 /// text cap with its fallback in its first form, is pushed with its list as
 /// a table, so its lines are the in-cap push's.
+/// Issue #989 step P9: `c12hdrop`'s kept node is pushed again raw, its
+/// stage last.
 const PC_BAND_WANT: &str = "\
 full\tc12band\t''\tok\t182\t1\t6\td42682f3815f964d\trollup_lattice,series_resolution,rollup_route,pushed_aggregate\n\
 full\tc12band\t''\tmax_samples 182\tok\n\
@@ -4229,12 +4231,12 @@ full\tc12band\t''\tmax_samples 181\tMetricSamples { cap: 181 }\n\
 full\tc12band\t't2'\tok\t212\t1\t7\tab6bbb65b5b2a7b3\trollup_lattice,series_resolution,rollup_route,pushed_aggregate\n\
 full\tc12band\t't2'\tmax_samples 212\tok\n\
 full\tc12band\t't2'\tmax_samples 211\tMetricSamples { cap: 211 }\n\
-full\tc12hdrop\t''\tok\t10112\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,rollup_piece\n\
-full\tc12hdrop\t''\tmax_samples 10112\tok\n\
-full\tc12hdrop\t''\tmax_samples 10111\tMetricSamples { cap: 10111 }\n\
-full\tc12hdrop\t't2'\tok\t11552\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,rollup_piece\n\
-full\tc12hdrop\t't2'\tmax_samples 11552\tok\n\
-full\tc12hdrop\t't2'\tmax_samples 11551\tMetricSamples { cap: 11551 }\n\
+full\tc12hdrop\t''\tok\t1503\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+full\tc12hdrop\t''\tmax_samples 1503\tok\n\
+full\tc12hdrop\t''\tmax_samples 1502\tMetricSamples { cap: 1502 }\n\
+full\tc12hdrop\t't2'\tok\t1503\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+full\tc12hdrop\t't2'\tmax_samples 1503\tok\n\
+full\tc12hdrop\t't2'\tmax_samples 1502\tMetricSamples { cap: 1502 }\n\
 full\tc12htry2\t''\tok\t10080\t2\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate[declined: StatementTooLarge],series_resolution,rollup_route,rollup_piece,rollup_piece\n\
 full\tc12htry2\t''\tmax_samples 10080\tok\n\
 full\tc12htry2\t''\tmax_samples 10079\tMetricSamples { cap: 10079 }\n\
@@ -4247,12 +4249,12 @@ cut\tc12band\t''\tmax_samples 157\tMetricSamples { cap: 157 }\n\
 cut\tc12band\t't2'\tok\t184\t1\t7\t4623a7d6ebab30db\trollup_lattice,series_resolution,rollup_route,pushed_aggregate\n\
 cut\tc12band\t't2'\tmax_samples 184\tok\n\
 cut\tc12band\t't2'\tmax_samples 183\tMetricSamples { cap: 183 }\n\
-cut\tc12hdrop\t''\tok\t10108\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,rollup_piece\n\
-cut\tc12hdrop\t''\tmax_samples 10108\tok\n\
-cut\tc12hdrop\t''\tmax_samples 10107\tMetricSamples { cap: 10107 }\n\
-cut\tc12hdrop\t't2'\tok\t11548\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,rollup_piece\n\
-cut\tc12hdrop\t't2'\tmax_samples 11548\tok\n\
-cut\tc12hdrop\t't2'\tmax_samples 11547\tMetricSamples { cap: 11547 }\n\
+cut\tc12hdrop\t''\tok\t1499\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+cut\tc12hdrop\t''\tmax_samples 1499\tok\n\
+cut\tc12hdrop\t''\tmax_samples 1498\tMetricSamples { cap: 1498 }\n\
+cut\tc12hdrop\t't2'\tok\t1499\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+cut\tc12hdrop\t't2'\tmax_samples 1499\tok\n\
+cut\tc12hdrop\t't2'\tmax_samples 1498\tMetricSamples { cap: 1498 }\n\
 cut\tc12htry2\t''\tok\t10080\t2\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate[declined: StatementTooLarge],series_resolution,rollup_route,rollup_piece,rollup_piece\n\
 cut\tc12htry2\t''\tmax_samples 10080\tok\n\
 cut\tc12htry2\t''\tmax_samples 10079\tMetricSamples { cap: 10079 }\n\
@@ -5189,10 +5191,13 @@ fn p3_cap_of(case: &P3Case, cap: P3Cap, t: usize, default: &P3Out, len: Option<&
     let nodes = |o: &P3Out| -> Vec<u64> {
         o.explained
             .iter()
-            .filter(|(n, sql, _)| {
+            .filter(|(n, sql, note)| {
                 (n == "pushed_aggregate" || n == "grouped_fetch")
                     && !sql.starts_with("declined")
                     && case.node.is_none_or(|holds| sql.contains(holds))
+                    // Issue #989 step P9: a node pushed again raw is not the
+                    // case's node.
+                    && note != "native histograms in the query: pushed again raw"
             })
             .map(|(_, sql, _)| p3_escaped(sql))
             .collect()
@@ -6800,9 +6805,9 @@ async fn t_p4c_9_a_raw_side_keeps_the_count() {
 }
 
 /// **T-P4c-11**: native histograms in the join. jwh declines
-/// `HistogramSamples` and reads its fallbacks; jwhs's kept join is removed
-/// and its sides read again raw. §3.3's charges and statement counts,
-/// main's answers.
+/// `HistogramSamples` and reads its fallbacks; jwhs's kept join is pushed
+/// again raw (issue #989 step P9: 1,769 in three statements). §3.3's
+/// charges and statement counts, main's answers.
 #[tokio::test(flavor = "multi_thread")]
 async fn t_p4c_11_a_histogram_takes_todays_continuation() {
     if skipping() {
@@ -6810,7 +6815,7 @@ async fn t_p4c_11_a_histogram_takes_todays_continuation() {
     }
     let rec = p4_subject().await;
     let mut failures = Vec::new();
-    for (id, charge, statements) in [("jwh", 1_421_422, 3), ("jwhs", 2_841_422, 4)] {
+    for (id, charge, statements) in [("jwh", 1_421_422, 3), ("jwhs", 1_769, 3)] {
         for org in CC_TENANTS {
             let key = p4_key(P4Db::Wide, id, org, None);
             let o = p4_get(rec, &key);
@@ -9583,6 +9588,8 @@ struct P4bOut {
     plans: String,
     /// The executed explain run's statements, as `sent`.
     explained_sent: Vec<(String, String)>,
+    /// Issue #989 step P9: the executed explain run's answer, as `answer`.
+    explained_answer: String,
     /// The explain-only run: its `undetermined`, its stages (name, text),
     /// and its statements (text, the lag settings it carries), or its error.
     undetermined: Vec<String>,
@@ -9615,6 +9622,9 @@ struct P4bDb {
     slot: Arc<LevelSlot>,
     warm: Arc<LabelCache>,
     short: Arc<LabelCache>,
+    /// Issue #989 step P9: the user the engine connects as, when not the
+    /// default (T-P9-9's, whose query log keeps every statement whole).
+    user: Option<String>,
 }
 
 /// One run of `case` in `org` on `d` at statement cap `scap` and sample cap
@@ -9650,16 +9660,20 @@ async fn p4b_run(
         let slot = Arc::clone(&d.slot);
         let db = d.f.db.clone();
         let cfg = cfg.clone();
+        let user = d.user.clone();
         async move {
-            MetricsEngine::new(
-                ChClient::new(shard1_config(&db)).await.expect("connect"),
-                cache,
-                cfg,
-            )
-            .with_rollup_levels(slot)
-            .with_query_log_comment(&comment)
-            .with_now_ms(a + MIN)
-            .with_statement_cap(scap.unwrap_or(pulsus_read::querytext::MAX_QUERY_TEXT_BYTES))
+            let conn = match user {
+                Some(user) => ChConnConfig {
+                    user,
+                    ..shard1_config(&db)
+                },
+                None => shard1_config(&db),
+            };
+            MetricsEngine::new(ChClient::new(conn).await.expect("connect"), cache, cfg)
+                .with_rollup_levels(slot)
+                .with_query_log_comment(&comment)
+                .with_now_ms(a + MIN)
+                .with_statement_cap(scap.unwrap_or(pulsus_read::querytext::MAX_QUERY_TEXT_BYTES))
         }
     };
     let expr = parse(case.q).expect("parses");
@@ -9714,7 +9728,13 @@ async fn p4b_run(
     if !tail {
         let ec = format!("{comment}_e");
         match engine(ec.clone()).await.query_explained(&t, &expr, p).await {
-            Ok((_, _, e)) => {
+            Ok((r, ann, e)) => {
+                let (variant, series) = cc_series(&r, answered);
+                out.explained_answer = format!(
+                    "{variant}\n{:?}\n{}",
+                    ann.as_strings(case.q, 10, 10),
+                    series.join("\n")
+                );
                 out.stages = Some(
                     e.stages
                         .iter()
@@ -9830,6 +9850,7 @@ async fn p4b_database(db: &str, a: i64, until_off: i64) -> P4bDb {
         slot,
         warm,
         short,
+        user: None,
     }
 }
 
@@ -9977,6 +9998,10 @@ fn p4b_kind(sql: &str) -> &'static str {
         "raw range push"
     } else if sql.contains(" AS lookback") && sql.contains(" 1 AS grid_n") {
         "raw instant push"
+    } else if sql.starts_with("WITH ") && sql.contains(" AS lookback") && !p4b_reads_level(sql) {
+        // Issue #989 step P9: a kept level instant pushed again raw over
+        // the request's grid.
+        "raw grouped push"
     } else {
         "other"
     }
@@ -10416,14 +10441,16 @@ fn p4b_declared(db: &str, id: &str, org: &str) -> Option<(u64, usize)> {
         "b2one" | "b11" => (1, 1),
         "b11i" => (4, 1),
         "b11c" => (3, 2),
-        "b9" => (980, 2),
-        "b10" => (4_769, 4),
-        "b15" => (7_069, 4),
-        "wbig" => (433_440, 4),
-        "b10s" => (if t2 { 5_008 } else { 5_002 }, 6),
-        "b10s2" => (if t2 { 5_001 } else { 4_995 }, 6),
+        // Issue #989 step P9: a kept level instant pushed again raw
+        // (plan-P9 §F).
+        "b9" => (1, 2),
+        "b10" => (if t2 { 240 } else { 234 }, 4),
+        "b15" => (73, 4),
+        "wbig" => (21_601, 4),
+        "b10s" => (if t2 { 479 } else { 467 }, 6),
+        "b10s2" => (if t2 { 715 } else { 712 }, 6),
         "b7e" => (0, 1),
-        "b29" => (5_719, 6),
+        "b29" => (4_740, 6),
         "wb" => (30, 1),
         "bg" => (1, 1),
         "wbg" => (33, 2),
@@ -10729,6 +10756,9 @@ fn p4b_keeps_lag(kind: &str) -> Option<bool> {
         // instant push is sent without them (docs/configuration.md).
         "raw range push" => Some(true),
         "raw instant push" => Some(false),
+        // Issue #989 step P9: sample settings, `max_memory_usage` alone
+        // (render/mod.rs:499).
+        "raw grouped push" => Some(false),
         _ => None,
     }
 }
@@ -10846,10 +10876,12 @@ async fn t_p4b_6_explain_only_lists_what_the_run_sends() {
 }
 
 /// **T-P4b-8**: C21's late histogram: b10s and b10s2, both tenants, six
-/// statements, the node kept then dropped for the raw re-read, §4's
-/// charges and main's answers (b10s at 5,500: T-P4b-2); wbig at 30,350:
-/// four statements, charge 442,440, refused at 442,439; at 54,000 the
-/// five, nodes first, the two fallbacks in either order, the re-read last.
+/// statements, the node kept then pushed again raw (issue #989 step P9:
+/// the last two statements the raw pushes), §4's charges and main's
+/// answers (b10s at 5,500: T-P4b-2); wbig at 30,350: five statements
+/// (`w_total`'s listed raw push passes that cap, so its lookup push and
+/// listed read are sent), charge 30,601, refused at 30,600; at 54,000 the
+/// two nodes first, then the two raw pushes, charge 21,601.
 #[tokio::test(flavor = "multi_thread")]
 async fn t_p4b_8_a_late_histogram_drops_the_kept_node() {
     if skipping() {
@@ -10868,9 +10900,11 @@ async fn t_p4b_8_a_late_histogram_drops_the_kept_node() {
                 continue;
             };
             let forms: Vec<&str> = o.sent.iter().map(|(q, _)| p4b_kind(q)).collect();
-            let last = forms.last().copied();
             let nodes = forms.iter().filter(|f| **f == "node").count();
-            if (forms.len(), nodes, last) != (6, 2, Some("re-read list")) {
+            let last_two = forms.len() == 6
+                && forms[4..].iter().all(|f| *f == "raw grouped push")
+                && forms[..4].iter().all(|f| *f != "raw grouped push");
+            if (forms.len(), nodes, last_two) != (6, 2, true) {
                 failures.push(format!("{k}: {forms:?}"));
             }
             // §4's charge, and main's answer (b10s2's grid is not the
@@ -10891,12 +10925,12 @@ async fn t_p4b_8_a_late_histogram_drops_the_kept_node() {
             continue;
         };
         let refused = rec
-            .get(&p4b_key("full", "wbig", org, Some(30_350), Some(442_439)))
+            .get(&p4b_key("full", "wbig", org, Some(30_350), Some(30_600)))
             .map(|c| c.status.as_str());
-        if refused != Some("MetricSamples { cap: 442439 }") {
-            failures.push(format!("wbig 30,350 '{org}' at 442,439: {refused:?}"));
+        if refused != Some("MetricSamples { cap: 30600 }") {
+            failures.push(format!("wbig 30,350 '{org}' at 30,600: {refused:?}"));
         }
-        if (o.status.as_str(), o.charge, o.sent.len()) != ("ok", 442_440, 4) {
+        if (o.status.as_str(), o.charge, o.sent.len()) != ("ok", 30_601, 5) {
             failures.push(format!(
                 "wbig 30,350 '{org}': {} {} in {}",
                 o.status,
@@ -10908,12 +10942,15 @@ async fn t_p4b_8_a_late_histogram_drops_the_kept_node() {
             continue;
         };
         let forms: Vec<&str> = o.sent.iter().map(|(q, _)| p4b_kind(q)).collect();
-        let ok = forms.len() == 5
+        let ok = forms.len() == 4
             && forms[..2] == ["node", "node"]
-            && forms[2..4].iter().all(|f| *f == "routed list")
-            && forms[4] == "re-read list";
+            && forms[2..].iter().all(|f| *f == "raw grouped push")
+            && (o.status.as_str(), o.charge) == ("ok", 21_601);
         if !ok {
-            failures.push(format!("wbig 54,000 '{org}': {forms:?}"));
+            failures.push(format!(
+                "wbig 54,000 '{org}': {} {} {forms:?}",
+                o.status, o.charge
+            ));
         }
     }
     assert!(failures.is_empty(), "T-P4b-8:\n{}", failures.join("\n"));
@@ -10988,50 +11025,50 @@ const P4B_BANDS: &[(&str, &str, u64, u64, &str)] = &[
         "b10s",
         "",
         3378,
-        5719,
-        "label lookup:792 label lookup:794 node:3377 re-read lookup:3714 routed list:2989 routed lookup:5955",
+        4740,
+        "label lookup:792 label lookup:794 node:3377 raw grouped push:2492 re-read lookup:3714 routed lookup:5955",
     ),
     (
         "b10s",
         "",
         3441,
-        5719,
-        "label lookup:792 label lookup:794 node:3377 re-read lookup:3714 routed list:2989 routed lookup:5955",
+        4740,
+        "label lookup:792 label lookup:794 node:3377 raw grouped push:2492 re-read lookup:3714 routed lookup:5955",
     ),
     (
         "b10s",
         "",
         3505,
-        5719,
-        "label lookup:792 label lookup:794 node:3377 re-read lookup:3714 routed list:2989 routed lookup:5955",
+        4740,
+        "label lookup:792 label lookup:794 node:3377 raw grouped push:2492 re-read lookup:3714 routed lookup:5955",
     ),
     (
         "b10s",
         "",
         3506,
-        5719,
-        "label lookup:792 label lookup:794 node:3377 re-read list:1889 routed list:2989 routed list:3505",
+        4740,
+        "label lookup:792 label lookup:794 node:3377 raw grouped push:2492 re-read list:1889 routed list:3505",
     ),
     (
         "b10s",
         "",
         3691,
-        5719,
-        "label lookup:792 label lookup:794 node:3377 re-read list:1889 routed list:2989 routed list:3505",
+        4740,
+        "label lookup:792 label lookup:794 node:3377 raw grouped push:2492 re-read list:1889 routed list:3505",
     ),
     (
         "b10s",
         "",
         3877,
-        5719,
-        "label lookup:792 label lookup:794 node:3377 re-read list:1889 routed list:2989 routed list:3505",
+        4740,
+        "label lookup:792 label lookup:794 node:3377 raw grouped push:2492 re-read list:1889 routed list:3505",
     ),
     (
         "b10s",
         "",
         3878,
-        5002,
-        "label lookup:792 label lookup:794 node:3377 node:3877 re-read list:1889 routed list:2989",
+        467,
+        "label lookup:792 label lookup:794 node:3377 node:3877 raw grouped push:2492 raw grouped push:2893",
     ),
     (
         "b10s",
@@ -11121,50 +11158,50 @@ const P4B_BANDS: &[(&str, &str, u64, u64, &str)] = &[
         "b10s",
         "t2",
         3382,
-        5719,
-        "label lookup:798 label lookup:800 node:3381 re-read lookup:3732 routed list:2997 routed lookup:5985",
+        4740,
+        "label lookup:798 label lookup:800 node:3381 raw grouped push:2496 re-read lookup:3732 routed lookup:5985",
     ),
     (
         "b10s",
         "t2",
         3447,
-        5719,
-        "label lookup:798 label lookup:800 node:3381 re-read lookup:3732 routed list:2997 routed lookup:5985",
+        4740,
+        "label lookup:798 label lookup:800 node:3381 raw grouped push:2496 re-read lookup:3732 routed lookup:5985",
     ),
     (
         "b10s",
         "t2",
         3513,
-        5719,
-        "label lookup:798 label lookup:800 node:3381 re-read lookup:3732 routed list:2997 routed lookup:5985",
+        4740,
+        "label lookup:798 label lookup:800 node:3381 raw grouped push:2496 re-read lookup:3732 routed lookup:5985",
     ),
     (
         "b10s",
         "t2",
         3514,
-        5719,
-        "label lookup:798 label lookup:800 node:3381 re-read list:1893 routed list:2997 routed list:3513",
+        4740,
+        "label lookup:798 label lookup:800 node:3381 raw grouped push:2496 re-read list:1893 routed list:3513",
     ),
     (
         "b10s",
         "t2",
         3697,
-        5719,
-        "label lookup:798 label lookup:800 node:3381 re-read list:1893 routed list:2997 routed list:3513",
+        4740,
+        "label lookup:798 label lookup:800 node:3381 raw grouped push:2496 re-read list:1893 routed list:3513",
     ),
     (
         "b10s",
         "t2",
         3881,
-        5719,
-        "label lookup:798 label lookup:800 node:3381 re-read list:1893 routed list:2997 routed list:3513",
+        4740,
+        "label lookup:798 label lookup:800 node:3381 raw grouped push:2496 re-read list:1893 routed list:3513",
     ),
     (
         "b10s",
         "t2",
         3882,
-        5008,
-        "label lookup:798 label lookup:800 node:3381 node:3881 re-read list:1893 routed list:2997",
+        479,
+        "label lookup:798 label lookup:800 node:3381 node:3881 raw grouped push:2496 raw grouped push:2897",
     ),
     (
         "b10s",
@@ -11254,50 +11291,50 @@ const P4B_BANDS: &[(&str, &str, u64, u64, &str)] = &[
         "b10s2",
         "",
         3378,
-        5706,
-        "label lookup:792 label lookup:794 node:3377 re-read lookup:3714 routed list:2989 routed lookup:5955",
+        4728,
+        "label lookup:792 label lookup:794 node:3377 raw grouped push:2492 re-read lookup:3714 routed lookup:5955",
     ),
     (
         "b10s2",
         "",
         3441,
-        5706,
-        "label lookup:792 label lookup:794 node:3377 re-read lookup:3714 routed list:2989 routed lookup:5955",
+        4728,
+        "label lookup:792 label lookup:794 node:3377 raw grouped push:2492 re-read lookup:3714 routed lookup:5955",
     ),
     (
         "b10s2",
         "",
         3505,
-        5706,
-        "label lookup:792 label lookup:794 node:3377 re-read lookup:3714 routed list:2989 routed lookup:5955",
+        4728,
+        "label lookup:792 label lookup:794 node:3377 raw grouped push:2492 re-read lookup:3714 routed lookup:5955",
     ),
     (
         "b10s2",
         "",
         3506,
-        5706,
-        "label lookup:792 label lookup:794 node:3377 re-read list:1889 routed list:2989 routed list:3505",
+        4728,
+        "label lookup:792 label lookup:794 node:3377 raw grouped push:2492 re-read list:1889 routed list:3505",
     ),
     (
         "b10s2",
         "",
         3691,
-        5706,
-        "label lookup:792 label lookup:794 node:3377 re-read list:1889 routed list:2989 routed list:3505",
+        4728,
+        "label lookup:792 label lookup:794 node:3377 raw grouped push:2492 re-read list:1889 routed list:3505",
     ),
     (
         "b10s2",
         "",
         3877,
-        5706,
-        "label lookup:792 label lookup:794 node:3377 re-read list:1889 routed list:2989 routed list:3505",
+        4728,
+        "label lookup:792 label lookup:794 node:3377 raw grouped push:2492 re-read list:1889 routed list:3505",
     ),
     (
         "b10s2",
         "",
         3878,
-        4995,
-        "label lookup:792 label lookup:794 node:3377 node:3877 re-read list:1889 routed list:2989",
+        712,
+        "label lookup:792 label lookup:794 node:3377 node:3877 raw grouped push:2492 raw grouped push:2893",
     ),
     (
         "b10s2",
@@ -11387,50 +11424,50 @@ const P4B_BANDS: &[(&str, &str, u64, u64, &str)] = &[
         "b10s2",
         "t2",
         3382,
-        5706,
-        "label lookup:798 label lookup:800 node:3381 re-read lookup:3732 routed list:2997 routed lookup:5985",
+        4728,
+        "label lookup:798 label lookup:800 node:3381 raw grouped push:2496 re-read lookup:3732 routed lookup:5985",
     ),
     (
         "b10s2",
         "t2",
         3447,
-        5706,
-        "label lookup:798 label lookup:800 node:3381 re-read lookup:3732 routed list:2997 routed lookup:5985",
+        4728,
+        "label lookup:798 label lookup:800 node:3381 raw grouped push:2496 re-read lookup:3732 routed lookup:5985",
     ),
     (
         "b10s2",
         "t2",
         3513,
-        5706,
-        "label lookup:798 label lookup:800 node:3381 re-read lookup:3732 routed list:2997 routed lookup:5985",
+        4728,
+        "label lookup:798 label lookup:800 node:3381 raw grouped push:2496 re-read lookup:3732 routed lookup:5985",
     ),
     (
         "b10s2",
         "t2",
         3514,
-        5706,
-        "label lookup:798 label lookup:800 node:3381 re-read list:1893 routed list:2997 routed list:3513",
+        4728,
+        "label lookup:798 label lookup:800 node:3381 raw grouped push:2496 re-read list:1893 routed list:3513",
     ),
     (
         "b10s2",
         "t2",
         3697,
-        5706,
-        "label lookup:798 label lookup:800 node:3381 re-read list:1893 routed list:2997 routed list:3513",
+        4728,
+        "label lookup:798 label lookup:800 node:3381 raw grouped push:2496 re-read list:1893 routed list:3513",
     ),
     (
         "b10s2",
         "t2",
         3881,
-        5706,
-        "label lookup:798 label lookup:800 node:3381 re-read list:1893 routed list:2997 routed list:3513",
+        4728,
+        "label lookup:798 label lookup:800 node:3381 raw grouped push:2496 re-read list:1893 routed list:3513",
     ),
     (
         "b10s2",
         "t2",
         3882,
-        5001,
-        "label lookup:798 label lookup:800 node:3381 node:3881 re-read list:1893 routed list:2997",
+        715,
+        "label lookup:798 label lookup:800 node:3381 node:3881 raw grouped push:2496 raw grouped push:2897",
     ),
     (
         "b10s2",
@@ -11564,29 +11601,29 @@ const P4B_BANDS: &[(&str, &str, u64, u64, &str)] = &[
         "b29",
         "",
         3378,
-        5719,
-        "label lookup:792 label lookup:794 node:3377 re-read lookup:3714 routed list:2989 routed lookup:5955",
+        4740,
+        "label lookup:792 label lookup:794 node:3377 raw grouped push:2492 re-read lookup:3714 routed lookup:5955",
     ),
     (
         "b29",
         "",
         3441,
-        5719,
-        "label lookup:792 label lookup:794 node:3377 re-read lookup:3714 routed list:2989 routed lookup:5955",
+        4740,
+        "label lookup:792 label lookup:794 node:3377 raw grouped push:2492 re-read lookup:3714 routed lookup:5955",
     ),
     (
         "b29",
         "",
         3505,
-        5719,
-        "label lookup:792 label lookup:794 node:3377 re-read lookup:3714 routed list:2989 routed lookup:5955",
+        4740,
+        "label lookup:792 label lookup:794 node:3377 raw grouped push:2492 re-read lookup:3714 routed lookup:5955",
     ),
     (
         "b29",
         "",
         3506,
-        5719,
-        "label lookup:792 label lookup:794 node:3377 re-read list:1889 routed list:2989 routed list:3505",
+        4740,
+        "label lookup:792 label lookup:794 node:3377 raw grouped push:2492 re-read list:1889 routed list:3505",
     ),
     (
         "b29",
@@ -11676,29 +11713,29 @@ const P4B_BANDS: &[(&str, &str, u64, u64, &str)] = &[
         "b29",
         "t2",
         3382,
-        5719,
-        "label lookup:798 label lookup:800 node:3381 re-read lookup:3732 routed list:2997 routed lookup:5985",
+        4740,
+        "label lookup:798 label lookup:800 node:3381 raw grouped push:2496 re-read lookup:3732 routed lookup:5985",
     ),
     (
         "b29",
         "t2",
         3447,
-        5719,
-        "label lookup:798 label lookup:800 node:3381 re-read lookup:3732 routed list:2997 routed lookup:5985",
+        4740,
+        "label lookup:798 label lookup:800 node:3381 raw grouped push:2496 re-read lookup:3732 routed lookup:5985",
     ),
     (
         "b29",
         "t2",
         3513,
-        5719,
-        "label lookup:798 label lookup:800 node:3381 re-read lookup:3732 routed list:2997 routed lookup:5985",
+        4740,
+        "label lookup:798 label lookup:800 node:3381 raw grouped push:2496 re-read lookup:3732 routed lookup:5985",
     ),
     (
         "b29",
         "t2",
         3514,
-        5719,
-        "label lookup:798 label lookup:800 node:3381 re-read list:1893 routed list:2997 routed list:3513",
+        4740,
+        "label lookup:798 label lookup:800 node:3381 raw grouped push:2496 re-read list:1893 routed list:3513",
     ),
     (
         "b29",
@@ -11775,12 +11812,12 @@ const P4B_BANDS: &[(&str, &str, u64, u64, &str)] = &[
     ("b9", "", 2989, 980, "routed lookup:5949"),
     ("b9", "", 2990, 980, "routed list:2989"),
     ("b9", "", 3377, 980, "routed list:2989"),
-    ("b9", "", 3378, 980, "node:3377 routed list:2989"),
+    ("b9", "", 3378, 1, "node:3377 raw grouped push:2492"),
     ("b9", "t2", 2500, 980, "routed lookup:5979"),
     ("b9", "t2", 2997, 980, "routed lookup:5979"),
     ("b9", "t2", 2998, 980, "routed list:2997"),
     ("b9", "t2", 3381, 980, "routed list:2997"),
-    ("b9", "t2", 3382, 980, "node:3381 routed list:2997"),
+    ("b9", "t2", 3382, 1, "node:3381 raw grouped push:2496"),
     ("wb", "", 29500, 9000, "routed lookup:5981"),
     ("wb", "", 40000, 30, "node:29989"),
     ("wb", "t2", 29500, 9000, "routed lookup:6011"),
@@ -11845,29 +11882,29 @@ const P4B_BANDS: &[(&str, &str, u64, u64, &str)] = &[
         "wbig",
         "",
         10000,
-        433440,
-        "node:3379 routed list:2990 routed lookup:6108",
+        432001,
+        "node:3379 raw grouped push:2493 routed lookup:6108",
     ),
     (
         "wbig",
         "",
         16000,
-        433440,
-        "node:3379 routed list:15857 routed lookup:6108",
+        432001,
+        "node:3379 raw grouped push:2493 routed lookup:6108",
     ),
     (
         "wbig",
         "",
         16246,
-        433440,
-        "node:3379 routed list:15857 routed lookup:6108",
+        432001,
+        "node:3379 raw grouped push:2493 routed lookup:6108",
     ),
     (
         "wbig",
         "",
         16247,
-        433440,
-        "node:16246 routed list:15857 routed lookup:6108",
+        432001,
+        "node:16246 raw grouped push:2493 routed lookup:6108",
     ),
     (
         "wbig",
@@ -11887,29 +11924,29 @@ const P4B_BANDS: &[(&str, &str, u64, u64, &str)] = &[
         "wbig",
         "",
         30000,
-        433440,
-        "node:16246 routed list:15857 routed lookup:6108",
+        432001,
+        "node:16246 raw grouped push:2493 routed lookup:6108",
     ),
     (
         "wbig",
         "",
         30350,
-        442440,
-        "node:16246 node:30300 re-read lookup:3731 routed list:15857",
+        30601,
+        "node:16246 node:30300 raw grouped push:16695 raw grouped push:2493 raw grouped push:5183",
     ),
     (
         "wbig",
         "",
         30427,
-        442440,
-        "node:16246 node:30300 re-read lookup:3731 routed list:15857",
+        30601,
+        "node:16246 node:30300 raw grouped push:16695 raw grouped push:2493 raw grouped push:5183",
     ),
     (
         "wbig",
         "",
         30428,
-        433440,
-        "node:16246 node:30427 routed list:15857 routed lookup:6108",
+        21601,
+        "node:16246 node:30427 raw grouped push:16695 raw grouped push:2493 raw grouped push:5183",
     ),
     (
         "wbig",
@@ -11922,50 +11959,50 @@ const P4B_BANDS: &[(&str, &str, u64, u64, &str)] = &[
         "wbig",
         "",
         3380,
-        442440,
-        "node:3379 re-read lookup:3731 routed list:2990 routed lookup:5981",
+        441001,
+        "node:3379 raw grouped push:2493 re-read lookup:3731 routed lookup:5981",
     ),
     (
         "wbig",
         "",
         54000,
-        442440,
-        "node:16246 node:30427 re-read list:27111 routed list:15857 routed list:53950",
+        21601,
+        "node:16246 node:30427 raw grouped push:16695 raw grouped push:2493",
     ),
     (
         "wbig",
         "",
         6000,
-        442440,
-        "node:3379 re-read lookup:3731 routed list:2990 routed lookup:5981",
+        441001,
+        "node:3379 raw grouped push:2493 re-read lookup:3731 routed lookup:5981",
     ),
     (
         "wbig",
         "t2",
         10000,
-        433440,
-        "node:3383 routed list:2998 routed lookup:6138",
+        432001,
+        "node:3383 raw grouped push:2497 routed lookup:6138",
     ),
     (
         "wbig",
         "t2",
         16000,
-        433440,
-        "node:3383 routed list:15865 routed lookup:6138",
+        432001,
+        "node:3383 raw grouped push:2497 routed lookup:6138",
     ),
     (
         "wbig",
         "t2",
         16250,
-        433440,
-        "node:3383 routed list:15865 routed lookup:6138",
+        432001,
+        "node:3383 raw grouped push:2497 routed lookup:6138",
     ),
     (
         "wbig",
         "t2",
         16251,
-        433440,
-        "node:16250 routed list:15865 routed lookup:6138",
+        432001,
+        "node:16250 raw grouped push:2497 routed lookup:6138",
     ),
     (
         "wbig",
@@ -11985,29 +12022,29 @@ const P4B_BANDS: &[(&str, &str, u64, u64, &str)] = &[
         "wbig",
         "t2",
         30000,
-        433440,
-        "node:16250 routed list:15865 routed lookup:6138",
+        432001,
+        "node:16250 raw grouped push:2497 routed lookup:6138",
     ),
     (
         "wbig",
         "t2",
         30350,
-        442440,
-        "node:16250 node:30304 re-read lookup:3749 routed list:15865",
+        30601,
+        "node:16250 node:30304 raw grouped push:16699 raw grouped push:2497 raw grouped push:5193",
     ),
     (
         "wbig",
         "t2",
         30431,
-        442440,
-        "node:16250 node:30304 re-read lookup:3749 routed list:15865",
+        30601,
+        "node:16250 node:30304 raw grouped push:16699 raw grouped push:2497 raw grouped push:5193",
     ),
     (
         "wbig",
         "t2",
         30432,
-        433440,
-        "node:16250 node:30431 routed list:15865 routed lookup:6138",
+        21601,
+        "node:16250 node:30431 raw grouped push:16699 raw grouped push:2497 raw grouped push:5193",
     ),
     (
         "wbig",
@@ -12020,30 +12057,79 @@ const P4B_BANDS: &[(&str, &str, u64, u64, &str)] = &[
         "wbig",
         "t2",
         3384,
-        442440,
-        "node:3383 re-read lookup:3749 routed list:2998 routed lookup:6011",
+        441001,
+        "node:3383 raw grouped push:2497 re-read lookup:3749 routed lookup:6011",
     ),
     (
         "wbig",
         "t2",
         54000,
-        442440,
-        "node:16250 node:30431 re-read list:27115 routed list:15865 routed list:53958",
+        21601,
+        "node:16250 node:30431 raw grouped push:16699 raw grouped push:2497",
     ),
     (
         "wbig",
         "t2",
         6000,
-        442440,
-        "node:3383 re-read lookup:3749 routed list:2998 routed lookup:6011",
+        441001,
+        "node:3383 raw grouped push:2497 re-read lookup:3749 routed lookup:6011",
     ),
+];
+
+/// Issue #989 step P9 (plan-P9 §A.2): each P4b cap band P9 moves, by its
+/// first sampled cap (`None` the default): the base's charge (its
+/// committed record before the change) and the change's. In every one the
+/// change's charge is the lower, so at a budget equal to it the change
+/// answers and the base refuses: T-P4b-9's switching row, the change
+/// refused one below.
+const P4B_SWITCH: &[(&str, &str, Option<u64>, u64, u64)] = &[
+    ("b10", "", None, 4769, 234),
+    ("b10", "t2", None, 4769, 240),
+    ("b10s", "", Some(3378), 5719, 4740),
+    ("b10s", "", Some(3506), 5719, 4740),
+    ("b10s", "", Some(3878), 5002, 467),
+    ("b10s", "t2", Some(3382), 5719, 4740),
+    ("b10s", "t2", Some(3514), 5719, 4740),
+    ("b10s", "t2", Some(3882), 5008, 479),
+    ("b10s2", "", Some(3378), 5706, 4728),
+    ("b10s2", "", Some(3506), 5706, 4728),
+    ("b10s2", "", Some(3878), 4995, 712),
+    ("b10s2", "t2", Some(3382), 5706, 4728),
+    ("b10s2", "t2", Some(3514), 5706, 4728),
+    ("b10s2", "t2", Some(3882), 5001, 715),
+    ("b15", "", None, 7069, 73),
+    ("b15", "t2", None, 7069, 73),
+    ("b29", "", Some(3378), 5719, 4740),
+    ("b29", "", Some(3506), 5719, 4740),
+    ("b29", "t2", Some(3382), 5719, 4740),
+    ("b29", "t2", Some(3514), 5719, 4740),
+    ("b9", "", Some(3378), 980, 1),
+    ("b9", "t2", Some(3382), 980, 1),
+    ("wbig", "", Some(3380), 442_440, 441_001),
+    ("wbig", "", Some(10_000), 433_440, 432_001),
+    ("wbig", "", Some(16_000), 433_440, 432_001),
+    ("wbig", "", Some(16_247), 433_440, 432_001),
+    ("wbig", "", Some(30_350), 442_440, 30_601),
+    ("wbig", "", Some(30_428), 433_440, 21_601),
+    ("wbig", "", Some(54_000), 442_440, 21_601),
+    ("wbig", "", None, 433_440, 21_601),
+    ("wbig", "t2", Some(3384), 442_440, 441_001),
+    ("wbig", "t2", Some(10_000), 433_440, 432_001),
+    ("wbig", "t2", Some(16_000), 433_440, 432_001),
+    ("wbig", "t2", Some(16_251), 433_440, 432_001),
+    ("wbig", "t2", Some(30_350), 442_440, 30_601),
+    ("wbig", "t2", Some(30_432), 433_440, 21_601),
+    ("wbig", "t2", Some(54_000), 442_440, 21_601),
+    ("wbig", "t2", None, 433_440, 21_601),
 ];
 
 /// **T-P4b-9**: every pinned cap of §6, each tenant at its own caps: the
 /// statements sent (kind and length; T-P4b-4 holds their settings), the
 /// charge, and the explain: below the node's length its
 /// `declined: StatementTooLarge` stage then the fallback's stages; above it
-/// the node's `grouped_fetch`.
+/// the node's `grouped_fetch`. Issue #989 step P9: each band P9 moves, at
+/// the change's charge (answered; the base's charge above it, so the base
+/// refuses there) and one below (refused), [`P4B_SWITCH`].
 #[tokio::test(flavor = "multi_thread")]
 async fn t_p4b_9_each_cap_band_takes_its_form() {
     if skipping() {
@@ -12094,6 +12180,29 @@ async fn t_p4b_9_each_cap_band_takes_its_form() {
         .sum();
     if p4b_only().is_none() && seen != pins {
         failures.push(format!("{seen} bands checked, {pins} pins"));
+    }
+    // Issue #989 step P9: a switching row a band, at the change's charge.
+    for (id, org, scap, base, change) in P4B_SWITCH {
+        if p4b_only().is_some_and(|only| !only.iter().any(|o| o == id)) {
+            continue;
+        }
+        let k = p4b_key("full", id, org, *scap, None);
+        let status = |cap: u64| {
+            rec.get(&p4b_key("full", id, org, *scap, Some(cap)))
+                .map(|c| c.status.clone())
+        };
+        let charge = rec.get(&k).map(|o| (o.status.as_str(), o.charge));
+        if charge != Some(("ok", *change))
+            || base <= change
+            || status(*change).as_deref() != Some("ok")
+            || status(change - 1) != Some(format!("MetricSamples {{ cap: {} }}", change - 1))
+        {
+            failures.push(format!(
+                "{k}: switching row: {charge:?}, at {change} {:?}, one below {:?}; the base's {base}",
+                status(*change),
+                status(change - 1)
+            ));
+        }
     }
     assert!(failures.is_empty(), "T-P4b-9:\n{}", failures.join("\n"));
 }
@@ -12244,4 +12353,979 @@ async fn t_p4b_10_both_forms_answer_alike() {
         failures.push(format!("{compared} nodes compared"));
     }
     assert!(failures.is_empty(), "T-P4b-10:\n{}", failures.join("\n"));
+}
+
+// ---------------------------------------- issue #989 step P9, T-P9-9
+
+/// plan-P9 §A's cases: id, query, whether an instant at the anchor, and
+/// the database it reads (k12 the lagging one).
+const P9_CASES: [(&str, &str, bool, P4Db); 16] = [
+    (
+        "k1",
+        r#"sum(rate(m_total{job="x"}[5m])) + count(last_over_time(h[5m]))"#,
+        false,
+        P4Db::Wide,
+    ),
+    (
+        "k3",
+        "sum(rate(w904_total[5m])) + count(last_over_time(h[5m]))",
+        false,
+        P4Db::Wide,
+    ),
+    (
+        "k5",
+        "sum(rate(w904_total[5m]) / rate(w904_total[5m])) + count(last_over_time(h[5m]))",
+        false,
+        P4Db::Wide,
+    ),
+    (
+        "k6",
+        r#"sum(rate(m_total{job="x"}[5m]) + irate(n_total{job="x"}[5m])) + count(last_over_time(h[5m]))"#,
+        false,
+        P4Db::Wide,
+    ),
+    (
+        "k11",
+        r#"sum(rate(m_total{job="x"}[5m]) * on(i) rate(n_total{job="x"}[5m])) + count(last_over_time(h[5m]))"#,
+        false,
+        P4Db::Wide,
+    ),
+    (
+        "k12",
+        r#"sum(rate(m_total{job="x"}[5m])) + count(last_over_time(h[5m]))"#,
+        false,
+        P4Db::Lag,
+    ),
+    (
+        "k8",
+        r#"sum(rate(m_total{job="x"}[5m])) + count(sum(rate(h[5m])))"#,
+        false,
+        P4Db::Wide,
+    ),
+    ("k7", "sum(rate(h[5m]))", false, P4Db::Wide),
+    (
+        "k9",
+        r#"sum(rate(m_total{job="x"}[5m])) + count(last_over_time(h[5m]))"#,
+        true,
+        P4Db::Wide,
+    ),
+    (
+        "k10",
+        r#"sum(rate(w904_total[5m])) + count(last_over_time(m_total{job="x"}[5m]))"#,
+        false,
+        P4Db::Wide,
+    ),
+    (
+        "k2b",
+        r#"sum by (i) (rate(m_total{job="x"}[5m])) + on() group_left count(last_over_time(h[5m]))"#,
+        false,
+        P4Db::Wide,
+    ),
+    (
+        "k4b",
+        "sum by (k1) (rate(w904_total[5m])) + on() group_left count(last_over_time(h[5m]))",
+        false,
+        P4Db::Wide,
+    ),
+    (
+        "k13b",
+        r#"sum by (i) (rate(m_total{job="x"}[5m])) + on() group_left sum(rate(n_total{job="x"}[5m])) + on() group_left count(last_over_time(h[5m]))"#,
+        false,
+        P4Db::Wide,
+    ),
+    (
+        "k14b",
+        r#"max by (i) (g{job="x"}) + on() group_left count(last_over_time(h[5m]))"#,
+        false,
+        P4Db::Wide,
+    ),
+    ("k15", "count(h)", false, P4Db::Wide),
+    (
+        "k16",
+        r#"max by (i) (g{job="x"}) or count(h)"#,
+        false,
+        P4Db::Wide,
+    ),
+];
+
+/// plan-P9 §A, a case's uncapped charge, statement count and lag record
+/// (each statement's `max_replica_delay_for_distributed_queries`, `-`
+/// when not sent, sorted), on the base and after the change, by tenant.
+#[allow(clippy::type_complexity)]
+fn p9_declared(id: &str, org: &str) -> ((u64, usize, &'static str), (u64, usize, &'static str)) {
+    let t2 = org == "t2";
+    match id {
+        "k1" | "k12" => (
+            (if t2 { 11_362 } else { 9_942 }, 3, "5,5,5"),
+            (1_769, 3, "5,5,5"),
+        ),
+        "k3" => ((1_421_422, 3, "5,5,5"), (1_769, 3, "5,5,5")),
+        "k5" => ((2_841_422, 4, "5,5,5,5"), (1_769, 3, "-,5,5")),
+        "k6" => (
+            (if t2 { 21_302 } else { 18_462 }, 4, "-,5,5,5"),
+            (1_769, 3, "-,5,5"),
+        ),
+        "k11" => (
+            (if t2 { 21_302 } else { 18_462 }, 4, "5,5,5,5"),
+            (1_769, 3, "5,5,5"),
+        ),
+        "k8" => (
+            (if t2 { 11_364 } else { 9_944 }, 4, "5,5,5,5"),
+            (1_771, 4, "5,5,5,5"),
+        ),
+        "k7" => ((1_422, 2, "5,5"), (1_422, 2, "5,5")),
+        "k9" => ((42, 2, "5,5"), (42, 2, "5,5")),
+        "k10" => {
+            let c = if t2 { 2_833 } else { 2_478 };
+            ((c, 2, "5,5"), (c, 2, "5,5"))
+        }
+        "k2b" => (
+            (if t2 { 11_362 } else { 9_942 }, 3, "5,5,5"),
+            (if t2 { 3_845 } else { 3_499 }, 3, "5,5,5"),
+        ),
+        "k4b" => ((1_421_422, 3, "5,5,5"), (2_461, 3, "5,5,5")),
+        "k13b" => (
+            (if t2 { 21_304 } else { 18_464 }, 5, "5,5,5,5,5"),
+            (if t2 { 4_194 } else { 3_848 }, 5, "5,5,5,5,5"),
+        ),
+        "k14b" => ((7_020, 3, "5,5,5"), (2_804, 3, "-,5,5")),
+        "k15" => ((1_400, 2, "5,5"), (1, 2, "-,5")),
+        "k16" => ((7_000, 4, "5,5,5,5"), (1_385, 4, "-,-,5,5")),
+        other => panic!("{other}: not a P9 case"),
+    }
+}
+
+/// The cases whose request reads no native histogram's routed statement
+/// or none that turns it raw: every field equal to the base's (k7's node
+/// declines on its own histograms, as on the base; k9 is an instant; k10
+/// has no histogram).
+const P9_UNMOVED: [&str; 3] = ["k7", "k9", "k10"];
+
+/// plan-P9 §A.1's statement caps that apply to a case, by tenant, beside
+/// the default: each band edge's two sides. The one edge §A's cases reach
+/// is k6's raw join's text cap: at its length `L` (11,938 bytes; `t2`
+/// 12,089) it declines and reads its sides by their fallbacks while the
+/// level node (11,723; `t2` 12,057) fits; at `L + 1` it is sent. Every
+/// other case's push is shorter than a statement the request sends first,
+/// so no cap declines it alone.
+fn p9_caps(id: &str, org: &str) -> &'static [u64] {
+    match (id, org == "t2") {
+        ("k6", false) => &[11_938, 11_939],
+        ("k6", true) => &[12_089, 12_090],
+        _ => &[],
+    }
+}
+
+/// The query log of T-P9-9's user keeps a statement's first this many
+/// bytes, above every statement the cases send (k3's push lists 4,000
+/// IDs).
+const P9_LOG_CUT: usize = 4_000_000;
+
+/// T-P9-9's anchor: the latest 20:00 UTC at least a minute before the
+/// server's clock. A fixed time of day, on P4c's two-hour and 1,440 s
+/// lattices, its six hours and the first registration's hour inside one
+/// UTC day (`p4_anchor`), so the ID statements' hour masks are the same on
+/// every run.
+async fn p9_anchor() -> i64 {
+    let now = count_on(
+        &ChClient::new(shard1_config("default"))
+            .await
+            .expect("connect"),
+        "SELECT toUInt64(toUnixTimestamp64Milli(now64(3))) AS n",
+    )
+    .await as i64;
+    let at = (now - MIN).div_euclid(DAY) * DAY + 20 * HOUR;
+    if at <= now - MIN { at } else { at - DAY }
+}
+
+/// One P9 database: P4c's data at `a`, its levels built to the end, or
+/// (`lag`) its 60 s level built to 48 minutes before it; the 16-day cache
+/// as of a minute after `a`; the engine connected as `user`.
+async fn p9_database(name: &str, a: i64, lag: bool, user: &str) -> P4bDb {
+    let f = p4_land(name, a).await;
+    if lag {
+        build_level_to(&f, a - 48 * MIN).await;
+        for node in [&f.shard1, &f.shard2] {
+            until_idle_on(node, &f.db, 720).await;
+        }
+        exec(
+            &f.shard1b,
+            &format!("SYSTEM SYNC REPLICA {}.metric_samples_720s", f.db),
+        )
+        .await;
+    } else {
+        cc_levels(&f).await;
+    }
+    p4_merge_levels(&f).await;
+    for stmt in [
+        format!("DROP USER IF EXISTS {user}"),
+        format!(
+            "CREATE USER {user} IDENTIFIED WITH no_password \
+             SETTINGS log_queries_cut_to_length = {P9_LOG_CUT}"
+        ),
+        format!("GRANT SELECT ON {}.* TO {user}", f.db),
+    ] {
+        exec(&f.shard1, &stmt).await;
+    }
+    let slot = cc_slot(&f).await;
+    let warm = cc_cache_at(&f, 16 * 24 * HOUR, a + MIN).await;
+    P4bDb {
+        f,
+        slot,
+        short: Arc::clone(&warm),
+        warm,
+        user: Some(user.to_string()),
+    }
+}
+
+/// Every statement each comment under `prefix` sent, in start order, with
+/// its kept settings, start and finish (microseconds).
+async fn p9_logged(
+    f: &Fixture,
+    prefix: &str,
+) -> std::collections::HashMap<String, Vec<(String, String, u64, u64)>> {
+    #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize)]
+    struct Logged {
+        log_comment: String,
+        query: String,
+        settings: String,
+        start: u64,
+        finish: u64,
+    }
+    for node in [&f.shard1, &f.shard2, &f.shard1b] {
+        exec(node, "SYSTEM FLUSH LOGS").await;
+    }
+    let filter = format!("is_initial_query AND startsWith(log_comment, '{prefix}')");
+    settle_query_log(&[&f.shard1], &filter, 0).await;
+    let keys = CC_SETTINGS
+        .iter()
+        .map(|k| format!("'{k}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT log_comment, query, arrayStringConcat(arrayMap(k -> concat(k, '=', Settings[k]), \
+                arraySort(arrayFilter(k -> k IN ({keys}), mapKeys(Settings)))), ',') AS settings, \
+                toUInt64(toUnixTimestamp64Micro(query_start_time_microseconds)) AS start, \
+                toUInt64(toUnixTimestamp64Micro(event_time_microseconds)) AS finish \
+         FROM system.query_log \
+         WHERE type IN ('QueryFinish', 'ExceptionWhileProcessing', 'ExceptionBeforeStart') \
+           AND {filter} \
+         ORDER BY log_comment, query_start_time_microseconds"
+    );
+    let mut stream = f
+        .shard1
+        .query_stream::<Logged>(&sql, &QuerySettings::new())
+        .await
+        .expect("query_log");
+    let mut out: std::collections::HashMap<String, Vec<(String, String, u64, u64)>> =
+        std::collections::HashMap::new();
+    while let Some(row) = stream.next().await {
+        let row = row.expect("decode");
+        out.entry(row.log_comment).or_default().push((
+            row.query,
+            row.settings,
+            row.start,
+            row.finish,
+        ));
+    }
+    out
+}
+
+/// A request's statements by phase: a statement opens a new phase when it
+/// starts after every earlier statement finished and more than 2 ms after
+/// its phase's first start (the executor sends a phase's statements
+/// together and the next phase only after they all return).
+fn p9_phases(sent: &[(String, String, u64, u64)]) -> Vec<Vec<(String, String)>> {
+    let mut phases: Vec<Vec<(String, String)>> = Vec::new();
+    let (mut first, mut last_end) = (0u64, 0u64);
+    for (q, set, start, finish) in sent {
+        if phases.is_empty() || (*start >= last_end && start.saturating_sub(first) > 2_000) {
+            phases.push(Vec::new());
+            first = *start;
+        }
+        last_end = last_end.max(*finish);
+        phases
+            .last_mut()
+            .expect("a phase")
+            .push((q.clone(), set.clone()));
+    }
+    phases
+}
+
+/// One T-P9-9 run: the run, and its plain request's statements by phase.
+struct P9Run {
+    out: P4bOut,
+    phases: Vec<Vec<(String, String)>>,
+}
+
+/// Every T-P9-9 run, keyed `db, id, tenant, cap`, and the anchor: each
+/// case in both tenants, plain, explained and explain-only at the default
+/// statement cap and at each of [`p9_caps`]; then plain at its charge
+/// (`at charge`) and one below (`below charge`).
+async fn p9_record() -> (i64, std::collections::BTreeMap<String, P9Run>) {
+    let a = p9_anchor().await;
+    let mut out = std::collections::BTreeMap::new();
+    for (db, lag) in [("wide", false), ("lag", true)] {
+        let name = pulsus_testkit::test_db(&format!("pulsus_read_it_p9_{db}"));
+        let user = format!("{name}_log");
+        let d = p9_database(&name, a, lag, &user).await;
+        let mut runs: Vec<(String, P4bOut, P4bComments)> = Vec::new();
+        for (id, q, instant, which) in P9_CASES {
+            if (which == P4Db::Lag) != lag {
+                continue;
+            }
+            if p4b_only().is_some_and(|only| !only.iter().any(|o| o == id)) {
+                continue;
+            }
+            let case = P4bCase {
+                id,
+                q,
+                p: if instant {
+                    cc_instant(a)
+                } else {
+                    cc_range(a, P4_RANGE_MIN * MIN, MIN)
+                },
+                short: false,
+                full: !lag,
+                cut: lag,
+            };
+            for org in CC_TENANTS {
+                let key = |cap: &str| format!("{db}\t{id}\t'{org}'\t{cap}");
+                let mut o = P4bOut::default();
+                let c = p4b_run(&d, a, &case, org, None, None, true, &mut o).await;
+                let charge = (o.status == "ok").then_some(o.charge);
+                runs.push((key("-"), o, c));
+                for scap in p9_caps(id, org) {
+                    let mut o = P4bOut::default();
+                    let c = p4b_run(&d, a, &case, org, Some(*scap), None, true, &mut o).await;
+                    runs.push((key(&format!("text {scap}")), o, c));
+                }
+                for (tag, cap) in charge
+                    .filter(|c| *c > 0)
+                    .map(|c| [("at charge", c), ("below charge", c - 1)])
+                    .into_iter()
+                    .flatten()
+                {
+                    let mut o = P4bOut::default();
+                    let c = p4b_run(&d, a, &case, org, None, Some(cap), false, &mut o).await;
+                    runs.push((key(tag), o, c));
+                }
+            }
+        }
+        let logged = p9_logged(&d.f, &format!("{}_p4b_", d.f.db)).await;
+        let get = |c: &str| logged.get(c).cloned().unwrap_or_default();
+        for (k, mut o, c) in runs {
+            let plain = get(&c.plain);
+            o.sent = plain
+                .iter()
+                .map(|(q, s, ..)| (q.clone(), s.clone()))
+                .collect();
+            if let Some(e) = &c.explained {
+                o.explained_sent = get(e).into_iter().map(|(q, s, ..)| (q, s)).collect();
+            }
+            if let Some(e) = &c.only {
+                o.eo_sent = get(e).len();
+            }
+            let phases = p9_phases(&plain);
+            out.insert(k, P9Run { out: o, phases });
+        }
+        exec(&d.f.shard1, &format!("DROP USER IF EXISTS {user}")).await;
+        drop_database(&d.f.bootstrap, &d.f.db).await;
+    }
+    (a, out)
+}
+
+static P9_RECORD: tokio::sync::OnceCell<(i64, std::collections::BTreeMap<String, P9Run>)> =
+    tokio::sync::OnceCell::const_new();
+
+async fn p9_subject() -> &'static (i64, std::collections::BTreeMap<String, P9Run>) {
+    P9_RECORD.get_or_init(p9_record).await
+}
+
+/// A digest of `text`: the first 8 bytes of its sha256, hex.
+fn p9_digest(text: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(text.as_bytes())
+        .iter()
+        .take(8)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The record as `p9_statements.tsv` holds it, one block a run: its
+/// status, charge, series count and answer digest; each phase's statements
+/// (kind, length, digest of the full text with the anchor's numbers and
+/// dates as tokens, kept settings), sorted within the phase and separated
+/// by `; `, phases in order; the explained run's answer digest and stages (name, text or its
+/// form and digest, note), `rollup` and `plans`; the explain-only run's
+/// stages and statements in order and its send count. `tag` names the
+/// build the lines were recorded on.
+fn p9_text(tag: &str, a: i64, rec: &std::collections::BTreeMap<String, P9Run>) -> String {
+    let text = |sql: &str| -> String {
+        if sql.is_empty() {
+            "-".to_string()
+        } else if sql.contains("SELECT") {
+            format!("{}\t{}", p4b_form(sql), p9_digest(&cc_text(sql, a)))
+        } else {
+            cc_text(sql, a)
+        }
+    };
+    let mut s = String::new();
+    for (k, r) in rec {
+        let o = &r.out;
+        let series = o.answer.lines().count().saturating_sub(2);
+        s.push_str(&format!(
+            "=== {tag}\t{k}\t{}\t{}\t{series}\t{}\n",
+            o.status,
+            o.charge,
+            p9_digest(&o.answer)
+        ));
+        for (n, phase) in r.phases.iter().enumerate() {
+            let mut sent: Vec<String> = phase
+                .iter()
+                .map(|(q, set)| format!("{}:{}:{set}", p4b_form(q), p9_digest(&cc_text(q, a))))
+                .collect();
+            sent.sort();
+            s.push_str(&format!("phase\t{n}\t{}\n", sent.join("; ")));
+        }
+        let lag: Vec<String> = {
+            let mut l: Vec<String> = o
+                .sent
+                .iter()
+                .map(|(_, set)| {
+                    set.split(',')
+                        .find_map(|kv| {
+                            kv.strip_prefix("max_replica_delay_for_distributed_queries=")
+                        })
+                        .unwrap_or("-")
+                        .to_string()
+                })
+                .collect();
+            l.sort();
+            l
+        };
+        s.push_str(&format!("lag\t{}\n", lag.join(",")));
+        if let Some(stages) = &o.stages {
+            s.push_str(&format!(
+                "explain\t{}\trollup {}\tplans {}\n",
+                p9_digest(&o.explained_answer),
+                o.rollup,
+                o.plans
+            ));
+            for (name, sql, note) in stages {
+                s.push_str(&format!(
+                    "stage\t{name}\t{}\t{}\n",
+                    text(sql),
+                    note.as_deref().map(|n| cc_text(n, a)).unwrap_or_default()
+                ));
+            }
+        }
+        if !o.eo_status.is_empty() {
+            s.push_str(&format!(
+                "explain_only\t{}\tundetermined {}\tsent {}\n",
+                o.eo_status,
+                cc_text(&format!("{:?}", o.undetermined), a),
+                o.eo_sent
+            ));
+            for (name, sql) in &o.eo_stages {
+                s.push_str(&format!("eo_stage\t{name}\t{}\n", text(sql)));
+            }
+            for (q, set) in &o.eo_statements {
+                s.push_str(&format!("eo_statement\t{}\t{}\n", text(q), set.join(",")));
+            }
+        }
+    }
+    s
+}
+
+/// `text`'s blocks of build `tag`, by key (`db, id, tenant, cap`), each
+/// without its tag.
+fn p9_blocks(text: &str, tag: &str) -> std::collections::BTreeMap<String, String> {
+    let head = format!("=== {tag}\t");
+    let mut out = std::collections::BTreeMap::new();
+    let mut key: Option<String> = None;
+    let mut block = String::new();
+    for line in text.lines() {
+        if line.starts_with("=== ") {
+            if let Some(k) = key.take() {
+                out.insert(k, std::mem::take(&mut block));
+            }
+            block.clear();
+            if let Some(rest) = line.strip_prefix(&head) {
+                let f: Vec<&str> = rest.split('\t').collect();
+                key = Some(f[..4].join("\t"));
+                block.push_str(&f[4..].join("\t"));
+                block.push('\n');
+            }
+            continue;
+        }
+        if key.is_some() {
+            block.push_str(line);
+            block.push('\n');
+        }
+    }
+    if let Some(k) = key {
+        out.insert(k, block);
+    }
+    out
+}
+
+/// A block's lines starting `prefix`.
+fn p9_lines<'b>(block: &'b str, prefix: &str) -> Vec<&'b str> {
+    block.lines().filter(|l| l.starts_with(prefix)).collect()
+}
+
+/// Writes the record's lines, tagged `P9_TAG` (`base` or `p9`), to
+/// `P9_OUT`: `p9_statements.tsv` is the base's lines (recorded on step
+/// 9a) then the change's.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "writes the P9 lines"]
+async fn regenerate_p9_lines() {
+    assert!(should_run(), "set PULSUS_TEST_CLICKHOUSE=1");
+    let tag = std::env::var("P9_TAG").expect("P9_TAG");
+    let (a, rec) = p9_subject().await;
+    std::fs::write(
+        std::env::var("P9_OUT").expect("P9_OUT"),
+        p9_text(&tag, *a, rec),
+    )
+    .expect("write");
+}
+
+/// **T-P9-9** (issue #989 step P9): plan-P9 §A's cases on P4c's two
+/// databases, both tenants, at the default statement cap, at each band
+/// edge that applies, and at the charge and one below, through P4b's
+/// recorder with its explained and explain-only runs. Each run's line
+/// equals the change's committed line field for field: every statement
+/// sent (kind, length, digest of its whole text — the query log keeps it
+/// whole, its length checked — and settings) by phase, the plain and
+/// explained answers, the explained stages, the explain-only listing and
+/// its send count, 0. Against the base's committed lines (recorded on step
+/// 9a): the answers, the explain-only listing and the first phase are the
+/// base's in every run; the charge, statement count and lag record move
+/// as §A declares, both builds pinned; k7, k9 and k10 equal the base's
+/// field for field.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p9_9_each_case_against_the_base() {
+    if skipping() {
+        return;
+    }
+    let (a, rec) = p9_subject().await;
+    let golden = include_str!("golden/promql_compiler/p9_statements.tsv");
+    let (base, after) = (p9_blocks(golden, "base"), p9_blocks(golden, "p9"));
+    let got = p9_blocks(&p9_text("p9", *a, rec), "p9");
+    let mut failures = Vec::new();
+    // Every statement whole in the log.
+    for (k, r) in rec {
+        for (q, _) in r.out.sent.iter().chain(&r.out.explained_sent) {
+            if q.len() >= P9_LOG_CUT {
+                failures.push(format!("{k}: a statement cut at {} bytes", q.len()));
+            }
+        }
+    }
+    // The change's committed lines, field for field.
+    for (k, g) in &got {
+        match after.get(k) {
+            Some(w) if w == g => {}
+            Some(w) => failures.push(format!("{k}: {}", p4a_first_diff(g, w).unwrap_or_default())),
+            None => failures.push(format!("{k}: not in the change's lines")),
+        }
+    }
+    if p4b_only().is_none() {
+        for k in after.keys().filter(|k| !got.contains_key(*k)) {
+            failures.push(format!("{k}: not recorded"));
+        }
+    }
+    // The base's lines against the change's, as §A declares.
+    let mut compared = 0;
+    for (k, w) in &after {
+        let Some(b) = base.get(k) else {
+            failures.push(format!("{k}: no base line"));
+            continue;
+        };
+        compared += 1;
+        let f: Vec<&str> = k.split('\t').collect();
+        let (id, org, cap) = (f[1], f[2].trim_matches('\''), f[3]);
+        let head = |block: &str| -> Vec<String> {
+            block
+                .lines()
+                .next()
+                .unwrap_or("")
+                .split('\t')
+                .map(str::to_string)
+                .collect()
+        };
+        let (hb, hw) = (head(b), head(w));
+        if P9_UNMOVED.contains(&id) {
+            if b != w {
+                failures.push(format!(
+                    "{k}: not the base's: {}",
+                    p4a_first_diff(w, b).unwrap_or_default()
+                ));
+            }
+            continue;
+        }
+        // Status, series count and answer digest: the base's (a capped
+        // run at the build's own charge, or one below it, whose cap is the
+        // build's own).
+        let status = |h: &[String]| h[0].split(" {").next().unwrap_or("").to_string();
+        if (status(&hb), &hb[2], &hb[3]) != (status(&hw), &hw[2], &hw[3]) {
+            failures.push(format!("{k}: base {hb:?}, change {hw:?}"));
+        }
+        for prefix in ["explain_only", "eo_stage", "eo_statement", "phase\t0\t"] {
+            if p9_lines(b, prefix) != p9_lines(w, prefix) {
+                failures.push(format!("{k}: `{prefix}` lines differ from the base's"));
+            }
+        }
+        if let (Some(eb), Some(ew)) = (
+            p9_lines(b, "explain\t").first(),
+            p9_lines(w, "explain\t").first(),
+        ) && eb.split('\t').nth(1) != ew.split('\t').nth(1)
+        {
+            failures.push(format!("{k}: explained answer {eb} / {ew}"));
+        }
+        if cap == "-" {
+            let (before, change) = p9_declared(id, org);
+            for (build, h, block, (charge, n, lag)) in
+                [("base", &hb, b, before), ("change", &hw, w, change)]
+            {
+                let statements: usize = p9_lines(block, "phase\t")
+                    .iter()
+                    .map(|l| l.split('\t').nth(2).unwrap_or("").split("; ").count())
+                    .sum();
+                let got_lag = p9_lines(block, "lag\t")
+                    .first()
+                    .map(|l| l.trim_start_matches("lag\t").to_string());
+                if (h[1].as_str(), statements, got_lag.as_deref())
+                    != (charge.to_string().as_str(), n, Some(lag))
+                {
+                    failures.push(format!(
+                        "{k}: {build} charged {} in {statements} statements, lag {got_lag:?}; \
+                         §A {charge} in {n}, lag {lag}",
+                        h[1]
+                    ));
+                }
+            }
+        }
+    }
+    if p4b_only().is_none() && compared != after.len() {
+        failures.push(format!("{compared} of {} runs compared", after.len()));
+    }
+    assert!(failures.is_empty(), "T-P9-9:\n{}", failures.join("\n"));
+}
+
+// ------------------------------- issue #989 step P9, T-P9-12 and T-P9-13
+
+/// Registers `name`'s series `s` for `s` in `series` (labels `{"<key>":
+/// "<s>"}`) in `org` over `(first, last]`'s hours, and lands each of them
+/// `n` samples from `first` every `step`, the k-th valued 15 k: a counter
+/// rising 1 a second at a 15 s step.
+#[allow(clippy::too_many_arguments)]
+async fn p9_land_counter(
+    f: &Fixture,
+    org: &str,
+    name: &str,
+    key: &str,
+    series: std::ops::RangeInclusive<usize>,
+    first: i64,
+    step: i64,
+    n: i64,
+) {
+    let fp = cc_fp(name, 0).replace(", 0)", ", s)");
+    let (from, hours) = cc_hours(first, first + (n - 1) * step);
+    let (lo, count) = (series.start(), series.end() - series.start() + 1);
+    exec(
+        &f.shard1,
+        &format!(
+            "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
+             {CC_DIST}SELECT '{org}', toInt64(toUnixTimestamp64Milli(now64(3))), 2, '{name}', {fp}, \
+                    toInt64({from}) + toInt64(h.number) * {HOUR} + 1000, \
+                    concat('{{\"{key}\":\"', toString(s), '\"}}'), 0 \
+             FROM (SELECT toUInt32({lo} + number) AS s FROM numbers({count})) AS w, numbers({hours}) AS h"
+        ),
+    )
+    .await;
+    exec(
+        &f.shard1,
+        &format!(
+            "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
+             {CC_DIST}SELECT '{org}', toInt64(toUnixTimestamp64Milli(now64(3))), 0, '{name}', {fp}, \
+                    toInt64({first}) + toInt64(k.number) * {step}, toFloat64(k.number) * 15 \
+             FROM (SELECT toUInt32({lo} + number) AS s FROM numbers({count})) AS w, numbers({n}) AS k"
+        ),
+    )
+    .await;
+}
+
+/// Registers the native-histogram metric `h` (`job="x"`) in `org` and lands
+/// one sample at each of `at`.
+async fn p9_land_h(f: &Fixture, org: &str, at: &[i64]) {
+    let labels = r#"{"job":"x"}"#;
+    let (first, last) = (at[0], at[at.len() - 1]);
+    exec(&f.shard1, &cc_register(org, "h", 0, labels, 1, first, last)).await;
+    let times = at
+        .iter()
+        .map(|t| t.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    exec(
+        &f.shard1,
+        &format!(
+            "INSERT INTO metric_hist_samples_dist (org_id, fingerprint, unix_milli, schema, zero_threshold, zero_count, \
+                                                   count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, \
+                                                   neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values) \
+             {CC_DIST}SELECT '{org}', {}, t, 0, 0., 0, 4, 5., [0], [3], [1, 1, -1], [], [], [], [] \
+             FROM (SELECT arrayJoin([{times}]) AS t)",
+            cc_fp("h", 0)
+        ),
+    )
+    .await;
+}
+
+/// An engine over `f` reading `cache`, with the levels of `slot` when
+/// given (routing off without), its clock at `now`.
+async fn p9_engine(
+    f: &Fixture,
+    cache: &Arc<LabelCache>,
+    slot: Option<&Arc<LevelSlot>>,
+    now: i64,
+) -> MetricsEngine {
+    let mut e = MetricsEngine::new(
+        ChClient::new(shard1_config(&f.db)).await.expect("connect"),
+        Arc::clone(cache),
+        engine_config(&f.db),
+    )
+    .with_now_ms(now);
+    if let Some(slot) = slot {
+        e = e.with_rollup_levels(Arc::clone(slot));
+    }
+    e
+}
+
+/// `q`'s one series over `p` on `e` in `org`: each point's time and value.
+async fn p9_points(
+    e: &MetricsEngine,
+    org: &str,
+    q: &str,
+    p: &MetricQueryParams,
+) -> Result<Vec<(i64, f64)>, String> {
+    let expr = parse(q).expect("parses");
+    match e.query(&cc_tenant(org), &expr, p).await {
+        Ok((QueryResult::Matrix(m), _)) if m.len() == 1 => Ok(m[0].points.clone()),
+        Ok((other, _)) => Err(format!("not one series: {other:?}")),
+        Err(e) => Err(format!("{e:?}")),
+    }
+}
+
+/// `got` against `want(step index)` at every step of `p`, bit for bit.
+fn p9_against(
+    what: &str,
+    got: &Result<Vec<(i64, f64)>, String>,
+    p: &MetricQueryParams,
+    want: impl Fn(usize) -> f64,
+    failures: &mut Vec<String>,
+) {
+    let steps = ((p.end_ms - p.start_ms) / p.step_ms + 1) as usize;
+    let expected: Vec<(i64, u64)> = (0..steps)
+        .map(|k| (p.start_ms + k as i64 * p.step_ms, want(k).to_bits()))
+        .collect();
+    match got {
+        Ok(points) => {
+            let got: Vec<(i64, u64)> = points.iter().map(|(t, v)| (*t, v.to_bits())).collect();
+            if got != expected {
+                let first = expected
+                    .iter()
+                    .zip(&got)
+                    .position(|(w, g)| w != g)
+                    .unwrap_or(got.len().min(expected.len()));
+                failures.push(format!(
+                    "{what}: {} points, want {}; first difference at step {first}: got {:?}, want {:?}",
+                    got.len(),
+                    expected.len(),
+                    got.get(first).map(|(t, b)| (t, f64::from_bits(*b))),
+                    expected.get(first).map(|(t, b)| (t, f64::from_bits(*b)))
+                ));
+            }
+        }
+        Err(e) => failures.push(format!("{what}: {e}")),
+    }
+}
+
+/// **T-P9-12** (issue #989 step P9, plan-P9 §C; sample by window in
+/// `sweep-P9.md` §12): corpus J, a level join whose raw push names each
+/// side by its raw-window ID statement (its cached list of 501 series is
+/// over `RAW_JOIN_LISTED_AT_MOST`), so a pair landed after the cache's
+/// sweep is counted, as routing off counts it. `x{i}` and `y{i}` of a pair
+/// have identical samples, so each pair's ratio is exactly 1.0 when the
+/// window holds at least two of its samples. Over E − 6 h … E at 60 s:
+/// 502 at the 331 steps to T0 = E − 30 min (the new pair has one sample
+/// at T0, no rate), 503 at the 30 after, equal to routing off bit for bit;
+/// without the `h` term, 501 at every step.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p9_12_a_pair_landed_after_the_sweep_is_counted() {
+    if skipping() {
+        return;
+    }
+    let e = p9_anchor().await;
+    let mut f = cc_database(
+        &pulsus_testkit::test_db("pulsus_read_it_rollup_cluster_p9j"),
+        e,
+    )
+    .await;
+    f.lo = e - 8 * HOUR;
+    let steps: Vec<i64> = (0..=360).map(|k| e - 6 * HOUR + k * MIN).collect();
+    let t0 = e - 30 * MIN;
+    for org in CC_TENANTS {
+        for name in ["x", "y"] {
+            p9_land_counter(&f, org, name, "i", 0..=500, e - 8 * HOUR, 15_000, 1_921).await;
+        }
+        p9_land_h(&f, org, &steps).await;
+    }
+    cc_levels(&f).await;
+    let slot = cc_slot(&f).await;
+    let cache = cc_cache_at(&f, 16 * 24 * HOUR, e + MIN).await;
+    // The new pair lands after the cache's sweep.
+    for org in CC_TENANTS {
+        for name in ["x", "y"] {
+            p9_land_counter(&f, org, name, "i", 501..=501, t0, 15_000, 121).await;
+        }
+    }
+    let on = p9_engine(&f, &cache, Some(&slot), e + MIN).await;
+    let off = p9_engine(&f, &cache, None, e + MIN).await;
+    let p = cc_range(e, 6 * HOUR, MIN);
+    let q = "sum(rate(x[5m]) / rate(y[5m])) + count(last_over_time(h[5m]))";
+    let control = "sum(rate(x[5m]) / rate(y[5m]))";
+    let mut failures = Vec::new();
+    for org in CC_TENANTS {
+        let got = p9_points(&on, org, q, &p).await;
+        let want = |k: usize| if k <= 330 { 502.0 } else { 503.0 };
+        p9_against(&format!("'{org}' {q}"), &got, &p, want, &mut failures);
+        let routing_off = p9_points(&off, org, q, &p).await;
+        p9_against(
+            &format!("'{org}' {q}, routing off"),
+            &routing_off,
+            &p,
+            want,
+            &mut failures,
+        );
+        let got = p9_points(&on, org, control, &p).await;
+        p9_against(
+            &format!("'{org}' {control}"),
+            &got,
+            &p,
+            |_| 501.0,
+            &mut failures,
+        );
+    }
+    drop_database(&f.bootstrap, &f.db).await;
+    assert!(failures.is_empty(), "T-P9-12:\n{}", failures.join("\n"));
+}
+
+/// **T-P9-13** (issue #989 step P9, plan-P9 §C; `sweep-P9.md` §12): corpus
+/// K, a range node on 2 h levels over a cold cache: its routed read names
+/// `x` by the list its ID statement returned over the routed window (from
+/// 09:55, so `x{s="b"}`, active in hour 08 only, is not in it; not whole),
+/// and its raw push by its raw-window ID statement, which counts `b`, as
+/// routing off does. Over seven days at 2 h from D 10:10: 3 at 10:10, 2 at
+/// the other 84 points, equal to routing off bit for bit; without the `h`
+/// term, 1 at every point the level answers (the first 84: the last
+/// point's bucket ends after the query's end).
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p9_13_a_series_before_the_routed_window_is_counted() {
+    if skipping() {
+        return;
+    }
+    let now = p9_anchor().await;
+    let d = now.div_euclid(DAY) * DAY - 8 * DAY;
+    let points: Vec<i64> = (0..=84)
+        .map(|k| d + 10 * HOUR + 10 * MIN + k * 2 * HOUR)
+        .collect();
+    let last = points[points.len() - 1];
+    let mut f = cc_database(
+        &pulsus_testkit::test_db("pulsus_read_it_rollup_cluster_p9k"),
+        last,
+    )
+    .await;
+    f.lo = d + 8 * HOUR;
+    let a_first = d + 8 * HOUR + 10 * MIN + 15_000;
+    for org in CC_TENANTS {
+        p9_land_counter(
+            &f,
+            org,
+            "x",
+            "s",
+            0..=0,
+            a_first,
+            15_000,
+            (last - a_first) / 15_000 + 1,
+        )
+        .await;
+        p9_land_counter(
+            &f,
+            org,
+            "x",
+            "s",
+            1..=1,
+            d + 8 * HOUR + 30 * MIN,
+            15 * MIN,
+            2,
+        )
+        .await;
+        p9_land_h(&f, org, &points).await;
+    }
+    build_level_to(&f, last).await;
+    for r in [720, 7200] {
+        for node in [&f.shard1, &f.shard2] {
+            until_idle_on(node, &f.db, r).await;
+        }
+        exec(
+            &f.shard1b,
+            &format!("SYSTEM SYNC REPLICA {}.metric_samples_{r}s", f.db),
+        )
+        .await;
+    }
+    let slot = cc_slot(&f).await;
+    let cache = cold_cache(&f).await;
+    let on = p9_engine(&f, &cache, Some(&slot), last + MIN).await;
+    let off = p9_engine(&f, &cache, None, last + MIN).await;
+    let p = MetricQueryParams {
+        start_ms: points[0],
+        end_ms: last,
+        step_ms: 2 * HOUR,
+        peer_view: None,
+    };
+    let q = "count(rate(x[2h])) + count(last_over_time(h[5m]))";
+    let control = "count(rate(x[2h]))";
+    let mut failures = Vec::new();
+    for org in CC_TENANTS {
+        let want = |k: usize| if k == 0 { 3.0 } else { 2.0 };
+        let got = p9_points(&on, org, q, &p).await;
+        p9_against(&format!("'{org}' {q}"), &got, &p, want, &mut failures);
+        let routing_off = p9_points(&off, org, q, &p).await;
+        p9_against(
+            &format!("'{org}' {q}, routing off"),
+            &routing_off,
+            &p,
+            want,
+            &mut failures,
+        );
+        // The control on the level route: each step takes the 2 h bucket
+        // that holds it, and the last point's bucket ends after the query's
+        // end, so the level answers the first 84 points.
+        let got = p9_points(&on, org, control, &p).await;
+        let routed = MetricQueryParams {
+            start_ms: p.start_ms,
+            end_ms: last - 2 * HOUR,
+            step_ms: p.step_ms,
+            peer_view: None,
+        };
+        p9_against(
+            &format!("'{org}' {control}"),
+            &got,
+            &routed,
+            |_| 1.0,
+            &mut failures,
+        );
+    }
+    drop_database(&f.bootstrap, &f.db).await;
+    assert!(failures.is_empty(), "T-P9-13:\n{}", failures.join("\n"));
 }

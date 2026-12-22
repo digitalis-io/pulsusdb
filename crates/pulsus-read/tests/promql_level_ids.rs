@@ -648,7 +648,9 @@ async fn every_answer_is_todays() {
                     let histogram = qn.starts_with('8');
                     let want_push = match (push, qn) {
                         (false, _) => (0, Vec::new()),
-                        (true, "8") => (2, vec!["declined: HistogramSamples".to_string()]),
+                        // Issue #989 step P9: `m983_total`'s kept node is
+                        // pushed again raw, the third push.
+                        (true, "8") => (3, vec!["declined: HistogramSamples".to_string()]),
                         (true, "8h") => (1, vec!["declined: HistogramSamples".to_string()]),
                         (true, _) => (1, Vec::new()),
                     };

@@ -5257,6 +5257,653 @@ mod split_lookup {
         assert!(failures.is_empty(), "T-Pcut-10:\n{}", failures.join("\n"));
     }
 
+    /// Issue #989 step P9: a kept level node in a query found raw is
+    /// pushed again on the raw route.
+    mod p9 {
+        use super::*;
+
+        /// The 720 s level of T64-13's fixture.
+        fn levels() -> Levels {
+            Levels {
+                levels: vec![Level {
+                    res_ms: 720_000,
+                    table: "metric_samples_720s".to_string(),
+                    from_ms: 0,
+                }],
+                shards: 1,
+                counter_buckets: 0,
+            }
+        }
+
+        fn grid() -> MetricQueryParams {
+            MetricQueryParams {
+                start_ms: ROUTED_END - 4 * HOUR,
+                end_ms: ROUTED_END,
+                step_ms: 720_000,
+                peer_view: None,
+            }
+        }
+
+        /// A shape A row: `gid` one pair, `gi` 0, `agg` `v`.
+        fn sentinel(key: &str, value: &str, v: f64) -> Vec<u8> {
+            let mut out = Vec::new();
+            leb(&mut out, 1);
+            string(&mut out, key);
+            string(&mut out, value);
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.push(0);
+            out.extend_from_slice(&v.to_le_bytes());
+            out
+        }
+
+        fn range_header() -> Vec<(&'static str, &'static str)> {
+            vec![
+                ("gid", "Array(Tuple(String, String))"),
+                ("gi", "UInt32"),
+                ("agg", "Nullable(Float64)"),
+            ]
+        }
+
+        /// A level node's reply whose `hist_n` row counts `n`.
+        fn node_hist_n(n: f64) -> Reply {
+            Reply::Rows(range_header(), sentinel("", "hist_n", n))
+        }
+
+        /// A raw node's reply whose histogram sentinel counts `n` (F6).
+        fn node_histograms(n: f64) -> Reply {
+            Reply::Rows(range_header(), sentinel("", "", n))
+        }
+
+        /// `m` 0–199 and `h` 400, each `job="x"`, in both tenants, at the
+        /// cache cap `cap`.
+        async fn cache(b: &StubServer, cap: u64, n: usize) -> Arc<LabelCache> {
+            let residents: Vec<(&str, usize)> = (0..n)
+                .map(|k| ("m", k))
+                .chain((200..200 + n).map(|k| ("n", k)))
+                .chain([("h", 400)])
+                .collect();
+            let c = cache_labelled(b, &residents, cap, &[("job", "x")]).await;
+            *c.tenant_cache(&tenant(Some("t2"))).write_index() =
+                labelled_index(&residents, &[("job", "x")]);
+            c
+        }
+
+        /// `q` over [`grid`] in `org`, on an engine over `mode` with the
+        /// level when `routed`: its answer and every statement sent.
+        async fn run(
+            mode: Mode,
+            q: &str,
+            org: Option<&'static str>,
+            routed: bool,
+            cap: u64,
+        ) -> (Result<(), crate::ReadError>, Vec<String>) {
+            run_with(mode, q, org, routed, cap, 200, None).await
+        }
+
+        /// [`run`] with `n` series of `m` and, when given, the statement
+        /// cap `text`.
+        async fn run_with(
+            mode: Mode,
+            q: &str,
+            org: Option<&'static str>,
+            routed: bool,
+            cap: u64,
+            n: usize,
+            text: Option<u64>,
+        ) -> (Result<(), crate::ReadError>, Vec<String>) {
+            let a = StubServer::start(mode);
+            let b = StubServer::start(Mode::Code(60));
+            let mut e = engine_over(&a, cache(&b, cap, n).await, metrics_config()).await;
+            if let Some(t) = text {
+                e = e.with_statement_cap(t);
+            }
+            if routed {
+                let slot = LevelSlot::new();
+                slot.set(levels());
+                e = e.with_rollup_levels(Arc::new(slot));
+            }
+            let from = a.answered();
+            let expr = pulsus_promql::parse(q).expect("parses");
+            let got = e.query(&tenant(org), &expr, &grid()).await.map(|_| ());
+            (got, since(&a, from))
+        }
+
+        fn paired_header() -> Vec<(&'static str, &'static str)> {
+            let h: &'static str = Box::leak(
+                format!("Array({})", super::super::super::render::routed::HIST_TUPLE)
+                    .into_boxed_str(),
+            );
+            vec![
+                ("arm", "UInt8"),
+                ("fingerprint", "UInt128"),
+                ("t", "Int64"),
+                ("v", "Float64"),
+                ("h", h),
+            ]
+        }
+
+        /// The replies of T-P9-1: `h`'s routed statement counts one
+        /// histogram; every node and read answers no rows.
+        fn p9_1_mode() -> Mode {
+            Mode::Needles {
+                routes: vec![
+                    ("WITH ifNull((SELECT count()", rr_hist_reply(1)),
+                    ("SELECT arm", Reply::Empty(routed_header())),
+                    ("(SELECT toUInt8(3) AS arm", Reply::Empty(paired_header())),
+                ],
+                otherwise: Reply::Empty(range_header()),
+            }
+        }
+
+        const P9_1_Q: &str = "sum(rate(m[12m])) + max_over_time(h[12m])";
+
+        fn is_raw_push(s: &str) -> bool {
+            s.contains(" AS grid_start") && !s.contains("_720s")
+        }
+
+        fn is_level_node(s: &str) -> bool {
+            s.contains(" AS grid_start") && s.contains("FROM metric_samples_720s")
+        }
+
+        fn is_reread(s: &str) -> bool {
+            s.starts_with("SELECT arm")
+        }
+
+        /// **T-P9-1**: `m`'s kept level node, and the kept level join of `m`
+        /// and `n`, in a query `h`'s histograms make raw, are pushed again
+        /// raw: three statements, none a re-read; the raw push byte for byte
+        /// the statement the routing-off request sends with the same warm
+        /// cache (each side's list, as its routed read named it).
+        #[tokio::test]
+        async fn t_p9_1_a_kept_level_node_is_pushed_again_raw() {
+            let mut failures = Vec::new();
+            for (org, q) in [None, Some("t2")]
+                .into_iter()
+                .flat_map(|org| [(org, P9_1_Q), (org, P9_4_Q)])
+            {
+                let (got, sent) = run(p9_1_mode(), q, org, true, 1_000).await;
+                let (off, off_sent) = run(p9_1_mode(), q, org, false, 1_000).await;
+                let pushes: Vec<&String> = sent.iter().filter(|s| is_raw_push(s)).collect();
+                let want: Vec<&String> = off_sent.iter().filter(|s| is_raw_push(s)).collect();
+                if got.is_err()
+                    || off.is_err()
+                    || sent.len() != 3
+                    || sent.iter().filter(|s| is_level_node(s)).count() != 1
+                    || sent.iter().any(|s| is_reread(s))
+                    || want.len() != 1
+                    || pushes != want
+                {
+                    failures.push(format!(
+                        "{org:?} {q}: {got:?} {off:?}, {} sent, {} pushes, {} routing-off pushes, equal {}",
+                        sent.len(),
+                        pushes.len(),
+                        want.len(),
+                        pushes == want
+                    ));
+                }
+            }
+            assert!(failures.is_empty(), "T-P9-1:\n{}", failures.join("\n"));
+        }
+
+        /// **T-P9-2**: a level node whose own histogram sentinel counts one
+        /// declines (F6) before the query is found raw, and is not pushed
+        /// again: the node, then its routed fallback; no raw push, no
+        /// re-read.
+        #[tokio::test]
+        async fn t_p9_2_a_node_over_its_own_histograms_falls_back() {
+            let mode = Mode::Needles {
+                routes: vec![
+                    ("WITH ifNull((SELECT count()", Reply::Empty(routed_header())),
+                    ("SELECT arm", Reply::Empty(routed_header())),
+                ],
+                otherwise: node_histograms(1.0),
+            };
+            let mut failures = Vec::new();
+            for org in [None, Some("t2")] {
+                let (got, sent) = run(mode.clone(), "sum(rate(h[12m]))", org, true, 1_000).await;
+                let routed: Vec<&String> = sent
+                    .iter()
+                    .filter(|s| s.starts_with("WITH ifNull((SELECT count()"))
+                    .collect();
+                if got.is_err()
+                    || sent.len() != 2
+                    || routed.len() != 1
+                    || !routed[0].contains("'9060401'")
+                    || sent.iter().any(|s| is_raw_push(s) || is_reread(s))
+                {
+                    failures.push(format!("{org:?}: {got:?}, {} sent: {sent:#?}", sent.len()));
+                }
+            }
+            assert!(failures.is_empty(), "T-P9-2:\n{}", failures.join("\n"));
+        }
+
+        /// **T-P9-3**: two kept level nodes, each counting the other's list
+        /// (`hist_n` 1, no own sentinel), are pushed again raw; `h`'s raw
+        /// push counts its own histograms (its wider raw window, or a sample
+        /// landed between the statements) and declines, and `h` is read by
+        /// its fallback: five statements.
+        #[tokio::test]
+        async fn t_p9_3_a_raw_push_over_histograms_reads_its_side() {
+            let mode = Mode::Needles {
+                routes: vec![
+                    ("FROM metric_samples_720s", node_hist_n(1.0)),
+                    ("(SELECT toUInt8(3) AS arm", Reply::Empty(paired_header())),
+                    ("'9060401'", node_histograms(1.0)),
+                ],
+                otherwise: Reply::Empty(range_header()),
+            };
+            let mut failures = Vec::new();
+            for org in [None, Some("t2")] {
+                let (got, sent) = run(
+                    mode.clone(),
+                    "sum(rate(m[12m])) + sum(rate(h[12m]))",
+                    org,
+                    true,
+                    1_000,
+                )
+                .await;
+                let kinds: Vec<&str> = sent
+                    .iter()
+                    .map(|s| {
+                        if is_level_node(s) {
+                            "node"
+                        } else if is_raw_push(s) && s.contains("'9060401'") {
+                            "push h"
+                        } else if is_raw_push(s) {
+                            "push m"
+                        } else if is_reread(s) {
+                            "reread"
+                        } else {
+                            "other"
+                        }
+                    })
+                    .collect();
+                let mut sorted = kinds.clone();
+                sorted.sort_unstable();
+                if got.is_err() || sorted != ["node", "node", "other", "push h", "push m"] {
+                    failures.push(format!("{org:?}: {got:?}, {kinds:?}: {sent:#?}"));
+                }
+                // Explained: `h`'s raw push stage, then its decline, then its
+                // fallback's stage (`decline_range`), as the first round
+                // writes a range decline.
+                let a = StubServer::start(mode.clone());
+                let b = StubServer::start(Mode::Code(60));
+                let slot = LevelSlot::new();
+                slot.set(levels());
+                let e = engine_over(&a, cache(&b, 1_000, 200).await, metrics_config())
+                    .await
+                    .with_rollup_levels(Arc::new(slot));
+                let expr =
+                    pulsus_promql::parse("sum(rate(m[12m])) + sum(rate(h[12m]))").expect("parses");
+                match e.query_explained(&tenant(org), &expr, &grid()).await {
+                    Ok((_, _, explain)) => {
+                        let at = explain.stages.iter().position(|s| {
+                            s.note.as_deref()
+                                == Some("native histograms in the query: pushed again raw")
+                                && s.sql.contains("'9060401'")
+                        });
+                        let next: Vec<(&str, &str)> = at
+                            .map(|i| {
+                                explain.stages[i + 1..]
+                                    .iter()
+                                    .take(2)
+                                    .map(|s| (s.name, s.sql.as_str()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let ok = matches!(next.as_slice(),
+                            [("pushed_aggregate", d), (f, _)]
+                                if *d == "declined: HistogramSamples" && *f == "sample_fetch");
+                        if !ok {
+                            let names: Vec<_> = explain
+                                .stages
+                                .iter()
+                                .map(|s| (s.name, s.sql.chars().take(40).collect::<String>()))
+                                .collect();
+                            failures.push(format!("{org:?}: explained stages {names:?}"));
+                        }
+                    }
+                    Err(err) => failures.push(format!("{org:?}: explained {err:?}")),
+                }
+            }
+            assert!(failures.is_empty(), "T-P9-3:\n{}", failures.join("\n"));
+        }
+
+        const P9_4_Q: &str = "sum(rate(m[12m]) / rate(n[12m])) + max_over_time(h[12m])";
+        /// A mixed join: `n` by `irate`, read raw, so its raw push names `n`
+        /// by its ID statement.
+        const P9_4M_Q: &str = "sum(rate(m[12m]) / irate(n[12m])) + max_over_time(h[12m])";
+
+        /// **T-P9-4**: a kept level join whose raw join passes the statement
+        /// cap declines at staging, and its sides are read by their
+        /// fallbacks in the same round: the node, `h`'s statement and one
+        /// fallback read a side; no raw push and no re-read. The cap is the
+        /// raw join's length on this build at the default cap, above every
+        /// other statement's. Explained, no stage carries the P9 note.
+        #[tokio::test]
+        async fn t_p9_4_a_raw_join_past_the_cap_reads_its_sides() {
+            let mut failures = Vec::new();
+            for org in [None, Some("t2")] {
+                let (_, full) = run_with(p9_1_mode(), P9_4M_Q, org, true, 1_000, 2, None).await;
+                let push = full.iter().find(|s| is_raw_push(s)).map_or(0, String::len) as u64;
+                let longest_other = full
+                    .iter()
+                    .filter(|s| !is_raw_push(s))
+                    .map(String::len)
+                    .max()
+                    .unwrap_or(0) as u64;
+                let (got, sent) =
+                    run_with(p9_1_mode(), P9_4M_Q, org, true, 1_000, 2, Some(push)).await;
+                let fallbacks = sent
+                    .iter()
+                    .filter(|s| s.starts_with("(SELECT toUInt8(3) AS arm"))
+                    .count();
+                if push <= longest_other
+                    || got.is_err()
+                    || sent.len() != 4
+                    || fallbacks != 2
+                    || sent.iter().any(|s| is_raw_push(s) || is_reread(s))
+                {
+                    failures.push(format!(
+                        "{org:?}: push {push}, others {longest_other}: {got:?}, {} sent: {sent:#?}",
+                        sent.len()
+                    ));
+                }
+                // Explained: no stage is marked pushed again, the fallback
+                // reads' stages included (no raw join was sent).
+                let a = StubServer::start(p9_1_mode());
+                let b = StubServer::start(Mode::Code(60));
+                let slot = LevelSlot::new();
+                slot.set(levels());
+                let e = engine_over(&a, cache(&b, 1_000, 2).await, metrics_config())
+                    .await
+                    .with_statement_cap(push)
+                    .with_rollup_levels(Arc::new(slot));
+                let expr = pulsus_promql::parse(P9_4M_Q).expect("parses");
+                match e.query_explained(&tenant(org), &expr, &grid()).await {
+                    Ok((_, _, explain)) => {
+                        let noted: Vec<_> = explain
+                            .stages
+                            .iter()
+                            .filter(|s| {
+                                s.note.as_deref()
+                                    == Some("native histograms in the query: pushed again raw")
+                            })
+                            .map(|s| s.name)
+                            .collect();
+                        if !noted.is_empty() {
+                            failures.push(format!("{org:?}: explained, noted {noted:?}"));
+                        }
+                    }
+                    Err(err) => failures.push(format!("{org:?}: explained {err:?}")),
+                }
+            }
+            assert!(failures.is_empty(), "T-P9-4:\n{}", failures.join("\n"));
+        }
+
+        /// **T-P9-5**: the raw push given another tenant is refused before
+        /// it is sent (step 6.4a's check on the raw re-read phase).
+        #[tokio::test]
+        async fn t_p9_5_a_raw_push_breach_is_refused_before_it_is_sent() {
+            let mut failures = Vec::new();
+            for (org, own) in [(None, "org_id = ''"), (Some("t2"), "org_id = 't2'")] {
+                let a = StubServer::start(p9_1_mode());
+                let b = StubServer::start(Mode::Code(60));
+                let slot = LevelSlot::new();
+                slot.set(levels());
+                let e = engine_over(&a, cache(&b, 1_000, 200).await, metrics_config())
+                    .await
+                    .with_rollup_levels(Arc::new(slot));
+                let from = a.answered();
+                let expr = pulsus_promql::parse(P9_1_Q).expect("parses");
+                super::super::super::render::alteration::set(
+                    &["AS range_ms", "FROM metric_samples\n"],
+                    own,
+                    "org_id = 't9'",
+                );
+                let got = e.query(&tenant(org), &expr, &grid()).await.map(|_| ());
+                super::super::super::render::alteration::clear();
+                let sent = since(&a, from);
+                if !(tenancy_breach(&got)
+                    && !sent.iter().any(|s| is_raw_push(s))
+                    && sent.len() == 2)
+                {
+                    failures.push(format!("{org:?}: {got:?}, {} sent", sent.len()));
+                }
+            }
+            assert!(failures.is_empty(), "T-P9-5:\n{}", failures.join("\n"));
+        }
+
+        /// **T-P9-7**: the explained run of T-P9-1's range case: the raw
+        /// push's `pushed_aggregate` stage, its statement the one sent and
+        /// its note P9's, after the read stages; no `rollup_piece` stage
+        /// reads `m` again; the answer the plain run's.
+        #[tokio::test]
+        async fn t_p9_7_the_raw_push_is_explained() {
+            let mut failures = Vec::new();
+            for org in [None, Some("t2")] {
+                let a = StubServer::start(p9_1_mode());
+                let b = StubServer::start(Mode::Code(60));
+                let slot = LevelSlot::new();
+                slot.set(levels());
+                let e = engine_over(&a, cache(&b, 1_000, 200).await, metrics_config())
+                    .await
+                    .with_rollup_levels(Arc::new(slot));
+                let expr = pulsus_promql::parse(P9_1_Q).expect("parses");
+                let from = a.answered();
+                let got = e.query_explained(&tenant(org), &expr, &grid()).await;
+                let sent = since(&a, from);
+                let Ok((_, _, explain)) = got else {
+                    failures.push(format!("{org:?}: {got:?}"));
+                    continue;
+                };
+                let push: Vec<&String> = sent.iter().filter(|s| is_raw_push(s)).collect();
+                let last = explain.stages.last();
+                let names: Vec<&str> = explain.stages.iter().map(|s| s.name).collect();
+                if push.len() != 1
+                    || last.map(|s| (s.name, s.sql.as_str(), s.note.as_deref()))
+                        != Some((
+                            "pushed_aggregate",
+                            push[0].as_str(),
+                            Some("native histograms in the query: pushed again raw"),
+                        ))
+                    || explain.stages.iter().any(|s| {
+                        s.note
+                            .as_deref()
+                            .is_some_and(|n| n.contains("read again raw"))
+                    })
+                {
+                    failures.push(format!("{org:?}: stages {names:?}"));
+                }
+            }
+            assert!(failures.is_empty(), "T-P9-7:\n{}", failures.join("\n"));
+        }
+
+        fn level_runs_header() -> Vec<(&'static str, &'static str)> {
+            vec![
+                ("arm", "UInt8"),
+                ("gid", "UInt32"),
+                ("gi_start", "UInt32"),
+                ("gi_end", "UInt32"),
+                ("agg", "Float64"),
+                ("flags", "UInt8"),
+                ("t", "Int64"),
+            ]
+        }
+
+        /// A level instant node's `hist_n` row (arm 4, `t` the count).
+        fn level_hist_n(n: i64) -> Reply {
+            let mut out = vec![4u8];
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0f64.to_le_bytes());
+            out.push(0);
+            out.extend_from_slice(&n.to_le_bytes());
+            Reply::Rows(level_runs_header(), out)
+        }
+
+        const P9_8_Q: &str = "max by (job) (m) + max_over_time(h[12m])";
+
+        fn is_mem_push(s: &str) -> bool {
+            s.contains(" AS grid_start") && !s.contains("_720s") && !s.contains(" AS range_ms")
+        }
+
+        /// **T-P9-8**: P4b's level instant node `max by (job) (m)`, (a) kept
+        /// on its level answer in a query `h`'s histograms make raw, (b) its
+        /// count, which offered `h`'s condition, seeing one, and (c) alone,
+        /// its own count seeing one, is pushed again raw (P4a2's lookup
+        /// push): no re-read and no routed fallback.
+        #[tokio::test]
+        async fn t_p9_8_a_level_instant_node_is_pushed_again_raw() {
+            let mut failures = Vec::new();
+            for (case, q, node, want) in [
+                ("a", P9_8_Q, Reply::Empty(level_runs_header()), 3),
+                ("b", P9_8_Q, level_hist_n(1), 3),
+                ("c", "max by (job) (m)", level_hist_n(1), 2),
+            ] {
+                let mode = Mode::Needles {
+                    routes: vec![
+                        ("WITH ifNull((SELECT count()", rr_hist_reply(1)),
+                        ("metric_samples_720s", node.clone()),
+                        ("SELECT arm", Reply::Empty(routed_header())),
+                    ],
+                    otherwise: Reply::Empty(vec![
+                        ("gid", "UInt32"),
+                        ("gi_start", "UInt32"),
+                        ("gi_end", "UInt32"),
+                        ("agg", "Float64"),
+                        ("flags", "UInt8"),
+                    ]),
+                };
+                for org in [None, Some("t2")] {
+                    let (got, sent) = run(mode.clone(), q, org, true, 1_000).await;
+                    let routed = sent
+                        .iter()
+                        .filter(|s| s.starts_with("WITH ifNull((SELECT count()"))
+                        .count();
+                    let pushes = sent.iter().filter(|s| is_mem_push(s)).count();
+                    if got.is_err()
+                        || sent.len() != want
+                        || routed != want - 2
+                        || pushes != 1
+                        || sent.iter().any(|s| is_reread(s))
+                    {
+                        failures.push(format!("({case}) {org:?}: {got:?}, {sent:#?}"));
+                    }
+                }
+            }
+            assert!(failures.is_empty(), "T-P9-8:\n{}", failures.join("\n"));
+        }
+
+        /// **T-P9-10**: an instant whose level node lists no series (kept with
+        /// no statement, P3-cut) in a query `h` makes raw: the recorded empty
+        /// list stays empty, so its raw push sends nothing, as the routing-off
+        /// stager does for `Some(0)`; `h`'s statement alone is sent, and,
+        /// explained, no stage is marked pushed again.
+        #[tokio::test]
+        async fn t_p9_10_an_empty_recorded_list_sends_nothing() {
+            let mut failures = Vec::new();
+            for org in [None, Some("t2")] {
+                let a = StubServer::start(p9_1_mode());
+                let b = StubServer::start(Mode::Code(60));
+                let slot = LevelSlot::new();
+                slot.set(levels());
+                let e = engine_over(&a, cache(&b, 1_000, 200).await, metrics_config())
+                    .await
+                    .with_rollup_levels(Arc::new(slot));
+                let p = MetricQueryParams {
+                    start_ms: ROUTED_END,
+                    end_ms: ROUTED_END,
+                    step_ms: 0,
+                    peer_view: None,
+                };
+                let from = a.answered();
+                let expr =
+                    pulsus_promql::parse(r#"sum(rate(m{i="none"}[12m])) + max_over_time(h[12m])"#)
+                        .expect("parses");
+                let got = e.query(&tenant(org), &expr, &p).await.map(|_| ());
+                let sent = since(&a, from);
+                if got.is_err()
+                    || sent.len() != 1
+                    || !sent[0].starts_with("WITH ifNull((SELECT count()")
+                {
+                    failures.push(format!("{org:?}: {got:?}, {sent:#?}"));
+                }
+                // Explained: no stage says "pushed again raw", so `h`'s read
+                // keeps its own note.
+                let Ok((_, _, explain)) = e.query_explained(&tenant(org), &expr, &p).await else {
+                    failures.push(format!("{org:?}: explained refused"));
+                    continue;
+                };
+                let notes: Vec<_> = explain
+                    .stages
+                    .iter()
+                    .map(|s| (s.name, s.note.clone()))
+                    .collect();
+                if notes.iter().any(|(_, n)| {
+                    n.as_deref() == Some("native histograms in the query: pushed again raw")
+                }) {
+                    failures.push(format!("{org:?}: explained {notes:?}"));
+                }
+            }
+            assert!(failures.is_empty(), "T-P9-10:\n{}", failures.join("\n"));
+        }
+
+        /// T-P9-6's pins, `(series of m, explained, peak, allocations)`,
+        /// metered from `BEFORE_AGAIN` to the query's end, the most of four
+        /// runs' peaks and the least of their counts. Base (9a, a4c41ff5): 200
+        /// series 36,586 and 408 (plain and explained); 2 series 23,518 and
+        /// 408.
+        const P9_METER: [(usize, bool, i64, u64); 3] = [
+            (200, false, 34_603, 476),
+            (200, true, 43_884, 487),
+            (2, false, 30_637, 468),
+        ];
+
+        /// **T-P9-6**: T-P9-1's raw re-read stage holds no more than
+        /// [`P9_METER`].
+        #[tokio::test]
+        async fn t_p9_6_the_raw_stage_holds_what_it_declares() {
+            use super::super::super::promql_recent::tests::alloc_meter;
+            let mut failures = Vec::new();
+            for (n, explained, peak_pin, count_pin) in P9_METER {
+                let a = StubServer::start(p9_1_mode());
+                let b = StubServer::start(Mode::Code(60));
+                let slot = LevelSlot::new();
+                slot.set(levels());
+                let e = engine_over(&a, cache(&b, 1_000, n).await, metrics_config())
+                    .await
+                    .with_rollup_levels(Arc::new(slot));
+                super::super::super::exec::BEFORE_AGAIN
+                    .with(|h| *h.borrow_mut() = Some(Arc::new(alloc_meter::watch)));
+                let expr = pulsus_promql::parse(P9_1_Q).expect("parses");
+                let t = tenant(None);
+                let mut best: Option<(i64, u64)> = None;
+                for _ in 0..4 {
+                    if explained {
+                        e.query_explained(&t, &expr, &grid())
+                            .await
+                            .expect("answers");
+                    } else {
+                        e.query(&t, &expr, &grid()).await.expect("answers");
+                    }
+                    let count = alloc_meter::count();
+                    let peak = alloc_meter::stop();
+                    best = Some(best.map_or((peak, count), |(p, c)| (p.max(peak), c.min(count))));
+                }
+                super::super::super::exec::BEFORE_AGAIN.with(|h| *h.borrow_mut() = None);
+                let (peak, count) = best.expect("four runs");
+                if peak > peak_pin || count > count_pin + COUNT_NOISE {
+                    failures.push(format!(
+                        "{n} series, explained {explained}: peak {peak} ({peak_pin}), allocations {count} ({count_pin})"
+                    ));
+                }
+            }
+            assert!(failures.is_empty(), "T-P9-6:\n{}", failures.join("\n"));
+        }
+    }
+
     /// Issue #989 step P4a2: a shape B node whose members statement R reads
     /// inside its statement: a concrete name whose split lookup returned
     /// more than 256 rows, or a name-less selector over the label index.
@@ -7802,12 +8449,30 @@ mod shapes {
         hist_n.extend_from_slice(&0f64.to_le_bytes());
         hist_n.extend_from_slice(&[0, 0, 0]);
         hist_n.extend_from_slice(&0u32.to_le_bytes());
-        let a = StubServer::start(Mode::Script(vec![
-            kept,
-            declined,
-            Reply::Rows(routed.clone(), hist_n),
-            Reply::Empty(routed),
-        ]));
+        let _ = (routed, hist_n, kept);
+        // Issue #989 step P9: both nodes' counts see the histogram, and each
+        // is pushed again raw from its list; their answers: no run.
+        let a = StubServer::start(Mode::Needles {
+            routes: vec![
+                ("metric_samples_720s", declined),
+                (
+                    "'9060001'",
+                    Reply::Empty(vec![
+                        ("gid", "UInt32"),
+                        ("gi_start", "UInt32"),
+                        ("gi_end", "UInt32"),
+                        ("agg", "Float64"),
+                        ("flags", "UInt8"),
+                    ]),
+                ),
+            ],
+            otherwise: Reply::Empty(vec![
+                ("gid", "UInt32"),
+                ("gi_start", "UInt32"),
+                ("gi_end", "UInt32"),
+                ("agg", "UInt32"),
+            ]),
+        });
         let b = StubServer::start(Mode::Code(60));
         let e = engine(&a, &b, &Fixture::Level(d())).await;
         let expr = pulsus_promql::parse("max by (job) (m) or count(n)").expect("parses");
@@ -7834,7 +8499,9 @@ mod shapes {
             })
             .collect();
         let kind = |sql: &str| {
-            if sql.contains("AS gi_start") && sql.contains(") AS arm") {
+            if sql.contains(" AS grid_start") && !sql.contains("metric_samples_720s") {
+                "raw push"
+            } else if sql.contains("AS gi_start") && sql.contains(") AS arm") {
                 "node"
             } else if sql.contains(") AS hist_n") && sql.contains("metric_samples_720s") {
                 "routed list"
@@ -7856,14 +8523,14 @@ mod shapes {
         }
         let mut tail = kinds.get(2..).unwrap_or_default().to_vec();
         tail.sort_unstable();
-        if kinds.len() != 4
-            || kinds[..2] != ["node", "node"]
-            || tail != ["re-read list", "routed list"]
-        {
+        if kinds.len() != 4 || kinds[..2] != ["node", "node"] || tail != ["raw push", "raw push"] {
             failures.push(format!("sent {kinds:?}"));
         }
+        // The nodes keep the three; a raw push, as the routing-off request's
+        // raw statements, none.
         for (q, set) in &sent {
-            if set != &lag {
+            let want: &[&str] = if kind(q) == "raw push" { &[] } else { &lag };
+            if set != want {
                 failures.push(format!("{}: {set:?}", kind(q)));
             }
         }

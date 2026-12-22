@@ -4028,6 +4028,7 @@ impl MetricsEngine {
                         labels: HashMap::new(),
                         named: s.form.named(&s.ids_sql),
                         raw_window: scope.raw_window(s.selector).unwrap_or(s.window),
+                        whole: false,
                     };
                     (s.selector, again)
                 })
@@ -4482,6 +4483,7 @@ impl MetricsEngine {
             labels: labels_by_fp,
             named: plan.named,
             raw_window: plan.raw_window,
+            whole: false,
         };
         let (lo, hi) = plan.window;
         // Issue #836: the newest bucket every shard has built.
@@ -7184,6 +7186,7 @@ impl RollupFetch {
             labels: self.pairs.unwrap_or_default().into_iter().collect(),
             named: self.named,
             raw_window: self.raw_window,
+            whole: false,
         }
     }
 }
@@ -7198,9 +7201,39 @@ pub(super) struct Again {
     named: super::render::names::Named,
     /// Its window in the routing-off plan.
     raw_window: (i64, i64),
+    /// Issue #989 step P9 (stub for the tests-first commit): part W's fact
+    /// of the list it names.
+    #[allow(dead_code)]
+    whole: bool,
 }
 
 impl Again {}
+
+/// Issue #989 step P9 (stub for the tests-first commit): one side's
+/// recorded naming, its listed count, part W's fact and its routing-off
+/// window.
+#[cfg_attr(not(test), allow(dead_code))]
+type Recorded = (Naming, Option<usize>, bool, (i64, i64));
+
+/// Issue #989 step P9 (stub for the tests-first commit): a kept node's raw
+/// shape with the naming each of its sides recorded.
+#[allow(dead_code)]
+pub(super) enum RecordedNode<'n> {
+    Range(&'n super::grouped::RangeShape, Recorded),
+    Join(&'n super::grouped::JoinShape, Recorded, Recorded),
+    Instant(&'n super::grouped::GroupedShape, Recorded),
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl<'n> RecordedNode<'n> {
+    /// Stub: builds none; every record comes back.
+    pub(super) fn of(
+        _node: &'n super::grouped::PushShape,
+        again: Vec<(SelectorId, Again)>,
+    ) -> Result<Self, Vec<(SelectorId, Again)>> {
+        Err(again)
+    }
+}
 
 /// Issue #810 (D11): a routed statement's series labels, from where its
 /// form says (issue #989 step 6.2b): from the list, the labels `given`; from
@@ -13164,7 +13197,8 @@ mod verdict_tests {
         let check = &check[..check.find("\n    }\n").expect("its end")];
         assert_eq!(
             (n(product, "check::phase("), n(check, "check::phase(")),
-            (4, 4),
+            // Issue #989 step P9: + `Phase::RawPush`.
+            (5, 5),
             "U9a-2: check_phase is the one caller of check::phase"
         );
         // Step 9a r2: every fact an effect of `fired` or `continue_reads`
@@ -13190,7 +13224,7 @@ mod verdict_tests {
             ("rows.hist_n()", "    fn counted(", Some(1), 1),
             ("level.hist_n > 0", "    fn counted(", Some(1), 1),
             ("rows.histograms()", "    fn counted(", Some(1), 1),
-            (".counted()", "    async fn continue_reads(", Some(1), 1),
+            (".counted()", "    async fn continue_reads(", Some(2), 2),
             (".first_bad()", "\nfn fired<", Some(1), 1),
             (
                 "MatchJoin { shape, spec }",
@@ -13241,6 +13275,45 @@ mod verdict_tests {
                 "    async fn continue_reads(",
                 None,
                 3,
+            ),
+            // Issue #989 step P9's rows (plan-P9 §0, 9a's §2.1 layout).
+            (
+                "pushed_nodes(raw_plan,",
+                "    async fn continue_reads(",
+                Some(1),
+                1,
+            ),
+            (
+                ".stage_raw_again(",
+                "    async fn continue_reads(",
+                Some(1),
+                1,
+            ),
+            (
+                "RecordedNode::of(",
+                "    async fn stage_raw_again<",
+                Some(1),
+                1,
+            ),
+            ("names_series()", "    pub(super) fn of(", Some(2), 1),
+            (
+                "self.decline_range(",
+                "    async fn continue_reads(",
+                Some(2),
+                2,
+            ),
+            ("p9_note(", "    async fn stage_raw_again<", Some(2), 1),
+            (
+                "fetch_window(&raw.params)",
+                "    async fn stage_raw_again<",
+                Some(0),
+                0,
+            ),
+            (
+                "HistScope::routing_off()",
+                "    async fn stage_raw_again<",
+                Some(1),
+                1,
             ),
         ] {
             if let Some(times) = times {
@@ -13467,6 +13540,92 @@ pub(crate) mod statement_tests {
     use super::super::render::{Forms, Statement};
     use super::*;
     use crate::metrics::stub_server::{Mode, Reply, StubServer};
+
+    /// **T-P9-11** (issue #989 step P9): a kept node is pushed again only
+    /// with every side's naming record. (a) A join with both sides recorded
+    /// (a lookup, a list with its labels, an empty list) builds its
+    /// recorded node, lhs first. (b) A side whose record holds a list's text
+    /// without its labels, or (c) a side with no record, builds none: its
+    /// records come back in order, to be read again as before.
+    #[test]
+    fn t_p9_11_a_node_needs_every_sides_record() {
+        use super::super::render::names::Named;
+        let p = pulsus_promql::PlanParams {
+            start_ms: 1_782_907_200_000,
+            end_ms: 1_782_910_800_000,
+            step_ms: 15_000,
+            lookback_ms: pulsus_promql::DEFAULT_LOOKBACK_MS,
+            experimental_functions: true,
+        };
+        let plan = pulsus_promql::plan(
+            &pulsus_promql::parse("sum(rate(a[5m]) / irate(b[5m]))").expect("parses"),
+            p,
+        )
+        .expect("plans");
+        let nodes = super::super::grouped::pushed_nodes(&plan, &p, true);
+        let node = nodes
+            .iter()
+            .find(|n| matches!(n.kind, super::super::grouped::PushKind::Join(_)))
+            .expect("a join node");
+        let ids: Vec<SelectorId> = node.selector_ids().collect();
+        let record = |named: Named, labels: usize| Again {
+            labels: (0..labels)
+                .map(|i| (Fingerprint::from_raw(i as u128 + 1), LabelSet::default()))
+                .collect(),
+            named,
+            raw_window: (0, 1),
+            whole: true,
+        };
+        let lookup = || Named::Lookup {
+            ids: "SELECT 1".to_string(),
+        };
+        let mut failures = Vec::new();
+        // (a)
+        for rhs in [
+            record(
+                Named::Lookup {
+                    ids: "SELECT 2".to_string(),
+                },
+                0,
+            ),
+            record(Named::Inline { list: "'1'".into() }, 1),
+            record(
+                Named::Inline {
+                    list: String::new(),
+                },
+                0,
+            ),
+        ] {
+            match RecordedNode::of(node, vec![(ids[0], record(lookup(), 0)), (ids[1], rhs)]) {
+                // lhs first: the lookup `SELECT 1` on the left, the case's
+                // record on the right.
+                Ok(RecordedNode::Join(_, (Naming::Lookup(l), None, false, _), (rhs, _, _, _)))
+                    if l == "SELECT 1" && !matches!(&rhs, Naming::Lookup(r) if r == "SELECT 1") => {
+                }
+                Ok(_) => failures.push("(a) not a join".to_string()),
+                Err(_) => failures.push("(a) refused".to_string()),
+            }
+        }
+        // (b), (c)
+        for (case, records) in [
+            (
+                "b",
+                vec![
+                    (ids[0], record(lookup(), 0)),
+                    (ids[1], record(Named::Inline { list: "'1'".into() }, 0)),
+                ],
+            ),
+            ("c", vec![(ids[0], record(lookup(), 0))]),
+        ] {
+            let n = records.len();
+            match RecordedNode::of(node, records) {
+                Err(back) if back.len() == n && back[0].0 == ids[0] => {}
+                Err(back) => failures.push(format!("({case}) {} back", back.len())),
+                Ok(_) => failures.push(format!("({case}) built")),
+            }
+        }
+        assert!(failures.is_empty(), "T-P9-11:\n{}", failures.join("\n"));
+    }
 
     fn paired_header() -> Vec<(&'static str, &'static str)> {
         let h: &'static str = Box::leak(
@@ -13849,7 +14008,8 @@ pub(crate) mod statement_tests {
             ("SelectorFetchPlan", size_of::<SelectorFetchPlan>(), 120),
             ("PendingPush", size_of::<PendingPush>(), 240),
             ("RollupFetch", size_of::<RollupFetch>(), 168),
-            ("Again", size_of::<Again>(), 96),
+            // Issue #989 step P9: + part W's fact (8 bytes with padding).
+            ("Again", size_of::<Again>(), 104),
         ] {
             assert!(got <= base, "{name}: {got} bytes, 6.2b's {base}");
         }

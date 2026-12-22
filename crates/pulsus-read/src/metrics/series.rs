@@ -1064,7 +1064,8 @@ mod tests {
             (
                 "level side",
                 find(exec, 0, |l| l.starts_with("fn level_side(")).map(|at| (exec, at)),
-                &["naming_listed_len("],
+                // Issue #989 step P9: and part W's fact, for its raw push.
+                &["naming_listed_len(", "naming_whole("],
             ),
             (
                 "raw side",

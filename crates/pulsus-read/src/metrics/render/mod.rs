@@ -2672,7 +2672,7 @@ mod tests {
         };
         assert_eq!(set(Then::for_node(false)), [Histograms]);
         assert_eq!(set(Then::for_node(true)), [Histograms, Reread]);
-        assert_eq!(set(Then::LEVEL_INSTANT), [Histograms, Reread]);
+        assert_eq!(set(Then::LEVEL_INSTANT), [Reread]);
         assert_eq!(set(Then::ROUTED), [Reread]);
         assert_eq!(set(Then::FOLLOW), [Follow]);
         assert_eq!(set(Then::NONE), []);
@@ -3246,6 +3246,10 @@ mod tests {
                     "fan_out_plan",
                     // Issue #989 step P2: the verdict's sides.
                     "render_verdict",
+                    // Issue #989 step P9: the raw push's staging.
+                    "stage_raw_again",
+                    "listed_instant",
+                    "follow_if_any",
                 ][..],
             ),
             ("series.rs", &["take_series", "split"][..]),
