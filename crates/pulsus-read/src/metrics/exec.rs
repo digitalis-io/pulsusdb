@@ -12630,6 +12630,230 @@ mod verdict_tests {
         }
     }
 
+    /// **U9a-2**: each continuation decision has one place: every phase is
+    /// checked in `check_phase`; a node's rows are judged in `fired`; each
+    /// staged kind's set is written by its stager alone and read back as a
+    /// field; the explain-only entry is written once.
+    #[test]
+    fn u9a_2_each_continuation_decision_has_one_place() {
+        let text = include_str!("exec.rs");
+        let product = &text[..text.find("\nmod tests {").expect("the tests")];
+        let body = |head: &str| -> &str {
+            let from = product.find(head).unwrap_or_else(|| panic!("{head}"));
+            let rest = &product[from..];
+            &rest[..rest.find("\n}\n").expect("its end")]
+        };
+        let n = |hay: &str, needle: &str| hay.matches(needle).count();
+        let check = body("    fn check_phase(");
+        let check = &check[..check.find("\n    }\n").expect("its end")];
+        assert_eq!(
+            (n(product, "check::phase("), n(check, "check::phase(")),
+            (4, 4),
+            "U9a-2: check_phase is the one caller of check::phase"
+        );
+        // Step 9a r2: every fact an effect of `fired` or `continue_reads`
+        // rests on is computed in one place (the plan's §2.1): its text
+        // occurs that often in the product and inside that function.
+        let fn_text = |head: &str| -> &str {
+            let from = product.find(head).unwrap_or_else(|| panic!("{head}"));
+            let rest = &product[from..];
+            let end = if head.starts_with("    ") {
+                "\n    }\n"
+            } else {
+                "\n}\n"
+            };
+            &rest[..rest.find(end).expect("its end")]
+        };
+        for (fact, home, times, here) in [
+            ("rows.hist_n()", "    fn counted(", Some(1), 1),
+            ("level.hist_n > 0", "    fn counted(", Some(1), 1),
+            ("rows.histograms()", "    fn counted(", Some(1), 1),
+            (".counted()", "    async fn continue_reads(", Some(1), 1),
+            (".first_bad()", "\nfn fired<", Some(1), 1),
+            (
+                "MatchJoin { shape, spec }",
+                "    async fn stage_pushed_node<",
+                Some(1),
+                1,
+            ),
+            (
+                "Fallback::Raw { .. }))",
+                "    async fn continue_reads(",
+                Some(1),
+                1,
+            ),
+            (
+                "fits_text(stmt.sql())",
+                "    async fn continue_reads(",
+                Some(1),
+                1,
+            ),
+            (
+                "rows?.into_iter().next()",
+                "    async fn continue_reads(",
+                Some(1),
+                1,
+            ),
+            ("scope.seen()", "    async fn continue_reads(", Some(1), 1),
+            (
+                "then.has(Continuation::Follow)",
+                "\nfn mem_result(",
+                Some(1),
+                1,
+            ),
+            ("reread.then(", "    async fn fetch_rollup(", Some(1), 1),
+            (
+                "continuation_entry(",
+                "    async fn read_selectors(",
+                Some(1),
+                1,
+            ),
+            (
+                "SelectorFetchPlan::Rollup(",
+                "    async fn read_selectors(",
+                None,
+                1,
+            ),
+            (
+                "SelectorFetchPlan::Rollup(",
+                "    async fn continue_reads(",
+                None,
+                3,
+            ),
+        ] {
+            if let Some(times) = times {
+                assert_eq!(n(product, fact), times, "U9a-2: `{fact}` computed {times}");
+            }
+            assert_eq!(
+                n(fn_text(home), fact),
+                here,
+                "U9a-2: `{fact}` in `{}`",
+                home.trim()
+            );
+        }
+        // One representation a decision: the follow-up on `then`'s Follow,
+        // its window only the payload; a level instant's F6 on `then` and
+        // its count, not on its level part's presence.
+        let words = |head: &str, word: &str| {
+            let code: String = fn_text(head)
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            regex::Regex::new(&format!(r"\b{word}\b"))
+                .expect("a pattern")
+                .find_iter(&code)
+                .count()
+        };
+        assert_eq!(
+            words("\nfn mem_result(", "window"),
+            2,
+            "U9a-2: the window decides"
+        );
+        assert_eq!(
+            words("\nfn fired<", "level"),
+            0,
+            "U9a-2: the level part decides"
+        );
+        // The match is the first bad step's presence, read once in `fired`.
+        assert_eq!(n(product, ".matched()"), 0, "U9a-2: the match read twice");
+        // The rows' readers in the driver: a range node's moved to `kept`
+        // or its fallbacks, a verdict's matched once.
+        let code: String = fn_text("    async fn continue_reads(")
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            regex::Regex::new(r"\brows\b")
+                .expect("a pattern")
+                .find_iter(&code)
+                .count(),
+            4,
+            "U9a-2: the driver reads the rows where it reads them today"
+        );
+        assert_eq!(
+            regex::Regex::new(r"\.matching\b")
+                .expect("a pattern")
+                .find_iter(product)
+                .count(),
+            1,
+            "U9a-2: the explicit-match join classified once"
+        );
+        // Each staged kind's set is written once, by its stager, and read
+        // back as a field: no reader maps a variant to a set.
+        for (set, writers) in [
+            ("Then::for_node(", 3),
+            ("Then::LEVEL_INSTANT", 1),
+            ("Then::FOLLOW", 1),
+            ("Then::ROUTED", 1),
+        ] {
+            assert_eq!(
+                n(product, set),
+                writers,
+                "U9a-2: {set} written once a stager"
+            );
+        }
+        let mut readers = 0;
+        for (at, _) in product.match_indices("    fn then(&self) -> Then {") {
+            let body = &product[at..];
+            let body = &body[..body.find("\n    }\n").expect("its end")];
+            assert!(
+                !body.replace("Then::NONE", "").contains("Then::"),
+                "U9a-2: a reader maps a set: {body}"
+            );
+            readers += 1;
+        }
+        assert_eq!(readers, 3, "U9a-2: three readers");
+        // The follow-up's one decision: the stager's `is_instant`, passed to
+        // the renderer that writes the statement's gate.
+        let mem = body("    fn stage_mem_instant(");
+        let mem = &mem[..mem.find("\n    }\n").expect("its end")];
+        assert_eq!(
+            (n(product, "is_instant("), n(mem, "is_instant(")),
+            (1, 1),
+            "U9a-2: the follow-up decided in stage_mem_instant"
+        );
+        // A routed read's re-read is its recorded continuation.
+        let rollup = body("    async fn fetch_rollup(");
+        let rollup = &rollup[..rollup.find("\n    }\n").expect("its end")];
+        assert!(
+            rollup.contains("plan.then.has(Continuation::Reread)")
+                && !rollup.contains("again: Some("),
+            "U9a-2: fetch_rollup reads its continuation"
+        );
+        let grouped = include_str!("render/grouped.rs");
+        let by_mem = &grouped[grouped
+            .find("pub fn grouped_fetch_by_mem(")
+            .expect("the renderer")..];
+        let by_mem = &by_mem[..by_mem.find("\n}\n").expect("its end")];
+        assert!(
+            !by_mem.contains("is_instant("),
+            "U9a-2: the renderer takes the decision"
+        );
+        assert_eq!(n(product, "level_sides"), 0, "U9a-2: no second record");
+        assert_eq!(
+            n(product, "continuation_entry("),
+            1,
+            "U9a-2: one entry writer"
+        );
+    }
+
+    /// **U9a-3** (sizes, this toolchain, the test profile): the staged push
+    /// and its result no larger than step 9a's (base 87e0c4f1: 240 and 376
+    /// bytes; the match join each range push carries is 16 of them).
+    #[test]
+    fn u9a_3_a_staged_push_is_no_larger() {
+        let (pending, result) = (
+            std::mem::size_of::<super::PendingPush>(),
+            std::mem::size_of::<super::PushResult>(),
+        );
+        assert!(
+            pending <= 232 && result <= 368,
+            "PendingPush {pending} (9a 232), PushResult {result} (9a 368)"
+        );
+    }
+
     /// **U-P2-5**: `render_verdict` takes every side's form from
     /// `names::side_form` through `SideForm::new`, and builds no variant
     /// itself.

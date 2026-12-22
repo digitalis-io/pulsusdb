@@ -4855,6 +4855,25 @@ mod split_lookup {
         assert!(failures.is_empty(), "T64-3:\n{}", failures.join("\n"));
     }
 
+    /// **T9a-4** (issue #989 step 9a): T4-3 (b)'s raw join node, its own
+    /// statement given another tenant, is refused with the read phase:
+    /// nothing is sent (`Phase::Read` checks every pending push's
+    /// statements).
+    #[tokio::test]
+    async fn t9a_4_a_pushed_statement_breach_sends_nothing() {
+        let (_, b) = push_cases()
+            .into_iter()
+            .find(|(k, _)| *k == "b")
+            .expect("T4-3 (b)");
+        let (got, sent) =
+            altered_run(b, &["SELECT gid, gi, agg"], "org_id = ''", "org_id = 't9'").await;
+        assert!(
+            tenancy_breach(&got) && sent.is_empty(),
+            "T9a-4: {got:?}, {} sent",
+            sent.len()
+        );
+    }
+
     /// **U7-8** (issue #989 step 7): T4-3 (a)'s raw range node, its
     /// statement counting a histogram sample (F6), sends its fallback,
     /// written then: byte for byte the read `rate(m[5m])` sends.
