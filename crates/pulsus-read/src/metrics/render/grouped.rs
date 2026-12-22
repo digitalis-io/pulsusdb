@@ -854,6 +854,7 @@ pub fn grouped_fetch_by_mem(
     upper_incl_ms: i64,
     op: GroupedOp,
     cap: Option<u64>,
+    instant: bool,
 ) -> String {
     use super::routed::HIST_TUPLE_L;
     let id_only = grouping.is_none() && matches!(op, GroupedOp::Count | GroupedOp::Group);
@@ -895,7 +896,6 @@ pub fn grouped_fetch_by_mem(
              \x20 length(keys) AS groups_n"
         )
     };
-    let instant = is_instant(grid, lower_excl_ms, upper_incl_ms);
     // P4a2: on a range grid nothing is read when every group has one
     // member; the sentinel then also returns the members' IDs, in gid order.
     let guard = MemGuard {
@@ -5199,6 +5199,7 @@ mod tests {
                         hi,
                         op,
                         cap,
+                        is_instant(grid, lo, hi),
                     );
                     out.push_str(&format!("-- {op:?} {gname} {grid_name}{cap_name}\n{sql}\n"));
                 }
@@ -5312,6 +5313,7 @@ mod tests {
                         hi,
                         op,
                         Some(100),
+                        is_instant(*grid, lo, hi),
                     )
                 };
                 // Today's run body, with the cap guard on both reads.
@@ -5478,6 +5480,7 @@ UNION ALL
                     hi,
                     GroupedOp::Max,
                     Some(100),
+                    is_instant(grid, lo, hi),
                 ),
                 grouped_fetch(
                     &tenant,

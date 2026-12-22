@@ -803,7 +803,7 @@ mod tests {
                 }
             }
         }
-        match find(exec, 0, |l| l.starts_with("async fn run_push(")) {
+        match find(exec, 0, |l| l.starts_with("async fn run_push<")) {
             Some(at) if count(block(exec, at), "RowFormat::") != 0 => {
                 failures.push("(d) `run_push` chooses by `RowFormat::`".to_string());
             }

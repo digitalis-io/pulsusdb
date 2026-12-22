@@ -43,21 +43,6 @@ impl Candidates {
             })
     }
 
-    /// Issue #989 step P2: the accepted join node at `self_pos` whose
-    /// vector match is explicit (`on`, `ignoring`, `group_*`), with its
-    /// matching: the one answer to whether the node can take a verdict.
-    pub(super) fn matching_join(
-        &self,
-        self_pos: usize,
-    ) -> Option<(&super::grouped::JoinShape, &super::grouped::MatchSpec)> {
-        self.nodes()
-            .find(|node| node.self_pos == self_pos)
-            .and_then(|node| match &node.kind {
-                PushKind::Join(j) => j.matching.as_ref().map(|spec| (j, spec)),
-                _ => None,
-            })
-    }
-
     /// The accepted nodes, in verdict (written) order.
     pub(super) fn nodes(&self) -> impl DoubleEndedIterator<Item = &PushShape> {
         self.verdicts.iter().filter_map(|(_, v)| v.as_ref().ok())
@@ -666,7 +651,7 @@ mod tests {
         }
         // Review r1, finding 2: the name drop is the node plan's, read in
         // both node stagers, never set by them.
-        for stager in ["fn stage_range_push(", "fn stage_pushed_node("] {
+        for stager in ["fn stage_range_push(", "fn stage_pushed_node<"] {
             match find(exec, 0, |l| {
                 l.starts_with(stager)
                     || l.strip_prefix("async ")

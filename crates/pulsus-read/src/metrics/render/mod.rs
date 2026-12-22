@@ -547,24 +547,76 @@ pub(in crate::metrics) fn level_grouped(
     )
 }
 
-/// P4a2: what an explain-only run cannot settle about a pending push.
+/// Issue #989 step 9a (design part 1 §4.3): what a staged statement's rows
+/// may decide is sent next. F12, the match sentinel, is recorded by the
+/// explicit-match join its stager classifies (exec.rs `MatchJoin`), which
+/// the verdict path needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::metrics) enum Continuation {
-    /// A node whose selectors are read again if its rows decline it.
-    Rereads(usize),
-    /// A node whose second statement follows if its rows show one series
+    /// F6: its own histogram count discards the node; its sides' fallbacks
+    /// are sent.
+    Histograms,
+    /// D9: its level answer is read again raw when any statement of the
+    /// request counts a native histogram.
+    Reread,
+    /// P4a2: a listed per-series read follows when its rows show one series
     /// a group.
-    Follows(usize),
+    Follow,
 }
 
-/// P4a2: the `undetermined` entry of a pending push.
-pub(in crate::metrics) fn continuation_entry(c: Continuation) -> String {
-    match c {
-        Continuation::Rereads(p) => {
-            format!("node {p}: its selectors are read again if this statement's rows decline it")
+/// Issue #989 step 9a: a staged statement's continuations, one bit each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(in crate::metrics) struct Then(u8);
+
+impl Then {
+    pub(in crate::metrics) const NONE: Then = Then(0);
+    /// A grouped instant over a level (P4b): F6 on its count, read again raw.
+    pub(in crate::metrics) const LEVEL_INSTANT: Then =
+        Then::of(&[Continuation::Histograms, Continuation::Reread]);
+    /// A routed read: read again raw.
+    pub(in crate::metrics) const ROUTED: Then = Then::of(&[Continuation::Reread]);
+    /// A statement-R-fed instant whose listed read may follow (P4a2).
+    pub(in crate::metrics) const FOLLOW: Then = Then::of(&[Continuation::Follow]);
+
+    pub(in crate::metrics) const fn of(cs: &[Continuation]) -> Then {
+        let mut bits = 0;
+        let mut i = 0;
+        while i < cs.len() {
+            bits |= 1 << cs[i] as u8;
+            i += 1;
         }
-        Continuation::Follows(p) => format!(
+        Then(bits)
+    }
+
+    pub(in crate::metrics) fn has(self, c: Continuation) -> bool {
+        self.0 & (1 << c as u8) != 0
+    }
+
+    /// The one table of a pushed node's continuations: every node counts its
+    /// own histograms; a node with a level side is read again raw.
+    pub(in crate::metrics) fn for_node(level: bool) -> Then {
+        let mut t = Then::of(&[Continuation::Histograms]);
+        if level {
+            t.0 |= Then::of(&[Continuation::Reread]).0;
+        }
+        t
+    }
+}
+
+/// Issue #989 step 9a: the explain-only run's `undetermined` entry of node
+/// `p`'s statement, from its continuations; `None` when its rows decide
+/// nothing.
+pub(in crate::metrics) fn continuation_entry(p: usize, then: Then) -> Option<String> {
+    if then.has(Continuation::Follow) {
+        Some(format!(
             "node {p}: a second statement follows if this statement's rows show one series a group"
-        ),
+        ))
+    } else if then == Then::NONE {
+        None
+    } else {
+        Some(format!(
+            "node {p}: its selectors are read again if this statement's rows decline it"
+        ))
     }
 }
 
@@ -583,6 +635,7 @@ pub(in crate::metrics) fn grouped_by_mem(
     upper_incl_ms: i64,
     op: GroupedOp,
     cap: Option<u64>,
+    instant: bool,
 ) -> Statement {
     let sql = grouped::grouped_fetch_by_mem(
         cq.tenant(),
@@ -597,6 +650,7 @@ pub(in crate::metrics) fn grouped_by_mem(
         upper_incl_ms,
         op,
         cap,
+        instant,
     );
     built(
         cq,
@@ -1135,6 +1189,7 @@ mod tests {
                 2,
                 GroupedOp::Max,
                 Some(9),
+                grouped::is_instant(grid(), 1, 2),
             ),
             (Series, Some(ChargeRule::MemRuns), one(Tuple), Rows),
             grouped::grouped_fetch_by_mem(
@@ -1150,6 +1205,7 @@ mod tests {
                 2,
                 GroupedOp::Max,
                 Some(9),
+                grouped::is_instant(grid(), 1, 2),
             ),
         );
         row(
@@ -1665,8 +1721,8 @@ mod tests {
             ("enum SelectorFetchPlan {", "sqls: Vec<String>"),
             ("enum SelectorFetchPlan {", "sql: String"),
             ("struct RollupFetch {", "sql: String"),
-            ("enum PendingPush {", "sql: Option<String>"),
-            ("enum PendingPush {", "sql: String"),
+            ("enum PendingPush<", "sql: Option<String>"),
+            ("enum PendingPush<", "sql: String"),
         ] {
             if block(exec, head).contains(field) {
                 failures.push(format!("exec.rs: `{head}` holds `{field}`"));
@@ -2094,6 +2150,7 @@ mod tests {
                                     hi,
                                     op,
                                     Some(50_000),
+                                    grouped::is_instant(grid, lo, hi),
                                 ),
                             );
                         }
@@ -2595,6 +2652,40 @@ mod tests {
         }
         assert!(failures.is_empty(), "T63a-4:\n{}", failures.join("\n"));
         assert_eq!(size_of::<Statement>(), 24, "T-P3b-5: a statement's size");
+    }
+
+    /// **U9a-1**: the continuations table and the explain-only entries it
+    /// writes, by text.
+    #[test]
+    fn u9a_1_the_continuations_table() {
+        use Continuation::{Follow, Histograms, Reread};
+        let set = |t: Then| -> Vec<Continuation> {
+            [Histograms, Reread, Follow]
+                .into_iter()
+                .filter(|c| t.has(*c))
+                .collect()
+        };
+        assert_eq!(set(Then::for_node(false)), [Histograms]);
+        assert_eq!(set(Then::for_node(true)), [Histograms, Reread]);
+        assert_eq!(set(Then::LEVEL_INSTANT), [Histograms, Reread]);
+        assert_eq!(set(Then::ROUTED), [Reread]);
+        assert_eq!(set(Then::FOLLOW), [Follow]);
+        assert_eq!(set(Then::NONE), []);
+        assert_eq!(
+            continuation_entry(2, Then::for_node(false)).as_deref(),
+            Some("node 2: its selectors are read again if this statement's rows decline it")
+        );
+        assert_eq!(
+            continuation_entry(0, Then::LEVEL_INSTANT).as_deref(),
+            Some("node 0: its selectors are read again if this statement's rows decline it")
+        );
+        assert_eq!(
+            continuation_entry(3, Then::FOLLOW).as_deref(),
+            Some(
+                "node 3: a second statement follows if this statement's rows show one series a group"
+            )
+        );
+        assert_eq!(continuation_entry(1, Then::NONE), None);
     }
 
     /// **Review r2, finding 1**: a pushed node's side is given once, so the
