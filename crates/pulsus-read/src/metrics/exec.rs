@@ -2249,10 +2249,12 @@ impl MetricsEngine {
             let then = result.then();
             let fired = fired(&result, counted);
             match result {
-                // P4b: a level instant kept on its level answer, read again
-                // raw if the query turns out raw (issue #989 step P9: its
-                // count's histograms never decline it; its continuations
-                // hold no `Histograms`).
+                // P4b: a level instant declined when its continuations hold
+                // `Histograms` and its own count saw one ([`fired`]); else
+                // kept on its level answer, read again raw if the query turns
+                // out raw. Issue #989 step P9: its table holds no
+                // `Histograms`, so its count's histograms never decline it
+                // (T-P9-15 drives the declared decline through a seam).
                 PushResult::Instant {
                     self_pos,
                     push,
@@ -2267,6 +2269,14 @@ impl MetricsEngine {
                         stage,
                         ..
                     } = *level;
+                    if let Fired::Declined(why) = fired {
+                        let declined = [(selector, fallback)];
+                        if let Some(e) = explain.as_mut() {
+                            push_decline_stages(e, why, &declined);
+                        }
+                        fallbacks.extend(declined);
+                        continue;
+                    }
                     built = Some(built.map_or(b, |x: i64| x.min(b)));
                     if let Some(e) = explain.as_mut() {
                         e.rollup = true;
@@ -3062,6 +3072,9 @@ impl MetricsEngine {
                     e.push("grouped_fetch", stmt.sql().to_string(), None);
                     e.stages.len() - 1
                 });
+                let then = Then::LEVEL_INSTANT;
+                #[cfg(test)]
+                let then = LEVEL_INSTANT_SET.with(std::cell::Cell::get).unwrap_or(then);
                 pending.push(PendingPush::Instant {
                     self_pos,
                     push,
@@ -3072,7 +3085,7 @@ impl MetricsEngine {
                         lo: window.0,
                         stage,
                     })),
-                    then: Then::LEVEL_INSTANT,
+                    then,
                 });
                 SelectorFetchPlan::Empty
             }
@@ -3139,8 +3152,9 @@ impl MetricsEngine {
                 let whole = series.naming_whole();
                 (raw_ids(), series.into_naming(), listed, whole)
             }
-            RawNaming::Recorded(Naming::Lookup(text), ..) => {
-                (text.clone(), Naming::Lookup(text), None, false)
+            // A lookup's own text, with the facts its record holds.
+            RawNaming::Recorded(Naming::Lookup(text), listed, whole) => {
+                (text.clone(), Naming::Lookup(text), listed, whole)
             }
             RawNaming::Recorded(naming, listed, whole) => (raw_ids(), naming, listed, whole),
         };
@@ -4979,14 +4993,7 @@ impl MetricsEngine {
             .map(|(s, f)| (s, self.fallback_plan(cq, &plan.selectors[s], f)))
             .collect();
         if let Some(e) = explain {
-            e.push(
-                "pushed_aggregate",
-                reason.to_string(),
-                Some(note.to_string()),
-            );
-            for (_, fallback) in &written {
-                push_fallback_stages(e, fallback);
-            }
+            push_decline_stages(e, (reason, note), &written);
         }
         written
     }
@@ -6568,6 +6575,24 @@ impl HistScope {
     }
 }
 
+/// Issue #989 steps 7, P4b and P9: a node its rows declined: its
+/// `pushed_aggregate` decline stage, then its fallbacks' stages. The one
+/// writer of that explain effect, for range nodes and level instants.
+fn push_decline_stages(
+    e: &mut PlanExplain,
+    (reason, note): (&str, &str),
+    fallbacks: &[(SelectorId, SelectorFetchPlan)],
+) {
+    e.push(
+        "pushed_aggregate",
+        reason.to_string(),
+        Some(note.to_string()),
+    );
+    for (_, fallback) in fallbacks {
+        push_fallback_stages(e, fallback);
+    }
+}
+
 /// Issue #989 step P9: the explain note of a node pushed again raw.
 const P9_NOTE: &str = "native histograms in the query: pushed again raw";
 
@@ -7353,7 +7378,9 @@ enum Fired<'c> {
 fn fired<'c>(result: &PushResult<'c>, counted: Counted) -> Fired<'c> {
     let then = result.then();
     match result {
-        PushResult::Range { .. } if then.has(Continuation::Histograms) && counted.own => {
+        PushResult::Instant { .. } | PushResult::Range { .. }
+            if then.has(Continuation::Histograms) && counted.own =>
+        {
             Fired::Declined(HISTOGRAMS)
         }
         // The sentinel's least step is the one observation: its presence is
