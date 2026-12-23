@@ -3480,18 +3480,19 @@ mod split_lookup {
         ]
     }
 
-    /// T-P2-M: the rows a side read returns, whatever its series count: a
-    /// body of about 34 KB, which the client reads whole before decoding,
+    /// T-P2-M: the rows a side read returns, shared equally by its series
+    /// in whole rows: 1,040 at 16 series (65 each), 1,000 at 200 (5 each).
+    /// A body of about 34 KB, which the client reads whole before decoding,
     /// so a run's peak does not depend on how much of the two concurrent
     /// side reads' bodies is buffered when the decoder runs (at 200 series
     /// of 65 rows a side the last phase's peak moved by up to 200 KB from
     /// run to run, on the entry as on the change).
     const P2_SIDE_ROWS: usize = 1_040;
 
-    /// T-P2-M: the float rows of residents `from..to`, [`P2_SIDE_ROWS`] in
-    /// all, each series' spread evenly over the hour and its 5 m range
-    /// (65 a series at 16 series, one a minute; 5 at 200; `v` the row's
-    /// index).
+    /// T-P2-M: the float rows of residents `from..to`, [`P2_SIDE_ROWS`]
+    /// divided by the series count, rounded down, for each: 65 a series at
+    /// 16 series (one a minute, 1,040 in all), 5 at 200 (1,000 in all),
+    /// spread evenly over the hour and its 5 m range; `v` the row's index.
     fn p2_side_rows(from: usize, to: usize) -> Reply {
         let per = (P2_SIDE_ROWS / (to - from)) as i64;
         let mut out = Vec::new();
