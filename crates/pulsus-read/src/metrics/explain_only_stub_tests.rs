@@ -7904,6 +7904,11 @@ mod shapes {
     /// 60,000 + k`, each registered an hour before `T`: last pass at `T`,
     /// covered edge at `T − 24 h`, a series cap of 1,000.
     async fn cache(b: &StubServer, residents: Vec<Resident>) -> Arc<LabelCache> {
+        cache_in(b, residents, &tenant()).await
+    }
+
+    /// [`cache`], in tenant `t`.
+    async fn cache_in(b: &StubServer, residents: Vec<Resident>, t: &Tenant) -> Arc<LabelCache> {
         let mut config = cache_config();
         config.cache_max_series = 1_000;
         let cache = Arc::new(LabelCache::new(stub_client(&[b]).await, config));
@@ -7925,7 +7930,7 @@ mod shapes {
         index.sweep_time_ms = T;
         index.covered_from_ms = T - 24 * HOUR;
         index.generation = 1;
-        *cache.tenant_cache(&tenant()).write_index() = index;
+        *cache.tenant_cache(t).write_index() = index;
         cache
     }
 
@@ -8751,6 +8756,540 @@ mod shapes {
             (groups.shape.kind(), groups.declined),
             (ShapeKind::FanOut, None)
         );
+    }
+
+    /// Step 9b-1: the two tenants every witness runs in.
+    const ORGS: [Option<&str>; 2] = [None, Some("t2")];
+
+    /// Step 9b-1: the first 16 hex digits of `text`'s sha256.
+    fn digest(text: &str) -> String {
+        use sha2::Digest;
+        sha2::Sha256::digest(text.as_bytes())
+            .iter()
+            .take(8)
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// Step 9b-1: an explain, whole, as lines: each stage `name[text]` and
+    /// its note (`{:?}`, so none and empty differ) after a tab, a stage
+    /// whose text is the k-th of `texts` written `name[=k]`, any other
+    /// statement `name[#digest]`; then its result type, its routing, its rollup and
+    /// fetch-started flags, a digest of its plan shapes, and each
+    /// undetermined entry.
+    fn explain_lines(x: &crate::logql::PlanExplain, texts: &[String]) -> Vec<String> {
+        let mut out: Vec<String> = x
+            .stages
+            .iter()
+            .map(|s| {
+                let text = match texts.iter().position(|t| *t == s.sql) {
+                    Some(k) => format!("={k}"),
+                    None if ["SELECT", "WITH", "("].iter().any(|p| s.sql.starts_with(p)) => {
+                        format!("#{}", digest(&s.sql))
+                    }
+                    None => s.sql.clone(),
+                };
+                format!("{}[{text}]\t{:?}", s.name, s.note)
+            })
+            .collect();
+        out.push(format!(
+            "result_type {} routing {:?}",
+            x.result_type, x.routing
+        ));
+        out.push(format!(
+            "rollup {} fetch_started {} plans #{}",
+            x.rollup,
+            x.fetch_started,
+            digest(&format!("{:?} {:?}", x.plan, x.plans))
+        ));
+        out.extend(x.undetermined.iter().map(|u| format!("undetermined\t{u}")));
+        out
+    }
+
+    /// Step 9b-1: an explain-only run of `q` over `residents` in tenant
+    /// `org`, under statement cap `cap` when given. The statements it
+    /// lists (sorted by text), each as `(escaped length, digest of its
+    /// text and its settings, sorted, all but `query_id`)`; then its
+    /// explain whole ([`explain_lines`], against the listed texts). No
+    /// request, `SELECT 1` included, reaches either stub during the run
+    /// (asserted).
+    async fn capped(
+        q: &str,
+        residents: Vec<Resident>,
+        p: &MetricQueryParams,
+        org: Option<&'static str>,
+        cap: Option<u64>,
+    ) -> (Vec<(usize, String)>, Vec<String>) {
+        let header = org.map(http::HeaderValue::from_static);
+        let t = Tenant::from_header(header.as_ref(), false).expect("a tenant");
+        let a = StubServer::start(Mode::Code(60));
+        let b = StubServer::start(Mode::Code(60));
+        let e = MetricsEngine::new(
+            stub_client(&[&a]).await,
+            cache_in(&b, residents, &t).await,
+            metrics_config(),
+        )
+        .explain_only();
+        let e = match cap {
+            Some(c) => e.with_statement_cap(c),
+            None => e,
+        };
+        let expr = pulsus_promql::parse(q).expect("parses");
+        let before = (a.arrived(), b.arrived());
+        let got = e
+            .query_explain_only(&t, &expr, p, None, false)
+            .await
+            .unwrap_or_else(|err| panic!("{q} {org:?} {cap:?}: {err:?}"));
+        assert_eq!(
+            (a.arrived(), b.arrived()),
+            before,
+            "{q}: a request reached a stub"
+        );
+        let statements = got
+            .statements
+            .iter()
+            .map(|w| {
+                // The request's own id is the one parameter a run draws;
+                // the parameters' order is a map's, so they are sorted.
+                let mut settings: Vec<String> = w
+                    .params
+                    .iter()
+                    .filter(|(k, _)| k != "query_id")
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect();
+                settings.sort();
+                let text = format!("{}\n{}", w.sql, settings.join("&"));
+                (w.sql.replace('?', "??").len(), digest(&text))
+            })
+            .collect();
+        let texts: Vec<String> = got.statements.iter().map(|w| w.sql.clone()).collect();
+        (statements, explain_lines(&got.explain, &texts))
+    }
+
+    /// Step 9b-1: the statements a run lists, `(escaped length, digest)`.
+    type Listed = &'static [(usize, &'static str)];
+
+    /// Step 9b-1: what `capped` gives for `q` in each tenant at each cap:
+    /// `(org, cap, statements, stages)`, `None` uncapped.
+    type Want = [(
+        Option<&'static str>,
+        Option<u64>,
+        Listed,
+        &'static [&'static str],
+    )];
+
+    async fn check(q: &str, residents: fn() -> Vec<Resident>, p: &MetricQueryParams, want: &Want) {
+        let mut failures = Vec::new();
+        for (org, cap, statements, stages) in want {
+            let (got, got_stages) = capped(q, residents(), p, *org, *cap).await;
+            let want_statements: Vec<(usize, String)> = statements
+                .iter()
+                .map(|(l, d)| (*l, d.to_string()))
+                .collect();
+            if got != want_statements || got_stages != *stages {
+                failures.push(format!("{org:?} {cap:?}: {got:?} {got_stages:#?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{q}:\n{}", failures.join("\n"));
+    }
+
+    const ROUTING: &str = "result_type metrics routing Some(RoutingDecision { chosen: Raw, reason: \"no rollup levels\" })";
+    const DECLINED: &str = "grouped_push[declined: StatementTooLarge]\t\
+         Some(\"issue #549: this selector takes the sample fetch below\")";
+    const LISTED_SENT: &[&str] = &[
+        "series_resolution[label cache: 4 matching series]\tNone",
+        "grouped_fetch[=0]\tNone",
+        ROUTING,
+        "rollup false fetch_started true plans #023d12d450232d45",
+    ];
+    const LISTED_DECLINED: &[&str] = &[
+        "series_resolution[label cache: 4 matching series]\tNone",
+        DECLINED,
+        "sample_fetch[=0]\tNone",
+        ROUTING,
+        "rollup false fetch_started true plans #b4b3aa48670f428d",
+    ];
+
+    /// **T9b1-1**: a listed grouped instant (C1 case 7's query) whose run
+    /// statement is `L` bytes escaped (2,378 in the empty tenant, 2,382 in
+    /// `t2`): at a cap of `L + 1` its statement is listed; at `L` and `L -
+    /// 1` it is declined with the instant's record, its stage, reason and
+    /// note, and the selector takes its sample fetch.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t9b1_1_a_listed_instant_past_the_cap_takes_its_sample_fetch() {
+        let (run_e, fetch_e): (Listed, Listed) =
+            (&[(2378, "96d6a3f545640632")], &[(1190, "c1188ccb588058b6")]);
+        let (run_t, fetch_t): (Listed, Listed) =
+            (&[(2382, "6268779fc69c060e")], &[(1194, "6e322946ce81b4f1")]);
+        let want: &Want = &[
+            (None, None, run_e, LISTED_SENT),
+            (None, Some(2379), run_e, LISTED_SENT),
+            (None, Some(2378), fetch_e, LISTED_DECLINED),
+            (None, Some(2377), fetch_e, LISTED_DECLINED),
+            (Some("t2"), None, run_t, LISTED_SENT),
+            (Some("t2"), Some(2383), run_t, LISTED_SENT),
+            (Some("t2"), Some(2382), fetch_t, LISTED_DECLINED),
+            (Some("t2"), Some(2381), fetch_t, LISTED_DECLINED),
+        ];
+        check(r#"max by (i) (g{job="x"})"#, g, &at(T), want).await;
+    }
+
+    const GROUPS: &str = "series_resolution[label cache: 400 matching series across 2 metric names \
+         (name-less selector fan-out, cap 1000)]\tNone";
+    const GROUPS_SENT: &[&str] = &[
+        GROUPS,
+        "grouped_fetch[=0]\tNone",
+        ROUTING,
+        "rollup false fetch_started true plans #811848fb8e7f3043",
+    ];
+    const GROUPS_DECLINED: &[&str] = &[
+        GROUPS,
+        DECLINED,
+        "sample_fetch[=1]\tNone",
+        "hist_sample_fetch[=0]\tNone",
+        ROUTING,
+        "rollup false fetch_started true plans #cee41e95e492945e",
+    ];
+    /// T9b1-2's fan-out statements, `(empty tenant, t2)`.
+    const FAN_OUT: (Listed, Listed) = (
+        &[(4784, "fb116e2bc30f2830"), (4621, "63804cf817e91c1e")],
+        &[(4786, "2adcbfe07984b834"), (4623, "fe9a5b5d2392923b")],
+    );
+
+    /// **T9b1-2**: a name-less grouped instant (T4-1 case 14's query),
+    /// its run statement `L` bytes (7,531; 7,535 in `t2`): at `L + 1`
+    /// listed; at `L` and `L - 1` declined with the instant's record, and
+    /// the selector takes the fan-out, its two statements.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t9b1_2_a_groups_instant_past_the_cap_takes_the_fan_out() {
+        let run_e: Listed = &[(7531, "b95537038f383a7f")];
+        let run_t: Listed = &[(7535, "6bf7aa9b8111d79b")];
+        let want: &Want = &[
+            (None, None, run_e, GROUPS_SENT),
+            (None, Some(7532), run_e, GROUPS_SENT),
+            (None, Some(7531), FAN_OUT.0, GROUPS_DECLINED),
+            (None, Some(7530), FAN_OUT.0, GROUPS_DECLINED),
+            (Some("t2"), None, run_t, GROUPS_SENT),
+            (Some("t2"), Some(7536), run_t, GROUPS_SENT),
+            (Some("t2"), Some(7535), FAN_OUT.1, GROUPS_DECLINED),
+            (Some("t2"), Some(7534), FAN_OUT.1, GROUPS_DECLINED),
+        ];
+        check(r#"count({__name__=~"m|n"})"#, d, &at(T), want).await;
+    }
+
+    /// **T9b1-3**: a listed grouped instant whose list holds no series is
+    /// staged with no statement: its shape is the listed instant; no
+    /// request (`SELECT 1` included) reaches either stub while its shape
+    /// is chosen and while it is answered plain and explained; the answer
+    /// is the empty vector and the charge 0; explain-only lists no
+    /// statement and the explained explain is fixed whole; both tenants.
+    /// Staged, it keeps two listed reads beside it apart, as any staged
+    /// node does: `… or m{i="1"} or m{i="2"}` lists two statements where
+    /// the same two reads alone list one merged statement.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t9b1_3_a_listed_instant_with_no_series_sends_nothing() {
+        let q = r#"count(m{i="none"})"#;
+        let expr = pulsus_promql::parse(q).expect("parses");
+        let only: &[&str] = &[
+            "series_resolution[label cache: 0 matching series]\tNone",
+            ROUTING,
+            "rollup false fetch_started true plans #5319210a0fc63fb6",
+        ];
+        check(
+            q,
+            d,
+            &at(T),
+            &[(None, None, &[], only), (Some("t2"), None, &[], only)],
+        )
+        .await;
+        // Explained, the same explain as explain-only.
+        let explained_want = only;
+        for org in ORGS {
+            let header = org.map(http::HeaderValue::from_static);
+            let t = Tenant::from_header(header.as_ref(), false).expect("a tenant");
+            let a = StubServer::start(Mode::Code(60));
+            let b = StubServer::start(Mode::Code(60));
+            let e = MetricsEngine::new(
+                stub_client(&[&a]).await,
+                cache_in(&b, d(), &t).await,
+                metrics_config(),
+            );
+            let before = (a.arrived(), b.arrived());
+            let shapes = e.shapes_for(&t, &expr, &at(T)).await.expect("shapes");
+            assert_eq!(shapes, vec![(ShapeKind::Instant, None)], "{org:?}");
+            let (plain, _, facts) = e.query_with_facts(&t, &expr, &at(T)).await.expect("plain");
+            assert!(
+                matches!(&plain, crate::QueryResult::Vector(v) if v.is_empty()),
+                "{org:?}: {plain:?}"
+            );
+            assert_eq!(facts.charged_samples, 0, "{org:?}: the charge");
+            let (got, _, explain) = e
+                .query_explained(&t, &expr, &at(T))
+                .await
+                .expect("explained");
+            assert!(
+                matches!(&got, crate::QueryResult::Vector(v) if v.is_empty()),
+                "{org:?}: {got:?}"
+            );
+            assert_eq!(explain_lines(&explain, &[]), explained_want, "{org:?}");
+            assert_eq!((a.arrived(), b.arrived()), before, "{org:?}: a request");
+            let merged = |q: &'static str| {
+                let t = t.clone();
+                async move {
+                    let quiet = StubServer::start(Mode::Code(60));
+                    let expr = pulsus_promql::parse(q).expect("parses");
+                    let e = MetricsEngine::new(
+                        stub_client(&[&quiet]).await,
+                        cache_in(&quiet, d(), &t).await,
+                        metrics_config(),
+                    )
+                    .explain_only();
+                    let before = quiet.arrived();
+                    let n = e
+                        .query_explain_only(&t, &expr, &at(T), None, false)
+                        .await
+                        .expect("explain-only")
+                        .statements
+                        .len();
+                    assert_eq!(quiet.arrived(), before, "{q}: a request");
+                    n
+                }
+            };
+            assert_eq!(
+                (
+                    merged(r#"count(m{i="none"}) or m{i="1"} or m{i="2"}"#).await,
+                    merged(r#"m{i="1"} or m{i="2"}"#).await
+                ),
+                (2, 1),
+                "{org:?}: a staged node keeps the reads apart"
+            );
+        }
+    }
+
+    /// **T9b1-5**: T9b1-2's decline, sent. At its cap (7,531; 7,535 in
+    /// `t2`) `count({__name__=~"m|n"})` declines its node and sends the
+    /// fan-out's two statements, each answered by the stub: the float one
+    /// with one sample of `m` series 0 and one of `n` series 200, the
+    /// histogram one with one sample of `n` series 201, each at `T - 1
+    /// min`. Plain and explained, both tenants: the answer is one sample of
+    /// value 3 (bits), no labels; the charge is 3 (plain: its figure; both:
+    /// a budget of 3 answers, 2 refuses); the statements sent (sorted)
+    /// equal, by text and settings without `query_id`, the ones the same
+    /// request lists explain-only, whose lengths are T9b1-2's; the
+    /// explained explain is fixed whole; no request reaches the cache's
+    /// stub during the request.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t9b1_5_the_fan_out_after_a_decline_is_sent_and_answers() {
+        let mut floats = Vec::new();
+        for k in [0u128, 200] {
+            floats.extend_from_slice(&(FP + 60_000 + k).to_le_bytes());
+            floats.extend_from_slice(&(T - 60_000).to_le_bytes());
+            floats.extend_from_slice(&1.0f64.to_le_bytes());
+        }
+        let floats = Reply::Rows(
+            vec![
+                ("fingerprint", "UInt128"),
+                ("unix_milli", "Int64"),
+                ("value", "Float64"),
+            ],
+            floats,
+        );
+        // One histogram sample: schema 0, zero threshold 0, zero count 0,
+        // count 1, sum 1, six empty span and bucket arrays, no custom
+        // values, reset hint 0.
+        let mut hist = Vec::new();
+        hist.extend_from_slice(&(FP + 60_000 + 201).to_le_bytes());
+        hist.extend_from_slice(&(T - 60_000).to_le_bytes());
+        hist.push(0);
+        hist.extend_from_slice(&0f64.to_le_bytes());
+        hist.extend_from_slice(&0u64.to_le_bytes());
+        hist.extend_from_slice(&1u64.to_le_bytes());
+        hist.extend_from_slice(&1f64.to_le_bytes());
+        hist.extend_from_slice(&[0; 7]);
+        hist.push(0);
+        let hists = Reply::Rows(
+            vec![
+                ("fingerprint", "UInt128"),
+                ("unix_milli", "Int64"),
+                ("schema", "Int8"),
+                ("zero_threshold", "Float64"),
+                ("zero_count", "UInt64"),
+                ("count", "UInt64"),
+                ("sum", "Float64"),
+                ("pos_span_offsets", "Array(Int32)"),
+                ("pos_span_lengths", "Array(UInt32)"),
+                ("pos_bucket_deltas", "Array(Int64)"),
+                ("neg_span_offsets", "Array(Int32)"),
+                ("neg_span_lengths", "Array(UInt32)"),
+                ("neg_bucket_deltas", "Array(Int64)"),
+                ("custom_values", "Array(Float64)"),
+                ("counter_reset_hint", "UInt8"),
+            ],
+            hist,
+        );
+        let q = r#"count({__name__=~"m|n"})"#;
+        let expr = pulsus_promql::parse(q).expect("parses");
+        // A statement's text and its settings, sorted, all but `query_id`.
+        let keyed = |sql: &str, params: &mut dyn Iterator<Item = (String, String)>| {
+            let mut settings: Vec<String> = params
+                .filter(|(k, _)| k != "query_id" && k != "query")
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            settings.sort();
+            format!("{sql}\n{}", settings.join("&"))
+        };
+        let explained_want: &[&str] = GROUPS_DECLINED;
+        let mut failures = Vec::new();
+        for (org, cap, listed) in [(None, 7_531, FAN_OUT.0), (Some("t2"), 7_535, FAN_OUT.1)] {
+            let header = org.map(http::HeaderValue::from_static);
+            let t = Tenant::from_header(header.as_ref(), false).expect("a tenant");
+            // T9b1-2's listing, whole: the statements this request sends.
+            let quiet = StubServer::start(Mode::Code(60));
+            let e = MetricsEngine::new(
+                stub_client(&[&quiet]).await,
+                cache_in(&quiet, d(), &t).await,
+                metrics_config(),
+            )
+            .explain_only()
+            .with_statement_cap(cap);
+            let before = quiet.arrived();
+            let withheld = e
+                .query_explain_only(&t, &expr, &at(T), None, false)
+                .await
+                .expect("explain-only");
+            assert_eq!(quiet.arrived(), before, "{org:?}: explain-only sent");
+            let lens: Vec<usize> = withheld
+                .statements
+                .iter()
+                .map(|w| w.sql.replace('?', "??").len())
+                .collect();
+            let listed_lens: Vec<usize> = listed.iter().map(|(l, _)| *l).collect();
+            assert_eq!(lens, listed_lens, "{org:?}: T9b1-2's listing");
+            let mut texts: Vec<String> =
+                withheld.statements.iter().map(|w| w.sql.clone()).collect();
+            texts.sort();
+            let mut want: Vec<String> = withheld
+                .statements
+                .iter()
+                .map(|w| keyed(&w.sql, &mut w.params.iter().cloned()))
+                .collect();
+            want.sort();
+            for (explained, budget) in [(false, 3), (true, 3), (false, 2), (true, 2)] {
+                let a = StubServer::start(Mode::Needles {
+                    routes: vec![("metric_hist_samples", hists.clone())],
+                    otherwise: floats.clone(),
+                });
+                let b = StubServer::start(Mode::Code(60));
+                let config = super::super::exec::MetricsConfig {
+                    max_samples: budget,
+                    ..metrics_config()
+                };
+                let e = MetricsEngine::new(
+                    stub_client(&[&a]).await,
+                    cache_in(&b, d(), &t).await,
+                    config,
+                )
+                .with_statement_cap(cap);
+                let head = format!("{org:?} explained {explained} budget {budget}");
+                let (a_before, b_before) = (a.arrived(), b.arrived());
+                let got = if explained {
+                    e.query_explained(&t, &expr, &at(T))
+                        .await
+                        .map(|(got, _, explain)| (got, None, Some(explain)))
+                } else {
+                    e.query_with_facts(&t, &expr, &at(T))
+                        .await
+                        .map(|(got, _, facts)| (got, Some(facts.charged_samples), None))
+                };
+                if b.arrived() != b_before {
+                    failures.push(format!("{head}: the cache's stub was asked"));
+                }
+                if budget == 2 {
+                    if !matches!(
+                        &got,
+                        Err(crate::ReadError::QueryTooBroad(
+                            crate::logql::error::TooBroadReason::MetricSamples { cap: 2 }
+                        ))
+                    ) {
+                        failures.push(format!("{head}: {got:?}, want the sample cap of 2"));
+                    }
+                    continue;
+                }
+                // The fan-out's two statements and nothing else, `SELECT 1`
+                // included.
+                if a.arrived() - a_before != 2 {
+                    failures.push(format!("{head}: {} requests", a.arrived() - a_before));
+                }
+                let (got, charged, explain) = match got {
+                    Ok(got) => got,
+                    Err(err) => {
+                        failures.push(format!("{head}: {err:?}"));
+                        continue;
+                    }
+                };
+                let answer: Vec<(usize, u64)> = match &got {
+                    crate::QueryResult::Vector(v) => v
+                        .iter()
+                        .map(|s| (s.labels.len(), s.value.to_bits()))
+                        .collect(),
+                    other => panic!("{head}: {other:?}"),
+                };
+                let mut sent: Vec<String> = a
+                    .recorded()
+                    .into_iter()
+                    .map(|r| keyed(&r.text(), &mut r.url_pairs().into_iter()))
+                    .collect();
+                sent.sort();
+                if answer != [(0, 3.0f64.to_bits())] {
+                    failures.push(format!("{head}: answer {answer:?}"));
+                }
+                if sent != want {
+                    failures.push(format!("{head}: sent {sent:#?}\nwant {want:#?}"));
+                }
+                if charged.is_some_and(|c| c != 3) {
+                    failures.push(format!("{head}: charged {charged:?}"));
+                }
+                if let Some(x) = explain
+                    && explain_lines(&x, &texts) != explained_want
+                {
+                    failures.push(format!("{head}: explain {:#?}", explain_lines(&x, &texts)));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "T9b1-5:\n{}", failures.join("\n"));
+    }
+
+    /// **T9b1-4**: a raw range over a listed side (T4-1 case 2's query),
+    /// its listed form `L` bytes (9,232; 9,236 in `t2`): at `L + 1` the
+    /// listed form; at `L`, `L - 1` and 1 its lookup form (6,638; 6,656),
+    /// accepted at any length; no decline recorded; the node's
+    /// undetermined entry in every row.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t9b1_4_a_raw_range_past_the_cap_takes_its_lookup_form() {
+        let stages: &[&str] = &[
+            "series_resolution[label cache: 200 matching series]\tNone",
+            "pushed_aggregate[=0]\tNone",
+            ROUTING,
+            "rollup false fetch_started true plans #21ed4bc82e205dc3",
+            "undetermined\tnode 0: its selectors are read again if this statement's rows decline it",
+        ];
+        let (listed_e, lookup_e): (Listed, Listed) =
+            (&[(9232, "10b6410c5f0c283f")], &[(6638, "a34f4ea0a756f920")]);
+        let (listed_t, lookup_t): (Listed, Listed) =
+            (&[(9236, "0de7728199fc3806")], &[(6656, "f8a01a737658928b")]);
+        let want: &Want = &[
+            (None, None, listed_e, stages),
+            (None, Some(9233), listed_e, stages),
+            (None, Some(9232), lookup_e, stages),
+            (None, Some(9231), lookup_e, stages),
+            (None, Some(1), lookup_e, stages),
+            (Some("t2"), None, listed_t, stages),
+            (Some("t2"), Some(9237), listed_t, stages),
+            (Some("t2"), Some(9236), lookup_t, stages),
+            (Some("t2"), Some(9235), lookup_t, stages),
+            (Some("t2"), Some(1), lookup_t, stages),
+        ];
+        check("sum(rate(m[5m]))", d, &hour(), want).await;
     }
 }
 

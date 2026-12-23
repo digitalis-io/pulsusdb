@@ -14089,6 +14089,107 @@ mod verdict_tests {
         );
     }
 
+    /// **U9b1-1** (issue #989 step 9b-1): `fit_node` is the one fit of a
+    /// staged node. Every node stager that fits calls it once; no stager
+    /// tests the text cap, the empty list or the lookup form itself; the
+    /// fit tests each rendering once; each kind's decline record is data,
+    /// the instant's stage written once.
+    #[test]
+    fn u9b1_1_one_fit() {
+        let text = include_str!("exec.rs");
+        let product = &text[..text.find("\nmod tests {").expect("the tests")];
+        let n = |hay: &str, needle: &str| hay.matches(needle).count();
+        let fn_text = |head: &str| -> &str {
+            let from = product.find(head).unwrap_or_else(|| panic!("{head}"));
+            let rest = &product[from..];
+            let end = if head.starts_with("    ") {
+                "\n    }\n"
+            } else {
+                "\n}\n"
+            };
+            &rest[..rest.find(end).expect("its end")]
+        };
+        let stagers = [
+            "    fn stage_instant_push(",
+            "    fn stage_level_instant(",
+            "    fn stage_range_push(",
+            "    async fn stage_pushed_node<",
+        ];
+        assert_eq!(n(product, ".fit_node("), 4, "U9b1-1: four stagers fit");
+        for head in stagers {
+            let body = fn_text(head);
+            assert_eq!(n(body, ".fit_node("), 1, "U9b1-1: {head} fits once");
+            for own in [
+                "fits_text(",
+                "cannot_fit(",
+                "Some(0)",
+                "fingerprints.is_empty()",
+            ] {
+                assert_eq!(n(body, own), 0, "U9b1-1: {head} tests `{own}` itself");
+            }
+        }
+        let fit = fn_text("    fn fit_node(");
+        for (fact, times) in [
+            ("fits_text(", 1),
+            ("fits(&", 2),
+            ("listed == Some(0)", 1),
+            ("e.push(", 1),
+            ("d.stage", 1),
+            ("\"declined", 0),
+            ("NODE_STAGE", 0),
+            ("\"pushed_aggregate\"", 0),
+            (r#""grouped_push""#, 0),
+        ] {
+            assert_eq!(n(fit, fact), times, "U9b1-1: `{fact}` in fit_node");
+        }
+        // Each kind's records are chosen once, by its stager.
+        for (record, head, times) in [
+            ("&INSTANT_TOO_LARGE", "    fn stage_instant_push(", 1),
+            ("&NODE_TOO_LARGE", "    fn stage_range_push(", 1),
+            ("&NODE_TOO_LARGE", "    fn stage_level_instant(", 1),
+            ("&NODE_TOO_LARGE", "    async fn stage_pushed_node<", 1),
+            ("&NODE_NO_SERIES", "    fn stage_level_instant(", 1),
+            ("&NODE_NO_SERIES", "    async fn stage_pushed_node<", 1),
+            ("&NODE_SPLIT", "    async fn stage_pushed_node<", 1),
+        ] {
+            assert_eq!(
+                n(fn_text(head), record),
+                times,
+                "U9b1-1: {record} in {head}"
+            );
+        }
+        for record in ["&INSTANT_TOO_LARGE", "&NODE_NO_SERIES", "&NODE_SPLIT"] {
+            let want = if record == "&NODE_NO_SERIES" { 2 } else { 1 };
+            assert_eq!(n(product, record), want, "U9b1-1: {record} chosen");
+        }
+        // A raw range's lookup form is classified once, in its inputs.
+        assert_eq!(
+            n(fn_text("    fn stage_range_push("), "SideForm::Lookup"),
+            1,
+            "U9b1-1: the lookup side"
+        );
+        // The instant's empty list is the fit's to decide: its steps render
+        // the statement without testing the list.
+        let steps = fn_text("impl NodeSteps for InstantSteps");
+        assert_eq!(
+            (
+                n(steps, "grouped_run_statement("),
+                n(steps, "grouped_statement(")
+            ),
+            (1, 0),
+            "U9b1-1: the instant's steps"
+        );
+        for (fact, times) in [
+            (r#""grouped_push""#, 1),
+            (r#""declined: StatementTooLarge""#, 1),
+            ("instant_push_declined", 0),
+            ("first_forms: side.form != ", 1),
+            ("(self.render)(&super::render::names::SideForm::Lookup)", 1),
+        ] {
+            assert_eq!(n(product, fact), times, "U9b1-1: `{fact}` in exec.rs");
+        }
+    }
+
     /// **U-P2-5**: `render_verdict` takes every side's form from
     /// `names::side_form` through `SideForm::new`, and builds no variant
     /// itself.
