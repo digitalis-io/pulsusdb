@@ -1635,11 +1635,7 @@ impl MetricsEngine {
             }
             // Stage P (design part 1 §4.3): what the selector is read as,
             // chosen once.
-            let Choice { shape, declined } =
-                super::shape::choose(taken, selector_id, &candidates, arms);
-            if let Some(reason) = declined {
-                instant_push_declined(explain.as_deref_mut(), reason);
-            }
+            let Choice { shape } = super::shape::choose(taken, selector_id, &candidates, arms);
             let fetch_plan = match shape {
                 Shape::Empty => SelectorFetchPlan::Empty,
                 Shape::IndexRead(by_index) => {
@@ -2941,8 +2937,9 @@ impl MetricsEngine {
 
     /// Issues #549 and #579: a shape-B node whose decision confirmed it —
     /// its run statement, its read and its explain entry, and the pending
-    /// push. Issue #904 part 2: `false` when the one statement would pass
-    /// the query text cap, and the selector takes the sample fetch.
+    /// push. Issue #904 part 2: `false` when the one fit declines it (its
+    /// statement would pass the query text cap), and the selector takes its
+    /// caller's read.
     #[allow(clippy::too_many_arguments)]
     fn stage_instant_push(
         &self,
@@ -2951,30 +2948,41 @@ impl MetricsEngine {
         self_pos: usize,
         push: super::grouped::GroupedPush,
         (lower_excl, upper_incl): (i64, i64),
-        explain: Option<&mut PlanExplain>,
+        mut explain: Option<&mut PlanExplain>,
         reads: &mut compile::SelectorReads,
         pending: &mut Vec<PendingPush<'_>>,
     ) -> bool {
-        let sql = grouped_statement(
-            cq,
-            &self.config.samples_table,
-            &self.config.hist_samples_table,
-            &push,
+        let shape = super::render::grouped::RunShape::of(
+            push.grid,
             lower_excl,
             upper_incl,
-            super::render::grouped::RunShape::of(
-                push.grid,
-                lower_excl,
-                upper_incl,
-                push.run_form(),
-            ),
+            push.run_form(),
         );
-        if let Some(sql) = &sql
-            && !self.limits().fits_text(sql.sql())
-        {
-            instant_push_declined(explain, super::grouped::DeclineReason::StatementTooLarge);
-            return false;
-        }
+        // Issue #989 step 9b-1: the one fit. A raw instant has no split
+        // rule, no level side and no other selector's condition.
+        let inputs = FitInputs {
+            split: None,
+            listed: Some(push.fingerprints.len()),
+            on_empty: OnEmpty::NoStatement,
+            first_forms: true,
+            lower: 0,
+            with: None,
+            without: None,
+            droppable: false,
+            too_large: &INSTANT_TOO_LARGE,
+        };
+        let mut steps = InstantSteps {
+            engine: self,
+            cq,
+            push: &push,
+            window: (lower_excl, upper_incl),
+            shape,
+        };
+        let sql = match self.fit_node(inputs, &mut steps, explain.as_deref_mut()) {
+            Fit::Declined => return false,
+            Fit::NoStatement => None,
+            Fit::Sent(stmt, _) => Some(stmt),
+        };
         if let Some(e) = explain {
             // The same rule the sample fetch follows: a read is recorded
             // only where a statement is sent.
@@ -3049,13 +3057,15 @@ impl MetricsEngine {
         let with = super::render::routed::hist_alternatives(&[own], &others);
         let without = super::render::routed::hist_alternatives(&[own], &[]);
         let inputs = FitInputs {
-            split: false,
+            split: None,
             listed: Some(push.fingerprints.len()),
-            level_on_range: true,
+            on_empty: OnEmpty::Decline(&NODE_NO_SERIES),
+            first_forms: true,
             lower: own.len() as u64,
             with: with.as_deref(),
             without: without.as_deref(),
             droppable: !others.is_empty(),
+            too_large: &NODE_TOO_LARGE,
         };
         let tables = self.routed_tables(&route.table);
         let mut steps = LevelSteps {
@@ -3718,7 +3728,7 @@ impl MetricsEngine {
         &self,
         cq: &CompiledQuery<'_>,
         node: NodePlan<'_>,
-        explain: Option<&mut PlanExplain>,
+        mut explain: Option<&mut PlanExplain>,
         reads: &mut compile::SelectorReads,
         pending: &mut Vec<PendingPush<'_>>,
     ) {
@@ -3731,9 +3741,22 @@ impl MetricsEngine {
         // Issue #989 step 7: the side's form names its series; a statement
         // that would pass the text cap is written in today's form
         // (`Legacy`, design part 2 §5.3), whose size does not grow with the
-        // series count, and records that form.
-        let sql = (side.series != Some(0)).then(|| {
-            let render = |form: &super::render::names::SideForm| {
+        // series count, and records that form. Step 9b-1: the one fit, the
+        // lookup form its last; a side already in that form has no other.
+        let inputs = FitInputs {
+            split: None,
+            listed: side.series,
+            on_empty: OnEmpty::NoStatement,
+            first_forms: side.form != super::render::names::SideForm::Lookup,
+            lower: 0,
+            with: None,
+            without: None,
+            droppable: false,
+            too_large: &NODE_TOO_LARGE,
+        };
+        let mut steps = RawRangeSteps {
+            form: &side.form,
+            render: |form: &super::render::names::SideForm| {
                 render::range(
                     cq,
                     &self.config.samples_table,
@@ -3748,16 +3771,14 @@ impl MetricsEngine {
                     push.op,
                     push.func,
                 )
-            };
-            let sql = render(&side.form);
-            if side.form == super::render::names::SideForm::Lookup
-                || self.limits().fits_text(sql.sql())
-            {
-                sql
-            } else {
-                render(&super::render::names::SideForm::Lookup)
-            }
-        });
+            },
+        };
+        // A raw range is never declined: no split rule, no level side, and
+        // a last form accepted at any length.
+        let sql = match self.fit_node(inputs, &mut steps, explain.as_deref_mut()) {
+            Fit::Sent(stmt, _) => Some(stmt),
+            _ => None,
+        };
         if let (Some(e), Some(sql)) = (explain, sql.as_ref()) {
             let (lo, hi) = super::render::grouped::range_window(push.grid, push.range_ms);
             reads.push(compile::SelectorRead {
@@ -4292,13 +4313,19 @@ impl MetricsEngine {
         // once, so lists that reach the cap need no render of tries 1–2.
         let lower: u64 = lists.iter().flatten().sum();
         let inputs = FitInputs {
-            split,
+            split: split.then_some(&NODE_SPLIT),
             listed,
-            level_on_range: level_lo.is_some(),
+            on_empty: if level_lo.is_some() {
+                OnEmpty::Decline(&NODE_NO_SERIES)
+            } else {
+                OnEmpty::NoStatement
+            },
+            first_forms: true,
             lower,
             with: with.as_deref(),
             without: without.as_deref(),
             droppable,
+            too_large: &NODE_TOO_LARGE,
         };
         let mut steps = RangeSteps {
             engine: self,
@@ -4390,72 +4417,56 @@ impl MetricsEngine {
     /// record of a staging decline: the split rule (P4c), the empty list on
     /// a level side of a range grid (P3-cut), then the node with the other
     /// routed selectors' histogram conditions, without them, and the steps'
-    /// own last form (P3b's tables), each under its own limit; none fits:
-    /// `StatementTooLarge`, recorded once.
+    /// own last form (P3b's tables; a raw range's lookup form), each under
+    /// its own limit; none fits: `StatementTooLarge`, recorded once. Issue
+    /// #989 step 9b-1: every staged node that is fitted, each rendering
+    /// tested once; a decline written from the record its stager gave.
     fn fit_node(
         &self,
         i: FitInputs<'_>,
         steps: &mut impl NodeSteps,
         explain: Option<&mut PlanExplain>,
     ) -> Fit {
-        let decline = |explain: Option<&mut PlanExplain>, (reason, note): (&str, &str)| {
+        let decline = |explain: Option<&mut PlanExplain>, d: &Decline| {
             if let Some(e) = explain {
-                e.push(
-                    "pushed_aggregate",
-                    reason.to_string(),
-                    Some(note.to_string()),
-                );
+                e.push(d.stage, d.reason.to_string(), Some(d.note.to_string()));
             }
             Fit::Declined
         };
-        const TOO_LARGE: (&str, &str) = (
-            "declined: StatementTooLarge",
-            "issue #18: a statement of this node would pass the query text cap; \
-             the node takes today's route",
-        );
-        const SPLIT: (&str, &str) = (
-            "declined: SplitListedMembers",
-            "issue #904: the node lists too many members to push it split into \
-             several statements; the node takes today's route",
-        );
-        const NO_SERIES: (&str, &str) = (
-            "declined: NoSeriesListed",
-            "P3-cut: the node's sides list no series, so no statement observes \
-             its levels' built point; each side takes today's route",
-        );
-        if i.split {
-            return decline(explain, SPLIT);
+        if let Some(d) = i.split {
+            return decline(explain, d);
         }
         if i.listed == Some(0) {
-            return if i.level_on_range {
-                decline(explain, NO_SERIES)
-            } else {
-                Fit::NoStatement
+            return match i.on_empty {
+                OnEmpty::NoStatement => Fit::NoStatement,
+                OnEmpty::Decline(d) => decline(explain, d),
             };
         }
         let limits = self.limits();
-        let too_large = |sql: &str| !limits.fits_text(sql);
-        let mut stmt = if limits.cannot_fit(i.lower) {
+        let fits = |s: &Statement| limits.fits_text(s.sql());
+        // Tries 1 and 2, each rendering tested once; one that does not fit
+        // is dropped before the next is tested, as before.
+        let first = if !i.first_forms || limits.cannot_fit(i.lower) {
             None
         } else {
-            let mut stmt = steps.render(i.with);
-            if i.droppable && too_large(stmt.sql()) {
-                stmt = steps.render(i.without);
+            let with = steps.render(i.with);
+            if fits(&with) {
+                Some(with)
+            } else if i.droppable {
+                let without = steps.render(i.without);
+                drop(with);
+                fits(&without).then_some(without)
+            } else {
+                None
             }
-            Some(stmt)
         };
-        let mut note = None;
-        if stmt.as_ref().is_none_or(|stmt| too_large(stmt.sql())) {
-            drop(stmt.take());
-            match steps.last() {
-                Some((t, n)) => {
-                    stmt = Some(t);
-                    note = Some(n);
-                }
-                None => return decline(explain, TOO_LARGE),
-            }
+        if let Some(stmt) = first {
+            return Fit::Sent(stmt, None);
         }
-        Fit::Sent(stmt.expect("a statement that fits"), note)
+        match steps.last() {
+            Some((stmt, note)) => Fit::Sent(stmt, note),
+            None => decline(explain, i.too_large),
+        }
     }
 
     /// P3b, try 3: the node's statement with each side read from its
@@ -6419,16 +6430,6 @@ fn series_note(
     }
 }
 
-fn instant_push_declined(explain: Option<&mut PlanExplain>, reason: super::grouped::DeclineReason) {
-    if let Some(e) = explain {
-        e.push(
-            "grouped_push",
-            format!("declined: {reason:?}"),
-            Some("issue #549: this selector takes the sample fetch below".to_string()),
-        );
-    }
-}
-
 /// Issue #18, D9: the `rollup_lattice` stage's note; `g0` is the first
 /// bucket a filled lattice reads.
 fn lattice_note(l: &super::rollup::Lattice, g0: i64) -> String {
@@ -7027,12 +7028,17 @@ const HISTOGRAMS: (&str, &str) = (
 
 /// P4b: [`MetricsEngine::fit_node`]'s inputs, decided by its caller.
 struct FitInputs<'a> {
-    /// P4c's split rule holds.
-    split: bool,
+    /// P4c's split rule holds: the node is declined with this record.
+    split: Option<&'static Decline>,
     /// The node's listed series count; `None` when a side is not listed.
     listed: Option<usize>,
-    /// A level side on a grid that reads its built point (P3-cut).
-    level_on_range: bool,
+    /// Step 9b-1: a listed count of 0 sends nothing, or, with a level side
+    /// on a grid that reads its built point (P3-cut), declines.
+    on_empty: OnEmpty,
+    /// Step 9b-1: the node has first forms (tries 1 and 2); `false` for a
+    /// raw range side already in its lookup form, whose one form is its
+    /// last.
+    first_forms: bool,
     /// P4c: the literal list bytes every table-less form writes.
     lower: u64,
     /// The histogram conditions with the other routed selectors', and
@@ -7040,6 +7046,8 @@ struct FitInputs<'a> {
     with: Option<&'a str>,
     without: Option<&'a str>,
     droppable: bool,
+    /// Step 9b-1: the record a decline writes when no form fits.
+    too_large: &'static Decline,
 }
 
 /// P4b: what [`MetricsEngine::fit_node`] concluded.
@@ -7054,12 +7062,65 @@ enum Fit {
     Declined,
 }
 
+/// Issue #989 step 9b-1: a staging decline's record, as explain writes
+/// it. Each node kind's records are these constants, chosen by its stager
+/// in its [`FitInputs`]; [`MetricsEngine::fit_node`] writes the one that
+/// applies.
+struct Decline {
+    stage: &'static str,
+    reason: &'static str,
+    note: &'static str,
+}
+
+/// What the fit does with a listed node whose sides list no series.
+enum OnEmpty {
+    /// No statement, an empty answer.
+    NoStatement,
+    /// Declined with this record.
+    Decline(&'static Decline),
+}
+
+const NODE_STAGE: &str = "pushed_aggregate";
+const TOO_LARGE: &str = "declined: StatementTooLarge";
+
+/// A range, join or level node with no form under its limit.
+const NODE_TOO_LARGE: Decline = Decline {
+    stage: NODE_STAGE,
+    reason: TOO_LARGE,
+    note: "issue #18: a statement of this node would pass the query text cap; \
+           the node takes today's route",
+};
+
+/// P4c's split rule.
+const NODE_SPLIT: Decline = Decline {
+    stage: NODE_STAGE,
+    reason: "declined: SplitListedMembers",
+    note: "issue #904: the node lists too many members to push it split into \
+           several statements; the node takes today's route",
+};
+
+/// P3-cut: a level side's empty list on a grid that reads its built point.
+const NODE_NO_SERIES: Decline = Decline {
+    stage: NODE_STAGE,
+    reason: "declined: NoSeriesListed",
+    note: "P3-cut: the node's sides list no series, so no statement observes \
+           its levels' built point; each side takes today's route",
+};
+
+/// A raw grouped instant past the text cap (issue #904 part 2).
+const INSTANT_TOO_LARGE: Decline = Decline {
+    stage: "grouped_push",
+    reason: TOO_LARGE,
+    note: "issue #549: this selector takes the sample fetch below",
+};
+
 /// P4b: a node's renderings, as [`MetricsEngine::fit_node`] tries them.
 trait NodeSteps {
     /// The node with these histogram conditions.
     fn render(&mut self, hist_parts: Option<&str>) -> Statement;
-    /// The node's last form, under its own limit; `None` when it has none.
-    fn last(&mut self) -> Option<(Statement, String)>;
+    /// The node's last form, under its own limit, and its explain note;
+    /// `None` when it has none.
+    fn last(&mut self) -> Option<(Statement, Option<String>)>;
 }
 
 /// A range or join node's steps: its two renderings, then P3b's tables.
@@ -7082,9 +7143,10 @@ impl NodeSteps for RangeSteps<'_, '_, '_, '_> {
             &super::render::grouped::Counts { hist_parts },
         )
     }
-    fn last(&mut self) -> Option<(Statement, String)> {
+    fn last(&mut self) -> Option<(Statement, Option<String>)> {
         self.engine
             .table_form(self.cq, self.node, self.specs, self.droppable, self.scope)
+            .map(|(stmt, note)| (stmt, Some(note)))
     }
 }
 
@@ -7112,8 +7174,51 @@ impl NodeSteps for LevelSteps<'_, '_> {
             self.push.run_form(),
         )
     }
-    fn last(&mut self) -> Option<(Statement, String)> {
+    fn last(&mut self) -> Option<(Statement, Option<String>)> {
         None
+    }
+}
+
+/// Step 9b-1: a raw grouped instant's steps: its run statement, no other
+/// form.
+struct InstantSteps<'e, 'q> {
+    engine: &'e MetricsEngine,
+    cq: &'e CompiledQuery<'q>,
+    push: &'e super::grouped::GroupedPush,
+    window: (i64, i64),
+    shape: super::render::grouped::RunShape,
+}
+
+impl NodeSteps for InstantSteps<'_, '_> {
+    fn render(&mut self, _: Option<&str>) -> Statement {
+        grouped_run_statement(
+            self.cq,
+            &self.engine.config.samples_table,
+            &self.engine.config.hist_samples_table,
+            self.push,
+            self.window.0,
+            self.window.1,
+            self.shape,
+        )
+    }
+    fn last(&mut self) -> Option<(Statement, Option<String>)> {
+        None
+    }
+}
+
+/// Step 9b-1: a raw range node's steps: its side's form, then its lookup
+/// form, accepted at any length (issue #989 step 7).
+struct RawRangeSteps<'f, R> {
+    form: &'f super::render::names::SideForm,
+    render: R,
+}
+
+impl<R: Fn(&super::render::names::SideForm) -> Statement> NodeSteps for RawRangeSteps<'_, R> {
+    fn render(&mut self, _: Option<&str>) -> Statement {
+        (self.render)(self.form)
+    }
+    fn last(&mut self) -> Option<(Statement, Option<String>)> {
+        Some(((self.render)(&super::render::names::SideForm::Lookup), None))
     }
 }
 
@@ -8452,10 +8557,31 @@ fn grouped_statement(
     upper_incl_ms: i64,
     shape: super::render::grouped::RunShape,
 ) -> Option<Statement> {
-    if push.fingerprints.is_empty() {
-        return None;
-    }
-    Some(render::grouped(
+    (!push.fingerprints.is_empty()).then(|| {
+        grouped_run_statement(
+            cq,
+            samples_table,
+            hist_samples_table,
+            push,
+            lower_excl_ms,
+            upper_incl_ms,
+            shape,
+        )
+    })
+}
+
+/// [`grouped_statement`]'s text, rendered: a node's run statement over its
+/// members (step 9b-1: the instant's fit renders it).
+fn grouped_run_statement(
+    cq: &CompiledQuery<'_>,
+    samples_table: &str,
+    hist_samples_table: &str,
+    push: &super::grouped::GroupedPush,
+    lower_excl_ms: i64,
+    upper_incl_ms: i64,
+    shape: super::render::grouped::RunShape,
+) -> Statement {
+    render::grouped(
         cq,
         samples_table,
         hist_samples_table,
@@ -8466,7 +8592,7 @@ fn grouped_statement(
         upper_incl_ms,
         push.op,
         shape,
-    ))
+    )
 }
 
 /// Fetches every already-built SQL string concurrently via `join_all`,

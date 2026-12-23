@@ -7878,7 +7878,6 @@ mod shapes {
     use pulsus_model::{Fingerprint, LabelSet, Tenant};
 
     use super::super::exec::{MetricQueryParams, MetricsEngine};
-    use super::super::grouped::DeclineReason;
     use super::super::labels::LabelCache;
     use super::super::pass_failure_tests::{cache_config, stub_client};
     use super::super::promql_label_index::LabelIndex;
@@ -8066,145 +8065,145 @@ mod shapes {
         }
     }
 
-    type Expected = Vec<(ShapeKind, Option<DeclineReason>)>;
+    type Expected = Vec<ShapeKind>;
 
     /// T4-1's 21 queries, each with its fixture, its grid and its shapes.
     fn t4_1_cases() -> Vec<(u32, &'static str, Fixture, MetricQueryParams, Expected)> {
         use ShapeKind::*;
         vec![
-            (1, "m", Fixture::Cached(d()), hour(), vec![(Plain, None)]),
+            (1, "m", Fixture::Cached(d()), hour(), vec![Plain]),
             (
                 2,
                 "sum(rate(m[5m]))",
                 Fixture::Cached(d()),
                 hour(),
-                vec![(RawRange, None)],
+                vec![RawRange],
             ),
             (
                 3,
                 r#"count by (job) (m{job="x"})"#,
                 Fixture::Cached(a()),
                 at(T),
-                vec![(Instant, None)],
+                vec![Instant],
             ),
             (
                 4,
                 r#"count(m{job="x"})"#,
                 Fixture::Cold(e7_lookup()),
                 at(T),
-                vec![(Instant, None)],
+                vec![Instant],
             ),
             (
                 5,
                 r#"max by (i) (g{job="x"})"#,
                 Fixture::Cached(g()),
                 at(T),
-                vec![(Instant, None)],
+                vec![Instant],
             ),
             (
                 6,
                 "rate(m[12m])",
                 Fixture::Level(d()),
                 four_hours(),
-                vec![(Routed, None)],
+                vec![Routed],
             ),
             (
                 7,
                 "sum by (i) (rate(m[12m]))",
                 Fixture::Level(d()),
                 four_hours(),
-                vec![(LevelRange, None)],
+                vec![LevelRange],
             ),
             (
                 8,
                 "sum(rate(m[5m]) / on(job) rate(n[5m]))",
                 Fixture::Cached(d()),
                 hour(),
-                vec![(RawJoinSide, None), (RawJoinSide, None)],
+                vec![RawJoinSide, RawJoinSide],
             ),
             (
                 9,
                 "sum(rate(m[12m]) / on(i) rate(n[12m]))",
                 Fixture::Level(d()),
                 four_hours(),
-                vec![(LevelJoinSide, None), (LevelJoinSide, None)],
+                vec![LevelJoinSide, LevelJoinSide],
             ),
             (
                 10,
                 r#"{i="1"}"#,
                 Fixture::Cached(d()),
                 hour(),
-                vec![(IndexRead, None)],
+                vec![IndexRead],
             ),
             (
                 11,
                 r#"count({i="1"})"#,
                 Fixture::Cached(d()),
                 at(T),
-                vec![(IndexPush, None)],
+                vec![IndexPush],
             ),
             (
                 12,
                 r#"sum(rate({i="1"}[5m]))"#,
                 Fixture::Cached(d()),
                 hour(),
-                vec![(IndexPush, None)],
+                vec![IndexPush],
             ),
             (
                 13,
                 r#"{__name__=~"m|n"}"#,
                 Fixture::Cached(d()),
                 hour(),
-                vec![(FanOut, None)],
+                vec![FanOut],
             ),
             (
                 14,
                 r#"count({__name__=~"m|n"})"#,
                 Fixture::Cached(d()),
                 at(T),
-                vec![(GroupsInstant, None)],
+                vec![GroupsInstant],
             ),
             (
                 15,
                 r#"sum(rate({__name__=~"m|n"}[5m]))"#,
                 Fixture::Cached(d()),
                 hour(),
-                vec![(GroupsRange, None)],
+                vec![GroupsRange],
             ),
             (
                 16,
                 r#"{__name__=~"zz"}"#,
                 Fixture::Cached(d()),
                 hour(),
-                vec![(Empty, None)],
+                vec![Empty],
             ),
             (
                 17,
                 r#"{__name__="m",__name__!="m"}"#,
                 Fixture::Cached(d()),
                 hour(),
-                vec![(Empty, None)],
+                vec![Empty],
             ),
             (
                 18,
                 r#"sum(rate({i="1"}[5m]) / on(i) rate(m[5m]))"#,
                 Fixture::Cached(d()),
                 hour(),
-                vec![(IndexRead, None), (Plain, None)],
+                vec![IndexRead, Plain],
             ),
             (
                 19,
                 "count by (i) (m)",
                 Fixture::Level(d()),
                 at(ROUTED_END),
-                vec![(Routed, None)],
+                vec![Routed],
             ),
             (
                 20,
                 r#"count by (i) ({__name__=~"m|n"})"#,
                 Fixture::Cached(d()),
                 at(T),
-                vec![(GroupsInstant, None)],
+                vec![GroupsInstant],
             ),
             // T-P4a2-12: a split lookup over 256 rows keeps the lookup,
             // read inside the pushed statement.
@@ -8213,7 +8212,7 @@ mod shapes {
                 r#"count by (i) (m{job="x"})"#,
                 Fixture::Cold(lookup_n(257)),
                 hour(),
-                vec![(LookupPush, None)],
+                vec![LookupPush],
             ),
         ]
     }
@@ -8296,7 +8295,6 @@ mod shapes {
             let expr = pulsus_promql::parse(q).expect("parses");
             let want = vec![ChoiceCount {
                 kind,
-                declined: None,
                 lookup,
                 allocations,
             }];
@@ -8353,7 +8351,7 @@ mod shapes {
             let b = StubServer::start(Mode::Code(60));
             let e = engine(&a, &b, &fixture).await;
             let expr = pulsus_promql::parse(q).expect("parses");
-            let want = vec![(kind, None)];
+            let want = vec![kind];
             match e.shapes_for(&tenant(), &expr, &p).await {
                 Ok(got) if got == want => {}
                 other => failures.push(format!("{q} {p:?}: {other:?}, want {want:?}")),
@@ -8722,10 +8720,7 @@ mod shapes {
             &owners,
             &arms,
         );
-        assert_eq!(
-            (index.shape.kind(), index.declined),
-            (ShapeKind::IndexRead, None)
-        );
+        assert_eq!(index.shape.kind(), ShapeKind::IndexRead);
         let a = StubServer::start(Mode::Code(60));
         let b = StubServer::start(Mode::Code(60));
         let e = engine(&a, &b, &Fixture::Cached(d())).await;
@@ -8752,10 +8747,7 @@ mod shapes {
             .expect("taken");
         assert!(matches!(taken, Taken::Groups(_)), "the cache's groups");
         let groups = choose(taken, 0, &owners, &arms);
-        assert_eq!(
-            (groups.shape.kind(), groups.declined),
-            (ShapeKind::FanOut, None)
-        );
+        assert_eq!(groups.shape.kind(), ShapeKind::FanOut);
     }
 
     /// Step 9b-1: the two tenants every witness runs in.
@@ -9016,7 +9008,7 @@ mod shapes {
             );
             let before = (a.arrived(), b.arrived());
             let shapes = e.shapes_for(&t, &expr, &at(T)).await.expect("shapes");
-            assert_eq!(shapes, vec![(ShapeKind::Instant, None)], "{org:?}");
+            assert_eq!(shapes, vec![ShapeKind::Instant], "{org:?}");
             let (plain, _, facts) = e.query_with_facts(&t, &expr, &at(T)).await.expect("plain");
             assert!(
                 matches!(&plain, crate::QueryResult::Vector(v) if v.is_empty()),

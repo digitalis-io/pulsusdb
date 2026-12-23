@@ -7,8 +7,8 @@ use pulsus_promql::SelectorId;
 
 use super::exec::{PushSide, SideSpec};
 use super::grouped::{
-    Arm, DeclineReason, Grid, GroupedPush, GroupedShape, JoinShape, NodeDecline, PushKind,
-    PushShape, RangePush, RangeShape, members_of, members_of_groups,
+    Arm, Grid, GroupedPush, GroupedShape, JoinShape, NodeDecline, PushKind, PushShape, RangePush,
+    RangeShape, members_of, members_of_groups,
 };
 use super::labels::MetricGroups;
 use super::series::{ByIndex, NamingRef, SelectorSeries, Taken};
@@ -288,11 +288,10 @@ pub(super) enum PushedKind<'n> {
     Range(&'n RangeShape),
 }
 
-/// A selector's shape, and the reason its grouped instant read was
-/// declined, when it was.
+/// A selector's shape. Issue #989 step 9b-1: a staging decline is
+/// recorded by the one fit (`fit_node`), not here.
 pub(super) struct Choice<'s, 'n> {
     pub shape: Shape<'s, 'n>,
-    pub declined: Option<DeclineReason>,
 }
 
 /// The only place a selector's shape is decided, from its source, its push
@@ -306,10 +305,7 @@ pub(super) fn choose<'s, 'n>(
     candidates: &'n Candidates,
     arms: &'n HashMap<SelectorId, Arm>,
 ) -> Choice<'s, 'n> {
-    let chosen = |shape| Choice {
-        shape,
-        declined: None,
-    };
+    let chosen = |shape| Choice { shape };
     match taken {
         Taken::Excluded => chosen(Shape::Empty),
         Taken::ByIndex(by_index) => {
@@ -511,7 +507,6 @@ impl Shape<'_, '_> {
 #[derive(Debug, PartialEq)]
 pub(super) struct ChoiceCount {
     pub kind: ShapeKind,
-    pub declined: Option<DeclineReason>,
     pub lookup: bool,
     pub allocations: u64,
 }
@@ -526,12 +521,12 @@ impl super::exec::MetricsEngine {
         tenant: &pulsus_model::Tenant,
         expr: &pulsus_promql::parser::Expr,
         p: &super::exec::MetricQueryParams,
-    ) -> Result<Vec<(ShapeKind, Option<DeclineReason>)>, crate::ReadError> {
+    ) -> Result<Vec<ShapeKind>, crate::ReadError> {
         Ok(self
             .shape_allocations_for(tenant, expr, p)
             .await?
             .into_iter()
-            .map(|c| (c.kind, c.declined))
+            .map(|c| c.kind)
             .collect())
     }
 
@@ -584,12 +579,11 @@ impl super::exec::MetricsEngine {
                 Taken::Concrete { series, .. } if matches!(series.naming_ref(), NamingRef::Lookup(_))
             );
             alloc_meter::watch();
-            let Choice { shape, declined } = choose(taken, id, &candidates, &route.arms);
+            let Choice { shape } = choose(taken, id, &candidates, &route.arms);
             let allocations = alloc_meter::count();
             alloc_meter::stop();
             out.push(ChoiceCount {
                 kind: shape.kind(),
-                declined,
                 lookup,
                 allocations,
             });
