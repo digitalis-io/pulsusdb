@@ -355,9 +355,9 @@ pub(super) fn choose<'s, 'n>(
             let naming = series.naming_ref();
             let listed_push = match (node, &naming) {
                 (Some((_, PushKind::Instant(shape))), NamingRef::Listed(list))
-                    if level.is_none() || super::exec::reads_built_point(shape.grid) =>
+                    if level.is_some() && super::exec::reads_built_point(shape.grid) =>
                 {
-                    Some(instant_push(shape, members_of(list, name)))
+                    Some(listed_push(shape, list, name))
                 }
                 _ => None,
             };
@@ -399,18 +399,17 @@ pub(super) fn choose<'s, 'n>(
                 // P4a2: a lookup reads its members inside the statement.
                 // The lookup's text is copied here only, as the base copied
                 // it.
-                (Some((node, PushKind::Instant(shape))), None) => match naming {
-                    NamingRef::Lookup(ids) => chosen(Shape::LookupPush {
-                        node,
-                        shape,
-                        ids: ids.to_string(),
-                        name,
-                    }),
-                    NamingRef::Listed(_) => {
-                        let push = listed_push.expect("the raw arm's listed push");
-                        chosen(Shape::Instant { node, push, series })
+                (Some((node, PushKind::Instant(shape))), None) => {
+                    match raw_instant(shape, naming, name) {
+                        RawInstant::Lookup(ids) => chosen(Shape::LookupPush {
+                            node,
+                            shape,
+                            ids,
+                            name,
+                        }),
+                        RawInstant::Listed(push) => chosen(Shape::Instant { node, push, series }),
                     }
-                },
+                }
                 (Some((node, PushKind::Range(shape))), None) => chosen(Shape::RawRange {
                     node,
                     shape,
@@ -427,6 +426,33 @@ pub(super) fn choose<'s, 'n>(
             }
         }
     }
+}
+
+/// A raw grouped instant push's form (issue #989 steps P4a, P4a2 and P9):
+/// a listed naming the listed push over its members, a lookup statement R
+/// by that lookup inside the statement. The one choice and preparation;
+/// stage P's raw arm and P9's raw push call it.
+pub(super) enum RawInstant {
+    Listed(GroupedPush),
+    Lookup(String),
+}
+
+pub(super) fn raw_instant(shape: &GroupedShape, naming: NamingRef<'_>, name: &str) -> RawInstant {
+    match naming {
+        // The lookup's text is copied here only, as the base copied it.
+        NamingRef::Lookup(ids) => RawInstant::Lookup(ids.to_string()),
+        NamingRef::Listed(list) => RawInstant::Listed(listed_push(shape, list, name)),
+    }
+}
+
+/// Issues #989 P4a and P9: a listed grouped instant push from its list's
+/// members, the one preparation stage P and P9's raw push both read.
+pub(super) fn listed_push(
+    shape: &GroupedShape,
+    list: &[(pulsus_model::Fingerprint, pulsus_model::LabelSet)],
+    name: &str,
+) -> GroupedPush {
+    instant_push(shape, members_of(list, name))
 }
 
 /// Issues #549 and #579: a grouped instant read over `members`, or why it

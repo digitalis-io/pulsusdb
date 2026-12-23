@@ -874,6 +874,8 @@ impl Answer {
             .stages
             .iter()
             .filter(|s| s.name == "pushed_aggregate" && !s.sql.starts_with("declined:"))
+            // Issue #989 step P9: a node pushed again raw is not a first push.
+            .filter(|s| s.note.as_deref() != Some(P9_NOTE))
             .map(|s| s.sql.as_str())
             .collect()
     }
@@ -6672,9 +6674,18 @@ async fn a_mixed_join_falls_back_on_its_raw_side() {
     assert_eq!(vector_or_matrix(&a), vector_or_matrix(&b), "T25");
 }
 
+/// Issue #989 step P9: the note on a node pushed again raw.
+const P9_NOTE: &str = "native histograms in the query: pushed again raw";
+
 /// A routed selector read again raw: the raw arms alone, no count.
 fn is_raw_again(sql: &str) -> bool {
     sql.starts_with("SELECT arm, fingerprint, t, t_last") && !sql.contains("AS hist_n")
+}
+
+/// Issue #989 step P9: a node pushed again raw: a range push over the raw
+/// samples, no level table.
+fn is_raw_push(sql: &str) -> bool {
+    sql.starts_with("WITH ") && sql.contains(" AS grid_start") && !sql.contains("metric_samples_")
 }
 
 /// **T26 (issue #810, D9; code review r1): a level node is read again on
@@ -6702,8 +6713,13 @@ async fn a_level_node_is_read_again_on_another_selectors_histograms() {
     if sent.len() != 3 {
         failures.push(format!("{} statements: {:#?}", sent.len(), brief(&sent)));
     }
-    if sent.iter().filter(|r| is_raw_again(&r.query)).count() != 1 {
-        failures.push(format!("not one raw re-read: {:#?}", brief(&sent)));
+    if sent.iter().any(|r| is_raw_again(&r.query))
+        || sent.iter().filter(|r| is_raw_push(&r.query)).count() != 1
+    {
+        failures.push(format!(
+            "not one raw push and no re-read: {:#?}",
+            brief(&sent)
+        ));
     }
     if a.declines().contains(&"declined: HistogramSamples") {
         failures.push("the node fell back".to_string());
@@ -6740,22 +6756,28 @@ async fn a_mixed_node_is_read_again_one_statement_a_side() {
     let sent = logged(&built.admin, &comment).await;
     built.finish().await;
     let mut failures = Vec::new();
-    if sent.len() != 4 {
+    if sent.len() != 3 {
         failures.push(format!("{} statements: {:#?}", sent.len(), brief(&sent)));
     }
-    let again: Vec<&LoggedRead> = sent.iter().filter(|r| is_raw_again(&r.query)).collect();
-    if again.len() != 2 {
-        failures.push(format!("{} raw re-reads: {:#?}", again.len(), brief(&sent)));
-    }
-    // `e`'s re-read names its series by its ID statement, with the labels arm.
-    if !again
-        .iter()
-        .any(|r| r.query.contains("toUInt8(2) AS arm") && r.query.contains("'e'"))
+    // Issue #989 step P9: the node pushed again raw, `d` by its recorded
+    // list (its IDs written in, their labels looked up by them) and `e` by
+    // its ID statement over `metric_series`; nothing read again.
+    let pushes: Vec<&LoggedRead> = sent.iter().filter(|r| is_raw_push(&r.query)).collect();
+    let flat = |q: &str| q.split_whitespace().collect::<Vec<_>>().join(" ");
+    let forms = |q: &str| {
+        let q = flat(q);
+        let ids_statements: Vec<&str> = q.split("FROM metric_series").skip(1).collect();
+        q.contains("metric_name = 'd' AND fingerprint IN ('")
+            && !ids_statements.is_empty()
+            && ids_statements.iter().all(|w| {
+                w.split(" AS fingerprint").next().is_some_and(|w| {
+                    w.contains("metric_name = 'e'") && !w.contains("metric_name = 'd'")
+                })
+            })
+    };
+    if sent.iter().any(|r| is_raw_again(&r.query)) || pushes.len() != 1 || !forms(&pushes[0].query)
     {
-        failures.push(format!(
-            "no re-read of e by its ID statement: {:#?}",
-            again.iter().map(|r| &r.query).collect::<Vec<_>>()
-        ));
+        failures.push(format!("not one raw push of d and e: {:#?}", brief(&sent)));
     }
     if a.declines().contains(&"declined: HistogramSamples") {
         failures.push("the node fell back".to_string());
@@ -6774,24 +6796,66 @@ async fn a_mixed_node_is_read_again_one_statement_a_side() {
 /// 10,241 without, against the entry's 11,643 and 11,433, so each band
 /// between them sends a different form, charges differently, and switches
 /// answer and refusal at the budgets shown (commit 1 holds the entry's).
-const T8J: [(u64, Option<u64>, T8jOutcome); 8] = [
+const T8J: [(T8jCap, Option<u64>, T8jOutcome); 11] = [
     (
-        pulsus_read::querytext::MAX_QUERY_TEXT_BYTES,
+        T8jCap::At(pulsus_read::querytext::MAX_QUERY_TEXT_BYTES),
         None,
-        T8jOutcome::Answered("with", 4, 2, 6_722),
+        T8jOutcome::Answered("with", 3, 0, 3_123),
     ),
-    (11_540, None, T8jOutcome::Answered("with", 4, 2, 6_722)),
     (
-        11_540,
-        Some(6_722),
-        T8jOutcome::Answered("with", 4, 2, 6_722),
+        T8jCap::At(pulsus_read::querytext::MAX_QUERY_TEXT_BYTES),
+        Some(3_123),
+        T8jOutcome::Answered("with", 3, 0, 3_123),
     ),
-    (11_000, None, T8jOutcome::Answered("with", 4, 2, 6_722)),
-    (11_000, Some(6_720), T8jOutcome::Refused),
-    (10_346, None, T8jOutcome::Answered("without", 4, 2, 6_961)),
-    (10_346, Some(6_720), T8jOutcome::Refused),
-    (10_000, None, T8jOutcome::Answered("declined", 3, 0, 6_720)),
+    (
+        T8jCap::At(pulsus_read::querytext::MAX_QUERY_TEXT_BYTES),
+        Some(3_122),
+        T8jOutcome::Refused,
+    ),
+    (
+        T8jCap::At(11_540),
+        None,
+        T8jOutcome::Answered("with", 3, 0, 3_123),
+    ),
+    (
+        T8jCap::RawJoin(1),
+        None,
+        T8jOutcome::Answered("with", 3, 0, 3_123),
+    ),
+    (
+        T8jCap::RawJoin(0),
+        None,
+        T8jOutcome::Answered("with", 4, 0, 6_722),
+    ),
+    (
+        T8jCap::At(11_000),
+        None,
+        T8jOutcome::Answered("with", 4, 0, 6_722),
+    ),
+    (T8jCap::At(11_000), Some(6_720), T8jOutcome::Refused),
+    (
+        T8jCap::At(10_346),
+        None,
+        T8jOutcome::Answered("without", 4, 0, 6_961),
+    ),
+    (T8jCap::At(10_346), Some(6_720), T8jOutcome::Refused),
+    (
+        T8jCap::At(10_000),
+        None,
+        T8jOutcome::Answered("declined", 3, 0, 6_720),
+    ),
 ];
+
+/// Issue #989 step P9: a T8-J cap, fixed or relative to the raw join's own
+/// length. The raw join names `e` by its ID statement, whose hour masks
+/// follow the fixture's clock-anchored end, so its length moves by a few
+/// bytes from hour to hour; the level node's does not. The join fits a
+/// cap one above its explained length (`RawJoin(1)`) and not at it.
+#[derive(Clone, Copy, Debug)]
+enum T8jCap {
+    At(u64),
+    RawJoin(i64),
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn t8_j_a_mixed_node_at_fixed_caps() {
@@ -6806,7 +6870,27 @@ async fn t8_j_a_mixed_node_at_fixed_caps() {
     let want_answer = ask(&off, &t, q, &p).await;
     let mut failures = Vec::new();
     let mut lengths = Vec::new();
+    // The raw join's length this hour: its explain stage's statement.
+    let probe = t8j_engine(
+        &built,
+        pulsus_read::querytext::MAX_QUERY_TEXT_BYTES,
+        None,
+        None,
+    )
+    .await;
+    let raw_join = ask(&probe, &t, q, &p)
+        .await
+        .explain
+        .stages
+        .iter()
+        .find(|s| s.note.as_deref() == Some("native histograms in the query: pushed again raw"))
+        .map(|s| s.sql.len() as i64)
+        .expect("the raw join's stage");
     for (k, (cap, budget, want)) in T8J.iter().enumerate() {
+        let cap = &match cap {
+            T8jCap::At(c) => *c,
+            T8jCap::RawJoin(d) => (raw_join + d) as u64,
+        };
         let comment = comment_for(&db, &format!("t8j{k}"));
         let got = match t8j_engine(&built, *cap, *budget, None)
             .await
@@ -6837,7 +6921,11 @@ async fn t8_j_a_mixed_node_at_fixed_caps() {
                     .explain
                     .stages
                     .iter()
-                    .filter(|s| s.name == "pushed_aggregate")
+                    .filter(|s| {
+                        s.name == "pushed_aggregate"
+                            && s.note.as_deref()
+                                != Some("native histograms in the query: pushed again raw")
+                    })
                     .map(|s| s.sql.as_str())
                     .filter(|s| {
                         s.starts_with("declined: StatementTooLarge")
@@ -6845,11 +6933,13 @@ async fn t8_j_a_mixed_node_at_fixed_caps() {
                     })
                     .collect();
                 lengths.push((*cap, node.iter().map(|s| s.len()).collect::<Vec<_>>()));
+                // Issue #989 step P9: the level node's stage first; a raw
+                // join declined at the cap adds its own decline after it.
                 let form = match node.as_slice() {
                     [s] if s.starts_with("declined: StatementTooLarge") => "declined",
                     // `c`'s first ID, in its listed count.
-                    [s] if s.contains("24000000000000000000000000000000810001") => "with",
-                    [_] => "without",
+                    [s] | [s, _] if s.contains("24000000000000000000000000000000810001") => "with",
+                    [_] | [_, _] => "without",
                     _ => "other",
                 };
                 let sends = sent.len();
@@ -6866,7 +6956,7 @@ async fn t8_j_a_mixed_node_at_fixed_caps() {
     built.finish().await;
     assert!(
         failures.is_empty(),
-        "T8-J (node lengths {lengths:?}):\n{}",
+        "T8-J (raw join {raw_join}, node lengths {lengths:?}):\n{}",
         failures.join("\n")
     );
 }
@@ -7326,12 +7416,9 @@ fn d9_hist_land(db: &str, end: i64) -> Vec<String> {
 const S1_SUM_CHARGE: u64 = 348;
 const S1_BY_K1_CHARGE: u64 = 1_040;
 const S1_WITHOUT_INSTANCE_CHARGE: u64 = 1_384_002;
-/// L1-d9's total on the base, the listed node declined: its statement
-/// carries `c`'s histogram condition, so it reads `w904_total` raw at once.
-/// After step 1 the total is this plus the pushed statement's own rows,
-/// sentinels included, counted by ClickHouse apart from the code under
-/// test (plan section 4: old `O + R`, new `O + P + R`).
-const D9_OLD_TOTAL: u64 = 5_681_404;
+/// Issue #989 step P9: L1-d9's charge with the node pushed again raw: the
+/// level node's rows, `c`'s read and the raw push's rows (prototype run).
+const D9_P9_TOTAL: u64 = 1_753;
 
 /// `q`'s charge on `e` over `p`, or its error.
 async fn charged(e: &MetricsEngine, q: &str, p: &MetricQueryParams) -> Result<u64, String> {
@@ -7407,71 +7494,33 @@ async fn step1_checks(built: &Built, db: &str, pl: &MetricQueryParams, end: i64)
     {
         failures.push(format!("{q_or}: not the cold-cache engine's answer"));
     }
-    // L1-d9: a histogram elsewhere in the query; the pushed rows are
-    // charged, then `w904_total` is read raw.
+    // L1-d9: a histogram elsewhere in the query. Issue #989 step P9: the
+    // kept node is pushed again raw, and `w904_total` is never read in.
     let q9 = "sum(rate(w904_total[5m])) + count(last_over_time(c{s=\"h\"}[1m]))";
-    // `P`: the rows `w904_total`'s pushed statement returns, sentinels
-    // included, as ClickHouse counts them.
-    let probe = ask(&built.pushed_engine(None).await, &t, q9, pl).await;
-    let pushed: Vec<&str> = probe.pushed();
-    let p_rows = match pushed.as_slice() {
-        [one] => {
-            ints(
-                &built.admin,
-                &format!("SELECT toInt64(count()) AS v FROM (\n{one}\n)"),
-            )
-            .await[0] as u64
-        }
-        other => {
-            failures.push(format!("{q9}: {} pushed statements, want 1", other.len()));
-            0
-        }
-    };
-    if p_rows == 0 {
-        failures.push(format!("{q9}: the pushed statement returns no row"));
-    }
-    let new_total = D9_OLD_TOTAL + p_rows;
-    for cap in [D9_OLD_TOTAL, new_total.saturating_sub(1)] {
+    for cap in [D9_P9_TOTAL - 1] {
         match charged(&capped(built, db, cap, None).await, q9, pl).await {
             Err(e) if e.contains("MetricSamples") => {}
             other => failures.push(format!("{q9}: at {cap}: {other:?}, want MetricSamples")),
         }
     }
     let c9 = format!("{db}_d9_{}", now_ms());
-    let at = ask(&capped(built, db, new_total, Some(&c9)).await, &t, q9, pl).await;
+    let at = ask(&capped(built, db, D9_P9_TOTAL, Some(&c9)).await, &t, q9, pl).await;
     let inproc = ask(&off, &t, q9, pl).await;
     if at.cells() != inproc.cells() {
-        failures.push(format!("{q9}: at {new_total}: not the in-process answer"));
+        failures.push(format!("{q9}: at {D9_P9_TOTAL}: not the in-process answer"));
     }
-    // `w904_total`'s raw read: a statement that read the raw table and
-    // names `w904_total`'s smallest ID, as its sorted list starts.
-    let mut stream = built
-        .admin
-        .query_stream::<StatementRow>(
-            &format!(
-                "SELECT concat(char(39), toString(min(fp)), char(39)) AS query, toUInt64(0) AS rows \
-                 FROM {db}.w904_series"
-            ),
-            &QuerySettings::new(),
-        )
-        .await
-        .expect("the smallest ID");
-    let smallest = stream.next().await.expect("a row").expect("decode").query;
-    // The log keeps a statement's first 100,000 characters: its table list
-    // says what it read.
-    statements(&built.admin, &c9).await;
-    let raw = ints(
-        &built.admin,
-        &format!(
-            "SELECT toInt64(count()) AS v FROM system.query_log \
-             WHERE type = 'QueryFinish' AND log_comment = '{c9}' \
-               AND has(tables, '{db}.metric_samples') AND position(query, '{}') > 0",
-            smallest.replace('\'', "\\'")
-        ),
-    )
-    .await[0];
-    if raw == 0 {
-        failures.push(format!("{q9}: no raw read of w904_total under {c9}"));
+    let sent = statements(&built.admin, &c9).await;
+    let pushes = sent
+        .iter()
+        // The log keeps a statement's first 100,000 characters: the raw
+        // push is the one whose head declares its range.
+        .filter(|(q, _)| q.lines().next().is_some_and(|l| l.contains(" AS range_ms")))
+        .count();
+    if sent.len() != 3 || pushes != 1 || sent.iter().any(|(q, _)| is_raw_again(q)) {
+        failures.push(format!(
+            "{q9}: {} statements, {pushes} raw pushes",
+            sent.len()
+        ));
     }
     failures
 }
@@ -8509,7 +8558,7 @@ async fn a_kept_node_is_refused_as_before() {
 
 /// T81's charge: what the query charged before the lookup (issue #980
 /// part 2), the cap at which it is answered.
-const T81_CHARGE: u64 = 3_903;
+const T81_CHARGE: u64 = 3_137;
 
 // ------------------------------------- issue #983, T1: the text cap judges
 // the statement sent
