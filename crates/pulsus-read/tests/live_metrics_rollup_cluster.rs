@@ -9588,8 +9588,10 @@ struct P4bOut {
     plans: String,
     /// The executed explain run's statements, as `sent`.
     explained_sent: Vec<(String, String)>,
-    /// Issue #989 step P9: the executed explain run's answer, as `answer`.
+    /// Issue #989 step P9: the executed explain run's answer, as `answer`,
+    /// and its status, as `status`.
     explained_answer: String,
+    explained_status: String,
     /// The explain-only run: its `undetermined`, its stages (name, text),
     /// and its statements (text, the lag settings it carries), or its error.
     undetermined: Vec<String>,
@@ -9730,6 +9732,7 @@ async fn p4b_run(
         match engine(ec.clone()).await.query_explained(&t, &expr, p).await {
             Ok((r, ann, e)) => {
                 let (variant, series) = cc_series(&r, answered);
+                out.explained_status = "ok".to_string();
                 out.explained_answer = format!(
                     "{variant}\n{:?}\n{}",
                     ann.as_strings(case.q, 10, 10),
@@ -9744,7 +9747,14 @@ async fn p4b_run(
                 out.rollup = e.rollup;
                 out.plans = serde_json::to_string(&e.plans).expect("plans");
             }
-            Err(e) => out.plans = format!("err {e:?}"),
+            Err(e) => {
+                out.plans = format!("err {e:?}");
+                let e = format!("{e:?}");
+                out.explained_status = match e.find("MetricSamples") {
+                    Some(i) => e[i..].split(')').next().unwrap_or("").to_string(),
+                    None => format!("err {e}"),
+                };
+            }
         }
         comments.explained = Some(ec);
     }
@@ -12652,16 +12662,18 @@ fn p9_phases(sent: &[(String, String, u64, u64)]) -> Vec<Vec<(String, String)>> 
     phases
 }
 
-/// One T-P9-9 run: the run, and its plain request's statements by phase.
+/// One T-P9-9 run: the run, and its plain and explained requests'
+/// statements by phase.
 struct P9Run {
     out: P4bOut,
     phases: Vec<Vec<(String, String)>>,
+    explained_phases: Vec<Vec<(String, String)>>,
 }
 
 /// Every T-P9-9 run, keyed `db, id, tenant, cap`, and the anchor: each
 /// case in both tenants, plain, explained and explain-only at the default
-/// statement cap and at each of [`p9_caps`]; then plain at its charge
-/// (`at charge`) and one below (`below charge`).
+/// statement cap, at each of [`p9_caps`], at its charge (`at charge`) and
+/// one below (`below charge`).
 async fn p9_record() -> (i64, std::collections::BTreeMap<String, P9Run>) {
     let a = p9_anchor().await;
     let mut out = std::collections::BTreeMap::new();
@@ -12707,7 +12719,7 @@ async fn p9_record() -> (i64, std::collections::BTreeMap<String, P9Run>) {
                     .flatten()
                 {
                     let mut o = P4bOut::default();
-                    let c = p4b_run(&d, a, &case, org, None, Some(cap), false, &mut o).await;
+                    let c = p4b_run(&d, a, &case, org, None, Some(cap), true, &mut o).await;
                     runs.push((key(tag), o, c));
                 }
             }
@@ -12720,14 +12732,24 @@ async fn p9_record() -> (i64, std::collections::BTreeMap<String, P9Run>) {
                 .iter()
                 .map(|(q, s, ..)| (q.clone(), s.clone()))
                 .collect();
-            if let Some(e) = &c.explained {
-                o.explained_sent = get(e).into_iter().map(|(q, s, ..)| (q, s)).collect();
-            }
+            let explained = c.explained.as_deref().map(get).unwrap_or_default();
+            o.explained_sent = explained
+                .iter()
+                .map(|(q, s, ..)| (q.clone(), s.clone()))
+                .collect();
             if let Some(e) = &c.only {
                 o.eo_sent = get(e).len();
             }
             let phases = p9_phases(&plain);
-            out.insert(k, P9Run { out: o, phases });
+            let explained_phases = p9_phases(&explained);
+            out.insert(
+                k,
+                P9Run {
+                    out: o,
+                    phases,
+                    explained_phases,
+                },
+            );
         }
         exec(&d.f.shard1, &format!("DROP USER IF EXISTS {user}")).await;
         drop_database(&d.f.bootstrap, &d.f.db).await;
@@ -12780,14 +12802,17 @@ fn p9_text(tag: &str, a: i64, rec: &std::collections::BTreeMap<String, P9Run>) -
             o.charge,
             p9_digest(&o.answer)
         ));
-        for (n, phase) in r.phases.iter().enumerate() {
-            let mut sent: Vec<String> = phase
-                .iter()
-                .map(|(q, set)| format!("{}:{}:{set}", p4b_form(q), p9_digest(&cc_text(q, a))))
-                .collect();
-            sent.sort();
-            s.push_str(&format!("phase\t{n}\t{}\n", sent.join("; ")));
+        for (tag, phases) in [("phase", &r.phases), ("explain_phase", &r.explained_phases)] {
+            for (n, phase) in phases.iter().enumerate() {
+                let mut sent: Vec<String> = phase
+                    .iter()
+                    .map(|(q, set)| format!("{}:{}:{set}", p4b_form(q), p9_digest(&cc_text(q, a))))
+                    .collect();
+                sent.sort();
+                s.push_str(&format!("{tag}\t{n}\t{}\n", sent.join("; ")));
+            }
         }
+        s.push_str(&format!("explain_status\t{}\n", o.explained_status));
         let lag: Vec<String> = {
             let mut l: Vec<String> = o
                 .sent
@@ -12894,14 +12919,16 @@ async fn regenerate_p9_lines() {
 /// **T-P9-9** (issue #989 step P9): plan-P9 §A's cases on P4c's two
 /// databases, both tenants, at the default statement cap, at each band
 /// edge that applies, and at the charge and one below, through P4b's
-/// recorder with its explained and explain-only runs. Each run's line
+/// recorder, each run plain, explained and explain-only. Each run's line
 /// equals the change's committed line field for field: every statement
-/// sent (kind, length, digest of its whole text — the query log keeps it
-/// whole, its length checked — and settings) by phase, the plain and
-/// explained answers, the explained stages, the explain-only listing and
-/// its send count, 0. Against the base's committed lines (recorded on step
-/// 9a): the answers, the explain-only listing and the first phase are the
-/// base's in every run; the charge, statement count and lag record move
+/// the plain and the explained request sent (kind, length, digest of its
+/// whole text — the query log keeps it whole, its length checked — and
+/// settings) by phase, the plain and explained answers and statuses, the
+/// explained stages, the explain-only listing and its send count, 0. In
+/// every run the explained request's status and statements are the plain
+/// request's. Against the base's committed lines (recorded on step 9a):
+/// the answers, the explain-only listing and both requests' first phase
+/// are the base's in every run; the charge, statement count and lag record move
 /// as §A declares, both builds pinned; k7, k9 and k10 equal the base's
 /// field for field.
 #[tokio::test(flavor = "multi_thread")]
@@ -12914,6 +12941,34 @@ async fn t_p9_9_each_case_against_the_base() {
     let (base, after) = (p9_blocks(golden, "base"), p9_blocks(golden, "p9"));
     let got = p9_blocks(&p9_text("p9", *a, rec), "p9");
     let mut failures = Vec::new();
+    // The explained request's status and statements, phase by phase, are
+    // the plain request's (kind, length, digest of the whole text,
+    // settings), in every run, the budget edges included.
+    for (k, r) in rec {
+        let lines = |phases: &[Vec<(String, String)>]| -> Vec<Vec<String>> {
+            phases
+                .iter()
+                .map(|p| {
+                    let mut v: Vec<String> = p
+                        .iter()
+                        .map(|(q, set)| format!("{}:{}:{set}", p4b_form(q), p9_digest(q)))
+                        .collect();
+                    v.sort();
+                    v
+                })
+                .collect()
+        };
+        if r.out.explained_status != r.out.status || lines(&r.explained_phases) != lines(&r.phases)
+        {
+            failures.push(format!(
+                "{k}: explained {} in {:?}, plain {} in {:?}",
+                r.out.explained_status,
+                lines(&r.explained_phases),
+                r.out.status,
+                lines(&r.phases)
+            ));
+        }
+    }
     // Every statement whole in the log.
     for (k, r) in rec {
         for (q, _) in r.out.sent.iter().chain(&r.out.explained_sent) {
@@ -12971,7 +13026,13 @@ async fn t_p9_9_each_case_against_the_base() {
         if (status(&hb), &hb[2], &hb[3]) != (status(&hw), &hw[2], &hw[3]) {
             failures.push(format!("{k}: base {hb:?}, change {hw:?}"));
         }
-        for prefix in ["explain_only", "eo_stage", "eo_statement", "phase\t0\t"] {
+        for prefix in [
+            "explain_only",
+            "eo_stage",
+            "eo_statement",
+            "phase\t0\t",
+            "explain_phase\t0\t",
+        ] {
             if p9_lines(b, prefix) != p9_lines(w, prefix) {
                 failures.push(format!("{k}: `{prefix}` lines differ from the base's"));
             }

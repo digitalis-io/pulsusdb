@@ -5796,6 +5796,77 @@ mod split_lookup {
             assert!(failures.is_empty(), "T-P9-8:\n{}", failures.join("\n"));
         }
 
+        /// **T-P9-15** (issue #989 step P9, code review r1 finding 1): the
+        /// level instant's continuations drive its decline. With its set
+        /// given `Histograms` (the seam `LEVEL_INSTANT_SET`, as 9a's table
+        /// declared it), T-P9-8's node whose own count sees one is declined
+        /// and its routed fallback read, (b) beside `h`'s routed read, (c)
+        /// alone, with its decline stage; nothing is pushed again raw. The
+        /// table's own set is T-P9-8's.
+        #[tokio::test]
+        async fn t_p9_15_the_declared_set_drives_the_decline() {
+            use super::super::super::render::{Continuation, Then};
+            let mut failures = Vec::new();
+            super::super::super::exec::LEVEL_INSTANT_SET.with(|s| {
+                s.set(Some(Then::of(&[
+                    Continuation::Histograms,
+                    Continuation::Reread,
+                ])))
+            });
+            for (case, q, want) in [("b", P9_8_Q, 3), ("c", "max by (job) (m)", 2)] {
+                let mode = Mode::Needles {
+                    routes: vec![
+                        ("WITH ifNull((SELECT count()", rr_hist_reply(1)),
+                        ("metric_samples_720s", level_hist_n(1)),
+                        ("SELECT arm", Reply::Empty(routed_header())),
+                    ],
+                    otherwise: Reply::Empty(vec![
+                        ("gid", "UInt32"),
+                        ("gi_start", "UInt32"),
+                        ("gi_end", "UInt32"),
+                        ("agg", "Float64"),
+                        ("flags", "UInt8"),
+                    ]),
+                };
+                for org in [None, Some("t2")] {
+                    let (got, sent) = run(mode.clone(), q, org, true, 1_000).await;
+                    let routed = sent
+                        .iter()
+                        .filter(|s| s.starts_with("WITH ifNull((SELECT count()"))
+                        .count();
+                    let pushes = sent.iter().filter(|s| is_mem_push(s)).count();
+                    if got.is_err() || sent.len() != want || routed != want - 1 || pushes != 0 {
+                        failures.push(format!("({case}) {org:?}: {got:?}, {sent:#?}"));
+                    }
+                }
+                // Explained: the node's decline stage.
+                let a = StubServer::start(mode.clone());
+                let b = StubServer::start(Mode::Code(60));
+                let slot = LevelSlot::new();
+                slot.set(levels());
+                let e = engine_over(&a, cache(&b, 1_000, 200).await, metrics_config())
+                    .await
+                    .with_rollup_levels(Arc::new(slot));
+                let expr = pulsus_promql::parse(q).expect("parses");
+                match e.query_explained(&tenant(None), &expr, &grid()).await {
+                    Ok((_, _, explain))
+                        if explain.stages.iter().any(|s| {
+                            s.name == "pushed_aggregate" && s.sql == "declined: HistogramSamples"
+                        }) => {}
+                    other => failures.push(format!(
+                        "({case}) explained: {:?}",
+                        other.map(|(_, _, e)| e
+                            .stages
+                            .iter()
+                            .map(|s| (s.name, s.sql.clone()))
+                            .collect::<Vec<_>>())
+                    )),
+                }
+            }
+            super::super::super::exec::LEVEL_INSTANT_SET.with(|s| s.set(None));
+            assert!(failures.is_empty(), "T-P9-15:\n{}", failures.join("\n"));
+        }
+
         /// **T-P9-10**: an instant whose level node lists no series (kept with
         /// no statement, P3-cut) in a query `h` makes raw: the recorded empty
         /// list stays empty, so its raw push sends nothing, as the routing-off

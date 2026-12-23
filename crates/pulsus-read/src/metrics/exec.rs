@@ -802,6 +802,10 @@ thread_local! {
     /// thread-local, so the engine's size (T5-9) is unchanged.
     pub(crate) static BEFORE_AGAIN: std::cell::RefCell<Option<TestHook>> =
         const { std::cell::RefCell::new(None) };
+    /// TEST SEAM (issue #989 step P9, T-P9-15): when set, the continuations
+    /// a level instant is staged with, in place of the table's set, so a
+    /// test drives the decline the table would declare.
+    pub(crate) static LEVEL_INSTANT_SET: std::cell::Cell<Option<Then>> = const { std::cell::Cell::new(None) };
 }
 
 /// TEST SEAM (issue #810): see [`MetricsEngine::with_after_resolution`].
@@ -9793,6 +9797,81 @@ mod tests {
         )
     }
 
+    /// **T-P9-14** (issue #989 step P9, code review r1 finding 1): the
+    /// continuations decide a histogram decline, whatever the result's kind.
+    /// An instant or a range result whose set holds `Histograms` and whose
+    /// own sides counted one is declined; one whose set does not (a level
+    /// instant's `Then::LEVEL_INSTANT`) is kept; a result whose own sides
+    /// counted none is kept.
+    #[test]
+    fn t_p9_14_the_continuations_decide_the_decline() {
+        use super::super::grouped::{
+            Grid, GroupedOp, GroupedPush, PushedRangeFn, RangeAggOp, RangePush, RangeRows,
+        };
+        let grid = Grid {
+            start_ms: 0,
+            step_ms: 60_000,
+            points: 3,
+            lookback_ms: 300_000,
+        };
+        let instant = |then: Then| PushResult::Instant {
+            self_pos: 0,
+            push: GroupedPush {
+                op: GroupedOp::Max,
+                selector: 0,
+                metric_name: Some("m".to_string()),
+                gids: vec![0],
+                fingerprints: vec![Fingerprint::from_raw(5)],
+                groups: vec![(pulsus_promql::Labels::default(), None::<String>)],
+                grid,
+                expr_pos: 0,
+                instant: false,
+            },
+            runs: Vec::new(),
+            level: None,
+            then,
+        };
+        let range = |then: Then| PushResult::Range {
+            self_pos: 0,
+            push: RangePush {
+                op: RangeAggOp::Sum,
+                func: PushedRangeFn::Rate,
+                selector: 0,
+                metric_name: Some("m".to_string()),
+                grouping: None,
+                grid,
+                range_ms: 300_000,
+            },
+            rows: RangeRows::default(),
+            fallbacks: Vec::new(),
+            drop_name: true,
+            then,
+            join: None,
+            again: Vec::new(),
+            built: None,
+        };
+        let declining = Then::of(&[Continuation::Histograms, Continuation::Reread]);
+        let declined = |r: &PushResult<'_>, own: bool| {
+            matches!(
+                fired(r, Counted { own, seen: own }),
+                Fired::Declined(HISTOGRAMS)
+            )
+        };
+        let got = [
+            declined(&instant(declining), true),
+            declined(&instant(Then::LEVEL_INSTANT), true),
+            declined(&instant(declining), false),
+            declined(&range(declining), true),
+            declined(&range(Then::ROUTED), true),
+            declined(&range(declining), false),
+        ];
+        assert_eq!(
+            got,
+            [true, false, false, true, false, false],
+            "T-P9-14: instant (declining, its table, none counted), range (the same)"
+        );
+    }
+
     /// **U9a-5**: `PushResult::kept`, the conversion of a kept range node,
     /// instant or follow-up for evaluation, keeps every field of each
     /// variant, compared one by one, and drops a range node's present join.
@@ -13533,6 +13612,62 @@ mod routed_form_tests {
             }
         }
         assert!(failures.is_empty(), "T62b-4:\n{}", failures.join("\n"));
+    }
+
+    /// **T-P9-16** (issue #989 step P9, code review r1 finding 2): a raw
+    /// side named by a recorded lookup keeps the lookup's own text and the
+    /// listed count and part W's fact its record holds, as given.
+    #[tokio::test]
+    async fn t_p9_16_a_recorded_lookup_keeps_its_facts() {
+        use super::super::pass_failure_tests::{cache_config, stub_client};
+        use crate::metrics::stub_server::{Mode, StubServer};
+        let a = StubServer::start(Mode::Code(60));
+        let expr = pulsus_promql::parse("max_over_time(m[12m])").expect("parses");
+        let end = 1_764_999_360_000;
+        let p = MetricQueryParams {
+            start_ms: end - 4 * 3_600_000,
+            end_ms: end,
+            step_ms: 720_000,
+            peer_view: None,
+        };
+        let plan = pulsus_promql::plan(&expr, p.plan_params(false, 300_000)).expect("plans");
+        let sel = &plan.selectors[0];
+        let (lo, hi) = sel.fetch_window(&plan.params);
+        let e = MetricsEngine::new(
+            stub_client(&[&a]).await,
+            std::sync::Arc::new(super::super::labels::LabelCache::new(
+                stub_client(&[&a]).await,
+                cache_config(),
+            )),
+            crate::metrics::read_cache_stub_tests::metrics_config(),
+        );
+        let tenant = Tenant::from_header(None, false).expect("the empty tenant");
+        let cq = crate::metrics::compiled::tests::compiled_for(
+            &crate::metrics::compiled::tests::TEST_GRID,
+            &tenant,
+        );
+        let text = "SELECT fingerprint FROM recorded";
+        let mut got = Vec::new();
+        for listed in [None, Some(7)] {
+            let side = e.concrete_raw_side(
+                &cq,
+                0,
+                sel,
+                "m",
+                DataWindow {
+                    start_ms: lo,
+                    end_ms: hi,
+                },
+                RawNaming::Recorded(Naming::Lookup(text.to_string()), listed, false),
+                None,
+            );
+            got.push((side.ids_sql.clone(), side.series));
+        }
+        assert_eq!(
+            got,
+            [(text.to_string(), None), (text.to_string(), Some(7))],
+            "T-P9-16: the recorded lookup's text and listed count"
+        );
     }
 
     /// **T62b-6**: a routed plan whose list does not fit the cap holds the
