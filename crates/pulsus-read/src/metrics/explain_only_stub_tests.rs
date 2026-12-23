@@ -3480,15 +3480,26 @@ mod split_lookup {
         ]
     }
 
-    /// T-P2-M: the float rows of residents `from..to`, one sample a minute
-    /// over the hour and its 5 m range (`v` the minute's index).
+    /// T-P2-M: the rows a side read returns, whatever its series count: a
+    /// body of about 34 KB, which the client reads whole before decoding,
+    /// so a run's peak does not depend on how much of the two concurrent
+    /// side reads' bodies is buffered when the decoder runs (at 200 series
+    /// of 65 rows a side the last phase's peak moved by up to 200 KB from
+    /// run to run, on the entry as on the change).
+    const P2_SIDE_ROWS: usize = 1_040;
+
+    /// T-P2-M: the float rows of residents `from..to`, [`P2_SIDE_ROWS`] in
+    /// all, each series' spread evenly over the hour and its 5 m range
+    /// (65 a series at 16 series, one a minute; 5 at 200; `v` the row's
+    /// index).
     fn p2_side_rows(from: usize, to: usize) -> Reply {
+        let per = (P2_SIDE_ROWS / (to - from)) as i64;
         let mut out = Vec::new();
         for k in from..to {
-            for i in 1..=65i64 {
+            for i in 1..=per {
                 out.push(3);
                 out.extend_from_slice(&(FP + 60_000 + k as u128).to_le_bytes());
-                out.extend_from_slice(&(T - 65 * 60_000 + i * 60_000).to_le_bytes());
+                out.extend_from_slice(&(T - 65 * 60_000 + i * (65 / per) * 60_000).to_le_bytes());
                 out.extend_from_slice(&(i as f64).to_le_bytes());
                 out.push(0);
             }
@@ -3604,20 +3615,22 @@ mod split_lookup {
         assert!(failures.is_empty(), "T-P2-M:\n{}", failures.join("\n"));
     }
 
-    /// T-P2-M: the entry's values for the same requests (3 statements),
-    /// the most of three runs on 881f2e7d plus these tests (peaks move in
-    /// steps of 32,768 bytes).
+    /// T-P2-M: the entry's values for the same requests (3 statements): the
+    /// most of three runs on 881f2e7d plus these tests (dbd0951e), with
+    /// each side read's rows as [`p2_side_rows`] writes them. Each figure
+    /// was the same in 100 runs, four test processes on four cores beside
+    /// two busy loops (the counts, which are not compared, within 8).
     const T_P2_M: [Phased; 6] = [
         Phased {
-            count: 10_688,
-            peak: 2_702_717,
-            phases: [65_623, 64_939, 2_702_717],
+            count: 9_067,
+            peak: 334_349,
+            phases: [65_623, 64_939, 334_349],
             after_loop: 68_659,
         },
         Phased {
-            count: 10_902,
-            peak: 2_733_178,
-            phases: [65_639, 64_955, 2_733_178],
+            count: 9_280,
+            peak: 364_810,
+            phases: [65_639, 64_955, 364_810],
             after_loop: 69_047,
         },
         Phased {
@@ -3633,15 +3646,15 @@ mod split_lookup {
             after_loop: 13_691,
         },
         Phased {
-            count: 10_689,
-            peak: 2_709_627,
-            phases: [72_533, 71_849, 2_709_627],
+            count: 9_067,
+            peak: 344_769,
+            phases: [72_533, 71_849, 344_769],
             after_loop: 75_569,
         },
         Phased {
-            count: 10_894,
-            peak: 2_750_488,
-            phases: [72_549, 71_865, 2_750_488],
+            count: 9_280,
+            peak: 385_630,
+            phases: [72_549, 71_865, 385_630],
             after_loop: 75_957,
         },
     ];
