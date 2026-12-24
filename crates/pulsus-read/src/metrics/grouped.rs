@@ -183,21 +183,6 @@ impl GroupedOp {
     }
 }
 
-/// Why [`decide`] declined: what `decide` and the staging of its push can
-/// produce.
-///
-/// [`node_verdicts`] consumes the aggregate shape, the plain-selector
-/// checks, the grid arithmetic and the flag, so none of them has a variant
-/// here. A refusal reason is written only
-/// after naming the line that returns it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DeclineReason {
-    /// The node's one run statement would pass the query text cap; the
-    /// selector takes the sample fetch. Set by `stage_instant_push`, not
-    /// by `decide`.
-    StatementTooLarge,
-}
-
 /// The evaluation grid the statement reduces onto.
 ///
 /// `step_ms` is always `>= 1`: an instant query (`params.step_ms == 0`)
