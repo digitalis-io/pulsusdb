@@ -62,14 +62,7 @@ pub const MAX_QUERY_TEXT_BYTES: u64 = 8 * 1024 * 1024;
 /// every API mapper already maps to a clean `422` (never an opaque
 /// ClickHouse parse error).
 pub fn ensure_query_text_fits(sql: &str) -> Result<(), crate::logql::TooBroadReason> {
-    let rendered_bytes = sql.len() as u64;
-    if rendered_bytes >= MAX_QUERY_TEXT_BYTES {
-        return Err(crate::logql::TooBroadReason::QueryTextBytes {
-            rendered_bytes,
-            cap: MAX_QUERY_TEXT_BYTES,
-        });
-    }
-    Ok(())
+    ensure_len_fits(sql.len() as u64)
 }
 
 /// Refuses a fingerprint set whose rendered text alone would reach
@@ -79,14 +72,24 @@ pub fn ensure_query_text_fits(sql: &str) -> Result<(), crate::logql::TooBroadRea
 pub fn ensure_fingerprint_set_fits(
     set: &pulsus_model::FpSet<'_>,
 ) -> Result<(), crate::logql::TooBroadReason> {
-    let rendered_bytes = set.rendered_len() as u64;
-    if rendered_bytes >= MAX_QUERY_TEXT_BYTES {
-        return Err(crate::logql::TooBroadReason::QueryTextBytes {
-            rendered_bytes,
-            cap: MAX_QUERY_TEXT_BYTES,
-        });
+    ensure_len_fits(set.rendered_len() as u64)
+}
+
+/// Whether a text of `bytes` is under `cap`: the one comparison, for a
+/// statement or a set refused at [`MAX_QUERY_TEXT_BYTES`] and for one
+/// measured while its form is chosen (issue #989 step 9b-2).
+pub(crate) fn fits_len(bytes: u64, cap: u64) -> bool {
+    bytes < cap
+}
+
+fn ensure_len_fits(rendered_bytes: u64) -> Result<(), crate::logql::TooBroadReason> {
+    if fits_len(rendered_bytes, MAX_QUERY_TEXT_BYTES) {
+        return Ok(());
     }
-    Ok(())
+    Err(crate::logql::TooBroadReason::QueryTextBytes {
+        rendered_bytes,
+        cap: MAX_QUERY_TEXT_BYTES,
+    })
 }
 
 #[cfg(test)]

@@ -341,11 +341,13 @@ pub(super) enum Taken<'s, 'a> {
 }
 
 /// A name-less selector read through the label index: statement 1,
-/// rendered once, and the series cap.
+/// rendered once, the series cap, and the window `(lo, hi]` it is read
+/// over: a pushed node's reads and its fallback's take all three from here.
 #[derive(Debug, PartialEq)]
 pub(super) struct ByIndex {
     pub ids_sql: String,
     pub cap: u64,
+    pub window: (i64, i64),
 }
 
 /// Issue #980 part 2: the most series statement 1 lists; past it the
@@ -407,6 +409,7 @@ impl MetricsEngine {
                     window,
                 ),
                 cap: self.limits().cache_max_series(),
+                window: (window.start_ms, window.end_ms),
             })),
             Some(Slot::Cache) => self
                 .cache_groups(cq.tenant(), sel, window)

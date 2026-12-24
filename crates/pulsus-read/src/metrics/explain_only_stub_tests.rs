@@ -2398,9 +2398,10 @@ mod split_lookup {
     /// 1,707,830, phase 3 1,027,693 → 1,025,543, live 942,117 → 939,967.
     /// Step 6.2b, 20 runs agreeing (its count the most frequent, 5,369 to
     /// 5,373): count 5,375 → 5,373, phase 3 1,025,543 → 1,024,433, live
-    /// 939,967 → 938,857.
+    /// 939,967 → 938,857. Step 9b-2 (its series list and raw arms no longer
+    /// grown as texts of their own): count 5,373 → 5,337.
     const S3_7_ROUTED: Phased = Phased {
-        count: 5_373,
+        count: 5_337,
         peak: 1_707_830,
         phases: [24_656, 1_707_830, 1_024_433],
         after_loop: 938_857,
@@ -2644,12 +2645,14 @@ mod split_lookup {
             after_loop: 8_324,
         },
         // P3-cut: a pending range push holds one `Option<i64>` more
-        // (`level_lo`): peak 116,720 on b26d5c50.
+        // (`level_lo`): peak 116,720 on b26d5c50. Step 9b-2: its fan-out's
+        // statement is not written: 2,154 allocations, peak 116,528, 75,945
+        // held after the loop on 2a3333f1.
         Phased {
-            count: 2_154,
-            peak: 116_528,
-            phases: [3_546, 3_662, 116_528],
-            after_loop: 75_945,
+            count: 1_709,
+            peak: 91_861,
+            phases: [3_546, 3_662, 91_861],
+            after_loop: 58_053,
         },
         // (f), added for code review r1's note 1: recorded on 5395d7e3,
         // whose S3-10 values (a) to (e) are the base's, 20 runs agreeing.
@@ -3864,7 +3867,7 @@ mod split_lookup {
                         format!("concrete {name} {:?}", series.naming_listed_len())
                     }
                     Ok(Taken::Excluded) => "excluded".to_string(),
-                    Ok(Taken::ByIndex(ByIndex { ids_sql, cap })) => {
+                    Ok(Taken::ByIndex(ByIndex { ids_sql, cap, .. })) => {
                         format!("index {cap} {}", ids_sql == S3_12_IDS)
                     }
                     Ok(Taken::Groups(g)) => {
@@ -4689,43 +4692,46 @@ mod split_lookup {
     /// Issue #989 step 9a: a staged push and its result 8 bytes smaller (a
     /// node's continuations and its match join in place of its level-side
     /// list): A and AS bytes −72, live after the loop −32, in both tenants.
+    /// Issue #989 step 9b-2: a series list sized before it is written, and a
+    /// staged push that holds no written fallback: A and AS count −12,
+    /// bytes −43,586, live after the loop −56, in both tenants.
     const WHOLE_A: [WholeWant; 2] = [
         want(
             None,
-            242_897,
-            30_783_700,
+            242_885,
+            30_740_114,
             7_182_122,
             [321_062, 313_178, 7_182_122],
-            376_480,
+            376_424,
             "series=200 points=72200 digest=c650259d1e065f02",
         ),
         want(
             Some("t2"),
-            242_897,
-            30_783_732,
+            242_885,
+            30_740_146,
             7_182_122,
             [321_062, 313_178, 7_182_122],
-            376_484,
+            376_428,
             "series=200 points=72200 digest=7bdb0f8dbbab9988",
         ),
     ];
     const WHOLE_AS: [WholeWant; 2] = [
         want(
             None,
-            118_731,
-            14_013_526,
+            118_719,
+            13_969_940,
             3_557_146,
             [218_162, 210_278, 3_557_146],
-            275_570,
+            275_514,
             "series=1999 points=28443 digest=b1e99c826a630e31",
         ),
         want(
             Some("t2"),
-            118_731,
-            14_013_558,
+            118_719,
+            13_969_972,
             3_557_146,
             [218_162, 210_278, 3_557_146],
-            275_574,
+            275_518,
             "series=1999 points=28443 digest=88bef2e16714bddd",
         ),
     ];
@@ -5538,7 +5544,7 @@ mod split_lookup {
                     failures.push(format!("{org:?}: {got:?}, {kinds:?}: {sent:#?}"));
                 }
                 // Explained: `h`'s raw push stage, then its decline, then its
-                // fallback's stage (`decline_range`), as the first round
+                // fallback's stage (`decline_node`), as the first round
                 // writes a range decline.
                 let a = StubServer::start(mode.clone());
                 let b = StubServer::start(Mode::Code(60));
@@ -10144,6 +10150,7 @@ mod shapes {
             Taken::ByIndex(ByIndex {
                 ids_sql: "s".into(),
                 cap: 1,
+                window: (0, 1),
             }),
             0,
             &owners,

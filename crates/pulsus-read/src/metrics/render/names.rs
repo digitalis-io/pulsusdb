@@ -142,6 +142,12 @@ pub struct Member<'a> {
     close: &'static str,
 }
 
+/// What a membership test names its series by.
+enum Body<'a> {
+    Text(&'a str),
+    Ids(&'a [FpLiteral]),
+}
+
 /// The membership test of `set` on `col`. Allocates nothing.
 pub fn member(col: Col, set: Set<'_>) -> Member<'_> {
     Member {
@@ -176,20 +182,32 @@ impl Member<'_> {
 
     /// The text's exact length, without writing it.
     pub fn len(&self) -> usize {
-        let head = self.col.name().len()
-            + if self.is_global() {
-                " GLOBAL IN ".len()
-            } else {
-                " IN ".len()
-            };
-        head + match self.set {
-            Set::List(list) => list.len() + 2,
-            Set::Literals(fps) => pulsus_model::FpSet(fps).rendered_len() + 2,
-            Set::Lookup(q) => q.len() + "(\n\n)".len() + self.close.len(),
-            Set::SeriesIds => SERIES_IDS_SELECT.len() + 2,
-            Set::Tuple(e) => e.len(),
-            Set::Table(t) => "(SELECT fp FROM )".len() + t.as_str().len(),
-        }
+        let (before, body, after) = self.pieces();
+        let body = match body {
+            Body::Text(t) => t.len(),
+            Body::Ids(fps) => pulsus_model::FpSet(fps).rendered_len(),
+        };
+        let text = |t: [&str; 3]| t.iter().map(|t| t.len()).sum::<usize>();
+        text(before) + body + text(after)
+    }
+
+    /// The text around the set's body, and the body: what [`Member::len`]
+    /// counts and `Display` writes.
+    fn pieces(&self) -> ([&'static str; 3], Body<'_>, [&'static str; 3]) {
+        let op = if self.is_global() {
+            " GLOBAL IN "
+        } else {
+            " IN "
+        };
+        let (open, body, after) = match self.set {
+            Set::List(list) => ("(", Body::Text(list), [")", "", ""]),
+            Set::Literals(fps) => ("(", Body::Ids(fps), [")", "", ""]),
+            Set::Lookup(q) => ("(\n", Body::Text(q), ["\n", self.close, ")"]),
+            Set::SeriesIds => ("(", Body::Text(SERIES_IDS_SELECT), [")", "", ""]),
+            Set::Tuple(e) => ("", Body::Text(e), ["", "", ""]),
+            Set::Table(t) => ("(SELECT fp FROM ", Body::Text(t.as_str()), [")", "", ""]),
+        };
+        ([self.col.name(), op, open], body, after)
     }
 
     /// Whether the text is empty: never, for a set.
@@ -208,16 +226,13 @@ impl Member<'_> {
 
 impl fmt::Display for Member<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let col = self.col.name();
-        let op = if self.is_global() { "GLOBAL IN" } else { "IN" };
-        match self.set {
-            Set::List(list) => write!(f, "{col} {op} ({list})"),
-            Set::Literals(fps) => write!(f, "{col} {op} ({})", pulsus_model::FpSet(fps)),
-            Set::Lookup(q) => write!(f, "{col} {op} (\n{q}\n{})", self.close),
-            Set::SeriesIds => write!(f, "{col} {op} ({SERIES_IDS_SELECT})"),
-            Set::Tuple(e) => write!(f, "{col} {op} {e}"),
-            Set::Table(t) => write!(f, "{col} {op} (SELECT fp FROM {})", t.as_str()),
+        let (before, body, after) = self.pieces();
+        before.iter().try_for_each(|t| f.write_str(t))?;
+        match body {
+            Body::Text(t) => f.write_str(t)?,
+            Body::Ids(fps) => write!(f, "{}", pulsus_model::FpSet(fps))?,
         }
+        after.iter().try_for_each(|t| f.write_str(t))
     }
 }
 
@@ -582,6 +597,22 @@ impl Named {
         self.as_ref().form()
     }
 
+    /// Issue #989 step 9b-2: named by the cache's list, already rendered.
+    pub(in crate::metrics) fn by_list(list: String) -> Named {
+        Named::Inline { list }
+    }
+
+    /// Issue #989 step 9b-2: named by its ID statement.
+    pub(in crate::metrics) fn by_lookup(ids: String) -> Named {
+        Named::Lookup { ids }
+    }
+
+    /// Issue #989 step 9b-2: the text that names the series.
+    pub(in crate::metrics) fn into_text(self) -> String {
+        let (Named::Inline { list: text } | Named::Lookup { ids: text }) = self;
+        text
+    }
+
     /// The form borrowed, as its renderer and decoders read it.
     pub fn as_ref(&self) -> NamedRef<'_> {
         match self {
@@ -625,6 +656,13 @@ impl NamedRef<'_> {
             NamedRef::Lookup(_) => LabelSource::Rows,
         }
     }
+}
+
+/// Issue #989 step 9b-2: the one order of a listed selector's series, by
+/// ID, in a list and in what stands beside it: a routed read's, its part of
+/// another's histogram conditions, and a pushed side's.
+pub fn ascending<K: Ord + Copy, L>(series: &mut [(K, L)]) {
+    series.sort_unstable_by_key(|(id, _)| *id);
 }
 
 #[cfg(test)]

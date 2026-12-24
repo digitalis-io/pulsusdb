@@ -93,26 +93,12 @@ const RENDERERS: &[(&str, &str)] = &[
         "crates/pulsus-read/src/metrics/render/sample.rs",
         "render_fingerprint_array",
     ),
-    // Issue #399: the three multi builders measure their list with an
-    // `FpSet` before they render it (the 8 MiB preflight), so they carry a
-    // conversion spelling; their text is read by `fingerprint_rendering.rs`
-    // sites 4 and 5.
-    (
-        "crates/pulsus-read/src/metrics/render/sample.rs",
-        "sample_fetch_multi",
-    ),
-    (
-        "crates/pulsus-read/src/metrics/render/sample.rs",
-        "hist_sample_fetch_multi",
-    ),
-    // Issue #989 step 6.3b: the multi-name read's statement choice moved
-    // here from exec.rs; it measures the list with an `FpSet` (the same
-    // 8 MiB preflight) before `sample_fetch_multi` or `paired_fetch`
-    // renders it, read by `fingerprint_rendering.rs` site 4.
-    (
-        "crates/pulsus-read/src/metrics/render/sample.rs",
-        "multi_statements",
-    ),
+    // Issue #399: the multi-name read measures its list with an `FpSet`
+    // before anything renders it (the 8 MiB preflight). Issue #989 step
+    // 9b-2: `FittedSet::of` is the one place that does; the builders take
+    // the fitted set. Its text is read by `fingerprint_rendering.rs` sites
+    // 4 and 5.
+    ("crates/pulsus-read/src/metrics/render/sample.rs", "of"),
     (
         "crates/pulsus-read/src/metrics/sql.rs",
         "discovery_fetch_multi",

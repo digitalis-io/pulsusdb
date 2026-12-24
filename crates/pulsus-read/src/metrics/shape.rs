@@ -241,7 +241,6 @@ pub(super) enum Shape<'s, 'n> {
         shape: &'n RangeShape,
         route: &'n super::rollup::Route,
         series: SelectorSeries<'s>,
-        name: &'n str,
     },
     /// A concrete name, a level side of a pushed join.
     LevelJoinSide {
@@ -249,7 +248,6 @@ pub(super) enum Shape<'s, 'n> {
         shape: &'n JoinShape,
         route: &'n super::rollup::Route,
         series: SelectorSeries<'s>,
-        name: &'n str,
     },
     /// P4a2: a concrete name whose naming is a lookup, under a pushed
     /// grouped read: statement R, scoped by the name, inside the node's
@@ -271,14 +269,12 @@ pub(super) enum Shape<'s, 'n> {
         node: &'n PushShape,
         shape: &'n RangeShape,
         series: SelectorSeries<'s>,
-        name: &'n str,
     },
     /// A concrete name, a raw side of a pushed join.
     RawJoinSide {
         node: &'n PushShape,
         shape: &'n JoinShape,
         series: SelectorSeries<'s>,
-        name: &'n str,
     },
 }
 
@@ -365,7 +361,6 @@ pub(super) fn choose<'s, 'n>(
                     shape,
                     route,
                     series,
-                    name,
                 }),
                 (Some((node, PushKind::Join(shape))), Some(route)) => {
                     chosen(Shape::LevelJoinSide {
@@ -373,7 +368,6 @@ pub(super) fn choose<'s, 'n>(
                         shape,
                         route,
                         series,
-                        name,
                     })
                 }
                 // P4b: a listed selector routed to a level, under a grouped
@@ -410,13 +404,11 @@ pub(super) fn choose<'s, 'n>(
                     node,
                     shape,
                     series,
-                    name,
                 }),
                 (Some((node, PushKind::Join(shape))), None) => chosen(Shape::RawJoinSide {
                     node,
                     shape,
                     series,
-                    name,
                 }),
                 (None, None) => chosen(Shape::Plain { series }),
             }
@@ -651,22 +643,18 @@ mod tests {
         {
             failures.push(format!("exec.rs: `PushSide {{` built at lines {built:?}, want once in `raw_side` and once in `level_side`"));
         }
-        let raw_ids = find(exec, 0, |l| l.contains("fn concrete_raw_side(")).map_or(0, |at| {
-            count(block(exec, at), "historical_series_subquery(")
-        });
+        let raw_ids = find(exec, 0, |l| l.contains("fn concrete_raw_side("))
+            .map_or(0, |at| count(block(exec, at), "id_statement("));
         if raw_ids != 1 {
             failures.push(format!(
-                "`concrete_raw_side`: `historical_series_subquery(` {raw_ids}, want 1"
+                "`concrete_raw_side`: `id_statement(` {raw_ids}, want 1"
             ));
         }
         for arm in ["Shape::RawRange {", "Shape::RawJoinSide {"] {
-            let n = find(exec, start, |l| l.starts_with(arm)).map_or(0, |at| {
-                count(block(exec, at), "historical_series_subquery(")
-            });
+            let n = find(exec, start, |l| l.starts_with(arm))
+                .map_or(0, |at| count(block(exec, at), "id_statement("));
             if n != 0 {
-                failures.push(format!(
-                    "`{arm}`: `historical_series_subquery(` {n}, want 0"
-                ));
+                failures.push(format!("`{arm}`: `id_statement(` {n}, want 0"));
             }
         }
         // Review r1, finding 2: the name drop is the node plan's, read in

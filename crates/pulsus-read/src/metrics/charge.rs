@@ -15,6 +15,12 @@ use super::rollup::RoutedRow;
 use super::sample_rows::{LabelledPairedRow, MultiHistSampleRow, MultiSampleRow, PairedSampleRow};
 use crate::logql::error::ReadError;
 
+/// Whether a reply of `series_n` series is accepted at `cap`: read where its
+/// histogram count is charged and where it is refused.
+pub(super) fn within_cap(series_n: u64, cap: u64) -> bool {
+    series_n <= cap
+}
+
 /// What a statement's rows are charged by, set where it is planned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ChargeRule {
@@ -385,7 +391,7 @@ impl Metered for RangeAggRow {
             ChargeRule::RangeSentinels => {
                 let class = range_class(self);
                 let cap = meter.cap;
-                let in_cap = |n: Option<u64>| n.is_some_and(|n| n > 0 && n <= cap);
+                let in_cap = |n: Option<u64>| n.is_some_and(|n| n > 0 && within_cap(n, cap));
                 match class {
                     RangeClass::SeriesSentinel(n) => {
                         meter.series_n = Some(n);

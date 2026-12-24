@@ -980,7 +980,7 @@ struct LimitLine(Option<u64>);
 impl std::fmt::Display for LimitLine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.0 {
-            Some(cap) => writeln!(f, "\x20   LIMIT {}", cap.saturating_add(1)),
+            Some(cap) => writeln!(f, "\x20   LIMIT {}", super::series::one_past(cap)),
             None => Ok(()),
         }
     }
@@ -1866,16 +1866,20 @@ pub fn members_known(pairs: &[(FpLiteral, &pulsus_model::LabelSet)]) -> String {
     members_known_for(pairs, None, None)
 }
 
+/// The labels a member is written with: all but `__name__`. A node's fit
+/// counts these, and [`member_json`] writes them.
+pub fn member_labels(labels: &pulsus_model::LabelSet) -> impl Iterator<Item = (&str, &str)> {
+    labels.iter().filter(|(k, _)| *k != "__name__")
+}
+
 /// P3b: the one member-JSON writer: `{"k":"v",…}` over `labels` but
 /// `__name__`, only the names in `keep` when given.
 pub fn member_json(labels: &pulsus_model::LabelSet, keep: Option<&[String]>, out: &mut String) {
     let json = |s: &str| serde_json::to_string(s).expect("a str encodes as a JSON string");
     out.push('{');
     let mut first = true;
-    for (k, v) in labels
-        .iter()
-        .filter(|(k, _)| *k != "__name__")
-        .filter(|(k, _)| keep.is_none_or(|keep| keep.iter().any(|l| l == k)))
+    for (k, v) in
+        member_labels(labels).filter(|(k, _)| keep.is_none_or(|keep| keep.iter().any(|l| l == k)))
     {
         if !first {
             out.push(',');
@@ -3141,7 +3145,7 @@ pub fn listed_side(
     grouping: Option<&Grouping>,
     level: bool,
 ) -> names::Written {
-    pairs.sort_unstable_by_key(|(fp, _)| *fp);
+    names::ascending(&mut pairs);
     // Issue #989 step 8: a `ListedIds` side's members stay on the label
     // table, so none are written. The members are built before the list,
     // as before step 8, so the list is not held while they are built.
