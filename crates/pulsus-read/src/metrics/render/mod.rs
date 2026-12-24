@@ -362,12 +362,12 @@ pub(in crate::metrics) fn paired_multi(
 pub(in crate::metrics) fn multi_floats(
     cq: &CompiledQuery<'_>,
     table: &str,
-    fps: &[FpLiteral],
+    fps: &sample::FittedSet,
     lower_excl_ms: i64,
     upper_incl_ms: i64,
-) -> Result<Statement, crate::logql::TooBroadReason> {
-    let sql = sample::sample_fetch_multi(cq.tenant(), table, fps, lower_excl_ms, upper_incl_ms)?;
-    Ok(built(
+) -> Statement {
+    let sql = sample::multi_float_text(cq.tenant(), table, fps, lower_excl_ms, upper_incl_ms);
+    built(
         cq,
         Statement::new(
             sql,
@@ -378,20 +378,19 @@ pub(in crate::metrics) fn multi_floats(
                 LabelSource::Groups,
             ),
         ),
-    ))
+    )
 }
 
 /// A fan-out's histogram statement, past the text limit.
 pub(in crate::metrics) fn multi_hists(
     cq: &CompiledQuery<'_>,
     table: &str,
-    fps: &[FpLiteral],
+    fps: &sample::FittedSet,
     lower_excl_ms: i64,
     upper_incl_ms: i64,
-) -> Result<Statement, crate::logql::TooBroadReason> {
-    let sql =
-        sample::hist_sample_fetch_multi(cq.tenant(), table, fps, lower_excl_ms, upper_incl_ms)?;
-    Ok(built(
+) -> Statement {
+    let sql = sample::multi_hist_text(cq.tenant(), table, fps, lower_excl_ms, upper_incl_ms);
+    built(
         cq,
         Statement::new(
             sql,
@@ -402,7 +401,7 @@ pub(in crate::metrics) fn multi_hists(
                 LabelSource::Groups,
             ),
         ),
-    ))
+    )
 }
 
 /// A request's listed reads in one statement.
@@ -917,9 +916,10 @@ pub(in crate::metrics) fn match_verdict(
     )
 }
 
-/// A routed read: its form chosen by text fit, recorded.
+/// A routed read, its form chosen and written in one call, for tests.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub(in crate::metrics) fn routed(
+fn routed(
     cq: &CompiledQuery<'_>,
     tables: &routed::RoutedTables<'_>,
     name: &str,
@@ -928,12 +928,8 @@ pub(in crate::metrics) fn routed(
     known: Option<String>,
     ids: String,
     text_cap: u64,
-) -> (Statement, Named, bool) {
-    let routed::Routed {
-        sql,
-        named,
-        first_form,
-    } = routed::routed_fetch(
+) -> (Statement, Named) {
+    let routed::Routed { sql, named } = routed::routed_fetch(
         cq.tenant(),
         tables,
         name,
@@ -943,13 +939,30 @@ pub(in crate::metrics) fn routed(
         ids,
         text_cap,
     );
+    (routed_built(cq, sql, &named), named)
+}
+
+/// A routed read, written in the form chosen for it (issue #989 step
+/// 9b-2): `named`, and whether it counts the `others`' histograms.
+pub(in crate::metrics) fn routed_as(
+    cq: &CompiledQuery<'_>,
+    read: &routed::GatedRead<'_>,
+    others: bool,
+    named: &Named,
+) -> Statement {
+    let sql = read.write(cq.tenant(), others, named.as_ref());
+    routed_built(cq, sql, named)
+}
+
+/// A gated routed read's facts: its form is `named`'s.
+fn routed_built(cq: &CompiledQuery<'_>, sql: String, named: &Named) -> Statement {
     let facts = one(
         ReadShape::Series,
         ChargeRule::Routed,
         named.form(),
         named.as_ref().labels_from(),
     );
-    (built(cq, Statement::new(sql, facts)), named, first_form)
+    built(cq, Statement::new(sql, facts))
 }
 
 /// A routed read's raw re-read, in its recorded form.
@@ -1099,6 +1112,7 @@ mod tests {
             }
         };
         let list = sample::PairedSeries::List(&lits);
+        let fitted = sample::FittedSet::of(lits.clone()).expect("fits");
         row(
             "paired",
             paired(&cq, "s", "h", &lits, 1, 2),
@@ -1120,13 +1134,13 @@ mod tests {
         );
         row(
             "multi_floats",
-            multi_floats(&cq, "s", &lits, 1, 2).expect("fits"),
+            multi_floats(&cq, "s", &fitted, 1, 2),
             (Samples, Some(ChargeRule::Every), one(Inline), Groups),
             sample::sample_fetch_multi(&t, "s", &lits, 1, 2).expect("fits"),
         );
         row(
             "multi_hists",
-            multi_hists(&cq, "h", &lits, 1, 2).expect("fits"),
+            multi_hists(&cq, "h", &fitted, 1, 2),
             (Samples, Some(ChargeRule::Every), one(Inline), Groups),
             sample::hist_sample_fetch_multi(&t, "h", &lits, 1, 2).expect("fits"),
         );
@@ -1548,7 +1562,7 @@ mod tests {
             raw: (900, 2_000),
         };
         let cap = crate::querytext::MAX_QUERY_TEXT_BYTES;
-        let (stmt, named, _) = routed(
+        let (stmt, named) = routed(
             &cq,
             &tables,
             "m",
@@ -2105,14 +2119,9 @@ mod tests {
                     "paired_merged 2 windows".into(),
                     paired_merged(&cq, s, h, &[part(two_s, 0), part(one_s, 3_600_000)]),
                 );
-                put(
-                    "multi_floats".into(),
-                    multi_floats(&cq, s, &three, lo, hi).expect("fits"),
-                );
-                put(
-                    "multi_hists".into(),
-                    multi_hists(&cq, h, &three, lo, hi).expect("fits"),
-                );
+                let fitted = sample::FittedSet::of(three.to_vec()).expect("fits");
+                put("multi_floats".into(), multi_floats(&cq, s, &fitted, lo, hi));
+                put("multi_hists".into(), multi_hists(&cq, h, &fitted, lo, hi));
                 for op in [
                     GroupedOp::Min,
                     GroupedOp::Max,
@@ -2484,7 +2493,7 @@ mod tests {
                 ] {
                     for (kn, known) in [("Inline", Some(list.clone())), ("Lookup", None)] {
                         for (capn, cap) in [("cap", u64::MAX), ("tight", 900)] {
-                            let (stmt, named, _) = routed(
+                            let (stmt, named) = routed(
                                 &cq,
                                 &tables,
                                 "m_total",
@@ -3156,7 +3165,7 @@ mod tests {
                     "range_by_mem",
                     "node",
                     "new",
-                    "routed",
+                    "routed_as",
                     "routed_again",
                     "split_lookup",
                     // Issue #989 step P2: the verdict.
@@ -3242,6 +3251,8 @@ mod tests {
                     "read_listed_together",
                     "merged_listed_read",
                     "rollup_fetch_plan",
+                    "choose_routed",
+                    "routed_plan",
                     "fetch_raw_again",
                     "grouped_statement",
                     "fan_out_plan",
@@ -3426,6 +3437,11 @@ mod tests {
             ("exec.rs", "render_node"),
             ("exec.rs", "routed_tables"),
             ("exec.rs", "lattice_note"),
+            // Step 9b-2: `historical_series_subquery`'s text, as `labels.rs`'
+            // `sql_fallback_sql`.
+            ("exec.rs", "id_statement"),
+            // Step 9b-2: a selector's name, borrowed.
+            ("exec.rs", "read_name"),
             ("exemplars.rs", "hydration_chunks"),
             ("exemplars.rs", "hex"),
             ("grouped.rs", "ignored_in_aggregation_name"),

@@ -46,11 +46,26 @@ pub(super) const CODE_MEMORY_LIMIT_EXCEEDED: i32 = 241;
 /// carry the identical `^(?:...)$` literal-`?` shape), rather than
 /// duplicating the doubling logic.
 pub(crate) fn escape_query_placeholders(sql: &str) -> Cow<'_, str> {
-    if sql.contains('?') {
-        Cow::Owned(sql.replace('?', "??"))
-    } else {
-        Cow::Borrowed(sql)
+    let len = escaped_len(sql);
+    if len == sql.len() {
+        return Cow::Borrowed(sql);
     }
+    let mut sent = String::with_capacity(len);
+    sent.extend(escaped_pieces(sql));
+    Cow::Owned(sent)
+}
+
+/// Issue #989 step 9b-2: the length [`escape_query_placeholders`] gives
+/// `sql`, no text built. The lengths of a text's parts add up to its own.
+pub(crate) fn escaped_len(sql: &str) -> usize {
+    escaped_pieces(sql).map(str::len).sum()
+}
+
+/// The one escaping rule, which its text and its length both read: `sql` in
+/// the pieces it is sent in, each `?` followed by one more.
+fn escaped_pieces(sql: &str) -> impl Iterator<Item = &str> {
+    sql.split_inclusive('?')
+        .flat_map(|piece| [piece, if piece.ends_with('?') { "?" } else { "" }])
 }
 
 /// The read-path settings every LogQL query now carries (issue #35): the
@@ -837,6 +852,30 @@ mod tests {
     fn escape_query_placeholders_leaves_sql_without_question_marks_untouched() {
         let sql = "SELECT fingerprint FROM log_streams_idx WHERE key = 'env'";
         assert_eq!(escape_query_placeholders(sql), sql);
+    }
+
+    /// **T9b2-7** (issue #989 step 9b-2): a text's escaped length is the
+    /// length of the text sent, whole or in any two parts, and that text is
+    /// each `?` doubled.
+    #[test]
+    fn t9b2_7_an_escaped_length_is_the_length_sent() {
+        for sql in ["", "?", "??", "a", "?a", "a?", "a?b??c", "é?é", "日?本?"] {
+            let sent = escape_query_placeholders(sql);
+            assert_eq!(sent, sql.replace('?', "??"), "{sql}");
+            assert_eq!(
+                matches!(sent, Cow::Borrowed(_)),
+                !sql.contains('?'),
+                "{sql}: copied only when it changes"
+            );
+            for (at, _) in sql.char_indices().chain([(sql.len(), ' ')]) {
+                let (head, tail) = sql.split_at(at);
+                assert_eq!(
+                    escaped_len(head) + escaped_len(tail),
+                    sent.len(),
+                    "{sql} at {at}"
+                );
+            }
+        }
     }
 
     /// Round-2 review, finding rejected (sound round-trip, verified against

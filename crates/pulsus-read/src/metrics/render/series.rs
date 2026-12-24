@@ -113,7 +113,7 @@ pub fn historical_series_subquery(
 pub fn info_series_cardinality_probe(series_subquery_sql: &str, cap: u64) -> String {
     format!(
         "SELECT DISTINCT fingerprint\nFROM (\n{series_subquery_sql}\n)\nORDER BY fingerprint\nLIMIT {}",
-        cap.saturating_add(1)
+        one_past(cap)
     )
 }
 
@@ -133,6 +133,13 @@ pub fn historical_resolution_query(
 ) -> String {
     series_read(tenant, window, &[name_scope(metric_name)], &[], matchers)
         .with_labels(lookup_tables(series_table, labels_table))
+}
+
+/// Issue #989 step 9b-2: how many rows a read under a cap of `cap` series
+/// asks for: one more than it may have, so that a set over the cap shows as
+/// one. A node's own series read and its fallback's take it from here.
+pub(super) fn one_past(cap: u64) -> u64 {
+    cap.saturating_add(1)
 }
 
 /// Issue #989 step P4a2: statement R of one concrete name: the labels of
@@ -205,7 +212,7 @@ pub(in crate::metrics) fn nameless_resolution_query(
     format!(
         "{}\nLIMIT {}",
         discovery_series_query(tenant, t, &nameless_filter(matchers), window),
-        cap.saturating_add(1)
+        one_past(cap)
     )
 }
 
@@ -244,7 +251,7 @@ pub(in crate::metrics) fn nameless_series_labels(
         r.from(),
         r.org(),
         member(Col::Fp, Set::Lookup(ids_sql)).close("    "),
-        cap.saturating_add(1)
+        one_past(cap)
     ))
 }
 
@@ -317,6 +324,6 @@ pub(crate) fn split_lookup_query(
     format!(
         "{}\nLIMIT {}",
         one_name_labels(tenant, labels_table, metric_name, &ids),
-        cap.saturating_add(1)
+        one_past(cap)
     )
 }

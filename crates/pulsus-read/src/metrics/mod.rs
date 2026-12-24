@@ -395,7 +395,11 @@ mod tests {
                 .find(|(n, _)| n == name)
                 .expect("spans")
                 .1;
-            let texts = call_spans(t, "sql_text(format_args!(");
+            // Step 9b-2: `sql_text(`, or the `text(` `routed_statement` is
+            // given, which writes or counts the same arguments; or a part
+            // written straight into the statement's formatter.
+            let mut texts = call_spans(t, "text(format_args!(");
+            texts.extend(call_spans(t, "f.write_fmt(format_args!("));
             let formats = call_spans(t, "format!(");
             for (at, _) in t.match_indices("table_read(") {
                 if t[..at].ends_with("fn ") {
@@ -458,7 +462,7 @@ mod tests {
                     if !ok {
                         let line = t[..at].matches('\n').count() + 1;
                         failures.push(format!(
-                            "(e) {name}:{line}: `{token}` outside `sql_text(format_args!(`"
+                            "(e) {name}:{line}: `{token}` outside `text(format_args!(`"
                         ));
                     }
                 }

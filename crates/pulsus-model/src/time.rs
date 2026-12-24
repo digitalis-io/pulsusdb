@@ -162,10 +162,32 @@ pub struct FpSet<'a>(pub &'a [FpLiteral]);
 /// A typed fingerprint array: `CAST(['<d>', '<d>'], 'Array(UInt128)')`.
 pub struct FpArray<'a>(pub &'a [FpLiteral]);
 
+/// One piece of an [`FpSet`]'s text.
+enum SetPiece {
+    Text(&'static str),
+    Id(FpLiteral),
+}
+
 impl FpSet<'_> {
-    /// The exact length of this set's `Display` text, without building it:
-    /// per element its decimal digit count plus the two quotes, plus two
-    /// bytes per `", "` separator.
+    /// The set's text, piece by piece in order: `'<decimal>'` for each ID,
+    /// `", "` between two. Its length and its text are both taken from
+    /// here.
+    fn pieces(
+        lits: impl IntoIterator<Item = FpLiteral>,
+        mut each: impl FnMut(SetPiece) -> std::fmt::Result,
+    ) -> std::fmt::Result {
+        for (i, lit) in lits.into_iter().enumerate() {
+            if i > 0 {
+                each(SetPiece::Text(", "))?;
+            }
+            each(SetPiece::Text("'"))?;
+            each(SetPiece::Id(lit))?;
+            each(SetPiece::Text("'"))?;
+        }
+        Ok(())
+    }
+
+    /// The exact length of this set's `Display` text, without building it.
     pub fn rendered_len(&self) -> usize {
         Self::rendered_len_of(self.0.iter().copied())
     }
@@ -174,13 +196,18 @@ impl FpSet<'_> {
     /// collecting it (issue #989 step 8: a raw join side's list is measured
     /// before it is written).
     pub fn rendered_len_of(lits: impl IntoIterator<Item = FpLiteral>) -> usize {
-        let (digits, n) = lits.into_iter().fold((0usize, 0usize), |(d, n), lit| {
-            (
-                d + lit.0.0.checked_ilog10().map_or(1, |d| d as usize + 1) + 2,
-                n + 1,
-            )
+        let mut len = 0;
+        let _ = Self::pieces(lits, |piece| {
+            len += match piece {
+                SetPiece::Text(text) => text.len(),
+                // The decimal digits an ID is written with, counted and
+                // not formatted: this runs over every list before it is
+                // written.
+                SetPiece::Id(lit) => lit.0.0.checked_ilog10().map_or(1, |d| d as usize + 1),
+            };
+            Ok(())
         });
-        digits + 2 * n.saturating_sub(1)
+        len
     }
 }
 
@@ -189,13 +216,10 @@ impl std::fmt::Display for FpSet<'_> {
     /// nothing. The parser folds a list of literals into one node, which a
     /// list of `toUInt128(…)` calls is not (issue #399).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for (i, lit) in self.0.iter().enumerate() {
-            if i > 0 {
-                f.write_str(", ")?;
-            }
-            write!(f, "'{}'", lit.0.0)?;
-        }
-        Ok(())
+        Self::pieces(self.0.iter().copied(), |piece| match piece {
+            SetPiece::Text(text) => f.write_str(text),
+            SetPiece::Id(lit) => write!(f, "{}", lit.0.0),
+        })
     }
 }
 
@@ -406,6 +430,10 @@ mod tests {
             );
             assert_eq!(FpSet(&lits).rendered_len(), text.len(), "{text}");
         }
+        // Issue #989 step 9b-2: both read the one layout.
+        let source = include_str!("time.rs");
+        let product = &source[..source.find("mod tests {").expect("the tests")];
+        assert_eq!(product.matches("Self::pieces(").count(), 2);
     }
 
     #[test]
