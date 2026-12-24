@@ -136,10 +136,20 @@ pub(super) enum Naming {
     Lookup(String),
 }
 
-/// [`Naming`], borrowed from the selector (P4a2).
+impl Naming {
+    /// How many series it lists; `None` for a lookup.
+    pub(super) fn listed_len(&self) -> Option<usize> {
+        match self {
+            Naming::Listed(pairs) => Some(pairs.len()),
+            Naming::Lookup(_) => None,
+        }
+    }
+}
+
+/// [`Naming`]'s kind and list, borrowed from the selector (P4a2).
 pub(super) enum NamingRef<'a> {
     Listed(&'a [(Fingerprint, LabelSet)]),
-    Lookup(&'a str),
+    Lookup,
 }
 
 /// What a selector's explain stage says (issue #980 part 2).
@@ -186,17 +196,12 @@ impl SeriesPlans {
 }
 
 impl SelectorSeries<'_> {
-    /// How many series the read names, when it names a list.
-    pub(super) fn naming_listed_len(&self) -> Option<usize> {
-        listed(&self.naming).map(<[_]>::len)
-    }
-
     /// Issue #989 steps P4a and P4a2: what the naming names, borrowed: a
-    /// shape B push's members, or the statement that looks them up.
+    /// shape B push's members, or that a statement looks them up.
     pub(super) fn naming_ref(&self) -> NamingRef<'_> {
         match &self.naming {
             LabelledResolution::Series { pairs, .. } => NamingRef::Listed(pairs),
-            LabelledResolution::SqlFallback { sql, .. } => NamingRef::Lookup(sql),
+            LabelledResolution::SqlFallback { .. } => NamingRef::Lookup,
         }
     }
 
@@ -946,11 +951,10 @@ mod tests {
     }
 
     /// The accessors of a selector's series, as its consumers call them.
-    const ACCESSORS: [&str; 6] = [
+    const ACCESSORS: [&str; 5] = [
         "info_first_answer_len(",
         ".note(",
         "basis_listed(",
-        "naming_listed_len(",
         "naming_ref(",
         "naming_whole(",
     ];
@@ -985,7 +989,6 @@ mod tests {
                 &["first_answer(", "listed("][..],
             ),
             ("fn naming_ref(", &[][..]),
-            ("fn naming_listed_len(", &["listed("][..]),
             ("fn info_first_answer_len(", &["listed("][..]),
             ("fn note(", &["first_answer("][..]),
         ] {
@@ -1067,14 +1070,15 @@ mod tests {
             (
                 "level side",
                 find(exec, 0, |l| l.starts_with("fn level_side(")).map(|at| (exec, at)),
-                // Issue #989 step P9: and part W's fact, for its raw push.
-                &["naming_listed_len(", "naming_whole("],
+                // Issue #989 step P9: part W's fact, for its raw push. Step
+                // 9b-3: the count is `Naming::listed_len`'s.
+                &["naming_whole("],
             ),
             (
                 "raw side",
                 find(exec, 0, |l| l.starts_with("fn concrete_raw_side(")).map(|at| (exec, at)),
-                // Issue #989 step 7: and part W's fact.
-                &["naming_listed_len(", "naming_whole("],
+                // Issue #989 step 7: part W's fact.
+                &["naming_whole("],
             ),
             // The arms themselves read no accessor.
             ("range side", in_exec("Shape::RawRange {"), &[]),

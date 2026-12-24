@@ -23,7 +23,7 @@ use super::compiled::CompiledQuery;
 use super::exec::ReadShape;
 use super::exec::SideSpec;
 use super::grouped::{Grid, GroupedOp, PushedRangeFn, RangeAggOp};
-use super::shape::NodeForm;
+use super::shape::SidedForm;
 
 /// A PromQL statement and the facts sent with it. Built only by this
 /// module's constructors.
@@ -819,7 +819,7 @@ impl<'a> NodeSide<'a> {
 /// IDs once. Review r1 finding 2: no finished text comes in.
 pub(in crate::metrics) fn node(
     cq: &CompiledQuery<'_>,
-    form: &NodeForm<'_>,
+    form: &SidedForm<'_>,
     sides: &[NodeSide<'_>],
     hist_samples_table: &str,
     grid: Grid,
@@ -827,11 +827,7 @@ pub(in crate::metrics) fn node(
 ) -> Statement {
     let lhs = sides[0].sql();
     let rendered = match form {
-        // A raw range node's statement is `stage_range_push`'s.
-        NodeForm::RawRange(_) => {
-            unreachable!("a raw range node is rendered by stage_range_push")
-        }
-        NodeForm::LevelRange(r, _) => grouped::level_aggregate_statement(
+        SidedForm::LevelRange(r, _) => grouped::level_aggregate_statement(
             &lhs,
             hist_samples_table,
             r.grouping.as_ref(),
@@ -840,7 +836,7 @@ pub(in crate::metrics) fn node(
             counts,
             sides[0].form.series_ids(),
         ),
-        NodeForm::Join(j) => {
+        SidedForm::Join(j) => {
             let rhs = sides[1].sql();
             grouped::Rendered::plain(match &j.matching {
                 None => grouped::join_aggregate_fetch(
@@ -1430,7 +1426,7 @@ mod tests {
                 name,
                 node(
                     &cq,
-                    &NodeForm::LevelRange(&shape, None),
+                    &SidedForm::LevelRange(&shape, None),
                     &[node_side(form, Some(level))],
                     "h",
                     grid(),
@@ -1476,7 +1472,7 @@ mod tests {
             "node, a join of a listed level side and a raw side",
             node(
                 &cq,
-                &NodeForm::Join(&join),
+                &SidedForm::Join(&join),
                 &[node_side(&lhs, Some(level)), node_side(&rhs, None)],
                 "h",
                 grid(),
@@ -1511,7 +1507,7 @@ mod tests {
             "node, a join of a listed level side and a listed raw side",
             node(
                 &cq,
-                &NodeForm::Join(&join),
+                &SidedForm::Join(&join),
                 &[node_side(&lhs, Some(level)), node_side(&ids, None)],
                 "h",
                 grid(),
@@ -2319,7 +2315,7 @@ mod tests {
                                         format!("node LevelRange {sn} {bn} {fname} {gn} {cn}"),
                                         node(
                                             &cq,
-                                            &NodeForm::LevelRange(&shape, None),
+                                            &SidedForm::LevelRange(&shape, None),
                                             &[side],
                                             h,
                                             grid,
@@ -2426,7 +2422,7 @@ mod tests {
                                         format!("node Join {ln} {bn} {rn} {fname} {cn}"),
                                         node(
                                             &cq,
-                                            &NodeForm::Join(&join),
+                                            &SidedForm::Join(&join),
                                             &sides(),
                                             h,
                                             grid,
@@ -2458,7 +2454,7 @@ mod tests {
                                         format!("node match {ln} {gname} {rn} {fname} {cn}"),
                                         node(
                                             &cq,
-                                            &NodeForm::Join(&join),
+                                            &SidedForm::Join(&join),
                                             &sides(),
                                             h,
                                             grid,
@@ -3243,11 +3239,13 @@ mod tests {
                     "concrete_raw_side",
                     "concrete_fetch_plan",
                     "multi_fetch_plan",
-                    "stage_instant_push",
-                    "stage_mem_push",
-                    "stage_range_push",
-                    "stage_pushed_node",
-                    "render_node",
+                    // Step 9b-3: the one stager, what its forms render,
+                    // and its declined nodes' reads.
+                    "stage_node",
+                    "stage_form",
+                    "render_as",
+                    "render_sides",
+                    "write_fallbacks",
                     "read_listed_together",
                     "merged_listed_read",
                     "rollup_fetch_plan",
@@ -3260,7 +3258,8 @@ mod tests {
                     "render_verdict",
                     // Issue #989 step P9: the raw push's staging.
                     "stage_raw_again",
-                    "listed_instant",
+                    "raw_again",
+                    "mem_of_lookup",
                     "follow_if_any",
                 ][..],
             ),
@@ -3434,7 +3433,6 @@ mod tests {
             ("dispatch.rs", "re2_reject_detail"),
             ("dispatch.rs", "regex_rejection_detail"),
             ("exec.rs", "selector_entry"),
-            ("exec.rs", "render_node"),
             ("exec.rs", "routed_tables"),
             ("exec.rs", "lattice_note"),
             // Step 9b-2: `historical_series_subquery`'s text, as `labels.rs`'

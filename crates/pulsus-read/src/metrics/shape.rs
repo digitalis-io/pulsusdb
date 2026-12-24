@@ -5,13 +5,13 @@ use std::collections::HashMap;
 
 use pulsus_promql::SelectorId;
 
-use super::exec::{PushSide, SideSpec};
+use super::exec::{IndexMembers, MemMembers, OwnRead, PushSide, RoutedRead, SideSpec};
 use super::grouped::{
     Arm, Grid, GroupedPush, GroupedShape, JoinShape, NodeDecline, PushKind, PushShape, RangePush,
     RangeShape, members_of, members_of_groups,
 };
 use super::labels::MetricGroups;
-use super::series::{ByIndex, NamingRef, SelectorSeries, Taken};
+use super::series::{ByIndex, Naming, NamingRef, SelectorSeries, Taken};
 use crate::logql::explain::PlanExplain;
 
 /// The candidate nodes (design part 1 §4.3): `node_verdicts`' output,
@@ -48,6 +48,14 @@ impl Candidates {
         self.verdicts.iter().filter_map(|(_, v)| v.as_ref().ok())
     }
 
+    /// The accepted joins, in the same order.
+    pub(super) fn joins(&self) -> impl Iterator<Item = (&PushShape, &JoinShape)> {
+        self.nodes().filter_map(|node| match &node.kind {
+            PushKind::Join(shape) => Some((node, shape)),
+            _ => None,
+        })
+    }
+
     /// Each declined node's explain stage, in verdict order; then the
     /// declined entries are dropped, so only accepted nodes are held
     /// through the read loop.
@@ -55,7 +63,7 @@ impl Candidates {
         if let Some(e) = explain {
             for reason in self.verdicts.iter().filter_map(|(_, v)| v.as_ref().err()) {
                 e.push(
-                    "pushed_aggregate",
+                    super::exec::NODE_STAGE,
                     format!("declined: {reason:?}"),
                     Some("issue #579: this node is evaluated over the sample fetch".to_string()),
                 );
@@ -70,19 +78,56 @@ impl Candidates {
     }
 }
 
-/// One staged node (design part 1 §4: `nodes: Vec<NodePlan>`): the node,
-/// the form `choose` gave it, and its sides.
+/// One node to stage (design part 1 §4: `nodes: Vec<NodePlan>`): its place
+/// in the plan, and the form `choose` gave it with what that form reads.
+/// Each form is made by one of its constructors, for stage P and for P9's
+/// raw push alike (issue #989 step 9b-3).
 pub(super) struct NodePlan<'n> {
-    pub node: &'n PushShape,
+    pub self_pos: usize,
     pub form: NodeForm<'n>,
-    pub sides: Sides,
 }
 
 /// What a staged node reads, chosen once and never tested again.
-#[derive(Clone, Copy)]
+#[allow(clippy::large_enum_variant)]
 pub(super) enum NodeForm<'n> {
-    /// A range node over a raw side: `stage_range_push`.
-    RawRange(&'n RangeShape),
+    /// A grouped instant over a list, read raw over `window`; `own` is its
+    /// selector's read when it is declined.
+    Listed {
+        push: GroupedPush,
+        own: OwnRead,
+        window: (i64, i64),
+    },
+    /// P4b: a grouped instant over a list, read at a level; `read` is its
+    /// selector's routed read.
+    LevelInstant {
+        push: GroupedPush,
+        read: Box<RoutedRead>,
+    },
+    /// Issue #904 part 6 and P4a2: a grouped instant that reads statement R.
+    MemInstant {
+        shape: &'n GroupedShape,
+        members: MemMembers,
+        window: (i64, i64),
+    },
+    /// Issue #904 part 6: a range node that reads statement R.
+    MemRange {
+        shape: &'n RangeShape,
+        members: IndexMembers,
+        window: (i64, i64),
+    },
+    /// A range node over a raw side.
+    RawRange {
+        shape: &'n RangeShape,
+        side: PushSide,
+    },
+    /// A range node over a level side, or a join.
+    Sided { form: SidedForm<'n>, sides: Sides },
+}
+
+/// The node [`NodeForm::Sided`] stages, whose statement `render::node`
+/// writes.
+#[derive(Clone, Copy)]
+pub(super) enum SidedForm<'n> {
     /// A range node over a level side, with its `increase` scale.
     LevelRange(&'n RangeShape, Option<f64>),
     /// A join node.
@@ -131,31 +176,110 @@ impl IntoIterator for Sides {
 }
 
 impl<'n> NodePlan<'n> {
+    pub(super) fn listed(
+        node: &PushShape,
+        push: GroupedPush,
+        own: OwnRead,
+        window: (i64, i64),
+    ) -> Self {
+        Self::at(node, NodeForm::Listed { push, own, window })
+    }
+
+    pub(super) fn level_instant(
+        node: &PushShape,
+        push: GroupedPush,
+        read: Box<RoutedRead>,
+    ) -> Self {
+        Self::at(node, NodeForm::LevelInstant { push, read })
+    }
+
+    pub(super) fn mem_instant(
+        node: &PushShape,
+        shape: &'n GroupedShape,
+        members: MemMembers,
+        window: (i64, i64),
+    ) -> Self {
+        let form = NodeForm::MemInstant {
+            shape,
+            members,
+            window,
+        };
+        Self::at(node, form)
+    }
+
+    pub(super) fn mem_range(
+        node: &PushShape,
+        shape: &'n RangeShape,
+        members: IndexMembers,
+        window: (i64, i64),
+    ) -> Self {
+        let form = NodeForm::MemRange {
+            shape,
+            members,
+            window,
+        };
+        Self::at(node, form)
+    }
+
+    pub(super) fn raw_range(node: &PushShape, shape: &'n RangeShape, side: PushSide) -> Self {
+        Self::at(node, NodeForm::RawRange { shape, side })
+    }
+
+    pub(super) fn level_range(
+        node: &PushShape,
+        shape: &'n RangeShape,
+        scale: Option<f64>,
+        side: PushSide,
+    ) -> Self {
+        let form = SidedForm::LevelRange(shape, scale);
+        let sides = Sides::One(side);
+        Self::at(node, NodeForm::Sided { form, sides })
+    }
+
+    /// Its sides lhs first.
+    pub(super) fn join(node: &PushShape, shape: &'n JoinShape, sides: [PushSide; 2]) -> Self {
+        let form = SidedForm::Join(shape);
+        let sides = Sides::Two(sides);
+        Self::at(node, NodeForm::Sided { form, sides })
+    }
+
+    fn at(node: &PushShape, form: NodeForm<'n>) -> Self {
+        NodePlan {
+            self_pos: node.self_pos,
+            form,
+        }
+    }
+}
+
+/// What `range_node` reads a range node's rows by, and the output's delayed
+/// name drop.
+pub(super) fn range_push(shape: &RangeShape) -> (RangePush, bool) {
+    (super::grouped::decide_range(shape), true)
+}
+
+impl<'n> SidedForm<'n> {
     /// The node's evaluation grid.
     pub(super) fn grid(&self) -> Grid {
-        match self.form {
-            NodeForm::RawRange(r) | NodeForm::LevelRange(r, _) => r.grid,
-            NodeForm::Join(j) => j.grid,
+        match self {
+            SidedForm::LevelRange(r, _) => r.grid,
+            SidedForm::Join(j) => j.grid,
         }
     }
 
     /// Each side's range function, range, scale and name, in side order.
     pub(super) fn specs(&self) -> Vec<SideSpec<'n>> {
-        match self.form {
-            NodeForm::RawRange(r) => vec![range_spec(r, None)],
-            NodeForm::LevelRange(r, scale) => vec![range_spec(r, scale)],
-            NodeForm::Join(j) => [&j.lhs, &j.rhs].into_iter().map(join_spec).collect(),
+        match *self {
+            SidedForm::LevelRange(r, scale) => vec![range_spec(r, scale)],
+            SidedForm::Join(j) => j.sides().into_iter().map(join_spec).collect(),
         }
     }
 
     /// What `range_node` reads the rows by, and the output's delayed name
     /// drop.
     pub(super) fn push(&self) -> (RangePush, bool) {
-        match self.form {
-            NodeForm::RawRange(r) | NodeForm::LevelRange(r, _) => {
-                (super::grouped::decide_range(r), true)
-            }
-            NodeForm::Join(j) => (
+        match self {
+            SidedForm::LevelRange(r, _) => range_push(r),
+            SidedForm::Join(j) => (
                 RangePush {
                     op: j.op,
                     func: j.lhs.func,
@@ -244,25 +368,16 @@ pub(super) enum Shape<'s, 'n> {
     },
     /// A concrete name, a level side of a pushed join.
     LevelJoinSide {
-        node: &'n PushShape,
-        shape: &'n JoinShape,
         route: &'n super::rollup::Route,
         series: SelectorSeries<'s>,
     },
-    /// P4a2: a concrete name whose naming is a lookup, under a pushed
-    /// grouped read: statement R, scoped by the name, inside the node's
-    /// statement.
-    LookupPush {
+    /// A concrete name under a pushed grouped instant read, over its list or,
+    /// P4a2, its lookup.
+    RawInstant {
         node: &'n PushShape,
         shape: &'n GroupedShape,
-        ids: String,
         name: &'n str,
-    },
-    /// A concrete name under a pushed grouped instant read.
-    Instant {
-        node: &'n PushShape,
-        push: GroupedPush,
-        series: SelectorSeries<'s>,
+        instant: RawInstant,
     },
     /// A concrete name, the raw side of a pushed range node.
     RawRange {
@@ -271,11 +386,7 @@ pub(super) enum Shape<'s, 'n> {
         series: SelectorSeries<'s>,
     },
     /// A concrete name, a raw side of a pushed join.
-    RawJoinSide {
-        node: &'n PushShape,
-        shape: &'n JoinShape,
-        series: SelectorSeries<'s>,
-    },
+    RawJoinSide { series: SelectorSeries<'s> },
 }
 
 /// The kind of node an index push renders.
@@ -344,8 +455,7 @@ pub(super) fn choose<'s, 'n>(
             // the cache's list, made once: on the raw arm, or on a level arm on
             // a grid that reads its built point (`reads_built_point`, the one
             // owner).
-            let naming = series.naming_ref();
-            let listed_push = match (node, &naming) {
+            let listed_push = match (node, series.naming_ref()) {
                 (Some((_, PushKind::Instant(shape))), NamingRef::Listed(list))
                     if level.is_some() && super::exec::reads_built_point(shape.grid) =>
                 {
@@ -362,13 +472,8 @@ pub(super) fn choose<'s, 'n>(
                     route,
                     series,
                 }),
-                (Some((node, PushKind::Join(shape))), Some(route)) => {
-                    chosen(Shape::LevelJoinSide {
-                        node,
-                        shape,
-                        route,
-                        series,
-                    })
+                (Some((_, PushKind::Join(_))), Some(route)) => {
+                    chosen(Shape::LevelJoinSide { route, series })
                 }
                 // P4b: a listed selector routed to a level, under a grouped
                 // instant read on a grid that reads its built point.
@@ -387,29 +492,18 @@ pub(super) fn choose<'s, 'n>(
                 // Issue #989 step P4a: the members are the naming's list, a
                 // split lookup's list included.
                 // P4a2: a lookup reads its members inside the statement.
-                // The lookup's text is copied here only, as the base copied
-                // it.
-                (Some((node, PushKind::Instant(shape))), None) => {
-                    match raw_instant(shape, naming, name) {
-                        RawInstant::Lookup(ids) => chosen(Shape::LookupPush {
-                            node,
-                            shape,
-                            ids,
-                            name,
-                        }),
-                        RawInstant::Listed(push) => chosen(Shape::Instant { node, push, series }),
-                    }
-                }
+                (Some((node, PushKind::Instant(shape))), None) => chosen(Shape::RawInstant {
+                    node,
+                    shape,
+                    name,
+                    instant: raw_instant(shape, series.into_naming(), name),
+                }),
                 (Some((node, PushKind::Range(shape))), None) => chosen(Shape::RawRange {
                     node,
                     shape,
                     series,
                 }),
-                (Some((node, PushKind::Join(shape))), None) => chosen(Shape::RawJoinSide {
-                    node,
-                    shape,
-                    series,
-                }),
+                (Some((_, PushKind::Join(_))), None) => chosen(Shape::RawJoinSide { series }),
                 (None, None) => chosen(Shape::Plain { series }),
             }
         }
@@ -419,17 +513,20 @@ pub(super) fn choose<'s, 'n>(
 /// A raw grouped instant push's form (issue #989 steps P4a, P4a2 and P9):
 /// a listed naming the listed push over its members, a lookup statement R
 /// by that lookup inside the statement. The one choice and preparation;
-/// stage P's raw arm and P9's raw push call it.
+/// stage P's raw arm and P9's raw push call it, and
+/// `MetricsEngine::raw_instant_node` makes either's plan.
 pub(super) enum RawInstant {
-    Listed(GroupedPush),
+    /// The push, and the naming its selector's own read takes.
+    Listed(GroupedPush, Naming),
     Lookup(String),
 }
 
-pub(super) fn raw_instant(shape: &GroupedShape, naming: NamingRef<'_>, name: &str) -> RawInstant {
+pub(super) fn raw_instant(shape: &GroupedShape, naming: Naming, name: &str) -> RawInstant {
     match naming {
-        // The lookup's text is copied here only, as the base copied it.
-        NamingRef::Lookup(ids) => RawInstant::Lookup(ids.to_string()),
-        NamingRef::Listed(list) => RawInstant::Listed(listed_push(shape, list, name)),
+        Naming::Lookup(ids) => RawInstant::Lookup(ids),
+        Naming::Listed(list) => {
+            RawInstant::Listed(listed_push(shape, &list, name), Naming::Listed(list))
+        }
     }
 }
 
@@ -477,7 +574,6 @@ impl Shape<'_, '_> {
             Shape::Empty => ShapeKind::Empty,
             Shape::IndexRead(_) => ShapeKind::IndexRead,
             Shape::IndexPush { .. } => ShapeKind::IndexPush,
-            Shape::LookupPush { .. } => ShapeKind::LookupPush,
             Shape::FanOut(_) => ShapeKind::FanOut,
             Shape::GroupsInstant { .. } => ShapeKind::GroupsInstant,
             Shape::GroupsRange { .. } => ShapeKind::GroupsRange,
@@ -486,7 +582,10 @@ impl Shape<'_, '_> {
             Shape::LevelInstant { .. } => ShapeKind::LevelInstant,
             Shape::LevelRange { .. } => ShapeKind::LevelRange,
             Shape::LevelJoinSide { .. } => ShapeKind::LevelJoinSide,
-            Shape::Instant { .. } => ShapeKind::Instant,
+            Shape::RawInstant { instant, .. } => match instant {
+                RawInstant::Listed(..) => ShapeKind::Instant,
+                RawInstant::Lookup(_) => ShapeKind::LookupPush,
+            },
             Shape::RawRange { .. } => ShapeKind::RawRange,
             Shape::RawJoinSide { .. } => ShapeKind::RawJoinSide,
         }
@@ -568,7 +667,7 @@ impl super::exec::MetricsEngine {
             let taken = self.take_series(&compiled, &mut series, id, sel, window_of(sel))?;
             let lookup = matches!(
                 &taken,
-                Taken::Concrete { series, .. } if matches!(series.naming_ref(), NamingRef::Lookup(_))
+                Taken::Concrete { series, .. } if matches!(series.naming_ref(), NamingRef::Lookup)
             );
             alloc_meter::watch();
             let Choice { shape } = choose(taken, id, &candidates, &route.arms);
@@ -657,28 +756,15 @@ mod tests {
                 failures.push(format!("`{arm}`: `id_statement(` {n}, want 0"));
             }
         }
-        // Review r1, finding 2: the name drop is the node plan's, read in
-        // both node stagers, never set by them.
-        for stager in ["fn stage_range_push(", "fn stage_pushed_node<"] {
-            match find(exec, 0, |l| {
-                l.starts_with(stager)
-                    || l.strip_prefix("async ")
-                        .is_some_and(|l| l.starts_with(stager))
-            }) {
-                Some(at) => {
-                    let body = block(exec, at);
-                    if count(body, "drop_name: true") != 0
-                        || count(body, "let (push, drop_name) = node.push();") != 1
-                    {
-                        failures.push(format!(
-                            "`{stager}`: `drop_name: true` {}, `let (push, drop_name) = node.push();` {}, want 0 and 1",
-                            count(body, "drop_name: true"),
-                            count(body, "let (push, drop_name) = node.push();")
-                        ));
-                    }
-                }
-                None => failures.push(format!("no `{stager}`")),
-            }
+        // Review r1, finding 2: the name drop of a node with sides is its
+        // form's, read once where it is staged, never set there.
+        let staged = "let (push, drop_name) = self.form.push();";
+        if count(exec, staged) != 1 || count(exec, "drop_name: true") != 0 {
+            failures.push(format!(
+                "exec.rs: `{staged}` {}, `drop_name: true` {}, want 1 and 0",
+                count(exec, staged),
+                count(exec, "drop_name: true")
+            ));
         }
         let series = file("series.rs");
         for token in ["HashSet<SelectorId>", "PushKind::"] {
@@ -786,7 +872,7 @@ mod tests {
                 ));
             }
         }
-        for owner in ["fn stage_mem_push(", "fn level_side("] {
+        for owner in ["fn stage_node<", "fn stage_form<", "fn level_side("] {
             let lines = find(exec, 0, |l| l.contains(owner)).map_or(&[][..], |at| block(exec, at));
             if lines.is_empty() {
                 failures.push(format!("exec.rs: no `{owner}`"));

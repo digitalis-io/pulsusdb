@@ -986,7 +986,7 @@ pub(crate) mod tests {
         "metrics/route.rs: step_ms: l.width,",
     ];
     /// U2-10 (d): the compile path's lines that read a point count on 0fbee739.
-    /// Step 4.2: `render_node` reads the grid from its `NodePlan`. Issue
+    /// Step 4.2: a node's statement reads the grid from its form. Issue
     /// #989 step P4a: statement R's charge rule carries no point count.
     const POINT_LINES: &[&str] = &[
         // P3-cut: the one owner of a node's built-point decision.
