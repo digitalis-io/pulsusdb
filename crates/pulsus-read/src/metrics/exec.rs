@@ -14200,6 +14200,282 @@ mod verdict_tests {
         );
     }
 
+    /// **U9b2-1** (issue #989 step 9b-2): each decision of a fallback is made
+    /// in one place: its text occurs that often in the product, each time in
+    /// one of the functions named.
+    #[test]
+    fn u9b2_1_each_fallback_decision_has_one_place() {
+        let text = include_str!("exec.rs");
+        let product = &text[..text.find("\nmod tests {").expect("the tests")];
+        let routed = include_str!("render/routed.rs");
+        let sample = include_str!("render/sample.rs");
+        let series = include_str!("render/series.rs");
+        let grouped = include_str!("render/grouped.rs");
+        let grouped = &grouped[..grouped.find("\nmod tests {").expect("the tests")];
+        let sent = include_str!("../logql/exec/settings_errors.rs");
+        let sent = &sent[..sent.find("\nmod tests {").expect("the tests")];
+        // The functions `needle` occurs in, in order, its own `fn` aside.
+        let homes = |hay: &str, needle: &str| -> Vec<String> {
+            hay.match_indices(needle)
+                .filter(|(at, _)| !hay[..*at].ends_with("fn "))
+                .map(|(at, _)| {
+                    let head = &hay[..at];
+                    let from = head
+                        .rfind("\n    fn ")
+                        .into_iter()
+                        .chain(head.rfind("\n    async fn "))
+                        .chain(head.rfind("\n    pub fn "))
+                        .chain(head.rfind("\n    pub(super) fn "))
+                        .chain(head.rfind("\nfn "))
+                        .chain(head.rfind("\npub fn "))
+                        .chain(head.rfind("\npub(crate) fn "))
+                        .chain(head.rfind("\npub(super) fn "))
+                        .chain(head.rfind("\n    pub(in crate::metrics) fn "))
+                        .chain(head.rfind("\npub(in crate::metrics) fn "))
+                        .max()
+                        .expect("a function");
+                    let sig = &head[from..];
+                    let name = &sig[sig.find("fn ").expect("fn") + 3..];
+                    name[..name.find(['(', '<']).expect("its name")].to_string()
+                })
+                .collect()
+        };
+        let mut failures = Vec::new();
+        for (hay, needle, want) in [
+            // No fallback holds a written plan.
+            (product, "Fallback::Plan", vec![]),
+            // A routed read, sent now or recorded: where it reads, the form
+            // chosen, its text and its plan, each once.
+            (
+                product,
+                "self.record_routed(",
+                vec!["stage_level_instant", "level_side"],
+            ),
+            (
+                product,
+                "RoutedPlace::of(",
+                vec!["level_side", "routed_inputs"],
+            ),
+            (
+                product,
+                "self.choose_routed(",
+                vec!["rollup_fetch_plan", "record_routed"],
+            ),
+            (
+                product,
+                "self.routed_plan(",
+                vec!["fallback_plan", "rollup_fetch_plan"],
+            ),
+            (
+                product,
+                "self.gated_read(",
+                vec!["choose_routed", "routed_plan"],
+            ),
+            (product, ".choose(", vec!["choose_routed"]),
+            (
+                product,
+                "querytext::fits_len(",
+                vec!["cannot_fit", "fits_text"],
+            ),
+            (
+                product,
+                concat!("render::", "routed_as("),
+                vec!["routed_plan"],
+            ),
+            (product, "RollupFetch::of(", vec!["routed_plan"]),
+            // The series a pushed side and its own read name.
+            (product, "historical_series_subquery(", vec!["id_statement"]),
+            (
+                product,
+                "self.id_statement(",
+                vec!["concrete_raw_side", "level_side", "routed_inputs"],
+            ),
+            (grouped, "ascending(&mut", vec!["listed_side"]),
+            // The name both a side's ID statement and its routed read take;
+            // the labels a member is counted by and written with; the
+            // column of a routed arm with no histogram; its raw window.
+            (product, ".unwrap_or(\"\")", vec!["read_name"]),
+            (product, "member_labels(", vec!["level_side"]),
+            (grouped, "member_labels(", vec!["member_json"]),
+            (routed, "'Array({HIST_TUPLE})'", vec!["routed_statement"]),
+            (routed, "unix_milli <=", vec![]),
+            // What a routed reply says beside its rows, read in the read
+            // phase or later.
+            (
+                product,
+                "take_trace(",
+                vec!["continue_reads", "take_fallbacks"],
+            ),
+            (product, "trace.built", vec!["take_trace"]),
+            // The last step a request can answer: a kept level instant's
+            // point, a kept range's and a routed reply's.
+            (
+                product,
+                "lower_built(",
+                vec!["continue_reads", "continue_reads", "take_trace"],
+            ),
+            (product, "built.map_or(", vec!["lower_built"]),
+            (product, "trace.served_from_level", vec!["take_trace"]),
+            (
+                routed,
+                "{ROUTED_COLUMNS}",
+                vec!["routed_statement", "routed_statement"],
+            ),
+            // The series cap a node's reply and a labelled read's are held to.
+            (product, "within_cap(", vec!["within_cardinality"]),
+            (
+                product,
+                "within_cardinality(got.labels.len() as u64, cap)",
+                vec!["execute_fetch_plan"],
+            ),
+            (
+                product,
+                "within_cardinality(",
+                vec!["execute_fetch_plan", "finish", "range_finish"],
+            ),
+            (
+                routed,
+                "{ROUTED_ORDER}",
+                vec!["routed_statement", "routed_statement"],
+            ),
+            // A capped read's limit, a node's and its fallback's.
+            (series, "saturating_add(1)", vec!["one_past"]),
+            (
+                series,
+                "one_past(",
+                vec![
+                    "info_series_cardinality_probe",
+                    "nameless_resolution_query",
+                    "nameless_series_labels",
+                    "split_lookup_query",
+                ],
+            ),
+            (grouped, "saturating_add(1)", vec![]),
+            (sample, "saturating_add(1)", vec![]),
+            // The node's own statement, and the routed read's.
+            (
+                product,
+                "scope.beside(sel.id)",
+                vec!["stage_level_instant", "gated_read"],
+            ),
+            // One gated text, counted and written.
+            (routed, concat!("RoutedFetch", "::Gated"), vec!["text"]),
+            (routed, "routed_statement(", vec!["text", "routed_again"]),
+            (routed, "sql_text)", vec!["write"]),
+            (routed, "text_len)", vec!["choose"]),
+            // One escaping rule, its text and its length, and one measure.
+            (sent, concat!("'", "?'"), vec!["escaped_pieces"; 2]),
+            (
+                sent,
+                "escaped_pieces(",
+                vec!["escape_query_placeholders", "escaped_len"],
+            ),
+            (product, concat!("escaped_len", "("), vec!["text_len"]),
+            (product, "text_len(", vec!["fits_text"]),
+            (
+                product,
+                "self.fallback_plan(",
+                vec![
+                    "read_selectors",
+                    "read_selectors",
+                    "read_selectors",
+                    "continue_reads",
+                    "stage_level_instant",
+                    "stage_raw_again",
+                    "decline_node",
+                ],
+            ),
+            // The name-less read's statement has one builder.
+            (product, "nameless_series_labels(", vec!["index_read"]),
+            // The 8 MiB refusal is made with the set, at staging.
+            (product, "FittedSet::of(", vec!["of"]),
+            (
+                product,
+                "FanOut::of(",
+                vec!["read_selectors", "fan_out_plan"],
+            ),
+            (sample, "ensure_fingerprint_set_fits(", vec!["of"]),
+            // A kept node's re-reads are made only in the raw round.
+            (
+                product,
+                "again_of(",
+                vec!["continue_reads", "continue_reads"],
+            ),
+            (product, "read.into_again(", vec!["again_of"]),
+            // P3b: a table node reads the recorded form, twice nowhere.
+            (product, "r.first_form", vec!["first_listed"]),
+            (product, ".first_listed(", vec!["table_form"]),
+            (product, "Then::ROUTED", vec!["of"]),
+            // A read's series order, list text and raw window, and which
+            // form keeps its pairs.
+            // A list's order, wherever it is named or stands beside a list.
+            (
+                product,
+                "ascending(&mut",
+                vec!["hist_scope", "rollup_series", "into_naming"],
+            ),
+            (product, "Named::by_list(", vec!["named_list"]),
+            (
+                product,
+                "named_list",
+                vec!["choose_routed", "hist_scope", "named_series"],
+            ),
+            (product, ".copied().unwrap_or(window)", vec!["raw_window"]),
+            // Of a level read's node and its fallback, once; of a raw side
+            // beside a level side, its own.
+            (
+                product,
+                "scope.raw_window(",
+                vec!["stage_pushed_node", "of"],
+            ),
+            (product, "pairs_kept(", vec!["choose_routed"]),
+            // What a recorded naming contributes to a raw push.
+            (product, "recorded_as(", vec!["into_naming", "into_naming"]),
+            // One fan-out statement or two.
+            (
+                sample,
+                "exec::fits_text(",
+                vec!["listed_statements", "multi_statements"],
+            ),
+        ] {
+            let got = homes(hay, needle);
+            if got != want {
+                failures.push(format!("`{needle}`: {got:?}, want {want:?}"));
+            }
+        }
+        // The re-reads are made after the driver has found the query raw.
+        let raw = product.find("\n        if raw {\n").expect("the raw round");
+        if product.matches("\n        if raw {\n").count() != 1
+            || product.match_indices("again_of(").any(|(at, _)| at < raw)
+        {
+            failures.push("a re-read is made before the raw round".to_string());
+        }
+        // Each record's own arm reads its facts there, once.
+        for head in ["\nimpl Record {", "\nimpl Again {"] {
+            let n = product.split_once(head).map_or(0, |(_, rest)| {
+                let own = &rest[..rest.find("\n}\n").expect("its end")];
+                own.matches("recorded_as(").count()
+            });
+            if n != 1 {
+                failures.push(format!("`recorded_as(` {n} times in `{}`", head.trim()));
+            }
+        }
+        assert!(failures.is_empty(), "U9b2-1:\n{}", failures.join("\n"));
+    }
+
+    /// **U9b2-2** (issue #989 step 9b-2): a name-less selector's reply may
+    /// hold as many series as the cap, and one more is refused by name.
+    #[test]
+    fn u9b2_2_a_reply_holds_as_many_series_as_the_cap() {
+        let finish = |n| super::range_finish(Some(n), 3, Default::default());
+        assert!(finish(3).is_ok(), "U9b2-2: at the cap");
+        let refused = finish(4).expect_err("U9b2-2: over the cap").to_string();
+        assert!(
+            refused.contains("OverCardinality { matched: 4, cap: 3 }"),
+            "U9b2-2: {refused}"
+        );
+    }
+
     /// **U9a-3** (sizes, this toolchain, the test profile): the staged push
     /// and its result no larger than step 9a's (base 87e0c4f1: 240 and 376
     /// bytes; the match join each range push carries is 16 of them).

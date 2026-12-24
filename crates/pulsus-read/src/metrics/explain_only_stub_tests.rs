@@ -5935,15 +5935,17 @@ mod split_lookup {
             assert!(failures.is_empty(), "T-P9-10:\n{}", failures.join("\n"));
         }
 
-        /// T-P9-6's pins, `(series of m, explained, peak, allocations)`,
-        /// metered from `BEFORE_AGAIN` to the query's end, the most of four
-        /// runs' peaks and the least of their counts. Base (9a, a4c41ff5): 200
-        /// series 36,586 and 408 (plain and explained); 2 series 23,518 and
-        /// 408.
-        const P9_METER: [(usize, bool, i64, u64); 3] = [
-            (200, false, 34_603, 476),
-            (200, true, 43_884, 487),
-            (2, false, 30_637, 468),
+        /// T-P9-6's pins, `(series of m, explained, peak, raw round's peak,
+        /// allocations)`, metered from the query's start, each the least of
+        /// four runs (a connection's timing can raise one); the raw round
+        /// begins at `BEFORE_AGAIN`. Step 9b-2 moved the meter's start from
+        /// there to the query's: a kept node's series list, no longer held
+        /// before that point, is written after it. The values are step
+        /// 9b-1's.
+        const P9_METER: [(usize, bool, i64, i64, u64); 3] = [
+            (200, false, 156_654, 79_870, 4_205),
+            (200, true, 182_512, 115_073, 4_253),
+            (2, false, 68_208, 36_828, 1_594),
         ];
 
         /// **T-P9-6**: T-P9-1's raw re-read stage holds no more than
@@ -5952,7 +5954,7 @@ mod split_lookup {
         async fn t_p9_6_the_raw_stage_holds_what_it_declares() {
             use super::super::super::promql_recent::tests::alloc_meter;
             let mut failures = Vec::new();
-            for (n, explained, peak_pin, count_pin) in P9_METER {
+            for (n, explained, peak_pin, raw_pin, count_pin) in P9_METER {
                 let a = StubServer::start(p9_1_mode());
                 let b = StubServer::start(Mode::Code(60));
                 let slot = LevelSlot::new();
@@ -5960,12 +5962,20 @@ mod split_lookup {
                 let e = engine_over(&a, cache(&b, 1_000, n).await, metrics_config())
                     .await
                     .with_rollup_levels(Arc::new(slot));
-                super::super::super::exec::BEFORE_AGAIN
-                    .with(|h| *h.borrow_mut() = Some(Arc::new(alloc_meter::watch)));
+                // Each run's raw round is met: a missed one would read 0.
+                let met = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let at = Arc::clone(&met);
+                super::super::super::exec::BEFORE_AGAIN.with(|h| {
+                    *h.borrow_mut() = Some(Arc::new(move || {
+                        at.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        alloc_meter::phase(1);
+                    }))
+                });
                 let expr = pulsus_promql::parse(P9_1_Q).expect("parses");
                 let t = tenant(None);
-                let mut best: Option<(i64, u64)> = None;
+                let mut best: Option<(i64, i64, u64)> = None;
                 for _ in 0..4 {
+                    alloc_meter::watch();
                     if explained {
                         e.query_explained(&t, &expr, &grid())
                             .await
@@ -5974,18 +5984,1436 @@ mod split_lookup {
                         e.query(&t, &expr, &grid()).await.expect("answers");
                     }
                     let count = alloc_meter::count();
+                    let raw = alloc_meter::phase_peaks()[1];
                     let peak = alloc_meter::stop();
-                    best = Some(best.map_or((peak, count), |(p, c)| (p.max(peak), c.min(count))));
+                    best = Some(best.map_or((peak, raw, count), |(p, r, c)| {
+                        (p.min(peak), r.min(raw), c.min(count))
+                    }));
                 }
                 super::super::super::exec::BEFORE_AGAIN.with(|h| *h.borrow_mut() = None);
-                let (peak, count) = best.expect("four runs");
-                if peak > peak_pin || count > count_pin + COUNT_NOISE {
+                assert_eq!(met.load(std::sync::atomic::Ordering::Relaxed), 4, "T-P9-6");
+                let (peak, raw, count) = best.expect("four runs");
+                if peak > peak_pin || raw > raw_pin || count > count_pin + COUNT_NOISE {
                     failures.push(format!(
-                        "{n} series, explained {explained}: peak {peak} ({peak_pin}), allocations {count} ({count_pin})"
+                        "{n} series, explained {explained}: peak {peak} ({peak_pin}), raw round {raw} ({raw_pin}), allocations {count} ({count_pin})"
                     ));
                 }
             }
             assert!(failures.is_empty(), "T-P9-6:\n{}", failures.join("\n"));
+        }
+
+        /// Issue #989 step 9b-2: every statement a fallback's inputs may be
+        /// written into, and what a request that sends it, or never does,
+        /// answers, charges and explains.
+        mod s9b2 {
+            use super::*;
+            use crate::QueryResult;
+
+            const ENDS: [i64; 3] = [ROUTED_END - 1_440_000, ROUTED_END - 720_000, ROUTED_END];
+
+            /// The routed rows of series `ks`: a level row a step end of
+            /// [`ENDS`], its increase `k + 1`; the level built to the last.
+            fn level_rows(ks: std::ops::Range<usize>) -> Reply {
+                level_rows_to(ks, ENDS[2])
+            }
+
+            /// [`level_rows`], the level built to `built`.
+            fn level_rows_to(ks: std::ops::Range<usize>, built: i64) -> Reply {
+                let mut out = Vec::new();
+                let mut row =
+                    |arm: u8, fp: u128, t: i64, v: f64, n: u32, labels: &str, shard: u32| {
+                        out.push(arm);
+                        out.extend_from_slice(&fp.to_le_bytes());
+                        out.extend_from_slice(&t.to_le_bytes());
+                        out.extend_from_slice(&t.to_le_bytes());
+                        for x in [v, v, v, v] {
+                            out.extend_from_slice(&x.to_le_bytes());
+                        }
+                        out.extend_from_slice(&n.to_le_bytes());
+                        out.extend_from_slice(&v.to_le_bytes());
+                        out.push(0);
+                        leb(&mut out, 0);
+                        string(&mut out, labels);
+                        out.extend_from_slice(&shard.to_le_bytes());
+                    };
+                row(0, 0, built, 0., 0, "", 1);
+                for k in ks.clone() {
+                    for t in ENDS {
+                        row(0, FP + 60_000 + k as u128, t, k as f64 + 1., 12, "", 0);
+                    }
+                }
+                for k in ks {
+                    let text = label_text(&[("i", &k.to_string()), ("job", "x")]);
+                    row(2, FP + 60_000 + k as u128, 0, 0., 0, &text, 0);
+                }
+                Reply::Rows(routed_header(), out)
+            }
+
+            /// Paired float rows of series `ks`: 20 samples a minute apart
+            /// up to `end`, rising by `k + 1`.
+            fn float_rows(
+                header: Vec<(&'static str, &'static str)>,
+                ks: std::ops::Range<usize>,
+                end: i64,
+            ) -> Reply {
+                let mut out = Vec::new();
+                for k in ks {
+                    for j in 0..20i64 {
+                        out.push(3);
+                        out.extend_from_slice(&(FP + 60_000 + k as u128).to_le_bytes());
+                        out.extend_from_slice(&(end - (19 - j) * 60_000).to_le_bytes());
+                        out.extend_from_slice(&((j as f64) * (k as f64 + 1.)).to_le_bytes());
+                        leb(&mut out, 0);
+                    }
+                }
+                Reply::Rows(header, out)
+            }
+
+            /// [`float_rows`] in a fan-out's own float statement's columns.
+            fn multi_rows(ks: std::ops::Range<usize>, end: i64) -> Reply {
+                let mut out = Vec::new();
+                for k in ks {
+                    for j in 0..20i64 {
+                        out.extend_from_slice(&(FP + 60_000 + k as u128).to_le_bytes());
+                        out.extend_from_slice(&(end - (19 - j) * 60_000).to_le_bytes());
+                        out.extend_from_slice(&((j as f64) * (k as f64 + 1.)).to_le_bytes());
+                    }
+                }
+                Reply::Rows(
+                    vec![
+                        ("fingerprint", "UInt128"),
+                        ("unix_milli", "Int64"),
+                        ("value", "Float64"),
+                    ],
+                    out,
+                )
+            }
+
+            fn hist_header() -> Vec<(&'static str, &'static str)> {
+                vec![
+                    ("fingerprint", "UInt128"),
+                    ("unix_milli", "Int64"),
+                    ("schema", "Int8"),
+                    ("zero_threshold", "Float64"),
+                    ("zero_count", "UInt64"),
+                    ("count", "UInt64"),
+                    ("sum", "Float64"),
+                    ("pos_span_offsets", "Array(Int32)"),
+                    ("pos_span_lengths", "Array(UInt32)"),
+                    ("pos_bucket_deltas", "Array(Int64)"),
+                    ("neg_span_offsets", "Array(Int32)"),
+                    ("neg_span_lengths", "Array(UInt32)"),
+                    ("neg_bucket_deltas", "Array(Int64)"),
+                    ("custom_values", "Array(Float64)"),
+                    ("counter_reset_hint", "UInt8"),
+                ]
+            }
+
+            /// A pushed range node's rows: value 7 at grid index 3, and the
+            /// level built to the grid's end.
+            fn kept_row() -> Reply {
+                let mut out = sentinel("", "built", ROUTED_END as f64);
+                leb(&mut out, 0);
+                out.extend_from_slice(&3u32.to_le_bytes());
+                out.push(0);
+                out.extend_from_slice(&7f64.to_le_bytes());
+                Reply::Rows(range_header(), out)
+            }
+
+            /// A name-less range node's rows: its series count, then F6's
+            /// sentinel.
+            fn nameless_histograms() -> Reply {
+                let mut out = sentinel("", "series", 1.);
+                out.extend(sentinel("", "", 1.));
+                Reply::Rows(range_header(), out)
+            }
+
+            /// A level instant node's rows: the level built to the grid's
+            /// end, and group 0 at 7 over grid indexes 2 to 5.
+            fn level_run() -> Reply {
+                let mut out = Vec::new();
+                for (arm, lo, hi, agg) in [(0u8, 0u32, 0u32, ROUTED_END as f64), (5, 2, 5, 7.)] {
+                    out.push(arm);
+                    out.extend_from_slice(&0u32.to_le_bytes());
+                    out.extend_from_slice(&lo.to_le_bytes());
+                    out.extend_from_slice(&hi.to_le_bytes());
+                    out.extend_from_slice(&agg.to_le_bytes());
+                    out.push(1);
+                    out.extend_from_slice(&0i64.to_le_bytes());
+                }
+                Reply::Rows(level_runs_header(), out)
+            }
+
+            /// The same instant's answer, pushed again raw.
+            fn raw_run() -> Reply {
+                let mut out = Vec::new();
+                for x in [0u32, 2, 5] {
+                    out.extend_from_slice(&x.to_le_bytes());
+                }
+                out.extend_from_slice(&8f64.to_le_bytes());
+                out.push(1);
+                Reply::Rows(level_runs_header()[1..6].to_vec(), out)
+            }
+
+            /// A name-less read's rows: series `ks` as [`float_rows`], and
+            /// each one's labels beside its name.
+            fn nameless_rows(ks: std::ops::Range<usize>, end: i64) -> Reply {
+                let Reply::Rows(header, mut out) = float_rows(labelled_header(), ks.clone(), end)
+                else {
+                    unreachable!("rows")
+                };
+                for k in ks {
+                    out.push(2);
+                    out.extend_from_slice(&(FP + 60_000 + k as u128).to_le_bytes());
+                    out.extend_from_slice(&0i64.to_le_bytes());
+                    out.extend_from_slice(&0f64.to_le_bytes());
+                    leb(&mut out, 1);
+                    out.push(0);
+                    out.extend_from_slice(&0f64.to_le_bytes());
+                    out.extend_from_slice(&0u64.to_le_bytes());
+                    out.extend_from_slice(&0u64.to_le_bytes());
+                    out.extend_from_slice(&0f64.to_le_bytes());
+                    for _ in 0..7 {
+                        leb(&mut out, 0);
+                    }
+                    out.push(0);
+                    let labels = label_text(&[("i", &k.to_string()), ("job", "x")]);
+                    string(&mut out, &format!("{labels}\nm"));
+                }
+                Reply::Rows(header, out)
+            }
+
+            const ROUTED: &str = "WITH ifNull((SELECT count()";
+            const PAIRED: &str = "(SELECT toUInt8(3) AS arm";
+            const ROUTED_READ: &str = "max, sum, count, inc, flags, h, labels, shard FROM (";
+            const LEVEL: &str = "FROM metric_samples_720s";
+
+            fn grid_past(past: i64) -> MetricQueryParams {
+                let p = grid();
+                MetricQueryParams {
+                    start_ms: p.start_ms + past,
+                    end_ms: p.end_ms + past,
+                    ..p
+                }
+            }
+
+            #[derive(Clone)]
+            struct Case {
+                name: &'static str,
+                q: &'static str,
+                /// Series of `m` and of `n`.
+                n: usize,
+                /// The label cache's series cap: 1 sends every lookup.
+                cache: u64,
+                routes: Vec<(&'static str, Reply)>,
+                /// The levels offered; the grid is [`grid`] either way.
+                levels: bool,
+                /// The statement cap, when not the default.
+                cap: Option<u64>,
+                /// How far past [`grid`]'s, whose ends are the level's
+                /// bucket ends, the request's start and end are: off them, a
+                /// read's raw window and its level window differ.
+                past: i64,
+                /// How many statements each round sends, the last round's
+                /// left out: a round starts when the one before has
+                /// answered.
+                rounds: &'static [usize],
+                /// The level instant's continuations declare the histogram
+                /// decline (`LEVEL_INSTANT_SET`), which its table does not.
+                declines: bool,
+            }
+
+            fn case(
+                name: &'static str,
+                q: &'static str,
+                routes: Vec<(&'static str, Reply)>,
+            ) -> Case {
+                Case {
+                    name,
+                    q,
+                    n: 2,
+                    cache: 1_000,
+                    routes,
+                    levels: true,
+                    cap: None,
+                    past: 0,
+                    rounds: match name {
+                        "looked up, range F6" => &[1, 1],
+                        "looked up and kept, the query raw"
+                        | "level instant looked up, the query raw" => &[1, 2],
+                        "join too large" => &[2],
+                        n if n.ends_with("the query raw") || q.contains(" or ") => &[2],
+                        _ => &[1],
+                    },
+                    declines: false,
+                }
+            }
+
+            fn cases() -> Vec<Case> {
+                let e = ROUTED_END;
+                let f6 = || node_histograms(1.);
+                let m = || level_rows(0..2);
+                // Both sides' rows: a read keeps the series it named.
+                let joined = || level_rows(0..1);
+                let n = || float_rows(paired_header(), 200..201, e);
+                // Both sides' rows in one read's order.
+                let both = || {
+                    let (Reply::Rows(h, mut rows), Reply::Rows(_, n)) =
+                        (float_rows(paired_header(), 0..1, e), n())
+                    else {
+                        unreachable!("rows")
+                    };
+                    rows.extend(n);
+                    Reply::Rows(h, rows)
+                };
+                let looked = || {
+                    vec![
+                        ("SELECT fingerprint, any(name)", lookup_rows(0..2, 0)),
+                        (ROUTED, m()),
+                        (" AS grid_start", f6()),
+                    ]
+                };
+                vec![
+                    case(
+                        "range kept",
+                        "sum(rate(m[12m]))",
+                        vec![(" AS grid_start", kept_row())],
+                    ),
+                    case(
+                        "mixed join kept",
+                        "sum(rate(m[12m]) / on(job) irate(n[12m]))",
+                        vec![(" AS grid_start", kept_row())],
+                    ),
+                    case(
+                        "no name kept",
+                        r#"sum(rate({job="x"}[5m]))"#,
+                        vec![(" AS grid_start", kept_by_name_less())],
+                    ),
+                    case(
+                        "names by regex kept",
+                        r#"sum(rate({__name__=~"m|n"}[5m]))"#,
+                        vec![(" AS grid_start", kept_row())],
+                    ),
+                    case(
+                        "range F6",
+                        "sum(rate(m[12m]))",
+                        vec![(ROUTED, m()), (" AS grid_start", f6())],
+                    ),
+                    case(
+                        "range F6 beside a routed read",
+                        "sum(rate(m[12m])) or max_over_time(n[12m])",
+                        vec![
+                            (
+                                "max, sum, count, inc, flags, h, labels, shard FROM (",
+                                level_rows(0..2),
+                            ),
+                            (" AS grid_start", f6()),
+                        ],
+                    ),
+                    Case {
+                        n: 1,
+                        ..case(
+                            "mixed join F6",
+                            "sum(rate(m[12m]) / on(job) irate(n[12m]))",
+                            vec![(ROUTED, joined()), (" AS grid_start", f6()), (PAIRED, n())],
+                        )
+                    },
+                    Case {
+                        n: 1,
+                        ..case(
+                            "level join F6",
+                            "sum(rate(m[12m]) / on(job) rate(n[12m]))",
+                            vec![
+                                (" AS grid_start", f6()),
+                                ("AND fingerprint IN ('9060201')", level_rows(200..201)),
+                                (ROUTED, joined()),
+                            ],
+                        )
+                    },
+                    Case {
+                        n: 1,
+                        ..case(
+                            "level join, a match in doubt",
+                            "sum(rate(m[12m]) / on(job) rate(n[12m]))",
+                            vec![
+                                (
+                                    "AS e1",
+                                    Reply::Empty(vec![
+                                        ("e1", "UInt8"),
+                                        ("sig", "Array(Tuple(String, String))"),
+                                        ("sample", "Array(Tuple(String, String))"),
+                                        ("duplicate", "Array(Tuple(String, String))"),
+                                    ]),
+                                ),
+                                (
+                                    " AS grid_start",
+                                    Reply::Rows(range_header(), sentinel("", "match", f64::NAN)),
+                                ),
+                                ("AND fingerprint IN ('9060201')", level_rows(200..201)),
+                                (ROUTED, joined()),
+                            ],
+                        )
+                    },
+                    Case {
+                        levels: false,
+                        ..case(
+                            "no name F6",
+                            r#"sum(rate({job="x"}[5m]))"#,
+                            vec![
+                                (" AS grid_start", nameless_histograms()),
+                                ("SELECT", nameless_rows(0..2, e)),
+                            ],
+                        )
+                    },
+                    Case {
+                        levels: false,
+                        ..case(
+                            "names by regex F6",
+                            r#"sum(rate({__name__=~"m|n"}[5m]))"#,
+                            vec![
+                                (" AS grid_start", f6()),
+                                (PAIRED, float_rows(paired_header(), 0..2, e)),
+                                ("FROM metric_hist_samples", Reply::Empty(hist_header())),
+                                ("SELECT fingerprint, unix_milli, value", multi_rows(0..2, e)),
+                            ],
+                        )
+                    },
+                    Case {
+                        cache: 1,
+                        ..case("looked up, range F6", "sum(rate(m[12m]))", looked())
+                    },
+                    case(
+                        "kept, the query raw",
+                        "sum(rate(m[12m])) or max_over_time(h[12m])",
+                        vec![
+                            (ROUTED, rr_hist_reply(1)),
+                            ("SELECT arm", Reply::Empty(routed_header())),
+                            (LEVEL, kept_row()),
+                            (" AS grid_start", kept_row()),
+                        ],
+                    ),
+                    Case {
+                        n: 1,
+                        ..case(
+                            "mixed join kept, the query raw",
+                            "sum(rate(m[12m]) / on(job) irate(n[12m])) or max_over_time(h[12m])",
+                            vec![
+                                (ROUTED, rr_hist_reply(1)),
+                                ("SELECT arm", Reply::Empty(routed_header())),
+                                (LEVEL, kept_row()),
+                                (" AS grid_start", kept_row()),
+                            ],
+                        )
+                    },
+                    Case {
+                        cache: 1,
+                        ..case(
+                            "looked up and kept, the query raw",
+                            "sum(rate(m[12m])) or max_over_time(h[12m])",
+                            vec![
+                                ("SELECT fingerprint, any(name)", lookup_rows(0..2, 0)),
+                                (ROUTED, rr_hist_reply(1)),
+                                ("SELECT arm", Reply::Empty(routed_header())),
+                                (LEVEL, kept_row()),
+                                (" AS grid_start", kept_row()),
+                            ],
+                        )
+                    },
+                    Case {
+                        past: 80_000,
+                        ..case(
+                            "range F6, off the level's buckets",
+                            "sum(rate(m[12m])) or max_over_time(n[12m])",
+                            vec![(ROUTED, m()), (" AS grid_start", f6())],
+                        )
+                    },
+                    Case {
+                        past: 80_000,
+                        ..case(
+                            "kept off the level's buckets, the query raw",
+                            "sum(rate(m[12m])) or max_over_time(h[12m])",
+                            vec![
+                                (ROUTED, rr_hist_reply(1)),
+                                ("SELECT arm", Reply::Empty(routed_header())),
+                                (LEVEL, kept_row()),
+                                (" AS grid_start", kept_row()),
+                            ],
+                        )
+                    },
+                    Case {
+                        past: 80_000,
+                        ..case(
+                            "level instant kept off the level's buckets, the query raw",
+                            "max by (job) (m) or max_over_time(h[12m])",
+                            vec![
+                                (ROUTED, rr_hist_reply(1)),
+                                (LEVEL, level_run()),
+                                ("SELECT arm", Reply::Empty(routed_header())),
+                                (" AS grid_start", raw_run()),
+                            ],
+                        )
+                    },
+                    case(
+                        "level instant kept",
+                        "max by (job) (m)",
+                        vec![(LEVEL, level_run())],
+                    ),
+                    case(
+                        "level instant kept, the query raw",
+                        "max by (job) (m) or max_over_time(h[12m])",
+                        vec![
+                            (ROUTED, rr_hist_reply(1)),
+                            (LEVEL, level_run()),
+                            ("SELECT arm", Reply::Empty(routed_header())),
+                            (" AS grid_start", raw_run()),
+                        ],
+                    ),
+                    Case {
+                        cache: 1,
+                        ..case(
+                            "level instant looked up, the query raw",
+                            "max by (job) (m) or max_over_time(h[12m])",
+                            vec![
+                                ("SELECT fingerprint, any(name)", lookup_rows(0..2, 0)),
+                                (ROUTED, rr_hist_reply(1)),
+                                (LEVEL, level_run()),
+                                ("SELECT arm", Reply::Empty(routed_header())),
+                                (" AS grid_start", raw_run()),
+                            ],
+                        )
+                    },
+                    // Its read's list form passes the cap, its node does not:
+                    // the record names the lookup.
+                    Case {
+                        n: 200,
+                        cap: Some(9_000),
+                        ..case(
+                            "level instant kept, its lookup recorded, the query raw",
+                            "max by (job) (m) or max_over_time(h[12m])",
+                            vec![
+                                (ROUTED, rr_hist_reply(1)),
+                                (LEVEL, level_run()),
+                                ("SELECT arm", Reply::Empty(routed_header())),
+                                (" AS grid_start", no_groups_row()),
+                            ],
+                        )
+                    },
+                    Case {
+                        declines: true,
+                        rounds: &[1, 1],
+                        ..case(
+                            "level instant F6, its set declaring the decline",
+                            "max by (job) (m)",
+                            vec![
+                                (ROUTED, m()),
+                                (LEVEL, level_hist_n(1)),
+                                ("SELECT arm", Reply::Empty(routed_header())),
+                            ],
+                        )
+                    },
+                    case(
+                        "no series",
+                        r#"sum(rate(m{i="none"}[12m]))"#,
+                        vec![(ROUTED, level_rows(0..0))],
+                    ),
+                    Case {
+                        cap: Some(1),
+                        ..case(
+                            "range too large",
+                            "sum(rate(m[12m]))",
+                            vec![(ROUTED, m()), (" AS grid_start", f6())],
+                        )
+                    },
+                    Case {
+                        n: 1,
+                        cap: Some(1),
+                        ..case(
+                            "join too large",
+                            "sum(rate(m[12m]) / on(job) irate(n[12m]))",
+                            vec![(ROUTED, joined()), (" AS grid_start", f6()), (PAIRED, n())],
+                        )
+                    },
+                    Case {
+                        n: 1,
+                        levels: false,
+                        cap: Some(4_000),
+                        ..case(
+                            "raw join too large, its sides' reads merged",
+                            "sum(rate(m[5m]) / on(job) rate(n[5m]))",
+                            vec![("WITH CAST([", both())],
+                        )
+                    },
+                    Case {
+                        cap: Some(1),
+                        ..case(
+                            "level instant too large",
+                            "max by (job) (m)",
+                            vec![(ROUTED, m())],
+                        )
+                    },
+                ]
+            }
+
+            fn digest(text: &str) -> String {
+                use sha2::Digest;
+                sha2::Sha256::digest(text.as_bytes())
+                    .iter()
+                    .take(8)
+                    .map(|b| format!("{b:02x}"))
+                    .collect()
+            }
+
+            /// `text`, or past 400 bytes its length and digest.
+            fn short(text: String) -> String {
+                if text.len() <= 400 {
+                    return text;
+                }
+                format!("{} bytes #{}", text.len(), digest(&text))
+            }
+
+            /// An answer whole: series in order, each value by its bits, and
+            /// the annotations.
+            fn answer(got: &QueryResult, notes: &pulsus_promql::Annotations) -> String {
+                let points = match got {
+                    QueryResult::Matrix(v) => v
+                        .iter()
+                        .map(|s| {
+                            let bits: Vec<(i64, u64)> =
+                                s.points.iter().map(|p| (p.0, p.1.to_bits())).collect();
+                            format!("{:?} {bits:x?}", s.labels)
+                        })
+                        .collect::<Vec<_>>(),
+                    other => vec![format!("{other:?}")],
+                };
+                short(format!("{points:?} {notes:?}"))
+            }
+
+            /// One statement as a line: its escaped length and the digest of
+            /// its text and its settings, sorted, all but `query_id`.
+            fn line(sql: &str, params: impl Iterator<Item = (String, String)>) -> String {
+                let mut settings: Vec<String> = params
+                    .filter(|(k, _)| k != "query_id" && k != "query")
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect();
+                settings.sort();
+                let head: String = sql.chars().take(28).collect();
+                format!(
+                    "{} {} {:?}",
+                    sql.replace('?', "??").len(),
+                    digest(&format!("{sql}\n{}", settings.join("&"))),
+                    head
+                )
+            }
+
+            /// An explain whole, a statement in it as its digest.
+            fn explained(x: &crate::logql::PlanExplain) -> Vec<String> {
+                let mut out: Vec<String> = x
+                    .stages
+                    .iter()
+                    .map(|s| {
+                        let sql = ["SELECT", "WITH", "("].iter().any(|p| s.sql.starts_with(p));
+                        let text = if sql { digest(&s.sql) } else { s.sql.clone() };
+                        format!("  stage {} [{text}] {:?}", s.name, s.note)
+                    })
+                    .collect();
+                out.push(format!(
+                    "  {} {:?} rollup {} started {} plans {}",
+                    x.result_type,
+                    x.routing,
+                    x.rollup,
+                    x.fetch_started,
+                    digest(&format!("{:?} {:?}", x.plan, x.plans))
+                ));
+                out.extend(x.undetermined.iter().map(|u| format!("  undetermined {u}")));
+                out
+            }
+
+            async fn engine_for(
+                a: &StubServer,
+                b: &StubServer,
+                c: &Case,
+                max_samples: Option<u64>,
+            ) -> MetricsEngine {
+                let mut config = metrics_config();
+                if let Some(n) = max_samples {
+                    config.max_samples = n;
+                }
+                let mut e = engine_over(a, cache(b, c.cache, c.n).await, config).await;
+                if let Some(cap) = c.cap {
+                    e = e.with_statement_cap(cap);
+                }
+                if c.levels {
+                    let slot = LevelSlot::new();
+                    slot.set(levels());
+                    e = e.with_rollup_levels(Arc::new(slot));
+                }
+                e
+            }
+
+            /// The statements that reached `a` since `from`, as [`line`]s in
+            /// the order they arrived, but sorted within each round: a
+            /// round's reads are sent together.
+            fn sent(a: &StubServer, from: usize, rounds: &[usize]) -> Vec<String> {
+                let mut out: Vec<String> = a.recorded()[from..]
+                    .iter()
+                    .map(|r| {
+                        let mut params = r.url_pairs();
+                        // A body with tables: its bytes, which `text` holds
+                        // lossily.
+                        if r.body.contains('\u{fffd}') {
+                            let bytes: String = r.raw.iter().map(|b| format!("{b:02x}")).collect();
+                            params.push(("body".to_string(), digest(&bytes)));
+                        }
+                        line(&r.text(), params.into_iter())
+                    })
+                    .collect();
+                let mut rest = out.as_mut_slice();
+                for n in rounds {
+                    let (round, after) = rest.split_at_mut((*n).min(rest.len()));
+                    round.sort();
+                    rest = after;
+                }
+                rest.sort();
+                out
+            }
+
+            fn stub(c: &Case) -> StubServer {
+                StubServer::start(Mode::Needles {
+                    routes: c.routes.clone(),
+                    otherwise: Reply::Code(60),
+                })
+            }
+
+            /// One case in one tenant: plain, explained and explain-only,
+            /// then plain and explained at a budget one below the charge.
+            async fn record(c: &Case, org: Option<&'static str>) -> String {
+                use super::super::super::super::render::{Continuation, Then};
+                let set = c
+                    .declines
+                    .then(|| Then::of(&[Continuation::Histograms, Continuation::Reread]));
+                super::super::super::super::exec::LEVEL_INSTANT_SET.with(|s| s.set(set));
+                let (a, b) = (stub(c), StubServer::start(Mode::Code(60)));
+                let t = tenant(org);
+                let expr = pulsus_promql::parse(c.q).expect("parses");
+                let p = grid_past(c.past);
+                let mut out = vec![format!("=== {} | {org:?} | {}", c.name, c.q)];
+                let e = engine_for(&a, &b, c, None).await;
+                // Every request that arrives counts, to the database and to
+                // the label cache's, `SELECT 1` included.
+                let arrived = |from: (usize, usize)| (a.arrived() - from.0, b.arrived() - from.1);
+                let start = (a.arrived(), b.arrived());
+                let from = a.recorded().len();
+                let charge = match e.query_with_facts(&t, &expr, &p).await {
+                    Ok((got, notes, facts)) => {
+                        out.push(format!("plain {}", answer(&got, &notes)));
+                        out.push(format!("charge {}", facts.charged_samples));
+                        Some(facts.charged_samples)
+                    }
+                    Err(err) => {
+                        out.push(format!("plain {err:?}"));
+                        None
+                    }
+                };
+                out.push(format!("  requests {:?}", arrived(start)));
+                let plain = sent(&a, from, c.rounds);
+                out.extend(plain.iter().map(|l| format!("  sent {l}")));
+                let from = a.recorded().len();
+                let start = (a.arrived(), b.arrived());
+                match e.query_explained(&t, &expr, &p).await {
+                    Ok((got, notes, x)) => {
+                        out.push(format!("explained {}", answer(&got, &notes)));
+                        out.extend(explained(&x));
+                    }
+                    Err(err) => out.push(format!("explained {err:?}")),
+                }
+                out.push(format!("  requests {:?}", arrived(start)));
+                let again = sent(&a, from, c.rounds);
+                out.push(format!("  sent as plain: {}", again == plain));
+                // At the charge, and one below it: plain; explained.
+                for budget in charge.into_iter().flat_map(|n| [Some(n), n.checked_sub(1)]) {
+                    let Some(budget) = budget else { continue };
+                    let e = engine_for(&a, &b, c, Some(budget)).await;
+                    let got = e.query(&t, &expr, &p).await.map(|_| ());
+                    let x = e.query_explained(&t, &expr, &p).await.map(|_| ());
+                    out.push(format!("budget {budget}: {got:?}; {x:?}"));
+                }
+                let e = engine_for(&a, &b, c, None).await.explain_only();
+                let from = (a.arrived(), b.arrived());
+                match e.query_explain_only(&t, &expr, &p, None, false).await {
+                    Ok(got) => {
+                        out.push("explain-only".to_string());
+                        // In the order it lists them.
+                        out.extend(got.statements.iter().map(|w| {
+                            let l = line(&w.sql, w.params.iter().cloned());
+                            format!("  listed {l}")
+                        }));
+                        out.extend(explained(&got.explain));
+                    }
+                    Err(err) => out.push(format!("explain-only {err:?}")),
+                }
+                out.push(format!("  requests {:?}", arrived(from)));
+                super::super::super::super::exec::LEVEL_INSTANT_SET.with(|s| s.set(None));
+                out.push(String::new());
+                out.join("\n")
+            }
+
+            /// `got` against the committed file `want`: the first line that
+            /// differs, or, regenerating, the file written.
+            fn compare(name: &str, got: &str, want: &str) {
+                if let Ok(dir) = std::env::var("PULSUS_WRITE_9B2") {
+                    std::fs::write(std::path::Path::new(&dir).join(name), got).expect("write");
+                    return;
+                }
+                let differ: Vec<String> = got
+                    .lines()
+                    .zip(want.lines())
+                    .enumerate()
+                    .filter(|(_, (g, w))| g != w)
+                    .take(6)
+                    .map(|(i, (g, w))| format!("line {}:\n got {g}\nwant {w}", i + 1))
+                    .collect();
+                assert!(got == want, "{name}: {}", differ.join("\n"));
+            }
+
+            /// **T9b2-1**: each case of [`cases`] in both tenants, whole, as
+            /// recorded on step 9b-1: what is sent, by length, text and
+            /// settings; the answer, its order and bits; the charge; the
+            /// refusal one sample below it; the explain; and what
+            /// explain-only lists.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn t9b2_1_every_fallback_is_what_the_base_sends() {
+                let mut got = String::new();
+                for c in cases() {
+                    for org in [None, Some("t2")] {
+                        got.push_str(&record(&c, org).await);
+                        got.push('\n');
+                    }
+                }
+                compare(
+                    "p9b2_sent.txt",
+                    &got,
+                    include_str!("../../tests/golden/promql_compiler/p9b2_sent.txt"),
+                );
+            }
+
+            /// A name-less range node's rows with no histogram: 7 at one step.
+            fn kept_by_name_less() -> Reply {
+                let mut out = sentinel("", "series", 1.);
+                leb(&mut out, 0);
+                out.extend_from_slice(&3u32.to_le_bytes());
+                out.push(0);
+                out.extend_from_slice(&7f64.to_le_bytes());
+                Reply::Rows(range_header(), out)
+            }
+
+            /// What `c` sends at each statement cap from 1 to `top`, one
+            /// entry a cap at which it changes.
+            async fn forms_of(c: Case, org: Option<&'static str>, top: u64) -> String {
+                const STEP: u64 = 61;
+                let b = StubServer::start(Mode::Code(60));
+                let expr = pulsus_promql::parse(c.q).expect("parses");
+                let labels = cache(&b, c.cache, c.n).await;
+                let t = tenant(org);
+                let at = async |cap: u64| -> String {
+                    let a = stub(&c);
+                    let mut e = engine_over(&a, Arc::clone(&labels), metrics_config())
+                        .await
+                        .with_statement_cap(cap);
+                    if c.levels {
+                        let slot = LevelSlot::new();
+                        slot.set(levels());
+                        e = e.with_rollup_levels(Arc::new(slot));
+                    }
+                    let got = match e.query_with_facts(&t, &expr, &grid()).await {
+                        Ok((_, _, facts)) => format!("answers, charge {}", facts.charged_samples),
+                        Err(err) => format!("{err:?}"),
+                    };
+                    format!("{got}\n    {}", sent(&a, 0, &[]).join("\n    "))
+                };
+                // The other two modes at a cap: explained, its answer,
+                // whether it sent what plain does, settings included, and
+                // its explain whole; explain-only, that it sent nothing,
+                // what it lists, in its order, and its explain whole; and
+                // whether plain's first round is what it lists.
+                let modes_at = async |cap: u64| -> String {
+                    let a = stub(&c);
+                    let c = Case {
+                        cap: Some(cap),
+                        ..c.clone()
+                    };
+                    let e = engine_for(&a, &b, &c, None).await.explain_only();
+                    let before = (a.arrived(), b.arrived());
+                    let only = e
+                        .query_explain_only(&t, &expr, &grid(), None, false)
+                        .await
+                        .unwrap_or_else(|err| panic!("{}: {err:?}", c.name));
+                    let after = (a.arrived() - before.0, b.arrived() - before.1);
+                    let listed: Vec<String> = only
+                        .statements
+                        .iter()
+                        .map(|w| line(&w.sql, w.params.iter().cloned()))
+                        .collect();
+                    let e = engine_for(&a, &b, &c, None).await;
+                    let start = (a.arrived(), b.arrived());
+                    let (plain_answer, charge) = match e.query_with_facts(&t, &expr, &grid()).await
+                    {
+                        Ok((got, notes, facts)) => (answer(&got, &notes), facts.charged_samples),
+                        Err(err) => (format!("{err:?}"), 0),
+                    };
+                    let rounds = [listed.len()];
+                    let plain = sent(&a, 0, &rounds);
+                    let middle = (a.arrived(), b.arrived());
+                    let from = a.recorded().len();
+                    let mut out = match e.query_explained(&t, &expr, &grid()).await {
+                        Ok((got, notes, x)) => {
+                            let mut out = vec![format!("explained {}", answer(&got, &notes))];
+                            out.extend(explained(&x));
+                            out
+                        }
+                        Err(err) => vec![format!("explained {err:?}")],
+                    };
+                    let end = (a.arrived(), b.arrived());
+                    out.push(format!(
+                        "  requests, plain and explained: {:?} {:?}",
+                        (middle.0 - start.0, middle.1 - start.1),
+                        (end.0 - middle.0, end.1 - middle.1)
+                    ));
+                    out.push(format!(
+                        "  plain answers the same: {}",
+                        out[0].strip_prefix("explained ") == Some(plain_answer.as_str())
+                    ));
+                    out.push(format!(
+                        "  sent as plain: {}",
+                        sent(&a, from, &rounds) == plain
+                    ));
+                    // By digest, a table node's of its whole body: the
+                    // first round, then what follows it.
+                    let digests: Vec<&str> = plain
+                        .iter()
+                        .map(|l| l.split(' ').nth(1).expect("a digest"))
+                        .collect();
+                    let (first_round, after_it) = digests.split_at(listed.len().min(digests.len()));
+                    out.push(format!(
+                        "  plain's rounds: {} | {}",
+                        first_round.join(" "),
+                        after_it.join(" ")
+                    ));
+                    let mut first = listed.clone();
+                    first.sort();
+                    out.push(format!(
+                        "  plain's first round is the listing: {}",
+                        plain.starts_with(&first)
+                    ));
+                    // At the charge, and one below it: plain; explained.
+                    for budget in [charge, charge.saturating_sub(1)] {
+                        let e = engine_for(&a, &b, &c, Some(budget)).await;
+                        let got = e.query(&t, &expr, &grid()).await.map(|_| ());
+                        let x = e.query_explained(&t, &expr, &grid()).await.map(|_| ());
+                        out.push(format!("  budget {budget}: {got:?}; {x:?}"));
+                    }
+                    out.push(format!("explain-only requests {after:?}"));
+                    out.extend(listed.iter().map(|l| format!("  listed {l}")));
+                    out.extend(explained(&only.explain));
+                    out.join("\n  ")
+                };
+                let mut got = format!("=== {} | {org:?} | {}\n", c.name, c.q);
+                let mut low = 1;
+                let mut now = at(low).await;
+                let mut modes = modes_at(low).await;
+                got.push_str(&format!("  from {low}: {now}\n  {modes}\n"));
+                while low < top {
+                    let high = low + STEP;
+                    if at(high).await == now {
+                        low = high;
+                        continue;
+                    }
+                    let (mut lo, mut hi) = (low, high);
+                    while hi - lo > 1 {
+                        let mid = lo + (hi - lo) / 2;
+                        if at(mid).await == now {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    // The modes at the last cap of the outcome that ends.
+                    got.push_str(&format!(
+                        "  to {}: the modes as at its first: {}\n",
+                        hi - 1,
+                        modes_at(hi - 1).await == modes
+                    ));
+                    now = at(hi).await;
+                    modes = modes_at(hi).await;
+                    got.push_str(&format!("  from {hi}: {now}\n  {modes}\n"));
+                    low = hi;
+                }
+                // Nothing changes past `top`: the last outcome is what a
+                // request under no cap has.
+                assert_eq!(now, at(1 << 20).await, "{}: past {top}", c.name);
+                got
+            }
+
+            /// **T9b2-2**: the statements a request sends as a function of
+            /// the statement cap: every cap at which they change, to the
+            /// byte (scanned each 61 bytes, then bisected; a change undone
+            /// within 61 bytes would be missed), from 1 to past the longest,
+            /// both tenants; at each of those caps the explained and
+            /// explain-only runs; and those again at the cap below it. The routed read's four forms, the
+            /// name-regex fan-out's one statement and two, and a table node
+            /// are each a row.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn t9b2_2_the_form_of_each_fallback_changes_at_the_same_byte() {
+                let mut runs = Vec::new();
+                for (name, q, n, top) in [
+                    (
+                        "range F6 beside a routed read",
+                        "sum(rate(m[12m])) or max_over_time(n[12m])",
+                        20,
+                        8_600,
+                    ),
+                    (
+                        "range F6 beside a routed read",
+                        r#"sum(rate(m{i=~"[0-9]?[0-9]"}[12m])) or max_over_time(h[12m])"#,
+                        100,
+                        25_000,
+                    ),
+                    ("range F6", "sum by (i) (rate(m[12m]))", 20, 8_600),
+                    ("mixed join F6", "", 20, 15_000),
+                    ("level join F6", "", 20, 15_000),
+                    (
+                        "level join F6",
+                        "sum(rate(m[12m]) / on(job) rate(n[12m])) or max_over_time(h[12m])",
+                        20,
+                        15_000,
+                    ),
+                    ("names by regex F6", "", 20, 8_600),
+                    ("kept, the query raw", "", 20, 8_600),
+                    ("level instant kept, the query raw", "", 20, 8_600),
+                ] {
+                    let mut c = cases()
+                        .into_iter()
+                        .find(|c| c.name == name)
+                        .expect("a case");
+                    c.n = n;
+                    if !q.is_empty() {
+                        c.q = q;
+                    }
+                    for org in [None, Some("t2")] {
+                        runs.push(tokio::spawn(forms_of(c.clone(), org, top)));
+                    }
+                }
+                let mut got = String::new();
+                for run in runs {
+                    got.push_str(&run.await.expect("a run"));
+                }
+                compare(
+                    "p9b2_forms.txt",
+                    &got,
+                    include_str!("../../tests/golden/promql_compiler/p9b2_forms.txt"),
+                );
+            }
+
+            /// **T9b2-3** (declared change): a fallback of each of the three
+            /// range stagers given another tenant. (a) Its node answers: the
+            /// fallback is never written, the request answers with the one
+            /// statement (step 9b-1 refused it, nothing sent). (b) The node
+            /// counts a histogram: the fallback is refused in its own round,
+            /// after the node's statement and before anything of that round
+            /// is sent.
+            #[tokio::test]
+            async fn t9b2_3_a_fallback_is_checked_in_the_round_that_sends_it() {
+                use super::super::super::super::render::alteration;
+                let mut failures = Vec::new();
+                for (name, needle, kept) in [
+                    ("range F6", "SELECT arm, fingerprint, t, t_last", kept_row()),
+                    (
+                        "mixed join F6",
+                        "SELECT arm, fingerprint, t, t_last",
+                        kept_row(),
+                    ),
+                    (
+                        "no name F6",
+                        "SELECT toUInt8(2), fingerprint",
+                        kept_by_name_less(),
+                    ),
+                    ("names by regex F6", PAIRED, kept_row()),
+                ] {
+                    for (org, own) in [(None, "org_id = ''"), (Some("t2"), "org_id = 't2'")] {
+                        for sent_fallback in [false, true] {
+                            let mut c = cases()
+                                .into_iter()
+                                .find(|c| c.name == name)
+                                .expect("a case");
+                            if !sent_fallback {
+                                c.routes.insert(0, (" AS grid_start", kept.clone()));
+                            }
+                            let (a, b) = (stub(&c), StubServer::start(Mode::Code(60)));
+                            let e = engine_for(&a, &b, &c, None).await;
+                            let expr = pulsus_promql::parse(c.q).expect("parses");
+                            let before = (a.arrived(), b.arrived());
+                            alteration::set(&[needle], own, "org_id = 't9'");
+                            let got = e.query(&tenant(org), &expr, &grid()).await.map(|(r, _)| r);
+                            alteration::clear();
+                            // `SELECT 1` and the label cache's included.
+                            let node_only = (a.arrived() - before.0, b.arrived() - before.1)
+                                == (1, 0)
+                                && a.requests().len() == 1
+                                && a.requests()[0].contains(" AS grid_start");
+                            let ok = match (&got, sent_fallback) {
+                                (Ok(QueryResult::Matrix(v)), false) => {
+                                    v.len() == 1
+                                        && v[0].points.len() == 1
+                                        && v[0].points[0].1.to_bits() == 7f64.to_bits()
+                                }
+                                (Err(crate::ReadError::Contract(breach)), true) => matches!(
+                                    breach.rule,
+                                    super::super::super::super::render::check::Rule::Tenancy
+                                ),
+                                _ => false,
+                            };
+                            if !(ok && node_only) {
+                                failures.push(format!(
+                                    "{name} {org:?} sent {sent_fallback}: {got:?}, {} sent",
+                                    a.requests().len()
+                                ));
+                            }
+                        }
+                    }
+                }
+                assert!(failures.is_empty(), "T9b2-3:\n{}", failures.join("\n"));
+            }
+
+            /// **T9b2-4**: the name-regex node's 8 MiB refusal stays at
+            /// staging. Its series' IDs have 39 digits: 195,084 of them are
+            /// 8,388,610 bytes, refused with no request to the database or the
+            /// label cache's; 195,083 fit, and a statement is sent. Both
+            /// tenants.
+            #[tokio::test]
+            async fn t9b2_4_too_many_ids_are_refused_before_anything_is_sent() {
+                const WANT: &str = "QueryTextBytes { rendered_bytes: 8388610, cap: 8388608 }";
+                let expr =
+                    pulsus_promql::parse(r#"sum(rate({__name__=~"m|n"}[5m]))"#).expect("parses");
+                for (org, count, refused) in [
+                    (None, 195_084u128, true),
+                    (Some("t2"), 195_084, true),
+                    (None, 195_083, false),
+                    (Some("t2"), 195_083, false),
+                ] {
+                    let t = tenant(org);
+                    let mut index = LabelIndex::default();
+                    for k in 0..count {
+                        index.apply(
+                            Fingerprint::from_raw(u128::MAX - k),
+                            if k % 2 == 0 { "m" } else { "n" },
+                            ROUTED_END - HOUR,
+                            0,
+                            LabelSet::default,
+                        );
+                    }
+                    index.sweep_time_ms = ROUTED_END;
+                    index.covered_from_ms = ROUTED_END - 24 * HOUR;
+                    index.generation = 1;
+                    let a = StubServer::start(Mode::Code(60));
+                    let b = StubServer::start(Mode::Code(60));
+                    let mut config = cache_config();
+                    config.cache_max_series = 1_000_000;
+                    let labels = Arc::new(LabelCache::new(stub_client(&[&b]).await, config));
+                    *labels.tenant_cache(&t).write_index() = index;
+                    let mut cfg = metrics_config();
+                    cfg.max_metric_fanout = 1_000_000;
+                    cfg.max_cache_scan = 1_000_000;
+                    cfg.cache_max_series = 1_000_000;
+                    let e = engine_over(&a, labels, cfg).await;
+                    let before = (a.arrived(), b.arrived());
+                    let got = e.query(&t, &expr, &grid()).await.map(|_| ());
+                    let sent = (a.arrived() - before.0, b.arrived() - before.1);
+                    let reason = match &got {
+                        Err(crate::ReadError::QueryTooBroad(why)) => format!("{why:?}"),
+                        _ => String::new(),
+                    };
+                    let node = a.requests().iter().any(|r| r.contains(" AS grid_start"));
+                    if refused {
+                        assert_eq!((reason.as_str(), sent), (WANT, (0, 0)), "{org:?} {count}");
+                    } else {
+                        // The node's statement went out; the label cache's
+                        // was not asked.
+                        assert_eq!(
+                            (reason.as_str(), node, sent.1),
+                            ("", true, 0),
+                            "{org:?} {count}"
+                        );
+                    }
+                }
+            }
+
+            /// **T9b2-5**: a request over 200 series (2 where a lookup finds
+            /// them) holds no more than recorded: its allocations, its peak
+            /// from its start and the raw round's peak, each the least of
+            /// five runs (a connection's timing can raise one), and so what it
+            /// holds once the query is found raw. Step 9b-1 reads, in the
+            /// same order: 3,248 allocations, 123,054 bytes; 3,667, 123,054;
+            /// 4,219, 156,670, 79,886, held 45,283; 9,212, 128,883, 79,651,
+            /// 45,009; 3,332, 137,317; 973, 38,174; 3,279, 77,708; 1,495, 39,433; 2,027,
+            /// 69,032, 40,518, 7,123; 1,868, 64,732, 32,019, 6,849; and
+            /// 5,892, 89,240, 38,390, 8,129.
+            #[tokio::test]
+            async fn t9b2_5_an_unsent_fallback_holds_no_text() {
+                use super::super::super::super::promql_recent::tests::alloc_meter;
+                // The sockets' buffers move a peak by up to 487 bytes.
+                const SOCKET: i64 = 512;
+                // And a loaded machine's connection, a count by up to 8.
+                const CONNECTION: u64 = 8;
+                // And what is held, by some 20 bytes.
+                const HELD: i64 = 64;
+                let mut failures = Vec::new();
+                for (name, count, peak, raw, want_held) in [
+                    ("range kept", 3_151, 107_273, 0, 0),
+                    ("range F6", 3_580, 107_273, 0, 0),
+                    ("kept, the query raw", 4_110, 140_787, 79_830, 38_227),
+                    (
+                        "level instant kept, the query raw",
+                        9_175,
+                        112_944,
+                        79_651,
+                        37_953,
+                    ),
+                    ("names by regex F6", 3_329, 126_460, 0, 0),
+                    ("no name F6", 971, 35_484, 0, 0),
+                    ("range too large", 3_177, 64_851, 0, 0),
+                    ("looked up, range F6", 1_431, 38_846, 0, 0),
+                    (
+                        "looked up and kept, the query raw",
+                        1_949,
+                        65_925,
+                        40_510,
+                        7_119,
+                    ),
+                    (
+                        "level instant looked up, the query raw",
+                        1_853,
+                        61_569,
+                        32_019,
+                        6_845,
+                    ),
+                    (
+                        "level instant kept, its lookup recorded, the query raw",
+                        5_843,
+                        83_120,
+                        38_390,
+                        8_129,
+                    ),
+                ] {
+                    let mut c = cases()
+                        .into_iter()
+                        .find(|c| c.name == name)
+                        .expect("a case");
+                    c.n = 200;
+                    let (a, b) = (stub(&c), StubServer::start(Mode::Code(60)));
+                    let e = engine_for(&a, &b, &c, None).await;
+                    // What is held once the query is found raw.
+                    let held = Arc::new(std::sync::atomic::AtomicI64::new(i64::MIN));
+                    let at = Arc::clone(&held);
+                    super::super::super::super::exec::BEFORE_AGAIN.with(|h| {
+                        *h.borrow_mut() = Some(Arc::new(move || {
+                            at.store(alloc_meter::live(), std::sync::atomic::Ordering::Relaxed);
+                            alloc_meter::phase(1);
+                        }));
+                    });
+                    let expr = pulsus_promql::parse(c.q).expect("parses");
+                    let mut got = (u64::MAX, i64::MAX, i64::MAX);
+                    let mut held_least = i64::MAX;
+                    for _ in 0..5 {
+                        alloc_meter::watch();
+                        let run = e.query(&tenant(None), &expr, &grid()).await;
+                        let count = alloc_meter::count();
+                        let after = alloc_meter::phase_peaks()[1];
+                        let peak = alloc_meter::stop();
+                        assert!(run.is_ok(), "{name}: {run:?}");
+                        // The raw round's start is met by every run that has
+                        // one, and by no other.
+                        let live = held.swap(i64::MIN, std::sync::atomic::Ordering::Relaxed);
+                        assert_eq!(live != i64::MIN, want_held > 0, "{name}: the raw round");
+                        held_least = held_least.min(live.max(0));
+                        got = (got.0.min(count), got.1.min(peak), got.2.min(after));
+                    }
+                    super::super::super::super::exec::BEFORE_AGAIN.with(|h| *h.borrow_mut() = None);
+                    let held = held_least;
+                    println!("T9b2-5 {name}: {got:?} held {held}");
+                    if got.0 > count + CONNECTION
+                        || got.1 > peak + SOCKET
+                        || got.2 > raw + SOCKET
+                        || held > want_held + HELD
+                    {
+                        failures.push(format!(
+                            "{name}: {got:?} held {held}, want {:?}",
+                            (count, peak, raw, want_held)
+                        ));
+                    }
+                }
+                assert!(failures.is_empty(), "T9b2-5:\n{}", failures.join("\n"));
+            }
+
+            /// **T9b2-8**: a routed read sent now, whose form is counted and
+            /// then written, holds and allocates no more than step 9b-1's,
+            /// which wrote each form it tried: a list, and a lookup with and
+            /// without the other selectors' conditions. The least of five
+            /// runs, as T9b2-5. Step 9b-1 reads, in the same order: 1,553
+            /// allocations, 102,084 bytes; 2,056, 118,099; 986, 35,910; 1,488,
+            /// 58,650; 2,082, 72,608; 2,110, 65,566.
+            #[tokio::test]
+            async fn t9b2_8_a_routed_read_sent_now_holds_no_more() {
+                use super::super::super::super::promql_recent::tests::alloc_meter;
+                const ONE: &str = "max_over_time(m[12m])";
+                const TWO: &str = "max_over_time(m[12m]) or max_over_time(h[12m])";
+                let mut failures = Vec::new();
+                // Each with the length of every statement it sends, which
+                // tells its reads' forms apart.
+                for (name, q, cache, cap, form, count, peak) in [
+                    ("listed", ONE, 1_000, None, &[11_589][..], 1_534, 100_186),
+                    (
+                        "listed, two selectors",
+                        TWO,
+                        1_000,
+                        None,
+                        &[5_117, 11_684],
+                        2_036,
+                        116_194,
+                    ),
+                    ("looked up", ONE, 1, None, &[777, 2_877], 983, 35_898),
+                    (
+                        "looked up, two selectors",
+                        TWO,
+                        100,
+                        None,
+                        &[777, 2_833, 2_972],
+                        1_483,
+                        58_631,
+                    ),
+                    (
+                        "list too long, two selectors",
+                        TWO,
+                        1_000,
+                        Some(9_000),
+                        &[5_117, 5_961],
+                        2_056,
+                        72_601,
+                    ),
+                    (
+                        "list too long, two selectors' conditions too long",
+                        TWO,
+                        1_000,
+                        Some(2_990),
+                        &[2_833, 5_866],
+                        2_060,
+                        65_559,
+                    ),
+                ] {
+                    let routes = vec![
+                        (ROUTED, level_rows(0..2)),
+                        ("SELECT fingerprint, any(name)", lookup_rows(0..2, 0)),
+                    ];
+                    let c = Case {
+                        n: 200,
+                        cache,
+                        cap,
+                        ..case(name, q, routes)
+                    };
+                    let (a, b) = (stub(&c), StubServer::start(Mode::Code(60)));
+                    let e = engine_for(&a, &b, &c, None).await;
+                    let expr = pulsus_promql::parse(q).expect("parses");
+                    let mut got = (u64::MAX, i64::MAX);
+                    for _ in 0..5 {
+                        alloc_meter::watch();
+                        let run = e.query(&tenant(None), &expr, &grid()).await;
+                        let count = alloc_meter::count();
+                        let peak = alloc_meter::stop();
+                        assert!(run.is_ok(), "{name}: {run:?}");
+                        got = (got.0.min(count), got.1.min(peak));
+                    }
+                    println!("T9b2-8 {name}: {got:?}");
+                    let mut sent: Vec<usize> =
+                        a.recorded().iter().map(|r| r.text().len()).collect();
+                    sent.sort_unstable();
+                    sent.dedup();
+                    assert_eq!(sent, form, "{name}: the forms sent");
+                    if got.0 > count + 8 || got.1 > peak + 512 {
+                        failures.push(format!("{name}: {got:?}, want {:?}", (count, peak)));
+                    }
+                }
+                assert!(failures.is_empty(), "T9b2-8:\n{}", failures.join("\n"));
+            }
+
+            /// **T9b2-9**: a request ends at the least point its levels are
+            /// built to, whether a kept node or a routed read brings it: a
+            /// range node, then a level instant, each beside a routed read,
+            /// with the least from the node and then from the read. Every
+            /// reply has a value at each of the last three steps.
+            #[tokio::test]
+            async fn t9b2_9_a_request_ends_at_the_least_built_point() {
+                const RANGE: &str = "sum(rate(m[12m])) or max_over_time(n[12m])";
+                const INSTANT: &str = "max by (job) (m) or max_over_time(n[12m])";
+                fn range_node(built: i64) -> Reply {
+                    let mut out = sentinel("", "built", built as f64);
+                    for gi in 18..=20u32 {
+                        leb(&mut out, 0);
+                        out.extend_from_slice(&gi.to_le_bytes());
+                        out.push(0);
+                        out.extend_from_slice(&7f64.to_le_bytes());
+                    }
+                    Reply::Rows(range_header(), out)
+                }
+                fn instant_node(built: i64) -> Reply {
+                    let mut out = Vec::new();
+                    for (arm, lo, hi, agg) in [(0u8, 0u32, 0u32, built as f64), (5, 18, 20, 7.)] {
+                        out.push(arm);
+                        out.extend_from_slice(&0u32.to_le_bytes());
+                        out.extend_from_slice(&lo.to_le_bytes());
+                        out.extend_from_slice(&hi.to_le_bytes());
+                        out.extend_from_slice(&agg.to_le_bytes());
+                        out.push(1);
+                        out.extend_from_slice(&0i64.to_le_bytes());
+                    }
+                    Reply::Rows(level_runs_header(), out)
+                }
+                type Node = fn(i64) -> Reply;
+                let nodes: [(&str, Node); 2] = [(RANGE, range_node), (INSTANT, instant_node)];
+                for org in [None, Some("t2")] {
+                    for (q, node) in nodes {
+                        for (by_node, by_read, last) in
+                            [(1, 2, 1), (2, 1, 1), (0, 1, 0), (1, 0, 0), (2, 2, 2)]
+                        {
+                            let c = case(
+                                "built",
+                                q,
+                                vec![
+                                    (ROUTED_READ, level_rows_to(200..201, ENDS[by_read])),
+                                    (LEVEL, node(ENDS[by_node])),
+                                ],
+                            );
+                            let (a, b) = (stub(&c), StubServer::start(Mode::Code(60)));
+                            let e = engine_for(&a, &b, &c, None).await;
+                            let expr = pulsus_promql::parse(q).expect("parses");
+                            let (got, _) = e
+                                .query(&tenant(org), &expr, &grid())
+                                .await
+                                .expect("answers");
+                            let QueryResult::Matrix(series) = got else {
+                                panic!("a matrix")
+                            };
+                            let at: Vec<Vec<i64>> = series
+                                .iter()
+                                .map(|s| s.points.iter().map(|p| p.0).collect())
+                                .collect();
+                            let want = ENDS[..=last].to_vec();
+                            assert_eq!(
+                                at,
+                                [want.clone(), want],
+                                "{q}, {org:?}: node built to step {by_node}, read to {by_read}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
