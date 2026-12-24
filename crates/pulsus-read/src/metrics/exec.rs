@@ -14210,6 +14210,33 @@ mod verdict_tests {
     use super::verdict_error;
     use pulsus_promql::{Group, PromqlError};
 
+    /// The functions `needle` occurs in, in order, its own `fn` aside.
+    fn homes(hay: &str, needle: &str) -> Vec<String> {
+        hay.match_indices(needle)
+            .filter(|(at, _)| !hay[..*at].ends_with("fn "))
+            .map(|(at, _)| {
+                let head = &hay[..at];
+                let from = head
+                    .rfind("\n    fn ")
+                    .into_iter()
+                    .chain(head.rfind("\n    async fn "))
+                    .chain(head.rfind("\n    pub fn "))
+                    .chain(head.rfind("\n    pub(super) fn "))
+                    .chain(head.rfind("\nfn "))
+                    .chain(head.rfind("\npub fn "))
+                    .chain(head.rfind("\npub(crate) fn "))
+                    .chain(head.rfind("\npub(super) fn "))
+                    .chain(head.rfind("\n    pub(in crate::metrics) fn "))
+                    .chain(head.rfind("\npub(in crate::metrics) fn "))
+                    .max()
+                    .expect("a function");
+                let sig = &head[from..];
+                let name = &sig[sig.find("fn ").expect("fn") + 3..];
+                name[..name.find(['(', '<']).expect("its name")].to_string()
+            })
+            .collect()
+    }
+
     fn kv(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs
             .iter()
@@ -14501,6 +14528,154 @@ mod verdict_tests {
         );
     }
 
+    /// **U9b3-1** (issue #989 step 9b-3): one stager over `NodePlan`: each
+    /// form is told apart in `stage_node` alone and made by its one
+    /// constructor, whichever caller stages it; each push, its explain entry
+    /// and its recorded read are written by `stage_form` alone.
+    #[test]
+    fn u9b3_1_one_stager_over_the_node_plan() {
+        let text = include_str!("exec.rs");
+        let product = &text[..text.find("\nmod tests {").expect("the tests")];
+        let shape = include_str!("shape.rs");
+        let shape = &shape[..shape.find("\nmod tests {").expect("the tests")];
+        let mut failures = Vec::new();
+        for (hay, needle, want) in [
+            // The callers of the stager, and of the one that restages.
+            (
+                product,
+                ".stage_node(",
+                &["stage_first", "stage_raw_again"][..],
+            ),
+            (
+                product,
+                ".stage_first(",
+                &["read_selectors", "read_selectors"],
+            ),
+            (product, ".stage_raw_again(", &["continue_reads"]),
+            (product, ".stage_form(", &["stage_node"; 6]),
+            (product, ".fit_node(", &["stage_form"]),
+            (product, "NodeForm::", &["stage_node"; 6]),
+            // What a staged node writes.
+            (product, "pending.push(", &["stage_form"]),
+            (product, "e.push(F::STAGE", &["stage_form"]),
+            (product, "form.reads(", &["stage_form"]),
+            (product, "form.declined(", &["stage_form"]),
+            (product, "self.read_declined(", &["stage_form"]),
+            // One statement, accepted at any length: the trait's default.
+            (product, "first_forms: false", &["fit"]),
+            (product, "Ok((self.render(None), None))", &["last"]),
+            // No series and a built point to observe.
+            (product, "&NODE_NO_SERIES", &["over_level"]),
+            // Each form's constructor: stage P's callers, then P9's.
+            (
+                product,
+                "NodePlan::listed(",
+                &["read_selectors", "raw_instant_node"],
+            ),
+            (product, "NodePlan::level_instant(", &["read_selectors"]),
+            (
+                product,
+                "NodePlan::mem_instant(",
+                &["read_selectors", "raw_instant_node"],
+            ),
+            (product, "NodePlan::mem_range(", &["read_selectors"]),
+            (
+                product,
+                "NodePlan::raw_range(",
+                &["read_selectors", "raw_range_node"],
+            ),
+            // What a raw form is prepared as, staged first or again.
+            (
+                product,
+                ".concrete_raw_side(",
+                &["raw_range_node", "raw_join_side"],
+            ),
+            (
+                product,
+                ".raw_range_node(",
+                &["read_selectors", "raw_again"],
+            ),
+            (product, ".raw_join_side(", &["read_selectors", "raw_again"]),
+            (
+                product,
+                ".raw_instant_node(",
+                &["read_selectors", "raw_again"],
+            ),
+            (shape, "raw_instant(", &["choose"]),
+            (product, "raw_instant(", &["raw_again"]),
+            (
+                product,
+                ".listed_len()",
+                &["concrete_raw_side", "level_side"],
+            ),
+            (product, "NodePlan::level_range(", &["read_selectors"]),
+            (product, "NodePlan::join(", &["read_selectors", "raw_again"]),
+            (shape, "NodeForm::Listed {", &["listed"]),
+            (shape, "NodeForm::LevelInstant {", &["level_instant"]),
+            (shape, "NodeForm::MemInstant {", &["mem_instant"]),
+            (shape, "NodeForm::MemRange {", &["mem_range"]),
+            (shape, "NodeForm::RawRange {", &["raw_range"]),
+            (shape, "NodeForm::Sided {", &["level_range", "join"]),
+            // A concrete name's members, for stage P and for P9.
+            (product, ".mem_of_lookup(", &["raw_instant_node"]),
+            (product, "recorded(records, ", &["raw_again"; 3]),
+            // A declined node's reads, written for a stager and a decline.
+            (
+                product,
+                "self.write_fallbacks(",
+                &["read_declined", "decline_node"],
+            ),
+            // The conditions a first form is offered; the series a routed
+            // read's form names.
+            (product, "Conditions::of(", &["new", "new"]),
+            (product, "ChosenSeries::of(", &["choose_routed"]),
+            // A join's operands, in order: staged, staged again, rendered.
+            (product, ".sides()", &["read_selectors", "raw_again"]),
+            (shape, "j.sides()", &["specs"]),
+            // A join's side, kept until its node is staged.
+            (product, "join_sides.push(", &["read_selectors"]),
+            (product, ".into_lookup()", &["of"]),
+            // A staged range node's payload with no level side, and each
+            // kind's recorded read.
+            (product, "raw_range_push(", &["staged", "staged"]),
+            (product, "range_read(", &["reads", "reads", "reads"]),
+            (product, "grouped_read(", &["reads", "reads"]),
+            // How a range node's rows are read, and that its name drops.
+            (product, "range_push(shape)", &["raw_range_push"]),
+            (shape, "decide_range(", &["range_push"]),
+            (shape, "range_push(r)", &["push"]),
+            (product, "decide_range(", &[]),
+            // Gone: a join with one side, a side with no naming.
+            (product, "JoinSides", &[]),
+            (product, "RecordedNode", &[]),
+            (product, "names_series", &[]),
+        ] {
+            let got = homes(hay, needle);
+            if got != want {
+                failures.push(format!("`{needle}`: {got:?}, want {want:?}"));
+            }
+        }
+        // An explain stage's name is spelled once.
+        for stage in [
+            concat!("\"", "pushed_aggregate\""),
+            concat!("\"", "grouped_fetch\""),
+        ] {
+            let n = [product, shape].map(|s| s.matches(stage).count());
+            if n != [1, 0] {
+                failures.push(format!("{stage}: {n:?}, want once in exec.rs"));
+            }
+        }
+        let stagers: Vec<&str> = regex::Regex::new(r"fn (stage_\w+)")
+            .expect("a pattern")
+            .captures_iter(product)
+            .map(|c| c.get(1).expect("a name").as_str())
+            .collect();
+        if stagers != ["stage_first", "stage_node", "stage_form", "stage_raw_again"] {
+            failures.push(format!("the stagers: {stagers:?}"));
+        }
+        assert!(failures.is_empty(), "U9b3-1:\n{}", failures.join("\n"));
+    }
+
     /// **U9b2-1** (issue #989 step 9b-2): each decision of a fallback is made
     /// in one place: its text occurs that often in the product, each time in
     /// one of the functions named.
@@ -14515,32 +14690,6 @@ mod verdict_tests {
         let grouped = &grouped[..grouped.find("\nmod tests {").expect("the tests")];
         let sent = include_str!("../logql/exec/settings_errors.rs");
         let sent = &sent[..sent.find("\nmod tests {").expect("the tests")];
-        // The functions `needle` occurs in, in order, its own `fn` aside.
-        let homes = |hay: &str, needle: &str| -> Vec<String> {
-            hay.match_indices(needle)
-                .filter(|(at, _)| !hay[..*at].ends_with("fn "))
-                .map(|(at, _)| {
-                    let head = &hay[..at];
-                    let from = head
-                        .rfind("\n    fn ")
-                        .into_iter()
-                        .chain(head.rfind("\n    async fn "))
-                        .chain(head.rfind("\n    pub fn "))
-                        .chain(head.rfind("\n    pub(super) fn "))
-                        .chain(head.rfind("\nfn "))
-                        .chain(head.rfind("\npub fn "))
-                        .chain(head.rfind("\npub(crate) fn "))
-                        .chain(head.rfind("\npub(super) fn "))
-                        .chain(head.rfind("\n    pub(in crate::metrics) fn "))
-                        .chain(head.rfind("\npub(in crate::metrics) fn "))
-                        .max()
-                        .expect("a function");
-                    let sig = &head[from..];
-                    let name = &sig[sig.find("fn ").expect("fn") + 3..];
-                    name[..name.find(['(', '<']).expect("its name")].to_string()
-                })
-                .collect()
-        };
         let mut failures = Vec::new();
         for (hay, needle, want) in [
             // No fallback holds a written plan.
