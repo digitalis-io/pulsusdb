@@ -15700,7 +15700,7 @@ pub(crate) mod statement_tests {
     /// toolchain, the test profile: 3,136 and 5,184 B). Issue #989 step P2:
     /// its two rounds add 96 B to each (3,232 and 5,280 B). Step 9a: the
     /// continuations' own future, 2,784 and 5,024 B. Step 9b-3: one stager,
-    /// 2,768 and 5,024 B.
+    /// 2,736 and 5,024 B.
     #[allow(unreachable_code, unused_variables, clippy::diverging_sub_expression)]
     #[tokio::test]
     async fn t_p4a2_14_the_follow_up_phase_keeps_the_futures() {
@@ -15714,8 +15714,8 @@ pub(crate) mod statement_tests {
         let qf = || e.query_inner_facts(todo!(), None, None);
         let (rs, qf) = (size(&rs), size(&qf));
         assert!(
-            rs <= 2_768 && qf <= 5_024,
-            "read_selectors {rs} (9b-3 2,768), query_inner_facts {qf} (9a 5,024)"
+            rs <= 2_736 && qf <= 5_024,
+            "read_selectors {rs} (9b-3 2,736), query_inner_facts {qf} (9a 5,024)"
         );
     }
 
