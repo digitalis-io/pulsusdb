@@ -6740,11 +6740,21 @@ mod split_lookup {
                 c: &Case,
                 max_samples: Option<u64>,
             ) -> MetricsEngine {
+                engine_with(stub_client(&[a]).await, b, c, max_samples).await
+            }
+
+            /// [`engine_for`], over `client`.
+            async fn engine_with(
+                client: pulsus_clickhouse::ChClient,
+                b: &StubServer,
+                c: &Case,
+                max_samples: Option<u64>,
+            ) -> MetricsEngine {
                 let mut config = metrics_config();
                 if let Some(n) = max_samples {
                     config.max_samples = n;
                 }
-                let mut e = engine_over(a, cache(b, c.cache, c.n).await, config).await;
+                let mut e = MetricsEngine::new(client, cache(b, c.cache, c.n).await, config);
                 if let Some(cap) = c.cap {
                     e = e.with_statement_cap(cap);
                 }
@@ -6787,6 +6797,63 @@ mod split_lookup {
                 StubServer::start(Mode::Needles {
                     routes: c.routes.clone(),
                     otherwise: Reply::Code(60),
+                })
+            }
+
+            /// What each of [`held`]'s runs sent, and the least they held.
+            struct Held {
+                statements: usize,
+                /// The least peak over a run's start, in bytes.
+                peak: i64,
+            }
+
+            /// `c`'s query over `p`, one run to open the connection, then five
+            /// measured. The replies are paced ([`Pace`]), so each is read
+            /// whole, and the client has one connection: an idle one keeps its
+            /// last statement's address, so with more, what a run frees before
+            /// its peak depends on which it takes first.
+            ///
+            /// [`Pace`]: super::super::super::super::stub_server::Pace
+            fn held(c: &Case, p: &MetricQueryParams) -> Held {
+                use super::super::super::super::pass_failure_tests::stub_client_of;
+                use super::super::super::super::promql_recent::tests::alloc_meter;
+                use super::super::super::super::stub_server::Pace;
+                let pace = Arc::new(Pace::default());
+                let (parks, unparks) = (Arc::clone(&pace), Arc::clone(&pace));
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .on_thread_park(move || parks.before_park())
+                    .on_thread_unpark(move || unparks.after_unpark())
+                    .build()
+                    .expect("a runtime");
+                rt.block_on(async {
+                    let mode = Mode::Needles {
+                        routes: c.routes.clone(),
+                        otherwise: Reply::Code(60),
+                    };
+                    let a = StubServer::start_paced(mode, pace);
+                    let b = StubServer::start(Mode::Code(60));
+                    let client = stub_client_of(&[&a], 1).await;
+                    let e = engine_with(client, &b, c, None).await;
+                    let expr = pulsus_promql::parse(c.q).expect("parses");
+                    let mut out = Held {
+                        statements: 0,
+                        peak: i64::MAX,
+                    };
+                    for run in 0..6 {
+                        let from = a.answered();
+                        alloc_meter::watch();
+                        let got = e.query(&tenant(None), &expr, p).await;
+                        let peak = alloc_meter::stop();
+                        assert!(got.is_ok(), "{}: {got:?}", c.name);
+                        let sent = a.answered() - from;
+                        if run > 0 {
+                            assert!(run == 1 || sent == out.statements, "{}: {sent}", c.name);
+                            out.statements = sent;
+                            out.peak = out.peak.min(peak);
+                        }
+                    }
+                    out
                 })
             }
 
@@ -7837,63 +7904,29 @@ mod split_lookup {
                     ]
                 }
 
-                /// The least allocations and the least peak of a request's
-                /// runs, against `limit`. Five runs; while either least is
-                /// still over its limit, more, up to 25. How statements sent
-                /// together meet the connections moves a run's count; a rise
-                /// in the code is in every run, so more runs do not hide it.
-                pub(super) async fn least_of_runs(
-                    e: &MetricsEngine,
-                    q: &str,
-                    limit: (u64, i64),
-                ) -> (u64, i64) {
-                    use super::super::super::super::super::promql_recent::tests::alloc_meter;
-                    let expr = pulsus_promql::parse(q).expect("parses");
-                    let mut least = (u64::MAX, i64::MAX);
-                    for run in 1..=25 {
-                        alloc_meter::watch();
-                        let got = e.query(&tenant(None), &expr, &grid()).await;
-                        let count = alloc_meter::count();
-                        let peak = alloc_meter::stop();
-                        assert!(got.is_ok(), "{q}: {got:?}");
-                        least = (least.0.min(count), least.1.min(peak));
-                        if run > 5 {
-                            println!("run {run} of {q}: {count}, {peak}");
-                        }
-                        if run >= 5 && least.0 <= limit.0 && least.1 <= limit.1 {
-                            break;
-                        }
-                    }
-                    least
-                }
-
                 /// **T9b3-6**: each form over 200 series, staged and declined,
-                /// allocates and holds no more than step 9b-2's
-                /// ([`least_of_runs`]).
-                #[tokio::test]
-                async fn t9b3_6_no_form_holds_more() {
-                    // As T9b2-5's.
-                    const SOCKET: i64 = 512;
-                    const CONNECTION: u64 = 8;
+                /// holds no more than recorded ([`held`]), to the byte.
+                #[test]
+                fn t9b3_6_no_form_holds_more() {
                     let mut failures = Vec::new();
-                    for (name, count, peak) in [
-                        ("listed instant", 4795, 74124),
-                        ("listed instant too large", 5933, 74124),
-                        ("groups instant", 9205, 144473),
-                        ("groups instant too large", 9983, 144473),
-                        ("no-name instant", 582, 33085),
-                        ("looked-up instant", 894, 33007),
-                        ("raw range", 1491, 74455),
-                        ("raw range past the cap", 1544, 66243),
-                        ("raw join", 2662, 120756),
-                        ("level join kept", 5943, 202185),
-                        ("a join before an instant", 7441, 205527),
-                        ("a join before an instant, both too large", 11268, 205527),
-                        ("two joins and a range", 6718, 260453),
-                        ("four joins", 10529, 386885),
-                        ("five joins", 13122, 476946),
-                        ("nine joins", 23394, 859776),
-                        ("a join, two ranges, four joins", 16067, 577454),
+                    for (name, statements, peak) in [
+                        ("listed instant", 1, 74124),
+                        ("listed instant too large", 1, 74124),
+                        ("groups instant", 1, 144473),
+                        ("groups instant too large", 2, 144473),
+                        ("no-name instant", 1, 33053),
+                        ("looked-up instant", 2, 32975),
+                        ("raw range", 1, 74423),
+                        ("raw range past the cap", 1, 66211),
+                        ("raw join", 1, 119120),
+                        ("level join kept", 1, 200549),
+                        ("a join before an instant", 2, 203923),
+                        ("a join before an instant, both too large", 3, 203923),
+                        ("two joins and a range", 3, 240728),
+                        ("four joins", 4, 377953),
+                        ("five joins", 5, 476506),
+                        ("nine joins", 9, 858944),
+                        ("a join, two ranges, four joins", 7, 576950),
                     ] {
                         let mut c = cases()
                             .into_iter()
@@ -7902,13 +7935,13 @@ mod split_lookup {
                             .find(|c| c.name == name)
                             .expect("a case");
                         c.n = 200;
-                        let (a, b) = (stub(&c), StubServer::start(Mode::Code(60)));
-                        let e = engine_for(&a, &b, &c, None).await;
-                        let limit = (count + CONNECTION, peak + SOCKET);
-                        let got = least_of_runs(&e, c.q, limit).await;
-                        println!("T9b3-6 {name}: {got:?}");
-                        if got.0 > limit.0 || got.1 > limit.1 {
-                            failures.push(format!("{name}: {got:?}, want {:?}", (count, peak)));
+                        let got = held(&c, &grid());
+                        println!("T9b3-6 {name}: {} {}", got.statements, got.peak);
+                        if got.statements != statements || got.peak > peak {
+                            failures.push(format!(
+                                "{name}: {} statements, {} bytes, want {statements}, {peak}",
+                                got.statements, got.peak
+                            ));
                         }
                     }
                     assert!(failures.is_empty(), "T9b3-6:\n{}", failures.join("\n"));
@@ -8213,15 +8246,11 @@ mod split_lookup {
                     assert!(probe.max_in_flight() >= 2, "{}", probe.max_in_flight());
                 }
 
-                /// **T9b4-2**: requests of many nodes, over 20 series,
-                /// allocate and hold no more than step 9b-3's
-                /// ([`super::s9b3::least_of_runs`]).
-                /// Past 30 the nodes are awaited by another future.
-                #[tokio::test]
-                async fn t9b4_2_many_nodes_hold_no_more() {
-                    // As T9b2-5's.
-                    const SOCKET: i64 = 512;
-                    const CONNECTION: u64 = 8;
+                /// **T9b4-2**: requests of many nodes, over 20 series, hold no
+                /// more than recorded ([`held`]), to the byte. Past 30 the
+                /// nodes are awaited by another future.
+                #[test]
+                fn t9b4_2_many_nodes_hold_no_more() {
                     let instant = |k: usize| format!("max by (job) (m) * {}", k + 1);
                     let looked = |k: usize| format!("max by (job) ({{job=\"x\"}}) * {}", k + 1);
                     let range = |k: usize| format!("sum(rate(m[{}m]))", 5 + k);
@@ -8236,20 +8265,20 @@ mod split_lookup {
                         _ => join(k),
                     };
                     let mut failures = Vec::new();
-                    for (name, q, count, peak) in [
-                        ("twelve instants", of(12, &instant), 9827, 194016),
-                        ("forty instants", of(40, &instant), 32837, 673384),
+                    for (name, q, statements, peak) in [
+                        ("twelve instants", of(12, &instant), 12, 193504),
+                        ("forty instants", of(40, &instant), 40, 671560),
                         (
                             "twelve looked up in their statement",
                             of(12, &looked),
-                            6840,
-                            212364,
+                            12,
+                            211852,
                         ),
-                        ("twelve ranges", of(12, &range), 6875, 241476),
-                        ("forty ranges", of(40, &range), 22996, 831612),
-                        ("twelve joins", of(12, &join), 10358, 467744),
-                        ("forty joins", of(40, &join), 34606, 1597760),
-                        ("thirty of three kinds", of(30, &any), 22578, 763352),
+                        ("twelve ranges", of(12, &range), 12, 240964),
+                        ("forty ranges", of(40, &range), 40, 829788),
+                        ("twelve joins", of(12, &join), 12, 467232),
+                        ("forty joins", of(40, &join), 40, 1595936),
+                        ("thirty of three kinds", of(30, &any), 30, 762136),
                     ] {
                         let c = Case {
                             n: 20,
@@ -8272,13 +8301,13 @@ mod split_lookup {
                                 ],
                             )
                         };
-                        let (a, b) = (stub(&c), StubServer::start(Mode::Code(60)));
-                        let e = engine_for(&a, &b, &c, None).await;
-                        let limit = (count + CONNECTION, peak + SOCKET);
-                        let got = super::s9b3::least_of_runs(&e, c.q, limit).await;
-                        println!("T9b4-2 {name}: {got:?}");
-                        if got.0 > limit.0 || got.1 > limit.1 {
-                            failures.push(format!("{name}: {got:?}, want {:?}", (count, peak)));
+                        let got = held(&c, &grid());
+                        println!("T9b4-2 {name}: {} {}", got.statements, got.peak);
+                        if got.statements != statements || got.peak > peak {
+                            failures.push(format!(
+                                "{name}: {} statements, {} bytes, want {statements}, {peak}",
+                                got.statements, got.peak
+                            ));
                         }
                     }
                     assert!(failures.is_empty(), "T9b4-2:\n{}", failures.join("\n"));
