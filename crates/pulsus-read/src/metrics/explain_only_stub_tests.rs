@@ -4887,7 +4887,7 @@ mod split_lookup {
 
     /// **T9a-4** (issue #989 step 9a): T4-3 (b)'s raw join node, its own
     /// statement given another tenant, is refused with the read phase:
-    /// nothing is sent (`Phase::Read` checks every pending push's
+    /// nothing is sent (`Phase::Read` checks every staged node's
     /// statements).
     #[tokio::test]
     async fn t9a_4_a_pushed_statement_breach_sends_nothing() {
@@ -6740,11 +6740,21 @@ mod split_lookup {
                 c: &Case,
                 max_samples: Option<u64>,
             ) -> MetricsEngine {
+                engine_with(stub_client(&[a]).await, b, c, max_samples).await
+            }
+
+            /// [`engine_for`], over `client`.
+            async fn engine_with(
+                client: pulsus_clickhouse::ChClient,
+                b: &StubServer,
+                c: &Case,
+                max_samples: Option<u64>,
+            ) -> MetricsEngine {
                 let mut config = metrics_config();
                 if let Some(n) = max_samples {
                     config.max_samples = n;
                 }
-                let mut e = engine_over(a, cache(b, c.cache, c.n).await, config).await;
+                let mut e = MetricsEngine::new(client, cache(b, c.cache, c.n).await, config);
                 if let Some(cap) = c.cap {
                     e = e.with_statement_cap(cap);
                 }
@@ -6787,6 +6797,63 @@ mod split_lookup {
                 StubServer::start(Mode::Needles {
                     routes: c.routes.clone(),
                     otherwise: Reply::Code(60),
+                })
+            }
+
+            /// What each of [`held`]'s runs sent, and the least they held.
+            struct Held {
+                statements: usize,
+                /// The least peak over a run's start, in bytes.
+                peak: i64,
+            }
+
+            /// `c`'s query over `p`, one run to open the connection, then five
+            /// measured. The replies are paced ([`Pace`]), so each is read
+            /// whole, and the client has one connection: an idle one keeps its
+            /// last statement's address, so with more, what a run frees before
+            /// its peak depends on which it takes first.
+            ///
+            /// [`Pace`]: super::super::super::super::stub_server::Pace
+            fn held(c: &Case, p: &MetricQueryParams) -> Held {
+                use super::super::super::super::pass_failure_tests::stub_client_of;
+                use super::super::super::super::promql_recent::tests::alloc_meter;
+                use super::super::super::super::stub_server::Pace;
+                let pace = Arc::new(Pace::default());
+                let (parks, unparks) = (Arc::clone(&pace), Arc::clone(&pace));
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .on_thread_park(move || parks.before_park())
+                    .on_thread_unpark(move || unparks.after_unpark())
+                    .build()
+                    .expect("a runtime");
+                rt.block_on(async {
+                    let mode = Mode::Needles {
+                        routes: c.routes.clone(),
+                        otherwise: Reply::Code(60),
+                    };
+                    let a = StubServer::start_paced(mode, pace);
+                    let b = StubServer::start(Mode::Code(60));
+                    let client = stub_client_of(&[&a], 1).await;
+                    let e = engine_with(client, &b, c, None).await;
+                    let expr = pulsus_promql::parse(c.q).expect("parses");
+                    let mut out = Held {
+                        statements: 0,
+                        peak: i64::MAX,
+                    };
+                    for run in 0..6 {
+                        let from = a.answered();
+                        alloc_meter::watch();
+                        let got = e.query(&tenant(None), &expr, p).await;
+                        let peak = alloc_meter::stop();
+                        assert!(got.is_ok(), "{}: {got:?}", c.name);
+                        let sent = a.answered() - from;
+                        if run > 0 {
+                            assert!(run == 1 || sent == out.statements, "{}: {sent}", c.name);
+                            out.statements = sent;
+                            out.peak = out.peak.min(peak);
+                        }
+                    }
+                    out
                 })
             }
 
@@ -7837,63 +7904,29 @@ mod split_lookup {
                     ]
                 }
 
-                /// The least allocations and the least peak of a request's
-                /// runs, against `limit`. Five runs; while either least is
-                /// still over its limit, more, up to 25. How statements sent
-                /// together meet the connections moves a run's count; a rise
-                /// in the code is in every run, so more runs do not hide it.
-                pub(super) async fn least_of_runs(
-                    e: &MetricsEngine,
-                    q: &str,
-                    limit: (u64, i64),
-                ) -> (u64, i64) {
-                    use super::super::super::super::super::promql_recent::tests::alloc_meter;
-                    let expr = pulsus_promql::parse(q).expect("parses");
-                    let mut least = (u64::MAX, i64::MAX);
-                    for run in 1..=25 {
-                        alloc_meter::watch();
-                        let got = e.query(&tenant(None), &expr, &grid()).await;
-                        let count = alloc_meter::count();
-                        let peak = alloc_meter::stop();
-                        assert!(got.is_ok(), "{q}: {got:?}");
-                        least = (least.0.min(count), least.1.min(peak));
-                        if run > 5 {
-                            println!("run {run} of {q}: {count}, {peak}");
-                        }
-                        if run >= 5 && least.0 <= limit.0 && least.1 <= limit.1 {
-                            break;
-                        }
-                    }
-                    least
-                }
-
                 /// **T9b3-6**: each form over 200 series, staged and declined,
-                /// allocates and holds no more than step 9b-2's
-                /// ([`least_of_runs`]).
-                #[tokio::test]
-                async fn t9b3_6_no_form_holds_more() {
-                    // As T9b2-5's.
-                    const SOCKET: i64 = 512;
-                    const CONNECTION: u64 = 8;
+                /// holds no more than recorded ([`held`]), to the byte.
+                #[test]
+                fn t9b3_6_no_form_holds_more() {
                     let mut failures = Vec::new();
-                    for (name, count, peak) in [
-                        ("listed instant", 4795, 74124),
-                        ("listed instant too large", 5933, 74124),
-                        ("groups instant", 9205, 144473),
-                        ("groups instant too large", 9983, 144473),
-                        ("no-name instant", 582, 33085),
-                        ("looked-up instant", 894, 33007),
-                        ("raw range", 1491, 74455),
-                        ("raw range past the cap", 1544, 66243),
-                        ("raw join", 2662, 120756),
-                        ("level join kept", 5943, 202185),
-                        ("a join before an instant", 7441, 205527),
-                        ("a join before an instant, both too large", 11268, 205527),
-                        ("two joins and a range", 6718, 260453),
-                        ("four joins", 10529, 386885),
-                        ("five joins", 13122, 476946),
-                        ("nine joins", 23394, 859776),
-                        ("a join, two ranges, four joins", 16067, 577454),
+                    for (name, statements, peak) in [
+                        ("listed instant", 1, 74124),
+                        ("listed instant too large", 1, 74124),
+                        ("groups instant", 1, 144473),
+                        ("groups instant too large", 2, 144473),
+                        ("no-name instant", 1, 33053),
+                        ("looked-up instant", 2, 32975),
+                        ("raw range", 1, 74423),
+                        ("raw range past the cap", 1, 66211),
+                        ("raw join", 1, 119120),
+                        ("level join kept", 1, 200549),
+                        ("a join before an instant", 2, 203923),
+                        ("a join before an instant, both too large", 3, 203923),
+                        ("two joins and a range", 3, 240728),
+                        ("four joins", 4, 377953),
+                        ("five joins", 5, 476506),
+                        ("nine joins", 9, 858944),
+                        ("a join, two ranges, four joins", 7, 576950),
                     ] {
                         let mut c = cases()
                             .into_iter()
@@ -7902,13 +7935,13 @@ mod split_lookup {
                             .find(|c| c.name == name)
                             .expect("a case");
                         c.n = 200;
-                        let (a, b) = (stub(&c), StubServer::start(Mode::Code(60)));
-                        let e = engine_for(&a, &b, &c, None).await;
-                        let limit = (count + CONNECTION, peak + SOCKET);
-                        let got = least_of_runs(&e, c.q, limit).await;
-                        println!("T9b3-6 {name}: {got:?}");
-                        if got.0 > limit.0 || got.1 > limit.1 {
-                            failures.push(format!("{name}: {got:?}, want {:?}", (count, peak)));
+                        let got = held(&c, &grid());
+                        println!("T9b3-6 {name}: {} {}", got.statements, got.peak);
+                        if got.statements != statements || got.peak > peak {
+                            failures.push(format!(
+                                "{name}: {} statements, {} bytes, want {statements}, {peak}",
+                                got.statements, got.peak
+                            ));
                         }
                     }
                     assert!(failures.is_empty(), "T9b3-6:\n{}", failures.join("\n"));
@@ -8213,15 +8246,11 @@ mod split_lookup {
                     assert!(probe.max_in_flight() >= 2, "{}", probe.max_in_flight());
                 }
 
-                /// **T9b4-2**: requests of many nodes, over 20 series,
-                /// allocate and hold no more than step 9b-3's
-                /// ([`super::s9b3::least_of_runs`]).
-                /// Past 30 the nodes are awaited by another future.
-                #[tokio::test]
-                async fn t9b4_2_many_nodes_hold_no_more() {
-                    // As T9b2-5's.
-                    const SOCKET: i64 = 512;
-                    const CONNECTION: u64 = 8;
+                /// **T9b4-2**: requests of many nodes, over 20 series, hold no
+                /// more than recorded ([`held`]), to the byte. Past 30 the
+                /// nodes are awaited by another future.
+                #[test]
+                fn t9b4_2_many_nodes_hold_no_more() {
                     let instant = |k: usize| format!("max by (job) (m) * {}", k + 1);
                     let looked = |k: usize| format!("max by (job) ({{job=\"x\"}}) * {}", k + 1);
                     let range = |k: usize| format!("sum(rate(m[{}m]))", 5 + k);
@@ -8236,20 +8265,20 @@ mod split_lookup {
                         _ => join(k),
                     };
                     let mut failures = Vec::new();
-                    for (name, q, count, peak) in [
-                        ("twelve instants", of(12, &instant), 9827, 194016),
-                        ("forty instants", of(40, &instant), 32837, 673384),
+                    for (name, q, statements, peak) in [
+                        ("twelve instants", of(12, &instant), 12, 193504),
+                        ("forty instants", of(40, &instant), 40, 671560),
                         (
                             "twelve looked up in their statement",
                             of(12, &looked),
-                            6840,
-                            212364,
+                            12,
+                            211852,
                         ),
-                        ("twelve ranges", of(12, &range), 6875, 241476),
-                        ("forty ranges", of(40, &range), 22996, 831612),
-                        ("twelve joins", of(12, &join), 10358, 467744),
-                        ("forty joins", of(40, &join), 34606, 1597760),
-                        ("thirty of three kinds", of(30, &any), 22578, 763352),
+                        ("twelve ranges", of(12, &range), 12, 240964),
+                        ("forty ranges", of(40, &range), 40, 829788),
+                        ("twelve joins", of(12, &join), 12, 467232),
+                        ("forty joins", of(40, &join), 40, 1595936),
+                        ("thirty of three kinds", of(30, &any), 30, 762136),
                     ] {
                         let c = Case {
                             n: 20,
@@ -8272,16 +8301,284 @@ mod split_lookup {
                                 ],
                             )
                         };
-                        let (a, b) = (stub(&c), StubServer::start(Mode::Code(60)));
-                        let e = engine_for(&a, &b, &c, None).await;
-                        let limit = (count + CONNECTION, peak + SOCKET);
-                        let got = super::s9b3::least_of_runs(&e, c.q, limit).await;
-                        println!("T9b4-2 {name}: {got:?}");
-                        if got.0 > limit.0 || got.1 > limit.1 {
-                            failures.push(format!("{name}: {got:?}, want {:?}", (count, peak)));
+                        let got = held(&c, &grid());
+                        println!("T9b4-2 {name}: {} {}", got.statements, got.peak);
+                        if got.statements != statements || got.peak > peak {
+                            failures.push(format!(
+                                "{name}: {} statements, {} bytes, want {statements}, {peak}",
+                                got.statements, got.peak
+                            ));
                         }
                     }
                     assert!(failures.is_empty(), "T9b4-2:\n{}", failures.join("\n"));
+                }
+            }
+
+            /// Issue #989 step 9b-5: the staged nodes, held by the compiled
+            /// query, in the order they are staged.
+            mod s9b5 {
+                use super::*;
+
+                /// A join written before a range and an instant, each staged
+                /// after it is: the plan's order and the staging order differ.
+                /// Beside them `h`, whose histogram turns a request read at a
+                /// level raw, so all three are staged, checked and sent again.
+                const Q: &str = "sum(rate(m[12m]) / on(job) rate(n[12m])) \
+                     or sum(rate(n[24m])) or max by (i) (m) or max_over_time(h[12m])";
+
+                /// The node a statement is, `h`'s own read left out.
+                fn node(sql: &str) -> Option<&'static str> {
+                    [
+                        ("any_many", "join"),
+                        (" AS lookback", "instant"),
+                        (" AS grid_start", "range"),
+                    ]
+                    .into_iter()
+                    .find(|(needle, _)| sql.contains(needle))
+                    .map(|(_, name)| name)
+                }
+
+                /// [`Q`]'s replies: at a level every node is kept and `h`
+                /// holds a histogram; each raw node as given, else its rows.
+                fn asked(levels: bool, raw: [Option<i32>; 3]) -> Case {
+                    let or = |code: Option<i32>, rows| code.map_or(rows, Reply::Code);
+                    let [range, instant, join] = raw;
+                    Case {
+                        levels,
+                        ..case(
+                            "a join written first",
+                            Q,
+                            vec![
+                                (" AS row_shard", level_run()),
+                                (ROUTED, rr_hist_reply(1)),
+                                (LEVEL, kept_row()),
+                                ("any_many", or(join, kept_row())),
+                                (" AS lookback", or(instant, raw_run())),
+                                (" AS range_ms", or(range, kept_row())),
+                                (PAIRED, Reply::Empty(paired_header())),
+                            ],
+                        )
+                    }
+                }
+
+                async fn asked_of(c: &Case) -> (StubServer, StubServer, MetricsEngine) {
+                    let (a, b) = (stub(c), StubServer::start(Mode::Code(60)));
+                    let e = engine_for(&a, &b, c, None).await;
+                    (a, b, e)
+                }
+
+                /// The breach that ends the request when each raw statement
+                /// holding all of `needles` names another tenant, and how many
+                /// statements were sent before it.
+                async fn breach(
+                    levels: bool,
+                    org: Option<&'static str>,
+                    needles: &[&str],
+                ) -> (String, usize) {
+                    let c = asked(levels, [None; 3]);
+                    let (a, _b, e) = asked_of(&c).await;
+                    let expr = pulsus_promql::parse(Q).expect("parses");
+                    let from = a.recorded().len();
+                    // Raw statements alone read the samples by this line.
+                    let mut held = vec!["FROM metric_samples\n", " AS grid_start"];
+                    held.extend(needles);
+                    let own = format!("org_id = '{}'", org.unwrap_or(""));
+                    super::super::super::super::super::render::alteration::set(
+                        &held,
+                        &own,
+                        "org_id = 't9'",
+                    );
+                    let got = e.query(&tenant(org), &expr, &grid()).await.map(|_| ());
+                    super::super::super::super::super::render::alteration::clear();
+                    assert!(tenancy_breach(&got), "{needles:?}: {got:?}");
+                    (format!("{got:?}"), a.recorded().len() - from)
+                }
+
+                /// Each surface the staging order decides, read raw or,
+                /// `levels`, at a level and then again raw. The stages show
+                /// each round. What is left open and the dispatch are the
+                /// first round's; the refusals and the errors the last's.
+                async fn orders(levels: bool, org: Option<&'static str>) -> Vec<String> {
+                    let expr = pulsus_promql::parse(Q).expect("parses");
+                    let t = tenant(org);
+                    let mut out = Vec::new();
+
+                    let (_a, _b, e) = asked_of(&asked(levels, [None; 3])).await;
+                    let (_, _, x) = e
+                        .query_explained(&t, &expr, &grid())
+                        .await
+                        .expect("explained");
+                    let stages: Vec<String> = x
+                        .stages
+                        .iter()
+                        .filter(|s| ["pushed_aggregate", "grouped_fetch"].contains(&s.name))
+                        .map(|s| {
+                            let again = s.note.as_deref().is_some_and(|n| n.contains("again raw"));
+                            let again = if again { " again" } else { "" };
+                            format!("{}{again}", node(&s.sql).expect("a node"))
+                        })
+                        .collect();
+                    out.push(format!("stages {}", stages.join(", ")));
+                    let open: Vec<&str> = x
+                        .undetermined
+                        .iter()
+                        .filter_map(|u| u.split(':').next())
+                        .filter(|u| u.starts_with("node"))
+                        .collect();
+                    out.push(format!("open {}", open.join(", ")));
+
+                    // The statements in the order they are dispatched, which
+                    // an engine that withholds them keeps.
+                    let (_a, _b, e) = asked_of(&asked(levels, [None; 3])).await;
+                    let e = e.explain_only();
+                    let _ = e.query(&t, &expr, &grid()).await;
+                    let sent = e.take_explain_only().statements;
+                    let sent: Vec<&str> = sent.iter().filter_map(|w| node(&w.sql)).collect();
+                    out.push(format!("dispatched {}", sent.join(", ")));
+
+                    // The first of the breaching nodes is the one refused,
+                    // and nothing of its round is sent.
+                    let mut alone = Vec::new();
+                    for (name, needle) in [
+                        ("range", " AS range_ms"),
+                        ("instant", " AS lookback"),
+                        ("join", "any_many"),
+                    ] {
+                        alone.push((name, breach(levels, org, &[needle]).await));
+                    }
+                    for (what, needles) in [
+                        ("all three", &[][..]),
+                        // `m`'s series: the range reads `n` alone.
+                        ("instant and join", &["'9060001'"]),
+                    ] {
+                        let got = breach(levels, org, needles).await;
+                        let first: Vec<&str> = alone
+                            .iter()
+                            .filter(|(_, b)| *b == got)
+                            .map(|(name, _)| *name)
+                            .collect();
+                        out.push(format!(
+                            "refused of {what}: {}, {} sent",
+                            first.join(" or "),
+                            got.1
+                        ));
+                    }
+
+                    // The first of the failing nodes is the error returned.
+                    for raw in [
+                        [Some(47), Some(62), Some(43)],
+                        [None, Some(62), Some(43)],
+                        [None, None, Some(43)],
+                    ] {
+                        let (_a, _b, e) = asked_of(&asked(levels, raw)).await;
+                        let got = e.query(&t, &expr, &grid()).await.map(|_| ());
+                        let code = match &got {
+                            Err(crate::ReadError::Clickhouse(
+                                pulsus_clickhouse::ChError::Server { code, .. },
+                            )) => *code,
+                            _ => panic!("{raw:?}: {got:?}"),
+                        };
+                        out.push(format!("failed {raw:?}: {code}"));
+                    }
+                    out
+                }
+
+                /// **T9b5-1**: in the order staged, whatever the plan's: the
+                /// explain stages, the entries of what is left open, the
+                /// check before sending, the dispatch, and which error is
+                /// returned; read raw, and at a level and then again raw
+                /// ([`orders`] says which round shows what); both tenants.
+                #[tokio::test]
+                async fn t9b5_1_the_staged_nodes_keep_their_order() {
+                    let rest = |open: &str, sent: usize| {
+                        [
+                            format!("open {open}"),
+                            "dispatched range, instant, join".to_string(),
+                            format!("refused of all three: range, {sent} sent"),
+                            format!("refused of instant and join: instant, {sent} sent"),
+                            "failed [Some(47), Some(62), Some(43)]: 47".to_string(),
+                            "failed [None, Some(62), Some(43)]: 62".to_string(),
+                            "failed [None, None, Some(43)]: 43".to_string(),
+                        ]
+                    };
+                    // A raw listed instant leaves nothing open.
+                    for (levels, stages, open, sent) in [
+                        (false, "stages range, instant, join", "node 44, node 0", 0),
+                        (
+                            true,
+                            "stages range, instant, join, range again, instant again, join again",
+                            "node 44, node 65, node 0",
+                            4,
+                        ),
+                    ] {
+                        let mut want = vec![stages.to_string()];
+                        want.extend(rest(open, sent));
+                        for org in [None, Some("t2")] {
+                            assert_eq!(orders(levels, org).await, want, "{levels} {org:?}");
+                        }
+                    }
+                }
+
+                /// **T9b5-2**: requests of many nodes read at a level, over 20
+                /// series, hold no more than recorded ([`held`]), to the
+                /// byte: kept; kept and then pushed again raw; and on steps
+                /// that are not bucket ends.
+                #[test]
+                fn t9b5_2_many_level_nodes_hold_no_more() {
+                    let range = |k: usize| format!("sum(rate(m[12m])) * {}", k + 1);
+                    let join =
+                        |k: usize| format!("sum(rate(m[12m]) / on(job) rate(n[12m])) * {}", k + 1);
+                    let any = |k: usize| {
+                        if k.is_multiple_of(2) {
+                            range(k)
+                        } else {
+                            join(k)
+                        }
+                    };
+                    let read = |k: usize| format!("max_over_time(m[12m]) * {}", k + 1);
+                    let of = |n: usize, f: &dyn Fn(usize) -> String| {
+                        (0..n).map(f).collect::<Vec<_>>().join(" or ")
+                    };
+                    let raw = " or max_over_time(h[12m])";
+                    let mut failures = Vec::new();
+                    for (name, q, past, statements, peak) in [
+                        ("one range", range(0), 0, 1, 41544),
+                        ("one range, filled", range(0), 80_000, 1, 41544),
+                        ("forty ranges", of(40, &range), 0, 40, 1416288),
+                        ("forty ranges, filled", of(40, &range), 80_000, 40, 1416288),
+                        ("twelve joins", of(12, &join), 0, 12, 590956),
+                        ("no node, filled", of(12, &read), 80_000, 12, 405675),
+                        ("twelve again raw", of(12, &any) + raw, 0, 25, 538202),
+                        ("thirty-two again raw", of(32, &any) + raw, 0, 65, 1535709),
+                    ] {
+                        let c = Case {
+                            n: 20,
+                            ..case(
+                                name,
+                                Box::leak(q.into_boxed_str()),
+                                vec![
+                                    ("max, sum, count, inc, flags, h, labels, shard FROM (", {
+                                        if name.ends_with("again raw") {
+                                            rr_hist_reply(1)
+                                        } else {
+                                            level_rows(0..20)
+                                        }
+                                    }),
+                                    (" AS grid_start", kept_row()),
+                                ],
+                            )
+                        };
+                        let p = grid_past(past);
+                        let got = held(&c, &p);
+                        println!("T9b5-2 {name}: {} {}", got.statements, got.peak);
+                        if got.statements != statements || got.peak > peak {
+                            failures.push(format!(
+                                "{name}: {} statements, {} bytes, want {statements}, {peak}",
+                                got.statements, got.peak
+                            ));
+                        }
+                    }
+                    assert!(failures.is_empty(), "T9b5-2:\n{}", failures.join("\n"));
                 }
             }
         }

@@ -291,6 +291,38 @@ impl StagedNode {
     }
 }
 
+/// Issue #989 step 9b-5: the nodes staged for the phase about to be sent,
+/// in the order they were staged. A type of its own because the compiled
+/// query holds the only one: what is explained, checked, sent, or keeps the
+/// listed reads apart cannot be another list.
+pub(super) struct StagedNodes(Vec<StagedNode>);
+
+impl StagedNodes {
+    /// None staged: a query just compiled.
+    pub(super) const fn none() -> Self {
+        StagedNodes(Vec::new())
+    }
+
+    /// A round's nodes, once its last is staged.
+    pub(super) fn hold(&mut self, staged: Vec<StagedNode>) {
+        self.0 = staged;
+    }
+
+    pub(super) fn iter(&self) -> std::slice::Iter<'_, StagedNode> {
+        self.0.iter()
+    }
+
+    /// Whether nothing is staged: a node with no statement is a staged one.
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The nodes, to be sent; none are left.
+    pub(super) fn take(&mut self) -> Vec<StagedNode> {
+        std::mem::take(&mut self.0)
+    }
+}
+
 /// What a staged node's rows are read by, by the rows' kind.
 pub(super) enum StagedKind {
     /// Shape B, its runs. P4b: over a level-routed selector, its level part.
