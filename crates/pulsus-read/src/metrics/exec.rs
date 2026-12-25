@@ -14526,7 +14526,15 @@ mod verdict_tests {
             (shape, "NodeForm::Sided {", &["level_range", "join"]),
             // A concrete name's members, for stage P and for P9.
             (product, ".mem_of_lookup(", &["raw_instant_node"]),
-            (product, "recorded(records, ", &["raw_again"; 3]),
+            (product, "KeptSides::of(", &["raw_again"]),
+            (product, "kept.take(", &["raw_again"; 3]),
+            // The plan a kept node is staged again over: chosen once, for
+            // its preparation, its declined reads and what is sent.
+            (
+                product,
+                "&cq.raw_plan",
+                &["read_selectors", "continue_reads"],
+            ),
             // A declined node's reads, written for a stager and a decline.
             (
                 product,
@@ -14537,9 +14545,10 @@ mod verdict_tests {
             // read's form names.
             (product, "Conditions::of(", &["new", "new"]),
             (product, "ChosenSeries::of(", &["choose_routed"]),
-            // A join's operands, in order: staged, staged again, rendered.
-            (product, ".sides()", &["read_selectors", "raw_again"]),
-            (shape, "j.sides()", &["specs"]),
+            // A join's operands, in order: put in position for either
+            // caller, and rendered.
+            (product, ".sides()", &[]),
+            (shape, ".sides()", &["join", "specs"]),
             // A join's side, kept until its node is staged.
             (product, "join_sides.push(", &["read_selectors"]),
             (product, ".into_lookup()", &["of"]),
@@ -14562,6 +14571,16 @@ mod verdict_tests {
             if got != want {
                 failures.push(format!("`{needle}`: {got:?}, want {want:?}"));
             }
+        }
+        // A selector is given once: no function takes it and its ID too.
+        let both: Vec<&str> = regex::Regex::new(r"\bfn (\w+)(?:<[^(]*>)?\(([^{;]*?)\) (?:->|\{)")
+            .expect("a pattern")
+            .captures_iter(product)
+            .filter(|c| c[2].contains(": &SelectorSpec") && c[2].contains(": SelectorId"))
+            .map(|c| c.get(1).expect("a name").as_str())
+            .collect();
+        if !both.is_empty() {
+            failures.push(format!("a selector and its ID: {both:?}"));
         }
         // An explain stage's name is spelled once.
         for stage in [
