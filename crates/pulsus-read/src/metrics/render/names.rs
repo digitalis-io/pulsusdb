@@ -470,27 +470,6 @@ impl SideForm {
         }
     }
 
-    /// The side as a routed read names it, by its ID statement `ids` or by
-    /// its list.
-    /// From [`SideForm::series`], so the side's variants are classified
-    /// once.
-    pub fn named(&self, ids: &str) -> Named {
-        match self.series(ids) {
-            SideSeries::Known { list, .. } => Named::Inline {
-                list: list.to_string(),
-            },
-            // A table side holds no list; it is a level side, and only a
-            // raw side is asked how a routed read names it. Issue #989 step
-            // 8: a listed raw join side holds no members, so its re-read
-            // keeps its ID statement and reads its labels from its rows.
-            SideSeries::Ids { ids }
-            | SideSeries::Table { ids, .. }
-            | SideSeries::ListedIds { ids, .. } => Named::Lookup {
-                ids: ids.to_string(),
-            },
-        }
-    }
-
     /// How the side's statements name its series.
     pub fn series<'a>(&'a self, ids_sql: &'a str) -> SideSeries<'a> {
         match self {
@@ -607,10 +586,12 @@ impl Named {
         Named::Lookup { ids }
     }
 
-    /// Issue #989 step 9b-2: the text that names the series.
-    pub(in crate::metrics) fn into_text(self) -> String {
-        let (Named::Inline { list: text } | Named::Lookup { ids: text }) = self;
-        text
+    /// Issue #989 step 9b-3: its ID statement; itself when a list names it.
+    pub(in crate::metrics) fn into_lookup(self) -> Result<String, Named> {
+        match self {
+            Named::Lookup { ids } => Ok(ids),
+            list => Err(list),
+        }
     }
 
     /// The form borrowed, as its renderer and decoders read it.
@@ -902,14 +883,6 @@ mod tests {
         for once in [false, true] {
             for name in [TableName::Lhs, TableName::Rhs] {
                 let side = SideForm::Table { once, name };
-                let named = side.named("Q");
-                if named
-                    != (Named::Lookup {
-                        ids: "Q".to_string(),
-                    })
-                {
-                    failures.push(format!("{side:?}: named {named:?}"));
-                }
                 if side.series_ids() != once {
                     failures.push(format!("{side:?}: series_ids {}", side.series_ids()));
                 }
@@ -1272,74 +1245,25 @@ mod tests {
         assert!(failures.is_empty(), "U8-5:\n{}", failures.join("\n"));
     }
 
-    /// **T62b-7**: a pushed side's routed form follows its side form: the
-    /// lookup forms name the ID statement, the listed forms the list, and
-    /// the form and label source agree.
+    /// **T62b-7**: a routed read's form and its labels' source agree: a
+    /// lookup's labels come with its rows, a list's from the list.
     #[test]
-    fn t62b_7_a_side_names_its_series_as_its_form_says() {
-        let listed = |once: bool| {
-            let (list, members) = ("L".to_string(), "M".to_string());
-            if once {
-                SideForm::ListedOnce { list, members }
-            } else {
-                SideForm::Listed { list, members }
-            }
-        };
-        let mut failures = Vec::new();
-        for (form, want) in [
+    fn t62b_7_a_naming_and_its_label_source_agree() {
+        for (named, form, labels) in [
             (
-                SideForm::Lookup,
-                Named::Lookup {
-                    ids: "Q".to_string(),
-                },
+                Named::Lookup { ids: "Q".into() },
+                Form::Lookup,
+                LabelSource::Rows,
             ),
             (
-                SideForm::LookupOnce,
-                Named::Lookup {
-                    ids: "Q".to_string(),
-                },
-            ),
-            (
-                listed(false),
-                Named::Inline {
-                    list: "L".to_string(),
-                },
-            ),
-            (
-                listed(true),
-                Named::Inline {
-                    list: "L".to_string(),
-                },
-            ),
-            // Issue #989 step 8 (U8-3): a listed raw join side holds no
-            // members, so its re-read keeps the ID statement.
-            (
-                SideForm::ListedIds {
-                    list: "L".to_string(),
-                },
-                Named::Lookup {
-                    ids: "Q".to_string(),
-                },
+                Named::Inline { list: "L".into() },
+                Form::Inline,
+                LabelSource::List,
             ),
         ] {
-            let got = form.named("Q");
-            if got != want {
-                failures.push(format!("{form:?}: {got:?}, want {want:?}"));
-            }
-            let agree = match (got.form(), got.as_ref().labels_from()) {
-                (Form::Lookup, LabelSource::Rows) => matches!(got, Named::Lookup { .. }),
-                (Form::Inline, LabelSource::List) => matches!(got, Named::Inline { .. }),
-                _ => false,
-            };
-            if !agree {
-                failures.push(format!(
-                    "{got:?}: form {:?}, labels {:?}",
-                    got.form(),
-                    got.as_ref().labels_from()
-                ));
-            }
+            assert!(named.form() == form, "T62b-7: {named:?}");
+            assert!(named.as_ref().labels_from() == labels, "T62b-7: {named:?}");
         }
-        assert!(failures.is_empty(), "T62b-7:\n{}", failures.join("\n"));
     }
 
     /// The metrics product files' code, cut at `mod tests`, with comment

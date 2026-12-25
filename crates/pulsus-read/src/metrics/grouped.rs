@@ -351,6 +351,14 @@ pub struct JoinShape {
     pub matching: Option<MatchSpec>,
 }
 
+impl JoinShape {
+    /// Issue #989 step 9b-3: the operands in the order a join's sides are
+    /// listed, staged and rendered in: left, then right.
+    pub fn sides(&self) -> [&JoinSide; 2] {
+        [&self.lhs, &self.rhs]
+    }
+}
+
 /// Issue #579 part 5: a C-match node's matching — `on` or `ignoring`, its
 /// labels, and its grouping.
 #[derive(Debug, Clone, PartialEq)]
@@ -422,7 +430,10 @@ impl PushShape {
     /// selector.
     pub fn selector_ids(&self) -> impl Iterator<Item = SelectorId> + '_ {
         let (first, rhs) = match &self.kind {
-            PushKind::Join(j) => (j.lhs.selector, Some(j.rhs.selector)),
+            PushKind::Join(j) => {
+                let [lhs, rhs] = j.sides();
+                (lhs.selector, Some(rhs.selector))
+            }
             _ => (self.selector(), None),
         };
         std::iter::once(first).chain(rhs)

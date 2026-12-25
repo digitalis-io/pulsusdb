@@ -1,0 +1,538 @@
+=== listed instant too large | None | max by (job) (m)
+  from 1: answers, charge 40
+    1542 37853e7db778b688 "(SELECT toUInt8(3) AS arm, f"
+  explained ["[(\"job\", \"x\")] [(19af21df180, 402c000000000000), (19af228ee00, 4043000000000000)]"] Annotations { index: {}, items: [] }
+    stage series_resolution [label cache: 20 matching series] None
+    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
+    stage sample_fetch [72fa9e980794062d] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans b4b3aa48670f428d
+    requests, plain and explained: (1, 0) (1, 0)
+    plain answers the same: true
+    sent as plain: true
+    plain's rounds: 37853e7db778b688 | 
+    plain's first round is the listing: true
+    budget 40: Ok(()); Ok(())
+    budget 39: Err(QueryTooBroad(MetricSamples { cap: 39 })); Err(QueryTooBroad(MetricSamples { cap: 39 }))
+  explain-only requests (0, 0)
+    listed 1542 37853e7db778b688 "(SELECT toUInt8(3) AS arm, f"
+    stage series_resolution [label cache: 20 matching series] None
+    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
+    stage sample_fetch [72fa9e980794062d] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans b4b3aa48670f428d
+  to 2979: the modes as at its first: true
+  from 2980: answers, charge 1
+    2979 3a4f82977884893d "WITH 1764984960000 AS grid_s"
+  explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
+    stage series_resolution [label cache: 20 matching series] None
+    stage grouped_fetch [ab1592bf3f19ced5] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
+    requests, plain and explained: (1, 0) (1, 0)
+    plain answers the same: true
+    sent as plain: true
+    plain's rounds: 3a4f82977884893d | 
+    plain's first round is the listing: true
+    budget 1: Ok(()); Ok(())
+    budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
+  explain-only requests (0, 0)
+    listed 2979 3a4f82977884893d "WITH 1764984960000 AS grid_s"
+    stage series_resolution [label cache: 20 matching series] None
+    stage grouped_fetch [ab1592bf3f19ced5] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
+
+=== listed instant too large | Some("t2") | max by (job) (m)
+  from 1: answers, charge 40
+    1546 235caa4fb16ee270 "(SELECT toUInt8(3) AS arm, f"
+  explained ["[(\"job\", \"x\")] [(19af21df180, 402c000000000000), (19af228ee00, 4043000000000000)]"] Annotations { index: {}, items: [] }
+    stage series_resolution [label cache: 20 matching series] None
+    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
+    stage sample_fetch [e6c2e1f5784cc6b1] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans b4b3aa48670f428d
+    requests, plain and explained: (1, 0) (1, 0)
+    plain answers the same: true
+    sent as plain: true
+    plain's rounds: 235caa4fb16ee270 | 
+    plain's first round is the listing: true
+    budget 40: Ok(()); Ok(())
+    budget 39: Err(QueryTooBroad(MetricSamples { cap: 39 })); Err(QueryTooBroad(MetricSamples { cap: 39 }))
+  explain-only requests (0, 0)
+    listed 1546 235caa4fb16ee270 "(SELECT toUInt8(3) AS arm, f"
+    stage series_resolution [label cache: 20 matching series] None
+    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
+    stage sample_fetch [e6c2e1f5784cc6b1] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans b4b3aa48670f428d
+  to 2983: the modes as at its first: true
+  from 2984: answers, charge 1
+    2983 ed9f20021819bb3d "WITH 1764984960000 AS grid_s"
+  explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
+    stage series_resolution [label cache: 20 matching series] None
+    stage grouped_fetch [6523d8fc2d381115] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
+    requests, plain and explained: (1, 0) (1, 0)
+    plain answers the same: true
+    sent as plain: true
+    plain's rounds: ed9f20021819bb3d | 
+    plain's first round is the listing: true
+    budget 1: Ok(()); Ok(())
+    budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
+  explain-only requests (0, 0)
+    listed 2983 ed9f20021819bb3d "WITH 1764984960000 AS grid_s"
+    stage series_resolution [label cache: 20 matching series] None
+    stage grouped_fetch [6523d8fc2d381115] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
+
+=== groups instant too large | None | max by (job) ({__name__=~"m|n"})
+  from 1: answers, charge 40
+    661 ed9bbefad6457457 "SELECT fingerprint, unix_mil"
+    824 e56d953d48cb45eb "SELECT fingerprint, unix_mil"
+  explained ["[(\"job\", \"x\")] [(19af21df180, 402c000000000000), (19af228ee00, 4043000000000000)]"] Annotations { index: {}, items: [] }
+    stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
+    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
+    stage sample_fetch [21d4f56854e21978] None
+    stage hist_sample_fetch [f56018131e9a27cc] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans b4b3aa48670f428d
+    requests, plain and explained: (2, 0) (2, 0)
+    plain answers the same: true
+    sent as plain: true
+    plain's rounds: ed9bbefad6457457 e56d953d48cb45eb | 
+    plain's first round is the listing: true
+    budget 40: Ok(()); Ok(())
+    budget 39: Err(QueryTooBroad(MetricSamples { cap: 39 })); Err(QueryTooBroad(MetricSamples { cap: 39 }))
+  explain-only requests (0, 0)
+    listed 824 e56d953d48cb45eb "SELECT fingerprint, unix_mil"
+    listed 661 ed9bbefad6457457 "SELECT fingerprint, unix_mil"
+    stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
+    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
+    stage sample_fetch [21d4f56854e21978] None
+    stage hist_sample_fetch [f56018131e9a27cc] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans b4b3aa48670f428d
+  to 1982: the modes as at its first: true
+  from 1983: answers, charge 40
+    1982 bd31008ea9f7fc9b "(SELECT toUInt8(3) AS arm, f"
+  explained ["[(\"job\", \"x\")] [(19af21df180, 402c000000000000), (19af228ee00, 4043000000000000)]"] Annotations { index: {}, items: [] }
+    stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
+    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
+    stage sample_fetch [91f8e0d1878916de] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans b4b3aa48670f428d
+    requests, plain and explained: (1, 0) (1, 0)
+    plain answers the same: true
+    sent as plain: true
+    plain's rounds: bd31008ea9f7fc9b | 
+    plain's first round is the listing: true
+    budget 40: Ok(()); Ok(())
+    budget 39: Err(QueryTooBroad(MetricSamples { cap: 39 })); Err(QueryTooBroad(MetricSamples { cap: 39 }))
+  explain-only requests (0, 0)
+    listed 1982 bd31008ea9f7fc9b "(SELECT toUInt8(3) AS arm, f"
+    stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
+    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
+    stage sample_fetch [91f8e0d1878916de] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans b4b3aa48670f428d
+  to 3259: the modes as at its first: true
+  from 3260: answers, charge 1
+    3259 4059e17b0922ac83 "WITH 1764984960000 AS grid_s"
+  explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
+    stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
+    stage grouped_fetch [465394aec56b0c7e] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
+    requests, plain and explained: (1, 0) (1, 0)
+    plain answers the same: true
+    sent as plain: true
+    plain's rounds: 4059e17b0922ac83 | 
+    plain's first round is the listing: true
+    budget 1: Ok(()); Ok(())
+    budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
+  explain-only requests (0, 0)
+    listed 3259 4059e17b0922ac83 "WITH 1764984960000 AS grid_s"
+    stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
+    stage grouped_fetch [465394aec56b0c7e] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
+
+=== groups instant too large | Some("t2") | max by (job) ({__name__=~"m|n"})
+  from 1: answers, charge 40
+    663 a0a56a0d467c4e83 "SELECT fingerprint, unix_mil"
+    826 a2ea69ddf63315e3 "SELECT fingerprint, unix_mil"
+  explained ["[(\"job\", \"x\")] [(19af21df180, 402c000000000000), (19af228ee00, 4043000000000000)]"] Annotations { index: {}, items: [] }
+    stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
+    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
+    stage sample_fetch [f113c4fc951d1bb0] None
+    stage hist_sample_fetch [1d3177b85cff97df] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans b4b3aa48670f428d
+    requests, plain and explained: (2, 0) (2, 0)
+    plain answers the same: true
+    sent as plain: true
+    plain's rounds: a0a56a0d467c4e83 a2ea69ddf63315e3 | 
+    plain's first round is the listing: true
+    budget 40: Ok(()); Ok(())
+    budget 39: Err(QueryTooBroad(MetricSamples { cap: 39 })); Err(QueryTooBroad(MetricSamples { cap: 39 }))
+  explain-only requests (0, 0)
+    listed 826 a2ea69ddf63315e3 "SELECT fingerprint, unix_mil"
+    listed 663 a0a56a0d467c4e83 "SELECT fingerprint, unix_mil"
+    stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
+    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
+    stage sample_fetch [f113c4fc951d1bb0] None
+    stage hist_sample_fetch [1d3177b85cff97df] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans b4b3aa48670f428d
+  to 1986: the modes as at its first: true
+  from 1987: answers, charge 40
+    1986 d42a9b5a7643fd98 "(SELECT toUInt8(3) AS arm, f"
+  explained ["[(\"job\", \"x\")] [(19af21df180, 402c000000000000), (19af228ee00, 4043000000000000)]"] Annotations { index: {}, items: [] }
+    stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
+    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
+    stage sample_fetch [6da1c35806eaa201] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans b4b3aa48670f428d
+    requests, plain and explained: (1, 0) (1, 0)
+    plain answers the same: true
+    sent as plain: true
+    plain's rounds: d42a9b5a7643fd98 | 
+    plain's first round is the listing: true
+    budget 40: Ok(()); Ok(())
+    budget 39: Err(QueryTooBroad(MetricSamples { cap: 39 })); Err(QueryTooBroad(MetricSamples { cap: 39 }))
+  explain-only requests (0, 0)
+    listed 1986 d42a9b5a7643fd98 "(SELECT toUInt8(3) AS arm, f"
+    stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
+    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
+    stage sample_fetch [6da1c35806eaa201] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans b4b3aa48670f428d
+  to 3263: the modes as at its first: true
+  from 3264: answers, charge 1
+    3263 8e2513c589eab231 "WITH 1764984960000 AS grid_s"
+  explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
+    stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
+    stage grouped_fetch [6bc0279e53f3633b] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
+    requests, plain and explained: (1, 0) (1, 0)
+    plain answers the same: true
+    sent as plain: true
+    plain's rounds: 8e2513c589eab231 | 
+    plain's first round is the listing: true
+    budget 1: Ok(()); Ok(())
+    budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
+  explain-only requests (0, 0)
+    listed 3263 8e2513c589eab231 "WITH 1764984960000 AS grid_s"
+    stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
+    stage grouped_fetch [6bc0279e53f3633b] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
+
+=== raw range past the cap | None | sum(rate(m[5m]))
+  from 1: answers, charge 1
+    6639 289792b6e184fef2 "WITH 1764984960000 AS grid_s"
+  explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
+    stage series_resolution [label cache: 20 matching series] None
+    stage pushed_aggregate [8396892676c42059] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
+    undetermined node 0: its selectors are read again if this statement's rows decline it
+    requests, plain and explained: (1, 0) (1, 0)
+    plain answers the same: true
+    sent as plain: true
+    plain's rounds: 289792b6e184fef2 | 
+    plain's first round is the listing: true
+    budget 1: Ok(()); Ok(())
+    budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
+  explain-only requests (0, 0)
+    listed 6639 289792b6e184fef2 "WITH 1764984960000 AS grid_s"
+    stage series_resolution [label cache: 20 matching series] None
+    stage pushed_aggregate [8396892676c42059] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
+    undetermined node 0: its selectors are read again if this statement's rows decline it
+  to 5273: the modes as at its first: true
+  from 5274: answers, charge 1
+    5273 3236d32fd07d0f70 "WITH 1764984960000 AS grid_s"
+  explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
+    stage series_resolution [label cache: 20 matching series] None
+    stage pushed_aggregate [ce58a478a5003e4b] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
+    undetermined node 0: its selectors are read again if this statement's rows decline it
+    requests, plain and explained: (1, 0) (1, 0)
+    plain answers the same: true
+    sent as plain: true
+    plain's rounds: 3236d32fd07d0f70 | 
+    plain's first round is the listing: true
+    budget 1: Ok(()); Ok(())
+    budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
+  explain-only requests (0, 0)
+    listed 5273 3236d32fd07d0f70 "WITH 1764984960000 AS grid_s"
+    stage series_resolution [label cache: 20 matching series] None
+    stage pushed_aggregate [ce58a478a5003e4b] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
+    undetermined node 0: its selectors are read again if this statement's rows decline it
+
+=== raw range past the cap | Some("t2") | sum(rate(m[5m]))
+  from 1: answers, charge 1
+    6657 08fdc9782475be6f "WITH 1764984960000 AS grid_s"
+  explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
+    stage series_resolution [label cache: 20 matching series] None
+    stage pushed_aggregate [7a5dc69c04fc9e0c] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
+    undetermined node 0: its selectors are read again if this statement's rows decline it
+    requests, plain and explained: (1, 0) (1, 0)
+    plain answers the same: true
+    sent as plain: true
+    plain's rounds: 08fdc9782475be6f | 
+    plain's first round is the listing: true
+    budget 1: Ok(()); Ok(())
+    budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
+  explain-only requests (0, 0)
+    listed 6657 08fdc9782475be6f "WITH 1764984960000 AS grid_s"
+    stage series_resolution [label cache: 20 matching series] None
+    stage pushed_aggregate [7a5dc69c04fc9e0c] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
+    undetermined node 0: its selectors are read again if this statement's rows decline it
+  to 5277: the modes as at its first: true
+  from 5278: answers, charge 1
+    5277 34afe4c456834ebe "WITH 1764984960000 AS grid_s"
+  explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
+    stage series_resolution [label cache: 20 matching series] None
+    stage pushed_aggregate [e2cf9faf8de69568] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
+    undetermined node 0: its selectors are read again if this statement's rows decline it
+    requests, plain and explained: (1, 0) (1, 0)
+    plain answers the same: true
+    sent as plain: true
+    plain's rounds: 34afe4c456834ebe | 
+    plain's first round is the listing: true
+    budget 1: Ok(()); Ok(())
+    budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
+  explain-only requests (0, 0)
+    listed 5277 34afe4c456834ebe "WITH 1764984960000 AS grid_s"
+    stage series_resolution [label cache: 20 matching series] None
+    stage pushed_aggregate [e2cf9faf8de69568] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
+    undetermined node 0: its selectors are read again if this statement's rows decline it
+
+=== a join before an instant, both too large | None | sum(rate(m[5m]) / on(job) rate(n[5m])) or max by (i) (n)
+  from 1: answers, charge 60
+    1542 292a86b199ce3fd1 "(SELECT toUInt8(3) AS arm, f"
+    1542 95734ed8df105951 "(SELECT toUInt8(3) AS arm, f"
+    1542 9c879bfb09ea454c "(SELECT toUInt8(3) AS arm, f"
+  explained [] Annotations { index: {}, items: [] }
+    stage series_resolution [label cache: 20 matching series] None
+    stage series_resolution [label cache: 20 matching series] None
+    stage series_resolution [label cache: 20 matching series] None
+    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
+    stage sample_fetch [0ef72e29a04b46ee] None
+    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 62e02eb33657d940
+    requests, plain and explained: (3, 0) (3, 0)
+    plain answers the same: true
+    sent as plain: true
+    plain's rounds: 292a86b199ce3fd1 95734ed8df105951 9c879bfb09ea454c | 
+    plain's first round is the listing: true
+    budget 60: Ok(()); Ok(())
+    budget 59: Err(QueryTooBroad(MetricSamples { cap: 59 })); Err(QueryTooBroad(MetricSamples { cap: 59 }))
+  explain-only requests (0, 0)
+    listed 1542 292a86b199ce3fd1 "(SELECT toUInt8(3) AS arm, f"
+    listed 1542 95734ed8df105951 "(SELECT toUInt8(3) AS arm, f"
+    listed 1542 9c879bfb09ea454c "(SELECT toUInt8(3) AS arm, f"
+    stage series_resolution [label cache: 20 matching series] None
+    stage series_resolution [label cache: 20 matching series] None
+    stage series_resolution [label cache: 20 matching series] None
+    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
+    stage sample_fetch [0ef72e29a04b46ee] None
+    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 62e02eb33657d940
+  to 2041: the modes as at its first: true
+  from 2042: answers, charge 20
+    2041 d2545967672eda64 "WITH CAST(['9060001', '90600"
+  explained [] Annotations { index: {}, items: [] }
+    stage series_resolution [label cache: 20 matching series] None
+    stage series_resolution [label cache: 20 matching series] None
+    stage series_resolution [label cache: 20 matching series] None
+    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
+    stage sample_fetch [0ef72e29a04b46ee] None
+    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    stage combined_read [d2fd82a4193a5904] Some("issue #904 part 4: 3 listed reads in one statement")
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 62e02eb33657d940
+    requests, plain and explained: (1, 0) (1, 0)
+    plain answers the same: true
+    sent as plain: true
+    plain's rounds: d2545967672eda64 | 
+    plain's first round is the listing: true
+    budget 20: Ok(()); Ok(())
+    budget 19: Err(QueryTooBroad(MetricSamples { cap: 19 })); Err(QueryTooBroad(MetricSamples { cap: 19 }))
+  explain-only requests (0, 0)
+    listed 2041 d2545967672eda64 "WITH CAST(['9060001', '90600"
+    stage series_resolution [label cache: 20 matching series] None
+    stage series_resolution [label cache: 20 matching series] None
+    stage series_resolution [label cache: 20 matching series] None
+    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
+    stage sample_fetch [0ef72e29a04b46ee] None
+    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    stage combined_read [d2fd82a4193a5904] Some("issue #904 part 4: 3 listed reads in one statement")
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 62e02eb33657d940
+  to 2801: the modes as at its first: true
+  from 2802: answers, charge 41
+    1542 292a86b199ce3fd1 "(SELECT toUInt8(3) AS arm, f"
+    1542 95734ed8df105951 "(SELECT toUInt8(3) AS arm, f"
+    2801 d2df92b660533489 "WITH 1764984960000 AS grid_s"
+  explained ["[(\"i\", \"200\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
+    stage series_resolution [label cache: 20 matching series] None
+    stage series_resolution [label cache: 20 matching series] None
+    stage series_resolution [label cache: 20 matching series] None
+    stage grouped_fetch [d456455a937b4bba] None
+    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 7e2f780ca9f2e203
+    requests, plain and explained: (3, 0) (3, 0)
+    plain answers the same: true
+    sent as plain: true
+    plain's rounds: 292a86b199ce3fd1 95734ed8df105951 d2df92b660533489 | 
+    plain's first round is the listing: true
+    budget 41: Ok(()); Ok(())
+    budget 40: Err(QueryTooBroad(MetricSamples { cap: 40 })); Err(QueryTooBroad(MetricSamples { cap: 40 }))
+  explain-only requests (0, 0)
+    listed 1542 292a86b199ce3fd1 "(SELECT toUInt8(3) AS arm, f"
+    listed 1542 95734ed8df105951 "(SELECT toUInt8(3) AS arm, f"
+    listed 2801 d2df92b660533489 "WITH 1764984960000 AS grid_s"
+    stage series_resolution [label cache: 20 matching series] None
+    stage series_resolution [label cache: 20 matching series] None
+    stage series_resolution [label cache: 20 matching series] None
+    stage grouped_fetch [d456455a937b4bba] None
+    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 7e2f780ca9f2e203
+  to 12154: the modes as at its first: true
+  from 12155: answers, charge 2
+    12154 003b4d8d2a9db2d9 "WITH 1764984960000 AS grid_s"
+    2801 d2df92b660533489 "WITH 1764984960000 AS grid_s"
+  explained ["[] [(19af16e2980, 401c000000000000)]", "[(\"i\", \"200\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
+    stage series_resolution [label cache: 20 matching series] None
+    stage series_resolution [label cache: 20 matching series] None
+    stage series_resolution [label cache: 20 matching series] None
+    stage grouped_fetch [d456455a937b4bba] None
+    stage pushed_aggregate [a0f4fbc3421b929c] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
+    undetermined node 0: its selectors are read again if this statement's rows decline it
+    requests, plain and explained: (2, 0) (2, 0)
+    plain answers the same: true
+    sent as plain: true
+    plain's rounds: 003b4d8d2a9db2d9 d2df92b660533489 | 
+    plain's first round is the listing: true
+    budget 2: Ok(()); Ok(())
+    budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))
+  explain-only requests (0, 0)
+    listed 12154 003b4d8d2a9db2d9 "WITH 1764984960000 AS grid_s"
+    listed 2801 d2df92b660533489 "WITH 1764984960000 AS grid_s"
+    stage series_resolution [label cache: 20 matching series] None
+    stage series_resolution [label cache: 20 matching series] None
+    stage series_resolution [label cache: 20 matching series] None
+    stage grouped_fetch [d456455a937b4bba] None
+    stage pushed_aggregate [a0f4fbc3421b929c] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
+    undetermined node 0: its selectors are read again if this statement's rows decline it
+
+=== a join before an instant, both too large | Some("t2") | sum(rate(m[5m]) / on(job) rate(n[5m])) or max by (i) (n)
+  from 1: answers, charge 60
+    1546 2a952a5a357db166 "(SELECT toUInt8(3) AS arm, f"
+    1546 e4bb35ba35046e0e "(SELECT toUInt8(3) AS arm, f"
+    1546 feb5e2cc7bab9ab9 "(SELECT toUInt8(3) AS arm, f"
+  explained [] Annotations { index: {}, items: [] }
+    stage series_resolution [label cache: 20 matching series] None
+    stage series_resolution [label cache: 20 matching series] None
+    stage series_resolution [label cache: 20 matching series] None
+    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
+    stage sample_fetch [453f4f79cefda6b1] None
+    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 62e02eb33657d940
+    requests, plain and explained: (3, 0) (3, 0)
+    plain answers the same: true
+    sent as plain: true
+    plain's rounds: 2a952a5a357db166 e4bb35ba35046e0e feb5e2cc7bab9ab9 | 
+    plain's first round is the listing: true
+    budget 60: Ok(()); Ok(())
+    budget 59: Err(QueryTooBroad(MetricSamples { cap: 59 })); Err(QueryTooBroad(MetricSamples { cap: 59 }))
+  explain-only requests (0, 0)
+    listed 1546 2a952a5a357db166 "(SELECT toUInt8(3) AS arm, f"
+    listed 1546 feb5e2cc7bab9ab9 "(SELECT toUInt8(3) AS arm, f"
+    listed 1546 e4bb35ba35046e0e "(SELECT toUInt8(3) AS arm, f"
+    stage series_resolution [label cache: 20 matching series] None
+    stage series_resolution [label cache: 20 matching series] None
+    stage series_resolution [label cache: 20 matching series] None
+    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
+    stage sample_fetch [453f4f79cefda6b1] None
+    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 62e02eb33657d940
+  to 2045: the modes as at its first: true
+  from 2046: answers, charge 20
+    2045 b4ef32f87befae74 "WITH CAST(['9060001', '90600"
+  explained [] Annotations { index: {}, items: [] }
+    stage series_resolution [label cache: 20 matching series] None
+    stage series_resolution [label cache: 20 matching series] None
+    stage series_resolution [label cache: 20 matching series] None
+    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
+    stage sample_fetch [453f4f79cefda6b1] None
+    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    stage combined_read [822fc379b2614d1e] Some("issue #904 part 4: 3 listed reads in one statement")
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 62e02eb33657d940
+    requests, plain and explained: (1, 0) (1, 0)
+    plain answers the same: true
+    sent as plain: true
+    plain's rounds: b4ef32f87befae74 | 
+    plain's first round is the listing: true
+    budget 20: Ok(()); Ok(())
+    budget 19: Err(QueryTooBroad(MetricSamples { cap: 19 })); Err(QueryTooBroad(MetricSamples { cap: 19 }))
+  explain-only requests (0, 0)
+    listed 2045 b4ef32f87befae74 "WITH CAST(['9060001', '90600"
+    stage series_resolution [label cache: 20 matching series] None
+    stage series_resolution [label cache: 20 matching series] None
+    stage series_resolution [label cache: 20 matching series] None
+    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
+    stage sample_fetch [453f4f79cefda6b1] None
+    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    stage combined_read [822fc379b2614d1e] Some("issue #904 part 4: 3 listed reads in one statement")
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 62e02eb33657d940
+  to 2805: the modes as at its first: true
+  from 2806: answers, charge 41
+    1546 2a952a5a357db166 "(SELECT toUInt8(3) AS arm, f"
+    1546 feb5e2cc7bab9ab9 "(SELECT toUInt8(3) AS arm, f"
+    2805 f1a977363bf3c329 "WITH 1764984960000 AS grid_s"
+  explained ["[(\"i\", \"200\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
+    stage series_resolution [label cache: 20 matching series] None
+    stage series_resolution [label cache: 20 matching series] None
+    stage series_resolution [label cache: 20 matching series] None
+    stage grouped_fetch [b19fca62cb2d6523] None
+    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 7e2f780ca9f2e203
+    requests, plain and explained: (3, 0) (3, 0)
+    plain answers the same: true
+    sent as plain: true
+    plain's rounds: 2a952a5a357db166 feb5e2cc7bab9ab9 f1a977363bf3c329 | 
+    plain's first round is the listing: true
+    budget 41: Ok(()); Ok(())
+    budget 40: Err(QueryTooBroad(MetricSamples { cap: 40 })); Err(QueryTooBroad(MetricSamples { cap: 40 }))
+  explain-only requests (0, 0)
+    listed 1546 2a952a5a357db166 "(SELECT toUInt8(3) AS arm, f"
+    listed 1546 feb5e2cc7bab9ab9 "(SELECT toUInt8(3) AS arm, f"
+    listed 2805 f1a977363bf3c329 "WITH 1764984960000 AS grid_s"
+    stage series_resolution [label cache: 20 matching series] None
+    stage series_resolution [label cache: 20 matching series] None
+    stage series_resolution [label cache: 20 matching series] None
+    stage grouped_fetch [b19fca62cb2d6523] None
+    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 7e2f780ca9f2e203
+  to 12164: the modes as at its first: true
+  from 12165: answers, charge 2
+    12164 989c36c095550ace "WITH 1764984960000 AS grid_s"
+    2805 f1a977363bf3c329 "WITH 1764984960000 AS grid_s"
+  explained ["[] [(19af16e2980, 401c000000000000)]", "[(\"i\", \"200\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
+    stage series_resolution [label cache: 20 matching series] None
+    stage series_resolution [label cache: 20 matching series] None
+    stage series_resolution [label cache: 20 matching series] None
+    stage grouped_fetch [b19fca62cb2d6523] None
+    stage pushed_aggregate [67df48412a80e8c1] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
+    undetermined node 0: its selectors are read again if this statement's rows decline it
+    requests, plain and explained: (2, 0) (2, 0)
+    plain answers the same: true
+    sent as plain: true
+    plain's rounds: 989c36c095550ace f1a977363bf3c329 | 
+    plain's first round is the listing: true
+    budget 2: Ok(()); Ok(())
+    budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))
+  explain-only requests (0, 0)
+    listed 12164 989c36c095550ace "WITH 1764984960000 AS grid_s"
+    listed 2805 f1a977363bf3c329 "WITH 1764984960000 AS grid_s"
+    stage series_resolution [label cache: 20 matching series] None
+    stage series_resolution [label cache: 20 matching series] None
+    stage series_resolution [label cache: 20 matching series] None
+    stage grouped_fetch [b19fca62cb2d6523] None
+    stage pushed_aggregate [67df48412a80e8c1] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
+    undetermined node 0: its selectors are read again if this statement's rows decline it
+

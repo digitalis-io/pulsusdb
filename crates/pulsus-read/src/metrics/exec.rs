@@ -61,7 +61,7 @@ use super::sample_rows::{
 use super::series::{
     ByIndex, MultiAnswer, Naming, Note, Route, Taken, multi_answer, name_accepts, route,
 };
-use super::shape::{Candidates, Choice, NodeForm, NodePlan, PushedKind, Shape, Sides};
+use super::shape::{Candidates, Choice, NodeForm, NodePlan, PushedKind, Shape, SidedForm, Sides};
 use crate::compile::fold::Pred;
 use crate::logql::error::{ReadError, TooBroadReason};
 use crate::logql::exec::{
@@ -1599,8 +1599,8 @@ impl MetricsEngine {
         // The pushes a resolution has confirmed: the decision and the
         // statements it renders. A selector is owned by at most one node.
         let mut pending: Vec<PendingPush<'_>> = Vec::new();
-        // Part 4: each shape-C node's recorded sides, by `self_pos`.
-        let mut joined: HashMap<usize, JoinSides<'_>> = HashMap::new();
+        // Part 4: each shape-C node's recorded sides.
+        let mut join_sides: Vec<PushSide> = Vec::new();
         for (selector_id, sel) in plan.selectors.iter().enumerate() {
             let (lower_excl, upper_incl) = read_window(sel, &plan_params, read_until);
             let window = DataWindow {
@@ -1636,8 +1636,8 @@ impl MetricsEngine {
             // Stage P (design part 1 §4.3): what the selector is read as,
             // chosen once.
             let Choice { shape } = super::shape::choose(taken, selector_id, &candidates, arms);
-            let fetch_plan = match shape {
-                Shape::Empty => SelectorFetchPlan::Empty,
+            let own = match shape {
+                Shape::Empty => Planned::Read(SelectorFetchPlan::Empty),
                 Shape::IndexRead(by_index) => {
                     // Issue #904 part 5: the selector's samples and its
                     // series' names and labels are one statement; statement
@@ -1668,11 +1668,11 @@ impl MetricsEngine {
                             shape: compile::PqlShape::Samples,
                         });
                     }
-                    SelectorFetchPlan::Nameless {
+                    Planned::Read(SelectorFetchPlan::Nameless {
                         sql,
                         cap,
                         info: sel.info_family,
-                    }
+                    })
                 }
                 // Issue #904 part 6: a pushed node over the label index is
                 // one statement, statement R inside it; R is not sent.
@@ -1683,84 +1683,41 @@ impl MetricsEngine {
                 } => {
                     let window = by_index.window;
                     let members = self.mem_of_index(cq, sel, by_index, explain.as_deref_mut());
-                    match kind {
-                        PushedKind::Instant(shape) => self.stage_mem_instant(
-                            cq,
-                            selector_id,
-                            node.self_pos,
-                            shape,
-                            members.into(),
-                            window,
-                            explain.as_deref_mut(),
-                            &mut reads,
-                            &mut pending,
-                        ),
-                        PushedKind::Range(shape) => self.stage_mem_push(
-                            cq,
-                            selector_id,
-                            node.self_pos,
-                            shape,
-                            members,
-                            window,
-                            explain.as_deref_mut(),
-                            &mut reads,
-                            &mut pending,
-                        ),
-                    }
-                    SelectorFetchPlan::Empty
+                    Planned::Node(match kind {
+                        PushedKind::Instant(shape) => {
+                            NodePlan::mem_instant(node, shape, members.into(), window)
+                        }
+                        PushedKind::Range(shape) => {
+                            NodePlan::mem_range(node, shape, members, window)
+                        }
+                    })
                 }
-                // P4a2: a concrete name's lookup, inside the statement.
-                Shape::LookupPush {
+                // Issues #549 and #579: the grouped instant read; past the
+                // statement-size cap, today's read. P4a2: over a lookup, its
+                // members are read inside the statement.
+                Shape::RawInstant {
                     node,
                     shape,
-                    ids,
                     name,
+                    instant,
                 } => {
-                    let members = MemMembers::of_lookup(cq, &self.config.labels_table, ids, name);
-                    self.stage_mem_instant(
-                        cq,
-                        selector_id,
-                        node.self_pos,
-                        shape,
-                        members,
-                        (lower_excl, upper_incl),
-                        explain.as_deref_mut(),
-                        &mut reads,
-                        &mut pending,
-                    );
-                    SelectorFetchPlan::Empty
+                    let window = (lower_excl, upper_incl);
+                    Planned::Node(self.raw_instant_node(cq, node, shape, name, instant, window))
                 }
-                Shape::FanOut(groups) => self.fan_out_plan(
+                Shape::FanOut(groups) => Planned::Read(self.fan_out_plan(
                     cq,
                     selector_id,
                     groups,
                     (lower_excl, upper_incl),
                     explain.as_deref_mut(),
                     &mut reads,
-                )?,
-                Shape::GroupsInstant { node, push, groups } => {
-                    if self.stage_instant_push(
-                        cq,
-                        selector_id,
-                        node.self_pos,
-                        push,
-                        (lower_excl, upper_incl),
-                        explain.as_deref_mut(),
-                        &mut reads,
-                        &mut pending,
-                    ) {
-                        SelectorFetchPlan::Empty
-                    } else {
-                        self.fan_out_plan(
-                            cq,
-                            selector_id,
-                            groups,
-                            (lower_excl, upper_incl),
-                            explain.as_deref_mut(),
-                            &mut reads,
-                        )?
-                    }
-                }
+                )?),
+                Shape::GroupsInstant { node, push, groups } => Planned::Node(NodePlan::listed(
+                    node,
+                    push,
+                    OwnRead::Groups(groups),
+                    (lower_excl, upper_incl),
+                )),
                 Shape::GroupsRange {
                     node,
                     shape,
@@ -1796,16 +1753,7 @@ impl MetricsEngine {
                         (lower_excl, upper_incl),
                         Fallback::FanOut(fan_out),
                     );
-                    self.stage_raw_range(
-                        cq,
-                        node,
-                        shape,
-                        side,
-                        explain.as_deref_mut(),
-                        &mut reads,
-                        &mut pending,
-                    );
-                    SelectorFetchPlan::Empty
+                    Planned::Node(NodePlan::raw_range(node, shape, side))
                 }
                 // Issue #18 part B: a selector a rollup level can serve
                 // reads it, however its series were found (issue #18
@@ -1814,7 +1762,7 @@ impl MetricsEngine {
                     let window = (lower_excl, upper_incl);
                     let (place, series) =
                         self.routed_inputs(cq, sel, route, window, shards, series, scope);
-                    self.rollup_fetch_plan(
+                    Planned::Read(self.rollup_fetch_plan(
                         cq,
                         sel,
                         place,
@@ -1822,7 +1770,7 @@ impl MetricsEngine {
                         &plan_params,
                         explain.as_deref_mut(),
                         scope,
-                    )
+                    ))
                 }
                 // P4b: a grouped instant node over a level-routed list.
                 Shape::LevelInstant {
@@ -1830,20 +1778,16 @@ impl MetricsEngine {
                     push,
                     route,
                     series,
-                } => self.stage_level_instant(
-                    cq,
-                    sel,
-                    node.self_pos,
-                    push,
-                    route,
-                    series,
-                    (lower_excl, upper_incl),
-                    &plan_params,
-                    explain.as_deref_mut(),
-                    scope,
-                    shards,
-                    &mut pending,
-                ),
+                } => {
+                    let window = (lower_excl, upper_incl);
+                    let (place, routed) =
+                        self.routed_inputs(cq, sel, route, window, shards, series, scope);
+                    let read = self.record_routed(cq, sel, place, routed, scope);
+                    if let Some(e) = explain.as_mut() {
+                        push_rollup_route(e, sel, route, &plan_params);
+                    }
+                    Planned::Node(NodePlan::level_instant(node, push, read))
+                }
                 // Issue #579 part 4: a range node's level side is staged
                 // now; the node then reads the levels and the raw samples.
                 Shape::LevelRange {
@@ -1855,7 +1799,6 @@ impl MetricsEngine {
                     let side = self.level_side(
                         cq,
                         sel,
-                        selector_id,
                         Some(shape),
                         route,
                         series,
@@ -1865,69 +1808,23 @@ impl MetricsEngine {
                         shards,
                         explain.as_deref_mut(),
                     );
-                    self.stage_pushed_node(
-                        cq,
-                        NodePlan {
-                            node,
-                            form: NodeForm::LevelRange(
-                                shape,
-                                super::grouped::increase_scale(shape.func, sel),
-                            ),
-                            sides: Sides::One(side),
-                        },
-                        explain.as_deref_mut(),
-                        &mut reads,
-                        &mut pending,
-                        scope,
-                    )
-                    .await?
-                    // F13: the node takes today's route.
-                    .and_then(|back| back.into_iter().next())
-                    .map_or(SelectorFetchPlan::Empty, |s| {
-                        self.fallback_plan(cq, sel, s.fallback, scope)
-                    })
+                    let scale = super::grouped::increase_scale(shape.func, sel);
+                    Planned::Node(NodePlan::level_range(node, shape, scale, side))
                 }
                 // Part 4: a join's level side, staged with the node after
                 // the loop.
-                Shape::LevelJoinSide {
-                    node,
-                    shape,
+                Shape::LevelJoinSide { route, series } => Planned::Side(self.level_side(
+                    cq,
+                    sel,
+                    None,
                     route,
                     series,
-                } => {
-                    let side = self.level_side(
-                        cq,
-                        sel,
-                        selector_id,
-                        None,
-                        route,
-                        series,
-                        window,
-                        &plan_params,
-                        scope,
-                        shards,
-                        explain.as_deref_mut(),
-                    );
-                    joined
-                        .entry(node.self_pos)
-                        .or_insert_with(|| JoinSides::new(node, shape))
-                        .place(side);
-                    SelectorFetchPlan::Empty
-                }
-                // Issues #549 and #579: the grouped instant read; past the
-                // statement-size cap, today's read.
-                Shape::Instant { node, push, series } => self.listed_instant(
-                    cq,
-                    selector_id,
-                    sel,
-                    node.self_pos,
-                    push,
-                    series.into_naming(),
-                    (lower_excl, upper_incl),
+                    window,
+                    &plan_params,
+                    scope,
+                    shards,
                     explain.as_deref_mut(),
-                    &mut reads,
-                    &mut pending,
-                ),
+                )),
                 Shape::RawRange {
                     node,
                     shape,
@@ -1938,108 +1835,79 @@ impl MetricsEngine {
                     // matchers included, warm cache or not — and the
                     // cache's list, when it has one, says only whether a
                     // listed node has no series.
-                    let side = self.concrete_raw_side(
-                        cq,
-                        selector_id,
-                        sel,
-                        window,
-                        RawNaming::Resolved(series),
-                        Some(shape),
-                    );
-                    self.stage_raw_range(
-                        cq,
-                        node,
-                        shape,
-                        side,
-                        explain.as_deref_mut(),
-                        &mut reads,
-                        &mut pending,
-                    );
-                    SelectorFetchPlan::Empty
+                    let series = RawNaming::Resolved(series);
+                    Planned::Node(self.raw_range_node(cq, node, shape, sel, window, series))
                 }
                 // Part 4: a shape-C side read raw, recorded with today's
                 // fetch as its fallback.
-                Shape::RawJoinSide {
-                    node,
-                    shape,
-                    series,
-                } => {
-                    let side = self.concrete_raw_side(
-                        cq,
-                        selector_id,
-                        sel,
-                        window,
-                        RawNaming::Resolved(series),
-                        None,
-                    );
-                    joined
-                        .entry(node.self_pos)
-                        .or_insert_with(|| JoinSides::new(node, shape))
-                        .place(side);
-                    SelectorFetchPlan::Empty
+                Shape::RawJoinSide { series } => {
+                    Planned::Side(self.raw_join_side(cq, sel, window, RawNaming::Resolved(series)))
                 }
-                Shape::Plain { series } => self.concrete_fetch_plan(
+                Shape::Plain { series } => Planned::Read(self.concrete_fetch_plan(
                     cq,
-                    selector_id,
                     sel,
                     series.into_naming(),
                     lower_excl,
                     upper_incl,
                     explain.as_deref_mut(),
                     Some(&mut reads),
-                ),
+                )),
             };
-            fetch_plans.push(fetch_plan);
+            // A node staged now owns its selector's read; declined, the
+            // selector takes its own.
+            match own {
+                Planned::Read(read) => fetch_plans.push(read),
+                Planned::Side(side) => {
+                    fetch_plans.push(SelectorFetchPlan::Empty);
+                    // Room at the first side for up to four joins' sides, no
+                    // more at any time than step 9b-2's table of joins.
+                    if join_sides.is_empty() {
+                        join_sides.reserve_exact(2 * candidates.joins().count().min(4));
+                    }
+                    join_sides.push(side);
+                }
+                Planned::Node(node) => {
+                    fetch_plans.push(SelectorFetchPlan::Empty);
+                    self.stage_first(
+                        cq,
+                        plan,
+                        node,
+                        scope,
+                        explain.as_deref_mut(),
+                        &mut reads,
+                        &mut pending,
+                        &mut fetch_plans,
+                    )?;
+                }
+            }
         }
         #[cfg(test)]
         if let Some(hook) = &self.after_loop {
             hook();
         }
 
-        // Part 4: each shape-C node with both sides recorded is staged; one
-        // with a single side (F11 on the other) gives that side its
-        // fallback.
-        for node in candidates.nodes() {
-            let Some(j) = joined.remove(&node.self_pos) else {
-                continue;
-            };
-            match (j.lhs, j.rhs) {
-                (Some(lhs), Some(rhs)) => {
-                    // F13: the node takes today's route.
-                    if let Some(back) = self
-                        .stage_join(
-                            cq,
-                            j.node,
-                            j.shape,
-                            [lhs, rhs],
-                            explain.as_deref_mut(),
-                            &mut reads,
-                            &mut pending,
-                            scope,
-                        )
-                        .await?
-                    {
-                        for side in back {
-                            fetch_plans[side.selector] = self.fallback_plan(
-                                cq,
-                                &plan.selectors[side.selector],
-                                side.fallback,
-                                scope,
-                            );
-                        }
-                    }
-                }
-                (lhs, rhs) => {
-                    for side in lhs.into_iter().chain(rhs) {
-                        fetch_plans[side.selector] = self.fallback_plan(
-                            cq,
-                            &plan.selectors[side.selector],
-                            side.fallback,
-                            scope,
-                        );
-                    }
-                }
-            }
+        // Part 4: each shape-C node is staged once both its sides are
+        // recorded, in node order. An accepted join's selectors each have a
+        // plain metric name and one owner, so each side is recorded above
+        // (T9b3-4).
+        for (node, shape) in candidates.joins() {
+            let join = NodePlan::join(node, shape, |id| {
+                let at = join_sides
+                    .iter()
+                    .position(|side| side.selector == id)
+                    .expect("both sides of an accepted join");
+                join_sides.swap_remove(at)
+            });
+            self.stage_first(
+                cq,
+                plan,
+                join,
+                scope,
+                explain.as_deref_mut(),
+                &mut reads,
+                &mut pending,
+                &mut fetch_plans,
+            )?;
         }
 
         // Issue #548: the chain model, built once, only under the
@@ -2184,7 +2052,7 @@ impl MetricsEngine {
         // its continuations; [`fired`] says which fires. A node none fires
         // on keeps its answer.
         let mut kept: Vec<PushResult<'static>> = Vec::with_capacity(pushed.len());
-        let mut kept_again: Vec<(usize, Vec<(SelectorId, Record)>)> = Vec::new();
+        let mut kept_again: Vec<(usize, Vec<(SelectorId, KeptRead)>)> = Vec::new();
         // Addendum r6: a node kept on its level answer keeps its fallbacks,
         // its `Level` sides' re-reads.
         let mut fallbacks: Vec<(SelectorId, SelectorFetchPlan)> = Vec::new();
@@ -2247,8 +2115,7 @@ impl MetricsEngine {
                         }
                     }
                     if then.has(Continuation::Reread) {
-                        kept_again
-                            .push((self_pos, vec![(selector, Record::Read(fallback.kept()))]));
+                        kept_again.push((self_pos, vec![(selector, fallback.kept())]));
                     }
                     kept.push(PushResult::Instant {
                         self_pos,
@@ -2291,7 +2158,7 @@ impl MetricsEngine {
                                     let stage = explain.as_mut().map(|e| {
                                         let (declined, note) = MATCHING;
                                         e.push(
-                                            "pushed_aggregate",
+                                            NODE_STAGE,
                                             declined.to_string(),
                                             Some(note.to_string()),
                                         );
@@ -2333,13 +2200,10 @@ impl MetricsEngine {
                             // Step 9b-2: its level sides' unsent reads as
                             // they are; what they become is decided only if
                             // the request turns raw.
-                            let mut records: Vec<(SelectorId, Record)> = node_again
-                                .into_iter()
-                                .map(|(selector, a)| (selector, Record::Again(a)))
-                                .collect();
+                            let mut records = node_again;
                             for (selector, fallback) in node_fallbacks {
                                 if let Fallback::Routed(read) = fallback {
-                                    records.push((selector, Record::Read(read.kept())));
+                                    records.push((selector, read.kept()));
                                 }
                             }
                             kept_again.push((self_pos, records));
@@ -2483,7 +2347,8 @@ impl MetricsEngine {
             });
             // Issue #989 step P9: a kept level node's re-read is its push on
             // the raw route, in the routing-off request's own shape and
-            // stager, each side named as its routed read named it.
+            // stager, each side named as its routed read named it. The
+            // routing-off plan is chosen here for the whole round.
             let raw_plan = &cq.raw_plan;
             // The routing-off verdicts, once when a node is kept; the pushes
             // borrow their shapes.
@@ -2499,28 +2364,18 @@ impl MetricsEngine {
                     // A node the routing-off plan does not push (its grid
                     // overflows) is read again raw, as before.
                     let Some(node) = raw_nodes.iter().find(|n| n.self_pos == pos) else {
-                        again.extend(again_of(records));
+                        again.extend(records.into_iter().map(|(s, r)| (s, r.into_again())));
                         continue;
                     };
-                    // So is one a side of which recorded no naming.
-                    let back = match self
-                        .stage_raw_again(
-                            cq,
-                            node,
-                            records,
-                            scope,
-                            explain.as_deref_mut(),
-                            &mut raw_pending,
-                        )
-                        .await?
-                    {
-                        Ok(back) => back,
-                        Err(records) => {
-                            again.extend(again_of(records));
-                            continue;
-                        }
-                    };
-                    raw_back.extend(back);
+                    self.stage_raw_again(
+                        cq,
+                        raw_plan,
+                        node,
+                        records,
+                        explain.as_deref_mut(),
+                        &mut raw_pending,
+                        &mut |id, read| raw_back.push((id, read)),
+                    )?;
                 }
             }
             // Issue #989 step 6.4a: the raw re-read phase, checked before
@@ -2688,7 +2543,7 @@ impl MetricsEngine {
             Fallback::Raw {
                 naming,
                 window: (lo, hi),
-            } => self.concrete_fetch_plan(cq, sel.id, sel, naming, lo, hi, None, None),
+            } => self.concrete_fetch_plan(cq, sel, naming, lo, hi, None, None),
             Fallback::Routed(read) => {
                 let RoutedRead {
                     place,
@@ -2705,6 +2560,20 @@ impl MetricsEngine {
                 info: false,
             },
         }
+    }
+
+    /// Issue #989 step 9b-3: declined nodes' fallbacks written to be sent,
+    /// one a selector of `plan`, in their order.
+    fn write_fallbacks(
+        &self,
+        cq: &CompiledQuery<'_>,
+        plan: &pulsus_promql::QueryPlan,
+        fallbacks: impl IntoIterator<Item = (SelectorId, Fallback)>,
+        scope: &HistScope,
+    ) -> impl Iterator<Item = (SelectorId, SelectorFetchPlan)> {
+        fallbacks
+            .into_iter()
+            .map(move |(s, f)| (s, self.fallback_plan(cq, &plan.selectors[s], f, scope)))
     }
 
     /// Issue #904 part 5: a name-less selector's samples and its series'
@@ -2826,7 +2695,6 @@ impl MetricsEngine {
     fn concrete_fetch_plan(
         &self,
         cq: &CompiledQuery<'_>,
-        selector_id: SelectorId,
         sel: &SelectorSpec,
         naming: Naming,
         lower_excl: i64,
@@ -2879,7 +2747,7 @@ impl MetricsEngine {
                         sample::chunk_fingerprints(&lits, sample::CHUNK_THRESHOLD)[0]
                     };
                     reads.push(compile::SelectorRead {
-                        selector: selector_id,
+                        selector: sel.id,
                         pred: compile::selector_pred(
                             None,
                             &sample::window_predicate(lower_excl, upper_incl),
@@ -2915,7 +2783,7 @@ impl MetricsEngine {
                     && let Some(reads) = reads
                 {
                     reads.push(compile::SelectorRead {
-                        selector: selector_id,
+                        selector: sel.id,
                         pred: compile::selector_pred(
                             None,
                             &sample::window_predicate(lower_excl, upper_incl),
@@ -2956,166 +2824,202 @@ impl MetricsEngine {
         }
     }
 
-    /// Issues #549 and #579: a shape-B node whose decision confirmed it —
-    /// its run statement, its read and its explain entry, and the pending
-    /// push. Issue #904 part 2: `false` when the one fit declines it (its
-    /// statement would pass the query text cap), and the selector takes its
-    /// caller's read.
+    /// Issue #989 step 9b-3: a node staged by stage P, in its loop or, a
+    /// join, after it: declined, each of its selectors takes its own read in
+    /// its place in `fetch_plans`; a recorded fallback writes no stage here.
     #[allow(clippy::too_many_arguments)]
-    fn stage_instant_push(
+    fn stage_first<'n>(
         &self,
         cq: &CompiledQuery<'_>,
-        selector_id: SelectorId,
-        self_pos: usize,
-        push: super::grouped::GroupedPush,
-        (lower_excl, upper_incl): (i64, i64),
-        mut explain: Option<&mut PlanExplain>,
+        plan: &pulsus_promql::QueryPlan,
+        node: NodePlan<'n>,
+        scope: &HistScope,
+        explain: Option<&mut PlanExplain>,
         reads: &mut compile::SelectorReads,
-        pending: &mut Vec<PendingPush<'_>>,
-    ) -> bool {
-        let shape = super::render::grouped::RunShape::of(
-            push.grid,
-            lower_excl,
-            upper_incl,
-            push.run_form(),
-        );
-        // Issue #989 step 9b-1: the one fit. A raw instant has no split
-        // rule, no level side and no other selector's condition.
-        let inputs = FitInputs {
-            split: None,
-            listed: Some(push.fingerprints.len()),
-            on_empty: OnEmpty::NoStatement,
-            first_forms: true,
-            lower: 0,
-            with: None,
-            without: None,
-            droppable: false,
-            too_large: &INSTANT_TOO_LARGE,
-        };
-        let mut steps = InstantSteps {
-            engine: self,
+        pending: &mut Vec<PendingPush<'n>>,
+        fetch_plans: &mut [SelectorFetchPlan],
+    ) -> Result<(), ReadError> {
+        self.stage_node(
             cq,
-            push: &push,
-            window: (lower_excl, upper_incl),
-            shape,
-        };
-        let sql = match self.fit_node(inputs, &mut steps, explain.as_deref_mut()) {
-            Fit::Declined => return false,
-            Fit::NoStatement => None,
-            Fit::Sent(stmt, _) => Some(stmt),
-        };
-        if let Some(e) = explain {
-            // The same rule the sample fetch follows: a read is recorded
-            // only where a statement is sent.
-            if let Some(sql) = &sql {
-                reads.push(compile::SelectorRead {
-                    selector: selector_id,
-                    pred: compile::grouped_selector_pred(
-                        &sample::window_predicate(lower_excl, upper_incl),
-                        &sample::fingerprints_predicate(&sql_literals(&push.fingerprints)),
-                    ),
-                    shape: compile::PqlShape::GroupedRuns { node: self_pos },
-                });
-                e.push("grouped_fetch", sql.sql().to_string(), None);
-            }
-        }
-        pending.push(PendingPush::Instant {
-            self_pos,
-            push,
-            sql,
-            level: None,
-            then: Then::NONE,
-        });
-        true
+            plan,
+            node,
+            scope,
+            false,
+            explain,
+            reads,
+            pending,
+            &mut |id, read| fetch_plans[id] = read,
+        )
     }
 
-    /// P4b: a grouped instant node over a level-routed selector's list, on
-    /// a grid that reads its built point: staged by [`Self::fit_node`] with
-    /// the selector's routed read as its fallback, which is the selector's
-    /// read when the node declines.
+    /// Issue #989 step 9b-3: the one stager of a pushed node, whatever its
+    /// form, for stage P and for P9's raw push: its statement fitted, its
+    /// explain entries, and the pending push. The reads its selectors take
+    /// instead when it is declined, given to `own`; none when it is staged. A
+    /// [`NodeForm`] is told apart here and nowhere after.
     #[allow(clippy::too_many_arguments)]
-    fn stage_level_instant(
+    fn stage_node<'n>(
         &self,
         cq: &CompiledQuery<'_>,
-        sel: &SelectorSpec,
-        self_pos: usize,
-        push: super::grouped::GroupedPush,
-        route: &super::rollup::Route,
-        series: super::series::SelectorSeries<'_>,
-        window: (i64, i64),
-        p: &pulsus_promql::PlanParams,
-        mut explain: Option<&mut PlanExplain>,
+        plan: &pulsus_promql::QueryPlan,
+        node: NodePlan<'n>,
         scope: &HistScope,
-        shards: u32,
-        pending: &mut Vec<PendingPush<'_>>,
-    ) -> SelectorFetchPlan {
-        let (place, routed) = self.routed_inputs(cq, sel, route, window, shards, series, scope);
-        let fallback = self.record_routed(cq, sel, place, routed, scope);
-        if let Some(e) = explain.as_mut() {
-            push_rollup_route(e, sel, route, p);
-        }
-        // The node and its fallback read one place.
-        let at = &fallback.place;
-        // The node counts its own list's histograms over the selector's
-        // window in the routing-off plan, as `hist_scope` writes a listed
-        // routed selector's condition, and the other listed routed
-        // selectors'.
-        // `push.fingerprints` is in member order, ascending fingerprint for
-        // one name (`assign_groups`): the list's order already.
-        let list = sample::render_fingerprint_list(&sql_literals(&push.fingerprints));
-        let own =
-            super::render::routed::hist_part(super::render::names::Set::List(&list), at.raw_window);
-        let own = own.as_str();
-        let others = scope.beside(sel.id);
-        let with = super::render::routed::hist_alternatives(&[own], &others);
-        let without = super::render::routed::hist_alternatives(&[own], &[]);
-        let inputs = FitInputs {
-            split: None,
-            listed: Some(push.fingerprints.len()),
-            on_empty: OnEmpty::Decline(&NODE_NO_SERIES),
-            first_forms: true,
-            lower: own.len() as u64,
-            with: with.as_deref(),
-            without: without.as_deref(),
-            droppable: !others.is_empty(),
-            too_large: &NODE_TOO_LARGE,
-        };
-        let tables = self.routed_tables(&at.route.table);
-        let mut steps = LevelSteps {
+        restaged: bool,
+        explain: Option<&mut PlanExplain>,
+        reads: &mut compile::SelectorReads,
+        pending: &mut Vec<PendingPush<'n>>,
+        own: &mut TakeRead<'_>,
+    ) -> Result<(), ReadError> {
+        let NodePlan { self_pos, form } = node;
+        let at = At {
+            engine: self,
             cq,
-            tables: &tables,
-            shards: at.shards,
-            push: &push,
-            window: at.window,
+            plan,
+            scope,
+            self_pos,
+            restaged,
         };
-        match self.fit_node(inputs, &mut steps, explain.as_deref_mut()) {
-            Fit::Sent(stmt, _) => {
-                // The stage takes its note when its rows are in.
-                let stage = explain.map(|e| {
-                    e.push("grouped_fetch", stmt.sql().to_string(), None);
-                    e.stages.len() - 1
-                });
-                let then = Then::LEVEL_INSTANT;
-                #[cfg(test)]
-                let then = LEVEL_INSTANT_SET.with(std::cell::Cell::get).unwrap_or(then);
-                pending.push(PendingPush::Instant {
-                    self_pos,
+        match form {
+            NodeForm::Listed {
+                push,
+                own: read,
+                window,
+            } => {
+                let form = ListedInstant {
+                    at,
                     push,
-                    sql: Some(stmt),
-                    level: Some(Box::new(LevelPart {
-                        selector: sel.id,
-                        lo: fallback.place.window.0,
-                        fallback,
-                        stage,
-                    })),
-                    then,
-                });
-                SelectorFetchPlan::Empty
+                    window,
+                    own: read,
+                };
+                self.stage_form(at, form, explain, reads, pending, own)
             }
-            Fit::Declined | Fit::NoStatement => {
-                self.fallback_plan(cq, sel, Fallback::Routed(fallback), scope)
+            NodeForm::LevelInstant { push, read } => self.stage_form(
+                at,
+                LevelInstant::new(at, push, read),
+                explain,
+                reads,
+                pending,
+                own,
+            ),
+            NodeForm::MemInstant {
+                shape,
+                members,
+                window,
+            } => {
+                let form = MemInstant::new(at, shape, members, window);
+                self.stage_form(at, form, explain, reads, pending, own)
             }
+            NodeForm::MemRange {
+                shape,
+                members,
+                window,
+            } => {
+                let form = MemRange {
+                    at,
+                    shape,
+                    members,
+                    window,
+                };
+                self.stage_form(at, form, explain, reads, pending, own)
+            }
+            NodeForm::RawRange { shape, side } => self.stage_form(
+                at,
+                RawRange { at, shape, side },
+                explain,
+                reads,
+                pending,
+                own,
+            ),
+            NodeForm::Sided { form, sides } => self.stage_form(
+                at,
+                Sided::new(at, form, sides),
+                explain,
+                reads,
+                pending,
+                own,
+            ),
         }
+    }
+
+    /// [`Self::stage_node`]'s body, one for every form.
+    #[allow(clippy::too_many_arguments)]
+    fn stage_form<'n, F: StagedForm<'n>>(
+        &self,
+        at: At<'_, '_>,
+        mut form: F,
+        mut explain: Option<&mut PlanExplain>,
+        reads: &mut compile::SelectorReads,
+        pending: &mut Vec<PendingPush<'n>>,
+        own: &mut TakeRead<'_>,
+    ) -> Result<(), ReadError> {
+        let sent = match self.fit_node(&mut form, explain.as_deref_mut()) {
+            Ok(sent) => sent,
+            // The rejected push is dropped before its selectors' reads are
+            // written.
+            Err(why) => return self.read_declined(at, form.declined(why), explain, reads, own),
+        };
+        // The same rule the sample fetch follows: a read is recorded only
+        // where a statement is sent.
+        let mut stage = None;
+        let sql = sent.map(|(stmt, note)| {
+            if let Some(e) = explain {
+                form.reads(reads);
+                e.push(F::STAGE, stmt.sql().to_string(), note);
+                stage = Some(e.stages.len() - 1);
+            }
+            stmt
+        });
+        pending.push(form.staged(sql, stage));
+        Ok(())
+    }
+
+    /// Issue #989 step 9b-3: a node declined while it is staged: its
+    /// selectors' reads, written and given to `own`, the one place. A read of
+    /// its selector's own writes its explain stages; a recorded fallback's are
+    /// written for a restaged node alone (`At::restaged`).
+    fn read_declined(
+        &self,
+        at: At<'_, '_>,
+        declined: Declined,
+        mut explain: Option<&mut PlanExplain>,
+        reads: &mut compile::SelectorReads,
+        own: &mut TakeRead<'_>,
+    ) -> Result<(), ReadError> {
+        let At {
+            cq, plan, scope, ..
+        } = at;
+        let mut fallback = |back: (SelectorId, Fallback)| {
+            for (id, read) in self.write_fallbacks(cq, plan, [back], scope) {
+                if let (true, Some(e)) = (at.restaged, explain.as_deref_mut()) {
+                    push_fallback_stages(e, &read);
+                }
+                own(id, read);
+            }
+        };
+        match declined {
+            Declined::Own { id, read, window } => {
+                let read = match read {
+                    OwnRead::Named(naming) => self.concrete_fetch_plan(
+                        cq,
+                        &plan.selectors[id],
+                        naming,
+                        window.0,
+                        window.1,
+                        explain,
+                        Some(reads),
+                    ),
+                    OwnRead::Groups(groups) => {
+                        self.fan_out_plan(cq, id, groups, window, explain, reads)?
+                    }
+                };
+                own(id, read);
+            }
+            Declined::Routed(id, read) => fallback((id, Fallback::Routed(read))),
+            Declined::Sides(sides) => sides
+                .into_iter()
+                .for_each(|s| fallback((s.selector, s.fallback))),
+        }
+        Ok(())
     }
 
     /// Issue #85 (M6-08c): a name-less selector's groups read in ONE flat
@@ -3141,17 +3045,63 @@ impl MetricsEngine {
         Ok(fetch_plan)
     }
 
-    /// A concrete selector's raw side, for a raw range (`range`) or a raw
-    /// join side: its listed count, its ID statement — matchers included,
-    /// warm cache or not — its form, and what today's fetch is written
-    /// from, sent only on F6, F11 or F13. Its naming is given by
-    /// [`RawNaming`]: the one writer of a raw side's form (issue #989 step
-    /// P9).
-    #[allow(clippy::too_many_arguments)]
+    /// Issue #989 step 9b-3: a concrete selector's raw range node, its side
+    /// prepared as a range's, staged first or again (P9).
+    fn raw_range_node<'n>(
+        &self,
+        cq: &CompiledQuery<'_>,
+        node: &super::grouped::PushShape,
+        shape: &'n super::grouped::RangeShape,
+        sel: &SelectorSpec,
+        window: DataWindow,
+        series: RawNaming<'_>,
+    ) -> NodePlan<'n> {
+        let side = self.concrete_raw_side(cq, sel, window, series, Some(shape));
+        NodePlan::raw_range(node, shape, side)
+    }
+
+    /// Issue #989 step 9b-3: a raw join side, staged first or again (P9).
+    fn raw_join_side(
+        &self,
+        cq: &CompiledQuery<'_>,
+        sel: &SelectorSpec,
+        window: DataWindow,
+        series: RawNaming<'_>,
+    ) -> PushSide {
+        self.concrete_raw_side(cq, sel, window, series, None)
+    }
+
+    /// Issue #989 step 9b-3: a concrete selector's raw grouped instant node,
+    /// staged first or again (P9): over its list, its own read the list's; or
+    /// over its lookup, statement R inside the statement (P4a2).
+    fn raw_instant_node<'n>(
+        &self,
+        cq: &CompiledQuery<'_>,
+        node: &super::grouped::PushShape,
+        shape: &'n super::grouped::GroupedShape,
+        name: &str,
+        instant: super::shape::RawInstant,
+        window: (i64, i64),
+    ) -> NodePlan<'n> {
+        match instant {
+            super::shape::RawInstant::Listed(push, naming) => {
+                NodePlan::listed(node, push, OwnRead::Named(naming), window)
+            }
+            super::shape::RawInstant::Lookup(ids) => {
+                NodePlan::mem_instant(node, shape, self.mem_of_lookup(cq, ids, name), window)
+            }
+        }
+    }
+
+    /// A concrete selector's raw side, a raw range's (`range`) or a raw
+    /// join's, as `raw_range_node` or `raw_join_side` asks: its listed count,
+    /// its ID statement — matchers included, warm cache or not — its form,
+    /// and what today's fetch is written from, sent only on F6, F11 or F13.
+    /// Its naming is given by [`RawNaming`]: the one writer of a raw side's
+    /// form (issue #989 step P9).
     fn concrete_raw_side(
         &self,
         cq: &CompiledQuery<'_>,
-        selector_id: SelectorId,
         sel: &SelectorSpec,
         window: DataWindow,
         series: RawNaming<'_>,
@@ -3161,18 +3111,18 @@ impl MetricsEngine {
         // A recorded naming keeps the routed read's members (design §6): its
         // list, or its lookup's own text, for the push and its fallback
         // alike.
-        let (ids_sql, naming, listed, whole) = match series {
+        let (ids_sql, naming, whole) = match series {
             RawNaming::Resolved(series) => {
-                let listed = series.naming_listed_len();
                 let whole = series.naming_whole();
-                (raw_ids(), series.into_naming(), listed, whole)
+                (raw_ids(), series.into_naming(), whole)
             }
-            // A lookup's own text, with the facts its record holds.
-            RawNaming::Recorded(Naming::Lookup(text), listed, whole) => {
-                (text.clone(), Naming::Lookup(text), listed, whole)
+            // A lookup's own text.
+            RawNaming::Recorded(Naming::Lookup(text), whole) => {
+                (text.clone(), Naming::Lookup(text), whole)
             }
-            RawNaming::Recorded(naming, listed, whole) => (raw_ids(), naming, listed, whole),
+            RawNaming::Recorded(naming, whole) => (raw_ids(), naming, whole),
         };
+        let listed = naming.listed_len();
         // Issue #989 step 7: a range node's raw side names its series by
         // the range rule (design part 2 §5.1) when its list is the metric's
         // whole cached set (part W); step 8: a join side by its IDs when
@@ -3201,7 +3151,7 @@ impl MetricsEngine {
             _ => None,
         };
         raw_side(
-            selector_id,
+            sel.id,
             ids_sql,
             super::render::names::SideForm::new(kind, known),
             listed,
@@ -3213,182 +3163,81 @@ impl MetricsEngine {
         )
     }
 
-    /// Issue #989 step P9: a kept level node staged again on the raw route,
-    /// over the routing-off plan, by the stagers the routing-off request
-    /// uses, each side named as its routed read named it (the cache's list,
-    /// or its ID statement). The fetches of the sides of a node declined at
-    /// staging, written with their explain stages.
-    async fn stage_raw_again<'n>(
+    /// Issue #989 step P9: a kept level node on the raw route, over
+    /// `raw_plan`, the routing-off plan, in the form the routing-off request
+    /// gives it, each side named as its routed read, or its own raw side,
+    /// named it (the cache's list, or its ID statement).
+    fn raw_again<'n>(
         &self,
         cq: &CompiledQuery<'_>,
+        raw_plan: &pulsus_promql::QueryPlan,
         node: &'n super::grouped::PushShape,
-        records: Vec<(SelectorId, Record)>,
-        scope: &HistScope,
+        records: Vec<(SelectorId, KeptRead)>,
+    ) -> Result<NodePlan<'n>, ReadError> {
+        use super::grouped::PushKind;
+        let selectors = &raw_plan.selectors;
+        let mut kept = KeptSides::of(records);
+        let named = |(naming, whole, (start_ms, end_ms)): Recorded| {
+            let window = DataWindow { start_ms, end_ms };
+            (window, RawNaming::Recorded(naming, whole))
+        };
+        Ok(match &node.kind {
+            PushKind::Range(shape) => {
+                let (window, series) = named(kept.take(shape.selector));
+                let sel = &selectors[shape.selector];
+                self.raw_range_node(cq, node, shape, sel, window, series)
+            }
+            PushKind::Join(j) => NodePlan::join(node, j, |id| {
+                let (window, series) = named(kept.take(id));
+                self.raw_join_side(cq, &selectors[id], window, series)
+            }),
+            // P4b's level instant node: raw shape B, as the routing-off
+            // request stages it: its list's members, else statement R by
+            // its lookup inside it (P4a2's lookup push).
+            PushKind::Instant(shape) => {
+                let (naming, _, window) = kept.take(shape.selector);
+                let name = concrete_name(&selectors[shape.selector])?;
+                let instant = super::shape::raw_instant(shape, naming, name);
+                self.raw_instant_node(cq, node, shape, name, instant, window)
+            }
+        })
+    }
+
+    /// Issue #989 step P9: a kept level node staged again raw, prepared and
+    /// staged over `raw_plan`; the reads of its sides, given to `own`, when
+    /// it is declined at staging.
+    #[allow(clippy::too_many_arguments)]
+    fn stage_raw_again<'n>(
+        &self,
+        cq: &CompiledQuery<'_>,
+        raw_plan: &pulsus_promql::QueryPlan,
+        node: &'n super::grouped::PushShape,
+        records: Vec<(SelectorId, KeptRead)>,
         mut explain: Option<&mut PlanExplain>,
         pending: &mut Vec<PendingPush<'n>>,
-    ) -> Result<StagedAgain, ReadError> {
-        let recorded = match RecordedNode::of(node, records) {
-            Ok(recorded) => recorded,
-            Err(records) => return Ok(Err(records)),
-        };
-        let raw = &cq.raw_plan;
-        let side = |id: SelectorId,
-                    (naming, listed, whole, (lo, hi)): Recorded,
-                    range: Option<&super::grouped::RangeShape>|
-         -> PushSide {
-            let sel = &raw.selectors[id];
-            self.concrete_raw_side(
-                cq,
-                id,
-                sel,
-                DataWindow {
-                    start_ms: lo,
-                    end_ms: hi,
-                },
-                RawNaming::Recorded(naming, listed, whole),
-                range,
-            )
-        };
-        let mut reads = compile::SelectorReads::empty();
+        own: &mut TakeRead<'_>,
+    ) -> Result<(), ReadError> {
+        let raw = self.raw_again(cq, raw_plan, node, records)?;
         // The push's explain stage is the last one its stager writes, when
         // it stages a statement (`p9_note`).
         let before = explain.as_ref().map_or(0, |e| e.stages.len());
         let pushes = pending.len();
-        let mut back = Vec::new();
-        match recorded {
-            RecordedNode::Range(shape, rec) => {
-                let one = side(shape.selector, rec, Some(shape));
-                self.stage_raw_range(
-                    cq,
-                    node,
-                    shape,
-                    one,
-                    explain.as_deref_mut(),
-                    &mut reads,
-                    pending,
-                );
-            }
-            RecordedNode::Join(j, lhs, rhs) => {
-                let lhs = side(j.lhs.selector, lhs, None);
-                let rhs = side(j.rhs.selector, rhs, None);
-                if let Some(sides) = self
-                    .stage_join(
-                        cq,
-                        node,
-                        j,
-                        [lhs, rhs],
-                        explain.as_deref_mut(),
-                        &mut reads,
-                        pending,
-                        &HistScope::routing_off(),
-                    )
-                    .await?
-                {
-                    // Declined at its cap: its sides' fallback stages, no note.
-                    for s in sides {
-                        let sel = &raw.selectors[s.selector];
-                        let f = self.fallback_plan(cq, sel, s.fallback, scope);
-                        if let Some(e) = explain.as_mut() {
-                            push_fallback_stages(e, &f);
-                        }
-                        back.push((s.selector, f));
-                    }
-                }
-            }
-            // P4b's level instant node: raw shape B, as the routing-off
-            // request stages it: its list's members, else statement R by
-            // its lookup inside it (P4a2's lookup push).
-            RecordedNode::Instant(shape, (naming, _, _, (lo, hi))) => {
-                let id = shape.selector;
-                let sel = &raw.selectors[id];
-                let name = concrete_name(sel)?;
-                let naming_ref = match &naming {
-                    Naming::Listed(pairs) => super::series::NamingRef::Listed(pairs),
-                    Naming::Lookup(ids) => super::series::NamingRef::Lookup(ids),
-                };
-                match super::shape::raw_instant(shape, naming_ref, name) {
-                    super::shape::RawInstant::Listed(push) => {
-                        let f = self.listed_instant(
-                            cq,
-                            id,
-                            sel,
-                            node.self_pos,
-                            push,
-                            naming,
-                            (lo, hi),
-                            explain.as_deref_mut(),
-                            &mut reads,
-                            pending,
-                        );
-                        if !matches!(f, SelectorFetchPlan::Empty) {
-                            back.push((id, f));
-                        }
-                    }
-                    super::shape::RawInstant::Lookup(ids) => {
-                        let members =
-                            MemMembers::of_lookup(cq, &self.config.labels_table, ids, name);
-                        self.stage_mem_instant(
-                            cq,
-                            id,
-                            node.self_pos,
-                            shape,
-                            members,
-                            (lo, hi),
-                            explain.as_deref_mut(),
-                            &mut reads,
-                            pending,
-                        );
-                    }
-                }
-            }
-        }
+        self.stage_node(
+            cq,
+            raw_plan,
+            raw,
+            &HistScope::routing_off(),
+            true,
+            explain.as_deref_mut(),
+            &mut compile::SelectorReads::empty(),
+            pending,
+            own,
+        )?;
         // The push's own stage is the last one written when a push was
         // staged: a declined join writes no push, and a push writes no
         // stage after its own.
         p9_note(explain, before, pending.len() > pushes);
-        Ok(Ok(back))
-    }
-
-    /// Issues #549 and #579: a listed grouped instant push, or, past the
-    /// statement cap, the selector's sample fetch of its naming. The one
-    /// owner of that choice: stage P and P9's raw push use it.
-    #[allow(clippy::too_many_arguments)]
-    fn listed_instant(
-        &self,
-        cq: &CompiledQuery<'_>,
-        selector_id: SelectorId,
-        sel: &SelectorSpec,
-        self_pos: usize,
-        push: super::grouped::GroupedPush,
-        naming: Naming,
-        (lower_excl, upper_incl): (i64, i64),
-        mut explain: Option<&mut PlanExplain>,
-        reads: &mut compile::SelectorReads,
-        pending: &mut Vec<PendingPush<'_>>,
-    ) -> SelectorFetchPlan {
-        if self.stage_instant_push(
-            cq,
-            selector_id,
-            self_pos,
-            push,
-            (lower_excl, upper_incl),
-            explain.as_deref_mut(),
-            reads,
-            pending,
-        ) {
-            SelectorFetchPlan::Empty
-        } else {
-            self.concrete_fetch_plan(
-                cq,
-                selector_id,
-                sel,
-                naming,
-                lower_excl,
-                upper_incl,
-                explain,
-                Some(reads),
-            )
-        }
+        Ok(())
     }
 
     /// Issue #579 part 4: a level side of a range (`range`) or join node:
@@ -3400,7 +3249,6 @@ impl MetricsEngine {
         &self,
         cq: &CompiledQuery<'_>,
         sel: &SelectorSpec,
-        selector_id: SelectorId,
         range: Option<&super::grouped::RangeShape>,
         route: &super::rollup::Route,
         sel_series: super::series::SelectorSeries<'_>,
@@ -3410,15 +3258,15 @@ impl MetricsEngine {
         shards: u32,
         mut explain: Option<&mut PlanExplain>,
     ) -> PushSide {
-        let count = sel_series.naming_listed_len();
+        let whole = sel_series.naming_whole();
+        let naming = sel_series.into_naming();
+        let count = naming.listed_len();
         let role = if range.is_some() {
             super::render::names::SideRole::Range
         } else {
             super::render::names::SideRole::LevelJoin
         };
         let kind = super::render::names::side_form(role, count);
-        let whole = sel_series.naming_whole();
-        let naming = sel_series.into_naming();
         // Issue #18 part 2c: a side the label cache
         // answered names the cache's own series and
         // members, as the in-process route reads them.
@@ -3472,7 +3320,7 @@ impl MetricsEngine {
             shards: at.shards,
         };
         PushSide {
-            selector: selector_id,
+            selector: sel.id,
             ids_sql,
             form,
             known_nodes,
@@ -3521,271 +3369,20 @@ impl MetricsEngine {
         }
     }
 
-    /// Issue #904 part 6 and P4a2: a shape B node whose members statement
-    /// R reads inside its statement. On a range grid the statement's sample
-    /// reads are gated shut when every group has one member, and the
-    /// completion then sends the listed per-series read (its `Follow`).
-    #[allow(clippy::too_many_arguments)]
-    fn stage_mem_instant(
-        &self,
-        cq: &CompiledQuery<'_>,
-        selector_id: SelectorId,
-        self_pos: usize,
-        shape: &super::grouped::GroupedShape,
-        members: MemMembers,
-        (lower_excl, upper_incl): (i64, i64),
-        explain: Option<&mut PlanExplain>,
-        reads: &mut compile::SelectorReads,
-        pending: &mut Vec<PendingPush<'_>>,
-    ) {
-        let name_in_key = super::grouped::by_name(shape.grouping.as_ref());
-        let MemMembers {
-            ids_sql,
-            r_sql,
-            cap,
-        } = members;
-        // Step 9a: decided once. On a range grid the statement's gate reads
-        // nothing when every group has one member, and the listed read
-        // follows (P4a2); the window is that read's payload.
-        let instant = super::render::grouped::is_instant(shape.grid, lower_excl, upper_incl);
-        let sql = render::grouped_by_mem(
-            cq,
-            &self.config.samples_table,
-            &self.config.hist_samples_table,
-            &ids_sql,
-            &r_sql,
-            shape.grouping.as_ref(),
-            name_in_key,
-            shape.grid,
-            lower_excl,
-            upper_incl,
-            shape.op,
-            cap,
-            instant,
+    /// P4a2 and issue #989 step P9: a grouped instant's members over a
+    /// concrete name's lookup `ids`: statement R scoped by the name.
+    fn mem_of_lookup(&self, cq: &CompiledQuery<'_>, ids: String, name: &str) -> MemMembers {
+        let r_sql = super::render::series::one_name_labels(
+            cq.tenant(),
+            &self.config.labels_table,
+            name,
+            &ids,
         );
-        if let Some(e) = explain {
-            reads.push(compile::SelectorRead {
-                selector: selector_id,
-                pred: compile::grouped_selector_pred(
-                    &sample::window_predicate(lower_excl, upper_incl),
-                    &sample::subquery_predicate(&ids_sql),
-                ),
-                shape: compile::PqlShape::GroupedRuns { node: self_pos },
-            });
-            e.push("grouped_fetch", sql.sql().to_string(), None);
-        }
-        pending.push(PendingPush::Mem {
-            self_pos,
-            shape: shape.clone(),
-            sql,
-            cap,
-            window: (lower_excl, upper_incl),
-            then: if instant { Then::NONE } else { Then::FOLLOW },
-        });
-    }
-
-    /// Issue #904 part 6: a shape A node over a selector with no metric
-    /// name and no `__name__` matcher, as one statement reading statement R
-    /// inside it, falling back to part 5's read on F6 (shape B's is
-    /// [`Self::stage_mem_instant`]).
-    #[allow(clippy::too_many_arguments)]
-    fn stage_mem_push(
-        &self,
-        cq: &CompiledQuery<'_>,
-        selector_id: SelectorId,
-        self_pos: usize,
-        shape: &super::grouped::RangeShape,
-        members: IndexMembers,
-        (lower_excl, upper_incl): (i64, i64),
-        explain: Option<&mut PlanExplain>,
-        reads: &mut compile::SelectorReads,
-        pending: &mut Vec<PendingPush<'_>>,
-    ) {
-        let IndexMembers {
+        MemMembers {
             ids_sql: ids,
             r_sql,
-            cap,
-        } = members;
-        let push = super::grouped::decide_range(shape);
-        let sql = render::range_by_mem(
-            cq,
-            &self.config.samples_table,
-            &self.config.hist_samples_table,
-            push.grouping.as_ref(),
-            push.grid,
-            push.range_ms,
-            push.op,
-            push.func,
-            &r_sql,
-            cap,
-        );
-        if let Some(e) = explain {
-            let (lo, hi) = super::render::grouped::range_window(push.grid, push.range_ms);
-            reads.push(compile::SelectorRead {
-                selector: selector_id,
-                pred: compile::selector_pred(
-                    None,
-                    &sample::window_predicate(lo, hi),
-                    &sample::subquery_predicate(&ids),
-                ),
-                shape: compile::PqlShape::Samples,
-            });
-            e.push("pushed_aggregate", sql.sql().to_string(), None);
+            cap: None,
         }
-        pending.push(PendingPush::Range {
-            self_pos,
-            push,
-            sql: Some(sql),
-            // F6: part 5's read of the selector, sent only if the
-            // statement counts a histogram sample.
-            fallbacks: vec![(
-                selector_id,
-                Fallback::Index {
-                    ids,
-                    cap,
-                    window: (lower_excl, upper_incl),
-                },
-            )],
-            drop_name: true,
-            then: Then::for_node(false),
-            join: None,
-            again: Vec::new(),
-            level_lo: None,
-        });
-    }
-
-    /// Issues #579 and #989 step P9: a raw range node over its one side,
-    /// staged; the one entry stage P's raw range arm and P9's raw push use.
-    #[allow(clippy::too_many_arguments)]
-    fn stage_raw_range(
-        &self,
-        cq: &CompiledQuery<'_>,
-        node: &super::grouped::PushShape,
-        shape: &super::grouped::RangeShape,
-        side: PushSide,
-        explain: Option<&mut PlanExplain>,
-        reads: &mut compile::SelectorReads,
-        pending: &mut Vec<PendingPush<'_>>,
-    ) {
-        let plan = NodePlan {
-            node,
-            form: NodeForm::RawRange(shape),
-            sides: Sides::One(side),
-        };
-        self.stage_range_push(cq, plan, explain, reads, pending);
-    }
-
-    /// Issues #579 part 4 and #989 step P9: a join node over its two sides,
-    /// lhs first, staged; the one entry stage P's joins and P9's raw push
-    /// use. Its sides, to read by their fallbacks, when it declines.
-    #[allow(clippy::too_many_arguments)]
-    fn stage_join<'a, 'n: 'a>(
-        &'a self,
-        cq: &'a CompiledQuery<'_>,
-        node: &'n super::grouped::PushShape,
-        shape: &'n super::grouped::JoinShape,
-        sides: [PushSide; 2],
-        explain: Option<&'a mut PlanExplain>,
-        reads: &'a mut compile::SelectorReads,
-        pending: &'a mut Vec<PendingPush<'n>>,
-        scope: &'a HistScope,
-    ) -> impl std::future::Future<Output = Result<Option<Sides>, ReadError>> + 'a {
-        // The stager's own future, returned unwrapped: no state is added to
-        // the caller's.
-        let plan = NodePlan {
-            node,
-            form: NodeForm::Join(shape),
-            sides: Sides::Two(sides),
-        };
-        self.stage_pushed_node(cq, plan, explain, reads, pending, scope)
-    }
-
-    /// Issue #579: a shape-A node — its statement, its read and its
-    /// explain entry, and the pending push with today's fetch as its F6
-    /// fallback.
-    ///
-    /// Issue #904 part 3: one statement over the whole grid, reading the
-    /// selector's ID statement, so it does not grow with the series count;
-    /// none when the cache lists no series.
-    fn stage_range_push(
-        &self,
-        cq: &CompiledQuery<'_>,
-        node: NodePlan<'_>,
-        mut explain: Option<&mut PlanExplain>,
-        reads: &mut compile::SelectorReads,
-        pending: &mut Vec<PendingPush<'_>>,
-    ) {
-        let (push, drop_name) = node.push();
-        let self_pos = node.node.self_pos;
-        let Sides::One(side) = node.sides else {
-            unreachable!("a range node has one side")
-        };
-        let (selector_id, ids_sql) = (side.selector, &side.ids_sql);
-        // Issue #989 step 7: the side's form names its series; a statement
-        // that would pass the text cap is written in today's form
-        // (`Legacy`, design part 2 §5.3), whose size does not grow with the
-        // series count, and records that form. Step 9b-1: the one fit, the
-        // lookup form its last; a side already in that form has no other.
-        let inputs = FitInputs {
-            split: None,
-            listed: side.series,
-            on_empty: OnEmpty::NoStatement,
-            first_forms: side.form != super::render::names::SideForm::Lookup,
-            lower: 0,
-            with: None,
-            without: None,
-            droppable: false,
-            too_large: &NODE_TOO_LARGE,
-        };
-        let mut steps = RawRangeSteps {
-            form: &side.form,
-            render: |form: &super::render::names::SideForm| {
-                render::range(
-                    cq,
-                    &self.config.samples_table,
-                    &self.config.hist_samples_table,
-                    &self.config.labels_table,
-                    form,
-                    ids_sql,
-                    push.metric_name.as_deref(),
-                    push.grouping.as_ref(),
-                    push.grid,
-                    push.range_ms,
-                    push.op,
-                    push.func,
-                )
-            },
-        };
-        // A raw range is never declined: no split rule, no level side, and
-        // a last form accepted at any length.
-        let sql = match self.fit_node(inputs, &mut steps, explain.as_deref_mut()) {
-            Fit::Sent(stmt, _) => Some(stmt),
-            _ => None,
-        };
-        if let (Some(e), Some(sql)) = (explain, sql.as_ref()) {
-            let (lo, hi) = super::render::grouped::range_window(push.grid, push.range_ms);
-            reads.push(compile::SelectorRead {
-                selector: selector_id,
-                pred: compile::selector_pred(
-                    None,
-                    &sample::window_predicate(lo, hi),
-                    &sample::subquery_predicate(ids_sql),
-                ),
-                shape: compile::PqlShape::Samples,
-            });
-            e.push("pushed_aggregate", sql.sql().to_string(), None);
-        }
-        pending.push(PendingPush::Range {
-            self_pos,
-            push,
-            sql,
-            fallbacks: vec![(selector_id, side.fallback)],
-            drop_name,
-            then: Then::for_node(false),
-            join: None,
-            again: Vec::new(),
-            level_lo: None,
-        });
     }
 
     /// Issue #85 (M6-08c): the fan-out's ONE flat `fingerprint IN (…)`
@@ -4206,208 +3803,35 @@ impl MetricsEngine {
         series.map(|s| (s, None))
     }
 
-    /// Issue #579 part 4: a shape-A node over a rollup level, or a shape-C
-    /// node, whose sides phase 1 recorded — its one statement, its explain
-    /// entry, and the pending push with every side's fallback.
-    #[allow(clippy::too_many_arguments)]
-    async fn stage_pushed_node<'n>(
-        &self,
-        cq: &CompiledQuery<'_>,
-        mut node: NodePlan<'n>,
-        explain: Option<&mut PlanExplain>,
-        reads: &mut compile::SelectorReads,
-        pending: &mut Vec<PendingPush<'n>>,
-        scope: &HistScope,
-    ) -> Result<Option<Sides>, ReadError> {
-        let mut explain = explain;
-        let specs = node.specs();
-        let grid = node.grid();
-        let self_pos = node.node.self_pos;
-        let sides = node.sides.as_slice();
-        // Addendum r6: the node's statements count its `Level` sides'
-        // series as they name them, and the other routed selectors the
-        // label cache lists, those dropped from a statement that would pass
-        // the text cap with them.
-        let own: Vec<SelectorId> = sides.iter().map(|s| s.selector).collect();
-        let own_parts = super::render::routed::hist_parts(own_hist_inputs(sides));
-        let other_parts = scope.others(&own);
-        let hist_parts = |with_others: bool| {
-            let own: Vec<&str> = own_parts.iter().map(String::as_str).collect();
-            let others: &[&str] = if with_others { &other_parts } else { &[] };
-            super::render::routed::hist_alternatives(&own, others)
-        };
-        let (with, without) = (hist_parts(true), hist_parts(false));
-        let droppable = !other_parts.is_empty();
-        let known_nodes: usize = sides.iter().map(|s| s.known_nodes).sum();
-        let listed: Option<usize> = sides.iter().map(|s| s.series).sum();
-        #[cfg(test)]
-        let (known_nodes, counted_series) = match COUNT_INPUTS.with(std::cell::Cell::get) {
-            Some((k, n)) => (k, Some(n)),
-            None => (known_nodes, listed),
-        };
-        #[cfg(not(test))]
-        let counted_series = listed;
-        let listed_large = known_nodes > super::grouped::SPLIT_LISTED_NODES;
-        // P4c: each side's literal list length where the label cache lists
-        // it (`SideForm::series`, the one classifier of a side's form).
-        let lists: Vec<Option<u64>> = sides
-            .iter()
-            .map(|s| match s.form.series(&s.ids_sql) {
-                super::render::grouped::SideSeries::Known { list, .. } => Some(list.len() as u64),
-                _ => None,
-            })
-            .collect();
-        // P4c: the count stands in for `max_ast_elements`, which counts a
-        // literal list as one element; a node of listed level sides on a
-        // range grid is not counted (its fit is the text cap's).
-        let counted = !(reads_built_point(grid) && lists.iter().all(Option::is_some));
-        let split = counted
-            && listed_large
-            && counted_series.is_none_or(|n| {
-                n.max(1).saturating_mul(grid.points as usize)
-                    > super::grouped::LISTED_SPLIT_SERIES_STEPS
-            });
-        // P3-cut: with a level side on a grid that reads its built point,
-        // the least window start of those sides, the node's point when its
-        // scan sees no run row.
-        let level_lo = reads_built_point(grid)
-            .then(|| {
-                sides
-                    .iter()
-                    .filter_map(|s| s.level.as_ref().map(|l| l.window.0))
-                    .min()
-            })
-            .flatten();
-        // P4c: every table-less form writes each side's list at least
-        // once, so lists that reach the cap need no render of tries 1–2.
-        let lower: u64 = lists.iter().flatten().sum();
-        let inputs = FitInputs {
-            split: split.then_some(&NODE_SPLIT),
-            listed,
-            on_empty: if level_lo.is_some() {
-                OnEmpty::Decline(&NODE_NO_SERIES)
-            } else {
-                OnEmpty::NoStatement
-            },
-            first_forms: true,
-            lower,
-            with: with.as_deref(),
-            without: without.as_deref(),
-            droppable,
-            too_large: &NODE_TOO_LARGE,
-        };
-        let mut steps = RangeSteps {
-            engine: self,
-            cq,
-            node: &mut node,
-            specs: &specs,
-            droppable,
-        };
-        let sql = match self.fit_node(inputs, &mut steps, explain.as_deref_mut()) {
-            Fit::Declined => return Ok(Some(node.sides)),
-            Fit::NoStatement => None,
-            Fit::Sent(stmt, note) => {
-                if let Some(e) = explain.as_mut() {
-                    e.push("pushed_aggregate", stmt.sql().to_string(), note);
-                }
-                Some(stmt)
-            }
-        };
-        let sides = node.sides.as_slice();
-        if explain.is_some() && sql.is_some() {
-            for (side, spec) in sides.iter().zip(&specs) {
-                if side.level.is_some() {
-                    continue;
-                }
-                let (lo, hi) = super::render::grouped::range_window(grid, spec.range_ms);
-                reads.push(compile::SelectorRead {
-                    selector: side.selector,
-                    pred: compile::selector_pred(
-                        None,
-                        &sample::window_predicate(lo, hi),
-                        &sample::subquery_predicate(&side.ids_sql),
-                    ),
-                    shape: compile::PqlShape::Samples,
-                });
-            }
-        }
-        let (push, drop_name) = node.push();
-        // Issue #989 step 9a: whether the node is an explicit-match join,
-        // decided once (the verdict path takes its join and matching from
-        // here), and its continuations, from its sides, recorded once.
-        let join = match node.form {
-            NodeForm::Join(shape) => shape
-                .matching
-                .as_ref()
-                .map(|spec| MatchJoin { shape, spec }),
-            _ => None,
-        };
-        let then = Then::for_node(sides.iter().any(|s| s.level.is_some()));
-        // Addendum r6: how each `Raw` side of a node with a `Level` side is
-        // read again raw, should the node keep its level answer in a query
-        // found raw; a `Level` side is read again from its fallback.
-        let again = if !then.has(Continuation::Reread) {
-            Vec::new()
-        } else {
-            sides
-                .iter()
-                .filter(|s| s.level.is_none())
-                .map(|s| {
-                    let again = Again {
-                        labels: HashMap::new(),
-                        named: s.form.named(&s.ids_sql),
-                        raw_window: scope.raw_window(s.selector, s.window),
-                        whole: false,
-                    };
-                    (s.selector, again)
-                })
-                .collect()
-        };
-        pending.push(PendingPush::Range {
-            self_pos,
-            push,
-            sql,
-            fallbacks: node
-                .sides
-                .into_iter()
-                .map(|s| (s.selector, s.fallback))
-                .collect(),
-            drop_name,
-            then,
-            join,
-            again,
-            level_lo,
-        });
-        Ok(None)
-    }
-
     /// P4b: the one fit order every pushed node is staged by, and the one
     /// record of a staging decline: the split rule (P4c), the empty list on
     /// a level side of a range grid (P3-cut), then the node with the other
-    /// routed selectors' histogram conditions, without them, and the steps'
-    /// own last form (P3b's tables; a raw range's lookup form), each under
-    /// its own limit; none fits: `StatementTooLarge`, recorded once. Issue
-    /// #989 step 9b-1: every staged node that is fitted, each rendering
-    /// tested once; a decline written from the record its stager gave.
-    fn fit_node(
+    /// routed selectors' histogram conditions, without them, and the form's
+    /// own last one (P3b's tables; a raw range's lookup form; the one form
+    /// of a node that reads statement R), each under its own limit; none
+    /// fits: the form's own record. Issue #989 step 9b-1: every staged node,
+    /// each rendering tested once; a decline written from its record. `None`
+    /// is a listed node with no series: no statement, an empty answer.
+    fn fit_node<'n, F: StagedForm<'n>>(
         &self,
-        i: FitInputs<'_>,
-        steps: &mut impl NodeSteps,
+        form: &mut F,
         explain: Option<&mut PlanExplain>,
-    ) -> Fit {
-        let decline = |explain: Option<&mut PlanExplain>, d: &Decline| {
+    ) -> Result<Option<Fitted>, F::Refusal> {
+        let decline = |why: F::Refusal| {
             if let Some(e) = explain {
+                let d = why.record();
                 e.push(d.stage, d.reason.to_string(), Some(d.note.to_string()));
             }
-            Fit::Declined
+            Err(why)
         };
-        if let Some(d) = i.split {
-            return decline(explain, d);
+        let i = form.fit();
+        if let Some(why) = i.split {
+            return decline(why);
         }
         if i.listed == Some(0) {
             return match i.on_empty {
-                OnEmpty::NoStatement => Fit::NoStatement,
-                OnEmpty::Decline(d) => decline(explain, d),
+                OnEmpty::NoStatement => Ok(None),
+                OnEmpty::Decline(why) => decline(why),
             };
         }
         let limits = self.limits();
@@ -4417,11 +3841,11 @@ impl MetricsEngine {
         let first = if !i.first_forms || limits.cannot_fit(i.lower) {
             None
         } else {
-            let with = steps.render(i.with);
+            let with = form.render(i.conditions.with.as_deref());
             if fits(&with) {
                 Some(with)
-            } else if i.droppable {
-                let without = steps.render(i.without);
+            } else if i.conditions.droppable {
+                let without = form.render(i.conditions.without.as_deref());
                 drop(with);
                 fits(&without).then_some(without)
             } else {
@@ -4429,136 +3853,12 @@ impl MetricsEngine {
             }
         };
         if let Some(stmt) = first {
-            return Fit::Sent(stmt, None);
+            return Ok(Some((stmt, None)));
         }
-        match steps.last() {
-            Some((stmt, note)) => Fit::Sent(stmt, note),
-            None => decline(explain, i.too_large),
+        match form.last() {
+            Ok(fitted) => Ok(Some(fitted)),
+            Err(why) => decline(why),
         }
-    }
-
-    /// P3b, try 3: the node's statement with each side read from its
-    /// external table, and its explain note; `None` unless the node is the
-    /// in-cap node with its lists moved (no other selector's part offered,
-    /// a grid that reads its built point, every side listed with a
-    /// first-form fallback) and the text fits a request with tables.
-    fn table_form(
-        &self,
-        cq: &CompiledQuery<'_>,
-        node: &mut NodePlan<'_>,
-        specs: &[SideSpec<'_>],
-        others_offered: bool,
-    ) -> Option<(Statement, String)> {
-        if others_offered || !reads_built_point(node.grid()) {
-            return None;
-        }
-        let forms: Vec<super::render::names::SideForm> = node
-            .sides
-            .as_slice()
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                s.level.as_ref()?;
-                s.form.to_table(
-                    s.fallback.first_listed(),
-                    super::render::names::TableName::of_side(i),
-                )
-            })
-            .collect::<Option<_>>()?;
-        for (s, f) in node.sides.as_mut_slice().iter_mut().zip(forms) {
-            s.form = f;
-        }
-        let sides = node.sides.as_slice();
-        let own_parts = super::render::routed::hist_parts(own_hist_inputs(sides));
-        let own: Vec<&str> = own_parts.iter().map(String::as_str).collect();
-        let parts = super::render::routed::hist_alternatives(&own, &[]);
-        let stmt = self.render_node(
-            cq,
-            node,
-            specs,
-            &super::render::grouped::Counts {
-                hist_parts: parts.as_deref(),
-            },
-        );
-        #[cfg(test)]
-        let stmt = match TABLE_FORM_LEN.with(std::cell::Cell::get) {
-            Some(len) => stmt.padded_for_test(len),
-            None => stmt,
-        };
-        if !self.limits().fits_with_tables(stmt.sql()) {
-            return None;
-        }
-        // The note names the tables the send will attach: the statement's
-        // own enumeration, each with its side's listed count.
-        let tables: Vec<String> = stmt
-            .table_sides()
-            .map(|(i, name, _)| {
-                let rows = sides.get(i).and_then(|s| s.series).unwrap_or(0);
-                format!("{} ({rows} rows)", name.as_str())
-            })
-            .collect();
-        let note = format!(
-            "P3b: the series lists are sent beside the statement as external tables: {}",
-            tables.join(", ")
-        );
-        Some((stmt, note))
-    }
-
-    /// Issue #579 part 4: the node's statement, built by `render::node`
-    /// (issue #989 step 6.3a). Issue #810: a `Level` side
-    /// reads its level from the fetch window's start to the grid's end, cut
-    /// at the window's end.
-    fn render_node(
-        &self,
-        cq: &CompiledQuery<'_>,
-        node: &NodePlan<'_>,
-        specs: &[SideSpec<'_>],
-        counts: &super::render::grouped::Counts<'_>,
-    ) -> Statement {
-        #[cfg(test)]
-        NODE_RENDERS.with(|n| n.set(n.get() + 1));
-        let sides = node.sides.as_slice();
-        let grid = node.grid();
-        let grid_end = grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms;
-        let node_sides: Vec<render::NodeSide<'_>> = sides
-            .iter()
-            .zip(specs)
-            .map(|(side, spec)| {
-                render::NodeSide::new(
-                    &side.form,
-                    &side.ids_sql,
-                    cq,
-                    &self.config.samples_table,
-                    &self.config.labels_table,
-                    spec,
-                    side.window,
-                    side.level
-                        .as_ref()
-                        .map(|l| super::render::grouped::LevelRead {
-                            table: &l.table,
-                            res_ms: l.res_ms,
-                            served: (l.window.0, grid_end.min(l.window.1)),
-                            // Issue #836: on a range grid, no step after the
-                            // side's built point.
-                            built: reads_built_point(node.grid()).then(|| {
-                                super::render::grouped::BuiltCut {
-                                    shard: render::routed::shard_expr(self.config.distributed),
-                                    shards: l.shards,
-                                }
-                            }),
-                            markers_hi: l.window.1,
-                        }),
-                )
-            })
-            .collect();
-        render::node(
-            cq,
-            &node.form,
-            &node_sides,
-            &self.config.hist_samples_table,
-            grid,
-            counts,
-        )
     }
 
     /// Issue #810 (D11): a routed selector's one statement, and its
@@ -4574,11 +3874,11 @@ impl MetricsEngine {
         explain: Option<&mut PlanExplain>,
         scope: &HistScope,
     ) -> SelectorFetchPlan {
-        let (form, pairs) = self.choose_routed(cq, sel, &place, series, scope);
+        let form = self.choose_routed(cq, sel, &place, series, scope);
         if let Some(e) = explain {
             push_rollup_route(e, sel, &place.route, p);
         }
-        self.routed_plan(cq, sel, place, form.others, (form.named, pairs), scope)
+        self.routed_plan(cq, sel, place, form.others, form.series.named(), scope)
     }
 
     /// Issue #989 step 9b-2: the one choice of a routed read's form, for a
@@ -4591,10 +3891,7 @@ impl MetricsEngine {
         place: &RoutedPlace,
         series: RollupSeries,
         scope: &HistScope,
-    ) -> (
-        render::routed::RoutedForm,
-        Option<Vec<(Fingerprint, LabelSet)>>,
-    ) {
+    ) -> ChosenRead {
         let RollupSeries { pairs, ids } = series;
         let form = self.gated_read(sel, place, scope).choose(
             cq.tenant(),
@@ -4602,8 +3899,11 @@ impl MetricsEngine {
             super::render::names::Named::by_lookup(ids),
             self.limits().text_cap(),
         );
-        let pairs = pairs_kept(&form.named, pairs);
-        (form, pairs)
+        ChosenRead {
+            series: ChosenSeries::of(form.named, pairs),
+            others: form.others,
+            first_form: form.first_form,
+        }
     }
 
     /// Issue #989 step 9b-2: a routed read's one plan, its statement written
@@ -4699,14 +3999,10 @@ impl MetricsEngine {
         series: RollupSeries,
         scope: &HistScope,
     ) -> Box<RoutedRead> {
-        let (form, pairs) = self.choose_routed(cq, sel, &place, series, scope);
-        let naming = match pairs {
-            Some(pairs) => Naming::Listed(pairs),
-            None => Naming::Lookup(form.named.into_text()),
-        };
+        let form = self.choose_routed(cq, sel, &place, series, scope);
         Box::new(RoutedRead {
             place,
-            naming,
+            naming: form.series.naming(),
             others: form.others,
             first_form: form.first_form,
         })
@@ -4872,7 +4168,6 @@ impl MetricsEngine {
             labels: labels_by_fp,
             named: plan.named,
             raw_window: plan.raw_window,
-            whole: plan.whole,
         };
         let (lo, hi) = plan.window;
         // Issue #836: the newest bucket every shard has built.
@@ -5043,16 +4338,9 @@ impl MetricsEngine {
         (reason, note): (&str, &str),
         explain: Option<&mut PlanExplain>,
     ) -> Vec<(SelectorId, SelectorFetchPlan)> {
-        let written: Vec<(SelectorId, SelectorFetchPlan)> = fallbacks
-            .into_iter()
-            .map(|(s, f)| (s, self.fallback_plan(cq, &plan.selectors[s], f, scope)))
-            .collect();
+        let written: Vec<_> = self.write_fallbacks(cq, plan, fallbacks, scope).collect();
         if let Some(e) = explain {
-            e.push(
-                "pushed_aggregate",
-                reason.to_string(),
-                Some(note.to_string()),
-            );
+            e.push(NODE_STAGE, reason.to_string(), Some(note.to_string()));
             for (_, fallback) in &written {
                 push_fallback_stages(e, fallback);
             }
@@ -5117,7 +4405,7 @@ impl MetricsEngine {
         if let Some(e) = explain.as_mut() {
             for stmt in stmts.iter().flatten() {
                 e.push(
-                    "grouped_fetch",
+                    INSTANT_STAGE,
                     stmt.sql().to_string(),
                     Some("sent: every group has one member".to_string()),
                 );
@@ -6833,70 +6121,15 @@ fn raw_side(
 
 /// Issue #989 step P9: where a raw side's naming comes from: its
 /// resolution at stage P; the list its routed read named, recorded for a
-/// raw push (with its listed count and part W's fact); or its ID statement.
+/// raw push (with part W's fact); or its ID statement.
 pub(super) enum RawNaming<'s> {
     Resolved(super::series::SelectorSeries<'s>),
-    Recorded(Naming, Option<usize>, bool),
+    Recorded(Naming, bool),
 }
 
-/// Issue #989 step P9: a node pushed again raw: the fetches of its sides
-/// should it decline at staging, or, a side without a naming record, its
-/// records back, to be read again as before.
-type StagedAgain = Result<Vec<(SelectorId, SelectorFetchPlan)>, Vec<(SelectorId, Record)>>;
-
-/// Issue #989 step P9: one side's recorded naming, its listed count, part
-/// W's fact and its routing-off window (`hist_scope`'s, as its re-read
-/// takes it).
-type Recorded = (Naming, Option<usize>, bool, (i64, i64));
-
-/// Issue #989 step 9b-2: a naming with its facts: a list's count, and
-/// whether it is the metric's whole cached set (part W); a lookup has
-/// neither. The one place a record's facts are read from its naming.
-fn recorded_as(naming: Naming, whole: bool, raw_window: (i64, i64)) -> Recorded {
-    let (listed, whole) = match &naming {
-        Naming::Listed(pairs) => (Some(pairs.len()), whole),
-        Naming::Lookup(_) => (None, false),
-    };
-    (naming, listed, whole, raw_window)
-}
-
-/// Issue #989 step P9: a kept node's raw shape with the naming each of its
-/// sides recorded, complete by construction: [`RecordedNode::of`] builds
-/// none for a node any side of which has no naming record, and hands its
-/// records back to be read again as before.
-pub(super) enum RecordedNode<'n> {
-    Range(&'n super::grouped::RangeShape, Recorded),
-    Join(&'n super::grouped::JoinShape, Recorded, Recorded),
-    Instant(&'n super::grouped::GroupedShape, Recorded),
-}
-
-impl<'n> RecordedNode<'n> {
-    pub(super) fn of(
-        node: &'n super::grouped::PushShape,
-        records: Vec<(SelectorId, Record)>,
-    ) -> Result<Self, Vec<(SelectorId, Record)>> {
-        let complete = node
-            .selector_ids()
-            .all(|id| records.iter().any(|(s, r)| *s == id && r.names_series()));
-        if !complete {
-            return Err(records);
-        }
-        let mut by: HashMap<SelectorId, Record> = records.into_iter().collect();
-        let mut take = |id: SelectorId| -> Recorded {
-            by.remove(&id)
-                .and_then(Record::into_naming)
-                .expect("every side's naming record, checked above")
-        };
-        Ok(match &node.kind {
-            super::grouped::PushKind::Range(shape) => Self::Range(shape, take(shape.selector)),
-            super::grouped::PushKind::Join(j) => {
-                let lhs = take(j.lhs.selector);
-                Self::Join(j, lhs, take(j.rhs.selector))
-            }
-            super::grouped::PushKind::Instant(shape) => Self::Instant(shape, take(shape.selector)),
-        })
-    }
-}
+/// Issue #989 step P9: one side's recorded naming, part W's fact and its
+/// routing-off window (`hist_scope`'s, as its re-read takes it).
+type Recorded = (Naming, bool, (i64, i64));
 
 /// The `MatchCardinality` decline's stage text: the arm F6 precedes.
 const MATCH_DECLINE: &str = "declined: MatchCardinality";
@@ -7038,11 +6271,18 @@ enum Fallback {
 }
 
 impl Fallback {
-    /// P3b: whether this is a routed read that names the cache's list in
-    /// the first form offered: the fallback a table side requires.
-    fn first_listed(&self) -> bool {
-        matches!(self, Fallback::Routed(r)
-            if r.first_form && matches!(r.naming, Naming::Listed(_)))
+    /// P3b: the cache's list this routed read names in the first form
+    /// offered, ascending: the rows of the table its side may be sent as.
+    /// `None` for any other fallback, whose side is sent as no table.
+    fn table_pairs(&self) -> Option<&[(Fingerprint, LabelSet)]> {
+        if let Fallback::Routed(r) = self
+            && let Naming::Listed(pairs) = &r.naming
+            && r.first_form
+        {
+            Some(pairs)
+        } else {
+            None
+        }
     }
 }
 
@@ -7070,7 +6310,8 @@ pub(super) struct RoutedPlace {
     raw_window: (i64, i64),
     /// Issue #836: the shards its built point is taken over.
     shards: u32,
-    /// Issue #989 step P9: part W's fact of its list, for its raw push.
+    /// Issue #989 step P9: part W's fact of its list, for its raw push should
+    /// its node be kept.
     whole: bool,
 }
 
@@ -7116,6 +6357,13 @@ pub(super) struct KeptRead {
 }
 
 impl KeptRead {
+    /// Issue #989 step P9: the naming a raw push of this selector takes,
+    /// with whether its list is the metric's whole cached set (part W), which
+    /// `side_form` reads of a list alone.
+    fn into_naming(self) -> Recorded {
+        (self.naming, self.whole, self.raw_window)
+    }
+
     /// How the selector is read again raw.
     fn into_again(self) -> Again {
         let (named, pairs) = named_series(self.naming);
@@ -7123,8 +6371,29 @@ impl KeptRead {
             labels: pairs.unwrap_or_default().into_iter().collect(),
             named,
             raw_window: self.raw_window,
-            whole: self.whole,
         }
+    }
+}
+
+/// Issue #989 step 9b-3: a kept level node's records as its raw push takes
+/// them, each by its selector: a join has two, any other node one. In place,
+/// so the list they came in is dropped before a side is prepared.
+struct KeptSides([Option<(SelectorId, Recorded)>; 2]);
+
+impl KeptSides {
+    fn of(records: Vec<(SelectorId, KeptRead)>) -> KeptSides {
+        let mut records = records.into_iter();
+        KeptSides(std::array::from_fn(|_| {
+            records.next().map(|(id, read)| (id, read.into_naming()))
+        }))
+    }
+
+    fn take(&mut self, id: SelectorId) -> Recorded {
+        self.0
+            .iter_mut()
+            .find_map(|kept| kept.take_if(|(selector, _)| *selector == id))
+            .expect("every side of a kept level node is recorded")
+            .1
     }
 }
 
@@ -7150,13 +6419,54 @@ fn named_list<L>(pairs: &[(Fingerprint, L)]) -> super::render::names::Named {
     super::render::names::Named::by_list(sample::render_fingerprint_list(&fps))
 }
 
-/// Issue #989 steps 6.2b and 9b-2: the pairs a routed read in the form
-/// `named` keeps: all while its labels come from them, else none.
-fn pairs_kept(
-    named: &super::render::names::Named,
-    pairs: Option<Vec<(Fingerprint, LabelSet)>>,
-) -> Option<Vec<(Fingerprint, LabelSet)>> {
-    pairs.filter(|_| matches!(named.as_ref().labels_from(), LabelSource::List))
+/// Issue #989 step 9b-3: a routed read's form as
+/// [`MetricsEngine::choose_routed`] chose it.
+struct ChosenRead {
+    series: ChosenSeries,
+    /// It counts the other routed selectors' histograms too.
+    others: bool,
+    /// P3b: it is the first offered.
+    first_form: bool,
+}
+
+/// Issue #989 step 9b-3: the series a routed read's form names, told apart
+/// once: by the list, whose pairs it keeps, or by its ID statement, whose
+/// rows carry its labels.
+enum ChosenSeries {
+    Listed(super::render::names::Named, Vec<(Fingerprint, LabelSet)>),
+    Lookup(String),
+}
+
+impl ChosenSeries {
+    fn of(named: super::render::names::Named, pairs: Option<Vec<(Fingerprint, LabelSet)>>) -> Self {
+        match named.into_lookup() {
+            Ok(ids) => ChosenSeries::Lookup(ids),
+            Err(list) => {
+                ChosenSeries::Listed(list, pairs.expect("a list is offered with its pairs"))
+            }
+        }
+    }
+
+    /// Recorded for later: the list's text is written again when it is sent.
+    fn naming(self) -> Naming {
+        match self {
+            ChosenSeries::Listed(_, pairs) => Naming::Listed(pairs),
+            ChosenSeries::Lookup(ids) => Naming::Lookup(ids),
+        }
+    }
+
+    /// Sent now.
+    fn named(
+        self,
+    ) -> (
+        super::render::names::Named,
+        Option<Vec<(Fingerprint, LabelSet)>>,
+    ) {
+        match self {
+            ChosenSeries::Listed(list, pairs) => (list, Some(pairs)),
+            ChosenSeries::Lookup(ids) => (super::render::names::Named::by_lookup(ids), None),
+        }
+    }
 }
 
 /// Issue #989 step 9b-2: a fan-out not yet written: a name-regex selector's
@@ -7189,73 +6499,21 @@ impl FanOut {
     }
 }
 
-/// Addendum r6, step 9b-2: what one side of a node kept on its level answer
-/// is read again raw from, should the request turn raw.
-pub(super) enum Record {
-    /// A `Raw` side's, made where the node was staged.
-    Again(Again),
-    /// A `Level` side's, or a level instant's: its unsent routed read.
-    Read(KeptRead),
+/// Issue #989 step 9b-3: what a pushed selector is read as at stage P: its
+/// own read, a join's side, staged with the node after the loop, or, staged
+/// at once, its node.
+#[allow(clippy::large_enum_variant)]
+enum Planned<'n> {
+    Read(SelectorFetchPlan),
+    Side(PushSide),
+    Node(NodePlan<'n>),
 }
 
-impl Record {
-    /// Issue #989 step P9: whether it names its series
-    /// ([`Again::names_series`]); a routed read not sent always does.
-    fn names_series(&self) -> bool {
-        match self {
-            Record::Again(again) => again.names_series(),
-            Record::Read(_) => true,
-        }
-    }
-
-    /// Issue #989 step P9: [`Again::into_naming`]; a routed read's is the
-    /// naming it recorded.
-    fn into_naming(self) -> Option<Recorded> {
-        match self {
-            Record::Again(again) => again.into_naming(),
-            Record::Read(read) => Some(recorded_as(read.naming, read.whole, read.raw_window)),
-        }
-    }
-}
-
-/// The re-reads of a node's sides that no raw push covers, one a selector.
-fn again_of(records: Vec<(SelectorId, Record)>) -> impl Iterator<Item = (SelectorId, Again)> {
-    records.into_iter().map(|(selector, record)| {
-        let again = match record {
-            Record::Again(again) => again,
-            Record::Read(read) => read.into_again(),
-        };
-        (selector, again)
-    })
-}
-
-/// Part 4: a shape-C node's sides as the loop records them, each in its
-/// slot as it arrives.
-struct JoinSides<'n> {
-    node: &'n super::grouped::PushShape,
-    shape: &'n super::grouped::JoinShape,
-    lhs: Option<PushSide>,
-    rhs: Option<PushSide>,
-}
-
-impl<'n> JoinSides<'n> {
-    fn new(node: &'n super::grouped::PushShape, shape: &'n super::grouped::JoinShape) -> Self {
-        JoinSides {
-            node,
-            shape,
-            lhs: None,
-            rhs: None,
-        }
-    }
-
-    /// The side in its slot: the left side's selector goes left.
-    fn place(&mut self, side: PushSide) {
-        if side.selector == self.shape.lhs.selector {
-            self.lhs = Some(side);
-        } else {
-            self.rhs = Some(side);
-        }
-    }
+/// Issue #989 step 9b-3: a listed grouped instant's selector, read itself
+/// when the node is declined: its naming, or a name-less selector's groups.
+pub(super) enum OwnRead {
+    Named(Naming),
+    Groups(super::labels::MetricGroups),
 }
 
 /// Issue #579 part 4: a `Level` side's level. Issue #810 (D1): the
@@ -7299,61 +6557,109 @@ const HISTOGRAMS: (&str, &str) = (
      takes the sample fetch",
 );
 
-/// P4b: [`MetricsEngine::fit_node`]'s inputs, decided by its caller.
-struct FitInputs<'a> {
+/// P4b: what [`MetricsEngine::fit_node`] is given of a node, which its form
+/// decides. `N` is the form's decline.
+struct FitInputs<'a, N> {
     /// P4c's split rule holds: the node is declined with this record.
-    split: Option<&'static Decline>,
+    split: Option<N>,
     /// The node's listed series count; `None` when a side is not listed.
     listed: Option<usize>,
     /// Step 9b-1: a listed count of 0 sends nothing, or, with a level side
     /// on a grid that reads its built point (P3-cut), declines.
-    on_empty: OnEmpty,
+    on_empty: OnEmpty<N>,
     /// Step 9b-1: the node has first forms (tries 1 and 2); `false` for a
-    /// raw range side already in its lookup form, whose one form is its
-    /// last.
+    /// node whose one form is its last: a raw range side already in its
+    /// lookup form, and a node that reads statement R.
     first_forms: bool,
     /// P4c: the literal list bytes every table-less form writes.
     lower: u64,
-    /// The histogram conditions with the other routed selectors', and
-    /// without them.
-    with: Option<&'a str>,
-    without: Option<&'a str>,
-    droppable: bool,
-    /// Step 9b-1: the record a decline writes when no form fits.
-    too_large: &'static Decline,
+    conditions: &'a Conditions,
 }
 
-/// P4b: what [`MetricsEngine::fit_node`] concluded.
-enum Fit {
-    /// The statement that fits, and the last step's note.
-    Sent(Statement, Option<String>),
-    /// A listed node with no series on no level side of a range grid: no
-    /// statement, an empty answer (main's path).
-    NoStatement,
-    /// Declined, its reason recorded: the node's selectors take today's
-    /// route.
-    Declined,
+/// Issue #989 step 9b-3: the histogram conditions a node's first forms are
+/// offered, the one rule: its own with the other listed routed selectors',
+/// then, when there are others, its own alone.
+struct Conditions {
+    with: Option<String>,
+    without: Option<String>,
+    /// Another selector's condition is offered.
+    droppable: bool,
+}
+
+/// A node that reads no level.
+static NO_CONDITIONS: Conditions = Conditions {
+    with: None,
+    without: None,
+    droppable: false,
+};
+
+impl Conditions {
+    fn of(own: &[&str], others: &[&str]) -> Conditions {
+        Conditions {
+            with: super::render::routed::hist_alternatives(own, others),
+            without: super::render::routed::hist_alternatives(own, &[]),
+            droppable: !others.is_empty(),
+        }
+    }
+}
+
+impl<N> FitInputs<'_, N> {
+    /// A node of `listed` series with no split rule, no level side and no
+    /// other selector's condition.
+    fn plain(listed: Option<usize>) -> Self {
+        FitInputs {
+            split: None,
+            listed,
+            on_empty: OnEmpty::NoStatement,
+            first_forms: true,
+            lower: 0,
+            conditions: &NO_CONDITIONS,
+        }
+    }
 }
 
 /// Issue #989 step 9b-1: a staging decline's record, as explain writes
-/// it. Each node kind's records are these constants, chosen by its stager
-/// in its [`FitInputs`]; [`MetricsEngine::fit_node`] writes the one that
-/// applies.
+/// it. Each node kind's records are these constants, chosen by its form;
+/// [`MetricsEngine::fit_node`] writes the one that applies.
 struct Decline {
     stage: &'static str,
     reason: &'static str,
     note: &'static str,
 }
 
+/// Issue #989 step 9b-3: why a form's node is declined while it is staged:
+/// a record, or [`Infallible`](std::convert::Infallible) for a form whose
+/// last statement is accepted at any length, which nothing declines.
+trait Refusal: Copy {
+    fn record(self) -> &'static Decline;
+}
+
+impl Refusal for &'static Decline {
+    fn record(self) -> &'static Decline {
+        self
+    }
+}
+
+impl Refusal for std::convert::Infallible {
+    fn record(self) -> &'static Decline {
+        match self {}
+    }
+}
+
 /// What the fit does with a listed node whose sides list no series.
-enum OnEmpty {
+enum OnEmpty<N> {
     /// No statement, an empty answer.
     NoStatement,
     /// Declined with this record.
-    Decline(&'static Decline),
+    Decline(N),
 }
 
-const NODE_STAGE: &str = "pushed_aggregate";
+/// A node's statement and its explain note.
+type Fitted = (Statement, Option<String>);
+
+/// The explain stage of a pushed range or join node, and of a declined
+/// node.
+pub(super) const NODE_STAGE: &str = "pushed_aggregate";
 const TOO_LARGE: &str = "declined: StatementTooLarge";
 
 /// A range, join or level node with no form under its limit.
@@ -7380,6 +6686,18 @@ const NODE_NO_SERIES: Decline = Decline {
            its levels' built point; each side takes today's route",
 };
 
+impl OnEmpty<&'static Decline> {
+    /// Step 9b-3: a node that lists no series is declined when it reads a
+    /// level up to its built point, which only a statement can observe.
+    fn over_level(reads_built: bool) -> Self {
+        if reads_built {
+            OnEmpty::Decline(&NODE_NO_SERIES)
+        } else {
+            OnEmpty::NoStatement
+        }
+    }
+}
+
 /// A raw grouped instant past the text cap (issue #904 part 2).
 const INSTANT_TOO_LARGE: Decline = Decline {
     stage: "grouped_push",
@@ -7387,110 +6705,753 @@ const INSTANT_TOO_LARGE: Decline = Decline {
     note: "issue #549: this selector takes the sample fetch below",
 };
 
-/// P4b: a node's renderings, as [`MetricsEngine::fit_node`] tries them.
-trait NodeSteps {
-    /// The node with these histogram conditions.
-    fn render(&mut self, hist_parts: Option<&str>) -> Statement;
-    /// The node's last form, under its own limit, and its explain note;
-    /// `None` when it has none.
-    fn last(&mut self) -> Option<(Statement, Option<String>)>;
+/// Issue #989 step 9b-3: the explain stage of a grouped instant's
+/// statement.
+const INSTANT_STAGE: &str = "grouped_fetch";
+
+/// Issue #989 step 9b-3: what takes a declined node's selectors' reads, one
+/// call a selector.
+type TakeRead<'a> = dyn FnMut(SelectorId, SelectorFetchPlan) + 'a;
+
+/// Issue #989 step 9b-3: what a declined node's selectors read instead, not
+/// yet written; one is held at a time, on the stack.
+#[allow(clippy::large_enum_variant)]
+enum Declined {
+    /// A listed instant's selector, by its own read.
+    Own {
+        id: SelectorId,
+        read: OwnRead,
+        window: (i64, i64),
+    },
+    /// A level instant's selector, by its routed read.
+    Routed(SelectorId, Box<RoutedRead>),
+    /// Each side by its fallback.
+    Sides(Sides),
 }
 
-/// A range or join node's steps: its two renderings, then P3b's tables.
-struct RangeSteps<'e, 'q, 'n, 'p> {
+/// Issue #989 step 9b-3: what every node is staged with: the plan its
+/// selectors are of, the scope its reads are written under, and its place
+/// in the plan.
+#[derive(Clone, Copy)]
+struct At<'e, 'q> {
     engine: &'e MetricsEngine,
     cq: &'e CompiledQuery<'q>,
-    node: &'e mut NodePlan<'n>,
-    specs: &'e [SideSpec<'p>],
-    /// Another selector's histogram condition was offered.
-    droppable: bool,
+    plan: &'e pulsus_promql::QueryPlan,
+    scope: &'e HistScope,
+    self_pos: usize,
+    /// Step P9's restage of a kept node, which explains its declined sides'
+    /// reads; stage P does not.
+    restaged: bool,
 }
 
-impl NodeSteps for RangeSteps<'_, '_, '_, '_> {
-    fn render(&mut self, hist_parts: Option<&str>) -> Statement {
-        self.engine.render_node(
-            self.cq,
-            self.node,
-            self.specs,
-            &super::render::grouped::Counts { hist_parts },
+/// Issue #989 steps 9b-1 and 9b-3: a node's form, as
+/// [`MetricsEngine::stage_form`] stages it: everything in which one form
+/// differs from another, each form's in its one impl.
+trait StagedForm<'n>: Sized {
+    /// Why the node may be declined while it is staged.
+    type Refusal: Refusal;
+    /// The explain stage of its statement.
+    const STAGE: &'static str;
+    /// What the fit is given. A form that gives neither this nor `last`
+    /// has one statement, accepted at any length.
+    fn fit(&self) -> FitInputs<'_, Self::Refusal> {
+        FitInputs {
+            first_forms: false,
+            ..FitInputs::plain(None)
+        }
+    }
+    /// The node with these histogram conditions.
+    fn render(&self, hist_parts: Option<&str>) -> Statement;
+    /// The node's last form, under its own limit, and its explain note, or
+    /// the decline when it has none.
+    fn last(&mut self) -> Result<Fitted, Self::Refusal> {
+        Ok((self.render(None), None))
+    }
+    /// Under explain, what its statement reads of each selector.
+    fn reads(&self, reads: &mut compile::SelectorReads);
+    /// The staged node: its statement, none for a listed node with no
+    /// series, and under explain that statement's stage.
+    fn staged(self, sql: Option<Statement>, stage: Option<usize>) -> PendingPush<'n>;
+    /// What its selectors read, declined.
+    fn declined(self, why: Self::Refusal) -> Declined;
+}
+
+/// The read recorded for a grouped instant's statement: selector `selector`
+/// over `(lo, hi]`, its series `ids` names.
+fn grouped_read(
+    self_pos: usize,
+    selector: SelectorId,
+    (lo, hi): (i64, i64),
+    ids: &str,
+) -> compile::SelectorRead {
+    compile::SelectorRead {
+        selector,
+        pred: compile::grouped_selector_pred(&sample::window_predicate(lo, hi), ids),
+        shape: compile::PqlShape::GroupedRuns { node: self_pos },
+    }
+}
+
+/// The read recorded for a range or join node's raw selector, its series
+/// its ID statement's.
+fn range_read(
+    selector: SelectorId,
+    grid: super::grouped::Grid,
+    range_ms: i64,
+    ids_sql: &str,
+) -> compile::SelectorRead {
+    let (lo, hi) = super::render::grouped::range_window(grid, range_ms);
+    compile::SelectorRead {
+        selector,
+        pred: compile::selector_pred(
+            None,
+            &sample::window_predicate(lo, hi),
+            &sample::subquery_predicate(ids_sql),
+        ),
+        shape: compile::PqlShape::Samples,
+    }
+}
+
+/// A staged range node with no level side: over `shape`, its one selector's
+/// fallback sent only when its rows count a histogram (F6).
+fn raw_range_push<'n>(
+    self_pos: usize,
+    shape: &super::grouped::RangeShape,
+    sql: Option<Statement>,
+    fallback: Fallback,
+) -> PendingPush<'n> {
+    let (push, drop_name) = super::shape::range_push(shape);
+    PendingPush::Range {
+        self_pos,
+        fallbacks: vec![(push.selector, fallback)],
+        push,
+        sql,
+        drop_name,
+        then: Then::for_node(false),
+        join: None,
+        again: Vec::new(),
+        level_lo: None,
+    }
+}
+
+/// Issues #549 and #579: a grouped instant over a list, read raw: its run
+/// statement, or none for a list of no series. Issue #904 part 2: past the
+/// query text cap its selector takes its own read.
+struct ListedInstant<'e, 'q> {
+    at: At<'e, 'q>,
+    push: super::grouped::GroupedPush,
+    window: (i64, i64),
+    own: OwnRead,
+}
+
+impl<'n> StagedForm<'n> for ListedInstant<'_, '_> {
+    type Refusal = &'static Decline;
+    const STAGE: &'static str = INSTANT_STAGE;
+
+    fn fit(&self) -> FitInputs<'_, Self::Refusal> {
+        FitInputs::plain(Some(self.push.fingerprints.len()))
+    }
+    fn render(&self, _: Option<&str>) -> Statement {
+        let (lo, hi) = self.window;
+        let shape =
+            super::render::grouped::RunShape::of(self.push.grid, lo, hi, self.push.run_form());
+        grouped_run_statement(
+            self.at.cq,
+            &self.at.engine.config.samples_table,
+            &self.at.engine.config.hist_samples_table,
+            &self.push,
+            lo,
+            hi,
+            shape,
         )
     }
-    fn last(&mut self) -> Option<(Statement, Option<String>)> {
-        self.engine
-            .table_form(self.cq, self.node, self.specs, self.droppable)
-            .map(|(stmt, note)| (stmt, Some(note)))
+    fn last(&mut self) -> Result<Fitted, Self::Refusal> {
+        Err(&INSTANT_TOO_LARGE)
+    }
+    fn reads(&self, reads: &mut compile::SelectorReads) {
+        reads.push(grouped_read(
+            self.at.self_pos,
+            self.push.selector,
+            self.window,
+            &sample::fingerprints_predicate(&sql_literals(&self.push.fingerprints)),
+        ));
+    }
+    fn staged(self, sql: Option<Statement>, _: Option<usize>) -> PendingPush<'n> {
+        PendingPush::Instant {
+            self_pos: self.at.self_pos,
+            push: self.push,
+            sql,
+            level: None,
+            then: Then::NONE,
+        }
+    }
+    fn declined(self, _: Self::Refusal) -> Declined {
+        Declined::Own {
+            id: self.push.selector,
+            read: self.own,
+            window: self.window,
+        }
     }
 }
 
-/// P4b: a level node's steps: its two renderings, no third form.
-struct LevelSteps<'e, 'q> {
-    cq: &'e CompiledQuery<'q>,
-    tables: &'e super::render::routed::RoutedTables<'e>,
-    shards: u32,
-    push: &'e super::grouped::GroupedPush,
-    window: (i64, i64),
+/// P4b: a grouped instant over a level-routed selector's list, on a grid
+/// that reads its built point; declined, its selector takes its routed read.
+struct LevelInstant<'e, 'q> {
+    at: At<'e, 'q>,
+    push: super::grouped::GroupedPush,
+    read: Box<RoutedRead>,
+    /// The node's own histogram condition's length.
+    lower: u64,
+    conditions: Conditions,
 }
 
-impl NodeSteps for LevelSteps<'_, '_> {
-    fn render(&mut self, hist_parts: Option<&str>) -> Statement {
+impl<'e, 'q> LevelInstant<'e, 'q> {
+    fn new(at: At<'e, 'q>, push: super::grouped::GroupedPush, read: Box<RoutedRead>) -> Self {
+        // The node counts its own list's histograms over the selector's
+        // window in the routing-off plan, as `hist_scope` writes a listed
+        // routed selector's condition, and the other listed routed
+        // selectors'.
+        // `push.fingerprints` is in member order, ascending fingerprint for
+        // one name (`assign_groups`): the list's order already.
+        let list = sample::render_fingerprint_list(&sql_literals(&push.fingerprints));
+        let own = super::render::routed::hist_part(
+            super::render::names::Set::List(&list),
+            read.place.raw_window,
+        );
+        let own = own.as_str();
+        let others = at.scope.beside(push.selector);
+        LevelInstant {
+            conditions: Conditions::of(&[own], &others),
+            lower: own.len() as u64,
+            at,
+            push,
+            read,
+        }
+    }
+}
+
+impl<'n> StagedForm<'n> for LevelInstant<'_, '_> {
+    type Refusal = &'static Decline;
+    const STAGE: &'static str = INSTANT_STAGE;
+
+    fn fit(&self) -> FitInputs<'_, Self::Refusal> {
+        FitInputs {
+            on_empty: OnEmpty::over_level(true),
+            lower: self.lower,
+            conditions: &self.conditions,
+            ..FitInputs::plain(Some(self.push.fingerprints.len()))
+        }
+    }
+    fn render(&self, hist_parts: Option<&str>) -> Statement {
+        // The node reads where its routed read does.
+        let place = &self.read.place;
         render::level_grouped(
-            self.cq,
-            self.tables,
-            self.shards,
+            self.at.cq,
+            &self.at.engine.routed_tables(&place.route.table),
+            place.shards,
             hist_parts.unwrap_or_default(),
             &sql_literals(&self.push.fingerprints),
             &self.push.gids,
             self.push.grid,
-            self.window,
+            place.window,
             self.push.op,
             self.push.run_form(),
         )
     }
-    fn last(&mut self) -> Option<(Statement, Option<String>)> {
-        None
+    fn last(&mut self) -> Result<Fitted, Self::Refusal> {
+        Err(&NODE_TOO_LARGE)
+    }
+    /// None, as a routed read records none: its statement reads a level.
+    fn reads(&self, _: &mut compile::SelectorReads) {}
+    fn staged(self, sql: Option<Statement>, stage: Option<usize>) -> PendingPush<'n> {
+        let then = Then::LEVEL_INSTANT;
+        #[cfg(test)]
+        let then = LEVEL_INSTANT_SET.with(std::cell::Cell::get).unwrap_or(then);
+        PendingPush::Instant {
+            self_pos: self.at.self_pos,
+            sql,
+            level: Some(Box::new(LevelPart {
+                selector: self.push.selector,
+                lo: self.read.place.window.0,
+                fallback: self.read,
+                // The stage takes its note when its rows are in.
+                stage,
+            })),
+            push: self.push,
+            then,
+        }
+    }
+    fn declined(self, _: Self::Refusal) -> Declined {
+        Declined::Routed(self.push.selector, self.read)
     }
 }
 
-/// Step 9b-1: a raw grouped instant's steps: its run statement, no other
-/// form.
-struct InstantSteps<'e, 'q> {
-    engine: &'e MetricsEngine,
-    cq: &'e CompiledQuery<'q>,
-    push: &'e super::grouped::GroupedPush,
+/// Issue #904 part 6 and P4a2: a grouped instant whose members statement R
+/// reads inside its statement. On a range grid the statement's sample reads
+/// are gated shut when every group has one member, and the completion then
+/// sends the listed per-series read (its `Follow`). Accepted at any length.
+struct MemInstant<'e, 'q, 'n> {
+    at: At<'e, 'q>,
+    shape: &'n super::grouped::GroupedShape,
+    members: MemMembers,
     window: (i64, i64),
-    shape: super::render::grouped::RunShape,
+    /// Step 9a: decided once. On a range grid the statement's gate reads
+    /// nothing when every group has one member, and the listed read follows
+    /// (P4a2); the window is that read's payload.
+    instant: bool,
 }
 
-impl NodeSteps for InstantSteps<'_, '_> {
-    fn render(&mut self, _: Option<&str>) -> Statement {
-        grouped_run_statement(
-            self.cq,
-            &self.engine.config.samples_table,
-            &self.engine.config.hist_samples_table,
-            self.push,
-            self.window.0,
-            self.window.1,
-            self.shape,
+impl<'e, 'q, 'n> MemInstant<'e, 'q, 'n> {
+    fn new(
+        at: At<'e, 'q>,
+        shape: &'n super::grouped::GroupedShape,
+        members: MemMembers,
+        window: (i64, i64),
+    ) -> Self {
+        MemInstant {
+            instant: super::render::grouped::is_instant(shape.grid, window.0, window.1),
+            at,
+            shape,
+            members,
+            window,
+        }
+    }
+}
+
+impl<'n> StagedForm<'n> for MemInstant<'_, '_, 'n> {
+    type Refusal = std::convert::Infallible;
+    const STAGE: &'static str = INSTANT_STAGE;
+
+    fn render(&self, _: Option<&str>) -> Statement {
+        let (lo, hi) = self.window;
+        let shape = self.shape;
+        render::grouped_by_mem(
+            self.at.cq,
+            &self.at.engine.config.samples_table,
+            &self.at.engine.config.hist_samples_table,
+            &self.members.ids_sql,
+            &self.members.r_sql,
+            shape.grouping.as_ref(),
+            super::grouped::by_name(shape.grouping.as_ref()),
+            shape.grid,
+            lo,
+            hi,
+            shape.op,
+            self.members.cap,
+            self.instant,
         )
     }
-    fn last(&mut self) -> Option<(Statement, Option<String>)> {
-        None
+    fn reads(&self, reads: &mut compile::SelectorReads) {
+        reads.push(grouped_read(
+            self.at.self_pos,
+            self.shape.selector,
+            self.window,
+            &sample::subquery_predicate(&self.members.ids_sql),
+        ));
+    }
+    fn staged(self, sql: Option<Statement>, _: Option<usize>) -> PendingPush<'n> {
+        PendingPush::Mem {
+            self_pos: self.at.self_pos,
+            shape: self.shape.clone(),
+            sql: sql.expect("its last form is accepted at any length"),
+            cap: self.members.cap,
+            window: self.window,
+            then: if self.instant {
+                Then::NONE
+            } else {
+                Then::FOLLOW
+            },
+        }
+    }
+    fn declined(self, why: Self::Refusal) -> Declined {
+        match why {}
     }
 }
 
-/// Step 9b-1: a raw range node's steps: its side's form, then its lookup
-/// form, accepted at any length (issue #989 step 7).
-struct RawRangeSteps<'f, R> {
-    form: &'f super::render::names::SideForm,
-    render: R,
+/// Issue #904 part 6: a range node over a selector with no metric name and
+/// no `__name__` matcher, statement R inside its statement. Accepted at any
+/// length; part 5's read is its fallback.
+struct MemRange<'e, 'q, 'n> {
+    at: At<'e, 'q>,
+    shape: &'n super::grouped::RangeShape,
+    members: IndexMembers,
+    window: (i64, i64),
 }
 
-impl<R: Fn(&super::render::names::SideForm) -> Statement> NodeSteps for RawRangeSteps<'_, R> {
-    fn render(&mut self, _: Option<&str>) -> Statement {
-        (self.render)(self.form)
+impl<'n> StagedForm<'n> for MemRange<'_, '_, 'n> {
+    type Refusal = std::convert::Infallible;
+    const STAGE: &'static str = NODE_STAGE;
+
+    fn render(&self, _: Option<&str>) -> Statement {
+        let shape = self.shape;
+        render::range_by_mem(
+            self.at.cq,
+            &self.at.engine.config.samples_table,
+            &self.at.engine.config.hist_samples_table,
+            shape.grouping.as_ref(),
+            shape.grid,
+            shape.range_ms,
+            shape.op,
+            shape.func,
+            &self.members.r_sql,
+            self.members.cap,
+        )
     }
-    fn last(&mut self) -> Option<(Statement, Option<String>)> {
-        Some(((self.render)(&super::render::names::SideForm::Lookup), None))
+    fn reads(&self, reads: &mut compile::SelectorReads) {
+        let s = self.shape;
+        reads.push(range_read(
+            s.selector,
+            s.grid,
+            s.range_ms,
+            &self.members.ids_sql,
+        ));
+    }
+    fn staged(self, sql: Option<Statement>, _: Option<usize>) -> PendingPush<'n> {
+        let fallback = Fallback::Index {
+            ids: self.members.ids_sql,
+            cap: self.members.cap,
+            window: self.window,
+        };
+        raw_range_push(self.at.self_pos, self.shape, sql, fallback)
+    }
+    fn declined(self, why: Self::Refusal) -> Declined {
+        match why {}
+    }
+}
+
+/// Issue #579: a range node over a raw side. Issue #904 part 3: one
+/// statement over the whole grid, none when the cache lists no series.
+/// Issue #989 step 7: the side's form names its series; a statement that
+/// would pass the text cap is written in its lookup form, whose size does
+/// not grow with the series count, accepted at any length.
+struct RawRange<'e, 'q, 'n> {
+    at: At<'e, 'q>,
+    shape: &'n super::grouped::RangeShape,
+    side: PushSide,
+}
+
+impl RawRange<'_, '_, '_> {
+    fn render_as(&self, form: &super::render::names::SideForm) -> Statement {
+        let shape = self.shape;
+        render::range(
+            self.at.cq,
+            &self.at.engine.config.samples_table,
+            &self.at.engine.config.hist_samples_table,
+            &self.at.engine.config.labels_table,
+            form,
+            &self.side.ids_sql,
+            shape.metric_name.as_deref(),
+            shape.grouping.as_ref(),
+            shape.grid,
+            shape.range_ms,
+            shape.op,
+            shape.func,
+        )
+    }
+}
+
+impl<'n> StagedForm<'n> for RawRange<'_, '_, 'n> {
+    type Refusal = std::convert::Infallible;
+    const STAGE: &'static str = NODE_STAGE;
+
+    fn fit(&self) -> FitInputs<'_, Self::Refusal> {
+        FitInputs {
+            // A side already in its lookup form has no other.
+            first_forms: self.side.form != super::render::names::SideForm::Lookup,
+            ..FitInputs::plain(self.side.series)
+        }
+    }
+    fn render(&self, _: Option<&str>) -> Statement {
+        self.render_as(&self.side.form)
+    }
+    fn last(&mut self) -> Result<Fitted, Self::Refusal> {
+        Ok((
+            self.render_as(&super::render::names::SideForm::Lookup),
+            None,
+        ))
+    }
+    fn reads(&self, reads: &mut compile::SelectorReads) {
+        let s = self.shape;
+        reads.push(range_read(
+            s.selector,
+            s.grid,
+            s.range_ms,
+            &self.side.ids_sql,
+        ));
+    }
+    fn staged(self, sql: Option<Statement>, _: Option<usize>) -> PendingPush<'n> {
+        raw_range_push(self.at.self_pos, self.shape, sql, self.side.fallback)
+    }
+    fn declined(self, why: Self::Refusal) -> Declined {
+        match why {}
+    }
+}
+
+/// Issue #579 part 4: a range node over a rollup level, or a join, over its
+/// sides; declined, each side takes its fallback.
+struct Sided<'e, 'q, 'n> {
+    at: At<'e, 'q>,
+    form: SidedForm<'n>,
+    sides: Sides,
+    specs: Vec<SideSpec<'n>>,
+    split: bool,
+    listed: Option<usize>,
+    /// P3-cut: with a level side on a grid that reads its built point, the
+    /// least window start of those sides, the node's point when its scan
+    /// sees no run row.
+    level_lo: Option<i64>,
+    lower: u64,
+    conditions: Conditions,
+}
+
+impl<'e, 'q, 'n> Sided<'e, 'q, 'n> {
+    fn new(at: At<'e, 'q>, form: SidedForm<'n>, node_sides: Sides) -> Self {
+        let sides = node_sides.as_slice();
+        let grid = form.grid();
+        // Addendum r6: the node's statements count its `Level` sides'
+        // series as they name them, and the other routed selectors the
+        // label cache lists, those dropped from a statement that would pass
+        // the text cap with them.
+        let own: Vec<SelectorId> = sides.iter().map(|s| s.selector).collect();
+        let own_parts = super::render::routed::hist_parts(own_hist_inputs(sides));
+        let own_parts: Vec<&str> = own_parts.iter().map(String::as_str).collect();
+        let others = at.scope.others(&own);
+        let known_nodes: usize = sides.iter().map(|s| s.known_nodes).sum();
+        let listed: Option<usize> = sides.iter().map(|s| s.series).sum();
+        #[cfg(test)]
+        let (known_nodes, counted_series) = match COUNT_INPUTS.with(std::cell::Cell::get) {
+            Some((k, n)) => (k, Some(n)),
+            None => (known_nodes, listed),
+        };
+        #[cfg(not(test))]
+        let counted_series = listed;
+        let listed_large = known_nodes > super::grouped::SPLIT_LISTED_NODES;
+        // P4c: each side's literal list length where the label cache lists
+        // it (`SideForm::series`, the one classifier of a side's form).
+        let lists: Vec<Option<u64>> = sides
+            .iter()
+            .map(|s| match s.form.series(&s.ids_sql) {
+                super::render::grouped::SideSeries::Known { list, .. } => Some(list.len() as u64),
+                _ => None,
+            })
+            .collect();
+        // P4c: the count stands in for `max_ast_elements`, which counts a
+        // literal list as one element; a node of listed level sides on a
+        // range grid is not counted (its fit is the text cap's).
+        let counted = !(reads_built_point(grid) && lists.iter().all(Option::is_some));
+        let split = counted
+            && listed_large
+            && counted_series.is_none_or(|n| {
+                n.max(1).saturating_mul(grid.points as usize)
+                    > super::grouped::LISTED_SPLIT_SERIES_STEPS
+            });
+        let level_lo = reads_built_point(grid)
+            .then(|| {
+                sides
+                    .iter()
+                    .filter_map(|s| s.level.as_ref().map(|l| l.window.0))
+                    .min()
+            })
+            .flatten();
+        Sided {
+            specs: form.specs(),
+            split,
+            listed,
+            level_lo,
+            // P4c: every table-less form writes each side's list at least
+            // once, so lists that reach the cap need no render of tries 1–2.
+            lower: lists.iter().flatten().sum(),
+            conditions: Conditions::of(&own_parts, &others),
+            at,
+            form,
+            sides: node_sides,
+        }
+    }
+
+    /// The node's statement, built by `render::node` (issue #989 step
+    /// 6.3a). Issue #810: a `Level` side reads its level from the fetch
+    /// window's start to the grid's end, cut at the window's end.
+    fn render_sides(&self, hist_parts: Option<&str>) -> Statement {
+        #[cfg(test)]
+        NODE_RENDERS.with(|n| n.set(n.get() + 1));
+        let config = &self.at.engine.config;
+        let grid = self.form.grid();
+        let grid_end = grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms;
+        let node_sides: Vec<render::NodeSide<'_>> = self
+            .sides
+            .as_slice()
+            .iter()
+            .zip(&self.specs)
+            .map(|(side, spec)| {
+                render::NodeSide::new(
+                    &side.form,
+                    &side.ids_sql,
+                    self.at.cq,
+                    &config.samples_table,
+                    &config.labels_table,
+                    spec,
+                    side.window,
+                    side.level
+                        .as_ref()
+                        .map(|l| super::render::grouped::LevelRead {
+                            table: &l.table,
+                            res_ms: l.res_ms,
+                            served: (l.window.0, grid_end.min(l.window.1)),
+                            // Issue #836: on a range grid, no step after the
+                            // side's built point.
+                            built: reads_built_point(grid).then(|| {
+                                super::render::grouped::BuiltCut {
+                                    shard: render::routed::shard_expr(config.distributed),
+                                    shards: l.shards,
+                                }
+                            }),
+                            markers_hi: l.window.1,
+                        }),
+                )
+            })
+            .collect();
+        render::node(
+            self.at.cq,
+            &self.form,
+            &node_sides,
+            &config.hist_samples_table,
+            grid,
+            &super::render::grouped::Counts { hist_parts },
+        )
+    }
+
+    /// P3b, try 3: the node's statement with each side read from its
+    /// external table, and its explain note; `None` unless the node is the
+    /// in-cap node with its lists moved (no other selector's part offered,
+    /// a grid that reads its built point, every side listed with a
+    /// first-form fallback) and the text fits a request with tables.
+    fn table_form(&mut self) -> Option<Fitted> {
+        if self.conditions.droppable || !reads_built_point(self.form.grid()) {
+            return None;
+        }
+        let forms: Vec<super::render::names::SideForm> = self
+            .sides
+            .as_slice()
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                s.form.to_table(
+                    s.fallback.table_pairs().is_some(),
+                    super::render::names::TableName::of_side(i),
+                )
+            })
+            .collect::<Option<_>>()?;
+        for (s, f) in self.sides.as_mut_slice().iter_mut().zip(forms) {
+            s.form = f;
+        }
+        let sides = self.sides.as_slice();
+        let own_parts = super::render::routed::hist_parts(own_hist_inputs(sides));
+        let own: Vec<&str> = own_parts.iter().map(String::as_str).collect();
+        let parts = super::render::routed::hist_alternatives(&own, &[]);
+        let stmt = self.render_sides(parts.as_deref());
+        #[cfg(test)]
+        let stmt = match TABLE_FORM_LEN.with(std::cell::Cell::get) {
+            Some(len) => stmt.padded_for_test(len),
+            None => stmt,
+        };
+        if !self.at.engine.limits().fits_with_tables(stmt.sql()) {
+            return None;
+        }
+        // The note names the tables the send will attach: the statement's
+        // own enumeration, each with its side's listed count.
+        let tables: Vec<String> = stmt
+            .table_sides()
+            .map(|(i, name, _)| {
+                let rows = sides.get(i).and_then(|s| s.series).unwrap_or(0);
+                format!("{} ({rows} rows)", name.as_str())
+            })
+            .collect();
+        let note = format!(
+            "P3b: the series lists are sent beside the statement as external tables: {}",
+            tables.join(", ")
+        );
+        Some((stmt, Some(note)))
+    }
+}
+
+impl<'n> StagedForm<'n> for Sided<'_, '_, 'n> {
+    type Refusal = &'static Decline;
+    const STAGE: &'static str = NODE_STAGE;
+
+    fn fit(&self) -> FitInputs<'_, Self::Refusal> {
+        FitInputs {
+            split: self.split.then_some(&NODE_SPLIT),
+            on_empty: OnEmpty::over_level(self.level_lo.is_some()),
+            lower: self.lower,
+            conditions: &self.conditions,
+            ..FitInputs::plain(self.listed)
+        }
+    }
+    fn render(&self, hist_parts: Option<&str>) -> Statement {
+        self.render_sides(hist_parts)
+    }
+    fn last(&mut self) -> Result<Fitted, Self::Refusal> {
+        self.table_form().ok_or(&NODE_TOO_LARGE)
+    }
+    /// Its raw sides', as a routed read records none.
+    fn reads(&self, reads: &mut compile::SelectorReads) {
+        for (side, spec) in self.sides.as_slice().iter().zip(&self.specs) {
+            if side.level.is_none() {
+                reads.push(range_read(
+                    side.selector,
+                    self.form.grid(),
+                    spec.range_ms,
+                    &side.ids_sql,
+                ));
+            }
+        }
+    }
+    fn staged(self, sql: Option<Statement>, _: Option<usize>) -> PendingPush<'n> {
+        let (push, drop_name) = self.form.push();
+        // Issue #989 step 9a: whether the node is an explicit-match join,
+        // decided once (the verdict path takes its join and matching from
+        // here), and its continuations, from its sides, recorded once.
+        let join = match self.form {
+            SidedForm::Join(shape) => shape
+                .matching
+                .as_ref()
+                .map(|spec| MatchJoin { shape, spec }),
+            SidedForm::LevelRange(..) => None,
+        };
+        let then = Then::for_node(self.sides.as_slice().iter().any(|s| s.level.is_some()));
+        // Addendum r6: how each `Raw` side of a node with a `Level` side is
+        // read again raw, should the node keep its level answer in a query
+        // found raw: by its ID statement, its rows carrying its labels
+        // (step 8). A `Level` side is read again from its fallback.
+        let reread = then.has(Continuation::Reread);
+        let mut again = Vec::new();
+        let mut fallbacks = Vec::with_capacity(self.specs.len());
+        for s in self.sides {
+            if reread && s.level.is_none() {
+                again.push((
+                    s.selector,
+                    KeptRead {
+                        naming: Naming::Lookup(s.ids_sql),
+                        raw_window: self.at.scope.raw_window(s.selector, s.window),
+                        whole: false,
+                    },
+                ));
+            }
+            fallbacks.push((s.selector, s.fallback));
+        }
+        PendingPush::Range {
+            self_pos: self.at.self_pos,
+            push,
+            sql,
+            fallbacks,
+            drop_name,
+            then,
+            join,
+            again,
+            level_lo: self.level_lo,
+        }
+    }
+    fn declined(self, _: Self::Refusal) -> Declined {
+        Declined::Sides(self.sides)
     }
 }
 
@@ -7524,7 +7485,7 @@ enum PendingPush<'c> {
         join: Option<MatchJoin<'c>>,
         /// Addendum r6: with a `Level` side, how each `Raw` side is read
         /// again raw.
-        again: Vec<(SelectorId, Again)>,
+        again: Vec<(SelectorId, KeptRead)>,
         /// P3-cut: with a `Level` side on a range grid, the least window
         /// start of those sides; `None` otherwise.
         level_lo: Option<i64>,
@@ -7623,7 +7584,7 @@ enum PushResult<'c> {
         /// Issue #989 step 9a: what the node's rows may decide.
         then: Then,
         join: Option<MatchJoin<'c>>,
-        again: Vec<(SelectorId, Again)>,
+        again: Vec<(SelectorId, KeptRead)>,
         /// P3-cut: the built point the node's statement observed, for a
         /// node with a `Level` side on a range grid.
         built: Option<i64>,
@@ -7730,8 +7691,8 @@ struct Counted {
     seen: bool,
 }
 
-/// Issue #989 step 9a: an explicit-match join, classified once by its stager
-/// ([`MetricsEngine::stage_pushed_node`]) and handed to the verdict path.
+/// Issue #989 step 9a: an explicit-match join, classified once where its node
+/// is staged ([`Sided`]) and handed to the verdict path.
 #[derive(Clone, Copy)]
 struct MatchJoin<'c> {
     shape: &'c super::grouped::JoinShape,
@@ -7920,12 +7881,10 @@ fn node_tables(
     use super::render::names::{FormKind, Projection, member_projection};
     let mut out = Vec::with_capacity(2);
     for (i, name, once) in stmt.table_sides() {
-        let Some((_, Fallback::Routed(r))) = fallbacks.get(i) else {
-            continue;
-        };
-        let Naming::Listed(pairs) = &r.naming else {
-            continue;
-        };
+        let pairs = fallbacks
+            .get(i)
+            .and_then(|(_, f)| f.table_pairs())
+            .expect("a table side's list, which its form required");
         let kind = if once {
             FormKind::ListedOnce
         } else {
@@ -7979,8 +7938,6 @@ struct RollupFetch {
     raw_window: (i64, i64),
     /// Issue #836: the shards its built point is taken over.
     shards: u32,
-    /// Issue #989 step P9: part W's fact of its list, for its raw push.
-    whole: bool,
     /// Issue #989 step 9a: what its rows may decide.
     then: Then,
 }
@@ -8000,11 +7957,10 @@ impl RollupFetch {
             window,
             raw_window,
             shards,
-            whole,
+            whole: _,
         } = place;
         RollupFetch {
             shards,
-            whole,
             route,
             pairs,
             named,
@@ -8069,43 +8025,6 @@ pub(super) struct Again {
     named: super::render::names::Named,
     /// Its window in the routing-off plan.
     raw_window: (i64, i64),
-    /// Issue #989 step P9: part W's fact of the list it names.
-    whole: bool,
-}
-
-impl Again {
-    /// Issue #989 step P9: whether this record names its series: by its
-    /// lookup, or by a list whose labels it holds (an empty list stays
-    /// empty). A list's text without its labels does not. The one test
-    /// [`Again::into_naming`] and [`RecordedNode::of`] read.
-    fn names_series(&self) -> bool {
-        let named = self.named.as_ref();
-        matches!(named.labels_from(), LabelSource::Rows)
-            || !self.labels.is_empty()
-            || named.text().is_empty()
-    }
-
-    /// Issue #989 step P9: the naming a raw push of this selector takes,
-    /// with its listed count, part W's fact and its routing-off window: the
-    /// cache's list the read named (its pairs ascending), or its lookup;
-    /// `None` exactly when [`Again::names_series`] is false.
-    fn into_naming(self) -> Option<Recorded> {
-        if !self.names_series() {
-            return None;
-        }
-        let named = self.named.as_ref();
-        let naming = match named.labels_from() {
-            // Named by its lookup: its rows carry the labels.
-            LabelSource::Rows => Naming::Lookup(named.text().to_string()),
-            // Named by its list: the list's pairs, ascending.
-            _ => {
-                let mut pairs: Vec<(Fingerprint, LabelSet)> = self.labels.into_iter().collect();
-                super::render::names::ascending(&mut pairs);
-                Naming::Listed(pairs)
-            }
-        };
-        Some(recorded_as(naming, self.whole, self.raw_window))
-    }
 }
 
 /// Issue #810 (D11): a routed statement's series labels, from where its
@@ -8484,7 +8403,7 @@ struct Labelled {
 /// P4a2: where a statement-R-fed shape B node's members come from: the
 /// ID statement, statement R, and the cap (`None`: a concrete lookup,
 /// which has none).
-struct MemMembers {
+pub(super) struct MemMembers {
     ids_sql: String,
     r_sql: String,
     cap: Option<u64>,
@@ -8492,7 +8411,7 @@ struct MemMembers {
 
 /// Issue #904 part 6 and P4a2: a name-less node's members, read from the
 /// label index: [`MetricsEngine::mem_of_index`]'s, for either grid.
-struct IndexMembers {
+pub(super) struct IndexMembers {
     ids_sql: String,
     r_sql: String,
     cap: u64,
@@ -8504,19 +8423,6 @@ impl From<IndexMembers> for MemMembers {
             ids_sql: m.ids_sql,
             r_sql: m.r_sql,
             cap: Some(m.cap),
-        }
-    }
-}
-
-impl MemMembers {
-    /// A concrete name's lookup: statement R scoped by the name.
-    fn of_lookup(cq: &CompiledQuery<'_>, labels_table: &str, ids_sql: String, name: &str) -> Self {
-        let r_sql =
-            super::render::series::one_name_labels(cq.tenant(), labels_table, name, &ids_sql);
-        MemMembers {
-            ids_sql,
-            r_sql,
-            cap: None,
         }
     }
 }
@@ -12809,7 +12715,6 @@ mod tests {
             window: (0, 300_000),
             raw_window: (0, 300_000),
             shards: 1,
-            whole: false,
             then: Then::ROUTED,
         }));
         let two = MultiSql::Two {
@@ -14019,7 +13924,6 @@ mod routed_form_tests {
         }
         for (name, text) in [
             ("routed_statement", body(routed, "routed_statement")),
-            ("pairs_kept", body(exec, "pairs_kept")),
             ("fetch_rollup", body(exec, "fetch_rollup")),
             ("fetch_raw_again", body(exec, "fetch_raw_again")),
         ] {
@@ -14099,25 +14003,20 @@ mod routed_form_tests {
             &tenant,
         );
         let text = "SELECT fingerprint FROM recorded";
-        let mut got = Vec::new();
-        for listed in [None, Some(7)] {
-            let side = e.concrete_raw_side(
-                &cq,
-                0,
-                sel,
-                DataWindow {
-                    start_ms: lo,
-                    end_ms: hi,
-                },
-                RawNaming::Recorded(Naming::Lookup(text.to_string()), listed, false),
-                None,
-            );
-            got.push((side.ids_sql.clone(), side.series));
-        }
+        let side = e.concrete_raw_side(
+            &cq,
+            sel,
+            DataWindow {
+                start_ms: lo,
+                end_ms: hi,
+            },
+            RawNaming::Recorded(Naming::Lookup(text.to_string()), false),
+            None,
+        );
         assert_eq!(
-            got,
-            [(text.to_string(), None), (text.to_string(), Some(7))],
-            "T-P9-16: the recorded lookup's text and listed count"
+            (side.ids_sql.as_str(), side.series),
+            (text, None),
+            "T-P9-16: the recorded lookup's text, which lists nothing"
         );
     }
 
@@ -14210,6 +14109,33 @@ mod verdict_tests {
     use super::verdict_error;
     use pulsus_promql::{Group, PromqlError};
 
+    /// The functions `needle` occurs in, in order, its own `fn` aside.
+    fn homes(hay: &str, needle: &str) -> Vec<String> {
+        hay.match_indices(needle)
+            .filter(|(at, _)| !hay[..*at].ends_with("fn "))
+            .map(|(at, _)| {
+                let head = &hay[..at];
+                let from = head
+                    .rfind("\n    fn ")
+                    .into_iter()
+                    .chain(head.rfind("\n    async fn "))
+                    .chain(head.rfind("\n    pub fn "))
+                    .chain(head.rfind("\n    pub(super) fn "))
+                    .chain(head.rfind("\nfn "))
+                    .chain(head.rfind("\npub fn "))
+                    .chain(head.rfind("\npub(crate) fn "))
+                    .chain(head.rfind("\npub(super) fn "))
+                    .chain(head.rfind("\n    pub(in crate::metrics) fn "))
+                    .chain(head.rfind("\npub(in crate::metrics) fn "))
+                    .max()
+                    .expect("a function");
+                let sig = &head[from..];
+                let name = &sig[sig.find("fn ").expect("fn") + 3..];
+                name[..name.find(['(', '<']).expect("its name")].to_string()
+            })
+            .collect()
+    }
+
     fn kv(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs
             .iter()
@@ -14274,7 +14200,12 @@ mod verdict_tests {
             // instant push's own, by its stager.
             ("RunShape::range(", "\nfn mem_result(", Some(1), 1),
             ("*shape", "    async fn follow_listed<", None, 1),
-            ("RunShape::of(", "    fn stage_instant_push(", Some(1), 1),
+            (
+                "RunShape::of(",
+                "\nimpl<'n> StagedForm<'n> for ListedInstant<",
+                Some(1),
+                1,
+            ),
             ("rows.hist_n()", "    fn counted(", Some(1), 1),
             ("level.hist_n > 0", "    fn counted(", Some(1), 1),
             ("rows.histograms()", "    fn counted(", Some(1), 1),
@@ -14282,7 +14213,7 @@ mod verdict_tests {
             (".first_bad()", "\nfn fired<", Some(1), 1),
             (
                 "MatchJoin { shape, spec }",
-                "    async fn stage_pushed_node<",
+                "\nimpl<'n> StagedForm<'n> for Sided<",
                 Some(1),
                 1,
             ),
@@ -14344,30 +14275,29 @@ mod verdict_tests {
                 Some(1),
                 1,
             ),
+            // Step 9b-3: a side's recorded naming, taken once.
             (
-                "RecordedNode::of(",
-                "    async fn stage_raw_again<",
+                "read.into_naming()",
+                "    fn of(records: Vec<(SelectorId, KeptRead)>)",
                 Some(1),
                 1,
             ),
-            // Step 9b-2: and `Record::names_series`, for a raw side's.
-            ("names_series()", "    pub(super) fn of(", Some(3), 1),
             (
                 "self.decline_node(",
                 "    async fn continue_reads(",
                 Some(3),
                 3,
             ),
-            ("p9_note(", "    async fn stage_raw_again<", Some(2), 1),
+            ("p9_note(", "    fn stage_raw_again<", Some(2), 1),
             (
                 "fetch_window(&raw.params)",
-                "    async fn stage_raw_again<",
+                "    fn stage_raw_again<",
                 Some(0),
                 0,
             ),
             (
                 "HistScope::routing_off()",
-                "    async fn stage_raw_again<",
+                "    fn stage_raw_again<",
                 Some(1),
                 1,
             ),
@@ -14434,7 +14364,7 @@ mod verdict_tests {
         // Each staged kind's set is written once, by its stager, and read
         // back as a field: no reader maps a variant to a set.
         for (set, writers) in [
-            ("Then::for_node(", 3),
+            ("Then::for_node(", 2),
             ("Then::LEVEL_INSTANT", 1),
             ("Then::FOLLOW", 1),
             ("Then::ROUTED", 1),
@@ -14456,14 +14386,13 @@ mod verdict_tests {
             readers += 1;
         }
         assert_eq!(readers, 3, "U9a-2: three readers");
-        // The follow-up's one decision: the stager's `is_instant`, passed to
+        // The follow-up's one decision: the form's `is_instant`, passed to
         // the renderer that writes the statement's gate.
-        let mem = body("    fn stage_mem_instant(");
-        let mem = &mem[..mem.find("\n    }\n").expect("its end")];
+        let mem = body("impl<'e, 'q, 'n> MemInstant<'e, 'q, 'n> {");
         assert_eq!(
             (n(product, "is_instant("), n(mem, "is_instant(")),
             (1, 1),
-            "U9a-2: the follow-up decided in stage_mem_instant"
+            "U9a-2: the follow-up decided once, in the form's `new`"
         );
         // A routed read's re-read is its recorded continuation.
         let rollup = body("    async fn fetch_rollup(");
@@ -14501,6 +14430,173 @@ mod verdict_tests {
         );
     }
 
+    /// **U9b3-1** (issue #989 step 9b-3): one stager over `NodePlan`: each
+    /// form is told apart in `stage_node` alone and made by its one
+    /// constructor, whichever caller stages it; each push, its explain entry
+    /// and its recorded read are written by `stage_form` alone.
+    #[test]
+    fn u9b3_1_one_stager_over_the_node_plan() {
+        let text = include_str!("exec.rs");
+        let product = &text[..text.find("\nmod tests {").expect("the tests")];
+        let shape = include_str!("shape.rs");
+        let shape = &shape[..shape.find("\nmod tests {").expect("the tests")];
+        let mut failures = Vec::new();
+        for (hay, needle, want) in [
+            // The callers of the stager, and of the one that restages.
+            (
+                product,
+                ".stage_node(",
+                &["stage_first", "stage_raw_again"][..],
+            ),
+            (
+                product,
+                ".stage_first(",
+                &["read_selectors", "read_selectors"],
+            ),
+            (product, ".stage_raw_again(", &["continue_reads"]),
+            (product, ".stage_form(", &["stage_node"; 6]),
+            (product, ".fit_node(", &["stage_form"]),
+            (product, "NodeForm::", &["stage_node"; 6]),
+            // What a staged node writes.
+            (product, "pending.push(", &["stage_form"]),
+            (product, "e.push(F::STAGE", &["stage_form"]),
+            (product, "form.reads(", &["stage_form"]),
+            (product, "form.declined(", &["stage_form"]),
+            (product, "self.read_declined(", &["stage_form"]),
+            // One statement, accepted at any length: the trait's default.
+            (product, "first_forms: false", &["fit"]),
+            (product, "Ok((self.render(None), None))", &["last"]),
+            // No series and a built point to observe.
+            (product, "&NODE_NO_SERIES", &["over_level"]),
+            // Each form's constructor: stage P's callers, then P9's.
+            (
+                product,
+                "NodePlan::listed(",
+                &["read_selectors", "raw_instant_node"],
+            ),
+            (product, "NodePlan::level_instant(", &["read_selectors"]),
+            (
+                product,
+                "NodePlan::mem_instant(",
+                &["read_selectors", "raw_instant_node"],
+            ),
+            (product, "NodePlan::mem_range(", &["read_selectors"]),
+            (
+                product,
+                "NodePlan::raw_range(",
+                &["read_selectors", "raw_range_node"],
+            ),
+            // What a raw form is prepared as, staged first or again.
+            (
+                product,
+                ".concrete_raw_side(",
+                &["raw_range_node", "raw_join_side"],
+            ),
+            (
+                product,
+                ".raw_range_node(",
+                &["read_selectors", "raw_again"],
+            ),
+            (product, ".raw_join_side(", &["read_selectors", "raw_again"]),
+            (
+                product,
+                ".raw_instant_node(",
+                &["read_selectors", "raw_again"],
+            ),
+            (shape, "raw_instant(", &["choose"]),
+            (product, "raw_instant(", &["raw_again"]),
+            (
+                product,
+                ".listed_len()",
+                &["concrete_raw_side", "level_side"],
+            ),
+            (product, "NodePlan::level_range(", &["read_selectors"]),
+            (product, "NodePlan::join(", &["read_selectors", "raw_again"]),
+            (shape, "NodeForm::Listed {", &["listed"]),
+            (shape, "NodeForm::LevelInstant {", &["level_instant"]),
+            (shape, "NodeForm::MemInstant {", &["mem_instant"]),
+            (shape, "NodeForm::MemRange {", &["mem_range"]),
+            (shape, "NodeForm::RawRange {", &["raw_range"]),
+            (shape, "NodeForm::Sided {", &["level_range", "join"]),
+            // A concrete name's members, for stage P and for P9.
+            (product, ".mem_of_lookup(", &["raw_instant_node"]),
+            (product, "KeptSides::of(", &["raw_again"]),
+            (product, "kept.take(", &["raw_again"; 3]),
+            // The plan a kept node is staged again over: chosen once, for
+            // its preparation, its declined reads and what is sent.
+            (
+                product,
+                "&cq.raw_plan",
+                &["read_selectors", "continue_reads"],
+            ),
+            // A declined node's reads, written for a stager and a decline.
+            (
+                product,
+                "self.write_fallbacks(",
+                &["read_declined", "decline_node"],
+            ),
+            // The conditions a first form is offered; the series a routed
+            // read's form names.
+            (product, "Conditions::of(", &["new", "new"]),
+            (product, "ChosenSeries::of(", &["choose_routed"]),
+            // A join's operands, in order: put in position for either
+            // caller, and rendered.
+            (product, ".sides()", &[]),
+            (shape, ".sides()", &["join", "specs"]),
+            // A join's side, kept until its node is staged.
+            (product, "join_sides.push(", &["read_selectors"]),
+            (product, ".into_lookup()", &["of"]),
+            // A staged range node's payload with no level side, and each
+            // kind's recorded read.
+            (product, "raw_range_push(", &["staged", "staged"]),
+            (product, "range_read(", &["reads", "reads", "reads"]),
+            (product, "grouped_read(", &["reads", "reads"]),
+            // How a range node's rows are read, and that its name drops.
+            (product, "range_push(shape)", &["raw_range_push"]),
+            (shape, "decide_range(", &["range_push"]),
+            (shape, "range_push(r)", &["push"]),
+            (product, "decide_range(", &[]),
+            // Gone: a join with one side, a side with no naming.
+            (product, "JoinSides", &[]),
+            (product, "RecordedNode", &[]),
+            (product, "names_series", &[]),
+        ] {
+            let got = homes(hay, needle);
+            if got != want {
+                failures.push(format!("`{needle}`: {got:?}, want {want:?}"));
+            }
+        }
+        // A selector is given once: no function takes it and its ID too.
+        let both: Vec<&str> = regex::Regex::new(r"\bfn (\w+)(?:<[^(]*>)?\(([^{;]*?)\) (?:->|\{)")
+            .expect("a pattern")
+            .captures_iter(product)
+            .filter(|c| c[2].contains(": &SelectorSpec") && c[2].contains(": SelectorId"))
+            .map(|c| c.get(1).expect("a name").as_str())
+            .collect();
+        if !both.is_empty() {
+            failures.push(format!("a selector and its ID: {both:?}"));
+        }
+        // An explain stage's name is spelled once.
+        for stage in [
+            concat!("\"", "pushed_aggregate\""),
+            concat!("\"", "grouped_fetch\""),
+        ] {
+            let n = [product, shape].map(|s| s.matches(stage).count());
+            if n != [1, 0] {
+                failures.push(format!("{stage}: {n:?}, want once in exec.rs"));
+            }
+        }
+        let stagers: Vec<&str> = regex::Regex::new(r"fn (stage_\w+)")
+            .expect("a pattern")
+            .captures_iter(product)
+            .map(|c| c.get(1).expect("a name").as_str())
+            .collect();
+        if stagers != ["stage_first", "stage_node", "stage_form", "stage_raw_again"] {
+            failures.push(format!("the stagers: {stagers:?}"));
+        }
+        assert!(failures.is_empty(), "U9b3-1:\n{}", failures.join("\n"));
+    }
+
     /// **U9b2-1** (issue #989 step 9b-2): each decision of a fallback is made
     /// in one place: its text occurs that often in the product, each time in
     /// one of the functions named.
@@ -14515,32 +14611,6 @@ mod verdict_tests {
         let grouped = &grouped[..grouped.find("\nmod tests {").expect("the tests")];
         let sent = include_str!("../logql/exec/settings_errors.rs");
         let sent = &sent[..sent.find("\nmod tests {").expect("the tests")];
-        // The functions `needle` occurs in, in order, its own `fn` aside.
-        let homes = |hay: &str, needle: &str| -> Vec<String> {
-            hay.match_indices(needle)
-                .filter(|(at, _)| !hay[..*at].ends_with("fn "))
-                .map(|(at, _)| {
-                    let head = &hay[..at];
-                    let from = head
-                        .rfind("\n    fn ")
-                        .into_iter()
-                        .chain(head.rfind("\n    async fn "))
-                        .chain(head.rfind("\n    pub fn "))
-                        .chain(head.rfind("\n    pub(super) fn "))
-                        .chain(head.rfind("\nfn "))
-                        .chain(head.rfind("\npub fn "))
-                        .chain(head.rfind("\npub(crate) fn "))
-                        .chain(head.rfind("\npub(super) fn "))
-                        .chain(head.rfind("\n    pub(in crate::metrics) fn "))
-                        .chain(head.rfind("\npub(in crate::metrics) fn "))
-                        .max()
-                        .expect("a function");
-                    let sig = &head[from..];
-                    let name = &sig[sig.find("fn ").expect("fn") + 3..];
-                    name[..name.find(['(', '<']).expect("its name")].to_string()
-                })
-                .collect()
-        };
         let mut failures = Vec::new();
         for (hay, needle, want) in [
             // No fallback holds a written plan.
@@ -14550,7 +14620,7 @@ mod verdict_tests {
             (
                 product,
                 "self.record_routed(",
-                vec!["stage_level_instant", "level_side"],
+                vec!["read_selectors", "level_side"],
             ),
             (
                 product,
@@ -14654,11 +14724,7 @@ mod verdict_tests {
             (grouped, "saturating_add(1)", vec![]),
             (sample, "saturating_add(1)", vec![]),
             // The node's own statement, and the routed read's.
-            (
-                product,
-                "scope.beside(sel.id)",
-                vec!["stage_level_instant", "gated_read"],
-            ),
+            (product, "scope.beside(", vec!["gated_read", "new"]),
             // One gated text, counted and written.
             (routed, concat!("RoutedFetch", "::Gated"), vec!["text"]),
             (routed, "routed_statement(", vec!["text", "routed_again"]),
@@ -14676,15 +14742,7 @@ mod verdict_tests {
             (
                 product,
                 "self.fallback_plan(",
-                vec![
-                    "read_selectors",
-                    "read_selectors",
-                    "read_selectors",
-                    "continue_reads",
-                    "stage_level_instant",
-                    "stage_raw_again",
-                    "decline_node",
-                ],
+                vec!["continue_reads", "write_fallbacks"],
             ),
             // The name-less read's statement has one builder.
             (product, "nameless_series_labels(", vec!["index_read"]),
@@ -14697,15 +14755,10 @@ mod verdict_tests {
             ),
             (sample, "ensure_fingerprint_set_fits(", vec!["of"]),
             // A kept node's re-reads are made only in the raw round.
-            (
-                product,
-                "again_of(",
-                vec!["continue_reads", "continue_reads"],
-            ),
-            (product, "read.into_again(", vec!["again_of"]),
+            (product, ".into_again(", vec!["continue_reads"]),
             // P3b: a table node reads the recorded form, twice nowhere.
-            (product, "r.first_form", vec!["first_listed"]),
-            (product, ".first_listed(", vec!["table_form"]),
+            (product, "r.first_form", vec!["table_pairs"]),
+            (product, ".table_pairs(", vec!["table_form", "node_tables"]),
             (product, "Then::ROUTED", vec!["of"]),
             // A read's series order, list text and raw window, and which
             // form keeps its pairs.
@@ -14713,7 +14766,7 @@ mod verdict_tests {
             (
                 product,
                 "ascending(&mut",
-                vec!["hist_scope", "rollup_series", "into_naming"],
+                vec!["hist_scope", "rollup_series"],
             ),
             (product, "Named::by_list(", vec!["named_list"]),
             (
@@ -14724,14 +14777,7 @@ mod verdict_tests {
             (product, ".copied().unwrap_or(window)", vec!["raw_window"]),
             // Of a level read's node and its fallback, once; of a raw side
             // beside a level side, its own.
-            (
-                product,
-                "scope.raw_window(",
-                vec!["stage_pushed_node", "of"],
-            ),
-            (product, "pairs_kept(", vec!["choose_routed"]),
-            // What a recorded naming contributes to a raw push.
-            (product, "recorded_as(", vec!["into_naming", "into_naming"]),
+            (product, "scope.raw_window(", vec!["of", "staged"]),
             // One fan-out statement or two.
             (
                 sample,
@@ -14747,19 +14793,11 @@ mod verdict_tests {
         // The re-reads are made after the driver has found the query raw.
         let raw = product.find("\n        if raw {\n").expect("the raw round");
         if product.matches("\n        if raw {\n").count() != 1
-            || product.match_indices("again_of(").any(|(at, _)| at < raw)
+            || product
+                .match_indices(".into_again(")
+                .any(|(at, _)| at < raw)
         {
             failures.push("a re-read is made before the raw round".to_string());
-        }
-        // Each record's own arm reads its facts there, once.
-        for head in ["\nimpl Record {", "\nimpl Again {"] {
-            let n = product.split_once(head).map_or(0, |(_, rest)| {
-                let own = &rest[..rest.find("\n}\n").expect("its end")];
-                own.matches("recorded_as(").count()
-            });
-            if n != 1 {
-                failures.push(format!("`recorded_as(` {n} times in `{}`", head.trim()));
-            }
         }
         assert!(failures.is_empty(), "U9b2-1:\n{}", failures.join("\n"));
     }
@@ -14812,26 +14850,36 @@ mod verdict_tests {
             };
             &rest[..rest.find(end).expect("its end")]
         };
-        let stagers = [
-            "    fn stage_instant_push(",
-            "    fn stage_level_instant(",
-            "    fn stage_range_push(",
-            "    async fn stage_pushed_node<",
+        // Step 9b-3: one stager, its forms data.
+        let forms = [
+            "\nimpl<'n> StagedForm<'n> for ListedInstant<",
+            "\nimpl<'n> StagedForm<'n> for LevelInstant<",
+            "\nimpl<'n> StagedForm<'n> for MemInstant<",
+            "\nimpl<'n> StagedForm<'n> for MemRange<",
+            "\nimpl<'n> StagedForm<'n> for RawRange<",
+            "\nimpl<'n> StagedForm<'n> for Sided<",
         ];
-        assert_eq!(n(product, ".fit_node("), 4, "U9b1-1: four stagers fit");
-        for head in stagers {
-            let body = fn_text(head);
-            assert_eq!(n(body, ".fit_node("), 1, "U9b1-1: {head} fits once");
+        assert_eq!(n(product, ".fit_node("), 1, "U9b1-1: one stager fits");
+        assert_eq!(n(fn_text("    fn stage_form<"), ".fit_node("), 1);
+        assert_eq!(n(product, " StagedForm<'n> for "), forms.len());
+        for head in forms {
             for own in [
                 "fits_text(",
                 "cannot_fit(",
                 "Some(0)",
                 "fingerprints.is_empty()",
+                "e.push(",
+                ".stages",
+                "pending",
             ] {
-                assert_eq!(n(body, own), 0, "U9b1-1: {head} tests `{own}` itself");
+                assert_eq!(
+                    n(fn_text(head), own),
+                    0,
+                    "U9b1-1: {head} does `{own}` itself"
+                );
             }
         }
-        let fit = fn_text("    fn fit_node(");
+        let fit = fn_text("    fn fit_node<");
         for (fact, times) in [
             ("fits_text(", 1),
             ("fits(&", 2),
@@ -14847,13 +14895,12 @@ mod verdict_tests {
         }
         // Each kind's records are chosen once, by its stager.
         for (record, head, times) in [
-            ("&INSTANT_TOO_LARGE", "    fn stage_instant_push(", 1),
-            ("&NODE_TOO_LARGE", "    fn stage_range_push(", 1),
-            ("&NODE_TOO_LARGE", "    fn stage_level_instant(", 1),
-            ("&NODE_TOO_LARGE", "    async fn stage_pushed_node<", 1),
-            ("&NODE_NO_SERIES", "    fn stage_level_instant(", 1),
-            ("&NODE_NO_SERIES", "    async fn stage_pushed_node<", 1),
-            ("&NODE_SPLIT", "    async fn stage_pushed_node<", 1),
+            ("&INSTANT_TOO_LARGE", forms[0], 1),
+            ("&NODE_TOO_LARGE", forms[1], 1),
+            ("OnEmpty::over_level(", forms[1], 1),
+            ("&NODE_TOO_LARGE", forms[5], 1),
+            ("OnEmpty::over_level(", forms[5], 1),
+            ("&NODE_SPLIT", forms[5], 1),
         ] {
             assert_eq!(
                 n(fn_text(head), record),
@@ -14861,19 +14908,26 @@ mod verdict_tests {
                 "U9b1-1: {record} in {head}"
             );
         }
-        for record in ["&INSTANT_TOO_LARGE", "&NODE_NO_SERIES", "&NODE_SPLIT"] {
-            let want = if record == "&NODE_NO_SERIES" { 2 } else { 1 };
+        for (record, want) in [
+            ("&INSTANT_TOO_LARGE", 1),
+            ("&NODE_NO_SERIES", 1),
+            ("&NODE_SPLIT", 1),
+            ("&NODE_TOO_LARGE", 2),
+        ] {
             assert_eq!(n(product, record), want, "U9b1-1: {record} chosen");
         }
         // A raw range's lookup form is classified once, in its inputs.
         assert_eq!(
-            n(fn_text("    fn stage_range_push("), "SideForm::Lookup"),
+            n(
+                fn_text(forms[4]),
+                "form != super::render::names::SideForm::Lookup"
+            ),
             1,
             "U9b1-1: the lookup side"
         );
         // The instant's empty list is the fit's to decide: its steps render
         // the statement without testing the list.
-        let steps = fn_text("impl NodeSteps for InstantSteps");
+        let steps = fn_text(forms[0]);
         assert_eq!(
             (
                 n(steps, "grouped_run_statement("),
@@ -14886,8 +14940,8 @@ mod verdict_tests {
             (r#""grouped_push""#, 1),
             (r#""declined: StatementTooLarge""#, 1),
             ("instant_push_declined", 0),
-            ("first_forms: side.form != ", 1),
-            ("(self.render)(&super::render::names::SideForm::Lookup)", 1),
+            ("first_forms: self.side.form != ", 1),
+            (".render_as(&super::render::names::SideForm::Lookup)", 1),
         ] {
             assert_eq!(n(product, fact), times, "U9b1-1: `{fact}` in exec.rs");
         }
@@ -14974,92 +15028,149 @@ pub(crate) mod statement_tests {
     use super::*;
     use crate::metrics::stub_server::{Mode, Reply, StubServer};
 
-    /// **T-P9-11** (issue #989 step P9): a kept node is pushed again only
-    /// with every side's naming record. (a) A join with both sides recorded
-    /// (a lookup, a list with its labels, an empty list) builds its
-    /// recorded node, lhs first. (b) A side whose record holds a list's text
-    /// without its labels, or (c) a side with no record, builds none: its
-    /// records come back in order, to be read again as before.
+    /// **T-P9-11** (issue #989 step P9): a recorded naming as a raw push
+    /// takes it: a list with its count and part W's fact, an empty one
+    /// counted 0; a lookup by its text, with neither; each over the raw
+    /// window.
     #[test]
-    fn t_p9_11_a_node_needs_every_sides_record() {
-        use super::super::render::names::Named;
-        let p = pulsus_promql::PlanParams {
-            start_ms: 1_782_907_200_000,
-            end_ms: 1_782_910_800_000,
-            step_ms: 15_000,
-            lookback_ms: pulsus_promql::DEFAULT_LOOKBACK_MS,
-            experimental_functions: true,
+    fn t_p9_11_a_record_gives_a_raw_push_its_naming() {
+        let taken = |naming: Naming, whole: bool| {
+            KeptRead {
+                naming,
+                raw_window: (90, 190),
+                whole,
+            }
+            .into_naming()
         };
-        let plan = pulsus_promql::plan(
-            &pulsus_promql::parse("sum(rate(a[5m]) / irate(b[5m]))").expect("parses"),
-            p,
+        let list = |n: u128| {
+            let pairs = (1..=n).map(|i| (Fingerprint::from_raw(i), LabelSet::default()));
+            Naming::Listed(pairs.collect())
+        };
+        for (n, whole) in [(2, true), (1, false), (0, true)] {
+            let (naming, got, window) = taken(list(n), whole);
+            let listed = naming.listed_len();
+            assert!(matches!(&naming, Naming::Listed(p) if p.len() == n as usize));
+            assert_eq!(
+                (listed, got, window),
+                (Some(n as usize), whole, (90, 190)),
+                "T-P9-11: a list of {n}"
+            );
+        }
+        let (naming, whole, window) = taken(Naming::Lookup("SELECT 1".to_string()), true);
+        let listed = naming.listed_len();
+        assert!(matches!(&naming, Naming::Lookup(ids) if ids == "SELECT 1"));
+        assert_eq!((listed, whole, window), (None, true, (90, 190)));
+    }
+
+    /// **T9b3-5** (issue #989 step 9b-3): a kept level node whose raw push
+    /// is declined at staging gives its sides' reads back, each explained
+    /// once, and stages nothing: a listed instant, whose read writes its own
+    /// stage, and a join, whose sides' are written by the restage; both
+    /// tenants. It is prepared and staged over the plan it is given, not
+    /// the compiled query's (which here has one selector), and each side
+    /// takes its own selector's record, in whichever order they came. No
+    /// request declines the first: its raw statement is shorter than the
+    /// level statement that was sent.
+    #[tokio::test]
+    async fn t9b3_5_a_declined_raw_push_explains_each_read_once() {
+        use super::super::pass_failure_tests::{cache_config, stub_client};
+        use crate::metrics::compiled::tests::compiled_for;
+        let a = StubServer::start(Mode::Code(60));
+        let end = 1_764_999_360_000;
+        let p = MetricQueryParams {
+            start_ms: end - 4 * 3_600_000,
+            end_ms: end,
+            step_ms: 720_000,
+            peer_view: None,
+        };
+        let e = MetricsEngine::new(
+            stub_client(&[&a]).await,
+            std::sync::Arc::new(super::super::labels::LabelCache::new(
+                stub_client(&[&a]).await,
+                cache_config(),
+            )),
+            crate::metrics::read_cache_stub_tests::metrics_config(),
         )
-        .expect("plans");
-        let nodes = super::super::grouped::pushed_nodes(&plan, &p, true);
-        let node = nodes
-            .iter()
-            .find(|n| matches!(n.kind, super::super::grouped::PushKind::Join(_)))
-            .expect("a join node");
-        let ids: Vec<SelectorId> = node.selector_ids().collect();
-        let record = |named: Named, labels: usize| {
-            Record::Again(Again {
-                labels: (0..labels)
-                    .map(|i| (Fingerprint::from_raw(i as u128 + 1), LabelSet::default()))
-                    .collect(),
-                named,
-                raw_window: (0, 1),
-                whole: true,
-            })
-        };
-        let lookup = || Named::Lookup {
-            ids: "SELECT 1".to_string(),
-        };
-        let mut failures = Vec::new();
-        // (a)
-        for rhs in [
-            record(
-                Named::Lookup {
-                    ids: "SELECT 2".to_string(),
-                },
-                0,
-            ),
-            record(Named::Inline { list: "'1'".into() }, 1),
-            record(
-                Named::Inline {
-                    list: String::new(),
-                },
-                0,
-            ),
-        ] {
-            match RecordedNode::of(node, vec![(ids[0], record(lookup(), 0)), (ids[1], rhs)]) {
-                // lhs first: the lookup `SELECT 1` on the left, the case's
-                // record on the right.
-                Ok(RecordedNode::Join(_, (Naming::Lookup(l), None, false, _), (rhs, _, _, _)))
-                    if l == "SELECT 1" && !matches!(&rhs, Naming::Lookup(r) if r == "SELECT 1") => {
+        .with_statement_cap(1);
+        for org in [None, Some("t2")] {
+            let tenant =
+                Tenant::from_header(org.map(http::HeaderValue::from_static).as_ref(), false)
+                    .expect("a tenant");
+            for (q, want) in [
+                ("max by (job) (m)", &["grouped_push", "sample_fetch"][..]),
+                (
+                    "sum(rate(m[12m]) / on(job) rate(n[12m]))",
+                    &["pushed_aggregate", "sample_fetch", "sample_fetch"],
+                ),
+                // Mixed: `n`, read raw beside `m`'s level, is recorded by its
+                // lookup.
+                (
+                    "sum(rate(m[12m]) / on(job) irate(n[12m]))",
+                    &["pushed_aggregate", "sample_fetch", "sample_fetch"],
+                ),
+            ] {
+                const LOOKUP: &str = "SELECT fingerprint FROM recorded_n";
+                let looked_up = |id: SelectorId| id == 1 && q.contains("irate(");
+                let expr = pulsus_promql::parse(q).expect("parses");
+                let cq = compiled_for(&p, &tenant);
+                let raw_plan =
+                    pulsus_promql::plan(&expr, p.plan_params(false, 300_000)).expect("plans");
+                assert!(cq.raw_plan.selectors.len() < 2 && cq.raw_plan != raw_plan);
+                let nodes = super::super::grouped::pushed_nodes(&raw_plan, &raw_plan.params, true);
+                let [node] = nodes.as_slice() else {
+                    panic!("{q}: one node");
+                };
+                let ids: Vec<SelectorId> = node.selector_ids().collect();
+                let record = |id: &SelectorId| {
+                    let labels = LabelSet::from_normalized([("job".to_string(), "x".to_string())]);
+                    let fp = Fingerprint::from_raw(9_060_001 + *id as u128);
+                    let naming = if looked_up(*id) {
+                        Naming::Lookup(LOOKUP.to_string())
+                    } else {
+                        Naming::Listed(vec![(fp, labels.0)])
+                    };
+                    let read = KeptRead {
+                        naming,
+                        raw_window: (90, 190),
+                        whole: true,
+                    };
+                    (*id, read)
+                };
+                let reversed = ids.iter().rev().map(record).collect();
+                for records in [ids.iter().map(record).collect(), reversed] {
+                    let (mut x, mut pending) = (PlanExplain::new("metrics"), Vec::new());
+                    let mut back = Vec::new();
+                    e.stage_raw_again(
+                        &cq,
+                        &raw_plan,
+                        node,
+                        records,
+                        Some(&mut x),
+                        &mut pending,
+                        &mut |id, _| back.push(id),
+                    )
+                    .expect("staged");
+                    assert_eq!((back, pending.len()), (ids.clone(), 0), "{q} {org:?}");
+                    let stages: Vec<&str> = x.stages.iter().map(|s| s.name).collect();
+                    assert_eq!(stages, want, "{q} {org:?}: {:?}", x.stages);
+                    assert!(x.stages[0].sql.starts_with("declined: StatementTooLarge"));
+                    for (s, id) in x.stages[1..].iter().zip(&ids) {
+                        assert_eq!(s.note, None, "{q} {org:?}");
+                        for part in [
+                            format!("org_id = '{}'", org.unwrap_or("")),
+                            "unix_milli > 90 AND unix_milli <= 190".to_string(),
+                            if looked_up(*id) {
+                                LOOKUP.to_string()
+                            } else {
+                                format!("'{}'", 9_060_001 + id)
+                            },
+                        ] {
+                            assert!(s.sql.contains(&part), "{q} {org:?}: {part}: {}", s.sql);
+                        }
+                    }
                 }
-                Ok(_) => failures.push("(a) not a join".to_string()),
-                Err(_) => failures.push("(a) refused".to_string()),
             }
         }
-        // (b), (c)
-        for (case, records) in [
-            (
-                "b",
-                vec![
-                    (ids[0], record(lookup(), 0)),
-                    (ids[1], record(Named::Inline { list: "'1'".into() }, 0)),
-                ],
-            ),
-            ("c", vec![(ids[0], record(lookup(), 0))]),
-        ] {
-            let n = records.len();
-            match RecordedNode::of(node, records) {
-                Err(back) if back.len() == n && back[0].0 == ids[0] => {}
-                Err(back) => failures.push(format!("({case}) {} back", back.len())),
-                Ok(_) => failures.push(format!("({case}) built")),
-            }
-        }
-        assert!(failures.is_empty(), "T-P9-11:\n{}", failures.join("\n"));
     }
 
     /// **U9b2-3** (issue #989 step 9b-2): a routed reply's built point is
@@ -15102,10 +15213,10 @@ pub(crate) mod statement_tests {
     }
 
     /// **T9b2-6** (issue #989 step 9b-2): a routed read never sent, whose
-    /// side is read again alone (the node has no raw push, or its other side
-    /// recorded no naming): (a) by its list, the list's text ascending, its
-    /// labels by series; (b) by its lookup, no labels; each over the raw
-    /// window, with part W's fact; and (c) a raw side's record is as it was.
+    /// side is read again alone (the node has no raw push): (a) by its list,
+    /// the list's text ascending, its labels by series; (b) by its lookup, no
+    /// labels; each over the raw window; and (c) a raw side's record is as it
+    /// was.
     #[test]
     fn t9b2_6_a_side_read_again_alone_keeps_its_recorded_naming() {
         let labels = |i: &str| LabelSet::from_normalized([("i".to_string(), i.to_string())]).0;
@@ -15127,28 +15238,27 @@ pub(crate) mod statement_tests {
                 others: true,
                 first_form: true,
             };
-            Record::Read(read.kept())
+            read.kept()
         };
         let (one, two) = (Fingerprint::from_raw(101), Fingerprint::from_raw(205));
-        let got: Vec<(SelectorId, Again)> = again_of(vec![
+        let got: Vec<(SelectorId, Again)> = [
             (
                 3,
                 record(Naming::Listed(vec![(one, labels("a")), (two, labels("b"))])),
             ),
             (1, record(Naming::Lookup("SELECT 1".to_string()))),
-            // A raw side's, as it was recorded.
+            // A raw join side's, as its form records it.
             (
                 2,
-                Record::Again(Again {
-                    labels: HashMap::new(),
-                    named: super::super::render::names::Named::Lookup {
-                        ids: "SELECT 2".to_string(),
-                    },
+                KeptRead {
+                    naming: Naming::Lookup("SELECT 2".to_string()),
                     raw_window: (70, 80),
                     whole: false,
-                }),
+                },
             ),
-        ])
+        ]
+        .into_iter()
+        .map(|(selector, read)| (selector, read.into_again()))
         .collect();
         let [(3, listed), (1, lookup), (2, raw)] = got.as_slice() else {
             panic!("T9b2-6: {} records", got.len());
@@ -15164,12 +15274,12 @@ pub(crate) mod statement_tests {
         );
         assert!(lookup.labels.is_empty());
         for again in [listed, lookup] {
-            assert_eq!((again.raw_window, again.whole), ((90, 190), true));
+            assert_eq!(again.raw_window, (90, 190));
         }
         assert!(
             matches!(&raw.named, super::super::render::names::Named::Lookup { ids } if ids == "SELECT 2")
         );
-        assert_eq!((raw.raw_window, raw.whole), ((70, 80), false));
+        assert_eq!(raw.raw_window, (70, 80));
     }
 
     fn paired_header() -> Vec<(&'static str, &'static str)> {
@@ -15609,7 +15719,8 @@ pub(crate) mod statement_tests {
     /// `query_inner_facts` are no larger than the base's (2788450c, this
     /// toolchain, the test profile: 3,136 and 5,184 B). Issue #989 step P2:
     /// its two rounds add 96 B to each (3,232 and 5,280 B). Step 9a: the
-    /// continuations' own future, 2,784 and 5,024 B.
+    /// continuations' own future, 2,784 and 5,024 B. Step 9b-3: one stager,
+    /// 2,736 and 5,024 B.
     #[allow(unreachable_code, unused_variables, clippy::diverging_sub_expression)]
     #[tokio::test]
     async fn t_p4a2_14_the_follow_up_phase_keeps_the_futures() {
@@ -15623,8 +15734,8 @@ pub(crate) mod statement_tests {
         let qf = || e.query_inner_facts(todo!(), None, None);
         let (rs, qf) = (size(&rs), size(&qf));
         assert!(
-            rs <= 2_784 && qf <= 5_024,
-            "read_selectors {rs} (9a 2,784), query_inner_facts {qf} (9a 5,024)"
+            rs <= 2_736 && qf <= 5_024,
+            "read_selectors {rs} (9b-3 2,736), query_inner_facts {qf} (9a 5,024)"
         );
     }
 
