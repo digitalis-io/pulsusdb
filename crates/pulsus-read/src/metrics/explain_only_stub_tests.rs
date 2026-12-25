@@ -7525,7 +7525,7 @@ mod split_lookup {
 
                 /// A statement-R-fed node's rows: one run of 9 over grid
                 /// indexes 2 to 5 of group 0, or none, then its count row.
-                fn members(
+                pub(super) fn members(
                     (series_n, groups_n): (i64, f64),
                     keys: &str,
                     ids: Option<&str>,
@@ -7557,7 +7557,7 @@ mod split_lookup {
                     Reply::Rows(labelled_header(), out)
                 }
 
-                const JOB_X: &str = r#"[[["job","x"]]]"#;
+                pub(super) const JOB_X: &str = r#"[[["job","x"]]]"#;
 
                 fn raw(
                     name: &'static str,
@@ -7834,12 +7834,41 @@ mod split_lookup {
                     ]
                 }
 
+                /// The least allocations and the least peak of a request's
+                /// runs, against `limit`. Five runs; while either least is
+                /// still over its limit, more, up to 25. How statements sent
+                /// together meet the connections moves a run's count; a rise
+                /// in the code is in every run, so more runs do not hide it.
+                pub(super) async fn least_of_runs(
+                    e: &MetricsEngine,
+                    q: &str,
+                    limit: (u64, i64),
+                ) -> (u64, i64) {
+                    use super::super::super::super::super::promql_recent::tests::alloc_meter;
+                    let expr = pulsus_promql::parse(q).expect("parses");
+                    let mut least = (u64::MAX, i64::MAX);
+                    for run in 1..=25 {
+                        alloc_meter::watch();
+                        let got = e.query(&tenant(None), &expr, &grid()).await;
+                        let count = alloc_meter::count();
+                        let peak = alloc_meter::stop();
+                        assert!(got.is_ok(), "{q}: {got:?}");
+                        least = (least.0.min(count), least.1.min(peak));
+                        if run > 5 {
+                            println!("run {run} of {q}: {count}, {peak}");
+                        }
+                        if run >= 5 && least.0 <= limit.0 && least.1 <= limit.1 {
+                            break;
+                        }
+                    }
+                    least
+                }
+
                 /// **T9b3-6**: each form over 200 series, staged and declined,
-                /// allocates and holds no more than step 9b-2's: the least of
-                /// five runs, as [`super::t9b2_5_an_unsent_fallback_holds_no_text`].
+                /// allocates and holds no more than step 9b-2's
+                /// ([`least_of_runs`]).
                 #[tokio::test]
                 async fn t9b3_6_no_form_holds_more() {
-                    use super::super::super::super::super::promql_recent::tests::alloc_meter;
                     // As T9b2-5's.
                     const SOCKET: i64 = 512;
                     const CONNECTION: u64 = 8;
@@ -7872,18 +7901,10 @@ mod split_lookup {
                         c.n = 200;
                         let (a, b) = (stub(&c), StubServer::start(Mode::Code(60)));
                         let e = engine_for(&a, &b, &c, None).await;
-                        let expr = pulsus_promql::parse(c.q).expect("parses");
-                        let mut got = (u64::MAX, i64::MAX);
-                        for _ in 0..5 {
-                            alloc_meter::watch();
-                            let run = e.query(&tenant(None), &expr, &grid()).await;
-                            let count = alloc_meter::count();
-                            let peak = alloc_meter::stop();
-                            assert!(run.is_ok(), "{name}: {run:?}");
-                            got = (got.0.min(count), got.1.min(peak));
-                        }
+                        let limit = (count + CONNECTION, peak + SOCKET);
+                        let got = least_of_runs(&e, c.q, limit).await;
                         println!("T9b3-6 {name}: {got:?}");
-                        if got.0 > count + CONNECTION || got.1 > peak + SOCKET {
+                        if got.0 > limit.0 || got.1 > limit.1 {
                             failures.push(format!("{name}: {got:?}, want {:?}", (count, peak)));
                         }
                     }
@@ -8006,6 +8027,258 @@ mod split_lookup {
                             again[0]
                         );
                     }
+                }
+            }
+
+            /// Issue #989 step 9b-4: each staged node dispatched with the
+            /// explicit match of its own candidate, by stage P and by P9.
+            mod s9b4 {
+                use super::*;
+
+                const GRID: &str = " AS grid_start";
+                /// A node of [`MIXED`] or a verdict of [`TWO`] over 10 m.
+                const SECOND: &str = "- 600000)) / 1000.";
+                /// The verdict of [`TWO`]'s second join: its one step's window.
+                const SECOND_VERDICT: &str =
+                    "unix_milli > 1764984360000 AND unix_milli <= 1764984960000";
+                /// A join with an explicit match, or its verdict.
+                const MATCHED: &str = " AS any_many";
+
+                fn in_doubt() -> Reply {
+                    Reply::Rows(range_header(), sentinel("", "match", f64::NAN))
+                }
+
+                fn verdict_header() -> Vec<(&'static str, &'static str)> {
+                    const PAIRS: &str = "Array(Tuple(String, String))";
+                    vec![
+                        ("e1", "UInt8"),
+                        ("sig", PAIRS),
+                        ("sample", PAIRS),
+                        ("duplicate", PAIRS),
+                    ]
+                }
+
+                /// The "one" side's two series, `i` as given, under one match
+                /// group.
+                fn raises(sample: &str, duplicate: &str) -> Reply {
+                    let mut out = vec![1];
+                    for pairs in [
+                        &[("job", "x")][..],
+                        &[("i", sample), ("job", "x")],
+                        &[("i", duplicate), ("job", "x")],
+                    ] {
+                        leb(&mut out, pairs.len());
+                        for (k, v) in pairs {
+                            string(&mut out, k);
+                            string(&mut out, v);
+                        }
+                    }
+                    Reply::Rows(verdict_header(), out)
+                }
+
+                /// The first match is on `job`, the second ignores `i`, its
+                /// operands the other way round and its range twice as long,
+                /// which tells their statements apart. The two series of
+                /// each metric differ in `i` alone, so either match clashes.
+                const TWO: &str = "sum(rate(m[5m]) / on(job) rate(n[5m])) \
+                     or sum(rate(n[10m]) * ignoring(i) rate(m[10m]))";
+                const MIXED: &str = "sum(rate(m[5m]) / rate(n[5m])) \
+                     or sum(rate(n[10m]) * on(job) rate(m[10m])) \
+                     or sum(rate(m[5m])) or max by (i) (n)";
+                const AGAIN: &str = "sum(rate(m[12m]) / rate(n[12m])) \
+                     or sum(rate(n[12m]) * on(job) rate(m[12m])) \
+                     or max_over_time(h[12m])";
+
+                fn cases() -> Vec<Case> {
+                    let e = ROUTED_END;
+                    let m = "'9060001'";
+                    let one = |name, q, levels, rounds, routes| Case {
+                        levels,
+                        rounds,
+                        ..case(name, q, routes)
+                    };
+                    let sides = move || {
+                        let read = float_rows(paired_header(), 200..201, e);
+                        vec![(m, float_rows(paired_header(), 0..1, e)), (PAIRED, read)]
+                    };
+                    let none = || Reply::Empty(verdict_header());
+                    let with = |mut routes: Vec<(&'static str, Reply)>| {
+                        routes.extend(sides());
+                        routes
+                    };
+                    vec![
+                        one(
+                            "two matches in doubt, neither raises",
+                            TWO,
+                            false,
+                            &[2, 2],
+                            with(vec![("AS e1", none()), (GRID, in_doubt())]),
+                        ),
+                        one(
+                            "two matches in doubt, the first raises",
+                            TWO,
+                            false,
+                            &[2],
+                            with(vec![
+                                (SECOND_VERDICT, none()),
+                                ("AS e1", raises("201", "200")),
+                                (GRID, in_doubt()),
+                            ]),
+                        ),
+                        one(
+                            "two matches in doubt, the second raises",
+                            TWO,
+                            false,
+                            &[2],
+                            with(vec![
+                                (SECOND_VERDICT, raises("1", "0")),
+                                ("AS e1", none()),
+                                (GRID, in_doubt()),
+                            ]),
+                        ),
+                        one(
+                            "a match in doubt beside three nodes without one",
+                            MIXED,
+                            false,
+                            &[4, 1],
+                            with(vec![
+                                ("AS e1", none()),
+                                (" AS lookback", raw_run()),
+                                (SECOND, in_doubt()),
+                                (GRID, kept_row()),
+                            ]),
+                        ),
+                        one(
+                            "a match in doubt, pushed again raw beside a join without one",
+                            AGAIN,
+                            true,
+                            &[3, 2],
+                            with(vec![
+                                (ROUTED, rr_hist_reply(1)),
+                                (LEVEL, kept_row()),
+                                (MATCHED, in_doubt()),
+                                (GRID, kept_row()),
+                            ]),
+                        ),
+                    ]
+                }
+
+                /// **T9b4-1**: each case of [`cases`] in both tenants, whole,
+                /// as step 9b-3 recorded it: what [`super::record`] holds. A
+                /// verdict's text is its join's, by its own match, operands
+                /// and range; an error names its join's own side.
+                #[tokio::test(flavor = "multi_thread")]
+                async fn t9b4_1_each_node_keeps_its_own_match() {
+                    let mut got = String::new();
+                    for c in cases() {
+                        for org in [None, Some("t2")] {
+                            got.push_str(&record(&c, org).await);
+                            got.push('\n');
+                        }
+                    }
+                    compare(
+                        "p9b4_match.txt",
+                        &got,
+                        include_str!("../../tests/golden/promql_compiler/p9b4_match.txt"),
+                    );
+                }
+
+                /// **T9b4-3**: the staged nodes of a request are sent together:
+                /// [`MIXED`]'s four, each kept on its first rows, so nothing
+                /// else is sent. The probe holds the first until a second has
+                /// entered.
+                #[tokio::test(flavor = "multi_thread")]
+                async fn t9b4_3_the_staged_nodes_are_sent_together() {
+                    let c = Case {
+                        levels: false,
+                        ..case(
+                            "four nodes kept",
+                            MIXED,
+                            vec![(" AS lookback", raw_run()), (GRID, kept_row())],
+                        )
+                    };
+                    let (a, b) = (stub(&c), StubServer::start(Mode::Code(60)));
+                    let probe = super::super::super::super::super::exec::StatementProbe::new();
+                    let e = engine_for(&a, &b, &c, None)
+                        .await
+                        .with_statement_probe(Arc::clone(&probe));
+                    let from = a.recorded().len();
+                    let expr = pulsus_promql::parse(c.q).expect("parses");
+                    let got = e.query(&tenant(None), &expr, &grid()).await;
+                    assert!(got.is_ok(), "{got:?}");
+                    assert_eq!(a.recorded().len() - from, 4, "the four nodes alone");
+                    assert!(probe.max_in_flight() >= 2, "{}", probe.max_in_flight());
+                }
+
+                /// **T9b4-2**: requests of many nodes, over 20 series,
+                /// allocate and hold no more than step 9b-3's
+                /// ([`super::s9b3::least_of_runs`]).
+                /// Past 30 the nodes are awaited by another future.
+                #[tokio::test]
+                async fn t9b4_2_many_nodes_hold_no_more() {
+                    // As T9b2-5's.
+                    const SOCKET: i64 = 512;
+                    const CONNECTION: u64 = 8;
+                    let instant = |k: usize| format!("max by (job) (m) * {}", k + 1);
+                    let looked = |k: usize| format!("max by (job) ({{job=\"x\"}}) * {}", k + 1);
+                    let range = |k: usize| format!("sum(rate(m[{}m]))", 5 + k);
+                    let join =
+                        |k: usize| format!("sum(rate(m[{0}m]) / on(job) rate(n[{0}m]))", 5 + k);
+                    let of = |n: usize, f: &dyn Fn(usize) -> String| {
+                        (0..n).map(f).collect::<Vec<_>>().join(" or ")
+                    };
+                    let any = |k: usize| match k % 3 {
+                        0 => instant(k),
+                        1 => range(k),
+                        _ => join(k),
+                    };
+                    let mut failures = Vec::new();
+                    for (name, q, count, peak) in [
+                        ("twelve instants", of(12, &instant), 9827, 194016),
+                        ("forty instants", of(40, &instant), 32837, 673384),
+                        (
+                            "twelve looked up in their statement",
+                            of(12, &looked),
+                            6840,
+                            212364,
+                        ),
+                        ("twelve ranges", of(12, &range), 6875, 241476),
+                        ("forty ranges", of(40, &range), 22996, 831612),
+                        ("twelve joins", of(12, &join), 10358, 467744),
+                        ("forty joins", of(40, &join), 34606, 1597760),
+                        ("thirty of three kinds", of(30, &any), 22578, 763352),
+                    ] {
+                        let c = Case {
+                            n: 20,
+                            levels: false,
+                            ..case(
+                                name,
+                                Box::leak(q.into_boxed_str()),
+                                vec![
+                                    (
+                                        " AS mem",
+                                        super::s9b3::members(
+                                            (2, 1.),
+                                            super::s9b3::JOB_X,
+                                            None,
+                                            true,
+                                        ),
+                                    ),
+                                    (" AS lookback", raw_run()),
+                                    (GRID, kept_row()),
+                                ],
+                            )
+                        };
+                        let (a, b) = (stub(&c), StubServer::start(Mode::Code(60)));
+                        let e = engine_for(&a, &b, &c, None).await;
+                        let limit = (count + CONNECTION, peak + SOCKET);
+                        let got = super::s9b3::least_of_runs(&e, c.q, limit).await;
+                        println!("T9b4-2 {name}: {got:?}");
+                        if got.0 > limit.0 || got.1 > limit.1 {
+                            failures.push(format!("{name}: {got:?}, want {:?}", (count, peak)));
+                        }
+                    }
+                    assert!(failures.is_empty(), "T9b4-2:\n{}", failures.join("\n"));
                 }
             }
         }

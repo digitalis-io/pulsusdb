@@ -14597,6 +14597,76 @@ mod verdict_tests {
         assert!(failures.is_empty(), "U9b3-1:\n{}", failures.join("\n"));
     }
 
+    /// **U9b4-1** (issue #989 step 9b-4): a staged node is an owned record,
+    /// made in one place and dispatched in one, which finds its candidate by
+    /// its place and takes the explicit match from it alone.
+    #[test]
+    fn u9b4_1_a_staged_node_is_dispatched_in_one_place() {
+        let text = include_str!("exec.rs");
+        let product = &text[..text.find("\nmod tests {").expect("the tests")];
+        let shape = include_str!("shape.rs");
+        let shape = &shape[..shape.find("\nmod tests {").expect("the tests")];
+        let mut failures = Vec::new();
+        for (hay, needle, want) in [
+            // The record: made by the stager, each kind by its form.
+            (product, "pending.push(StagedNode {", &["stage_form"][..]),
+            (product, "form.staged(", &["stage_form"]),
+            (
+                product,
+                "let kind = StagedKind::",
+                &["raw_range_push", "staged", "staged", "staged", "staged"],
+            ),
+            // Its statement, for a phase's check and the explain entry.
+            (
+                product,
+                "StagedNode::statement",
+                &["check_phase", "check_phase"],
+            ),
+            (product, ".statement()", &["read_selectors"]),
+            // Its dispatch: stage P's nodes over stage P's candidates, P9's
+            // over the routing-off ones they were staged from.
+            (product, ".run_push(", &["run_pushes"]),
+            (
+                product,
+                ".run_pushes(",
+                &["read_selectors", "continue_reads"],
+            ),
+            (
+                product,
+                ".run_pushes(pending, candidates.nodes(), budget)",
+                &["read_selectors"],
+            ),
+            (
+                product,
+                ".run_pushes(raw_pending, raw_nodes.iter(), budget)",
+                &["continue_reads"],
+            ),
+            // A candidate by its place, for the restage and the dispatch.
+            (product, "node_at(", &["continue_reads", "run_pushes"]),
+            (shape, ".self_pos == self_pos", &["node_at"]),
+            (product, ".self_pos ==", &[]),
+            // The explicit match, read from the candidate alone.
+            (product, "MatchJoin::of(", &["run_pushes"]),
+            (product, "MatchJoin { shape, spec }", &["of"]),
+            (product, "PendingPush", &[]),
+        ] {
+            let got = homes(hay, needle);
+            if got != want {
+                failures.push(format!("`{needle}`: {got:?}, want {want:?}"));
+            }
+        }
+        // It borrows nothing, and stands beside the plan it is staged from.
+        for head in [
+            "\npub(super) struct StagedNode {",
+            "\npub(super) enum StagedKind {",
+        ] {
+            if shape.matches(head).count() != 1 {
+                failures.push(format!("`{}`: not once", head.trim()));
+            }
+        }
+        assert!(failures.is_empty(), "U9b4-1:\n{}", failures.join("\n"));
+    }
+
     /// **U9b2-1** (issue #989 step 9b-2): each decision of a fallback is made
     /// in one place: its text occurs that often in the product, each time in
     /// one of the functions named.
