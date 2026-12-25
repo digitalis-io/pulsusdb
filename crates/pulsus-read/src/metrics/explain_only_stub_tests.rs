@@ -4699,23 +4699,26 @@ mod split_lookup {
     /// Issue #989 step 9b-2: a series list sized before it is written, and a
     /// staged push that holds no written fallback: A and AS count −12,
     /// bytes −43,586, live after the loop −56, in both tenants.
+    /// Issue #989 step 9b-4: a staged push holds no match join, 8 bytes
+    /// smaller, and its dispatch 32: A and AS bytes −64, live after the loop
+    /// −32, in both tenants.
     const WHOLE_A: [WholeWant; 2] = [
         want(
             None,
             242_885,
-            30_740_114,
+            30_740_050,
             7_182_122,
             [321_062, 313_178, 7_182_122],
-            376_424,
+            376_392,
             "series=200 points=72200 digest=c650259d1e065f02",
         ),
         want(
             Some("t2"),
             242_885,
-            30_740_146,
+            30_740_082,
             7_182_122,
             [321_062, 313_178, 7_182_122],
-            376_428,
+            376_396,
             "series=200 points=72200 digest=7bdb0f8dbbab9988",
         ),
     ];
@@ -4723,19 +4726,19 @@ mod split_lookup {
         want(
             None,
             118_719,
-            13_969_940,
+            13_969_876,
             3_557_146,
             [218_162, 210_278, 3_557_146],
-            275_514,
+            275_482,
             "series=1999 points=28443 digest=b1e99c826a630e31",
         ),
         want(
             Some("t2"),
             118_719,
-            13_969_972,
+            13_969_908,
             3_557_146,
             [218_162, 210_278, 3_557_146],
-            275_518,
+            275_486,
             "series=1999 points=28443 digest=88bef2e16714bddd",
         ),
     ];
