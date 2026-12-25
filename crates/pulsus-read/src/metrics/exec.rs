@@ -1799,7 +1799,6 @@ impl MetricsEngine {
                     let side = self.level_side(
                         cq,
                         sel,
-                        selector_id,
                         Some(shape),
                         route,
                         series,
@@ -1817,7 +1816,6 @@ impl MetricsEngine {
                 Shape::LevelJoinSide { route, series } => Planned::Side(self.level_side(
                     cq,
                     sel,
-                    selector_id,
                     None,
                     route,
                     series,
@@ -1842,16 +1840,11 @@ impl MetricsEngine {
                 }
                 // Part 4: a shape-C side read raw, recorded with today's
                 // fetch as its fallback.
-                Shape::RawJoinSide { series } => Planned::Side(self.raw_join_side(
-                    cq,
-                    selector_id,
-                    sel,
-                    window,
-                    RawNaming::Resolved(series),
-                )),
+                Shape::RawJoinSide { series } => {
+                    Planned::Side(self.raw_join_side(cq, sel, window, RawNaming::Resolved(series)))
+                }
                 Shape::Plain { series } => Planned::Read(self.concrete_fetch_plan(
                     cq,
-                    selector_id,
                     sel,
                     series.into_naming(),
                     lower_excl,
@@ -1898,17 +1891,17 @@ impl MetricsEngine {
         // plain metric name and one owner, so each side is recorded above
         // (T9b3-4).
         for (node, shape) in candidates.joins() {
-            let sides = shape.sides().map(|s| {
+            let join = NodePlan::join(node, shape, |id| {
                 let at = join_sides
                     .iter()
-                    .position(|side| side.selector == s.selector)
+                    .position(|side| side.selector == id)
                     .expect("both sides of an accepted join");
                 join_sides.swap_remove(at)
             });
             self.stage_first(
                 cq,
                 plan,
-                NodePlan::join(node, shape, sides),
+                join,
                 scope,
                 explain.as_deref_mut(),
                 &mut reads,
@@ -2354,7 +2347,8 @@ impl MetricsEngine {
             });
             // Issue #989 step P9: a kept level node's re-read is its push on
             // the raw route, in the routing-off request's own shape and
-            // stager, each side named as its routed read named it.
+            // stager, each side named as its routed read named it. The
+            // routing-off plan is chosen here for the whole round.
             let raw_plan = &cq.raw_plan;
             // The routing-off verdicts, once when a node is kept; the pushes
             // borrow their shapes.
@@ -2375,6 +2369,7 @@ impl MetricsEngine {
                     };
                     self.stage_raw_again(
                         cq,
+                        raw_plan,
                         node,
                         records,
                         explain.as_deref_mut(),
@@ -2548,7 +2543,7 @@ impl MetricsEngine {
             Fallback::Raw {
                 naming,
                 window: (lo, hi),
-            } => self.concrete_fetch_plan(cq, sel.id, sel, naming, lo, hi, None, None),
+            } => self.concrete_fetch_plan(cq, sel, naming, lo, hi, None, None),
             Fallback::Routed(read) => {
                 let RoutedRead {
                     place,
@@ -2700,7 +2695,6 @@ impl MetricsEngine {
     fn concrete_fetch_plan(
         &self,
         cq: &CompiledQuery<'_>,
-        selector_id: SelectorId,
         sel: &SelectorSpec,
         naming: Naming,
         lower_excl: i64,
@@ -2753,7 +2747,7 @@ impl MetricsEngine {
                         sample::chunk_fingerprints(&lits, sample::CHUNK_THRESHOLD)[0]
                     };
                     reads.push(compile::SelectorRead {
-                        selector: selector_id,
+                        selector: sel.id,
                         pred: compile::selector_pred(
                             None,
                             &sample::window_predicate(lower_excl, upper_incl),
@@ -2789,7 +2783,7 @@ impl MetricsEngine {
                     && let Some(reads) = reads
                 {
                     reads.push(compile::SelectorRead {
-                        selector: selector_id,
+                        selector: sel.id,
                         pred: compile::selector_pred(
                             None,
                             &sample::window_predicate(lower_excl, upper_incl),
@@ -3007,7 +3001,6 @@ impl MetricsEngine {
                 let read = match read {
                     OwnRead::Named(naming) => self.concrete_fetch_plan(
                         cq,
-                        id,
                         &plan.selectors[id],
                         naming,
                         window.0,
@@ -3063,7 +3056,7 @@ impl MetricsEngine {
         window: DataWindow,
         series: RawNaming<'_>,
     ) -> NodePlan<'n> {
-        let side = self.concrete_raw_side(cq, shape.selector, sel, window, series, Some(shape));
+        let side = self.concrete_raw_side(cq, sel, window, series, Some(shape));
         NodePlan::raw_range(node, shape, side)
     }
 
@@ -3071,12 +3064,11 @@ impl MetricsEngine {
     fn raw_join_side(
         &self,
         cq: &CompiledQuery<'_>,
-        selector_id: SelectorId,
         sel: &SelectorSpec,
         window: DataWindow,
         series: RawNaming<'_>,
     ) -> PushSide {
-        self.concrete_raw_side(cq, selector_id, sel, window, series, None)
+        self.concrete_raw_side(cq, sel, window, series, None)
     }
 
     /// Issue #989 step 9b-3: a concrete selector's raw grouped instant node,
@@ -3107,11 +3099,9 @@ impl MetricsEngine {
     /// and what today's fetch is written from, sent only on F6, F11 or F13.
     /// Its naming is given by [`RawNaming`]: the one writer of a raw side's
     /// form (issue #989 step P9).
-    #[allow(clippy::too_many_arguments)]
     fn concrete_raw_side(
         &self,
         cq: &CompiledQuery<'_>,
-        selector_id: SelectorId,
         sel: &SelectorSpec,
         window: DataWindow,
         series: RawNaming<'_>,
@@ -3161,7 +3151,7 @@ impl MetricsEngine {
             _ => None,
         };
         raw_side(
-            selector_id,
+            sel.id,
             ids_sql,
             super::render::names::SideForm::new(kind, known),
             listed,
@@ -3173,43 +3163,39 @@ impl MetricsEngine {
         )
     }
 
-    /// Issue #989 step P9: a kept level node on the raw route, over the
-    /// routing-off plan, in the form the routing-off request gives it, each
-    /// side named as its routed read, or its own raw side, named it (the
-    /// cache's list, or its ID statement).
+    /// Issue #989 step P9: a kept level node on the raw route, over
+    /// `raw_plan`, the routing-off plan, in the form the routing-off request
+    /// gives it, each side named as its routed read, or its own raw side,
+    /// named it (the cache's list, or its ID statement).
     fn raw_again<'n>(
         &self,
         cq: &CompiledQuery<'_>,
+        raw_plan: &pulsus_promql::QueryPlan,
         node: &'n super::grouped::PushShape,
         records: Vec<(SelectorId, KeptRead)>,
     ) -> Result<NodePlan<'n>, ReadError> {
         use super::grouped::PushKind;
-        let selectors = &cq.raw_plan.selectors;
+        let selectors = &raw_plan.selectors;
+        let mut kept = KeptSides::of(records);
         let named = |(naming, whole, (start_ms, end_ms)): Recorded| {
             let window = DataWindow { start_ms, end_ms };
             (window, RawNaming::Recorded(naming, whole))
         };
         Ok(match &node.kind {
             PushKind::Range(shape) => {
-                let [rec] = recorded(records, [shape.selector]);
-                let (window, series) = named(rec);
+                let (window, series) = named(kept.take(shape.selector));
                 let sel = &selectors[shape.selector];
                 self.raw_range_node(cq, node, shape, sel, window, series)
             }
-            PushKind::Join(j) => {
-                let [l, r] = j.sides().map(|s| s.selector);
-                let [lhs, rhs] = recorded(records, [l, r]);
-                let side = |id: SelectorId, rec: Recorded| {
-                    let (window, series) = named(rec);
-                    self.raw_join_side(cq, id, &selectors[id], window, series)
-                };
-                NodePlan::join(node, j, [side(l, lhs), side(r, rhs)])
-            }
+            PushKind::Join(j) => NodePlan::join(node, j, |id| {
+                let (window, series) = named(kept.take(id));
+                self.raw_join_side(cq, &selectors[id], window, series)
+            }),
             // P4b's level instant node: raw shape B, as the routing-off
             // request stages it: its list's members, else statement R by
             // its lookup inside it (P4a2's lookup push).
             PushKind::Instant(shape) => {
-                let [(naming, _, window)] = recorded(records, [shape.selector]);
+                let (naming, _, window) = kept.take(shape.selector);
                 let name = concrete_name(&selectors[shape.selector])?;
                 let instant = super::shape::raw_instant(shape, naming, name);
                 self.raw_instant_node(cq, node, shape, name, instant, window)
@@ -3217,25 +3203,28 @@ impl MetricsEngine {
         })
     }
 
-    /// Issue #989 step P9: a kept level node staged again raw; the reads of
-    /// its sides, given to `own`, when it is declined at staging.
+    /// Issue #989 step P9: a kept level node staged again raw, prepared and
+    /// staged over `raw_plan`; the reads of its sides, given to `own`, when
+    /// it is declined at staging.
+    #[allow(clippy::too_many_arguments)]
     fn stage_raw_again<'n>(
         &self,
         cq: &CompiledQuery<'_>,
+        raw_plan: &pulsus_promql::QueryPlan,
         node: &'n super::grouped::PushShape,
         records: Vec<(SelectorId, KeptRead)>,
         mut explain: Option<&mut PlanExplain>,
         pending: &mut Vec<PendingPush<'n>>,
         own: &mut TakeRead<'_>,
     ) -> Result<(), ReadError> {
-        let raw = self.raw_again(cq, node, records)?;
+        let raw = self.raw_again(cq, raw_plan, node, records)?;
         // The push's explain stage is the last one its stager writes, when
         // it stages a statement (`p9_note`).
         let before = explain.as_ref().map_or(0, |e| e.stages.len());
         let pushes = pending.len();
         self.stage_node(
             cq,
-            &cq.raw_plan,
+            raw_plan,
             raw,
             &HistScope::routing_off(),
             true,
@@ -3260,7 +3249,6 @@ impl MetricsEngine {
         &self,
         cq: &CompiledQuery<'_>,
         sel: &SelectorSpec,
-        selector_id: SelectorId,
         range: Option<&super::grouped::RangeShape>,
         route: &super::rollup::Route,
         sel_series: super::series::SelectorSeries<'_>,
@@ -3332,7 +3320,7 @@ impl MetricsEngine {
             shards: at.shards,
         };
         PushSide {
-            selector: selector_id,
+            selector: sel.id,
             ids_sql,
             form,
             known_nodes,
@@ -6388,18 +6376,25 @@ impl KeptRead {
 }
 
 /// Issue #989 step 9b-3: a kept level node's records as its raw push takes
-/// them, by selector: each of its sides has one.
-fn recorded<const N: usize>(
-    mut records: Vec<(SelectorId, KeptRead)>,
-    ids: [SelectorId; N],
-) -> [Recorded; N] {
-    ids.map(|id| {
-        let at = records
-            .iter()
-            .position(|(s, _)| *s == id)
-            .expect("every side of a kept level node is recorded");
-        records.swap_remove(at).1.into_naming()
-    })
+/// them, each by its selector: a join has two, any other node one. In place,
+/// so the list they came in is dropped before a side is prepared.
+struct KeptSides([Option<(SelectorId, Recorded)>; 2]);
+
+impl KeptSides {
+    fn of(records: Vec<(SelectorId, KeptRead)>) -> KeptSides {
+        let mut records = records.into_iter();
+        KeptSides(std::array::from_fn(|_| {
+            records.next().map(|(id, read)| (id, read.into_naming()))
+        }))
+    }
+
+    fn take(&mut self, id: SelectorId) -> Recorded {
+        self.0
+            .iter_mut()
+            .find_map(|kept| kept.take_if(|(selector, _)| *selector == id))
+            .expect("every side of a kept level node is recorded")
+            .1
+    }
 }
 
 /// Issue #989 step 9b-2: a recorded naming as a routed statement names it,
@@ -14010,7 +14005,6 @@ mod routed_form_tests {
         let text = "SELECT fingerprint FROM recorded";
         let side = e.concrete_raw_side(
             &cq,
-            0,
             sel,
             DataWindow {
                 start_ms: lo,
@@ -14283,8 +14277,8 @@ mod verdict_tests {
             ),
             // Step 9b-3: a side's recorded naming, taken once.
             (
-                "swap_remove(at).1.into_naming()",
-                "fn recorded<",
+                "read.into_naming()",
+                "    fn of(records: Vec<(SelectorId, KeptRead)>)",
                 Some(1),
                 1,
             ),
@@ -15072,8 +15066,11 @@ pub(crate) mod statement_tests {
     /// is declined at staging gives its sides' reads back, each explained
     /// once, and stages nothing: a listed instant, whose read writes its own
     /// stage, and a join, whose sides' are written by the restage; both
-    /// tenants. No request declines the first: its raw statement is shorter
-    /// than the level statement that was sent.
+    /// tenants. It is prepared and staged over the plan it is given, not
+    /// the compiled query's (which here has one selector), and each side
+    /// takes its own selector's record, in whichever order they came. No
+    /// request declines the first: its raw statement is shorter than the
+    /// level statement that was sent.
     #[tokio::test]
     async fn t9b3_5_a_declined_raw_push_explains_each_read_once() {
         use super::super::pass_failure_tests::{cache_config, stub_client};
@@ -15115,16 +15112,16 @@ pub(crate) mod statement_tests {
                 const LOOKUP: &str = "SELECT fingerprint FROM recorded_n";
                 let looked_up = |id: SelectorId| id == 1 && q.contains("irate(");
                 let expr = pulsus_promql::parse(q).expect("parses");
-                let mut cq = compiled_for(&p, &tenant);
-                cq.raw_plan =
+                let cq = compiled_for(&p, &tenant);
+                let raw_plan =
                     pulsus_promql::plan(&expr, p.plan_params(false, 300_000)).expect("plans");
-                let nodes =
-                    super::super::grouped::pushed_nodes(&cq.raw_plan, &cq.raw_plan.params, true);
+                assert!(cq.raw_plan.selectors.len() < 2 && cq.raw_plan != raw_plan);
+                let nodes = super::super::grouped::pushed_nodes(&raw_plan, &raw_plan.params, true);
                 let [node] = nodes.as_slice() else {
                     panic!("{q}: one node");
                 };
                 let ids: Vec<SelectorId> = node.selector_ids().collect();
-                let records = ids.iter().map(|id| {
+                let record = |id: &SelectorId| {
                     let labels = LabelSet::from_normalized([("job".to_string(), "x".to_string())]);
                     let fp = Fingerprint::from_raw(9_060_001 + *id as u128);
                     let naming = if looked_up(*id) {
@@ -15138,34 +15135,38 @@ pub(crate) mod statement_tests {
                         whole: true,
                     };
                     (*id, read)
-                });
-                let (mut x, mut pending) = (PlanExplain::new("metrics"), Vec::new());
-                let mut back = Vec::new();
-                e.stage_raw_again(
-                    &cq,
-                    node,
-                    records.collect(),
-                    Some(&mut x),
-                    &mut pending,
-                    &mut |id, _| back.push(id),
-                )
-                .expect("staged");
-                assert_eq!((back, pending.len()), (ids.clone(), 0), "{q} {org:?}");
-                let stages: Vec<&str> = x.stages.iter().map(|s| s.name).collect();
-                assert_eq!(stages, want, "{q} {org:?}: {:?}", x.stages);
-                assert!(x.stages[0].sql.starts_with("declined: StatementTooLarge"));
-                for (s, id) in x.stages[1..].iter().zip(&ids) {
-                    assert_eq!(s.note, None, "{q} {org:?}");
-                    for part in [
-                        format!("org_id = '{}'", org.unwrap_or("")),
-                        "unix_milli > 90 AND unix_milli <= 190".to_string(),
-                        if looked_up(*id) {
-                            LOOKUP.to_string()
-                        } else {
-                            format!("'{}'", 9_060_001 + id)
-                        },
-                    ] {
-                        assert!(s.sql.contains(&part), "{q} {org:?}: {part}: {}", s.sql);
+                };
+                let reversed = ids.iter().rev().map(record).collect();
+                for records in [ids.iter().map(record).collect(), reversed] {
+                    let (mut x, mut pending) = (PlanExplain::new("metrics"), Vec::new());
+                    let mut back = Vec::new();
+                    e.stage_raw_again(
+                        &cq,
+                        &raw_plan,
+                        node,
+                        records,
+                        Some(&mut x),
+                        &mut pending,
+                        &mut |id, _| back.push(id),
+                    )
+                    .expect("staged");
+                    assert_eq!((back, pending.len()), (ids.clone(), 0), "{q} {org:?}");
+                    let stages: Vec<&str> = x.stages.iter().map(|s| s.name).collect();
+                    assert_eq!(stages, want, "{q} {org:?}: {:?}", x.stages);
+                    assert!(x.stages[0].sql.starts_with("declined: StatementTooLarge"));
+                    for (s, id) in x.stages[1..].iter().zip(&ids) {
+                        assert_eq!(s.note, None, "{q} {org:?}");
+                        for part in [
+                            format!("org_id = '{}'", org.unwrap_or("")),
+                            "unix_milli > 90 AND unix_milli <= 190".to_string(),
+                            if looked_up(*id) {
+                                LOOKUP.to_string()
+                            } else {
+                                format!("'{}'", 9_060_001 + id)
+                            },
+                        ] {
+                            assert!(s.sql.contains(&part), "{q} {org:?}: {part}: {}", s.sql);
+                        }
                     }
                 }
             }

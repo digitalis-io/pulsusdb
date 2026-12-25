@@ -236,10 +236,16 @@ impl<'n> NodePlan<'n> {
         Self::at(node, NodeForm::Sided { form, sides })
     }
 
-    /// Its sides lhs first.
-    pub(super) fn join(node: &PushShape, shape: &'n JoinShape, sides: [PushSide; 2]) -> Self {
+    /// Its sides in `JoinShape::sides`' order, the one place a side is put
+    /// in its operand's position: `side` gives the side of the selector it
+    /// is asked for, staged first or again (P9).
+    pub(super) fn join(
+        node: &PushShape,
+        shape: &'n JoinShape,
+        mut side: impl FnMut(SelectorId) -> PushSide,
+    ) -> Self {
         let form = SidedForm::Join(shape);
-        let sides = Sides::Two(sides);
+        let sides = Sides::Two(shape.sides().map(|s| side(s.selector)));
         Self::at(node, NodeForm::Sided { form, sides })
     }
 
