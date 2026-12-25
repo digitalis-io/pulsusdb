@@ -8313,6 +8313,274 @@ mod split_lookup {
                     assert!(failures.is_empty(), "T9b4-2:\n{}", failures.join("\n"));
                 }
             }
+
+            /// Issue #989 step 9b-5: the staged nodes, held by the compiled
+            /// query, in the order they are staged.
+            mod s9b5 {
+                use super::*;
+
+                /// A join written before a range and an instant, each staged
+                /// after it is: the plan's order and the staging order differ.
+                /// Beside them `h`, whose histogram turns a request read at a
+                /// level raw, so all three are staged, checked and sent again.
+                const Q: &str = "sum(rate(m[12m]) / on(job) rate(n[12m])) \
+                     or sum(rate(n[24m])) or max by (i) (m) or max_over_time(h[12m])";
+
+                /// The node a statement is, `h`'s own read left out.
+                fn node(sql: &str) -> Option<&'static str> {
+                    [
+                        ("any_many", "join"),
+                        (" AS lookback", "instant"),
+                        (" AS grid_start", "range"),
+                    ]
+                    .into_iter()
+                    .find(|(needle, _)| sql.contains(needle))
+                    .map(|(_, name)| name)
+                }
+
+                /// [`Q`]'s replies: at a level every node is kept and `h`
+                /// holds a histogram; each raw node as given, else its rows.
+                fn asked(levels: bool, raw: [Option<i32>; 3]) -> Case {
+                    let or = |code: Option<i32>, rows| code.map_or(rows, Reply::Code);
+                    let [range, instant, join] = raw;
+                    Case {
+                        levels,
+                        ..case(
+                            "a join written first",
+                            Q,
+                            vec![
+                                (" AS row_shard", level_run()),
+                                (ROUTED, rr_hist_reply(1)),
+                                (LEVEL, kept_row()),
+                                ("any_many", or(join, kept_row())),
+                                (" AS lookback", or(instant, raw_run())),
+                                (" AS range_ms", or(range, kept_row())),
+                                (PAIRED, Reply::Empty(paired_header())),
+                            ],
+                        )
+                    }
+                }
+
+                async fn asked_of(c: &Case) -> (StubServer, StubServer, MetricsEngine) {
+                    let (a, b) = (stub(c), StubServer::start(Mode::Code(60)));
+                    let e = engine_for(&a, &b, c, None).await;
+                    (a, b, e)
+                }
+
+                /// The breach that ends the request when each raw statement
+                /// holding all of `needles` names another tenant, and how many
+                /// statements were sent before it.
+                async fn breach(
+                    levels: bool,
+                    org: Option<&'static str>,
+                    needles: &[&str],
+                ) -> (String, usize) {
+                    let c = asked(levels, [None; 3]);
+                    let (a, _b, e) = asked_of(&c).await;
+                    let expr = pulsus_promql::parse(Q).expect("parses");
+                    let from = a.recorded().len();
+                    // Raw statements alone read the samples by this line.
+                    let mut held = vec!["FROM metric_samples\n", " AS grid_start"];
+                    held.extend(needles);
+                    let own = format!("org_id = '{}'", org.unwrap_or(""));
+                    super::super::super::super::super::render::alteration::set(
+                        &held,
+                        &own,
+                        "org_id = 't9'",
+                    );
+                    let got = e.query(&tenant(org), &expr, &grid()).await.map(|_| ());
+                    super::super::super::super::super::render::alteration::clear();
+                    assert!(tenancy_breach(&got), "{needles:?}: {got:?}");
+                    (format!("{got:?}"), a.recorded().len() - from)
+                }
+
+                /// Each surface the staging order decides, read raw or,
+                /// `levels`, at a level and then again raw. The stages show
+                /// each round. What is left open and the dispatch are the
+                /// first round's; the refusals and the errors the last's.
+                async fn orders(levels: bool, org: Option<&'static str>) -> Vec<String> {
+                    let expr = pulsus_promql::parse(Q).expect("parses");
+                    let t = tenant(org);
+                    let mut out = Vec::new();
+
+                    let (_a, _b, e) = asked_of(&asked(levels, [None; 3])).await;
+                    let (_, _, x) = e
+                        .query_explained(&t, &expr, &grid())
+                        .await
+                        .expect("explained");
+                    let stages: Vec<String> = x
+                        .stages
+                        .iter()
+                        .filter(|s| ["pushed_aggregate", "grouped_fetch"].contains(&s.name))
+                        .map(|s| {
+                            let again = s.note.as_deref().is_some_and(|n| n.contains("again raw"));
+                            let again = if again { " again" } else { "" };
+                            format!("{}{again}", node(&s.sql).expect("a node"))
+                        })
+                        .collect();
+                    out.push(format!("stages {}", stages.join(", ")));
+                    let open: Vec<&str> = x
+                        .undetermined
+                        .iter()
+                        .filter_map(|u| u.split(':').next())
+                        .filter(|u| u.starts_with("node"))
+                        .collect();
+                    out.push(format!("open {}", open.join(", ")));
+
+                    // The statements in the order they are dispatched, which
+                    // an engine that withholds them keeps.
+                    let (_a, _b, e) = asked_of(&asked(levels, [None; 3])).await;
+                    let e = e.explain_only();
+                    let _ = e.query(&t, &expr, &grid()).await;
+                    let sent = e.take_explain_only().statements;
+                    let sent: Vec<&str> = sent.iter().filter_map(|w| node(&w.sql)).collect();
+                    out.push(format!("dispatched {}", sent.join(", ")));
+
+                    // The first of the breaching nodes is the one refused,
+                    // and nothing of its round is sent.
+                    let mut alone = Vec::new();
+                    for (name, needle) in [
+                        ("range", " AS range_ms"),
+                        ("instant", " AS lookback"),
+                        ("join", "any_many"),
+                    ] {
+                        alone.push((name, breach(levels, org, &[needle]).await));
+                    }
+                    for (what, needles) in [
+                        ("all three", &[][..]),
+                        // `m`'s series: the range reads `n` alone.
+                        ("instant and join", &["'9060001'"]),
+                    ] {
+                        let got = breach(levels, org, needles).await;
+                        let first: Vec<&str> = alone
+                            .iter()
+                            .filter(|(_, b)| *b == got)
+                            .map(|(name, _)| *name)
+                            .collect();
+                        out.push(format!(
+                            "refused of {what}: {}, {} sent",
+                            first.join(" or "),
+                            got.1
+                        ));
+                    }
+
+                    // The first of the failing nodes is the error returned.
+                    for raw in [
+                        [Some(47), Some(62), Some(43)],
+                        [None, Some(62), Some(43)],
+                        [None, None, Some(43)],
+                    ] {
+                        let (_a, _b, e) = asked_of(&asked(levels, raw)).await;
+                        let got = e.query(&t, &expr, &grid()).await.map(|_| ());
+                        let code = match &got {
+                            Err(crate::ReadError::Clickhouse(
+                                pulsus_clickhouse::ChError::Server { code, .. },
+                            )) => *code,
+                            _ => panic!("{raw:?}: {got:?}"),
+                        };
+                        out.push(format!("failed {raw:?}: {code}"));
+                    }
+                    out
+                }
+
+                /// **T9b5-1**: in the order staged, whatever the plan's: the
+                /// explain stages, the entries of what is left open, the
+                /// check before sending, the dispatch, and which error is
+                /// returned; read raw, and at a level and then again raw
+                /// ([`orders`] says which round shows what); both tenants.
+                #[tokio::test]
+                async fn t9b5_1_the_staged_nodes_keep_their_order() {
+                    let rest = |open: &str, sent: usize| {
+                        [
+                            format!("open {open}"),
+                            "dispatched range, instant, join".to_string(),
+                            format!("refused of all three: range, {sent} sent"),
+                            format!("refused of instant and join: instant, {sent} sent"),
+                            "failed [Some(47), Some(62), Some(43)]: 47".to_string(),
+                            "failed [None, Some(62), Some(43)]: 62".to_string(),
+                            "failed [None, None, Some(43)]: 43".to_string(),
+                        ]
+                    };
+                    // A raw listed instant leaves nothing open.
+                    for (levels, stages, open, sent) in [
+                        (false, "stages range, instant, join", "node 44, node 0", 0),
+                        (
+                            true,
+                            "stages range, instant, join, range again, instant again, join again",
+                            "node 44, node 65, node 0",
+                            4,
+                        ),
+                    ] {
+                        let mut want = vec![stages.to_string()];
+                        want.extend(rest(open, sent));
+                        for org in [None, Some("t2")] {
+                            assert_eq!(orders(levels, org).await, want, "{levels} {org:?}");
+                        }
+                    }
+                }
+
+                /// **T9b5-2**: requests of many nodes read at a level, over 20
+                /// series, hold no more than recorded ([`held`]), to the
+                /// byte: kept; kept and then pushed again raw; and on steps
+                /// that are not bucket ends.
+                #[test]
+                fn t9b5_2_many_level_nodes_hold_no_more() {
+                    let range = |k: usize| format!("sum(rate(m[12m])) * {}", k + 1);
+                    let join =
+                        |k: usize| format!("sum(rate(m[12m]) / on(job) rate(n[12m])) * {}", k + 1);
+                    let any = |k: usize| {
+                        if k.is_multiple_of(2) {
+                            range(k)
+                        } else {
+                            join(k)
+                        }
+                    };
+                    let read = |k: usize| format!("max_over_time(m[12m]) * {}", k + 1);
+                    let of = |n: usize, f: &dyn Fn(usize) -> String| {
+                        (0..n).map(f).collect::<Vec<_>>().join(" or ")
+                    };
+                    let raw = " or max_over_time(h[12m])";
+                    let mut failures = Vec::new();
+                    for (name, q, past, statements, peak) in [
+                        ("one range", range(0), 0, 1, 41544),
+                        ("one range, filled", range(0), 80_000, 1, 42193),
+                        ("forty ranges", of(40, &range), 0, 40, 1416288),
+                        ("forty ranges, filled", of(40, &range), 80_000, 40, 1453480),
+                        ("twelve joins", of(12, &join), 0, 12, 590956),
+                        ("no node, filled", of(12, &read), 80_000, 12, 414903),
+                        ("twelve again raw", of(12, &any) + raw, 0, 25, 538202),
+                        ("thirty-two again raw", of(32, &any) + raw, 0, 65, 1535709),
+                    ] {
+                        let c = Case {
+                            n: 20,
+                            ..case(
+                                name,
+                                Box::leak(q.into_boxed_str()),
+                                vec![
+                                    ("max, sum, count, inc, flags, h, labels, shard FROM (", {
+                                        if name.ends_with("again raw") {
+                                            rr_hist_reply(1)
+                                        } else {
+                                            level_rows(0..20)
+                                        }
+                                    }),
+                                    (" AS grid_start", kept_row()),
+                                ],
+                            )
+                        };
+                        let p = grid_past(past);
+                        let got = held(&c, &p);
+                        println!("T9b5-2 {name}: {} {}", got.statements, got.peak);
+                        if got.statements != statements || got.peak > peak {
+                            failures.push(format!(
+                                "{name}: {} statements, {} bytes, want {statements}, {peak}",
+                                got.statements, got.peak
+                            ));
+                        }
+                    }
+                    assert!(failures.is_empty(), "T9b5-2:\n{}", failures.join("\n"));
+                }
+            }
         }
     }
 

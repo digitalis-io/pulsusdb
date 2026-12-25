@@ -14578,6 +14578,64 @@ mod verdict_tests {
         assert!(failures.is_empty(), "U9b4-1:\n{}", failures.join("\n"));
     }
 
+    /// **U9b5-1** (issue #989 step 9b-5): the compiled query holds the
+    /// staged nodes, the only `StagedNodes` made: set once a round, when
+    /// the round is staged, taken in one place, when it is sent, and read
+    /// between by the explain entries, the phase checks and the merge rule,
+    /// which are given no other list; and one plan is read, the compiled
+    /// query's, named once in each function that reads it.
+    #[test]
+    fn u9b5_1_the_compiled_query_holds_the_staged_nodes() {
+        let text = include_str!("exec.rs");
+        let product = &text[..text.find("\nmod tests {").expect("the tests")];
+        let compiled = include_str!("compiled.rs");
+        let compiled = &compiled[..compiled.find("mod tests {").expect("the tests")];
+        let rounds = &["read_selectors", "continue_reads"][..];
+        let mut failures = Vec::new();
+        for (hay, needle, want) in [
+            // Set, open, sent; set, sent; checked; the merge rule.
+            (
+                product,
+                "cq.nodes",
+                &[
+                    "read_selectors",
+                    "read_selectors",
+                    "read_selectors",
+                    "continue_reads",
+                    "continue_reads",
+                    "check_phase",
+                    "merged_listed_read",
+                ][..],
+            ),
+            (product, "let mut staged: Vec<StagedNode> = ", rounds),
+            (product, "cq.nodes.hold(staged);", rounds),
+            (product, ".run_pushes(&mut cq.nodes, ", rounds),
+            (product, "nodes.take()", &["run_pushes"]),
+            (product, "for node in cq.nodes.iter()", &["read_selectors"]),
+            (product, "cq.nodes.iter().filter_map(", &["check_phase"]),
+            (product, "!cq.nodes.is_empty()", &["merged_listed_read"]),
+            // No other list of them is made, or handed to a reader.
+            (product, "StagedNodes::", &[]),
+            (compiled, "StagedNodes::none(),", &["compile"]),
+            (product, "[StagedNode]", &[]),
+            // One plan: the compiled query's, on the read grid while a
+            // filled request is read.
+            (product, "compiled.plan.clone()", &[]),
+            (product, "compiled.plan.params", &["read_filled"; 2]),
+            (product, "&cq.plan", rounds),
+        ] {
+            let got = homes(hay, needle);
+            if got != want {
+                failures.push(format!("`{needle}`: {got:?}, want {want:?}"));
+            }
+        }
+        let field = "    pub(super) nodes: super::shape::StagedNodes,";
+        if compiled.matches(field).count() != 1 {
+            failures.push(format!("`{}`: not once", field.trim()));
+        }
+        assert!(failures.is_empty(), "U9b5-1:\n{}", failures.join("\n"));
+    }
+
     /// **U9b2-1** (issue #989 step 9b-2): each decision of a fallback is made
     /// in one place: its text occurs that often in the product, each time in
     /// one of the functions named.
