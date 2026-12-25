@@ -14643,6 +14643,70 @@ mod verdict_tests {
         assert!(failures.is_empty(), "U9b5-1:\n{}", failures.join("\n"));
     }
 
+    /// **U9b6-1** (issue #989 step 9b-6): what a statement's rows may decide
+    /// is held by the statement. It is recorded in two places, by the stager
+    /// for a node, whose set stands alone only when it has no statement, and
+    /// by a routed read's one constructor; the explain-only entries, the
+    /// dispatch and a routed read's re-read take it from there; no carrier
+    /// holds a set beside its statement.
+    #[test]
+    fn u9b6_1_the_continuations_are_on_the_statement() {
+        let text = include_str!("exec.rs");
+        let product = &text[..text.find("\nmod tests {").expect("the tests")];
+        let shape = include_str!("shape.rs");
+        let shape = &shape[..shape.find("\nmod tests {").expect("the tests")];
+        let render = include_str!("render/mod.rs");
+        let render = &render[..render.find("\nmod tests {").expect("the tests")];
+        let mut failures = Vec::new();
+        for (hay, needle, want) in [
+            // Recorded.
+            (product, ".deciding(", &["of"][..]),
+            (product, "sql.deciding(Then::ROUTED)", &["of"]),
+            (product, "NodeStatement::of(sql, then)", &["stage_form"]),
+            (shape, ".deciding(", &["of"]),
+            (shape, "=> NodeStatement::NoSeries(then)", &["of"]),
+            (render, ".deciding(", &["deciding"]),
+            // Read: a selector's entry; a node's entry, a routed read's
+            // re-read, and what goes with a node's rows.
+            // Whether a set leaves anything open: one test, for both.
+            (product, "s.then().decides()", &["read_selectors"]),
+            (product, "= Then::NONE", &[]),
+            (render, "then.decides()", &["continuation_entry"]),
+            (render, "= Then::NONE", &["decides"]),
+            (product, "sql.then()", &["read_selectors", "fetch_rollup"]),
+            (product, "sql.into_parts()", &["run_push"]),
+            (shape, "sql.then()", &["into_parts"]),
+            (product, "fetch_plan.then()", &[]),
+            (product, "node.then", &[]),
+            (product, "plan.then", &[]),
+        ] {
+            let got = homes(hay, needle);
+            if got != want {
+                failures.push(format!("`{needle}`: {got:?}, want {want:?}"));
+            }
+        }
+        for (hay, head, sets) in [
+            (product, "\nstruct RollupFetch {", 0),
+            (shape, "\npub(super) struct StagedNode {", 0),
+            (shape, "\npub(super) enum StagedKind {", 0),
+            (shape, "\npub(super) struct LevelPart {", 0),
+            (shape, "\npub(super) enum NodeStatement {", 1),
+        ] {
+            let got = hay.find(head).map(|at| {
+                let item = &hay[at..];
+                item[..item.find("\n}").expect("its end")]
+                    .lines()
+                    .filter(|l| !l.trim_start().starts_with("//"))
+                    .filter(|l| l.contains("Then"))
+                    .count()
+            });
+            if got != Some(sets) {
+                failures.push(format!("`{}`: {got:?} sets, want {sets}", head.trim()));
+            }
+        }
+        assert!(failures.is_empty(), "U9b6-1:\n{}", failures.join("\n"));
+    }
+
     /// **U9b2-1** (issue #989 step 9b-2): each decision of a fallback is made
     /// in one place: its text occurs that often in the product, each time in
     /// one of the functions named.
