@@ -4887,7 +4887,7 @@ mod split_lookup {
 
     /// **T9a-4** (issue #989 step 9a): T4-3 (b)'s raw join node, its own
     /// statement given another tenant, is refused with the read phase:
-    /// nothing is sent (`Phase::Read` checks every pending push's
+    /// nothing is sent (`Phase::Read` checks every staged node's
     /// statements).
     #[tokio::test]
     async fn t9a_4_a_pushed_statement_breach_sends_nothing() {
@@ -8543,11 +8543,11 @@ mod split_lookup {
                     let mut failures = Vec::new();
                     for (name, q, past, statements, peak) in [
                         ("one range", range(0), 0, 1, 41544),
-                        ("one range, filled", range(0), 80_000, 1, 42193),
+                        ("one range, filled", range(0), 80_000, 1, 41544),
                         ("forty ranges", of(40, &range), 0, 40, 1416288),
-                        ("forty ranges, filled", of(40, &range), 80_000, 40, 1453480),
+                        ("forty ranges, filled", of(40, &range), 80_000, 40, 1416288),
                         ("twelve joins", of(12, &join), 0, 12, 590956),
-                        ("no node, filled", of(12, &read), 80_000, 12, 414903),
+                        ("no node, filled", of(12, &read), 80_000, 12, 405675),
                         ("twelve again raw", of(12, &any) + raw, 0, 25, 538202),
                         ("thirty-two again raw", of(32, &any) + raw, 0, 65, 1535709),
                     ] {

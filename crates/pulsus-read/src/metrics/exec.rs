@@ -63,7 +63,7 @@ use super::series::{
 };
 use super::shape::{
     Candidates, Choice, LevelPart, NodeForm, NodePlan, PushedKind, Shape, SidedForm, Sides,
-    StagedKind, StagedNode,
+    StagedKind, StagedNode, StagedNodes,
 };
 use crate::compile::fold::Pred;
 use crate::logql::error::{ReadError, TooBroadReason};
@@ -1327,7 +1327,6 @@ impl MetricsEngine {
         }
         let mut compiled = self.compile(grid, tenant, planned?);
         let budget = SampleBudget::new(self.limits().max_samples());
-        let plan_facts = facts.as_ref().map(|_| compiled.facts());
         let route = &compiled.route;
         // Issue #914: the routing decision, from the planned reads.
         if let Some(e) = explain.as_mut() {
@@ -1340,7 +1339,6 @@ impl MetricsEngine {
             ));
         }
         let rollup_before = explain.as_ref().is_some_and(|e| e.rollup);
-        let (reads, route_res) = (route.reads, route.route_res);
         let filled = match &route.lattice {
             None => false,
             Some((_, l)) => {
@@ -1361,9 +1359,13 @@ impl MetricsEngine {
             self.read_filled(&mut compiled, &budget, explain.as_deref_mut())
                 .await?
         } else {
-            self.read_selectors(&compiled, &compiled.plan, &budget, explain.as_deref_mut())
+            self.read_selectors(&mut compiled, &budget, explain.as_deref_mut())
                 .await?
         };
+        // Read here, not before: held beside the compiled query, they would
+        // make the request's future larger (step 9b-5).
+        let plan_facts = facts.as_ref().map(|_| compiled.facts());
+        let (reads, route_res) = (compiled.route.reads, compiled.route.route_res);
         let p = compiled.grid;
         // D9: a statement counted a native-histogram sample of a routed
         // selector: every read returned, or was read again for, the raw
@@ -1460,12 +1462,11 @@ impl MetricsEngine {
         budget: &SampleBudget,
         explain: Option<&mut PlanExplain>,
     ) -> Result<Read, ReadError> {
+        // The one plan, on the read grid while it is read.
+        let asked = std::mem::replace(&mut compiled.plan.params, compiled.route.read_params);
+        let data = self.read_selectors(compiled, budget, explain).await?;
+        compiled.plan.params = asked;
         let route = &compiled.route;
-        let mut first = compiled.plan.clone();
-        first.params = route.read_params;
-        let data = self
-            .read_selectors(compiled, &first, budget, explain)
-            .await?;
         let (width_ms, until_ms) = (route.read_grid.step_ms, route.read_grid.end_ms);
         for s in compiled.plan.selectors.iter_mut() {
             s.fill = Some(pulsus_promql::SelectorFill {
@@ -1478,18 +1479,17 @@ impl MetricsEngine {
     }
 
     /// Every selector's statements, run, and the pushed nodes' answers: the
-    /// reads of `plan` on stage R's read grid (`plan.params` is its), each
+    /// reads of `cq.plan` on stage R's read grid (its `params`), each
     /// selector by its arm. With `push` false no node is pushed and no push
     /// stage is written.
     #[allow(clippy::too_many_arguments)]
     async fn read_selectors(
         &self,
-        cq: &CompiledQuery<'_>,
-        plan: &pulsus_promql::QueryPlan,
+        cq: &mut CompiledQuery<'_>,
         budget: &SampleBudget,
         mut explain: Option<&mut PlanExplain>,
     ) -> Result<Read, ReadError> {
-        let (route, raw_plan, now_ms) = (&cq.route, &cq.raw_plan, cq.now_ms);
+        let (plan, route, raw_plan, now_ms) = (&cq.plan, &cq.route, &cq.raw_plan, cq.now_ms);
         let plan_params = plan.params;
         let q = &route.read_grid;
         let read_until = route.read_until;
@@ -1599,9 +1599,9 @@ impl MetricsEngine {
         // The declined nodes' stages, in verdict order; only the accepted
         // nodes are held through the loop.
         candidates.push_declined(explain.as_deref_mut());
-        // The pushes a resolution has confirmed: the decision and the
-        // statements it renders. A selector is owned by at most one node.
-        let mut pending: Vec<StagedNode> = Vec::new();
+        // The nodes a resolution has confirmed, in the order they are
+        // staged: the joins last. A selector is owned by at most one node.
+        let mut staged: Vec<StagedNode> = Vec::new();
         // Part 4: each shape-C node's recorded sides.
         let mut join_sides: Vec<PushSide> = Vec::new();
         for (selector_id, sel) in plan.selectors.iter().enumerate() {
@@ -1878,7 +1878,7 @@ impl MetricsEngine {
                         scope,
                         explain.as_deref_mut(),
                         &mut reads,
-                        &mut pending,
+                        &mut staged,
                         &mut fetch_plans,
                     )?;
                 }
@@ -1908,10 +1908,13 @@ impl MetricsEngine {
                 scope,
                 explain.as_deref_mut(),
                 &mut reads,
-                &mut pending,
+                &mut staged,
                 &mut fetch_plans,
             )?;
         }
+
+        // Issue #989 step 9b-5: from here the compiled query holds them.
+        cq.nodes.hold(staged);
 
         // Issue #548: the chain model, built once, only under the
         // explain header, and rendered as one additive key. It is
@@ -1954,7 +1957,7 @@ impl MetricsEngine {
                 }
             }
             // P4a2, step 9a: a node with no statement leaves nothing open.
-            for node in pending.iter().filter(|n| n.statement().is_some()) {
+            for node in cq.nodes.iter().filter(|n| n.statement().is_some()) {
                 if let Some(entry) = render::continuation_entry(node.self_pos, node.then) {
                     e.undetermined.push(entry);
                 }
@@ -1967,18 +1970,16 @@ impl MetricsEngine {
             &self.config.samples_table,
             &self.config.hist_samples_table,
             &fetch_plans,
-            !pending.is_empty(),
             self.limits().text_cap(),
         );
         // Issue #989 step 6.4a: the read phase, checked before any of it
-        // is sent: every fetch plan's statements, every pending push's own,
+        // is sent: every fetch plan's statements, every staged node's own,
         // and the merged read. A pushed node's fallbacks are written, and
         // checked, in the round that sends them (step 9b-2).
         self.check_phase(
             cq,
             Phase::Read {
                 plans: &fetch_plans,
-                pending: &pending,
                 together: together.as_ref().map(|(_, stmt)| stmt),
             },
         )?;
@@ -1995,10 +1996,10 @@ impl MetricsEngine {
                 });
         let (fetched, pushed) = join(
             join_all(fetches),
-            self.run_pushes(pending, candidates.nodes(), budget),
+            self.run_pushes(&mut cq.nodes, candidates.nodes(), budget),
         )
         .await;
-        self.continue_reads(cq, plan, budget, scope, explain, fetched, pushed, piece_at)
+        self.continue_reads(cq, budget, scope, explain, fetched, pushed, piece_at)
             .await
     }
 
@@ -2011,8 +2012,7 @@ impl MetricsEngine {
     #[allow(clippy::too_many_arguments)]
     async fn continue_reads(
         &self,
-        cq: &CompiledQuery<'_>,
-        plan: &pulsus_promql::QueryPlan,
+        cq: &mut CompiledQuery<'_>,
         budget: &SampleBudget,
         scope: &HistScope,
         mut explain: Option<&mut PlanExplain>,
@@ -2020,6 +2020,7 @@ impl MetricsEngine {
         pushed: Vec<Result<PushResult<'_>, ReadError>>,
         piece_at: Vec<Option<usize>>,
     ) -> Result<Read, ReadError> {
+        let plan = &cq.plan;
         // P4a2: the listed reads the first statements showed are needed,
         // sent after the join; boxed, so a request with none holds nothing
         // more. Borrowed only inside this block, so the list is not held
@@ -2361,7 +2362,7 @@ impl MetricsEngine {
             } else {
                 super::grouped::pushed_nodes(raw_plan, &raw_plan.params, self.push)
             };
-            let mut raw_pending: Vec<StagedNode> = Vec::new();
+            let mut staged: Vec<StagedNode> = Vec::new();
             let mut raw_back: Vec<(SelectorId, SelectorFetchPlan)> = Vec::new();
             {
                 for (pos, records) in kept_again {
@@ -2377,11 +2378,12 @@ impl MetricsEngine {
                         node,
                         records,
                         explain.as_deref_mut(),
-                        &mut raw_pending,
+                        &mut staged,
                         &mut |id, read| raw_back.push((id, read)),
                     )?;
                 }
             }
+            cq.nodes.hold(staged);
             // Issue #989 step 6.4a: the raw re-read phase, checked before
             // any re-read is sent. Each statement is built, checked and
             // dropped in turn, so no second list is held; each is built
@@ -2396,15 +2398,15 @@ impl MetricsEngine {
             self.check_phase(
                 cq,
                 Phase::RawPush {
-                    pending: &raw_pending,
                     fallbacks: &raw_back,
                 },
             )?;
+            let pushes = self.run_pushes(&mut cq.nodes, raw_nodes.iter(), budget);
+            let cq = &*cq;
             let selectors: Vec<SelectorId> = again.iter().map(|(selector, _)| *selector).collect();
             let rereads = join_all(again.into_iter().map(|(selector, a)| {
                 self.fetch_raw_again(cq, &plan.selectors[selector], a, budget)
             }));
-            let pushes = self.run_pushes(raw_pending, raw_nodes.iter(), budget);
             let backs = self.send_fallbacks(raw_plan, &mut raw_back, budget, scope);
             let ((read, repushed), back_read) = join(join(rereads, pushes), backs).await;
             // P4a2: a raw shape B push whose rows show one member a group
@@ -2490,16 +2492,14 @@ impl MetricsEngine {
     /// it is sent.
     fn check_phase(&self, cq: &CompiledQuery<'_>, phase: Phase<'_>) -> Result<(), ReadError> {
         use super::render::check;
+        // The staged nodes' own statements, of either round.
+        let nodes = cq.nodes.iter().filter_map(StagedNode::statement);
         match phase {
-            Phase::Read {
-                plans,
-                pending,
-                together,
-            } => check::phase(
+            Phase::Read { plans, together } => check::phase(
                 plans
                     .iter()
                     .flat_map(SelectorFetchPlan::statements)
-                    .chain(pending.iter().filter_map(StagedNode::statement))
+                    .chain(nodes)
                     .chain(together),
                 cq,
             ),
@@ -2514,8 +2514,8 @@ impl MetricsEngine {
                     .chain(verdicts.iter().map(|a| &a.stmt)),
                 cq,
             ),
-            Phase::RawPush { pending, fallbacks } => check::phase(
-                pending.iter().filter_map(StagedNode::statement).chain(
+            Phase::RawPush { fallbacks } => check::phase(
+                nodes.chain(
                     fallbacks
                         .iter()
                         .flat_map(|(_, fallback)| fallback.statements()),
@@ -2840,7 +2840,7 @@ impl MetricsEngine {
         scope: &HistScope,
         explain: Option<&mut PlanExplain>,
         reads: &mut compile::SelectorReads,
-        pending: &mut Vec<StagedNode>,
+        staged: &mut Vec<StagedNode>,
         fetch_plans: &mut [SelectorFetchPlan],
     ) -> Result<(), ReadError> {
         self.stage_node(
@@ -2851,14 +2851,14 @@ impl MetricsEngine {
             false,
             explain,
             reads,
-            pending,
+            staged,
             &mut |id, read| fetch_plans[id] = read,
         )
     }
 
     /// Issue #989 step 9b-3: the one stager of a pushed node, whatever its
     /// form, for stage P and for P9's raw push: its statement fitted, its
-    /// explain entries, and the pending push. The reads its selectors take
+    /// explain entries, and the staged record. The reads its selectors take
     /// instead when it is declined, given to `own`; none when it is staged. A
     /// [`NodeForm`] is told apart here and nowhere after.
     #[allow(clippy::too_many_arguments)]
@@ -2871,7 +2871,7 @@ impl MetricsEngine {
         restaged: bool,
         explain: Option<&mut PlanExplain>,
         reads: &mut compile::SelectorReads,
-        pending: &mut Vec<StagedNode>,
+        staged: &mut Vec<StagedNode>,
         own: &mut TakeRead<'_>,
     ) -> Result<(), ReadError> {
         let NodePlan { self_pos, form } = node;
@@ -2895,14 +2895,14 @@ impl MetricsEngine {
                     window,
                     own: read,
                 };
-                self.stage_form(at, form, explain, reads, pending, own)
+                self.stage_form(at, form, explain, reads, staged, own)
             }
             NodeForm::LevelInstant { push, read } => self.stage_form(
                 at,
                 LevelInstant::new(at, push, read),
                 explain,
                 reads,
-                pending,
+                staged,
                 own,
             ),
             NodeForm::MemInstant {
@@ -2911,7 +2911,7 @@ impl MetricsEngine {
                 window,
             } => {
                 let form = MemInstant::new(at, shape, members, window);
-                self.stage_form(at, form, explain, reads, pending, own)
+                self.stage_form(at, form, explain, reads, staged, own)
             }
             NodeForm::MemRange {
                 shape,
@@ -2924,24 +2924,19 @@ impl MetricsEngine {
                     members,
                     window,
                 };
-                self.stage_form(at, form, explain, reads, pending, own)
+                self.stage_form(at, form, explain, reads, staged, own)
             }
             NodeForm::RawRange { shape, side } => self.stage_form(
                 at,
                 RawRange { at, shape, side },
                 explain,
                 reads,
-                pending,
+                staged,
                 own,
             ),
-            NodeForm::Sided { form, sides } => self.stage_form(
-                at,
-                Sided::new(at, form, sides),
-                explain,
-                reads,
-                pending,
-                own,
-            ),
+            NodeForm::Sided { form, sides } => {
+                self.stage_form(at, Sided::new(at, form, sides), explain, reads, staged, own)
+            }
         }
     }
 
@@ -2953,7 +2948,7 @@ impl MetricsEngine {
         mut form: F,
         mut explain: Option<&mut PlanExplain>,
         reads: &mut compile::SelectorReads,
-        pending: &mut Vec<StagedNode>,
+        staged: &mut Vec<StagedNode>,
         own: &mut TakeRead<'_>,
     ) -> Result<(), ReadError> {
         let sent = match self.fit_node(&mut form, explain.as_deref_mut()) {
@@ -2974,7 +2969,7 @@ impl MetricsEngine {
             stmt
         });
         let (then, kind) = form.staged(stage);
-        pending.push(StagedNode {
+        staged.push(StagedNode {
             self_pos: at.self_pos,
             sql,
             then,
@@ -3224,14 +3219,14 @@ impl MetricsEngine {
         node: &super::grouped::PushShape,
         records: Vec<(SelectorId, KeptRead)>,
         mut explain: Option<&mut PlanExplain>,
-        pending: &mut Vec<StagedNode>,
+        staged: &mut Vec<StagedNode>,
         own: &mut TakeRead<'_>,
     ) -> Result<(), ReadError> {
         let raw = self.raw_again(cq, raw_plan, node, records)?;
         // The push's explain stage is the last one its stager writes, when
         // it stages a statement (`p9_note`).
         let before = explain.as_ref().map_or(0, |e| e.stages.len());
-        let pushes = pending.len();
+        let nodes = staged.len();
         self.stage_node(
             cq,
             raw_plan,
@@ -3240,13 +3235,13 @@ impl MetricsEngine {
             true,
             explain.as_deref_mut(),
             &mut compile::SelectorReads::empty(),
-            pending,
+            staged,
             own,
         )?;
         // The push's own stage is the last one written when a push was
         // staged: a declined join writes no push, and a push writes no
         // stage after its own.
-        p9_note(explain, before, pending.len() > pushes);
+        p9_note(explain, before, staged.len() > nodes);
         Ok(())
     }
 
@@ -4202,16 +4197,18 @@ impl MetricsEngine {
 
     /// Issue #989 step 9b-4: the one dispatch of staged nodes, stage P's and
     /// P9's raw ones, together and in their order, each with the explicit
-    /// match of its candidate, found by its place among `nodes`, the
-    /// candidates it was staged from.
-    fn run_pushes<'c>(
-        &self,
-        staged: Vec<StagedNode>,
-        nodes: impl Iterator<Item = &'c super::grouped::PushShape> + Clone,
-        budget: &SampleBudget,
-    ) -> impl Future<Output = Vec<Result<PushResult<'c>, ReadError>>> {
-        join_all(staged.into_iter().map(|node| {
-            let candidate = super::shape::node_at(nodes.clone(), node.self_pos)
+    /// match of its candidate, found by its place among `candidates`, those
+    /// it was staged from. Step 9b-5: the nodes are the compiled query's,
+    /// the only [`StagedNodes`] there is, taken when this is called, so the
+    /// query holds none of what is sent and is free to be read meanwhile.
+    fn run_pushes<'e, 'c, C: Iterator<Item = &'c super::grouped::PushShape> + Clone>(
+        &'e self,
+        nodes: &mut StagedNodes,
+        candidates: C,
+        budget: &'e SampleBudget,
+    ) -> impl Future<Output = Vec<Result<PushResult<'c>, ReadError>>> + use<'e, 'c, C> {
+        join_all(nodes.take().into_iter().map(|node| {
+            let candidate = super::shape::node_at(candidates.clone(), node.self_pos)
                 .expect("a staged node's candidate");
             self.run_push(node, MatchJoin::of(candidate), budget)
         }))
@@ -7660,11 +7657,10 @@ fn fired<'c>(result: &PushResult<'c>, counted: Counted) -> Fired<'c> {
 /// Issue #989 step 9a (6.4a): a phase of the executor's statements,
 /// checked by [`MetricsEngine::check_phase`] before any of it is sent.
 enum Phase<'p> {
-    /// Every fetch plan's statements, every pending push's own, and the
-    /// merged read.
+    /// Every fetch plan's statements, every staged node's own (the compiled
+    /// query's), and the merged read.
     Read {
         plans: &'p [SelectorFetchPlan],
-        pending: &'p [StagedNode],
         together: Option<&'p Statement>,
     },
     /// P4a2: the listed reads that follow.
@@ -7674,10 +7670,9 @@ enum Phase<'p> {
         fallbacks: &'p [(SelectorId, SelectorFetchPlan)],
         verdicts: &'p [VerdictAsk],
     },
-    /// Issue #989 step P9: the raw pushes and the fallbacks of the nodes
-    /// declined at their staging.
+    /// Issue #989 step P9: the raw pushes (the compiled query's staged
+    /// nodes) and the fallbacks of the nodes declined at their staging.
     RawPush {
-        pending: &'p [StagedNode],
         fallbacks: &'p [(SelectorId, SelectorFetchPlan)],
     },
     /// D9: the raw re-reads, each built, checked and dropped in turn, so
@@ -8207,19 +8202,18 @@ const MAX_MERGED_READS: usize = 64;
 
 /// Issue #904 part 4: a request's listed reads as one statement — each
 /// part's selector and [`sample::paired_fetch_merged`]'s text — or
-/// `None` when the request is sent as today: a pushed node is pending, a
-/// read is not one listed statement (`Empty` reads and listed reads with
-/// no series are left out), fewer than 2 or more than
+/// `None` when the request is sent as today: a node is staged, with a
+/// statement or not, a read is not one listed statement (`Empty` reads and
+/// listed reads with no series are left out), fewer than 2 or more than
 /// [`MAX_MERGED_READS`] reads remain, or the text reaches `cap`.
 fn merged_listed_read(
     cq: &CompiledQuery<'_>,
     samples_table: &str,
     hist_table: &str,
     plans: &[SelectorFetchPlan],
-    pushed: bool,
     cap: u64,
 ) -> Option<(Vec<SelectorId>, Statement)> {
-    if pushed {
+    if !cq.nodes.is_empty() {
         return None;
     }
     // Which reads merge, decided before any series is touched: a request
@@ -9616,13 +9610,8 @@ mod tests {
     fn t63c_4_the_read_future_is_send() {
         fn assert_send<T: Send>(_: T) {}
         #[allow(dead_code)]
-        fn read_is_send(
-            e: &MetricsEngine,
-            cq: &CompiledQuery<'_>,
-            plan: &pulsus_promql::QueryPlan,
-            budget: &SampleBudget,
-        ) {
-            assert_send(e.read_selectors(cq, plan, budget, None));
+        fn read_is_send(e: &MetricsEngine, cq: &mut CompiledQuery<'_>, budget: &SampleBudget) {
+            assert_send(e.read_selectors(cq, budget, None));
         }
     }
 
@@ -12573,18 +12562,41 @@ mod tests {
                 .collect(),
             window: (0, 300_000),
         };
+        // Issue #989 step 9b-5: the staged nodes are the compiled query's.
+        // A listed instant with no series, as `max by (job) (m{i="none"})`.
+        let no_statement = || StagedNode {
+            self_pos: 0,
+            sql: None,
+            then: Then::NONE,
+            kind: StagedKind::Instant {
+                push: super::super::grouped::GroupedPush {
+                    op: super::super::grouped::GroupedOp::Max,
+                    selector: 0,
+                    metric_name: Some("m".to_string()),
+                    fingerprints: Vec::new(),
+                    gids: Vec::new(),
+                    groups: Vec::new(),
+                    grid: super::super::grouped::Grid {
+                        start_ms: 0,
+                        step_ms: 1,
+                        points: 1,
+                        lookback_ms: 300_000,
+                    },
+                    expr_pos: 0,
+                    instant: true,
+                },
+                level: None,
+            },
+        };
         let merge = |plans: &[SelectorFetchPlan], pushed: bool, cap: u64| {
-            merged_listed_read(
-                &crate::metrics::compiled::tests::compiled_for(
-                    &crate::metrics::compiled::tests::TEST_GRID,
-                    &t,
-                ),
-                "metric_samples",
-                "metric_hist_samples",
-                plans,
-                pushed,
-                cap,
-            )
+            let mut cq = crate::metrics::compiled::tests::compiled_for(
+                &crate::metrics::compiled::tests::TEST_GRID,
+                &t,
+            );
+            if pushed {
+                cq.nodes.hold(vec![no_statement()]);
+            }
+            merged_listed_read(&cq, "metric_samples", "metric_hist_samples", plans, cap)
         };
         let lits = sql_literals(&fps(&[101, 205]));
         let part = |fps| sample::PairedPart {
@@ -12633,7 +12645,7 @@ mod tests {
             hist_sql: test_statement::fan_out(false),
         };
         let none_cases: Vec<(&str, Vec<SelectorFetchPlan>, bool, u64)> = vec![
-            ("a pushed node pending", vec![listed(), listed()], true, CAP),
+            ("a node staged", vec![listed(), listed()], true, CAP),
             (
                 "a read of two statements",
                 vec![listed(), chunks_over(&fps(&[1, 2]), (0, 300_000), 2)],
@@ -12748,7 +12760,6 @@ mod tests {
                 "metric_samples",
                 "metric_hist_samples",
                 plans,
-                false,
                 crate::querytext::MAX_QUERY_TEXT_BYTES,
             )
         };
@@ -14369,7 +14380,7 @@ mod verdict_tests {
             (product, ".fit_node(", &["stage_form"]),
             (product, "NodeForm::", &["stage_node"; 6]),
             // What a staged node writes.
-            (product, "pending.push(", &["stage_form"]),
+            (product, "staged.push(", &["stage_form"]),
             (product, "e.push(F::STAGE", &["stage_form"]),
             (product, "form.reads(", &["stage_form"]),
             (product, "form.declined(", &["stage_form"]),
@@ -14520,7 +14531,7 @@ mod verdict_tests {
         let mut failures = Vec::new();
         for (hay, needle, want) in [
             // The record: made by the stager, each kind by its form.
-            (product, "pending.push(StagedNode {", &["stage_form"][..]),
+            (product, "staged.push(StagedNode {", &["stage_form"][..]),
             (product, "form.staged(", &["stage_form"]),
             (
                 product,
@@ -14528,11 +14539,7 @@ mod verdict_tests {
                 &["raw_range_push", "staged", "staged", "staged", "staged"],
             ),
             // Its statement, for a phase's check and the explain entry.
-            (
-                product,
-                "StagedNode::statement",
-                &["check_phase", "check_phase"],
-            ),
+            (product, "StagedNode::statement", &["check_phase"]),
             (product, ".statement()", &["read_selectors"]),
             // Its dispatch: stage P's nodes over stage P's candidates, P9's
             // over the routing-off ones they were staged from.
@@ -14544,12 +14551,12 @@ mod verdict_tests {
             ),
             (
                 product,
-                ".run_pushes(pending, candidates.nodes(), budget)",
+                ".run_pushes(&mut cq.nodes, candidates.nodes(), budget)",
                 &["read_selectors"],
             ),
             (
                 product,
-                ".run_pushes(raw_pending, raw_nodes.iter(), budget)",
+                ".run_pushes(&mut cq.nodes, raw_nodes.iter(), budget)",
                 &["continue_reads"],
             ),
             // A candidate by its place, for the restage and the dispatch.
@@ -14927,7 +14934,7 @@ mod verdict_tests {
                 "fingerprints.is_empty()",
                 "e.push(",
                 ".stages",
-                "pending",
+                "staged.push(",
             ] {
                 assert_eq!(
                     n(fn_text(head), own),
@@ -15777,7 +15784,8 @@ pub(crate) mod statement_tests {
     /// toolchain, the test profile: 3,136 and 5,184 B). Issue #989 step P2:
     /// its two rounds add 96 B to each (3,232 and 5,280 B). Step 9a: the
     /// continuations' own future, 2,784 and 5,024 B. Step 9b-3: one stager,
-    /// 2,736 and 5,024 B.
+    /// 2,736 and 5,024 B. Step 9b-5: the staged nodes on the compiled query,
+    /// 2,736 and 5,008 B.
     #[allow(unreachable_code, unused_variables, clippy::diverging_sub_expression)]
     #[tokio::test]
     async fn t_p4a2_14_the_follow_up_phase_keeps_the_futures() {
@@ -15787,12 +15795,12 @@ pub(crate) mod statement_tests {
         let a = StubServer::start(Mode::Code(60));
         let e = engine(&a).await;
         let budget = SampleBudget::new(10);
-        let rs = || e.read_selectors(todo!(), todo!(), &budget, None);
+        let rs = || e.read_selectors(todo!(), &budget, None);
         let qf = || e.query_inner_facts(todo!(), None, None);
         let (rs, qf) = (size(&rs), size(&qf));
         assert!(
-            rs <= 2_736 && qf <= 5_024,
-            "read_selectors {rs} (9b-3 2,736), query_inner_facts {qf} (9a 5,024)"
+            rs <= 2_736 && qf <= 5_008,
+            "read_selectors {rs} (9b-3 2,736), query_inner_facts {qf} (9b-5 5,008)"
         );
     }
 

@@ -103,6 +103,12 @@ pub(super) struct CompiledQuery<'q> {
     /// Issue #989 step 6.4a: the engine's config, whose tables the check
     /// reads.
     config: &'q super::exec::MetricsConfig,
+    /// Issue #989 step 9b-5 (design part 1 §4): the pushed nodes staged for
+    /// the phase about to be sent, each named by its place in the plan
+    /// (`StagedNode::self_pos`), in the order they were staged, which is the
+    /// order they are explained, checked, sent and answered in. Set once a
+    /// round, when the round's last node is staged; taken when it is sent.
+    pub(super) nodes: super::shape::StagedNodes,
 }
 
 impl CompiledQuery<'_> {
@@ -437,6 +443,7 @@ impl MetricsEngine {
             route,
             tenant,
             config: &self.config,
+            nodes: super::shape::StagedNodes::none(),
         }
     }
 
@@ -540,6 +547,7 @@ pub(crate) mod tests {
                     std::sync::OnceLock::new();
                 CONFIG.get_or_init(crate::metrics::read_cache_stub_tests::metrics_config)
             },
+            nodes: crate::metrics::shape::StagedNodes::none(),
         }
     }
 
