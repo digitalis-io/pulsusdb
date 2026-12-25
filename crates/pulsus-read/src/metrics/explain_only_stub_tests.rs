@@ -4702,23 +4702,25 @@ mod split_lookup {
     /// Issue #989 step 9b-4: a staged push holds no match join, 8 bytes
     /// smaller, and its dispatch 32: A and AS bytes −64, live after the loop
     /// −32, in both tenants.
+    /// Issue #989 step 9b-6: a staged push's statement holds its set, 8 bytes
+    /// smaller: A and AS bytes −32, live after the loop −32, in both tenants.
     const WHOLE_A: [WholeWant; 2] = [
         want(
             None,
             242_885,
-            30_740_050,
+            30_740_018,
             7_182_122,
             [321_062, 313_178, 7_182_122],
-            376_392,
+            376_360,
             "series=200 points=72200 digest=c650259d1e065f02",
         ),
         want(
             Some("t2"),
             242_885,
-            30_740_082,
+            30_740_050,
             7_182_122,
             [321_062, 313_178, 7_182_122],
-            376_396,
+            376_364,
             "series=200 points=72200 digest=7bdb0f8dbbab9988",
         ),
     ];
@@ -4726,19 +4728,19 @@ mod split_lookup {
         want(
             None,
             118_719,
-            13_969_876,
+            13_969_844,
             3_557_146,
             [218_162, 210_278, 3_557_146],
-            275_482,
+            275_450,
             "series=1999 points=28443 digest=b1e99c826a630e31",
         ),
         want(
             Some("t2"),
             118_719,
-            13_969_908,
+            13_969_876,
             3_557_146,
             [218_162, 210_278, 3_557_146],
-            275_486,
+            275_454,
             "series=1999 points=28443 digest=88bef2e16714bddd",
         ),
     ];
@@ -7927,11 +7929,11 @@ mod split_lookup {
                         ("level join kept", 1, 200549),
                         ("a join before an instant", 2, 203923),
                         ("a join before an instant, both too large", 3, 203923),
-                        ("two joins and a range", 3, 240728),
-                        ("four joins", 4, 377953),
-                        ("five joins", 5, 476506),
-                        ("nine joins", 9, 858944),
-                        ("a join, two ranges, four joins", 7, 576950),
+                        ("two joins and a range", 3, 240696),
+                        ("four joins", 4, 377921),
+                        ("five joins", 5, 476442),
+                        ("nine joins", 9, 858816),
+                        ("a join, two ranges, four joins", 7, 576886),
                     ] {
                         let mut c = cases()
                             .into_iter()
@@ -8271,19 +8273,19 @@ mod split_lookup {
                     };
                     let mut failures = Vec::new();
                     for (name, q, statements, peak) in [
-                        ("twelve instants", of(12, &instant), 12, 193504),
-                        ("forty instants", of(40, &instant), 40, 671560),
+                        ("twelve instants", of(12, &instant), 12, 193376),
+                        ("forty instants", of(40, &instant), 40, 671048),
                         (
                             "twelve looked up in their statement",
                             of(12, &looked),
                             12,
-                            211852,
+                            211724,
                         ),
-                        ("twelve ranges", of(12, &range), 12, 240964),
-                        ("forty ranges", of(40, &range), 40, 829788),
-                        ("twelve joins", of(12, &join), 12, 467232),
-                        ("forty joins", of(40, &join), 40, 1595936),
-                        ("thirty of three kinds", of(30, &any), 30, 762136),
+                        ("twelve ranges", of(12, &range), 12, 240836),
+                        ("forty ranges", of(40, &range), 40, 829276),
+                        ("twelve joins", of(12, &join), 12, 467104),
+                        ("forty joins", of(40, &join), 40, 1595424),
+                        ("thirty of three kinds", of(30, &any), 30, 761880),
                     ] {
                         let c = Case {
                             n: 20,
@@ -8549,12 +8551,12 @@ mod split_lookup {
                     for (name, q, past, statements, peak) in [
                         ("one range", range(0), 0, 1, 41544),
                         ("one range, filled", range(0), 80_000, 1, 41544),
-                        ("forty ranges", of(40, &range), 0, 40, 1416288),
-                        ("forty ranges, filled", of(40, &range), 80_000, 40, 1416288),
-                        ("twelve joins", of(12, &join), 0, 12, 590956),
+                        ("forty ranges", of(40, &range), 0, 40, 1415776),
+                        ("forty ranges, filled", of(40, &range), 80_000, 40, 1415776),
+                        ("twelve joins", of(12, &join), 0, 12, 590828),
                         ("no node, filled", of(12, &read), 80_000, 12, 405675),
                         ("twelve again raw", of(12, &any) + raw, 0, 25, 538202),
-                        ("thirty-two again raw", of(32, &any) + raw, 0, 65, 1535709),
+                        ("thirty-two again raw", of(32, &any) + raw, 0, 65, 1535453),
                     ] {
                         let c = Case {
                             n: 20,

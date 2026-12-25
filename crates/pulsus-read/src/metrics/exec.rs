@@ -62,8 +62,8 @@ use super::series::{
     ByIndex, MultiAnswer, Naming, Note, Route, Taken, multi_answer, name_accepts, route,
 };
 use super::shape::{
-    Candidates, Choice, LevelPart, NodeForm, NodePlan, PushedKind, Shape, SidedForm, Sides,
-    StagedKind, StagedNode, StagedNodes,
+    Candidates, Choice, LevelPart, NodeForm, NodePlan, NodeStatement, PushedKind, Shape, SidedForm,
+    Sides, StagedKind, StagedNode, StagedNodes,
 };
 use crate::compile::fold::Pred;
 use crate::logql::error::{ReadError, TooBroadReason};
@@ -1952,13 +1952,15 @@ impl MetricsEngine {
                 }
             }
             for (i, fetch_plan) in fetch_plans.iter().enumerate() {
-                if fetch_plan.then() != Then::NONE {
+                if fetch_plan.statements().any(|s| s.then().decides()) {
                     e.undetermined.push(selector_entry(i));
                 }
             }
             // P4a2, step 9a: a node with no statement leaves nothing open.
-            for node in cq.nodes.iter().filter(|n| n.statement().is_some()) {
-                if let Some(entry) = render::continuation_entry(node.self_pos, node.then) {
+            for node in cq.nodes.iter() {
+                if let Some(sql) = node.statement()
+                    && let Some(entry) = render::continuation_entry(node.self_pos, sql.then())
+                {
                     e.undetermined.push(entry);
                 }
             }
@@ -2971,8 +2973,7 @@ impl MetricsEngine {
         let (then, kind) = form.staged(stage);
         staged.push(StagedNode {
             self_pos: at.self_pos,
-            sql,
-            then,
+            sql: NodeStatement::of(sql, then),
             kind,
         });
         Ok(())
@@ -4091,7 +4092,7 @@ impl MetricsEngine {
         // Issue #989 step 9a: whether its level answer is read again raw is
         // its recorded continuation; its rows say whether it was a level
         // answer.
-        let reread = plan.then.has(Continuation::Reread);
+        let reread = plan.sql.then().has(Continuation::Reread);
         // The trace keeps the text; the send takes the one copy the base
         // made to send.
         let (sent, settings, mut meter) = self.charged(plan.sql.clone(), budget)?;
@@ -4225,9 +4226,9 @@ impl MetricsEngine {
         let StagedNode {
             self_pos,
             sql,
-            then,
             kind,
         } = node;
+        let (then, sql) = sql.into_parts();
         match (kind, sql) {
             (
                 StagedKind::Instant {
@@ -7855,8 +7856,6 @@ struct RollupFetch {
     raw_window: (i64, i64),
     /// Issue #836: the shards its built point is taken over.
     shards: u32,
-    /// Issue #989 step 9a: what its rows may decide.
-    then: Then,
 }
 
 impl RollupFetch {
@@ -7881,24 +7880,15 @@ impl RollupFetch {
             route,
             pairs,
             named,
-            sql,
+            // Issue #989 step 9a: a level answer is read again raw.
+            sql: sql.deciding(Then::ROUTED),
             window,
             raw_window,
-            then: Then::ROUTED,
         }
     }
 }
 
 impl SelectorFetchPlan {
-    /// Issue #989 step 9a: what this read's rows may decide: a routed read's
-    /// level answer is read again raw.
-    fn then(&self) -> Then {
-        match self {
-            SelectorFetchPlan::Rollup(rf) => rf.then,
-            _ => Then::NONE,
-        }
-    }
-
     /// Issue #989 step 6.4a: the plan's statements, in place.
     fn statements(&self) -> impl Iterator<Item = &Statement> {
         let (many, one, two): (&[Statement], Option<&Statement>, Option<&Statement>) = match self {
@@ -12566,8 +12556,7 @@ mod tests {
         // A listed instant with no series, as `max by (job) (m{i="none"})`.
         let no_statement = || StagedNode {
             self_pos: 0,
-            sql: None,
-            then: Then::NONE,
+            sql: NodeStatement::NoSeries(Then::NONE),
             kind: StagedKind::Instant {
                 push: super::super::grouped::GroupedPush {
                     op: super::super::grouped::GroupedOp::Max,
@@ -12634,11 +12623,10 @@ mod tests {
             named: super::super::render::names::Named::Lookup {
                 ids: "SELECT 1".to_string(),
             },
-            sql: test_statement::routed(),
+            sql: test_statement::routed().deciding(Then::ROUTED),
             window: (0, 300_000),
             raw_window: (0, 300_000),
             shards: 1,
-            then: Then::ROUTED,
         }));
         let two = MultiSql::Two {
             sql: test_statement::fan_out(false),
@@ -14307,7 +14295,8 @@ mod verdict_tests {
             );
             readers += 1;
         }
-        assert_eq!(readers, 2, "U9a-2: two readers");
+        // Step 9b-6: a selector's read has its statement's.
+        assert_eq!(readers, 1, "U9a-2: one reader, a node's result");
         // The follow-up's one decision: the form's `is_instant`, passed to
         // the renderer that writes the statement's gate.
         let mem = body("impl<'e, 'q, 'n> MemInstant<'e, 'q, 'n> {");
@@ -14320,7 +14309,7 @@ mod verdict_tests {
         let rollup = body("    async fn fetch_rollup(");
         let rollup = &rollup[..rollup.find("\n    }\n").expect("its end")];
         assert!(
-            rollup.contains("plan.then.has(Continuation::Reread)")
+            rollup.contains("plan.sql.then().has(Continuation::Reread)")
                 && !rollup.contains("again: Some("),
             "U9a-2: fetch_rollup reads its continuation"
         );
@@ -14926,8 +14915,8 @@ mod verdict_tests {
     }
 
     /// **U9a-3** (sizes, this toolchain, the test profile): the staged push
-    /// no larger than step 9b-4's (9b-3: 232 bytes, 16 of them a match join
-    /// the record leaves with its candidate), its result than step 9a's.
+    /// no larger than step 9b-6's (9b-4: 224 bytes, 8 of them the set its
+    /// statement now holds), its result than step 9a's.
     #[test]
     fn u9a_3_a_staged_push_is_no_larger() {
         let (pending, result) = (
@@ -14935,8 +14924,8 @@ mod verdict_tests {
             std::mem::size_of::<super::PushResult>(),
         );
         assert!(
-            pending <= 224 && result <= 368,
-            "StagedNode {pending} (9b-3 232), PushResult {result} (9a 368)"
+            pending <= 216 && result <= 368,
+            "StagedNode {pending} (9b-4 224), PushResult {result} (9a 368)"
         );
     }
 
