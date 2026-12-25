@@ -5,12 +5,15 @@ use std::collections::HashMap;
 
 use pulsus_promql::SelectorId;
 
-use super::exec::{IndexMembers, MemMembers, OwnRead, PushSide, RoutedRead, SideSpec};
+use super::exec::{
+    Fallback, IndexMembers, KeptRead, MemMembers, OwnRead, PushSide, RoutedRead, SideSpec,
+};
 use super::grouped::{
     Arm, Grid, GroupedPush, GroupedShape, JoinShape, NodeDecline, PushKind, PushShape, RangePush,
     RangeShape, members_of, members_of_groups,
 };
 use super::labels::MetricGroups;
+use super::render::{Statement, Then};
 use super::series::{ByIndex, Naming, NamingRef, SelectorSeries, Taken};
 use crate::logql::explain::PlanExplain;
 
@@ -44,7 +47,7 @@ impl Candidates {
     }
 
     /// The accepted nodes, in verdict (written) order.
-    pub(super) fn nodes(&self) -> impl DoubleEndedIterator<Item = &PushShape> {
+    pub(super) fn nodes(&self) -> impl DoubleEndedIterator<Item = &PushShape> + Clone {
         self.verdicts.iter().filter_map(|(_, v)| v.as_ref().ok())
     }
 
@@ -76,6 +79,15 @@ impl Candidates {
             self.verdicts = Vec::new();
         }
     }
+}
+
+/// Issue #989 step 9b-4: the candidate at `self_pos` in the plan: what a
+/// staged node, or a kept one, names its candidate by.
+pub(super) fn node_at<'c>(
+    mut nodes: impl Iterator<Item = &'c PushShape>,
+    self_pos: usize,
+) -> Option<&'c PushShape> {
+    nodes.find(|node| node.self_pos == self_pos)
 }
 
 /// One node to stage (design part 1 §4: `nodes: Vec<NodePlan>`): its place
@@ -255,6 +267,73 @@ impl<'n> NodePlan<'n> {
             form,
         }
     }
+}
+
+/// Issues #549 and #579, #989 step 9b-4: a pushed node as staged: its
+/// statement, and what reads the rows. It borrows nothing: it names its
+/// candidate by `self_pos`, and `MetricsEngine::run_pushes` takes from that
+/// candidate what only it holds.
+pub(super) struct StagedNode {
+    /// Its place in the plan, its candidate's.
+    pub self_pos: usize,
+    /// The node's one statement; none for a listed node with no series.
+    pub sql: Option<Statement>,
+    /// Issue #989 step 9a: what the node's rows may decide.
+    pub then: Then,
+    pub kind: StagedKind,
+}
+
+impl StagedNode {
+    /// Issue #989 step 6.4a: its own statement. Its fallbacks are written,
+    /// and checked, when they are sent (steps 7 and 9b-2).
+    pub(super) fn statement(&self) -> Option<&Statement> {
+        self.sql.as_ref()
+    }
+}
+
+/// What a staged node's rows are read by, by the rows' kind.
+pub(super) enum StagedKind {
+    /// Shape B, its runs. P4b: over a level-routed selector, its level part.
+    Instant {
+        push: GroupedPush,
+        level: Option<Box<LevelPart>>,
+    },
+    /// Issue #904 part 6: a shape-B node whose statement reads statement R,
+    /// so always has one: its members' count row, then its runs.
+    Mem {
+        shape: GroupedShape,
+        cap: Option<u64>,
+        /// P4a2: the statement's window, which the listed per-series read
+        /// covers when the push follows (`then`'s Follow) and the sentinel
+        /// shows one member a group.
+        window: (i64, i64),
+    },
+    /// Shapes A and C, a row a group and step, and today's fetch for each
+    /// selector of the node, sent only on F6.
+    Range {
+        push: RangePush,
+        fallbacks: Vec<(SelectorId, Fallback)>,
+        /// The output's delayed name drop: `true` over a range function,
+        /// shape C's `bool` (part 4, plan section 5.3).
+        drop_name: bool,
+        /// Addendum r6: with a `Level` side, how each `Raw` side is read
+        /// again raw.
+        again: Vec<(SelectorId, KeptRead)>,
+        /// P3-cut: with a `Level` side on a range grid, the least window
+        /// start of those sides; `None` otherwise.
+        level_lo: Option<i64>,
+    },
+}
+
+/// P4b: a level node's selector, its routed read (its re-read's record,
+/// should the request turn raw) and its window's start (the point its scan observes
+/// when it sees no run row).
+pub(super) struct LevelPart {
+    pub selector: SelectorId,
+    pub fallback: Box<RoutedRead>,
+    pub lo: i64,
+    /// Under explain, the node's `grouped_fetch` stage.
+    pub stage: Option<usize>,
 }
 
 /// What `range_node` reads a range node's rows by, and the output's delayed
@@ -878,7 +957,7 @@ mod tests {
                 ));
             }
         }
-        for owner in ["fn stage_node<", "fn stage_form<", "fn level_side("] {
+        for owner in ["fn stage_node(", "fn stage_form<", "fn level_side("] {
             let lines = find(exec, 0, |l| l.contains(owner)).map_or(&[][..], |at| block(exec, at));
             if lines.is_empty() {
                 failures.push(format!("exec.rs: no `{owner}`"));

@@ -547,9 +547,9 @@ pub(in crate::metrics) fn level_grouped(
 }
 
 /// Issue #989 step 9a (design part 1 §4.3): what a staged statement's rows
-/// may decide is sent next. F12, the match sentinel, is recorded by the
-/// explicit-match join its stager classifies (exec.rs `MatchJoin`), which
-/// the verdict path needs.
+/// may decide is sent next. F12, the match sentinel, is not recorded: a
+/// node's candidate says it is an explicit-match join (exec.rs
+/// `MatchJoin::of`), which the verdict path needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::metrics) enum Continuation {
     /// F6: its own histogram count discards the node; its sides' fallbacks
@@ -1732,12 +1732,13 @@ mod tests {
             ("enum SelectorFetchPlan {", "sqls: Vec<String>"),
             ("enum SelectorFetchPlan {", "sql: String"),
             ("struct RollupFetch {", "sql: String"),
-            ("enum PendingPush<", "sql: Option<String>"),
-            ("enum PendingPush<", "sql: String"),
         ] {
             if block(exec, head).contains(field) {
                 failures.push(format!("exec.rs: `{head}` holds `{field}`"));
             }
+        }
+        if block(file("shape.rs"), "struct StagedNode {").contains("sql: Option<String>") {
+            failures.push("shape.rs: `struct StagedNode {` holds a `String`".to_string());
         }
         if block(file("render/sample.rs"), "enum MultiSql {").contains("String") {
             failures.push("render/sample.rs: `enum MultiSql {` holds `String`".to_string());

@@ -1,0 +1,428 @@
+=== two matches in doubt, neither raises | None | sum(rate(m[5m]) / on(job) rate(n[5m])) or sum(rate(n[10m]) * ignoring(i) rate(m[10m]))
+plain ["[] [(19af21df180, 3f7460cbc7f5cf9a), (19af228ee00, 3f7460cbc7f5cf9a)]"] Annotations { index: {}, items: [] }
+charge 82
+  requests (8, 0)
+  sent 10966 71bb028aa350ca4c "WITH 1764984960000 AS grid_s"
+  sent 10970 5cd00f8ab9df19d7 "WITH 1764984960000 AS grid_s"
+  sent 9897 dbe2b71b662e14c8 "WITH 1764984960000 AS grid_s"
+  sent 9901 1d36c9b7ac04f25e "WITH 1764984960000 AS grid_s"
+  sent 1146 6f6c41a8ecfb15bd "(SELECT toUInt8(3) AS arm, f"
+  sent 1146 8e5284c02b359fef "(SELECT toUInt8(3) AS arm, f"
+  sent 1146 e97d102a2b261632 "(SELECT toUInt8(3) AS arm, f"
+  sent 1146 ed06110c9772e38f "(SELECT toUInt8(3) AS arm, f"
+explained ["[] [(19af21df180, 3f7460cbc7f5cf9a), (19af228ee00, 3f7460cbc7f5cf9a)]"] Annotations { index: {}, items: [] }
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage pushed_aggregate [4ad2976f8eabc8c1] None
+  stage pushed_aggregate [c62f6b95f04c0597] None
+  stage pushed_aggregate [declined: MatchCardinality] Some("issue #579 part 5: a step of the vector match raises today's matching error; the node's selectors take today's route")
+  stage match_verdict [bdd5143ab56ec794] None
+  stage sample_fetch [f3d55b434d2c9ce4] None
+  stage sample_fetch [afcffadf79068eb0] None
+  stage pushed_aggregate [declined: MatchCardinality] Some("issue #579 part 5: a step of the vector match raises today's matching error; the node's selectors take today's route")
+  stage match_verdict [4b38f9df367fc365] None
+  stage sample_fetch [6d6fe82149efb0f4] None
+  stage sample_fetch [a88984376b87e67f] None
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 1fe1bd63765d3ba6
+  undetermined node 0: its selectors are read again if this statement's rows decline it
+  undetermined node 42: its selectors are read again if this statement's rows decline it
+  requests (8, 0)
+  sent as plain: true
+budget 82: Ok(()); Ok(())
+budget 81: Err(QueryTooBroad(MetricSamples { cap: 81 })); Err(QueryTooBroad(MetricSamples { cap: 81 }))
+explain-only
+  listed 10966 71bb028aa350ca4c "WITH 1764984960000 AS grid_s"
+  listed 10970 5cd00f8ab9df19d7 "WITH 1764984960000 AS grid_s"
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage pushed_aggregate [4ad2976f8eabc8c1] None
+  stage pushed_aggregate [c62f6b95f04c0597] None
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 1fe1bd63765d3ba6
+  undetermined node 0: its selectors are read again if this statement's rows decline it
+  undetermined node 42: its selectors are read again if this statement's rows decline it
+  requests (0, 0)
+
+=== two matches in doubt, neither raises | Some("t2") | sum(rate(m[5m]) / on(job) rate(n[5m])) or sum(rate(n[10m]) * ignoring(i) rate(m[10m]))
+plain ["[] [(19af21df180, 3f7460cbc7f5cf9a), (19af228ee00, 3f7460cbc7f5cf9a)]"] Annotations { index: {}, items: [] }
+charge 82
+  requests (8, 0)
+  sent 10976 2e09b6590a13e078 "WITH 1764984960000 AS grid_s"
+  sent 10980 68f7a371271d569c "WITH 1764984960000 AS grid_s"
+  sent 9905 32e63451c5a578c4 "WITH 1764984960000 AS grid_s"
+  sent 9909 15e85f4fea37e1d7 "WITH 1764984960000 AS grid_s"
+  sent 1150 384cf85cb7aae884 "(SELECT toUInt8(3) AS arm, f"
+  sent 1150 4b638f68bf77bb6d "(SELECT toUInt8(3) AS arm, f"
+  sent 1150 ca62668d06e631a9 "(SELECT toUInt8(3) AS arm, f"
+  sent 1150 f71a4cc1876ab1b7 "(SELECT toUInt8(3) AS arm, f"
+explained ["[] [(19af21df180, 3f7460cbc7f5cf9a), (19af228ee00, 3f7460cbc7f5cf9a)]"] Annotations { index: {}, items: [] }
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage pushed_aggregate [c0a749b2d1a7620f] None
+  stage pushed_aggregate [a420d94d947a0a0b] None
+  stage pushed_aggregate [declined: MatchCardinality] Some("issue #579 part 5: a step of the vector match raises today's matching error; the node's selectors take today's route")
+  stage match_verdict [f080cec202c0689e] None
+  stage sample_fetch [cc2fe40bb8bc5e3d] None
+  stage sample_fetch [3a937fc2d1f5ff91] None
+  stage pushed_aggregate [declined: MatchCardinality] Some("issue #579 part 5: a step of the vector match raises today's matching error; the node's selectors take today's route")
+  stage match_verdict [c0b7e16a4b14fd48] None
+  stage sample_fetch [772d5ea6c68b650d] None
+  stage sample_fetch [9d9b24db69c61555] None
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 1fe1bd63765d3ba6
+  undetermined node 0: its selectors are read again if this statement's rows decline it
+  undetermined node 42: its selectors are read again if this statement's rows decline it
+  requests (8, 0)
+  sent as plain: true
+budget 82: Ok(()); Ok(())
+budget 81: Err(QueryTooBroad(MetricSamples { cap: 81 })); Err(QueryTooBroad(MetricSamples { cap: 81 }))
+explain-only
+  listed 10976 2e09b6590a13e078 "WITH 1764984960000 AS grid_s"
+  listed 10980 68f7a371271d569c "WITH 1764984960000 AS grid_s"
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage pushed_aggregate [c0a749b2d1a7620f] None
+  stage pushed_aggregate [a420d94d947a0a0b] None
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 1fe1bd63765d3ba6
+  undetermined node 0: its selectors are read again if this statement's rows decline it
+  undetermined node 42: its selectors are read again if this statement's rows decline it
+  requests (0, 0)
+
+=== two matches in doubt, the first raises | None | sum(rate(m[5m]) / on(job) rate(n[5m])) or sum(rate(n[10m]) * ignoring(i) rate(m[10m]))
+plain Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"n\", i=\"201\", job=\"x\"}, {__name__=\"n\", i=\"200\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
+  requests (4, 0)
+  sent 10966 71bb028aa350ca4c "WITH 1764984960000 AS grid_s"
+  sent 10970 5cd00f8ab9df19d7 "WITH 1764984960000 AS grid_s"
+  sent 9897 dbe2b71b662e14c8 "WITH 1764984960000 AS grid_s"
+  sent 9901 1d36c9b7ac04f25e "WITH 1764984960000 AS grid_s"
+explained Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"n\", i=\"201\", job=\"x\"}, {__name__=\"n\", i=\"200\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
+  requests (4, 0)
+  sent as plain: true
+explain-only
+  listed 10966 71bb028aa350ca4c "WITH 1764984960000 AS grid_s"
+  listed 10970 5cd00f8ab9df19d7 "WITH 1764984960000 AS grid_s"
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage pushed_aggregate [4ad2976f8eabc8c1] None
+  stage pushed_aggregate [c62f6b95f04c0597] None
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 1fe1bd63765d3ba6
+  undetermined node 0: its selectors are read again if this statement's rows decline it
+  undetermined node 42: its selectors are read again if this statement's rows decline it
+  requests (0, 0)
+
+=== two matches in doubt, the first raises | Some("t2") | sum(rate(m[5m]) / on(job) rate(n[5m])) or sum(rate(n[10m]) * ignoring(i) rate(m[10m]))
+plain Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"n\", i=\"201\", job=\"x\"}, {__name__=\"n\", i=\"200\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
+  requests (4, 0)
+  sent 10976 2e09b6590a13e078 "WITH 1764984960000 AS grid_s"
+  sent 10980 68f7a371271d569c "WITH 1764984960000 AS grid_s"
+  sent 9905 32e63451c5a578c4 "WITH 1764984960000 AS grid_s"
+  sent 9909 15e85f4fea37e1d7 "WITH 1764984960000 AS grid_s"
+explained Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"n\", i=\"201\", job=\"x\"}, {__name__=\"n\", i=\"200\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
+  requests (4, 0)
+  sent as plain: true
+explain-only
+  listed 10976 2e09b6590a13e078 "WITH 1764984960000 AS grid_s"
+  listed 10980 68f7a371271d569c "WITH 1764984960000 AS grid_s"
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage pushed_aggregate [c0a749b2d1a7620f] None
+  stage pushed_aggregate [a420d94d947a0a0b] None
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 1fe1bd63765d3ba6
+  undetermined node 0: its selectors are read again if this statement's rows decline it
+  undetermined node 42: its selectors are read again if this statement's rows decline it
+  requests (0, 0)
+
+=== two matches in doubt, the second raises | None | sum(rate(m[5m]) / on(job) rate(n[5m])) or sum(rate(n[10m]) * ignoring(i) rate(m[10m]))
+plain Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"m\", i=\"1\", job=\"x\"}, {__name__=\"m\", i=\"0\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
+  requests (4, 0)
+  sent 10966 71bb028aa350ca4c "WITH 1764984960000 AS grid_s"
+  sent 10970 5cd00f8ab9df19d7 "WITH 1764984960000 AS grid_s"
+  sent 9897 dbe2b71b662e14c8 "WITH 1764984960000 AS grid_s"
+  sent 9901 1d36c9b7ac04f25e "WITH 1764984960000 AS grid_s"
+explained Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"m\", i=\"1\", job=\"x\"}, {__name__=\"m\", i=\"0\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
+  requests (4, 0)
+  sent as plain: true
+explain-only
+  listed 10966 71bb028aa350ca4c "WITH 1764984960000 AS grid_s"
+  listed 10970 5cd00f8ab9df19d7 "WITH 1764984960000 AS grid_s"
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage pushed_aggregate [4ad2976f8eabc8c1] None
+  stage pushed_aggregate [c62f6b95f04c0597] None
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 1fe1bd63765d3ba6
+  undetermined node 0: its selectors are read again if this statement's rows decline it
+  undetermined node 42: its selectors are read again if this statement's rows decline it
+  requests (0, 0)
+
+=== two matches in doubt, the second raises | Some("t2") | sum(rate(m[5m]) / on(job) rate(n[5m])) or sum(rate(n[10m]) * ignoring(i) rate(m[10m]))
+plain Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"m\", i=\"1\", job=\"x\"}, {__name__=\"m\", i=\"0\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
+  requests (4, 0)
+  sent 10976 2e09b6590a13e078 "WITH 1764984960000 AS grid_s"
+  sent 10980 68f7a371271d569c "WITH 1764984960000 AS grid_s"
+  sent 9905 32e63451c5a578c4 "WITH 1764984960000 AS grid_s"
+  sent 9909 15e85f4fea37e1d7 "WITH 1764984960000 AS grid_s"
+explained Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"m\", i=\"1\", job=\"x\"}, {__name__=\"m\", i=\"0\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
+  requests (4, 0)
+  sent as plain: true
+explain-only
+  listed 10976 2e09b6590a13e078 "WITH 1764984960000 AS grid_s"
+  listed 10980 68f7a371271d569c "WITH 1764984960000 AS grid_s"
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage pushed_aggregate [c0a749b2d1a7620f] None
+  stage pushed_aggregate [a420d94d947a0a0b] None
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 1fe1bd63765d3ba6
+  undetermined node 0: its selectors are read again if this statement's rows decline it
+  undetermined node 42: its selectors are read again if this statement's rows decline it
+  requests (0, 0)
+
+=== a match in doubt beside three nodes without one | None | sum(rate(m[5m]) / rate(n[5m])) or sum(rate(n[10m]) * on(job) rate(m[10m])) or sum(rate(m[5m])) or max by (i) (n)
+plain ["[] [(19af16e2980, 401c000000000000), (19af21df180, 3f9c03d2abc24975), (19af228ee00, 3fac962fc962fc96)]", "[(\"i\", \"200\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
+charge 44
+  requests (7, 0)
+  sent 10052 a3e50ffe61e3ce2e "WITH 1764984960000 AS grid_s"
+  sent 10966 2061640e53c9092e "WITH 1764984960000 AS grid_s"
+  sent 2539 bd620832e61998ea "WITH 1764984960000 AS grid_s"
+  sent 4877 31178b90698707e5 "WITH 1764984960000 AS grid_s"
+  sent 9897 1627c0b5f8fb2266 "WITH 1764984960000 AS grid_s"
+  sent 1146 e97d102a2b261632 "(SELECT toUInt8(3) AS arm, f"
+  sent 1146 ed06110c9772e38f "(SELECT toUInt8(3) AS arm, f"
+explained ["[] [(19af16e2980, 401c000000000000), (19af21df180, 3f9c03d2abc24975), (19af228ee00, 3fac962fc962fc96)]", "[(\"i\", \"200\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage pushed_aggregate [bfdba0ce301a3b85] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage grouped_fetch [733500e826cf7516] None
+  stage pushed_aggregate [8e570256af17dabb] None
+  stage pushed_aggregate [a40a1eb863f5fd02] None
+  stage pushed_aggregate [declined: MatchCardinality] Some("issue #579 part 5: a step of the vector match raises today's matching error; the node's selectors take today's route")
+  stage match_verdict [8c331235fdd7d2ac] None
+  stage sample_fetch [6d6fe82149efb0f4] None
+  stage sample_fetch [a88984376b87e67f] None
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 77708e4af4a4da70
+  undetermined node 78: its selectors are read again if this statement's rows decline it
+  undetermined node 0: its selectors are read again if this statement's rows decline it
+  undetermined node 34: its selectors are read again if this statement's rows decline it
+  requests (7, 0)
+  sent as plain: true
+budget 44: Ok(()); Ok(())
+budget 43: Err(QueryTooBroad(MetricSamples { cap: 43 })); Err(QueryTooBroad(MetricSamples { cap: 43 }))
+explain-only
+  listed 10966 2061640e53c9092e "WITH 1764984960000 AS grid_s"
+  listed 10052 a3e50ffe61e3ce2e "WITH 1764984960000 AS grid_s"
+  listed 2539 bd620832e61998ea "WITH 1764984960000 AS grid_s"
+  listed 4877 31178b90698707e5 "WITH 1764984960000 AS grid_s"
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage pushed_aggregate [bfdba0ce301a3b85] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage grouped_fetch [733500e826cf7516] None
+  stage pushed_aggregate [8e570256af17dabb] None
+  stage pushed_aggregate [a40a1eb863f5fd02] None
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 77708e4af4a4da70
+  undetermined node 78: its selectors are read again if this statement's rows decline it
+  undetermined node 0: its selectors are read again if this statement's rows decline it
+  undetermined node 34: its selectors are read again if this statement's rows decline it
+  requests (0, 0)
+
+=== a match in doubt beside three nodes without one | Some("t2") | sum(rate(m[5m]) / rate(n[5m])) or sum(rate(n[10m]) * on(job) rate(m[10m])) or sum(rate(m[5m])) or max by (i) (n)
+plain ["[] [(19af16e2980, 401c000000000000), (19af21df180, 3f9c03d2abc24975), (19af228ee00, 3fac962fc962fc96)]", "[(\"i\", \"200\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
+charge 44
+  requests (7, 0)
+  sent 10062 d3f0987e7d92e7e9 "WITH 1764984960000 AS grid_s"
+  sent 10976 2029298b6c2fa9c8 "WITH 1764984960000 AS grid_s"
+  sent 2543 2938159848f3dcb5 "WITH 1764984960000 AS grid_s"
+  sent 4881 72644acc265162a2 "WITH 1764984960000 AS grid_s"
+  sent 9905 2931eb0d15b219b4 "WITH 1764984960000 AS grid_s"
+  sent 1150 384cf85cb7aae884 "(SELECT toUInt8(3) AS arm, f"
+  sent 1150 ca62668d06e631a9 "(SELECT toUInt8(3) AS arm, f"
+explained ["[] [(19af16e2980, 401c000000000000), (19af21df180, 3f9c03d2abc24975), (19af228ee00, 3fac962fc962fc96)]", "[(\"i\", \"200\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage pushed_aggregate [121bc8a1bc3ae03f] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage grouped_fetch [e98a064a3c6e43f6] None
+  stage pushed_aggregate [58100dcbb37424a7] None
+  stage pushed_aggregate [2be2315caec1ccdc] None
+  stage pushed_aggregate [declined: MatchCardinality] Some("issue #579 part 5: a step of the vector match raises today's matching error; the node's selectors take today's route")
+  stage match_verdict [4a2940d7e477c691] None
+  stage sample_fetch [772d5ea6c68b650d] None
+  stage sample_fetch [9d9b24db69c61555] None
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 77708e4af4a4da70
+  undetermined node 78: its selectors are read again if this statement's rows decline it
+  undetermined node 0: its selectors are read again if this statement's rows decline it
+  undetermined node 34: its selectors are read again if this statement's rows decline it
+  requests (7, 0)
+  sent as plain: true
+budget 44: Ok(()); Ok(())
+budget 43: Err(QueryTooBroad(MetricSamples { cap: 43 })); Err(QueryTooBroad(MetricSamples { cap: 43 }))
+explain-only
+  listed 10976 2029298b6c2fa9c8 "WITH 1764984960000 AS grid_s"
+  listed 10062 d3f0987e7d92e7e9 "WITH 1764984960000 AS grid_s"
+  listed 2543 2938159848f3dcb5 "WITH 1764984960000 AS grid_s"
+  listed 4881 72644acc265162a2 "WITH 1764984960000 AS grid_s"
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage pushed_aggregate [121bc8a1bc3ae03f] None
+  stage series_resolution [label cache: 2 matching series] None
+  stage grouped_fetch [e98a064a3c6e43f6] None
+  stage pushed_aggregate [58100dcbb37424a7] None
+  stage pushed_aggregate [2be2315caec1ccdc] None
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 77708e4af4a4da70
+  undetermined node 78: its selectors are read again if this statement's rows decline it
+  undetermined node 0: its selectors are read again if this statement's rows decline it
+  undetermined node 34: its selectors are read again if this statement's rows decline it
+  requests (0, 0)
+
+=== a match in doubt, pushed again raw beside a join without one | None | sum(rate(m[12m]) / rate(n[12m])) or sum(rate(n[12m]) * on(job) rate(m[12m])) or max_over_time(h[12m])
+plain ["[] [(19af16e2980, 401c000000000000), (19af21df180, 3f93746ebe635dae), (19af228ee00, 3fac962fc962fc94)]"] Annotations { index: {}, items: [] }
+charge 44
+  requests (7, 0)
+  sent 11002 370decceb44c0af7 "WITH 1764984960000 AS grid_s"
+  sent 11994 0b5b964044fb2e7c "WITH 1764984960000 AS grid_s"
+  sent 3257 c5379f9b9e57f8c9 "WITH ifNull((SELECT count() "
+  sent 10052 fd4e514b92f1c00d "WITH 1764984960000 AS grid_s"
+  sent 10966 f10a1c38aa3609ae "WITH 1764984960000 AS grid_s"
+  sent 1146 92a81f1e06b407ce "(SELECT toUInt8(3) AS arm, f"
+  sent 1146 db0bea8024553536 "(SELECT toUInt8(3) AS arm, f"
+explained ["[] [(19af16e2980, 401c000000000000), (19af21df180, 3f93746ebe635dae), (19af228ee00, 3fac962fc962fc94)]"] Annotations { index: {}, items: [] }
+  stage rollup_lattice [] Some("lattice 12m on the request's steps")
+  stage series_resolution [label cache: 2 matching series] None
+  stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
+  stage series_resolution [label cache: 2 matching series] None
+  stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
+  stage series_resolution [label cache: 2 matching series] None
+  stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
+  stage series_resolution [label cache: 2 matching series] None
+  stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
+  stage series_resolution [label cache: 1 matching series] None
+  stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
+  stage pushed_aggregate [ece23bf7f124e80c] None
+  stage pushed_aggregate [b0f822f979636830] None
+  stage rollup_piece [80e68f9333a3fad7] Some("native histograms: read raw (1764983940000, 1764999360000]")
+  stage pushed_aggregate [47b535f6a980235d] Some("native histograms in the query: pushed again raw")
+  stage pushed_aggregate [45c704134efa6c27] Some("native histograms in the query: pushed again raw")
+  stage pushed_aggregate [declined: MatchCardinality] Some("issue #579 part 5: a step of the vector match raises today's matching error; the node's selectors take today's route")
+  stage sample_fetch [9b91b8e07c93f500] None
+  stage sample_fetch [f01387ade6628baa] None
+  metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
+  undetermined selector 4: what it sends after this statement depends on its rows
+  undetermined node 0: its selectors are read again if this statement's rows decline it
+  undetermined node 36: its selectors are read again if this statement's rows decline it
+  requests (7, 0)
+  sent as plain: true
+budget 44: Ok(()); Ok(())
+budget 43: Err(QueryTooBroad(MetricSamples { cap: 43 })); Err(QueryTooBroad(MetricSamples { cap: 43 }))
+explain-only
+  listed 11002 370decceb44c0af7 "WITH 1764984960000 AS grid_s"
+  listed 11994 0b5b964044fb2e7c "WITH 1764984960000 AS grid_s"
+  listed 3257 c5379f9b9e57f8c9 "WITH ifNull((SELECT count() "
+  stage rollup_lattice [] Some("lattice 12m on the request's steps")
+  stage series_resolution [label cache: 2 matching series] None
+  stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
+  stage series_resolution [label cache: 2 matching series] None
+  stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
+  stage series_resolution [label cache: 2 matching series] None
+  stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
+  stage series_resolution [label cache: 2 matching series] None
+  stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
+  stage series_resolution [label cache: 1 matching series] None
+  stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
+  stage pushed_aggregate [ece23bf7f124e80c] None
+  stage pushed_aggregate [b0f822f979636830] None
+  stage rollup_piece [80e68f9333a3fad7] None
+  metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
+  undetermined selector 4: what it sends after this statement depends on its rows
+  undetermined node 0: its selectors are read again if this statement's rows decline it
+  undetermined node 36: its selectors are read again if this statement's rows decline it
+  requests (0, 0)
+
+=== a match in doubt, pushed again raw beside a join without one | Some("t2") | sum(rate(m[12m]) / rate(n[12m])) or sum(rate(n[12m]) * on(job) rate(m[12m])) or max_over_time(h[12m])
+plain ["[] [(19af16e2980, 401c000000000000), (19af21df180, 3f93746ebe635dae), (19af228ee00, 3fac962fc962fc94)]"] Annotations { index: {}, items: [] }
+charge 44
+  requests (7, 0)
+  sent 11010 f66b4e3803d6ff0a "WITH 1764984960000 AS grid_s"
+  sent 12002 6aa6ce68a16d7904 "WITH 1764984960000 AS grid_s"
+  sent 3265 52a3029307b52972 "WITH ifNull((SELECT count() "
+  sent 10062 1226b722a9b2ff62 "WITH 1764984960000 AS grid_s"
+  sent 10976 5bd6c0c5554b6dee "WITH 1764984960000 AS grid_s"
+  sent 1150 106045a38f25ac75 "(SELECT toUInt8(3) AS arm, f"
+  sent 1150 d8bb2cfa2772f885 "(SELECT toUInt8(3) AS arm, f"
+explained ["[] [(19af16e2980, 401c000000000000), (19af21df180, 3f93746ebe635dae), (19af228ee00, 3fac962fc962fc94)]"] Annotations { index: {}, items: [] }
+  stage rollup_lattice [] Some("lattice 12m on the request's steps")
+  stage series_resolution [label cache: 2 matching series] None
+  stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
+  stage series_resolution [label cache: 2 matching series] None
+  stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
+  stage series_resolution [label cache: 2 matching series] None
+  stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
+  stage series_resolution [label cache: 2 matching series] None
+  stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
+  stage series_resolution [label cache: 1 matching series] None
+  stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
+  stage pushed_aggregate [1fa475bb23dd4b67] None
+  stage pushed_aggregate [7b522b5ca67e556a] None
+  stage rollup_piece [be94954c3e6e4dae] Some("native histograms: read raw (1764983940000, 1764999360000]")
+  stage pushed_aggregate [5c7ab002a5d3ca76] Some("native histograms in the query: pushed again raw")
+  stage pushed_aggregate [b9cc5496175a0f84] Some("native histograms in the query: pushed again raw")
+  stage pushed_aggregate [declined: MatchCardinality] Some("issue #579 part 5: a step of the vector match raises today's matching error; the node's selectors take today's route")
+  stage sample_fetch [afb5e0087ec6bc62] None
+  stage sample_fetch [bf8d929c2c723cad] None
+  metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
+  undetermined selector 4: what it sends after this statement depends on its rows
+  undetermined node 0: its selectors are read again if this statement's rows decline it
+  undetermined node 36: its selectors are read again if this statement's rows decline it
+  requests (7, 0)
+  sent as plain: true
+budget 44: Ok(()); Ok(())
+budget 43: Err(QueryTooBroad(MetricSamples { cap: 43 })); Err(QueryTooBroad(MetricSamples { cap: 43 }))
+explain-only
+  listed 11010 f66b4e3803d6ff0a "WITH 1764984960000 AS grid_s"
+  listed 12002 6aa6ce68a16d7904 "WITH 1764984960000 AS grid_s"
+  listed 3265 52a3029307b52972 "WITH ifNull((SELECT count() "
+  stage rollup_lattice [] Some("lattice 12m on the request's steps")
+  stage series_resolution [label cache: 2 matching series] None
+  stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
+  stage series_resolution [label cache: 2 matching series] None
+  stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
+  stage series_resolution [label cache: 2 matching series] None
+  stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
+  stage series_resolution [label cache: 2 matching series] None
+  stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
+  stage series_resolution [label cache: 1 matching series] None
+  stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
+  stage pushed_aggregate [1fa475bb23dd4b67] None
+  stage pushed_aggregate [7b522b5ca67e556a] None
+  stage rollup_piece [be94954c3e6e4dae] None
+  metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
+  undetermined selector 4: what it sends after this statement depends on its rows
+  undetermined node 0: its selectors are read again if this statement's rows decline it
+  undetermined node 36: its selectors are read again if this statement's rows decline it
+  requests (0, 0)
+
