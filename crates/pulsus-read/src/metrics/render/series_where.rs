@@ -342,8 +342,8 @@ impl SeriesWhere {
     /// Statement 1's `FROM … WHERE …`: the activity rows in the window
     /// whose IDs the lookup predicates select. A builder prepends its own
     /// projection.
-    pub(in crate::metrics) fn ids_from_where(&self, t: SeriesTables<'_>) -> String {
-        self.activity_read(t, "")
+    pub(in crate::metrics) fn ids_from_where(&self, tables: SeriesTables<'_>) -> String {
+        self.activity_read(tables, "")
     }
 
     /// Issue #913: statement 1 whole, its lookup computed once per
@@ -351,8 +351,8 @@ impl SeriesWhere {
     /// argument of one scalar subquery, so a statement that nests this
     /// text several times matches labels once, on the server that received
     /// it; the activity read around it runs wherever the statement reads.
-    pub(in crate::metrics) fn ids(&self, t: SeriesTables<'_>) -> String {
-        let (mut lines, set) = self.activity_parts(t, "");
+    pub(in crate::metrics) fn ids(&self, tables: SeriesTables<'_>) -> String {
+        let (mut lines, set) = self.activity_parts(tables, "");
         lines.insert(0, "SELECT fingerprint".to_string());
         if let Some(set) = set {
             lines.push("  AND fingerprint IN (".to_string());
@@ -369,11 +369,11 @@ impl SeriesWhere {
     /// Statement 2 whole: each series the lookup predicates select whose
     /// ID the activity read finds in the window, with its own name and
     /// labels, once.
-    pub(in crate::metrics) fn with_labels(&self, t: SeriesTables<'_>) -> String {
-        let r = table_read(t.labels, None, &self.lit);
+    pub(in crate::metrics) fn with_labels(&self, tables: SeriesTables<'_>) -> String {
+        let labels_read = table_read(tables.labels, None, &self.lit);
         // On the index route the ID set decides every matcher, so the
         // outer read repeats none of them.
-        let on_index = self.index_route(t).is_some();
+        let on_index = self.index_route(tables).is_some();
         let preds = std::fmt::from_fn(|f| {
             if !on_index {
                 for pred in &self.lookup {
@@ -396,9 +396,9 @@ impl SeriesWhere {
              )\n\
              GROUP BY fingerprint\n\
              ORDER BY metric_name, fingerprint",
-            r.from(),
-            r.org(),
-            self.activity_read(t, "      ")
+            labels_read.from(),
+            labels_read.org(),
+            self.activity_read(tables, "      ")
         ))
     }
 
@@ -410,8 +410,8 @@ impl SeriesWhere {
 
     /// Issue #635: the distinct label keys of the series this read selects,
     /// from the label index.
-    pub(in crate::metrics) fn label_keys(&self, t: SeriesTables<'_>) -> String {
-        let r = table_read(t.label_index.unwrap_or_default(), None, &self.lit);
+    pub(in crate::metrics) fn label_keys(&self, tables: SeriesTables<'_>) -> String {
+        let index_read = table_read(tables.label_index.unwrap_or_default(), None, &self.lit);
         sql_text(format_args!(
             "SELECT DISTINCT key\n\
              FROM {}\n\
@@ -421,16 +421,16 @@ impl SeriesWhere {
              {}\n\
              \x20 )\n\
              ORDER BY key",
-            r.from(),
-            r.org(),
-            self.activity_read(t, "    ")
+            index_read.from(),
+            index_read.org(),
+            self.activity_read(tables, "    ")
         ))
     }
 
     /// Issue #635: the distinct values of `key` over the series this read
     /// selects, from the label index.
-    pub(in crate::metrics) fn label_values(&self, key: &str, t: SeriesTables<'_>) -> String {
-        let r = table_read(t.label_index.unwrap_or_default(), None, &self.lit);
+    pub(in crate::metrics) fn label_values(&self, key: &str, tables: SeriesTables<'_>) -> String {
+        let index_read = table_read(tables.label_index.unwrap_or_default(), None, &self.lit);
         sql_text(format_args!(
             "SELECT DISTINCT value\n\
              FROM {}\n\
@@ -441,30 +441,34 @@ impl SeriesWhere {
              {}\n\
              \x20 )\n\
              ORDER BY value",
-            r.from(),
-            r.org(),
+            index_read.from(),
+            index_read.org(),
             ch_string(key),
-            self.activity_read(t, "    ")
+            self.activity_read(tables, "    ")
         ))
     }
 
     /// The index route's matchers and both index tables, when the read may
-    /// take the route and `t` names both tables; `None` sends the read to
+    /// take the route and `tables` names both tables; `None` sends the read to
     /// the lookup.
     #[allow(clippy::type_complexity)]
     fn index_route<'t>(
         &self,
-        t: SeriesTables<'t>,
+        tables: SeriesTables<'t>,
     ) -> Option<(&[(LabelMatcher, bool)], &'t str, &'t str)> {
-        Some((self.index.as_deref()?, t.label_index?, t.label_values?))
+        Some((
+            self.index.as_deref()?,
+            tables.label_index?,
+            tables.label_values?,
+        ))
     }
 
     /// The activity read, every line indented by `indent`: the window, then
     /// the IDs the matchers select — from the label index when the read
-    /// takes the index route and `t` names both index tables, from the
+    /// takes the index route and `tables` names both index tables, from the
     /// lookup's predicates otherwise, when there are any.
-    fn activity_read(&self, t: SeriesTables<'_>, indent: &str) -> String {
-        let (mut lines, set) = self.activity_parts(t, indent);
+    fn activity_read(&self, tables: SeriesTables<'_>, indent: &str) -> String {
+        let (mut lines, set) = self.activity_parts(tables, indent);
         if let Some(set) = set {
             lines.push(format!("{indent}  AND fingerprint IN ("));
             lines.extend(set);
@@ -479,10 +483,10 @@ impl SeriesWhere {
     /// scope and no matcher selects IDs.
     fn activity_parts(
         &self,
-        t: SeriesTables<'_>,
+        tables: SeriesTables<'_>,
         indent: &str,
     ) -> (Vec<String>, Option<Vec<String>>) {
-        let series = table_read(t.series, None, &self.lit);
+        let series = table_read(tables.series, None, &self.lit);
         let mut lines = vec![
             sql_text(format_args!("{indent}FROM {}", series.from())),
             sql_text(format_args!("{indent}WHERE {}", series.org())),
@@ -491,14 +495,14 @@ impl SeriesWhere {
             lines.push(format!("{indent}  AND {cond}"));
         }
         let mut set = Vec::new();
-        if let Some((roles, index_table, values_table)) = self.index_route(t) {
-            let row = |m: &LabelMatcher, e: bool| {
-                let r = table_read(index_table, None, &self.lit);
+        if let Some((roles, index_table, values_table)) = self.index_route(tables) {
+            let row = |matcher: &LabelMatcher, matches_empty: bool| {
+                let index_read = table_read(index_table, None, &self.lit);
                 sql_text(format_args!(
                     "SELECT fingerprint FROM {} WHERE {} AND {}",
-                    r.from(),
-                    r.org(),
-                    index_row(m, e, values_table, &self.lit)
+                    index_read.from(),
+                    index_read.org(),
+                    index_row(matcher, matches_empty, values_table, &self.lit)
                 ))
             };
             let positive: Vec<String> = roles
@@ -531,10 +535,16 @@ impl SeriesWhere {
                 }
             }
         } else if !self.lookup.is_empty() {
-            let r = table_read(t.labels, None, &self.lit);
+            let labels_read = table_read(tables.labels, None, &self.lit);
             set.push(format!("{indent}    SELECT fingerprint"));
-            set.push(sql_text(format_args!("{indent}    FROM {}", r.from())));
-            set.push(sql_text(format_args!("{indent}    WHERE {}", r.org())));
+            set.push(sql_text(format_args!(
+                "{indent}    FROM {}",
+                labels_read.from()
+            )));
+            set.push(sql_text(format_args!(
+                "{indent}    WHERE {}",
+                labels_read.org()
+            )));
             for pred in &self.lookup {
                 set.push(format!("{indent}      AND {pred}"));
             }
@@ -582,15 +592,15 @@ pub(crate) fn profile_series_where(t: &Tenant, w: DataWindow, f: &str, ms: &[Mat
 
 /// Issue #989 step 6.1: a profile series read's `FROM` and `WHERE` lines,
 /// its table and its tenant from one read.
-fn profile_head(t: &Tenant, w: DataWindow, f: &str) -> String {
-    let (first, _) = day_and_hour(w.start_ms);
-    let (last, _) = day_and_hour(w.end_ms);
-    let lit = TenantLit::of(t);
-    let r = table_read(f, None, &lit);
+fn profile_head(tenant: &Tenant, window: DataWindow, from: &str) -> String {
+    let (first, _) = day_and_hour(window.start_ms);
+    let (last, _) = day_and_hour(window.end_ms);
+    let lit = TenantLit::of(tenant);
+    let series_read = table_read(from, None, &lit);
     sql_text(format_args!(
         "FROM {}\nWHERE {} AND day BETWEEN '{}' AND '{}'",
-        r.from(),
-        r.org(),
+        series_read.from(),
+        series_read.org(),
         day_text(first),
         day_text(last)
     ))
@@ -650,9 +660,9 @@ fn anchored_re2_literal(pattern: &str) -> String {
 
 /// `Some(literal)` for the two ops whose value is a regex, `None` for the
 /// two whose value is a literal string and is never compiled.
-fn matcher_regex_literal(m: &LabelMatcher) -> Option<String> {
-    match m.op {
-        MatchOp::Re | MatchOp::Nre => Some(anchored_re2_literal(&m.value)),
+fn matcher_regex_literal(matcher: &LabelMatcher) -> Option<String> {
+    match matcher.op {
+        MatchOp::Re | MatchOp::Nre => Some(anchored_re2_literal(&matcher.value)),
         MatchOp::Eq | MatchOp::Neq => None,
     }
 }
@@ -660,18 +670,21 @@ fn matcher_regex_literal(m: &LabelMatcher) -> Option<String> {
 /// One matcher, against whichever column `target` names. Label keys are
 /// always string literals (see `super::super::sql`'s escaping table) — never
 /// `ch_ident`, which is reserved for trusted schema identifiers.
-fn predicate(m: &LabelMatcher, target: MatcherTarget) -> String {
+fn predicate(matcher: &LabelMatcher, target: MatcherTarget) -> String {
     let column = match target {
-        MatcherTarget::Labels => format!("JSONExtractString(labels, {})", ch_string(&m.key)),
+        MatcherTarget::Labels => format!("JSONExtractString(labels, {})", ch_string(&matcher.key)),
         MatcherTarget::MetricNameColumn => "metric_name".to_string(),
         MatcherTarget::ProfileTypeColumn => "type_id".to_string(),
         MatcherTarget::ServiceColumn => "service".to_string(),
     };
-    match m.op {
-        MatchOp::Eq => format!("{column} = {}", ch_string(&m.value)),
-        MatchOp::Neq => format!("{column} != {}", ch_string(&m.value)),
-        MatchOp::Re => format!("match({column}, {})", anchored_re2_literal(&m.value)),
-        MatchOp::Nre => format!("NOT match({column}, {})", anchored_re2_literal(&m.value)),
+    match matcher.op {
+        MatchOp::Eq => format!("{column} = {}", ch_string(&matcher.value)),
+        MatchOp::Neq => format!("{column} != {}", ch_string(&matcher.value)),
+        MatchOp::Re => format!("match({column}, {})", anchored_re2_literal(&matcher.value)),
+        MatchOp::Nre => format!(
+            "NOT match({column}, {})",
+            anchored_re2_literal(&matcher.value)
+        ),
     }
 }
 
@@ -698,11 +711,11 @@ fn index_row(m: &LabelMatcher, matches_empty: bool, values_table: &str, lit: &Te
             } else {
                 "match"
             };
-            let r = table_read(values_table, None, lit);
+            let values_read = table_read(values_table, None, lit);
             sql_text(format_args!(
                 "key = {key} AND value IN (SELECT value FROM {} WHERE {} AND key = {key} AND {test}(value, {}))",
-                r.from(),
-                r.org(),
+                values_read.from(),
+                values_read.org(),
                 anchored_re2_literal(&m.value)
             ))
         }
@@ -808,7 +821,7 @@ mod tests {
 
         let names = [m(MatchOp::Re, "__name__", "up|down")];
         let labels = [m(MatchOp::Eq, "job", "api")];
-        let w = SeriesWhere::activity(
+        let series_where = SeriesWhere::activity(
             &no_tenant(),
             evening(),
             Lookup {
@@ -818,7 +831,7 @@ mod tests {
             },
         );
         assert_eq!(
-            w.ids_from_where(lookup()),
+            series_where.ids_from_where(lookup()),
             "FROM metric_series\n\
              WHERE org_id = ''\n\
              \x20 AND day BETWEEN '2026-09-07' AND '2026-09-07'\n\
@@ -1000,12 +1013,12 @@ mod tests {
                 "pub(in crate::metrics) matchers: &'a [LabelMatcher],",
                 "pub(in crate::metrics) struct SeriesWhere {",
                 "pub(in crate::metrics) fn activity(",
-                "pub(in crate::metrics) fn ids_from_where(&self, t: SeriesTables<'_>) -> String {",
-                "pub(in crate::metrics) fn ids(&self, t: SeriesTables<'_>) -> String {",
-                "pub(in crate::metrics) fn with_labels(&self, t: SeriesTables<'_>) -> String {",
+                "pub(in crate::metrics) fn ids_from_where(&self, tables: SeriesTables<'_>) -> String {",
+                "pub(in crate::metrics) fn ids(&self, tables: SeriesTables<'_>) -> String {",
+                "pub(in crate::metrics) fn with_labels(&self, tables: SeriesTables<'_>) -> String {",
                 "pub(in crate::metrics) fn labelled(&self, tables: SeriesTables<'_>) -> BareText {",
-                "pub(in crate::metrics) fn label_keys(&self, t: SeriesTables<'_>) -> String {",
-                "pub(in crate::metrics) fn label_values(&self, key: &str, t: SeriesTables<'_>) -> String {",
+                "pub(in crate::metrics) fn label_keys(&self, tables: SeriesTables<'_>) -> String {",
+                "pub(in crate::metrics) fn label_values(&self, key: &str, tables: SeriesTables<'_>) -> String {",
                 "pub(crate) fn profile_series(t: &Tenant, w: DataWindow, from: &str, ms: &[LabelMatcher]) -> String {",
                 "pub(crate) fn profile_series_where(t: &Tenant, w: DataWindow, f: &str, ms: &[Matcher]) -> String {",
                 "pub(crate) fn profile_service_terms(ms: &[Matcher]) -> String {",
@@ -1166,7 +1179,7 @@ mod tests {
     fn index_row_scopes_the_values_sub_query() {
         let header = http::HeaderValue::from_static("tenant-q");
         let tenant = Tenant::from_header(Some(&header), false).expect("a tenant");
-        let t = SeriesTables {
+        let tables = SeriesTables {
             series: "metric_series",
             labels: "metric_labels",
             label_index: Some("metric_label_index"),
@@ -1188,7 +1201,7 @@ mod tests {
                     matchers: &matchers,
                 },
             )
-            .ids_from_where(t);
+            .ids_from_where(tables);
             assert!(
                 sql.contains("FROM metric_label_values WHERE org_id = 'tenant-q' AND key ="),
                 "{matchers:?}:\n{sql}"
@@ -1202,7 +1215,7 @@ mod tests {
     fn the_scope_leads_the_lookup_predicates() {
         let scope = ["metric_name = 'up'".to_string()];
         let labels = [m(MatchOp::Eq, "job", "api")];
-        let w = SeriesWhere::activity(
+        let series_where = SeriesWhere::activity(
             &no_tenant(),
             window(),
             Lookup {
@@ -1212,11 +1225,11 @@ mod tests {
             },
         );
         assert!(
-            w.ids_from_where(sl()).ends_with(
+            series_where.ids_from_where(sl()).ends_with(
                 "    WHERE org_id = ''\n      AND metric_name = 'up'\n      AND JSONExtractString(labels, 'job') = 'api'\n  )"
             ),
             "{}",
-            w.ids_from_where(sl())
+            series_where.ids_from_where(sl())
         );
         let none = SeriesWhere::activity(
             &no_tenant(),
@@ -1247,7 +1260,7 @@ mod tests {
         let t2 = t2();
         let names = [m(MatchOp::Re, "__name__", "up|down")];
         let labels = [m(MatchOp::Eq, "job", "api"), m(MatchOp::Re, "k", "a.*")];
-        let w = SeriesWhere::activity(
+        let series_where = SeriesWhere::activity(
             &t2,
             evening(),
             Lookup {
@@ -1258,12 +1271,12 @@ mod tests {
         );
         check(
             &[
-                ("S29 ids", w.ids_from_where(lookup())),
-                ("S29 labels", w.with_labels(lookup())),
-                ("S29 keys", w.label_keys(lookup())),
-                ("S29 values", w.label_values("job", lookup())),
-                ("S29 index", w.ids_from_where(indexed())),
-                ("S29 index labels", w.with_labels(indexed())),
+                ("S29 ids", series_where.ids_from_where(lookup())),
+                ("S29 labels", series_where.with_labels(lookup())),
+                ("S29 keys", series_where.label_keys(lookup())),
+                ("S29 values", series_where.label_values("job", lookup())),
+                ("S29 index", series_where.ids_from_where(indexed())),
+                ("S29 index labels", series_where.with_labels(indexed())),
                 ("S30", profile_head(&t2, evening(), "metric_profile_series")),
             ],
             T6_4_SERIES_WHERE,
@@ -1536,24 +1549,41 @@ mod tests {
             ),
         ];
         for (scope, names, labels) in cases {
-            let w = read(&scope, &names, &labels);
-            assert_eq!(w.ids_from_where(indexed()), w.ids_from_where(lookup()));
-            assert_eq!(w.with_labels(indexed()), w.with_labels(lookup()));
+            let series_where = read(&scope, &names, &labels);
+            assert_eq!(
+                series_where.ids_from_where(indexed()),
+                series_where.ids_from_where(lookup())
+            );
+            assert_eq!(
+                series_where.with_labels(indexed()),
+                series_where.with_labels(lookup())
+            );
             assert!(
-                !w.ids_from_where(indexed()).contains("metric_label_index"),
+                !series_where
+                    .ids_from_where(indexed())
+                    .contains("metric_label_index"),
                 "{labels:?}"
             );
         }
         // An index-eligible read with no index table named.
-        let w = read(&[], &[], &[m(MatchOp::Eq, "job", "api")]);
+        let series_where = read(&[], &[], &[m(MatchOp::Eq, "job", "api")]);
         let half = SeriesTables {
             label_values: None,
             ..indexed()
         };
-        assert!(!w.ids_from_where(half).contains("metric_label_index"));
-        assert!(!w.ids_from_where(lookup()).contains("metric_label_index"));
         assert!(
-            w.ids_from_where(lookup())
+            !series_where
+                .ids_from_where(half)
+                .contains("metric_label_index")
+        );
+        assert!(
+            !series_where
+                .ids_from_where(lookup())
+                .contains("metric_label_index")
+        );
+        assert!(
+            series_where
+                .ids_from_where(lookup())
                 .contains("WHERE org_id = ''\n      AND JSONExtractString(labels, 'job') = 'api'")
         );
     }

@@ -206,11 +206,11 @@ fn name_regex_filter(pattern: &str, job: Option<&str>) -> DiscoveryFilter {
             value: pattern.to_string(),
         }],
         matchers: job
-            .map(|v| {
+            .map(|job| {
                 vec![LabelMatcher {
                     key: "job".to_string(),
                     op: MatchOp::Eq,
-                    value: v.to_string(),
+                    value: job.to_string(),
                 }]
             })
             .unwrap_or_default(),
@@ -471,23 +471,23 @@ struct SeedLabelRow {
 async fn seed_series_rows(client: &ChClient, rows: &[SeedSeriesRow]) {
     let activity: Vec<SeedActivityRow> = rows
         .iter()
-        .map(|r| SeedActivityRow {
+        .map(|row| SeedActivityRow {
             org_id: String::new(),
-            day: r.unix_milli.div_euclid(86_400_000) as u16,
-            fingerprint: r.fingerprint,
-            metric_name: r.metric_name.clone(),
-            hours: 1u32 << (r.unix_milli.rem_euclid(86_400_000) / 3_600_000),
+            day: row.unix_milli.div_euclid(86_400_000) as u16,
+            fingerprint: row.fingerprint,
+            metric_name: row.metric_name.clone(),
+            hours: 1u32 << (row.unix_milli.rem_euclid(86_400_000) / 3_600_000),
         })
         .collect();
     let labels: Vec<SeedLabelRow> = rows
         .iter()
-        .map(|r| SeedLabelRow {
+        .map(|row| SeedLabelRow {
             org_id: String::new(),
-            metric_name: r.metric_name.clone(),
-            fingerprint: r.fingerprint,
-            labels: r.labels.clone(),
-            first_seen: r.unix_milli,
-            last_seen: r.unix_milli,
+            metric_name: row.metric_name.clone(),
+            fingerprint: row.fingerprint,
+            labels: row.labels.clone(),
+            first_seen: row.unix_milli,
+            last_seen: row.unix_milli,
         })
         .collect();
     client

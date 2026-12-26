@@ -20,8 +20,8 @@ use std::time::Duration;
 /// server-side bound so the two render identically. Rounds up so a
 /// sub-second remainder is not silently dropped to a stricter-than-requested
 /// deadline.
-pub(crate) fn max_execution_time_secs(d: Duration) -> String {
-    let secs = d.as_secs_f64().max(0.001);
+pub(crate) fn max_execution_time_secs(duration: Duration) -> String {
+    let secs = duration.as_secs_f64().max(0.001);
     format!("{secs:.3}")
 }
 
@@ -669,7 +669,7 @@ impl QuerySettings {
     /// answering with what it had read. A caller that means to cut an answer
     /// short sets its own mode after this.
     pub fn answer_pins(self, prune_by_sharding_key: bool, skip_unavailable_shards: bool) -> Self {
-        let mut s = self
+        let mut settings = self
             .set("skip_unavailable_shards", u8::from(skip_unavailable_shards))
             .set(
                 "skip_unavailable_shards_mode",
@@ -683,17 +683,17 @@ impl QuerySettings {
             .set("enable_parallel_replicas", 0u64)
             .set("max_parallel_replicas", 1u64);
         for name in &ANSWER_PIN_NAMES[6..] {
-            s = s.set(name, "throw");
+            settings = settings.set(name, "throw");
         }
-        s
+        settings
     }
 
     /// Couples the client-side deadline to the server-side
     /// `max_execution_time` (edge case #4 — a query-timeout split-brain
     /// otherwise leaves the server running an abandoned query, or the
     /// client cancelling a query the server would have finished).
-    pub fn with_max_execution_time(self, d: Duration) -> Self {
-        self.set("max_execution_time", max_execution_time_secs(d))
+    pub fn with_max_execution_time(self, duration: Duration) -> Self {
+        self.set("max_execution_time", max_execution_time_secs(duration))
     }
 
     /// Write-side quorum consistency (issue #114). Returns `self` unchanged
@@ -779,12 +779,12 @@ impl QuerySettings {
     /// SQL text).
     pub(crate) fn apply_to_query(
         &self,
-        mut q: clickhouse::query::Query,
+        mut query: clickhouse::query::Query,
     ) -> clickhouse::query::Query {
         for (k, v) in &self.0 {
-            q = q.with_setting(k, v);
+            query = query.with_setting(k, v);
         }
-        q
+        query
     }
 
     /// Renders the ` SETTINGS k=v, ...` SQL suffix this settings set would
@@ -827,10 +827,10 @@ mod tests {
     /// order.
     #[test]
     fn entries_exposes_every_key_value_pair_in_insertion_order() {
-        let s = QuerySettings::new()
+        let settings = QuerySettings::new()
             .set("max_query_size", 8_388_608u64)
             .set("query_id", "abc");
-        let got: Vec<(&str, &str)> = s.entries().collect();
+        let got: Vec<(&str, &str)> = settings.entries().collect();
         assert_eq!(
             got,
             vec![("max_query_size", "8388608"), ("query_id", "abc")]
@@ -847,9 +847,9 @@ mod tests {
 
     #[test]
     fn clustered_reader_emits_exactly_the_five_schemas_settings() {
-        let s = QuerySettings::clustered_reader(true);
+        let settings = QuerySettings::clustered_reader(true);
         assert_eq!(
-            s.render_suffix(),
+            settings.render_suffix(),
             " SETTINGS optimize_skip_unused_shards = 1, \
              optimize_distributed_group_by_sharding_key = 1, \
              distributed_aggregation_memory_efficient = 1, \
@@ -874,9 +874,9 @@ mod tests {
     /// emits nothing (off = pre-#114 insert).
     #[test]
     fn with_insert_quorum_emits_the_trio_in_ms_and_nothing_when_off() {
-        let s = QuerySettings::new().with_insert_quorum(2, false, Duration::from_secs(5));
+        let settings = QuerySettings::new().with_insert_quorum(2, false, Duration::from_secs(5));
         assert_eq!(
-            s.render_suffix(),
+            settings.render_suffix(),
             " SETTINGS insert_quorum = 2, insert_quorum_parallel = 0, insert_quorum_timeout = 5000"
         );
         let off = QuerySettings::new().with_insert_quorum(0, true, Duration::from_secs(5));
@@ -899,62 +899,62 @@ mod tests {
     /// deduplication, and so defeats the token rather than splitting a push.
     #[test]
     fn the_landing_insert_pins_every_limit_that_forms_a_block() {
-        let s = QuerySettings::landing_insert("tok-1", 1_048_576);
+        let settings = QuerySettings::landing_insert("tok-1", 1_048_576);
         assert_eq!(
-            s.get("max_insert_block_size"),
+            settings.get("max_insert_block_size"),
             Some("1048576"),
             "the row ceiling admission refuses against"
         );
         assert_eq!(
-            s.get("max_insert_block_size_bytes"),
+            settings.get("max_insert_block_size_bytes"),
             Some("0"),
             "the byte limit on the blocks an insert forms must not participate"
         );
         assert_eq!(
-            s.get("input_format_max_block_size_bytes"),
+            settings.get("input_format_max_block_size_bytes"),
             Some("0"),
             "nor the byte limit on the blocks the input format forms"
         );
         assert_eq!(
-            s.get("min_insert_block_size_rows"),
+            settings.get("min_insert_block_size_rows"),
             Some("1048576"),
             "the minimum pair emits a block when BOTH are reached, so the row \
              half is pinned to the same ceiling as the maximum's"
         );
         assert_eq!(
-            s.get("min_insert_block_size_bytes"),
+            settings.get("min_insert_block_size_bytes"),
             Some("0"),
             "and the byte half must not participate"
         );
         assert_eq!(
-            s.get("input_format_connection_handling"),
+            settings.get("input_format_connection_handling"),
             Some("0"),
             "the one that makes deduplication impossible when enabled, which \
              defeats the token rather than splitting the push"
         );
         assert_eq!(
-            s.get("input_format_max_block_wait_ms"),
+            settings.get("input_format_max_block_wait_ms"),
             Some("0"),
             "nor may a block be emitted because time passed"
         );
         assert_eq!(
-            s.get("insert_deduplication_token"),
+            settings.get("insert_deduplication_token"),
             Some("tok-1"),
             "the minted token is what makes a resend safe"
         );
         assert_eq!(
-            s.get("deduplicate_insert"),
+            settings.get("deduplicate_insert"),
             Some("enable"),
             "it overrides insert_deduplicate and async_insert_deduplicate, so \
              one pin closes all three"
         );
         assert_eq!(
-            s.get("deduplicate_blocks_in_dependent_materialized_views"),
+            settings.get("deduplicate_blocks_in_dependent_materialized_views"),
             Some("1"),
             "and the views each check their own window"
         );
         assert_eq!(
-            s.entries().count(),
+            settings.entries().count(),
             23,
             "the pinned set is closed: a setting added to it without a row in \
              landing_insert's table, and without its required-name entry, is \
@@ -1023,14 +1023,14 @@ mod tests {
     /// the source block was not.
     #[test]
     fn the_landing_insert_pins_the_four_view_settings() {
-        let s = QuerySettings::landing_insert("t1", 1_048_576);
+        let settings = QuerySettings::landing_insert("t1", 1_048_576);
         for key in [
             "materialized_views_ignore_errors",
             "ignore_materialized_views_with_dropped_target_table",
             "min_insert_block_size_rows_for_materialized_views",
             "min_insert_block_size_bytes_for_materialized_views",
         ] {
-            assert_eq!(s.get(key), Some("0"), "{key}");
+            assert_eq!(settings.get(key), Some("0"), "{key}");
         }
     }
 
@@ -1116,8 +1116,8 @@ mod tests {
     fn answer_pins_set_exactly_the_pinned_list() {
         for prune in [false, true] {
             for skip in [false, true] {
-                let s = QuerySettings::new().answer_pins(prune, skip);
-                let got: Vec<(&str, &str)> = s.entries().collect();
+                let settings = QuerySettings::new().answer_pins(prune, skip);
+                let got: Vec<(&str, &str)> = settings.entries().collect();
                 let mut want: Vec<(&str, String)> = vec![
                     ("skip_unavailable_shards", u8::from(skip).to_string()),
                     (

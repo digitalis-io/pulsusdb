@@ -161,27 +161,27 @@ fn re2_reject_detail(message: &str) -> String {
 /// the pre-#398 `500`; a false 241 only relabels an already-failing query;
 /// and this mapper is a pure function of the already-parsed `code` for the
 /// memory arm, so it inherited #412's fix with no edit here.
-fn map_metrics_read_error(e: ChError, read_max_memory_bytes: u64) -> ReadError {
+fn map_metrics_read_error(error: ChError, read_max_memory_bytes: u64) -> ReadError {
     if let ChError::Server {
         code: CODE_MEMORY_LIMIT_EXCEEDED,
         ..
-    } = &e
+    } = &error
     {
         return ReadError::QueryTooBroad(TooBroadReason::PromqlReadMemory {
             budget_bytes: read_max_memory_bytes,
         });
     }
-    if let Some(detail) = regex_rejection_detail(&e) {
+    if let Some(detail) = regex_rejection_detail(&error) {
         return ReadError::Promql(PromqlError::InvalidRegexMatcher { detail });
     }
-    ReadError::Clickhouse(e)
+    ReadError::Clickhouse(error)
 }
 
 /// The client-facing detail of a statement refused with code 427 — a label
 /// matcher's regex RE2 cannot compile — and `None` for every other error.
 /// The one 427 rule of the metrics and profiles paths (issue #820).
-pub(crate) fn regex_rejection_detail(e: &ChError) -> Option<String> {
-    match e {
+pub(crate) fn regex_rejection_detail(error: &ChError) -> Option<String> {
+    match error {
         ChError::Server {
             code: CODE_CANNOT_COMPILE_REGEXP,
             message,
@@ -212,7 +212,7 @@ impl std::fmt::Debug for MetricsDispatch {
 /// unbalanced parenthesis or a quote left open. Text inside quotes is not
 /// read as keywords.
 pub(crate) fn one_table_per_access(sql: &str, supplied: &[Option<&str>]) -> bool {
-    let b = sql.as_bytes();
+    let bytes = sql.as_bytes();
     // How many parentheses are open, and at which depth the outermost one
     // opened by an `IN` is. Nothing is allocated: the check runs this as it
     // marks a statement (issue #989 step 9c).
@@ -220,38 +220,38 @@ pub(crate) fn one_table_per_access(sql: &str, supplied: &[Option<&str>]) -> bool
     let mut in_at: Option<usize> = None;
     let mut after_in = false;
     let mut i = 0;
-    while i < b.len() {
-        let c = b[i];
-        if c == b'\'' || c == b'"' || c == b'`' {
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte == b'\'' || byte == b'"' || byte == b'`' {
             // A quoted literal or identifier: `\x` and a doubled quote
             // stay inside it.
             i += 1;
             loop {
-                match b.get(i) {
+                match bytes.get(i) {
                     None => return false,
                     Some(b'\\') => i += 2,
-                    Some(&q) if q == c && b.get(i + 1) == Some(&c) => i += 2,
-                    Some(&q) if q == c => break,
+                    Some(&q) if q == byte && bytes.get(i + 1) == Some(&byte) => i += 2,
+                    Some(&q) if q == byte => break,
                     Some(_) => i += 1,
                 }
             }
             i += 1;
             continue;
         }
-        if c.is_ascii_whitespace() {
+        if byte.is_ascii_whitespace() {
             i += 1;
             continue;
         }
-        if after_in && c != b'(' {
+        if after_in && byte != b'(' {
             return false;
         }
-        if c == b'(' {
+        if byte == b'(' {
             depth += 1;
             if after_in && in_at.is_none() {
                 in_at = Some(depth);
             }
             after_in = false;
-        } else if c == b')' {
+        } else if byte == b')' {
             if depth == 0 {
                 return false;
             }
@@ -259,9 +259,9 @@ pub(crate) fn one_table_per_access(sql: &str, supplied: &[Option<&str>]) -> bool
                 in_at = None;
             }
             depth -= 1;
-        } else if c.is_ascii_alphanumeric() || c == b'_' {
+        } else if byte.is_ascii_alphanumeric() || byte == b'_' {
             let start = i;
-            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
             let word = &sql[start..i];
@@ -271,17 +271,19 @@ pub(crate) fn one_table_per_access(sql: &str, supplied: &[Option<&str>]) -> bool
                 // P3b: `FROM` a table sent with the request is no table
                 // access.
                 let mut j = i;
-                while j < b.len() && b[j].is_ascii_whitespace() {
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                     j += 1;
                 }
-                let mut k = j;
-                while k < b.len() && (b[k].is_ascii_alphanumeric() || b[k] == b'_') {
-                    k += 1;
+                let mut name_end = j;
+                while name_end < bytes.len()
+                    && (bytes[name_end].is_ascii_alphanumeric() || bytes[name_end] == b'_')
+                {
+                    name_end += 1;
                 }
-                if !supplied.contains(&Some(&sql[j..k])) {
+                if !supplied.contains(&Some(&sql[j..name_end])) {
                     return false;
                 }
-                i = k;
+                i = name_end;
             }
             continue;
         }
@@ -646,17 +648,17 @@ const CODE_TOO_MANY_BYTES: i32 = 307;
 /// result-byte codes are the answer's byte refusal, and every other error
 /// is [`map_metrics_read_error`]'s, which is unchanged — so no other
 /// metrics read can produce the refusal.
-pub(crate) fn map_exemplar_read_error(e: ChError, read_max_memory_bytes: u64) -> ReadError {
+pub(crate) fn map_exemplar_read_error(error: ChError, read_max_memory_bytes: u64) -> ReadError {
     if let ChError::Server {
         code: CODE_TOO_MANY_ROWS_OR_BYTES | CODE_TOO_MANY_BYTES,
         ..
-    } = &e
+    } = &error
     {
         return ReadError::QueryTooBroad(TooBroadReason::ExemplarAnswerBytes {
             budget_bytes: EXEMPLAR_ANSWER_BYTES as u64,
         });
     }
-    map_metrics_read_error(e, read_max_memory_bytes)
+    map_metrics_read_error(error, read_max_memory_bytes)
 }
 
 /// What one exemplar statement's drain ends with (issue #501 part 2).
@@ -1290,13 +1292,13 @@ mod tests {
 
     #[test]
     fn non_server_errors_pass_through_as_clickhouse_errors() {
-        for e in [
+        for error in [
             ChError::Timeout("deadline".to_string()),
             ChError::Connect("refused".to_string()),
             ChError::Decode("bad row".to_string()),
         ] {
-            let expected = e.to_string();
-            match map_metrics_read_error(e, TEST_READ_MEM) {
+            let expected = error.to_string();
+            match map_metrics_read_error(error, TEST_READ_MEM) {
                 ReadError::Clickhouse(inner) => assert_eq!(inner.to_string(), expected),
                 other => panic!("expected passthrough, got {other:?}"),
             }
@@ -1309,11 +1311,11 @@ mod tests {
     #[test]
     fn only_the_exemplar_reads_map_the_result_byte_codes() {
         for code in [396, 307] {
-            let e = || ChError::Server {
+            let limit_error = || ChError::Server {
                 code,
                 message: "DB::Exception: Limit for result exceeded".to_string(),
             };
-            match map_exemplar_read_error(e(), TEST_READ_MEM) {
+            match map_exemplar_read_error(limit_error(), TEST_READ_MEM) {
                 ReadError::QueryTooBroad(
                     reason @ TooBroadReason::ExemplarAnswerBytes { budget_bytes },
                 ) => {
@@ -1327,7 +1329,7 @@ mod tests {
                 }
                 other => panic!("{code}: expected the exemplar refusal, got {other:?}"),
             }
-            match map_metrics_read_error(e(), TEST_READ_MEM) {
+            match map_metrics_read_error(limit_error(), TEST_READ_MEM) {
                 ReadError::Clickhouse(ChError::Server { code: c, .. }) => assert_eq!(c, code),
                 other => panic!("{code}: the metrics mapper must pass it through, got {other:?}"),
             }
@@ -1612,7 +1614,7 @@ mod tests {
     fn a_merged_read_keeps_the_lag_guard() {
         use super::super::render::sample::{PairedPart, paired_fetch_merged};
         let fp = |v: u128| pulsus_model::Fingerprint::from_raw(v).sql_literal();
-        let (a, b, c) = ([fp(101), fp(205)], [fp(205), fp(990)], [fp(101)]);
+        let (first, second, third) = ([fp(101), fp(205)], [fp(205), fp(990)], [fp(101)]);
         let part = |fps, upper_incl_ms| PairedPart {
             fps,
             lower_excl_ms: 1000,
@@ -1623,7 +1625,11 @@ mod tests {
             &tenant,
             "metric_samples",
             "metric_hist_samples",
-            &[part(&a, 301000), part(&b, 301000), part(&c, 601000)],
+            &[
+                part(&first, 301000),
+                part(&second, 301000),
+                part(&third, 601000),
+            ],
         );
         assert!(
             sql.contains("FROM metric_samples") && sql.contains("FROM metric_hist_samples AS hs"),

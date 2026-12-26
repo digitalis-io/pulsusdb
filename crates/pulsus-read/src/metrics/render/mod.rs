@@ -79,7 +79,7 @@ impl Facts {
             Some(ChargeRule::PerCopy) => 8,
             Some(ChargeRule::LevelRuns) => 9,
         };
-        let form = |f: Form| match f {
+        let form = |one_form: Form| match one_form {
             Form::Inline => 0,
             Form::Lookup => 1,
             Form::Array => 2,
@@ -331,8 +331,8 @@ pub(in crate::metrics) mod alteration {
 
     /// Sets the alteration on this thread.
     pub(in crate::metrics) fn set(needles: &[&str], from: &str, to: &str) {
-        ALTERATION.with(|a| {
-            *a.borrow_mut() = Some((
+        ALTERATION.with(|alteration| {
+            *alteration.borrow_mut() = Some((
                 needles.iter().map(|n| n.to_string()).collect(),
                 from.to_string(),
                 to.to_string(),
@@ -347,7 +347,7 @@ pub(in crate::metrics) mod alteration {
 
     /// `sql`, altered when the alteration applies.
     pub(in crate::metrics) fn apply(sql: String) -> String {
-        ALTERATION.with(|a| match a.borrow().as_ref() {
+        ALTERATION.with(|alteration| match alteration.borrow().as_ref() {
             Some((needles, from, to))
                 if needles.iter().all(|n| sql.contains(n.as_str()))
                     && sql.contains(from.as_str()) =>
@@ -611,8 +611,8 @@ impl Then {
         Then(bits)
     }
 
-    pub(in crate::metrics) fn has(self, c: Continuation) -> bool {
-        self.0 & (1 << c as u8) != 0
+    pub(in crate::metrics) fn has(self, continuation: Continuation) -> bool {
+        self.0 & (1 << continuation as u8) != 0
     }
 
     /// Issue #989 step 9b-6: whether it holds any: the one test of whether a
@@ -624,27 +624,27 @@ impl Then {
     /// The one table of a pushed node's continuations: every node counts its
     /// own histograms; a node with a level side is read again raw.
     pub(in crate::metrics) fn for_node(level: bool) -> Then {
-        let mut t = Then::of(&[Continuation::Histograms]);
+        let mut then = Then::of(&[Continuation::Histograms]);
         if level {
-            t.0 |= Then::of(&[Continuation::Reread]).0;
+            then.0 |= Then::of(&[Continuation::Reread]).0;
         }
-        t
+        then
     }
 }
 
 /// Issue #989 step 9a: the explain-only run's `undetermined` entry of node
-/// `p`'s statement, from its continuations; `None` when its rows decide
+/// `position`'s statement, from its continuations; `None` when its rows decide
 /// nothing.
-pub(in crate::metrics) fn continuation_entry(p: usize, then: Then) -> Option<String> {
+pub(in crate::metrics) fn continuation_entry(position: usize, then: Then) -> Option<String> {
     if then.has(Continuation::Follow) {
         Some(format!(
-            "node {p}: a second statement follows if this statement's rows show one series a group"
+            "node {position}: a second statement follows if this statement's rows show one series a group"
         ))
     } else if !then.decides() {
         None
     } else {
         Some(format!(
-            "node {p}: its selectors are read again if this statement's rows decline it"
+            "node {position}: its selectors are read again if this statement's rows decline it"
         ))
     }
 }
@@ -838,27 +838,27 @@ pub(in crate::metrics) fn node(
 ) -> Statement {
     let lhs = sides[0].sql();
     let rendered = match form {
-        SidedForm::LevelRange(r, _) => grouped::level_aggregate_statement(
+        SidedForm::LevelRange(range, _) => grouped::level_aggregate_statement(
             &lhs,
             hist_samples_table,
-            r.grouping.as_ref(),
+            range.grouping.as_ref(),
             grid,
-            r.op,
+            range.op,
             counts,
             sides[0].form.series_ids(),
         ),
-        SidedForm::Join(j) => {
+        SidedForm::Join(join) => {
             let rhs = sides[1].sql();
-            grouped::Rendered::plain(match &j.matching {
+            grouped::Rendered::plain(match &join.matching {
                 None => grouped::join_aggregate_fetch(
                     &lhs,
                     &rhs,
                     hist_samples_table,
-                    j.grouping.as_ref(),
+                    join.grouping.as_ref(),
                     grid,
-                    j.op,
-                    j.bin,
-                    j.bool_modifier,
+                    join.op,
+                    join.bin,
+                    join.bool_modifier,
                     counts,
                 ),
                 // Part 5: S3c, its sides in (many, one) order.
@@ -868,11 +868,11 @@ pub(in crate::metrics) fn node(
                         many,
                         one,
                         hist_samples_table,
-                        j.grouping.as_ref(),
+                        join.grouping.as_ref(),
                         grid,
-                        j.op,
-                        j.bin,
-                        j.bool_modifier,
+                        join.op,
+                        join.bin,
+                        join.bool_modifier,
                         spec,
                         counts,
                     )
@@ -1070,23 +1070,23 @@ mod tests {
         use Form::{Array, Inline, Lookup, Tuple};
         use LabelSource::{Groups, List, PerRead, Rows};
         use ReadShape::{Samples, Series};
-        let t = t2();
+        let case_tenant = t2();
         // Step 6.3c (T63c-3): the constructors' tenant is a compiled
         // query's, for `t2`.
         let case = cases()
             .into_iter()
             .find(|c| c.id == "1")
             .expect("a C1 case");
-        let (_a, _b, e) = case_engine(&case, "t2").await;
-        let expr = pulsus_promql::parse(case.q).expect("parses");
-        let whole = e.compile_whole(&expr, &case.p);
+        let (_a, _b, engine) = case_engine(&case, "t2").await;
+        let expr = pulsus_promql::parse(case.query).expect("parses");
+        let whole = engine.compile_whole(&expr, &case.params);
         let Front {
             grid: at,
             tenant,
             planned,
             ..
-        } = e.compile_front(&t, &expr, &whole, &case.p, MemoryMode::Off);
-        let cq = e.compile(at, tenant, planned.expect("the case plans"));
+        } = engine.compile_front(&case_tenant, &expr, &whole, &case.params, MemoryMode::Off);
+        let cq = engine.compile(at, tenant, planned.expect("the case plans"));
         let org = regex::Regex::new(r"org_id = '([^']*)'").expect("a pattern");
         let lits = lits();
         let one = |f| Forms::One(f);
@@ -1116,32 +1116,32 @@ mod tests {
             "paired",
             paired(&cq, "s", "h", &lits, 1, 2),
             (Samples, Some(ChargeRule::Every), one(Inline), List),
-            sample::paired_fetch(&t, "s", "h", list, 1, 2),
+            sample::paired_fetch(&case_tenant, "s", "h", list, 1, 2),
         );
         row(
             "paired_multi",
             paired_multi(&cq, "s", "h", list, 1, 2),
             (Samples, Some(ChargeRule::Every), one(Inline), Groups),
-            sample::paired_fetch(&t, "s", "h", list, 1, 2),
+            sample::paired_fetch(&case_tenant, "s", "h", list, 1, 2),
         );
         let nested = sample::PairedSeries::Ids("IDS");
         row(
             "paired_multi nested",
             paired_multi(&cq, "s", "h", nested, 1, 2),
             (Series, Some(ChargeRule::Every), one(Lookup), Groups),
-            sample::paired_fetch(&t, "s", "h", nested, 1, 2),
+            sample::paired_fetch(&case_tenant, "s", "h", nested, 1, 2),
         );
         row(
             "multi_floats",
             multi_floats(&cq, "s", &fitted, 1, 2),
             (Samples, Some(ChargeRule::Every), one(Inline), Groups),
-            sample::sample_fetch_multi(&t, "s", &lits, 1, 2).expect("fits"),
+            sample::sample_fetch_multi(&case_tenant, "s", &lits, 1, 2).expect("fits"),
         );
         row(
             "multi_hists",
             multi_hists(&cq, "h", &fitted, 1, 2),
             (Samples, Some(ChargeRule::Every), one(Inline), Groups),
-            sample::hist_sample_fetch_multi(&t, "h", &lits, 1, 2).expect("fits"),
+            sample::hist_sample_fetch_multi(&case_tenant, "h", &lits, 1, 2).expect("fits"),
         );
         let parts = [sample::PairedPart {
             fps: &lits,
@@ -1152,13 +1152,23 @@ mod tests {
             "paired_merged",
             paired_merged(&cq, "s", "h", &parts),
             (Samples, Some(ChargeRule::PerCopy), one(Array), PerRead),
-            sample::paired_fetch_merged(&t, "s", "h", &parts),
+            sample::paired_fetch_merged(&case_tenant, "s", "h", &parts),
         );
         row(
             "labelled",
             labelled(&cq, "s", "h", "IDS", "LABELS", "label_text", None, 1, 2),
             (Series, Some(ChargeRule::SampleArms), one(Lookup), Rows),
-            sample::labelled_paired_fetch(&t, "s", "h", "IDS", "LABELS", "label_text", None, 1, 2),
+            sample::labelled_paired_fetch(
+                &case_tenant,
+                "s",
+                "h",
+                "IDS",
+                "LABELS",
+                "label_text",
+                None,
+                1,
+                2,
+            ),
         );
         row(
             "grouped",
@@ -1176,7 +1186,7 @@ mod tests {
             ),
             (Samples, Some(ChargeRule::Every), one(Array), List),
             grouped::grouped_fetch(
-                &t,
+                &case_tenant,
                 "s",
                 "h",
                 &lits,
@@ -1207,7 +1217,7 @@ mod tests {
             ),
             (Series, Some(ChargeRule::MemRuns), one(Tuple), Rows),
             grouped::grouped_fetch_by_mem(
-                &t,
+                &case_tenant,
                 "s",
                 "h",
                 "IDS",
@@ -1240,7 +1250,7 @@ mod tests {
             ),
             (Series, Some(ChargeRule::Every), one(Lookup), Rows),
             grouped::range_aggregate_fetch(
-                &t,
+                &case_tenant,
                 "s",
                 "h",
                 "l",
@@ -1291,7 +1301,7 @@ mod tests {
                 ),
                 (Series, Some(ChargeRule::Every), one(want), Rows),
                 grouped::range_aggregate_side(
-                    &t,
+                    &case_tenant,
                     "s",
                     "h",
                     "l",
@@ -1322,7 +1332,7 @@ mod tests {
             ),
             (Series, Some(sentinels()), one(Tuple), Rows),
             grouped::range_aggregate_fetch_by_mem(
-                &t,
+                &case_tenant,
                 "s",
                 "h",
                 None,
@@ -1360,7 +1370,7 @@ mod tests {
             metric_name: "m",
         };
         let side = |series| grouped::SideSql {
-            tenant: &t,
+            tenant: &case_tenant,
             samples_table: "s",
             labels_table: "l",
             series,
@@ -1572,7 +1582,7 @@ mod tests {
             cap,
         );
         let text = routed::routed_fetch(
-            &t,
+            &case_tenant,
             &tables,
             "m",
             &window,
@@ -1592,7 +1602,7 @@ mod tests {
             "routed_again",
             routed_again(&cq, &tables, "m", (900, 2_000), &named),
             (Series, Some(ChargeRule::RoutedRaw), one(Inline), List),
-            routed::routed_again(&t, &tables, "m", (900, 2_000), &named),
+            routed::routed_again(&case_tenant, &tables, "m", (900, 2_000), &named),
         );
         let per_point = crate::metrics::grouped::RunForm::PerPoint;
         row(
@@ -1611,7 +1621,7 @@ mod tests {
             ),
             (Samples, Some(ChargeRule::LevelRuns), one(Array), List),
             grouped::level_runs_fetch(
-                &t,
+                &case_tenant,
                 tables.level,
                 tables.hist,
                 tables.shard,
@@ -1625,15 +1635,23 @@ mod tests {
                 per_point,
             ),
         );
-        let w = crate::metrics::matcher::DataWindow {
+        let data_window = crate::metrics::matcher::DataWindow {
             start_ms: 0,
             end_ms: 3_600_000,
         };
         row(
             "split_lookup",
-            split_lookup(&cq, "ser", "lab", "m", w, &[], 256),
+            split_lookup(&cq, "ser", "lab", "m", data_window, &[], 256),
             (Series, None, one(Lookup), Rows),
-            crate::metrics::render::series::split_lookup_query(&t, "ser", "lab", "m", w, &[], 256),
+            crate::metrics::render::series::split_lookup_query(
+                &case_tenant,
+                "ser",
+                "lab",
+                "m",
+                data_window,
+                &[],
+                256,
+            ),
         );
         assert!(failures.is_empty(), "T63a-2:\n{}", failures.join("\n"));
     }
@@ -1650,12 +1668,12 @@ mod tests {
             .into_iter()
             .map(|(name, lines)| (name, code(&lines)))
             .collect();
-        let file = |n: &str| {
+        let file = |wanted: &str| {
             files
                 .iter()
-                .find(|(name, _)| name == n)
+                .find(|(name, _)| name == wanted)
                 .map(|(_, t)| t.as_str())
-                .unwrap_or_else(|| panic!("no {n}"))
+                .unwrap_or_else(|| panic!("no {wanted}"))
         };
         // A function's signature: from `fn name` to its body's brace.
         let signature = |text: &str, name: &str| -> Vec<String> {
@@ -1781,13 +1799,13 @@ mod tests {
     fn t64_8_the_check_allocates_nothing() {
         use crate::metrics::compiled::tests::{TEST_GRID, compiled_for};
         use crate::metrics::promql_recent::tests::alloc_meter;
-        let t = t2();
-        let cq = compiled_for(&TEST_GRID, &t);
+        let tenant = t2();
+        let cq = compiled_for(&TEST_GRID, &tenant);
         let lits: Vec<FpLiteral> = (0..100_000u128)
             .map(|v| Fingerprint::from_raw(9_100_000 + v).sql_literal())
             .collect();
         let listed = sample::paired_fetch(
-            &t,
+            &tenant,
             "metric_samples",
             "metric_hist_samples",
             sample::PairedSeries::List(&lits),
@@ -1846,17 +1864,17 @@ mod tests {
         use pulsus_model::LabelSet;
         use pulsus_promql::{BinOp, Group};
         use series_where::SeriesTables;
-        const T: i64 = 1_765_000_000_000;
-        fn fps(n: u128) -> Vec<FpLiteral> {
-            (0..n)
+        const NOW_MS: i64 = 1_765_000_000_000;
+        fn fps(count: u128) -> Vec<FpLiteral> {
+            (0..count)
                 .map(|i| Fingerprint::from_raw(9_100_000 + i).sql_literal())
                 .collect()
         }
-        fn m(op: MatchOp, k: &str, v: &str) -> LabelMatcher {
+        fn m(op: MatchOp, key: &str, value: &str) -> LabelMatcher {
             LabelMatcher {
-                key: k.into(),
+                key: key.into(),
                 op,
-                value: v.into(),
+                value: value.into(),
             }
         }
         fn grouping(without: bool) -> Grouping {
@@ -1866,8 +1884,8 @@ mod tests {
             }
         }
         let window = DataWindow {
-            start_ms: T - 30 * 3_600_000,
-            end_ms: T,
+            start_ms: NOW_MS - 30 * 3_600_000,
+            end_ms: NOW_MS,
         };
         let matcher_sets: Vec<(&str, Vec<LabelMatcher>)> = vec![
             ("eq", vec![m(MatchOp::Eq, "job", "x")]),
@@ -1929,20 +1947,22 @@ mod tests {
             label_index: None,
             label_values: None,
         };
-        let (s, h, l) = ("metric_samples", "metric_hist_samples", "metric_labels");
-        let a = LabelSet::from_verbatim([
+        let (samples, hists, labels_table) =
+            ("metric_samples", "metric_hist_samples", "metric_labels");
+        let first_labels = LabelSet::from_verbatim([
             ("job".to_string(), "x".to_string()),
             ("i".to_string(), "a".to_string()),
         ]);
-        let b = LabelSet::from_verbatim([
+        let second_labels = LabelSet::from_verbatim([
             ("job".to_string(), "x".to_string()),
             ("i".to_string(), "b".to_string()),
         ]);
         let (one_fp, two, three) = (fps(1), fps(2), fps(3));
-        let pairs: Vec<(FpLiteral, &LabelSet)> = vec![(two[0], &a), (two[1], &b)];
+        let pairs: Vec<(FpLiteral, &LabelSet)> =
+            vec![(two[0], &first_labels), (two[1], &second_labels)];
         let list = sample::render_fingerprint_list(&two);
         let known_members = grouped::members_known(&pairs);
-        let (lo, hi) = (T - 300_000, T);
+        let (lo, hi) = (NOW_MS - 300_000, NOW_MS);
         let rw = (lo - 300_000, hi);
         let other = routed::hist_part(
             Set::List(&sample::render_fingerprint_list(&one_fp)),
@@ -1972,28 +1992,28 @@ mod tests {
         for points in [61u32, 1] {
             let grid = if points == 1 {
                 Grid {
-                    start_ms: T,
+                    start_ms: NOW_MS,
                     step_ms: 60_000,
                     points: 1,
                     lookback_ms: 300_000,
                 }
             } else {
                 Grid {
-                    start_ms: T - 3_600_000,
+                    start_ms: NOW_MS - 3_600_000,
                     step_ms: 60_000,
                     points,
                     lookback_ms: 300_000,
                 }
             };
-            for (tn, t) in &tenants {
-                let cq = compiled_for(&TEST_GRID, t);
+            for (tn, tenant) in &tenants {
+                let cq = compiled_for(&TEST_GRID, tenant);
                 let mut put = |name: String, stmt: Statement| {
                     count += 1;
                     if !stmt.checked() {
                         let why = check::walk(
                             stmt.sql(),
                             &check::ContractTables::for_statement(&cq, &stmt),
-                            t,
+                            tenant,
                         );
                         failures.push(format!("{name} grid={points}:{tn}: {why:?}"));
                     }
@@ -2005,9 +2025,9 @@ mod tests {
                         (
                             "historical_series_subquery",
                             series::historical_series_subquery(
-                                t,
+                                tenant,
                                 "metric_series",
-                                l,
+                                labels_table,
                                 "m_total",
                                 window,
                                 ms,
@@ -2016,9 +2036,9 @@ mod tests {
                         (
                             "name_matcher_ids_query",
                             series::name_matcher_ids_query(
-                                t,
+                                tenant,
                                 "metric_series",
-                                l,
+                                labels_table,
                                 &[m(MatchOp::Re, "__name__", "m_.*")],
                                 ms,
                                 window,
@@ -2026,26 +2046,33 @@ mod tests {
                         ),
                         (
                             "nameless_ids_query indexed",
-                            series::nameless_ids_query(t, indexed, ms, window),
+                            series::nameless_ids_query(tenant, indexed, ms, window),
                         ),
                         (
                             "nameless_ids_query plain",
-                            series::nameless_ids_query(t, plain, ms, window),
+                            series::nameless_ids_query(tenant, plain, ms, window),
                         ),
                     ] {
                         put(
                             format!("paired_multi over {bn} {mn}"),
-                            paired_multi(&cq, s, h, sample::PairedSeries::Ids(&ids), lo, hi),
+                            paired_multi(
+                                &cq,
+                                samples,
+                                hists,
+                                sample::PairedSeries::Ids(&ids),
+                                lo,
+                                hi,
+                            ),
                         );
                     }
                     for (tb, tt) in [("indexed", indexed), ("plain", plain)] {
-                        let r_sql = series::nameless_resolution_query(t, tt, ms, window, 300);
+                        let r_sql = series::nameless_resolution_query(tenant, tt, ms, window, 300);
                         put(
                             format!("range_by_mem over nameless_resolution_query {mn} {tb}"),
                             range_by_mem(
                                 &cq,
-                                s,
-                                h,
+                                samples,
+                                hists,
                                 None,
                                 grid,
                                 300_000,
@@ -2058,47 +2085,64 @@ mod tests {
                     }
                     put(
                         format!("split_lookup {mn}"),
-                        split_lookup(&cq, "metric_series", l, "m_total", window, ms, 50_000),
+                        split_lookup(
+                            &cq,
+                            "metric_series",
+                            labels_table,
+                            "m_total",
+                            window,
+                            ms,
+                            50_000,
+                        ),
                     );
                 }
                 let ids = series::historical_series_subquery(
-                    t,
+                    tenant,
                     "metric_series",
-                    l,
+                    labels_table,
                     "m_total",
                     window,
                     &matcher_sets[1].1,
                 );
                 let nameless_ids =
-                    series::nameless_ids_query(t, indexed, &matcher_sets[1].1, window);
-                let r_sql =
-                    series::nameless_resolution_query(t, indexed, &matcher_sets[1].1, window, 300);
+                    series::nameless_ids_query(tenant, indexed, &matcher_sets[1].1, window);
+                let r_sql = series::nameless_resolution_query(
+                    tenant,
+                    indexed,
+                    &matcher_sets[1].1,
+                    window,
+                    300,
+                );
                 // sample::paired_fetch: list; lookup.
-                put("paired List".into(), paired(&cq, s, h, &two, lo, hi));
+                put(
+                    "paired List".into(),
+                    paired(&cq, samples, hists, &two, lo, hi),
+                );
                 put(
                     "paired_multi Ids".into(),
-                    paired_multi(&cq, s, h, sample::PairedSeries::Ids(&ids), lo, hi),
+                    paired_multi(&cq, samples, hists, sample::PairedSeries::Ids(&ids), lo, hi),
                 );
                 // sample::labelled_paired_fetch: named and name-less; guard
                 // off and on.
                 for guard in [None, Some(300u64)] {
                     let labels = series::series_labels_by_fingerprint(
-                        t,
-                        l,
+                        tenant,
+                        labels_table,
                         &["target_info".to_string()],
                         &ids,
                     );
                     put(
                         format!("labelled named guard={guard:?}"),
-                        labelled(&cq, s, h, &ids, &labels, "labels", guard, lo, hi),
+                        labelled(&cq, samples, hists, &ids, &labels, "labels", guard, lo, hi),
                     );
-                    let nl = series::nameless_series_labels(t, l, &nameless_ids, 300);
+                    let nl =
+                        series::nameless_series_labels(tenant, labels_table, &nameless_ids, 300);
                     put(
                         format!("labelled nameless guard={guard:?}"),
                         labelled(
                             &cq,
-                            s,
-                            h,
+                            samples,
+                            hists,
                             &nameless_ids,
                             &nl,
                             "concat(labels, '\\n', metric_name)",
@@ -2118,15 +2162,26 @@ mod tests {
                 let one_s: &'static [FpLiteral] = Box::leak(one_fp.clone().into_boxed_slice());
                 put(
                     "paired_merged 1 window".into(),
-                    paired_merged(&cq, s, h, &[part(two_s, 0)]),
+                    paired_merged(&cq, samples, hists, &[part(two_s, 0)]),
                 );
                 put(
                     "paired_merged 2 windows".into(),
-                    paired_merged(&cq, s, h, &[part(two_s, 0), part(one_s, 3_600_000)]),
+                    paired_merged(
+                        &cq,
+                        samples,
+                        hists,
+                        &[part(two_s, 0), part(one_s, 3_600_000)],
+                    ),
                 );
                 let fitted = sample::FittedSet::of(three.to_vec()).expect("fits");
-                put("multi_floats".into(), multi_floats(&cq, s, &fitted, lo, hi));
-                put("multi_hists".into(), multi_hists(&cq, h, &fitted, lo, hi));
+                put(
+                    "multi_floats".into(),
+                    multi_floats(&cq, samples, &fitted, lo, hi),
+                );
+                put(
+                    "multi_hists".into(),
+                    multi_hists(&cq, hists, &fitted, lo, hi),
+                );
                 for op in [
                     GroupedOp::Min,
                     GroupedOp::Max,
@@ -2137,8 +2192,8 @@ mod tests {
                         format!("grouped {op:?}"),
                         grouped(
                             &cq,
-                            s,
-                            h,
+                            samples,
+                            hists,
                             &three,
                             &[0, 0, 1],
                             grid,
@@ -2159,8 +2214,8 @@ mod tests {
                                 format!("grouped_by_mem {op:?} {gn} name_in_key={name_in_key}"),
                                 grouped_by_mem(
                                     &cq,
-                                    s,
-                                    h,
+                                    samples,
+                                    hists,
                                     &nameless_ids,
                                     &r_sql,
                                     gr.as_ref(),
@@ -2194,9 +2249,9 @@ mod tests {
                                     format!("range {op:?} {func:?} {gn} scope={}", scope.is_some()),
                                     range(
                                         &cq,
-                                        s,
-                                        h,
-                                        l,
+                                        samples,
+                                        hists,
+                                        labels_table,
                                         &SideForm::Lookup,
                                         &ids,
                                         scope,
@@ -2212,8 +2267,8 @@ mod tests {
                                 format!("range_by_mem {op:?} {func:?} {gn}"),
                                 range_by_mem(
                                     &cq,
-                                    s,
-                                    h,
+                                    samples,
+                                    hists,
                                     gr.as_ref(),
                                     grid,
                                     300_000,
@@ -2314,8 +2369,8 @@ mod tests {
                                         form,
                                         &ids,
                                         &cq,
-                                        s,
-                                        l,
+                                        samples,
+                                        labels_table,
                                         &sp,
                                         rw,
                                         Some(level(built)),
@@ -2326,7 +2381,7 @@ mod tests {
                                             &cq,
                                             &SidedForm::LevelRange(&shape, None),
                                             &[side],
-                                            h,
+                                            hists,
                                             grid,
                                             &counts,
                                         ),
@@ -2378,8 +2433,8 @@ mod tests {
                                         lf,
                                         &ids,
                                         &cq,
-                                        s,
-                                        l,
+                                        samples,
+                                        labels_table,
                                         lsp,
                                         rw,
                                         llv.then(|| level(on_range)),
@@ -2388,8 +2443,8 @@ mod tests {
                                         rf,
                                         &ids,
                                         &cq,
-                                        s,
-                                        l,
+                                        samples,
+                                        labels_table,
                                         rsp,
                                         rw,
                                         rlv.then(|| level(on_range)),
@@ -2433,7 +2488,7 @@ mod tests {
                                             &cq,
                                             &SidedForm::Join(&join),
                                             &sides(),
-                                            h,
+                                            hists,
                                             grid,
                                             &counts,
                                         ),
@@ -2465,7 +2520,7 @@ mod tests {
                                             &cq,
                                             &SidedForm::Join(&join),
                                             &sides(),
-                                            h,
+                                            hists,
                                             grid,
                                             &counts,
                                         ),
@@ -2478,16 +2533,16 @@ mod tests {
                 // Routed reads, every fit form, and the raw re-read.
                 let tables = routed::RoutedTables {
                     level: "metric_samples_720s",
-                    samples: s,
-                    hist: h,
-                    labels: l,
+                    samples,
+                    hist: hists,
+                    labels: labels_table,
                     shard: "_shard_num",
                 };
                 let raw_tables = routed::RoutedTables {
                     level: "",
                     ..tables
                 };
-                let w = routed::RoutedWindow {
+                let routed_window = routed::RoutedWindow {
                     level: (lo - 3_600_000, hi),
                     raw: rw,
                 };
@@ -2502,7 +2557,7 @@ mod tests {
                                 &cq,
                                 &tables,
                                 "m_total",
-                                &w,
+                                &routed_window,
                                 &others,
                                 known.clone(),
                                 ids.clone(),
@@ -2545,8 +2600,8 @@ mod tests {
     #[test]
     fn t_p3b_7_a_table_read_is_no_stored_read() {
         use crate::metrics::compiled::tests::{TEST_GRID, compiled_for};
-        let t = t2();
-        let cq = compiled_for(&TEST_GRID, &t);
+        let tenant = t2();
+        let cq = compiled_for(&TEST_GRID, &tenant);
         let hist = cq.config().hist_samples_table.clone();
         let table = Form::Table { once: false };
         let once = Form::Table { once: true };
@@ -2584,13 +2639,17 @@ mod tests {
                 let why = check::walk(
                     &text,
                     &check::ContractTables::for_statement(&cq, &marked),
-                    &t,
+                    &tenant,
                 );
                 failures.push(format!("{what} with its tables: unmarked, {why:?}"));
             }
             let mut bare = stmt(without);
             check::at_build(&mut bare, &cq);
-            let why = check::walk(&text, &check::ContractTables::for_statement(&cq, &bare), &t);
+            let why = check::walk(
+                &text,
+                &check::ContractTables::for_statement(&cq, &bare),
+                &tenant,
+            );
             let tenancy = matches!(&why, Err(b) if b.rule == check::Rule::Tenancy
                 && b.detail == "a read without a WHERE");
             if bare.checked() || !tenancy {
@@ -2629,26 +2688,26 @@ mod tests {
         ];
         let forms_of = [Inline, Lookup, Array, Tuple, table, table_once];
         let mut forms = Vec::new();
-        for a in forms_of {
-            forms.push(Forms::One(a));
-            for b in forms_of {
-                forms.push(Forms::Two(a, b));
+        for first in forms_of {
+            forms.push(Forms::One(first));
+            for second in forms_of {
+                forms.push(Forms::Two(first, second));
             }
         }
         let mut failures = Vec::new();
         for shape in [ReadShape::Samples, ReadShape::Series] {
             for rule in rules {
-                for f in &forms {
+                for form in &forms {
                     for labels in [
                         LabelSource::List,
                         LabelSource::Rows,
                         LabelSource::Groups,
                         LabelSource::PerRead,
                     ] {
-                        let facts = Facts::new(shape, rule, *f, labels);
+                        let facts = Facts::new(shape, rule, *form, labels);
                         let back = (facts.shape(), facts.charge(), facts.forms(), facts.labels());
-                        if back != (shape, rule, *f, labels) {
-                            failures.push(format!("{:?} → {back:?}", (shape, rule, f, labels)));
+                        if back != (shape, rule, *form, labels) {
+                            failures.push(format!("{:?} → {back:?}", (shape, rule, form, labels)));
                         }
                         // The checked mark is its own bit: set, every fact
                         // reads back, and unset by a new word.
@@ -2663,7 +2722,7 @@ mod tests {
                         if again != back || facts.0 & Facts::CHECKED != 0 {
                             failures.push(format!(
                                 "checked {:?} → {again:?}",
-                                (shape, rule, f, labels)
+                                (shape, rule, form, labels)
                             ));
                         }
                     }
@@ -2689,14 +2748,14 @@ mod tests {
             Then::for_node(true),
             Then::of(&[Histograms, Reread, Follow]),
         ];
-        let facts = |s: &Statement| {
+        let facts = |stmt: &Statement| {
             (
-                s.sql().to_string(),
-                s.shape(),
-                s.charge(),
-                s.form(),
-                s.labels_from(),
-                s.checked(),
+                stmt.sql().to_string(),
+                stmt.shape(),
+                stmt.charge(),
+                stmt.form(),
+                stmt.labels_from(),
+                stmt.checked(),
             )
         };
         let once = Form::Table { once: true };
@@ -2791,10 +2850,10 @@ mod tests {
     #[test]
     fn u9a_1_the_continuations_table() {
         use Continuation::{Follow, Histograms, Reread};
-        let set = |t: Then| -> Vec<Continuation> {
+        let set = |then: Then| -> Vec<Continuation> {
             [Histograms, Reread, Follow]
                 .into_iter()
-                .filter(|c| t.has(*c))
+                .filter(|c| then.has(*c))
                 .collect()
         };
         assert_eq!(set(Then::for_node(false)), [Histograms]);
@@ -3202,12 +3261,12 @@ mod tests {
     fn t63c_1_the_tenant_has_one_owner_after_compile() {
         use crate::metrics::tests::fn_spans;
         let files = product();
-        let file = |n: &str| -> &str {
+        let file = |wanted: &str| -> &str {
             files
                 .iter()
-                .find(|(name, _)| name == n)
+                .find(|(name, _)| name == wanted)
                 .map(|(_, t)| t.as_str())
-                .unwrap_or_else(|| panic!("no {n}"))
+                .unwrap_or_else(|| panic!("no {wanted}"))
         };
         // A function's signature: from `fn name` to its body's brace.
         let signatures = |text: &str, name: &str| -> Vec<String> {
@@ -3231,13 +3290,13 @@ mod tests {
             None => failures.push("(a) compiled.rs: no `struct CompiledQuery<'q> {`".to_string()),
             Some(at) => {
                 let fields = &compiled[at..at + compiled[at..].find("\n}").unwrap_or(0)];
-                let n = fields
+                let tenant_fields = fields
                     .lines()
                     .filter(|l| l.trim_start().starts_with("tenant:"))
                     .count();
-                if n != 1 {
+                if tenant_fields != 1 {
                     failures.push(format!(
-                        "(a) `CompiledQuery` has {n} `tenant` fields, want 1"
+                        "(a) `CompiledQuery` has {tenant_fields} `tenant` fields, want 1"
                     ));
                 }
             }
@@ -3333,11 +3392,11 @@ mod tests {
         let mut got = std::collections::BTreeSet::new();
         for name in ["exec.rs", "series.rs"] {
             let text = file(name);
-            for c in head.captures_iter(text) {
-                let at = c.get(0).expect("the match").start();
+            for captures in head.captures_iter(text) {
+                let at = captures.get(0).expect("the match").start();
                 let sig = &text[at..at + text[at..].find('{').unwrap_or(0)];
                 if takes_tenant.is_match(sig) {
-                    got.insert((name, c.get(4).expect("the name").as_str()));
+                    got.insert((name, captures.get(4).expect("the name").as_str()));
                 }
             }
         }
@@ -3386,21 +3445,21 @@ mod tests {
             ),
             ("series.rs", &["take_series", "split"][..]),
         ] {
-            for f in fns {
-                let body = bodies(file(name), f);
+            for fn_name in fns {
+                let body = bodies(file(name), fn_name);
                 if body.is_empty() {
-                    failures.push(format!("(d) {name}: no `fn {f}`"));
+                    failures.push(format!("(d) {name}: no `fn {fn_name}`"));
                 }
-                for m in word.find_iter(&body) {
-                    let before = &body[..m.start()];
-                    let after = &body[m.end()..];
+                for found in word.find_iter(&body) {
+                    let before = &body[..found.start()];
+                    let after = &body[found.end()..];
                     let read = (before.ends_with("cq.") || before.ends_with("compiled."))
                         && after.starts_with("()");
                     if !read {
                         let from = before.rfind('\n').map_or(0, |n| n + 1);
-                        let to = m.end() + after.find('\n').unwrap_or(after.len());
+                        let to = found.end() + after.find('\n').unwrap_or(after.len());
                         failures.push(format!(
-                            "(d) {name}: `{f}` reads a tenant: `{}`",
+                            "(d) {name}: `{fn_name}` reads a tenant: `{}`",
                             body[from..to].trim()
                         ));
                     }
@@ -3409,10 +3468,10 @@ mod tests {
         }
         // (e)
         let exec = file("exec.rs");
-        for f in ["query_inner_facts", "explain_only_front"] {
-            for sig in signatures(exec, f) {
+        for fn_name in ["query_inner_facts", "explain_only_front"] {
+            for sig in signatures(exec, fn_name) {
                 if takes_tenant.is_match(&sig) {
-                    failures.push(format!("(e) `{f}` takes a tenant"));
+                    failures.push(format!("(e) `{fn_name}` takes a tenant"));
                 }
             }
         }
@@ -3441,19 +3500,20 @@ mod tests {
     /// The byte ranges of the string literals in `text`, plain and raw;
     /// a character literal is skipped.
     fn literals(text: &str) -> Vec<(usize, usize)> {
-        let b = text.as_bytes();
+        let bytes = text.as_bytes();
         let mut out = Vec::new();
         let mut i = 0;
-        while i < b.len() {
-            match b[i] {
-                b'r' if (b.get(i + 1) == Some(&b'#') || b.get(i + 1) == Some(&b'"'))
-                    && !(i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) =>
+        while i < bytes.len() {
+            match bytes[i] {
+                b'r' if (bytes.get(i + 1) == Some(&b'#') || bytes.get(i + 1) == Some(&b'"'))
+                    && !(i > 0
+                        && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')) =>
                 {
-                    let hashes = b[i + 1..].iter().take_while(|&&x| x == b'#').count();
-                    if b.get(i + 1 + hashes) == Some(&b'"') {
+                    let hashes = bytes[i + 1..].iter().take_while(|&&x| x == b'#').count();
+                    if bytes.get(i + 1 + hashes) == Some(&b'"') {
                         let close = format!("\"{}", "#".repeat(hashes));
                         let from = i + 2 + hashes;
-                        let end = text[from..].find(&close).map_or(b.len(), |n| from + n);
+                        let end = text[from..].find(&close).map_or(bytes.len(), |n| from + n);
                         out.push((from, end));
                         i = end + close.len();
                         continue;
@@ -3462,16 +3522,18 @@ mod tests {
                 b'"' => {
                     let from = i + 1;
                     i += 1;
-                    while i < b.len() && b[i] != b'"' {
-                        if b[i] == b'\\' {
+                    while i < bytes.len() && bytes[i] != b'"' {
+                        if bytes[i] == b'\\' {
                             i += 1;
                         }
                         i += 1;
                     }
-                    out.push((from, i.min(b.len())));
+                    out.push((from, i.min(bytes.len())));
                 }
-                b'\'' if b.get(i + 2) == Some(&b'\'') => i += 2,
-                b'\'' if b.get(i + 1) == Some(&b'\\') && b.get(i + 3) == Some(&b'\'') => i += 3,
+                b'\'' if bytes.get(i + 2) == Some(&b'\'') => i += 2,
+                b'\'' if bytes.get(i + 1) == Some(&b'\\') && bytes.get(i + 3) == Some(&b'\'') => {
+                    i += 3
+                }
                 _ => {}
             }
             i += 1;
@@ -3724,18 +3786,18 @@ mod tests {
             }
             let lines: Vec<&str> = text.lines().collect();
             for (i, line) in lines.iter().enumerate() {
-                let Some(c) = head.captures(line) else {
+                let Some(captures) = head.captures(line) else {
                     continue;
                 };
                 let mut signature = String::new();
-                for l in &lines[i..] {
-                    signature.push_str(l);
+                for part in &lines[i..] {
+                    signature.push_str(part);
                     signature.push(' ');
-                    if l.contains('{') || l.trim_end().ends_with(';') {
+                    if part.contains('{') || part.trim_end().ends_with(';') {
                         break;
                     }
                 }
-                let name = &c[5];
+                let name = &captures[5];
                 if sig.is_match(&signature) && !NO.contains(&(file.as_str(), name)) {
                     failures.push(format!("{file}:{}: `{name}` returns text", i + 1));
                 }

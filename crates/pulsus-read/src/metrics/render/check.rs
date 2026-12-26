@@ -61,15 +61,15 @@ pub(in crate::metrics) struct ContractTables<'a> {
 
 impl<'a> ContractTables<'a> {
     pub(in crate::metrics) fn of(cq: &'a CompiledQuery<'_>) -> Self {
-        let c = cq.config();
+        let config = cq.config();
         ContractTables {
             names: [
-                &c.samples_table,
-                &c.hist_samples_table,
-                &c.series_table,
-                &c.labels_table,
-                &c.label_index_table,
-                &c.label_values_table,
+                &config.samples_table,
+                &config.hist_samples_table,
+                &config.series_table,
+                &config.labels_table,
+                &config.label_index_table,
+                &config.label_values_table,
             ],
             external: [None, None],
         }
@@ -152,27 +152,27 @@ const AFTER_JOIN: &str = "a table read after JOIN";
 
 /// The statement text as bytes, read with quoted literals skipped.
 struct Text<'s> {
-    b: &'s [u8],
+    bytes: &'s [u8],
 }
 
-fn ident(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80
+fn ident(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80
 }
 
-fn space(c: u8) -> bool {
-    matches!(c, b' ' | b'\n' | b'\t' | b'\r')
+fn space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\n' | b'\t' | b'\r')
 }
 
 impl<'s> Text<'s> {
     fn len(&self) -> usize {
-        self.b.len()
+        self.bytes.len()
     }
 
     /// Past the quoted literal that opens at `i`.
     fn skip_quote(&self, mut i: usize) -> usize {
         i += 1;
         while i < self.len() {
-            match self.b[i] {
+            match self.bytes[i] {
                 b'\\' => i += 2,
                 b'\'' => return i + 1,
                 _ => i += 1,
@@ -185,7 +185,7 @@ impl<'s> Text<'s> {
     fn skip_paren(&self, mut i: usize) -> usize {
         let mut depth = 0usize;
         while i < self.len() {
-            match self.b[i] {
+            match self.bytes[i] {
                 b'\'' => {
                     i = self.skip_quote(i);
                     continue;
@@ -205,31 +205,31 @@ impl<'s> Text<'s> {
     }
 
     fn ws(&self, mut i: usize) -> usize {
-        while i < self.len() && space(self.b[i]) {
+        while i < self.len() && space(self.bytes[i]) {
             i += 1;
         }
         i
     }
 
-    /// Whether the word `w` stands at `i`.
-    fn word(&self, i: usize, w: &str) -> bool {
-        let end = i + w.len();
-        self.b[i.min(self.len())..].starts_with(w.as_bytes())
-            && (i == 0 || !ident(self.b[i - 1]))
-            && (end >= self.len() || !ident(self.b[end]))
+    /// Whether the word `wanted` stands at `i`.
+    fn word(&self, i: usize, wanted: &str) -> bool {
+        let end = i + wanted.len();
+        self.bytes[i.min(self.len())..].starts_with(wanted.as_bytes())
+            && (i == 0 || !ident(self.bytes[i - 1]))
+            && (end >= self.len() || !ident(self.bytes[end]))
     }
 
     /// Whether a boundary clause starts at `i`.
     fn boundary(&self, i: usize) -> bool {
         BOUNDARIES.iter().any(|k| {
             let first = k.split(' ').next().unwrap_or(k);
-            self.b[i..].starts_with(k.as_bytes()) && self.word(i, first)
+            self.bytes[i..].starts_with(k.as_bytes()) && self.word(i, first)
         })
     }
 
     /// The end of the identifier (`[A-Za-z0-9_.]`) that starts at `i`.
     fn ident_end(&self, mut i: usize) -> usize {
-        while i < self.len() && (ident(self.b[i]) || self.b[i] == b'.') {
+        while i < self.len() && (ident(self.bytes[i]) || self.bytes[i] == b'.') {
             i += 1;
         }
         i
@@ -237,18 +237,18 @@ impl<'s> Text<'s> {
 
     /// Whether an identifier starts at `i`: a letter or `_`.
     fn ident_start(&self, i: usize) -> bool {
-        i < self.len() && (self.b[i].is_ascii_alphabetic() || self.b[i] == b'_')
+        i < self.len() && (self.bytes[i].is_ascii_alphabetic() || self.bytes[i] == b'_')
     }
 
     /// Whether `(` follows `i`, after any whitespace.
     fn called(&self, i: usize) -> bool {
         let j = self.ws(i);
-        j < self.len() && self.b[j] == b'('
+        j < self.len() && self.bytes[j] == b'('
     }
 
     fn str(&self, from: usize, to: usize) -> &'s str {
         // Every cut falls on an ASCII byte, so on a character boundary.
-        std::str::from_utf8(&self.b[from..to]).unwrap_or("")
+        std::str::from_utf8(&self.bytes[from..to]).unwrap_or("")
     }
 }
 
@@ -334,23 +334,23 @@ impl Read<'_, '_> {
     fn atom_ends(&self, j: usize) -> bool {
         let t = self.text;
         let j = t.ws(j);
-        j >= t.len() || t.b[j] == b')' || t.word(j, "AND") || t.word(j, "OR") || t.boundary(j)
+        j >= t.len() || t.bytes[j] == b')' || t.word(j, "AND") || t.word(j, "OR") || t.boundary(j)
     }
 
     /// `atom := ( expr ) | predicate`. A bracket is a nested condition only
     /// when it is the whole atom and not a sub-select; otherwise the
     /// predicate is read to its end, its own brackets taken whole.
     fn atom(&self, i: usize, conj: &mut Conj) -> Parse<usize> {
-        let t = self.text;
-        let mut i = t.ws(i);
-        if i < t.len()
-            && t.b[i] == b'('
-            && !t.word(t.ws(i + 1), "SELECT")
-            && self.atom_ends(t.skip_paren(i))
+        let text = self.text;
+        let mut i = text.ws(i);
+        if i < text.len()
+            && text.bytes[i] == b'('
+            && !text.word(text.ws(i + 1), "SELECT")
+            && self.atom_ends(text.skip_paren(i))
         {
             let (j, holds) = self.or(i + 1)?;
-            let mut j = t.ws(j);
-            if j < t.len() && t.b[j] == b')' {
+            let mut j = text.ws(j);
+            if j < text.len() && text.bytes[j] == b')' {
                 j += 1;
             }
             conj.tenant |= holds.constrained;
@@ -359,22 +359,22 @@ impl Read<'_, '_> {
             return Ok(j);
         }
         let start = i;
-        while i < t.len() {
-            match t.b[i] {
+        while i < text.len() {
+            match text.bytes[i] {
                 b'(' => {
-                    i = t.skip_paren(i);
+                    i = text.skip_paren(i);
                     continue;
                 }
                 b'\'' => {
-                    i = t.skip_quote(i);
+                    i = text.skip_quote(i);
                     continue;
                 }
                 b')' => break,
-                _ if t.word(i, "AND") || t.word(i, "OR") || t.boundary(i) => break,
+                _ if text.word(i, "AND") || text.word(i, "OR") || text.boundary(i) => break,
                 _ => i += 1,
             }
         }
-        let pred = t
+        let pred = text
             .str(start, i)
             .trim_matches(|c: char| c.is_ascii_whitespace());
         match tenancy::atom(pred, self.alias, self.tenant) {
@@ -429,37 +429,39 @@ pub(in crate::metrics) fn walk(
     tables: &ContractTables<'_>,
     tenant: &Tenant,
 ) -> Result<(), Breach> {
-    let t = Text { b: sql.as_bytes() };
+    let text = Text {
+        bytes: sql.as_bytes(),
+    };
     let tenancy = |at, detail| Breach {
         rule: Rule::Tenancy,
         at,
         detail,
     };
     let mut i = 0;
-    while i < t.len() {
-        let c = t.b[i];
-        if c == b'\'' {
-            i = t.skip_quote(i);
+    while i < text.len() {
+        let byte = text.bytes[i];
+        if byte == b'\'' {
+            i = text.skip_quote(i);
             continue;
         }
-        if !ident(c) || (i > 0 && (ident(t.b[i - 1]) || t.b[i - 1] == b'.')) {
+        if !ident(byte) || (i > 0 && (ident(text.bytes[i - 1]) || text.bytes[i - 1] == b'.')) {
             i += 1;
             continue;
         }
-        let end = t.ident_end(i);
-        let token = t.str(i, end);
+        let end = text.ident_end(i);
+        let token = text.str(i, end);
         let name = token.rsplit('.').next().unwrap_or(token);
-        if tables.holds(name) && !after_from(&t, i) {
+        if tables.holds(name) && !after_from(&text, i) {
             return Err(tenancy(i, OUTSIDE_FROM));
         }
         if token == "JOIN" {
-            let j = t.ws(end);
-            if j > end && t.ident_start(j) && !t.called(t.ident_end(j)) {
+            let j = text.ws(end);
+            if j > end && text.ident_start(j) && !text.called(text.ident_end(j)) {
                 return Err(tenancy(j, AFTER_JOIN));
             }
         }
         if token == "FROM" {
-            read(&t, end, tables, tenant).map_err(|(rule, detail)| Breach {
+            read(&text, end, tables, tenant).map_err(|(rule, detail)| Breach {
                 rule,
                 at: i,
                 detail,
@@ -471,74 +473,74 @@ pub(in crate::metrics) fn walk(
 }
 
 /// Whether `FROM` and whitespace stand just before `i`.
-fn after_from(t: &Text<'_>, i: usize) -> bool {
+fn after_from(text: &Text<'_>, i: usize) -> bool {
     let mut j = i;
-    while j > 0 && space(t.b[j - 1]) {
+    while j > 0 && space(text.bytes[j - 1]) {
         j -= 1;
     }
-    j < i && j >= 4 && t.word(j - 4, "FROM")
+    j < i && j >= 4 && text.word(j - 4, "FROM")
 }
 
 /// The read whose `FROM` ends at `end`, if one: its `WHERE` constrained
 /// to the tenant and, on a raw or level read, bounded in time.
 fn read(
-    t: &Text<'_>,
+    text: &Text<'_>,
     end: usize,
     tables: &ContractTables<'_>,
     tenant: &Tenant,
 ) -> Result<(), (Rule, &'static str)> {
     let tenancy = |detail| (Rule::Tenancy, detail);
-    let j = t.ws(end);
-    if j == end || !t.ident_start(j) {
+    let j = text.ws(end);
+    if j == end || !text.ident_start(j) {
         return Ok(());
     }
-    let mut k = t.ident_end(j);
-    let name = t.str(j, k);
+    let mut name_end = text.ident_end(j);
+    let name = text.str(j, name_end);
     let kind = tables.kind(name.rsplit('.').next().unwrap_or(name));
     let mut alias = None;
-    let a = t.ws(k);
-    if a > k && t.word(a, "AS") {
-        let s = t.ws(a + 2);
-        if s > a + 2 && t.ident_start(s) {
-            let e = t.ident_end(s);
-            alias = Some(t.str(s, e));
-            k = e;
+    let alias_from = text.ws(name_end);
+    if alias_from > name_end && text.word(alias_from, "AS") {
+        let alias_start = text.ws(alias_from + 2);
+        if alias_start > alias_from + 2 && text.ident_start(alias_start) {
+            let e = text.ident_end(alias_start);
+            alias = Some(text.str(alias_start, e));
+            name_end = e;
         }
     }
-    if t.called(k) || kind == TableKind::External {
+    if text.called(name_end) || kind == TableKind::External {
         // A table function, or a table sent with the request: not a read
         // of stored data.
         return Ok(());
     }
     // Its WHERE: the next at the read's depth, before a boundary or the
     // bracket that closes that depth.
-    let mut i = k;
-    let w = loop {
-        if i >= t.len() {
+    let mut i = name_end;
+    let condition = loop {
+        if i >= text.len() {
             return Err(tenancy(NO_WHERE));
         }
-        match t.b[i] {
+        match text.bytes[i] {
             b'(' => {
-                i = t.skip_paren(i);
+                i = text.skip_paren(i);
                 continue;
             }
             b'\'' => {
-                i = t.skip_quote(i);
+                i = text.skip_quote(i);
                 continue;
             }
             b')' => return Err(tenancy(NO_WHERE)),
-            _ if t.boundary(i) => return Err(tenancy(NO_WHERE)),
-            _ if t.word(i, "WHERE") => break i + 5,
+            _ if text.boundary(i) => return Err(tenancy(NO_WHERE)),
+            _ if text.word(i, "WHERE") => break i + 5,
             _ => i += 1,
         }
     };
     let (_, holds) = Read {
-        text: t,
+        text,
         alias,
         kind,
         tenant,
     }
-    .or(w)
+    .or(condition)
     .map_err(tenancy)?;
     if !holds.constrained {
         Err(tenancy(UNCONSTRAINED))
@@ -630,9 +632,9 @@ mod tests {
 
     /// `{job="api",status=~"5.."}`'s index lookup, its arms joined by
     /// `INTERSECT`, in tenant `t2`.
-    fn index_lookup(t: &Tenant) -> String {
+    fn index_lookup(tenant: &Tenant) -> String {
         crate::metrics::render::series::nameless_ids_query(
-            t,
+            tenant,
             SeriesTables {
                 series: "metric_series",
                 labels: "metric_labels",
@@ -659,8 +661,8 @@ mod tests {
     /// each valid statement passes.
     #[test]
     fn t64_1_every_read_names_the_tenant() {
-        let t = t2();
-        let cq = compiled_for(&TEST_GRID, &t);
+        let tenant = t2();
+        let cq = compiled_for(&TEST_GRID, &tenant);
         let tables = ContractTables::of(&cq);
         let (s1, s3, s12, s13, s15, s16) = (
             c1("1", 0),
@@ -687,7 +689,7 @@ mod tests {
         .expect("its list")
         .range();
         let looked = format!("{}{}{}", &s16[..lvl.start], look, &s16[lvl.end..]);
-        let api = index_lookup(&t);
+        let api = index_lookup(&tenant);
         assert!(api.contains("INTERSECT"), "the index lookup:\n{api}");
         let arm = " WHERE org_id = 't2' AND key = 'job' AND value = 'api'";
         let arm_from = |s: &str| {
@@ -699,7 +701,7 @@ mod tests {
             &cq,
             "metric_samples",
             "metric_hist_samples",
-            &index_lookup(&t),
+            &index_lookup(&tenant),
             "SELECT 1",
             "''",
             Some(300),
@@ -852,7 +854,7 @@ mod tests {
         ];
         let mut failures = Vec::new();
         for (name, sql, want) in cases {
-            let got = walk(sql, &tables, &t);
+            let got = walk(sql, &tables, &tenant);
             let want = want.map(|at| Breach {
                 rule: Rule::Tenancy,
                 at,
@@ -879,8 +881,8 @@ mod tests {
     fn t64_12_a_phase_refuses_an_unmarked_statement() {
         use crate::metrics::exec::ReadShape;
         use crate::metrics::render::names::{Form, LabelSource};
-        let t = t2();
-        let cq = compiled_for(&TEST_GRID, &t);
+        let tenant = t2();
+        let cq = compiled_for(&TEST_GRID, &tenant);
         let lits = [pulsus_model::Fingerprint::from_raw(1).sql_literal()];
         let paired = || {
             crate::metrics::render::paired(
@@ -916,8 +918,8 @@ mod tests {
     /// its hand-written lookups.
     #[test]
     fn t64b_1_every_read_carries_its_window() {
-        let t = t2();
-        let cq = compiled_for(&TEST_GRID, &t);
+        let tenant = t2();
+        let cq = compiled_for(&TEST_GRID, &tenant);
         let tables = ContractTables::of(&cq);
         let (s1, s3, s11, s12, s13) = (
             c1("1", 0),
@@ -954,7 +956,7 @@ mod tests {
             &cq,
             "metric_samples",
             "metric_hist_samples",
-            &index_lookup(&t),
+            &index_lookup(&tenant),
             "SELECT 1",
             "''",
             Some(300),
@@ -1072,7 +1074,7 @@ mod tests {
         ];
         let mut failures = Vec::new();
         for (name, (sql, want)) in &cases {
-            let got = walk(sql, &tables, &t);
+            let got = walk(sql, &tables, &tenant);
             let same = match (&got, want) {
                 (Ok(()), None) => true,
                 (Err(b), Some(w)) => b.rule == Rule::Window && b.at == *w,

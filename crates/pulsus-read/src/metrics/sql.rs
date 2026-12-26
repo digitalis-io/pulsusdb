@@ -61,15 +61,15 @@ pub fn label_index_build_query(
     now_ms: i64,
 ) -> String {
     let lit = TenantLit::of(tenant);
-    let r = table_read(labels_table, None, &lit);
+    let labels_read = table_read(labels_table, None, &lit);
     sql_text(format_args!(
         "SELECT fingerprint, metric_name, last_seen AS bucket_ms, labels\n\
          FROM {}\n\
          WHERE {}\n\
          \x20 AND last_seen >= {lower_bound_ms}\n\
          \x20 AND first_seen <= {now_ms}",
-        r.from(),
-        r.org()
+        labels_read.from(),
+        labels_read.org()
     ))
 }
 
@@ -88,7 +88,7 @@ pub fn label_index_feed_query(
     settled_to_ms: i64,
 ) -> String {
     let lit = TenantLit::of(tenant);
-    let r = table_read(landing_table, None, &lit);
+    let landing_read = table_read(landing_table, None, &lit);
     sql_text(format_args!(
         "SELECT fingerprint, metric_name, unix_milli AS bucket_ms, labels\n\
          FROM {}\n\
@@ -97,7 +97,7 @@ pub fn label_index_feed_query(
          \x20 AND received_ms >= {from_ms}\n\
          \x20 AND (if(kind = 2, intDiv(received_ms, 60000), 0) >= {}\n\
          \x20   OR (if(kind = 2, intDiv(received_ms, 60000), 0) >= {} AND if(kind = 2, intDiv(received_ms, 60000), 0) <= {}))\n\x20 AND (received_ms >= {fresh_from_ms} OR received_ms < {settled_to_ms})",
-        r.from(), r.org(), fresh_from_ms / 60_000, from_ms / 60_000, (settled_to_ms - 1) / 60_000
+        landing_read.from(), landing_read.org(), fresh_from_ms / 60_000, from_ms / 60_000, (settled_to_ms - 1) / 60_000
     ))
 }
 
@@ -122,10 +122,10 @@ pub fn discovery_query(
     discovery_read(tenant, filter, window).with_labels(lookup_tables(series_table, labels_table))
 }
 
-/// [`discovery_distinct_names_query`] over `t` (issue #635).
+/// [`discovery_distinct_names_query`] over `tables` (issue #635).
 pub(super) fn discovery_names_query(
     tenant: &Tenant,
-    t: SeriesTables<'_>,
+    tables: SeriesTables<'_>,
     filter: &DiscoveryFilter,
     window: DataWindow,
 ) -> BareText {
@@ -133,7 +133,7 @@ pub(super) fn discovery_names_query(
         ReadShape::Series,
         format!(
             "SELECT DISTINCT metric_name\n{}\nORDER BY metric_name",
-            discovery_read(tenant, filter, window).ids_from_where(t)
+            discovery_read(tenant, filter, window).ids_from_where(tables)
         ),
     )
 }
@@ -142,13 +142,13 @@ pub(super) fn discovery_names_query(
 /// index — the distinct keys of the series `filter` selects in `window`.
 pub(super) fn discovery_label_names_query(
     tenant: &Tenant,
-    t: SeriesTables<'_>,
+    tables: SeriesTables<'_>,
     filter: &DiscoveryFilter,
     window: DataWindow,
 ) -> BareText {
     BareText::new(
         ReadShape::Series,
-        discovery_read(tenant, filter, window).label_keys(t),
+        discovery_read(tenant, filter, window).label_keys(tables),
     )
 }
 
@@ -156,14 +156,14 @@ pub(super) fn discovery_label_names_query(
 /// from the label index.
 pub(super) fn discovery_label_values_query(
     tenant: &Tenant,
-    t: SeriesTables<'_>,
+    tables: SeriesTables<'_>,
     key: &str,
     filter: &DiscoveryFilter,
     window: DataWindow,
 ) -> BareText {
     BareText::new(
         ReadShape::Series,
-        discovery_read(tenant, filter, window).label_values(key, t),
+        discovery_read(tenant, filter, window).label_values(key, tables),
     )
 }
 
@@ -298,7 +298,7 @@ pub fn metadata_query(
     limit_per_metric: Option<i64>,
 ) -> BareText {
     let lit = TenantLit::of(tenant);
-    let r = table_read(metadata_table, None, &lit);
+    let metadata_read = table_read(metadata_table, None, &lit);
     let name = metric.map(ch_string);
     let name = name.as_deref();
     let scope = std::fmt::from_fn(|f| match name {
@@ -319,15 +319,15 @@ pub fn metadata_query(
             "SELECT metric_name, metric_type, help, unit\nFROM {}\nWHERE {}{named}{limited}\n\
          GROUP BY metric_name, metric_type, help, unit\n\
          ORDER BY metric_name, metric_type, help, unit{per_metric}",
-            r.from(),
-            r.org(),
+            metadata_read.from(),
+            metadata_read.org(),
             limited = std::fmt::from_fn(|f| match limit {
-                Some(n) => write!(
+                Some(max_names) => write!(
                     f,
                     "\n  AND metric_name IN (SELECT metric_name FROM {} WHERE {}{scope} \
-                 GROUP BY metric_name ORDER BY metric_name LIMIT {n})",
-                    r.from(),
-                    r.org()
+                 GROUP BY metric_name ORDER BY metric_name LIMIT {max_names})",
+                    metadata_read.from(),
+                    metadata_read.org()
                 ),
                 None => Ok(()),
             }),
@@ -360,17 +360,17 @@ impl ExemplarTables<'_> {
 /// `OR`.
 fn exemplar_selection(
     tenant: &Tenant,
-    t: ExemplarTables<'_>,
+    tables: ExemplarTables<'_>,
     filters: &[DiscoveryFilter],
     window: DataWindow,
 ) -> String {
     filters
         .iter()
-        .map(|f| {
+        .map(|filter| {
             format!(
                 "fingerprint {} (\nSELECT fingerprint\n{}\n)",
-                t.global_in(),
-                discovery_read(tenant, f, window).ids_from_where(t.ids)
+                tables.global_in(),
+                discovery_read(tenant, filter, window).ids_from_where(tables.ids)
             )
         })
         .collect::<Vec<_>>()
@@ -381,23 +381,23 @@ fn exemplar_selection(
 /// series in the request window, counted, and the window they span.
 pub(super) fn exemplar_count_query(
     tenant: &Tenant,
-    t: ExemplarTables<'_>,
+    tables: ExemplarTables<'_>,
     filters: &[DiscoveryFilter],
     window: DataWindow,
 ) -> BareText {
     let lit = TenantLit::of(tenant);
-    let r = table_read(t.exemplars, None, &lit);
+    let exemplars_read = table_read(tables.exemplars, None, &lit);
     let sql = sql_text(format_args!(
         "SELECT count() AS n, min(unix_milli) AS lo, max(unix_milli) AS hi\n\
          FROM {}\n\
          WHERE {}\n\
          \x20 AND unix_milli >= {} AND unix_milli <= {}\n\
          \x20 AND ({})",
-        r.from(),
-        r.org(),
+        exemplars_read.from(),
+        exemplars_read.org(),
         window.start_ms,
         window.end_ms,
-        exemplar_selection(tenant, t, filters, window)
+        exemplar_selection(tenant, tables, filters, window)
     ));
     BareText::new(ReadShape::Exemplar(ExemplarStatement::Count), sql)
 }
@@ -408,14 +408,14 @@ pub(super) fn exemplar_count_query(
 /// the 100,000 an answer carries (shards under it can merge to more).
 pub(super) fn exemplar_rows_query(
     tenant: &Tenant,
-    t: ExemplarTables<'_>,
+    tables: ExemplarTables<'_>,
     filters: &[DiscoveryFilter],
     window: DataWindow,
     lo: i64,
     hi: i64,
 ) -> BareText {
     let lit = TenantLit::of(tenant);
-    let r = table_read(t.exemplars, None, &lit);
+    let exemplars_read = table_read(tables.exemplars, None, &lit);
     let sql = sql_text(format_args!(
         "SELECT fingerprint, unix_milli, value, trace_id, span_id, labels\n\
          FROM {}\n\
@@ -425,33 +425,33 @@ pub(super) fn exemplar_rows_query(
          GROUP BY fingerprint, unix_milli, value, trace_id, span_id, labels\n\
          ORDER BY fingerprint, unix_milli, value, trace_id, span_id, labels\n\
          LIMIT {}",
-        r.from(),
-        r.org(),
-        exemplar_selection(tenant, t, filters, window),
+        exemplars_read.from(),
+        exemplars_read.org(),
+        exemplar_selection(tenant, tables, filters, window),
         super::exemplars::EXEMPLAR_SENTINEL_ROW
     ));
     BareText::new(ReadShape::Exemplar(ExemplarStatement::Rows), sql)
 }
 
-/// Statement T (issue #501 part 2): per epoch-aligned slice of `w` ms in
+/// Statement T (issue #501 part 2): per epoch-aligned slice of `slice_ms` ms in
 /// C's `[lo, hi]`, the one exemplar with the highest value, the earliest
 /// of equal values, then the lowest series ID, trace, span and labels.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn exemplar_thinned_query(
     tenant: &Tenant,
-    t: ExemplarTables<'_>,
+    tables: ExemplarTables<'_>,
     filters: &[DiscoveryFilter],
     window: DataWindow,
     lo: i64,
     hi: i64,
-    w: i64,
+    slice_ms: i64,
 ) -> BareText {
     let lit = TenantLit::of(tenant);
-    let r = table_read(t.exemplars, None, &lit);
+    let exemplars_read = table_read(tables.exemplars, None, &lit);
     let sql = sql_text(format_args!(
         "SELECT e.1 AS fingerprint, e.2 AS unix_milli, e.3 AS value, e.4 AS trace_id, e.5 AS span_id, e.6 AS labels\n\
          FROM (\n\
-         \x20 SELECT intDiv(unix_milli, {w}) AS slice,\n\
+         \x20 SELECT intDiv(unix_milli, {slice_ms}) AS slice,\n\
          \x20        argMin(tuple(fingerprint, unix_milli, value, trace_id, span_id, labels),\n\
          \x20               tuple(-value, unix_milli, fingerprint, trace_id, span_id, labels)) AS e\n\
          \x20 FROM {}\n\
@@ -462,9 +462,9 @@ pub(super) fn exemplar_thinned_query(
          \x20 ORDER BY slice\n\
          \x20 LIMIT {}\n\
          )",
-        r.from(),
-        r.org(),
-        exemplar_selection(tenant, t, filters, window),
+        exemplars_read.from(),
+        exemplars_read.org(),
+        exemplar_selection(tenant, tables, filters, window),
         super::exemplars::EXEMPLAR_ANSWER_CAP
     ));
     BareText::new(ReadShape::Exemplar(ExemplarStatement::Thinned), sql)
@@ -661,7 +661,7 @@ mod tests {
 
     #[test]
     fn neq_matcher_renders_json_extract_inequality() {
-        let m = LabelMatcher {
+        let matcher = LabelMatcher {
             key: "job".to_string(),
             op: MatchOp::Neq,
             value: "api".to_string(),
@@ -672,14 +672,14 @@ mod tests {
             "metric_labels",
             "up",
             window(),
-            &[m],
+            &[matcher],
         );
         assert!(sql.contains("JSONExtractString(labels, 'job') != 'api'"));
     }
 
     #[test]
     fn re_matcher_renders_anchored_match() {
-        let m = LabelMatcher {
+        let matcher = LabelMatcher {
             key: "status".to_string(),
             op: MatchOp::Re,
             value: "5..".to_string(),
@@ -690,14 +690,14 @@ mod tests {
             "metric_labels",
             "up",
             window(),
-            &[m],
+            &[matcher],
         );
         assert!(sql.contains("match(JSONExtractString(labels, 'status'), '(?-s)^(?:5..)$')"));
     }
 
     #[test]
     fn nre_matcher_renders_negated_anchored_match() {
-        let m = LabelMatcher {
+        let matcher = LabelMatcher {
             key: "status".to_string(),
             op: MatchOp::Nre,
             value: "5..".to_string(),
@@ -708,7 +708,7 @@ mod tests {
             "metric_labels",
             "up",
             window(),
-            &[m],
+            &[matcher],
         );
         assert!(sql.contains("NOT match(JSONExtractString(labels, 'status'), '(?-s)^(?:5..)$')"));
     }
@@ -993,14 +993,14 @@ mod tests {
     #[test]
     fn label_key_injection_stays_inside_one_literal() {
         let payload = "job'; DROP TABLE metric_series; --\n\t\0";
-        let m = eq(payload, "api");
+        let matcher = eq(payload, "api");
         let sql = historical_series_subquery(
             &no_tenant(),
             "metric_series",
             "metric_labels",
             "up",
             window(),
-            &[m],
+            &[matcher],
         );
         assert!(sql.contains(&format!(
             "JSONExtractString(labels, {})",
@@ -1016,7 +1016,7 @@ mod tests {
     #[test]
     fn regex_literal_injection_stays_inside_one_anchored_literal() {
         let payload = r#"a'.*)$OR(1=1\b"#;
-        let m = LabelMatcher {
+        let matcher = LabelMatcher {
             key: "status".to_string(),
             op: MatchOp::Re,
             value: payload.to_string(),
@@ -1027,7 +1027,7 @@ mod tests {
             "metric_labels",
             "up",
             window(),
-            &[m],
+            &[matcher],
         );
         let expected = anchored_re2_literal_for_test(payload);
         assert_no_unescaped_quote(&expected);
@@ -1051,14 +1051,14 @@ mod tests {
     fn metric_name_and_value_injection_stay_inside_one_literal_each() {
         let name_payload = "up'; DROP TABLE metric_series; --";
         let value_payload = "api' OR '1'='1";
-        let m = eq("job", value_payload);
+        let matcher = eq("job", value_payload);
         let sql = historical_series_subquery(
             &no_tenant(),
             "metric_series",
             "metric_labels",
             name_payload,
             window(),
-            &[m],
+            &[matcher],
         );
         assert!(sql.contains(&format!("metric_name = {}", ch_string(name_payload))));
         assert!(sql.contains(&format!(
@@ -1073,12 +1073,12 @@ mod tests {
         assert!(literal.starts_with('\'') && literal.ends_with('\''));
         let inner = &literal[1..literal.len() - 1];
         let mut chars = inner.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
+        while let Some(character) = chars.next() {
+            if character == '\\' {
                 chars.next();
                 continue;
             }
-            assert_ne!(c, '\'', "bare unescaped quote in {literal:?}");
+            assert_ne!(character, '\'', "bare unescaped quote in {literal:?}");
         }
     }
 
@@ -1243,7 +1243,8 @@ mod tests {
     #[test]
     fn discovery_fetch_multi_refuses_a_list_at_the_text_limit() {
         use crate::logql::TooBroadReason;
-        let [a, b, c, d] = crate::metrics::render::sample::preflight_sets();
+        let [over_limit, at_limit, under_limit, shorter] =
+            crate::metrics::render::sample::preflight_sets();
         let cap = crate::querytext::MAX_QUERY_TEXT_BYTES;
         let window = DataWindow {
             start_ms: 3_600_001,
@@ -1260,21 +1261,21 @@ mod tests {
             )
         };
         assert_eq!(
-            run(&a).err(),
+            run(&over_limit).err(),
             Some(TooBroadReason::QueryTextBytes {
                 rendered_bytes: 8_388_610,
                 cap
             })
         );
         assert_eq!(
-            run(&b).err(),
+            run(&at_limit).err(),
             Some(TooBroadReason::QueryTextBytes {
                 rendered_bytes: 8_388_608,
                 cap
             })
         );
-        assert!(run(&c).is_ok());
-        assert!(run(&d).is_ok());
+        assert!(run(&under_limit).is_ok());
+        assert!(run(&shorter).is_ok());
     }
 
     #[test]
@@ -1928,7 +1929,7 @@ mod tests {
     /// at 1791409260000, lookback 5 minutes.
     #[test]
     fn the_nameless_builders_render_statement_r_and_statement_1() {
-        let t = SeriesTables {
+        let tables = SeriesTables {
             series: "metric_series",
             labels: "metric_labels",
             label_index: Some("metric_label_index"),
@@ -1950,7 +1951,7 @@ mod tests {
             end_ms: 1_791_409_260_000,
         };
         assert_eq!(
-            nameless_resolution_query(&tenant_q, t, &matchers, window, 50_000),
+            nameless_resolution_query(&tenant_q, tables, &matchers, window, 50_000),
             "SELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels
 FROM (
   SELECT fingerprint, metric_name AS name, labels AS label_text
@@ -1976,7 +1977,7 @@ LIMIT 50001",
             "statement R"
         );
         assert_eq!(
-            nameless_ids_query(&tenant_q, t, &matchers, window),
+            nameless_ids_query(&tenant_q, tables, &matchers, window),
             "SELECT fingerprint
 FROM metric_series
 WHERE org_id = 'tenant-q'
@@ -1998,7 +1999,7 @@ WHERE org_id = 'tenant-q'
     /// 1**, capped at `cap + 1`, with no `ORDER BY`.
     #[test]
     fn the_nameless_label_read_nests_statement_1() {
-        let t = SeriesTables {
+        let tables = SeriesTables {
             series: "metric_series",
             labels: "metric_labels",
             label_index: Some("metric_label_index"),
@@ -2018,7 +2019,7 @@ WHERE org_id = 'tenant-q'
             start_ms: 1_791_408_060_000,
             end_ms: 1_791_409_260_000,
         };
-        let ids = nameless_ids_query(&tenant_q, t, &matchers, window);
+        let ids = nameless_ids_query(&tenant_q, tables, &matchers, window);
         assert_eq!(
             nameless_series_labels(&tenant_q, "metric_labels", &ids, 50_000),
             format!(
@@ -2173,7 +2174,7 @@ LIMIT 50001"
             matchers: vec![eq("job", "api")],
         };
         let filters = std::slice::from_ref(&api);
-        let t = exemplar_tables(false);
+        let tables = exemplar_tables(false);
         let (lo, hi) = (1_792_368_000_050, 1_792_371_599_594);
         check(
             &[
@@ -2198,17 +2199,17 @@ LIMIT 50001"
                 ),
                 (
                     "S6",
-                    exemplar_count_query(&t2, t, filters, window).into_sql(),
+                    exemplar_count_query(&t2, tables, filters, window).into_sql(),
                 ),
                 (
                     "S7",
-                    exemplar_rows_query(&t2, t, filters, window, lo, hi).into_sql(),
+                    exemplar_rows_query(&t2, tables, filters, window, lo, hi).into_sql(),
                 ),
                 (
                     "S8",
-                    exemplar_thinned_query(&t2, t, filters, window, lo, hi, 100).into_sql(),
+                    exemplar_thinned_query(&t2, tables, filters, window, lo, hi, 100).into_sql(),
                 ),
-                ("S9", exemplar_series_query(&t2, t, "1,2,3").into_sql()),
+                ("S9", exemplar_series_query(&t2, tables, "1,2,3").into_sql()),
             ],
             T6_4_SQL,
         );
@@ -2272,7 +2273,7 @@ LIMIT 50001"
         };
         let (lo, hi) = (1_792_368_000_050, 1_792_371_599_594);
         for distributed in [false, true] {
-            let t = exemplar_tables(distributed);
+            let tables = exemplar_tables(distributed);
             let (ex, labels, series, in_) = if distributed {
                 (
                     "metric_exemplars_dist",
@@ -2283,10 +2284,10 @@ LIMIT 50001"
             } else {
                 ("metric_exemplars", "metric_labels", "metric_series", "IN")
             };
-            let ids = |f: &DiscoveryFilter| {
+            let ids = |filter: &DiscoveryFilter| {
                 format!(
                     "SELECT fingerprint\n{}",
-                    discovery_read(&tenant, f, window).ids_from_where(t.ids)
+                    discovery_read(&tenant, filter, window).ids_from_where(tables.ids)
                 )
             };
             assert!(
@@ -2295,7 +2296,7 @@ LIMIT 50001"
             );
             let sel = format!("fingerprint {in_} (\n{}\n)", ids(&api));
             let filters = std::slice::from_ref(&api);
-            let count = exemplar_count_query(&tenant, t, filters, window).into_sql();
+            let count = exemplar_count_query(&tenant, tables, filters, window).into_sql();
             assert_eq!(
                 count,
                 format!(
@@ -2307,7 +2308,7 @@ LIMIT 50001"
                 ),
                 "C, distributed {distributed}"
             );
-            let rows = exemplar_rows_query(&tenant, t, filters, window, lo, hi).into_sql();
+            let rows = exemplar_rows_query(&tenant, tables, filters, window, lo, hi).into_sql();
             assert_eq!(
                 rows,
                 format!(
@@ -2323,7 +2324,7 @@ LIMIT 50001"
                 "A, distributed {distributed}"
             );
             let thinned =
-                exemplar_thinned_query(&tenant, t, filters, window, lo, hi, 100).into_sql();
+                exemplar_thinned_query(&tenant, tables, filters, window, lo, hi, 100).into_sql();
             assert_eq!(
                 thinned,
                 format!(
@@ -2343,7 +2344,7 @@ LIMIT 50001"
                 ),
                 "T, distributed {distributed}"
             );
-            let names = exemplar_series_query(&tenant, t, "1,2,3").into_sql();
+            let names = exemplar_series_query(&tenant, tables, "1,2,3").into_sql();
             assert_eq!(
                 names,
                 format!(
@@ -2367,8 +2368,8 @@ LIMIT 50001"
                 name_matchers: vec![],
                 matchers: vec![eq("job", "web")],
             };
-            let two =
-                exemplar_count_query(&tenant, t, &[api.clone(), web.clone()], window).into_sql();
+            let two = exemplar_count_query(&tenant, tables, &[api.clone(), web.clone()], window)
+                .into_sql();
             let both = format!("{sel}\n    OR fingerprint {in_} (\n{}\n)", ids(&web));
             assert!(
                 two.ends_with(&format!("  AND ({both})")),
@@ -2465,12 +2466,12 @@ LIMIT 50001"
             );
             let from_min = bound(&sql, "OR (if(kind = 2, intDiv(received_ms, 60000), 0) >= ");
             let last_min = bound(&sql, "intDiv(received_ms, 60000), 0) <= ");
-            for r in (from - 120_000..fresh + 120_000).step_by(1_000) {
-                let exact = r >= from && (r >= fresh || r < settled_to);
-                let e = r / 60_000;
+            for receipt in (from - 120_000..fresh + 120_000).step_by(1_000) {
+                let exact = receipt >= from && (receipt >= fresh || receipt < settled_to);
+                let minute = receipt / 60_000;
                 assert!(
-                    !exact || e >= fresh_min || (e >= from_min && e <= last_min),
-                    "receipt {r} is in the exact ranges but not the minute terms: {sql}"
+                    !exact || minute >= fresh_min || (minute >= from_min && minute <= last_min),
+                    "receipt {receipt} is in the exact ranges but not the minute terms: {sql}"
                 );
             }
         }

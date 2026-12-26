@@ -1,7 +1,7 @@
 //! Issue #989 step 0, C1: the statements each baseline request would send
 //! first, and its whole explain, recorded from main's code.
 //!
-//! No database: an explain-only engine over stub servers, at a fixed `T`,
+//! No database: an explain-only engine over stub servers, at a fixed `NOW_MS`,
 //! with the label cache seeded as `explain_only_stub_tests.rs` seeds it
 //! and the level slot holding the 60 s and 720 s levels. Every case runs
 //! for tenants `''` and `t2`. A listed case covers its request from well
@@ -22,7 +22,7 @@ use super::read_cache_stub_tests::metrics_config;
 use super::rollup::{Level, LevelSlot, Levels};
 use super::stub_server::{Mode, StubServer};
 
-const T: i64 = 1_765_000_000_000;
+const NOW_MS: i64 = 1_765_000_000_000;
 const MINUTE: i64 = 60_000;
 const HOUR: i64 = 3_600_000;
 const DAY: i64 = 24 * HOUR;
@@ -89,24 +89,24 @@ fn residents(org: &str) -> Vec<Resident> {
     out
 }
 
-/// A label cache over `b` holding `org`'s residents, last pass at `T`,
+/// A label cache over `cache_server` holding `org`'s residents, last pass at `NOW_MS`,
 /// covering from `covered_from`.
-async fn cache(b: &StubServer, org: &str, covered_from: i64) -> Arc<LabelCache> {
+async fn cache(cache_server: &StubServer, org: &str, covered_from: i64) -> Arc<LabelCache> {
     // The live suites' per-selector cap, so the wide case is listed.
     let mut config = cache_config();
     config.cache_max_series = 50_000;
-    let cache = Arc::new(LabelCache::new(stub_client(&[b]).await, config));
+    let cache = Arc::new(LabelCache::new(stub_client(&[cache_server]).await, config));
     let mut index = LabelIndex::default();
-    for (k, (name, labels)) in residents(org).into_iter().enumerate() {
+    for (series, (name, labels)) in residents(org).into_iter().enumerate() {
         index.apply(
-            Fingerprint::from_raw(FP + k as u128),
+            Fingerprint::from_raw(FP + series as u128),
             name,
-            T - HOUR,
+            NOW_MS - HOUR,
             0,
             || LabelSet::from_normalized(labels.iter().map(|(k, v)| (k.to_string(), v.clone()))).0,
         );
     }
-    index.sweep_time_ms = T;
+    index.sweep_time_ms = NOW_MS;
     index.covered_from_ms = covered_from;
     index.generation = 1;
     *cache.tenant_cache(&tenant(org)).write_index() = index;
@@ -148,8 +148,8 @@ enum Cache {
 
 pub(super) struct Case {
     pub(super) id: &'static str,
-    pub(super) q: &'static str,
-    pub(super) p: MetricQueryParams,
+    pub(super) query: &'static str,
+    pub(super) params: MetricQueryParams,
     cache: Cache,
     cfg: fn(&mut MetricsConfig),
     /// The engine's statement cap, when the case sets one (issue #989
@@ -159,8 +159,8 @@ pub(super) struct Case {
 
 fn range(span: i64, step: i64) -> MetricQueryParams {
     MetricQueryParams {
-        start_ms: T - span,
-        end_ms: T,
+        start_ms: NOW_MS - span,
+        end_ms: NOW_MS,
         step_ms: step,
         peer_view: None,
     }
@@ -186,172 +186,172 @@ const CAP_36: u64 = 12_000;
 /// explain-only.
 pub(super) fn cases() -> Vec<Case> {
     let two_h = || range(2 * HOUR, MINUTE);
-    let s_e = T - 30 * MINUTE;
+    let s_e = NOW_MS - 30 * MINUTE;
     vec![
         Case {
             id: "1",
-            q: r#"m_total{job="x"}"#,
-            p: instant(T),
+            query: r#"m_total{job="x"}"#,
+            params: instant(NOW_MS),
             cache: Cache::Listed,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "2",
-            q: r#"m_total{job="x"}"#,
-            p: two_h(),
+            query: r#"m_total{job="x"}"#,
+            params: two_h(),
             cache: Cache::Listed,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "2b",
-            q: r#"edge{job="x"}"#,
-            p: instant(s_e + 300_000 - 1),
+            query: r#"edge{job="x"}"#,
+            params: instant(s_e + 300_000 - 1),
             cache: Cache::Listed,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "3",
-            q: r#"m_total{job="x"} + on(i) m_total{job="x",i=~"a|b"}"#,
-            p: two_h(),
+            query: r#"m_total{job="x"} + on(i) m_total{job="x",i=~"a|b"}"#,
+            params: two_h(),
             cache: Cache::Listed,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "4",
-            q: r#"{__name__=~"m_total|g",job="x"}"#,
-            p: two_h(),
+            query: r#"{__name__=~"m_total|g",job="x"}"#,
+            params: two_h(),
             cache: Cache::Any,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "5",
-            q: r#"{job="x"}"#,
-            p: two_h(),
+            query: r#"{job="x"}"#,
+            params: two_h(),
             cache: Cache::Any,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "6",
-            q: r#"count({job="x"})"#,
-            p: instant(T),
+            query: r#"count({job="x"})"#,
+            params: instant(NOW_MS),
             cache: Cache::Any,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "7",
-            q: r#"max by (i) (g{job="x"})"#,
-            p: instant(T),
+            query: r#"max by (i) (g{job="x"})"#,
+            params: instant(NOW_MS),
             cache: Cache::Listed,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "7b",
-            q: r#"max by (job) (g{job="x"})"#,
-            p: instant(T),
+            query: r#"max by (job) (g{job="x"})"#,
+            params: instant(NOW_MS),
             cache: Cache::Listed,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "8",
-            q: r#"sum by (i) (rate(m_total{job="x"}[5m]))"#,
-            p: two_h(),
+            query: r#"sum by (i) (rate(m_total{job="x"}[5m]))"#,
+            params: two_h(),
             cache: Cache::Listed,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "9",
-            q: r#"sum by (i) (rate(m_total{job="x"}[5m]))"#,
-            p: two_h(),
+            query: r#"sum by (i) (rate(m_total{job="x"}[5m]))"#,
+            params: two_h(),
             cache: Cache::Lookup,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "10",
-            q: "sum(rate(w_total[5m]))",
-            p: two_h(),
+            query: "sum(rate(w_total[5m]))",
+            params: two_h(),
             cache: Cache::Listed,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "11",
-            q: r#"sum(rate(m_total{job="x"}[5m]) / rate(n_total{job="x"}[5m]))"#,
-            p: two_h(),
+            query: r#"sum(rate(m_total{job="x"}[5m]) / rate(n_total{job="x"}[5m]))"#,
+            params: two_h(),
             cache: Cache::Listed,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "12",
-            q: r#"sum by (i) (rate(m_total{job="x"}[12m]))"#,
-            p: range(48 * HOUR, 12 * MINUTE),
+            query: r#"sum by (i) (rate(m_total{job="x"}[12m]))"#,
+            params: range(48 * HOUR, 12 * MINUTE),
             cache: Cache::Listed,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "13",
-            q: "sum(rate(w_total[24m]))",
-            p: range(72 * HOUR, 24 * MINUTE),
+            query: "sum(rate(w_total[24m]))",
+            params: range(72 * HOUR, 24 * MINUTE),
             cache: Cache::Listed,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "14",
-            q: r#"sum by (i) (rate(m_total{job="x"}[12m]))"#,
-            p: range(48 * HOUR, 12 * MINUTE),
+            query: r#"sum by (i) (rate(m_total{job="x"}[12m]))"#,
+            params: range(48 * HOUR, 12 * MINUTE),
             cache: Cache::Lookup,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "15",
-            q: "sum(rate(w_total[24m]))",
-            p: range(72 * HOUR, 24 * MINUTE),
+            query: "sum(rate(w_total[24m]))",
+            params: range(72 * HOUR, 24 * MINUTE),
             cache: Cache::Lookup,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "16",
-            q: r#"g{job="x"}"#,
-            p: range(48 * HOUR, 12 * MINUTE),
+            query: r#"g{job="x"}"#,
+            params: range(48 * HOUR, 12 * MINUTE),
             cache: Cache::Listed,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "17",
-            q: "rate(h[5m])",
-            p: range(48 * HOUR, 12 * MINUTE),
+            query: "rate(h[5m])",
+            params: range(48 * HOUR, 12 * MINUTE),
             cache: Cache::Listed,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "18",
-            q: "sum(rate(h[5m]))",
-            p: two_h(),
+            query: "sum(rate(h[5m]))",
+            params: two_h(),
             cache: Cache::Listed,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "19",
-            q: r#"info(m_total{job="x"})"#,
-            p: instant(T),
+            query: r#"info(m_total{job="x"})"#,
+            params: instant(NOW_MS),
             cache: Cache::Any,
             cfg: |c| {
                 c.experimental_functions = true;
@@ -361,50 +361,50 @@ pub(super) fn cases() -> Vec<Case> {
         },
         Case {
             id: "21",
-            q: r#"{__name__=~"m_total|g",job="x"}"#,
-            p: two_h(),
+            query: r#"{__name__=~"m_total|g",job="x"}"#,
+            params: two_h(),
             cache: Cache::Any,
             cfg: |c| c.max_metric_fanout = 1,
             cap: None,
         },
         Case {
             id: "22",
-            q: r#"{__name__=~"[a--b]"}"#,
-            p: instant(T),
+            query: r#"{__name__=~"[a--b]"}"#,
+            params: instant(NOW_MS),
             cache: Cache::Any,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "22b",
-            q: r#"{__name__="m_total",__name__=~"[a--b]"}"#,
-            p: instant(T),
+            query: r#"{__name__="m_total",__name__=~"[a--b]"}"#,
+            params: instant(NOW_MS),
             cache: Cache::Any,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "23",
-            q: r#"sum(rate(m_total{job="x"}[5m]) / on(job) rate(n_total{job="x"}[5m]))"#,
-            p: two_h(),
+            query: r#"sum(rate(m_total{job="x"}[5m]) / on(job) rate(n_total{job="x"}[5m]))"#,
+            params: two_h(),
             cache: Cache::Listed,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "24",
-            q: "sum(rate(w904_total[5m]))",
-            p: range(345 * MINUTE, MINUTE),
+            query: "sum(rate(w904_total[5m]))",
+            params: range(345 * MINUTE, MINUTE),
             cache: Cache::Listed,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "26",
-            q: r#"m_total{job="x"}"#,
-            p: MetricQueryParams {
-                start_ms: T - HOUR,
-                end_ms: T + HOUR,
+            query: r#"m_total{job="x"}"#,
+            params: MetricQueryParams {
+                start_ms: NOW_MS - HOUR,
+                end_ms: NOW_MS + HOUR,
                 step_ms: MINUTE,
                 peer_view: None,
             },
@@ -414,24 +414,24 @@ pub(super) fn cases() -> Vec<Case> {
         },
         Case {
             id: "27",
-            q: r#"sum(rate(m_total{job="x"}[3h]))"#,
-            p: instant(T),
+            query: r#"sum(rate(m_total{job="x"}[3h]))"#,
+            params: instant(NOW_MS),
             cache: Cache::Listed,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "28",
-            q: r#"sum(rate({job="w"}[5m]))"#,
-            p: two_h(),
+            query: r#"sum(rate({job="w"}[5m]))"#,
+            params: two_h(),
             cache: Cache::Any,
             cfg: |c| c.cache_max_series = 300,
             cap: None,
         },
         Case {
             id: "28-299",
-            q: r#"sum(rate({job="w"}[5m]))"#,
-            p: two_h(),
+            query: r#"sum(rate({job="w"}[5m]))"#,
+            params: two_h(),
             cache: Cache::Any,
             cfg: |c| c.cache_max_series = 299,
             cap: None,
@@ -440,56 +440,56 @@ pub(super) fn cases() -> Vec<Case> {
         // 3 h window no level serves), each form and grouping.
         Case {
             id: "29",
-            q: r#"sum by (i) (rate(m_total{job="x"}[3h]))"#,
-            p: instant(T),
+            query: r#"sum by (i) (rate(m_total{job="x"}[3h]))"#,
+            params: instant(NOW_MS),
             cache: Cache::Listed,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "30",
-            q: "sum(rate(w_total[3h]))",
-            p: instant(T),
+            query: "sum(rate(w_total[3h]))",
+            params: instant(NOW_MS),
             cache: Cache::Listed,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "31",
-            q: "sum by (i) (rate(w_total[3h]))",
-            p: instant(T),
+            query: "sum by (i) (rate(w_total[3h]))",
+            params: instant(NOW_MS),
             cache: Cache::Listed,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "32",
-            q: "sum without (i) (rate(w_total[3h]))",
-            p: instant(T),
+            query: "sum without (i) (rate(w_total[3h]))",
+            params: instant(NOW_MS),
             cache: Cache::Listed,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "33",
-            q: r#"sum without (i) (rate(m_total{job="x"}[3h]))"#,
-            p: instant(T),
+            query: r#"sum without (i) (rate(m_total{job="x"}[3h]))"#,
+            params: instant(NOW_MS),
             cache: Cache::Listed,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "34",
-            q: "sum(rate(w_total[3h]))",
-            p: instant(T),
+            query: "sum(rate(w_total[3h]))",
+            params: instant(NOW_MS),
             cache: Cache::Listed,
             cfg: plain,
             cap: Some(8_000),
         },
         Case {
             id: "35",
-            q: r#"sum(rate({__name__=~"m_total|n_total",job="x"}[3h]))"#,
-            p: instant(T),
+            query: r#"sum(rate({__name__=~"m_total|n_total",job="x"}[3h]))"#,
+            params: instant(NOW_MS),
             cache: Cache::Any,
             cfg: plain,
             cap: None,
@@ -498,8 +498,8 @@ pub(super) fn cases() -> Vec<Case> {
         // 300 series) keeps its lookup.
         Case {
             id: "31s",
-            q: r#"sum by (i) (rate(w_total{i=~"1."}[3h]))"#,
-            p: instant(T),
+            query: r#"sum by (i) (rate(w_total{i=~"1."}[3h]))"#,
+            params: instant(NOW_MS),
             cache: Cache::Listed,
             cfg: plain,
             cap: None,
@@ -508,112 +508,112 @@ pub(super) fn cases() -> Vec<Case> {
         // (a 3 h window no level serves).
         Case {
             id: "36",
-            q: r#"sum(rate(m_total{job="x"}[3h]) / rate(n_total{job="x"}[3h]))"#,
-            p: instant(T),
+            query: r#"sum(rate(m_total{job="x"}[3h]) / rate(n_total{job="x"}[3h]))"#,
+            params: instant(NOW_MS),
             cache: Cache::Listed,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "37",
-            q: r#"sum by (i) (rate(m_total{job="x"}[3h]) / rate(n_total{job="x"}[3h]))"#,
-            p: instant(T),
+            query: r#"sum by (i) (rate(m_total{job="x"}[3h]) / rate(n_total{job="x"}[3h]))"#,
+            params: instant(NOW_MS),
             cache: Cache::Listed,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "38",
-            q: r#"sum(rate(m_total{job="x"}[3h]) * on(i) rate(n_total{job="x"}[3h]))"#,
-            p: instant(T),
+            query: r#"sum(rate(m_total{job="x"}[3h]) * on(i) rate(n_total{job="x"}[3h]))"#,
+            params: instant(NOW_MS),
             cache: Cache::Listed,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "39",
-            q: r#"sum(rate(m_total{job="x"}[3h]) / ignoring(job) group_left rate(n_total{job="x"}[3h]))"#,
-            p: instant(T),
+            query: r#"sum(rate(m_total{job="x"}[3h]) / ignoring(job) group_left rate(n_total{job="x"}[3h]))"#,
+            params: instant(NOW_MS),
             cache: Cache::Listed,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "40",
-            q: r#"sum(rate(w_total[3h]) / rate(w_total[3h]))"#,
-            p: instant(T),
+            query: r#"sum(rate(w_total[3h]) / rate(w_total[3h]))"#,
+            params: instant(NOW_MS),
             cache: Cache::Listed,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "41",
-            q: r#"sum(rate(w_total{i=~"1."}[3h]) / rate(w_total[3h]))"#,
-            p: instant(T),
+            query: r#"sum(rate(w_total{i=~"1."}[3h]) / rate(w_total[3h]))"#,
+            params: instant(NOW_MS),
             cache: Cache::Any,
             cfg: |c| c.cache_max_series = 299,
             cap: None,
         },
         Case {
             id: "42",
-            q: r#"sum(rate(m_total{job="x"}[3h]) / rate(n_total{job="x"}[3h]))"#,
-            p: instant(T),
+            query: r#"sum(rate(m_total{job="x"}[3h]) / rate(n_total{job="x"}[3h]))"#,
+            params: instant(NOW_MS),
             cache: Cache::Lookup,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "43",
-            q: r#"sum(rate(m_total{job="x"}[3h]) / on(job) rate(n_total{job="x"}[3h]))"#,
-            p: instant(T),
+            query: r#"sum(rate(m_total{job="x"}[3h]) / on(job) rate(n_total{job="x"}[3h]))"#,
+            params: instant(NOW_MS),
             cache: Cache::Listed,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "44",
-            q: r#"sum(rate(w_total[3h]) * on(i) rate(w_total[3h]))"#,
-            p: instant(T),
+            query: r#"sum(rate(w_total[3h]) * on(i) rate(w_total[3h]))"#,
+            params: instant(NOW_MS),
             cache: Cache::Listed,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "44s",
-            q: r#"sum(rate(w_total{i=~"1."}[3h]) * on(i) rate(w_total{i=~"1."}[3h]))"#,
-            p: instant(T),
+            query: r#"sum(rate(w_total{i=~"1."}[3h]) * on(i) rate(w_total{i=~"1."}[3h]))"#,
+            params: instant(NOW_MS),
             cache: Cache::Listed,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "36cap",
-            q: r#"sum(rate(m_total{job="x"}[3h]) / rate(n_total{job="x"}[3h]))"#,
-            p: instant(T),
+            query: r#"sum(rate(m_total{job="x"}[3h]) / rate(n_total{job="x"}[3h]))"#,
+            params: instant(NOW_MS),
             cache: Cache::Listed,
             cfg: plain,
             cap: Some(CAP_36),
         },
         Case {
             id: "53a",
-            q: r#"sum(rate(m_total{job="x"}[3h]) / rate(absent_total[3h]))"#,
-            p: instant(T),
+            query: r#"sum(rate(m_total{job="x"}[3h]) / rate(absent_total[3h]))"#,
+            params: instant(NOW_MS),
             cache: Cache::Listed,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "53e",
-            q: r#"sum(rate(m_total{i="none"}[3h]) / rate(n_total{i="none"}[3h]))"#,
-            p: instant(T),
+            query: r#"sum(rate(m_total{i="none"}[3h]) / rate(n_total{i="none"}[3h]))"#,
+            params: instant(NOW_MS),
             cache: Cache::Listed,
             cfg: plain,
             cap: None,
         },
         Case {
             id: "47r",
-            q: r#"sum(rate(n_total{job="x"}[3h]) * on(i) group_right rate(m_total{job="x",i=~"a|b"}[3h]))"#,
-            p: instant(T),
+            query: r#"sum(rate(n_total{job="x"}[3h]) * on(i) group_right rate(m_total{job="x",i=~"a|b"}[3h]))"#,
+            params: instant(NOW_MS),
             cache: Cache::Listed,
             cfg: plain,
             cap: None,
@@ -625,39 +625,39 @@ pub(super) fn cases() -> Vec<Case> {
 /// listed case, after its start for a lookup case.
 fn covered_from(case: &Case) -> i64 {
     match case.cache {
-        Cache::Lookup => case.p.start_ms + MINUTE,
-        Cache::Listed | Cache::Any => case.p.start_ms - 16 * DAY,
+        Cache::Lookup => case.params.start_ms + MINUTE,
+        Cache::Listed | Cache::Any => case.params.start_ms - 16 * DAY,
     }
 }
 
 /// `case`'s explain-only engine in `org`, and the two stub servers it
 /// reads.
 pub(super) async fn case_engine(case: &Case, org: &str) -> (StubServer, StubServer, MetricsEngine) {
-    let a = StubServer::start(Mode::Code(60));
-    let b = StubServer::start(Mode::Code(60));
+    let server = StubServer::start(Mode::Code(60));
+    let cache_server = StubServer::start(Mode::Code(60));
     let mut cfg = metrics_config();
     (case.cfg)(&mut cfg);
-    let e = MetricsEngine::new(
-        stub_client(&[&a]).await,
-        cache(&b, org, covered_from(case)).await,
+    let engine = MetricsEngine::new(
+        stub_client(&[&server]).await,
+        cache(&cache_server, org, covered_from(case)).await,
         cfg,
     )
     .with_rollup_levels(levels())
     .explain_only();
-    let e = match case.cap {
-        Some(cap) => e.with_statement_cap(cap),
-        None => e,
+    let engine = match case.cap {
+        Some(cap) => engine.with_statement_cap(cap),
+        None => engine,
     };
-    (a, b, e)
+    (server, cache_server, engine)
 }
 
 /// One case's record in one tenant, after its resolution is asserted.
 async fn record(case: &Case, org: &str) -> String {
-    let (_a, _b, e) = case_engine(case, org).await;
-    let expr = pulsus_promql::parse(case.q).expect("parses");
-    let mut out = format!("=== case {} tenant '{org}': {}\n", case.id, case.q);
-    match e
-        .query_explain_only(&tenant(org), &expr, &case.p, None, false)
+    let (_a, _b, engine) = case_engine(case, org).await;
+    let expr = pulsus_promql::parse(case.query).expect("parses");
+    let mut out = format!("=== case {} tenant '{org}': {}\n", case.id, case.query);
+    match engine
+        .query_explain_only(&tenant(org), &expr, &case.params, None, false)
         .await
     {
         Err(err) => out.push_str(&format!("err {err:?}\n")),
@@ -898,14 +898,14 @@ fn t6_2_every_read_of_the_t2_statements_names_its_tenant() {
         if case.is_empty() || !line.starts_with("-- statements ") {
             continue;
         }
-        let n: usize = line["-- statements ".len()..].parse().expect("a count");
-        for k in 1..=n {
+        let statement_count: usize = line["-- statements ".len()..].parse().expect("a count");
+        for number in 1..=statement_count {
             let mut text = String::new();
-            for l in lines.by_ref() {
-                if l == "-- end" {
+            for line in lines.by_ref() {
+                if line == "-- end" {
                     break;
                 }
-                text.push_str(l);
+                text.push_str(line);
                 text.push('\n');
             }
             statements += 1;
@@ -919,7 +919,7 @@ fn t6_2_every_read_of_the_t2_statements_names_its_tenant() {
                     .map(|w| rest[w..].lines().next().unwrap_or_default());
                 if !where_line.is_some_and(|w| w.contains("org_id = 't2'")) {
                     failures.push(format!(
-                        "case {case} statement {k}: `FROM {}` reads without `t2`: {where_line:?}",
+                        "case {case} statement {number}: `FROM {}` reads without `t2`: {where_line:?}",
                         rest.lines().next().unwrap_or_default()
                     ));
                 }
@@ -927,16 +927,16 @@ fn t6_2_every_read_of_the_t2_statements_names_its_tenant() {
             let markers = text.matches(MARKER).count();
             if text.matches("org_id = ''").count() != markers {
                 failures.push(format!(
-                    "case {case} statement {k}: `org_id = ''` outside the marker"
+                    "case {case} statement {number}: `org_id = ''` outside the marker"
                 ));
             }
             let want = MARKERS
                 .iter()
-                .find(|(c, s, _)| *c == case && *s == k)
+                .find(|(c, s, _)| *c == case && *s == number)
                 .map_or(0, |(_, _, m)| *m);
             if markers != want {
                 failures.push(format!(
-                    "case {case} statement {k}: {markers} markers, want {want}"
+                    "case {case} statement {number}: {markers} markers, want {want}"
                 ));
             }
         }
@@ -980,42 +980,43 @@ fn pins_of(id: &str, org: &str) -> Vec<(&'static str, &'static str)> {
 /// statement's text and its settings, sorted, `query_id` and
 /// `log_comment` left out.
 async fn sent_before_a_reply(case: &Case, org: &str, want: usize) -> Vec<(String, String)> {
-    let a = StubServer::start(Mode::Silent);
-    let b = StubServer::start(Mode::Code(60));
+    let server = StubServer::start(Mode::Silent);
+    let cache_server = StubServer::start(Mode::Code(60));
     let mut cfg = metrics_config();
     (case.cfg)(&mut cfg);
-    let e = MetricsEngine::new(
-        stub_client(&[&a]).await,
-        cache(&b, org, covered_from(case)).await,
+    let engine = MetricsEngine::new(
+        stub_client(&[&server]).await,
+        cache(&cache_server, org, covered_from(case)).await,
         cfg,
     )
     .with_rollup_levels(levels());
-    let e = match case.cap {
-        Some(cap) => e.with_statement_cap(cap),
-        None => e,
+    let engine = match case.cap {
+        Some(cap) => engine.with_statement_cap(cap),
+        None => engine,
     };
-    let expr = pulsus_promql::parse(case.q).expect("parses");
-    let t = tenant(org);
-    let query = e.query(&t, &expr, &case.p);
+    let expr = pulsus_promql::parse(case.query).expect("parses");
+    let tenant = tenant(org);
+    let query = engine.query(&tenant, &expr, &case.params);
     tokio::pin!(query);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while a.recorded().len() < want && std::time::Instant::now() < deadline {
+    while server.recorded().len() < want && std::time::Instant::now() < deadline {
         tokio::select! {
             _ = &mut query => break,
             () = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
         }
     }
-    a.recorded()
+    server
+        .recorded()
         .into_iter()
-        .map(|r| {
-            let mut pairs: Vec<String> = r
+        .map(|request| {
+            let mut pairs: Vec<String> = request
                 .url_pairs()
                 .into_iter()
                 .filter(|(k, _)| k != "query_id" && k != "log_comment")
                 .map(|(k, v)| format!("{k}={v}"))
                 .collect();
             pairs.sort();
-            (r.text(), pairs.join("&"))
+            (request.text(), pairs.join("&"))
         })
         .collect()
 }
@@ -1047,13 +1048,13 @@ async fn t63a_5_every_case_sends_its_statements_with_their_settings() {
             // Review r1 note 2: a statement sent more often than C1 holds
             // it is a duplicate standing in for another expected send.
             for (text, _) in &sent {
-                let (n, held) = (
+                let (sent_times, held) = (
                     sent.iter().filter(|(t, _)| t == text).count(),
                     c1.iter().filter(|s| **s == text).count(),
                 );
-                if held > 0 && n > held {
+                if held > 0 && sent_times > held {
                     failures.push(format!(
-                        "case {} '{org}': a statement sent {n} times, C1 holds it {held}",
+                        "case {} '{org}': a statement sent {sent_times} times, C1 holds it {held}",
                         case.id
                     ));
                 }

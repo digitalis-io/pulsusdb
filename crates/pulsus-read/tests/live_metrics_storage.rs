@@ -539,11 +539,11 @@ fn kinds_by_job(result: QueryResult) -> Vec<(String, &'static str)> {
             .expect("a job label")
     };
     let mut out: Vec<(String, &'static str)> = match result {
-        QueryResult::VectorHist(v) => v
+        QueryResult::VectorHist(vector) => vector
             .into_iter()
-            .map(|s| {
-                let job = job_of(&s.labels);
-                let kind = match s.value {
+            .map(|sample| {
+                let job = job_of(&sample.labels);
+                let kind = match sample.value {
                     pulsus_read::logql::HistOrFloat::Hist(h) => {
                         assert_eq!((h.count, h.sum), (4.0, 5.0), "{job}");
                         "hist"
@@ -556,7 +556,7 @@ fn kinds_by_job(result: QueryResult) -> Vec<(String, &'static str)> {
                 (job, kind)
             })
             .collect(),
-        QueryResult::Vector(v) => v
+        QueryResult::Vector(vector) => vector
             .into_iter()
             .map(|s| {
                 assert_eq!(s.value, 42.0);
@@ -585,7 +585,7 @@ async fn every_fetch_path_reads_both_tables_and_the_answer_is_unchanged() {
     let now = now_ms();
     let bucket = ACTIVITY_BUCKET_MS;
     let hour = (now / bucket) * bucket;
-    let t = now - 10_000;
+    let at_ms = now - 10_000;
     let mut rows = Vec::new();
     for (fp, job) in [(1u128, "both"), (2, "float"), (3, "hist")] {
         let labels = [("job".to_string(), job.to_string())];
@@ -593,10 +593,10 @@ async fn every_fetch_path_reads_both_tables_and_the_answer_is_unchanged() {
             rows.push(series_row(now, "m", fp, hour, &labels, value_type));
         }
         if job != "hist" {
-            rows.push(float_row(now, "m", fp, t, 42.0));
+            rows.push(float_row(now, "m", fp, at_ms, 42.0));
         }
         if job != "float" {
-            rows.push(hist_row(now, "m", fp, t));
+            rows.push(hist_row(now, "m", fp, at_ms));
         }
     }
     client
@@ -775,15 +775,15 @@ struct M {
 }
 
 impl M {
-    fn holds_value(&self, v: &str) -> bool {
+    fn holds_value(&self, value: &str) -> bool {
         let re = || {
             regex::Regex::new(&format!("^(?:{})$", self.value))
                 .expect("a test pattern")
-                .is_match(v)
+                .is_match(value)
         };
         match self.op {
-            MatchOp::Eq => v == self.value,
-            MatchOp::Neq => v != self.value,
+            MatchOp::Eq => value == self.value,
+            MatchOp::Neq => value != self.value,
             MatchOp::Re => re(),
             MatchOp::Nre => !re(),
         }
@@ -793,12 +793,12 @@ impl M {
         if self.key == "__name__" {
             return self.holds_value(name);
         }
-        let v = labels
+        let value = labels
             .iter()
             .find(|(k, _)| k == self.key)
             .map(|(_, v)| v.as_str())
             .unwrap_or("");
-        self.holds_value(v)
+        self.holds_value(value)
     }
 
     fn matcher(&self) -> LabelMatcher {
@@ -858,12 +858,12 @@ async fn triples_of(client: &ChClient, sql: &str, what: &str) -> BTreeSet<Triple
 }
 
 fn sorted(pairs: &[(&str, String)]) -> Vec<(String, String)> {
-    let mut v: Vec<(String, String)> = pairs
+    let mut labels: Vec<(String, String)> = pairs
         .iter()
         .map(|(k, v)| (k.to_string(), v.clone()))
         .collect();
-    v.sort();
-    v
+    labels.sort();
+    labels
 }
 
 /// **L1 (issue #623): every matcher answers from the lookup.** 24 series
@@ -882,17 +882,17 @@ async fn matchers_answer_from_the_lookup() {
     .await;
 
     let now = now_ms();
-    let h = ACTIVITY_BUCKET_MS;
-    let b = (now / h) * h - 8 * h;
+    let hour_ms = ACTIVITY_BUCKET_MS;
+    let first_hour = (now / hour_ms) * hour_ms - 8 * hour_ms;
     let q_labels = |i: usize| -> Vec<(String, String)> {
-        let mut p = vec![
+        let mut pairs = vec![
             ("instance", format!("q{i}")),
             ("job", ["api", "web", "db"][i % 3].to_string()),
         ];
         if i % 8 != 7 {
-            p.push(("status", ["200", "404", "500", "503"][i % 4].to_string()));
+            pairs.push(("status", ["200", "404", "500", "503"][i % 4].to_string()));
         }
-        sorted(&p)
+        sorted(&pairs)
     };
     let mut recs: Vec<Rec> = Vec::new();
     for name in ["m_q", "m_r"] {
@@ -900,19 +900,19 @@ async fn matchers_answer_from_the_lookup() {
             recs.push(Rec {
                 name,
                 labels: q_labels(i),
-                hour: b + (i as i64 % 6) * h,
+                hour: first_hour + (i as i64 % 6) * hour_ms,
             });
         }
     }
-    for n in 0..2_000usize {
+    for series in 0..2_000usize {
         recs.push(Rec {
             name: "m_bg",
             labels: sorted(&[
-                ("instance", format!("bg{n}")),
+                ("instance", format!("bg{series}")),
                 ("job", "api".to_string()),
                 ("status", "500".to_string()),
             ]),
-            hour: b + h,
+            hour: first_hour + hour_ms,
         });
     }
     let landing: Vec<MetricLandingRow> = recs
@@ -937,15 +937,15 @@ async fn matchers_answer_from_the_lookup() {
         (
             "1 h",
             DataWindow {
-                start_ms: b + 2 * h + 15 * 60_000,
-                end_ms: b + 3 * h + 15 * 60_000,
+                start_ms: first_hour + 2 * hour_ms + 15 * 60_000,
+                end_ms: first_hour + 3 * hour_ms + 15 * 60_000,
             },
         ),
         (
             "6 h",
             DataWindow {
-                start_ms: b + 30 * 60_000,
-                end_ms: b + 6 * h + 30 * 60_000,
+                start_ms: first_hour + 30 * 60_000,
+                end_ms: first_hour + 6 * hour_ms + 30 * 60_000,
             },
         ),
     ];
@@ -968,8 +968,8 @@ async fn matchers_answer_from_the_lookup() {
     use pulsus_read::metrics::render::series;
     use pulsus_read::metrics::sql;
     for (wname, window) in windows {
-        let first = window.start_ms.div_euclid(h) * h;
-        let last = window.end_ms.div_euclid(h) * h;
+        let first = window.start_ms.div_euclid(hour_ms) * hour_ms;
+        let last = window.end_ms.div_euclid(hour_ms) * hour_ms;
         let active = |r: &Rec| (first..=last).contains(&r.hour);
         for (name_ms, label_ms) in &sets {
             let what = format!(
@@ -1179,9 +1179,9 @@ async fn an_old_series_is_not_discovered_in_a_short_window() {
     .await;
 
     let now = now_ms();
-    let h = ACTIVITY_BUCKET_MS;
-    let then = (now / h) * h - 20 * h;
-    let current = (now / h) * h;
+    let hour_ms = ACTIVITY_BUCKET_MS;
+    let then = (now / hour_ms) * hour_ms - 20 * hour_ms;
+    let current = (now / hour_ms) * hour_ms;
     let series = [
         ("m_a", sorted(&[("job", "old".to_string())]), then),
         (
@@ -1323,9 +1323,9 @@ async fn activity_is_exact_to_the_hour() {
     .await;
 
     let now = now_ms();
-    let h = ACTIVITY_BUCKET_MS;
-    let top = (now / h) * h;
-    let base = top - 167 * h;
+    let hour_ms = ACTIVITY_BUCKET_MS;
+    let top = (now / hour_ms) * hour_ms;
+    let base = top - 167 * hour_ms;
     // A fixed linear congruential sequence: the same fixture every run.
     let mut state: u64 = 0x0005_DEEC_E66D;
     let mut next = move || {
@@ -1337,13 +1337,13 @@ async fn activity_is_exact_to_the_hour() {
     let mut hourly: BTreeMap<u128, BTreeSet<i64>> = BTreeMap::new();
     let mut rows = Vec::new();
     let mut hourly_values = Vec::new();
-    for s in 0..1_000u32 {
-        let labels = sorted(&[("instance", format!("i-{s}"))]);
+    for series in 0..1_000u32 {
+        let labels = sorted(&[("instance", format!("i-{series}"))]);
         let id = raw(sid("m_hours", &labels));
         let hours = hourly.entry(id).or_default();
-        for k in 0..168i64 {
+        for offset in 0..168i64 {
             if next() % 10 == 0 {
-                let hour = base + k * h;
+                let hour = base + offset * hour_ms;
                 hours.insert(hour);
                 rows.push(series_row(now, "m_hours", id, hour, &labels, 0));
                 hourly_values.push(format!("({id}, {hour})"));
@@ -1381,17 +1381,17 @@ async fn activity_is_exact_to_the_hour() {
             .expect("seed the hourly form");
     }
 
-    for w in 0..300 {
+    for draw in 0..300 {
         let span = (next() % (6 * 24 * 3_600_000)) as i64;
         // From the hour before the first seeded hour to the last one, so the
         // window always ends at or after it starts.
-        let start = base - h + (next() % (168 * 3_600_000 + 1)) as i64;
+        let start = base - hour_ms + (next() % (168 * 3_600_000 + 1)) as i64;
         let window = DataWindow {
             start_ms: start,
-            end_ms: (start + span).min(top + h - 1),
+            end_ms: (start + span).min(top + hour_ms - 1),
         };
-        let first = window.start_ms.div_euclid(h) * h;
-        let last = window.end_ms.div_euclid(h) * h;
+        let first = window.start_ms.div_euclid(hour_ms) * hour_ms;
+        let last = window.end_ms.div_euclid(hour_ms) * hour_ms;
         let hourly_sql = format!(
             "SELECT DISTINCT fingerprint FROM {db}.activity_hourly \
              WHERE unix_milli >= {first} AND unix_milli <= {last}"
@@ -1405,7 +1405,7 @@ async fn activity_is_exact_to_the_hour() {
         assert_eq!(
             from_hourly,
             hourly_ids(&hourly, first, last),
-            "window {w}: the hourly form agrees with the seed"
+            "window {draw}: the hourly form agrees with the seed"
         );
         let from_days: BTreeSet<u128> = rows_of::<pulsus_read::metrics::exec::FingerprintOnlyRow>(
             &client,
@@ -1422,7 +1422,7 @@ async fn activity_is_exact_to_the_hour() {
         .into_iter()
         .map(|r| raw(r.fingerprint))
         .collect();
-        assert_eq!(from_days, from_hourly, "window {w} {window:?}");
+        assert_eq!(from_days, from_hourly, "window {draw} {window:?}");
     }
 
     drop_database(&bootstrap, &db).await;
@@ -1690,7 +1690,8 @@ fn pairs(labels: &pulsus_model::LabelSet) -> Vec<(String, String)> {
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug)]
 struct CountRow {
-    n: u64,
+    #[serde(rename = "n")]
+    rows: u64,
 }
 
 async fn count(client: &ChClient, sql: &str) -> u64 {
@@ -1699,7 +1700,7 @@ async fn count(client: &ChClient, sql: &str) -> u64 {
         .query_stream::<CountRow>(sql, &QuerySettings::new())
         .await
         .unwrap_or_else(|e| panic!("count failed: {e}\n{sql}"));
-    stream.next().await.expect("one row").expect("decode").n
+    stream.next().await.expect("one row").expect("decode").rows
 }
 
 /// The single-tenant deployment's tenant: no `X-Scope-OrgID`.
