@@ -15,74 +15,85 @@ use super::pass_failure_tests::{cache_config, stub_client};
 use super::read_cache_stub_tests::metrics_config;
 use super::stub_server::{Mode, StubServer};
 
-const T: i64 = 1_765_000_000_000;
+const NOW_MS: i64 = 1_765_000_000_000;
 
-async fn engine(a: &StubServer, b: &StubServer) -> MetricsEngine {
+async fn engine(server: &StubServer, cache_server: &StubServer) -> MetricsEngine {
     MetricsEngine::new(
-        stub_client(&[a]).await,
-        Arc::new(LabelCache::new(stub_client(&[b]).await, cache_config())),
+        stub_client(&[server]).await,
+        Arc::new(LabelCache::new(
+            stub_client(&[cache_server]).await,
+            cache_config(),
+        )),
         metrics_config(),
     )
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_explain_only_engine_sends_nothing_to_either_server() {
-    let a = StubServer::start(Mode::Code(60));
-    let b = StubServer::start(Mode::Code(60));
+    let server = StubServer::start(Mode::Code(60));
+    let cache_server = StubServer::start(Mode::Code(60));
 
     // The count sees a request no statement path records: a ping.
-    let probe = stub_client(&[&a]).await;
-    let before = a.arrived();
+    let probe = stub_client(&[&server]).await;
+    let before = server.arrived();
     probe.ping().await.expect("the stub answers a ping");
-    assert_eq!(a.arrived(), before + 1, "a ping arrives");
-    assert_eq!(a.requests(), Vec::<String>::new(), "a ping is not recorded");
+    assert_eq!(server.arrived(), before + 1, "a ping arrives");
+    assert_eq!(
+        server.requests(),
+        Vec::<String>::new(),
+        "a ping is not recorded"
+    );
 
     let tenant = Tenant::from_header(None, false).expect("the empty tenant");
     let instant = MetricQueryParams {
-        start_ms: T,
-        end_ms: T,
+        start_ms: NOW_MS,
+        end_ms: NOW_MS,
         step_ms: 0,
         peer_view: None,
     };
     let range = MetricQueryParams {
-        start_ms: T - 1_800_000,
-        end_ms: T,
+        start_ms: NOW_MS - 1_800_000,
+        end_ms: NOW_MS,
         step_ms: 60_000,
         peer_view: None,
     };
-    let only = engine(&a, &b).await.explain_only();
-    let (a0, b0) = (a.arrived(), b.arrived());
+    let only = engine(&server, &cache_server).await.explain_only();
+    let (a0, b0) = (server.arrived(), cache_server.arrived());
     // Each call lists its own statements only, on one engine reused.
     let mut earlier: Vec<String> = Vec::new();
-    for (q, p) in [
+    for (query, params) in [
         (r#"m{job="x"}"#, instant.clone()),
         (r#"{job="x"}"#, instant.clone()),
         ("sum(rate(m[5m]))", range),
     ] {
-        let expr = pulsus_promql::parse(q).expect("parses");
+        let expr = pulsus_promql::parse(query).expect("parses");
         let answer = only
-            .query_explain_only(&tenant, &expr, &p, None, false)
+            .query_explain_only(&tenant, &expr, &params, None, false)
             .await
-            .unwrap_or_else(|e| panic!("{q}: {e:?}"));
+            .unwrap_or_else(|e| panic!("{query}: {e:?}"));
         assert!(
             !answer.statements.is_empty(),
-            "{q}: lists its first statement"
+            "{query}: lists its first statement"
         );
         for st in &answer.statements {
             assert!(
                 !earlier.contains(&st.sql),
-                "{q}: lists an earlier call's statement: {}",
+                "{query}: lists an earlier call's statement: {}",
                 st.sql
             );
         }
         earlier.extend(answer.statements.iter().map(|st| st.sql.clone()));
     }
-    assert_eq!(a.arrived(), a0, "nothing reached the engine's server");
-    assert_eq!(b.arrived(), b0, "nothing reached the label cache's server");
+    assert_eq!(server.arrived(), a0, "nothing reached the engine's server");
+    assert_eq!(
+        cache_server.arrived(),
+        b0,
+        "nothing reached the label cache's server"
+    );
 
     // Control: the ordinary entry point on the same engine, not explain-only.
-    let plain = engine(&a, &b).await;
-    let a1 = a.arrived();
+    let plain = engine(&server, &cache_server).await;
+    let a1 = server.arrived();
     let _ = plain
         .query(
             &tenant,
@@ -90,12 +101,12 @@ async fn an_explain_only_engine_sends_nothing_to_either_server() {
             &instant,
         )
         .await;
-    assert!(a.arrived() > a1, "the ordinary run sends");
+    assert!(server.arrived() > a1, "the ordinary run sends");
 }
 
-/// The discovery filters of `q`'s selectors, as the server builds them.
-fn filters(q: &str) -> Vec<super::matcher::DiscoveryFilter> {
-    let expr = pulsus_promql::parse(q).expect("parses");
+/// The discovery filters of `query`'s selectors, as the server builds them.
+fn filters(query: &str) -> Vec<super::matcher::DiscoveryFilter> {
+    let expr = pulsus_promql::parse(query).expect("parses");
     pulsus_promql::exemplar_selectors(&expr)
         .expect("selectors")
         .into_iter()
@@ -117,27 +128,27 @@ async fn discovery_on_an_explain_only_engine_sends_nothing() {
     use super::matcher::DataWindow;
     use crate::ReadError;
     use pulsus_clickhouse::ChError;
-    let a = StubServer::start(Mode::Code(60));
-    let b = StubServer::start(Mode::Code(60));
+    let server = StubServer::start(Mode::Code(60));
+    let cache_server = StubServer::start(Mode::Code(60));
     let tenant = Tenant::from_header(None, false).expect("the empty tenant");
-    let w = DataWindow {
-        start_ms: T - 3_600_000,
-        end_ms: T,
+    let window = DataWindow {
+        start_ms: NOW_MS - 3_600_000,
+        end_ms: NOW_MS,
     };
-    let only = engine(&a, &b).await.explain_only();
-    let (a0, b0) = (a.arrived(), b.arrived());
+    let only = engine(&server, &cache_server).await.explain_only();
+    let (a0, b0) = (server.arrived(), cache_server.arrived());
     let tenants0 = only.resolver.tenants_in_use();
     let job_x = filters(r#"m{job="x"}"#);
     let job_y = filters(r#"m{job="y"}"#);
     let by_name = filters(r#"{__name__=~"m|n"}"#);
-    let m = filters("m");
+    let matchers = filters("m");
     let two_direct: Vec<_> = job_x.iter().chain(&job_y).cloned().collect();
     let direct_and_probe: Vec<_> = job_x.iter().chain(&by_name).cloned().collect();
     // (call, statements listed, lead, the probe's note)
     let mut results: Vec<(&str, Result<(), ReadError>, crate::logql::WithheldRun)> = Vec::new();
     macro_rules! call {
         ($what:expr, $fut:expr) => {{
-            let r = $fut.await.map(|_| ());
+            let outcome = $fut.await.map(|_| ());
             let run = only.take_explain_only();
             assert!(
                 only.take_explain_only().statements.is_empty(),
@@ -150,26 +161,29 @@ async fn discovery_on_an_explain_only_engine_sends_nothing() {
                 "{}: no tenant registered",
                 $what
             );
-            results.push(($what, r, run));
+            results.push(($what, outcome, run));
         }};
     }
-    call!("label_names", only.label_names(&tenant, &[], w));
+    call!("label_names", only.label_names(&tenant, &[], window));
     call!(
         "label_values job",
-        only.label_values(&tenant, "job", &[], w)
+        only.label_values(&tenant, "job", &[], window)
     );
     call!(
         "label_values __name__",
-        only.label_values(&tenant, "__name__", &[], w)
+        only.label_values(&tenant, "__name__", &[], window)
     );
-    call!("series m{job=x}", only.series(&tenant, &job_x, w));
-    call!("series by name", only.series(&tenant, &by_name, w));
+    call!("series m{job=x}", only.series(&tenant, &job_x, window));
+    call!("series by name", only.series(&tenant, &by_name, window));
     call!("metadata", only.metadata(&tenant, None, None, None));
-    call!("exemplars", only.exemplars(&tenant, &m, w));
-    call!("series two direct", only.series(&tenant, &two_direct, w));
+    call!("exemplars", only.exemplars(&tenant, &matchers, window));
+    call!(
+        "series two direct",
+        only.series(&tenant, &two_direct, window)
+    );
     call!(
         "series direct and probe",
-        only.series(&tenant, &direct_and_probe, w)
+        only.series(&tenant, &direct_and_probe, window)
     );
     let want: [(usize, bool, bool); 9] = [
         (1, false, false),
@@ -182,12 +196,12 @@ async fn discovery_on_an_explain_only_engine_sends_nothing() {
         (2, false, false),
         (2, true, true),
     ];
-    for ((what, r, run), (n, lead, note)) in results.iter().zip(want) {
+    for ((what, result, run), (count, lead, note)) in results.iter().zip(want) {
         assert!(
-            matches!(r, Err(ReadError::Clickhouse(ChError::NotSent))),
-            "{what}: {r:?}"
+            matches!(result, Err(ReadError::Clickhouse(ChError::NotSent))),
+            "{what}: {result:?}"
         );
-        assert_eq!(run.statements.len(), n, "{what}: {:?}", run.statements);
+        assert_eq!(run.statements.len(), count, "{what}: {:?}", run.statements);
         assert_eq!(run.lead, lead, "{what}");
         if note {
             assert_eq!(run.notes.len(), 1, "{what}: {:?}", run.notes);
@@ -208,15 +222,19 @@ async fn discovery_on_an_explain_only_engine_sends_nothing() {
             assert!(run.notes.is_empty(), "{what}: {:?}", run.notes);
         }
     }
-    assert_eq!(a.arrived(), a0, "nothing reached the engine's server");
-    assert_eq!(b.arrived(), b0, "nothing reached the label cache's server");
+    assert_eq!(server.arrived(), a0, "nothing reached the engine's server");
+    assert_eq!(
+        cache_server.arrived(),
+        b0,
+        "nothing reached the label cache's server"
+    );
 
     // Control: the same call on an engine that sends, counted from after
     // the engine is built (building it checks the connection).
-    let plain = engine(&a, &b).await;
-    let a1 = a.arrived();
+    let plain = engine(&server, &cache_server).await;
+    let a1 = server.arrived();
     let _ = plain.metadata(&tenant, None, None, None).await;
-    assert!(a.arrived() > a1, "the ordinary run sends");
+    assert!(server.arrived() > a1, "the ordinary run sends");
 }
 
 // -- issue #980 part 2: a selector the label cache cannot list -------------
@@ -236,7 +254,7 @@ mod split_lookup {
     use super::super::rollup::{Level, LevelSlot, Levels};
     use super::super::series::{Note, SeriesPlans};
     use super::super::stub_server::{Mode, Reply, StubServer};
-    use super::T;
+    use super::NOW_MS;
     use pulsus_recent::promql::{PromqlStore, StoreConfig};
 
     const HOUR: i64 = 3_600_000;
@@ -258,16 +276,16 @@ mod split_lookup {
         }
     }
 
-    /// `[T − 30 h, T]` at 60 s: it starts before every cache's covered edge.
+    /// `[NOW_MS − 30 h, NOW_MS]` at 60 s: it starts before every cache's covered edge.
     fn thirty_hours() -> MetricQueryParams {
-        range(T - 30 * HOUR, T)
+        range(NOW_MS - 30 * HOUR, NOW_MS)
     }
 
-    fn leb(out: &mut Vec<u8>, mut n: usize) {
+    fn leb(out: &mut Vec<u8>, mut left: usize) {
         loop {
-            let byte = (n & 0x7f) as u8;
-            n >>= 7;
-            if n == 0 {
+            let byte = (left & 0x7f) as u8;
+            left >>= 7;
+            if left == 0 {
                 out.push(byte);
                 return;
             }
@@ -275,9 +293,9 @@ mod split_lookup {
         }
     }
 
-    fn string(out: &mut Vec<u8>, s: &str) {
-        leb(out, s.len());
-        out.extend_from_slice(s.as_bytes());
+    fn string(out: &mut Vec<u8>, text: &str) {
+        leb(out, text.len());
+        out.extend_from_slice(text.as_bytes());
     }
 
     fn label_text(pairs: &[(&str, &str)]) -> String {
@@ -304,20 +322,20 @@ mod split_lookup {
         )
     }
 
-    /// `n` series `{job="x", i="<k>"}` from `FP`.
-    fn n_series(n: usize) -> Vec<(u128, String)> {
-        (0..n)
-            .map(|k| {
+    /// So many `series` `{job="x", i="<k>"}` from `FP`.
+    fn n_series(series: usize) -> Vec<(u128, String)> {
+        (0..series)
+            .map(|series| {
                 (
-                    FP + k as u128,
-                    label_text(&[("job", "x"), ("i", &format!("s{k}"))]),
+                    FP + series as u128,
+                    label_text(&[("job", "x"), ("i", &format!("s{series}"))]),
                 )
             })
             .collect()
     }
 
     fn paired_header() -> Vec<(&'static str, &'static str)> {
-        let h: &'static str = Box::leak(
+        let hist_type: &'static str = Box::leak(
             format!("Array({})", super::super::render::routed::HIST_TUPLE).into_boxed_str(),
         );
         vec![
@@ -325,7 +343,7 @@ mod split_lookup {
             ("fingerprint", "UInt128"),
             ("t", "Int64"),
             ("v", "Float64"),
-            ("h", h),
+            ("h", hist_type),
         ]
     }
 
@@ -352,44 +370,48 @@ mod split_lookup {
     /// The cache-hit read's answer: one float sample per `(fp, t, v)`.
     fn paired_rows(rows: &[(u128, i64, f64)]) -> Reply {
         let mut out = Vec::new();
-        for (fp, t, v) in rows {
+        for (fp, at_ms, value) in rows {
             out.push(3);
             out.extend_from_slice(&fp.to_le_bytes());
-            out.extend_from_slice(&t.to_le_bytes());
-            out.extend_from_slice(&v.to_le_bytes());
+            out.extend_from_slice(&at_ms.to_le_bytes());
+            out.extend_from_slice(&value.to_le_bytes());
             leb(&mut out, 0);
         }
         Reply::Rows(paired_header(), out)
     }
 
-    /// A label cache over `b`, warm with `held` series of `m{job="x"}` when
-    /// given: last pass at `T`, covered edge at `T − 24 h`.
-    async fn cache(b: &StubServer, held: Option<usize>, t: &Tenant) -> Arc<LabelCache> {
+    /// A label cache over `cache_server`, warm with `held` series of `m{job="x"}` when
+    /// given: last pass at `NOW_MS`, covered edge at `NOW_MS − 24 h`.
+    async fn cache(
+        cache_server: &StubServer,
+        held: Option<usize>,
+        tenant: &Tenant,
+    ) -> Arc<LabelCache> {
         let residents = held.map(|n| {
             (0..n)
                 .map(|k| vec![("job", "x".to_string()), ("i", format!("h{k}"))])
                 .collect()
         });
-        cache_at(b, residents, t, T, cache_config()).await
+        cache_at(cache_server, residents, tenant, NOW_MS, cache_config()).await
     }
 
-    /// A label cache over `b` with `config`, warm with one series of `m`
+    /// A label cache over `cache_server` with `config`, warm with one series of `m`
     /// per label list in `residents` when given (fingerprint `FP + 50,000 +
     /// k`, registered an hour before `sweep`): last pass at `sweep`,
     /// covered edge at `sweep − 24 h`.
     async fn cache_at(
-        b: &StubServer,
+        cache_server: &StubServer,
         residents: Option<Vec<Vec<(&'static str, String)>>>,
-        t: &Tenant,
+        tenant: &Tenant,
         sweep: i64,
         config: super::super::labels::LabelCacheConfig,
     ) -> Arc<LabelCache> {
-        let cache = Arc::new(LabelCache::new(stub_client(&[b]).await, config));
+        let cache = Arc::new(LabelCache::new(stub_client(&[cache_server]).await, config));
         if let Some(residents) = residents {
             let mut index = LabelIndex::default();
-            for (k, labels) in residents.into_iter().enumerate() {
+            for (series, labels) in residents.into_iter().enumerate() {
                 index.apply(
-                    Fingerprint::from_raw(FP + 50_000 + k as u128),
+                    Fingerprint::from_raw(FP + 50_000 + series as u128),
                     "m",
                     sweep - HOUR,
                     0,
@@ -404,32 +426,32 @@ mod split_lookup {
             index.sweep_time_ms = sweep;
             index.covered_from_ms = sweep - 24 * HOUR;
             index.generation = 1;
-            *cache.tenant_cache(t).write_index() = index;
+            *cache.tenant_cache(tenant).write_index() = index;
         }
         cache
     }
 
     async fn engine_over(
-        a: &StubServer,
+        server: &StubServer,
         cache: Arc<LabelCache>,
         cfg: MetricsConfig,
     ) -> MetricsEngine {
-        MetricsEngine::new(stub_client(&[a]).await, cache, cfg)
+        MetricsEngine::new(stub_client(&[server]).await, cache, cfg)
     }
 
-    /// The requests that arrived at `a` since `from`, `SELECT 1` aside.
-    fn since(a: &StubServer, from: usize) -> Vec<String> {
-        a.requests()[from..].to_vec()
+    /// The requests that arrived at `server` since `from`, `SELECT 1` aside.
+    fn since(server: &StubServer, from: usize) -> Vec<String> {
+        server.requests()[from..].to_vec()
     }
 
-    fn lit(k: usize) -> String {
-        format!("'{}'", FP + k as u128)
+    fn lit(resident: usize) -> String {
+        format!("'{}'", FP + resident as u128)
     }
 
-    /// Runs `q`; only what it sends is read.
-    async fn run(e: &MetricsEngine, t: &Tenant, q: &str, p: &MetricQueryParams) {
-        let expr = pulsus_promql::parse(q).expect("parses");
-        let _ = e.query(t, &expr, p).await;
+    /// Runs `query`; only what it sends is read.
+    async fn run(engine: &MetricsEngine, tenant: &Tenant, query: &str, params: &MetricQueryParams) {
+        let expr = pulsus_promql::parse(query).expect("parses");
+        let _ = engine.query(tenant, &expr, params).await;
     }
 
     /// **E1**: a cold cache sends statement 1, then the cache-hit read of
@@ -437,27 +459,32 @@ mod split_lookup {
     #[tokio::test(flavor = "multi_thread")]
     async fn e1_a_cold_selector_sends_its_lookup_then_the_listed_read() {
         let rows = n_series(2);
-        let a = StubServer::start(Mode::Script(vec![
+        let server = StubServer::start(Mode::Script(vec![
             series_rows(&rows),
             Reply::Empty(paired_header()),
         ]));
-        let b = StubServer::start(Mode::Code(60));
-        let t = tenant(None);
-        let e = engine_over(&a, cache(&b, None, &t).await, metrics_config()).await;
-        let from = a.answered();
-        let _ = run(&e, &t, r#"m{job="x"}"#, &thirty_hours()).await;
-        let sent = since(&a, from);
+        let cache_server = StubServer::start(Mode::Code(60));
+        let tenant = tenant(None);
+        let engine = engine_over(
+            &server,
+            cache(&cache_server, None, &tenant).await,
+            metrics_config(),
+        )
+        .await;
+        let from = server.answered();
+        let _ = run(&engine, &tenant, r#"m{job="x"}"#, &thirty_hours()).await;
+        let sent = since(&server, from);
         assert_eq!(sent.len(), 2, "{sent:#?}");
-        let w = DataWindow {
-            start_ms: T - 30 * HOUR - 300_000,
-            end_ms: T,
+        let window = DataWindow {
+            start_ms: NOW_MS - 30 * HOUR - 300_000,
+            end_ms: NOW_MS,
         };
         let s1 = super::super::render::series::split_lookup_query(
-            &t,
+            &tenant,
             "metric_series",
             "metric_labels",
             "m",
-            w,
+            window,
             &[eq("job", "x")],
             256,
         );
@@ -472,7 +499,7 @@ mod split_lookup {
             "{}",
             sent[1]
         );
-        assert_eq!(b.answered(), 0);
+        assert_eq!(cache_server.answered(), 0);
     }
 
     fn eq(key: &str, value: &str) -> LabelMatcher {
@@ -487,24 +514,34 @@ mod split_lookup {
     /// statement; 256 rows are listed.
     #[tokio::test(flavor = "multi_thread")]
     async fn e2_statement_one_over_its_cap_sends_todays_statement() {
-        for (n, today) in [(257usize, true), (256, false)] {
-            let rows = n_series(n);
-            let a = StubServer::start(Mode::Script(vec![
+        for (series, today) in [(257usize, true), (256, false)] {
+            let rows = n_series(series);
+            let server = StubServer::start(Mode::Script(vec![
                 series_rows(&rows),
                 Reply::Empty(paired_header()),
             ]));
-            let b = StubServer::start(Mode::Code(60));
-            let t = tenant(None);
-            let e = engine_over(&a, cache(&b, None, &t).await, metrics_config()).await;
-            let from = a.answered();
-            let _ = run(&e, &t, r#"m{job="x"}"#, &thirty_hours()).await;
-            let sent = since(&a, from);
-            assert_eq!(sent.len(), 2, "{n}: {sent:#?}");
-            assert_eq!(sent[1].contains("metric_series"), today, "{n}: {}", sent[1]);
+            let cache_server = StubServer::start(Mode::Code(60));
+            let tenant = tenant(None);
+            let engine = engine_over(
+                &server,
+                cache(&cache_server, None, &tenant).await,
+                metrics_config(),
+            )
+            .await;
+            let from = server.answered();
+            let _ = run(&engine, &tenant, r#"m{job="x"}"#, &thirty_hours()).await;
+            let sent = since(&server, from);
+            assert_eq!(sent.len(), 2, "{series}: {sent:#?}");
+            assert_eq!(
+                sent[1].contains("metric_series"),
+                today,
+                "{series}: {}",
+                sent[1]
+            );
             if !today {
                 assert!(
-                    (0..n).all(|k| sent[1].contains(&lit(k))),
-                    "{n}: every literal"
+                    (0..series).all(|k| sent[1].contains(&lit(k))),
+                    "{series}: every literal"
                 );
             }
         }
@@ -515,34 +552,39 @@ mod split_lookup {
     #[tokio::test(flavor = "multi_thread")]
     async fn e3_a_selector_the_cache_holds_widely_keeps_todays_statement() {
         for (held, requests) in [(129usize, 1usize), (128, 2)] {
-            let a = StubServer::start(Mode::Script(vec![
+            let server = StubServer::start(Mode::Script(vec![
                 series_rows(&n_series(2)),
                 Reply::Empty(paired_header()),
             ]));
-            let b = StubServer::start(Mode::Code(60));
-            let t = tenant(None);
-            let e = engine_over(&a, cache(&b, Some(held), &t).await, metrics_config()).await;
-            let from = a.answered();
-            let _ = run(&e, &t, r#"m{job="x"}"#, &thirty_hours()).await;
-            let sent = since(&a, from);
+            let cache_server = StubServer::start(Mode::Code(60));
+            let tenant = tenant(None);
+            let engine = engine_over(
+                &server,
+                cache(&cache_server, Some(held), &tenant).await,
+                metrics_config(),
+            )
+            .await;
+            let from = server.answered();
+            let _ = run(&engine, &tenant, r#"m{job="x"}"#, &thirty_hours()).await;
+            let sent = since(&server, from);
             assert_eq!(sent.len(), requests, "{held} held: {sent:#?}");
             if requests == 1 {
                 assert!(sent[0].contains("metric_series"), "{}", sent[0]);
             }
         }
         // The count over 10,000 held series that all match stops at 129.
-        let b = StubServer::start(Mode::Code(60));
-        let t = tenant(None);
-        let c = cache(&b, Some(10_000), &t).await;
+        let cache_server = StubServer::start(Mode::Code(60));
+        let tenant = tenant(None);
+        let label_cache = cache(&cache_server, Some(10_000), &tenant).await;
         count_probe::VISITED.with(|v| v.set(0));
-        let got = c.resident_count_upto(
+        let got = label_cache.resident_count_upto(
             Access::Serve,
-            &t,
+            &tenant,
             "m",
             &[eq("job", "x")],
             DataWindow {
-                start_ms: T - 30 * HOUR,
-                end_ms: T,
+                start_ms: NOW_MS - 30 * HOUR,
+                end_ms: NOW_MS,
             },
             128,
         );
@@ -558,18 +600,29 @@ mod split_lookup {
     /// tolerance of the last pass.
     #[tokio::test(flavor = "multi_thread")]
     async fn e3b_the_count_needs_a_window_reaching_the_last_pass() {
-        for (end, requests) in [(T - 120_000, 1usize), (T - 24 * HOUR, 2)] {
-            let a = StubServer::start(Mode::Script(vec![
+        for (end, requests) in [(NOW_MS - 120_000, 1usize), (NOW_MS - 24 * HOUR, 2)] {
+            let server = StubServer::start(Mode::Script(vec![
                 series_rows(&n_series(2)),
                 Reply::Empty(paired_header()),
             ]));
-            let b = StubServer::start(Mode::Code(60));
-            let t = tenant(None);
-            let e = engine_over(&a, cache(&b, Some(129), &t).await, metrics_config()).await;
-            let from = a.answered();
-            let _ = run(&e, &t, r#"m{job="x"}"#, &range(end - 30 * HOUR, end)).await;
-            let sent = since(&a, from);
-            assert_eq!(sent.len(), requests, "ending {}: {sent:#?}", T - end);
+            let cache_server = StubServer::start(Mode::Code(60));
+            let tenant = tenant(None);
+            let engine = engine_over(
+                &server,
+                cache(&cache_server, Some(129), &tenant).await,
+                metrics_config(),
+            )
+            .await;
+            let from = server.answered();
+            let _ = run(
+                &engine,
+                &tenant,
+                r#"m{job="x"}"#,
+                &range(end - 30 * HOUR, end),
+            )
+            .await;
+            let sent = since(&server, from);
+            assert_eq!(sent.len(), requests, "ending {}: {sent:#?}", NOW_MS - end);
         }
     }
 
@@ -595,20 +648,27 @@ mod split_lookup {
     /// today's one statement, and its stage says why.
     #[tokio::test(flavor = "multi_thread")]
     async fn e4_a_raw_side_of_a_pushed_aggregate_keeps_its_statement() {
-        for (q, sides) in [
+        for (query, sides) in [
             (r#"sum by (i) (rate(m{job="x"}[5m]))"#, 1usize),
             (r#"sum(rate(m{job="x"}[5m]) / rate(m{job="y"}[5m]))"#, 2),
         ] {
-            let a = StubServer::start(Mode::Script(vec![range_agg_header()]));
-            let b = StubServer::start(Mode::Code(60));
-            let t = tenant(None);
-            let e = engine_over(&a, cache(&b, None, &t).await, metrics_config()).await;
-            let from = a.answered();
-            let expr = pulsus_promql::parse(q).expect("parses");
-            let got = e.query_explained(&t, &expr, &thirty_hours()).await;
-            let sent = since(&a, from);
-            assert_eq!(sent.len(), 1, "{q}: {sent:#?}");
-            let (_, _, explain) = got.unwrap_or_else(|err| panic!("{q}: {err:?}"));
+            let server = StubServer::start(Mode::Script(vec![range_agg_header()]));
+            let cache_server = StubServer::start(Mode::Code(60));
+            let tenant = tenant(None);
+            let engine = engine_over(
+                &server,
+                cache(&cache_server, None, &tenant).await,
+                metrics_config(),
+            )
+            .await;
+            let from = server.answered();
+            let expr = pulsus_promql::parse(query).expect("parses");
+            let got = engine
+                .query_explained(&tenant, &expr, &thirty_hours())
+                .await;
+            let sent = since(&server, from);
+            assert_eq!(sent.len(), 1, "{query}: {sent:#?}");
+            let (_, _, explain) = got.unwrap_or_else(|err| panic!("{query}: {err:?}"));
             let notes = resolution_notes(&explain);
             assert_eq!(
                 notes
@@ -616,7 +676,7 @@ mod split_lookup {
                     .filter(|n| n.contains("lookup inside: pushed raw aggregate"))
                     .count(),
                 sides,
-                "{q}: {notes:#?}"
+                "{query}: {notes:#?}"
             );
         }
     }
@@ -624,16 +684,20 @@ mod split_lookup {
     /// **E5**: an explain-only engine lists statement 1 alone and stops.
     #[tokio::test(flavor = "multi_thread")]
     async fn e5_explain_only_lists_statement_one_and_stops() {
-        let a = StubServer::start(Mode::Code(60));
-        let b = StubServer::start(Mode::Code(60));
-        let t = tenant(None);
-        let only = engine_over(&a, cache(&b, None, &t).await, metrics_config())
-            .await
-            .explain_only();
-        let (a0, b0) = (a.arrived(), b.arrived());
+        let server = StubServer::start(Mode::Code(60));
+        let cache_server = StubServer::start(Mode::Code(60));
+        let tenant = tenant(None);
+        let only = engine_over(
+            &server,
+            cache(&cache_server, None, &tenant).await,
+            metrics_config(),
+        )
+        .await
+        .explain_only();
+        let (a0, b0) = (server.arrived(), cache_server.arrived());
         let expr = pulsus_promql::parse(r#"m{job="x"}"#).expect("parses");
         let answer = only
-            .query_explain_only(&t, &expr, &thirty_hours(), None, false)
+            .query_explain_only(&tenant, &expr, &thirty_hours(), None, false)
             .await
             .expect("lists");
         assert_eq!(answer.statements.len(), 1, "{:#?}", answer.statements);
@@ -651,22 +715,31 @@ mod split_lookup {
             "{:?}",
             answer.explain.undetermined
         );
-        assert_eq!((a.arrived(), b.arrived()), (a0, b0), "nothing arrived");
+        assert_eq!(
+            (server.arrived(), cache_server.arrived()),
+            (a0, b0),
+            "nothing arrived"
+        );
     }
 
     /// **E6**: tenant `t2` in statement 1's three reads and in the read.
     #[tokio::test(flavor = "multi_thread")]
     async fn e6_the_tenant_is_in_every_read() {
-        let a = StubServer::start(Mode::Script(vec![
+        let server = StubServer::start(Mode::Script(vec![
             series_rows(&n_series(2)),
             Reply::Empty(paired_header()),
         ]));
-        let b = StubServer::start(Mode::Code(60));
-        let t = tenant(Some("t2"));
-        let e = engine_over(&a, cache(&b, None, &t).await, metrics_config()).await;
-        let from = a.answered();
-        let _ = run(&e, &t, r#"m{job="x"}"#, &thirty_hours()).await;
-        let sent = since(&a, from);
+        let cache_server = StubServer::start(Mode::Code(60));
+        let tenant = tenant(Some("t2"));
+        let engine = engine_over(
+            &server,
+            cache(&cache_server, None, &tenant).await,
+            metrics_config(),
+        )
+        .await;
+        let from = server.answered();
+        let _ = run(&engine, &tenant, r#"m{job="x"}"#, &thirty_hours()).await;
+        let sent = since(&server, from);
         assert_eq!(sent.len(), 2, "{sent:#?}");
         assert_eq!(sent[0].matches("org_id = 't2'").count(), 3, "{}", sent[0]);
         assert!(!sent[0].contains("org_id = ''"), "{}", sent[0]);
@@ -694,30 +767,30 @@ mod split_lookup {
     #[tokio::test(flavor = "multi_thread")]
     async fn e7_count_pushes_over_the_splits_list() {
         let rows = n_series(3);
-        let a = StubServer::start(Mode::Script(vec![
+        let server = StubServer::start(Mode::Script(vec![
             series_rows(&rows),
             count_runs(&[(0, 0, 0, 3)]),
         ]));
-        let b = StubServer::start(Mode::Code(60));
-        let t = tenant(None);
+        let cache_server = StubServer::start(Mode::Code(60));
+        let tenant = tenant(None);
         let mut cfg = metrics_config();
         cfg.max_samples = 1;
-        let e = engine_over(&a, cache(&b, None, &t).await, cfg).await;
-        let from = a.answered();
+        let engine = engine_over(&server, cache(&cache_server, None, &tenant).await, cfg).await;
+        let from = server.answered();
         let expr = pulsus_promql::parse(r#"count(m{job="x"})"#).expect("parses");
-        let got = e
+        let got = engine
             .query(
-                &t,
+                &tenant,
                 &expr,
                 &MetricQueryParams {
-                    start_ms: T,
-                    end_ms: T,
+                    start_ms: NOW_MS,
+                    end_ms: NOW_MS,
                     step_ms: 0,
                     peer_view: None,
                 },
             )
             .await;
-        let sent = since(&a, from);
+        let sent = since(&server, from);
         assert_eq!(sent.len(), 2, "{sent:#?}");
         assert!((0..3).all(|k| sent[1].contains(&lit(k))), "{}", sent[1]);
         assert!(
@@ -741,19 +814,24 @@ mod split_lookup {
     /// lookup.
     #[tokio::test(flavor = "multi_thread")]
     async fn e8_a_failed_lookup_keeps_the_error_order() {
-        let a = StubServer::start(Mode::Route {
+        let server = StubServer::start(Mode::Route {
             prefix: "SELECT fingerprint, any(name)",
             reply: Reply::Code(60),
-            otherwise: paired_rows(&[(FP + 50_000, T - 60_000, 1.0), (FP + 50_000, T, 2.0)]),
+            otherwise: paired_rows(&[
+                (FP + 50_000, NOW_MS - 60_000, 1.0),
+                (FP + 50_000, NOW_MS, 2.0),
+            ]),
         });
-        let b = StubServer::start(Mode::Code(60));
-        let t = tenant(None);
+        let cache_server = StubServer::start(Mode::Code(60));
+        let tenant = tenant(None);
         let mut cfg = metrics_config();
         cfg.max_samples = 1;
-        let e = engine_over(&a, cache(&b, Some(1), &t).await, cfg).await;
+        let engine = engine_over(&server, cache(&cache_server, Some(1), &tenant).await, cfg).await;
         let expr =
             pulsus_promql::parse(r#"m{job="x"} or n{job=~`[\p{Alphabetic}]`}"#).expect("parses");
-        let got = e.query(&t, &expr, &range(T - HOUR, T)).await;
+        let got = engine
+            .query(&tenant, &expr, &range(NOW_MS - HOUR, NOW_MS))
+            .await;
         assert!(
             matches!(
                 got,
@@ -762,7 +840,7 @@ mod split_lookup {
                 ))
             ),
             "{got:?}: {:#?}",
-            a.requests()
+            server.requests()
         );
     }
 
@@ -781,51 +859,51 @@ mod split_lookup {
 
     /// `[N − 30 min, N + tolerance + 1 h]` at 60 s: it ends in the future,
     /// past the tolerance.
-    fn future(n: i64) -> MetricQueryParams {
-        range(n - 30 * 60_000, n + tolerance() + HOUR)
+    fn future(now: i64) -> MetricQueryParams {
+        range(now - 30 * 60_000, now + tolerance() + HOUR)
     }
 
-    /// `n` residents `m{job="x", i="h<k>"}`.
-    fn held(n: usize) -> Option<Vec<Vec<(&'static str, String)>>> {
+    /// So many (`series`) residents `m{job="x", i="h<k>"}`.
+    fn held(series: usize) -> Option<Vec<Vec<(&'static str, String)>>> {
         Some(
-            (0..n)
+            (0..series)
                 .map(|k| vec![("job", "x".to_string()), ("i", format!("h{k}"))])
                 .collect(),
         )
     }
 
-    /// `n` residents `m{i="<k>"}`.
-    fn numbered(n: usize) -> Option<Vec<Vec<(&'static str, String)>>> {
-        Some((0..n).map(|k| vec![("i", k.to_string())]).collect())
+    /// So many (`series`) residents `m{i="<k>"}`.
+    fn numbered(series: usize) -> Option<Vec<Vec<(&'static str, String)>>> {
+        Some((0..series).map(|k| vec![("i", k.to_string())]).collect())
     }
 
-    /// Resident `k`'s fingerprint literal.
-    fn held_lit(k: usize) -> String {
-        format!("'{}'", FP + 50_000 + k as u128)
+    /// Resident `resident`'s fingerprint literal.
+    fn held_lit(resident: usize) -> String {
+        format!("'{}'", FP + 50_000 + resident as u128)
     }
 
-    /// `q` over `p` on an explain-only engine over a cache that `make`
+    /// `query` over `params` on an explain-only engine over a cache that `make`
     /// builds: the statements it lists and its explain.
     async fn listed(
         residents: Option<Vec<Vec<(&'static str, String)>>>,
         sweep: i64,
         config: super::super::labels::LabelCacheConfig,
-        q: &str,
-        p: &MetricQueryParams,
+        query: &str,
+        params: &MetricQueryParams,
     ) -> (Vec<String>, crate::logql::PlanExplain) {
-        let a = StubServer::start(Mode::Code(60));
-        let b = StubServer::start(Mode::Code(60));
-        let t = tenant(None);
+        let server = StubServer::start(Mode::Code(60));
+        let cache_server = StubServer::start(Mode::Code(60));
+        let tenant = tenant(None);
         let only = engine_over(
-            &a,
-            cache_at(&b, residents, &t, sweep, config).await,
+            &server,
+            cache_at(&cache_server, residents, &tenant, sweep, config).await,
             metrics_config(),
         )
         .await
         .explain_only();
-        let expr = pulsus_promql::parse(q).expect("parses");
+        let expr = pulsus_promql::parse(query).expect("parses");
         let answer = only
-            .query_explain_only(&t, &expr, p, None, false)
+            .query_explain_only(&tenant, &expr, params, None, false)
             .await
             .expect("lists");
         (
@@ -842,8 +920,9 @@ mod split_lookup {
     /// listed read naming the three, and the stage says "end after now".
     #[tokio::test(flavor = "multi_thread")]
     async fn p3_e1_a_future_end_is_listed_by_the_cache() {
-        let n = now();
-        let (sent, explain) = listed(held(3), n, cache_config(), r#"m{job="x"}"#, &future(n)).await;
+        let now = now();
+        let (sent, explain) =
+            listed(held(3), now, cache_config(), r#"m{job="x"}"#, &future(now)).await;
         assert!(
             !sent.iter().any(|s| is_lookup(s)),
             "no statement 1: {sent:#?}"
@@ -873,8 +952,15 @@ mod split_lookup {
     /// 129, no statement 1 and no nested lookup.
     #[tokio::test(flavor = "multi_thread")]
     async fn p3_e2_129_residents_are_listed() {
-        let n = now();
-        let (sent, _) = listed(held(129), n, cache_config(), r#"m{job="x"}"#, &future(n)).await;
+        let now = now();
+        let (sent, _) = listed(
+            held(129),
+            now,
+            cache_config(),
+            r#"m{job="x"}"#,
+            &future(now),
+        )
+        .await;
         assert_eq!(sent.len(), 1, "{sent:#?}");
         assert!(
             !is_lookup(&sent[0]) && !sent[0].contains("metric_series"),
@@ -892,9 +978,9 @@ mod split_lookup {
     /// of residents over 256.
     #[tokio::test(flavor = "multi_thread")]
     async fn p3_e3_257_residents_keep_the_nested_read() {
-        let n = now();
-        let p = future(n);
-        let (sent, _) = listed(held(257), n, cache_config(), r#"m{job="x"}"#, &p).await;
+        let now = now();
+        let params = future(now);
+        let (sent, _) = listed(held(257), now, cache_config(), r#"m{job="x"}"#, &params).await;
         assert_eq!(sent.len(), 1, "{sent:#?}");
         assert!(
             sent[0].contains("metric_series") && !is_lookup(&sent[0]),
@@ -902,7 +988,7 @@ mod split_lookup {
             sent[0]
         );
         assert!(!sent[0].contains(&held_lit(0)), "no listed ID: {}", sent[0]);
-        let (wider, _) = listed(held(300), n, cache_config(), r#"m{job="x"}"#, &p).await;
+        let (wider, _) = listed(held(300), now, cache_config(), r#"m{job="x"}"#, &params).await;
         assert_eq!(
             sent, wider,
             "the nested read does not depend on the residents"
@@ -913,9 +999,16 @@ mod split_lookup {
     /// statement 1, as today.
     #[tokio::test(flavor = "multi_thread")]
     async fn p3_e4_a_cache_stale_at_now_sends_statement_one() {
-        let n = now();
-        let sweep = n - tolerance() - 60_000;
-        let (sent, _) = listed(held(3), sweep, cache_config(), r#"m{job="x"}"#, &future(n)).await;
+        let now = now();
+        let sweep = now - tolerance() - 60_000;
+        let (sent, _) = listed(
+            held(3),
+            sweep,
+            cache_config(),
+            r#"m{job="x"}"#,
+            &future(now),
+        )
+        .await;
         assert_eq!(sent.len(), 1, "{sent:#?}");
         assert!(is_lookup(&sent[0]), "{}", sent[0]);
     }
@@ -924,20 +1017,20 @@ mod split_lookup {
     /// candidates it visited.
     fn reask(
         cache: &LabelCache,
-        t: &Tenant,
+        tenant: &Tenant,
         matchers: &[LabelMatcher],
-        n: i64,
+        now: i64,
         max: usize,
     ) -> (Option<Vec<(Fingerprint, LabelSet)>>, u64) {
         count_probe::VISITED.with(|v| v.set(0));
         let got = cache.resident_list_upto(
             Access::Serve,
-            t,
+            tenant,
             "m",
             matchers,
             DataWindow {
-                start_ms: n - HOUR,
-                end_ms: n,
+                start_ms: now - HOUR,
+                end_ms: now,
             },
             10_000,
             max,
@@ -957,19 +1050,26 @@ mod split_lookup {
     /// declines, and the route is today's statement 1.
     #[tokio::test(flavor = "multi_thread")]
     async fn p3_e5_over_ten_thousand_candidates_declines() {
-        let n = now();
-        let b = StubServer::start(Mode::Code(60));
-        let t = tenant(None);
-        let c = cache_at(&b, numbered(10_001), &t, n, cache_config()).await;
-        let (got, visited) = reask(&c, &t, &[re("i", "5000")], n, 256);
+        let now = now();
+        let cache_server = StubServer::start(Mode::Code(60));
+        let tenant = tenant(None);
+        let label_cache = cache_at(
+            &cache_server,
+            numbered(10_001),
+            &tenant,
+            now,
+            cache_config(),
+        )
+        .await;
+        let (got, visited) = reask(&label_cache, &tenant, &[re("i", "5000")], now, 256);
         assert!(got.is_none(), "{got:?}");
         assert!(visited <= 10_000, "visited {visited}");
         let (sent, _) = listed(
             numbered(10_001),
-            n,
+            now,
             cache_config(),
             r#"m{i=~"5000"}"#,
-            &future(n),
+            &future(now),
         )
         .await;
         assert_eq!(sent.len(), 1, "{sent:#?}");
@@ -980,21 +1080,28 @@ mod split_lookup {
     /// match is listed, with no statement 1.
     #[tokio::test(flavor = "multi_thread")]
     async fn p3_e8_ten_thousand_candidates_are_walked() {
-        let n = now();
-        let b = StubServer::start(Mode::Code(60));
-        let t = tenant(None);
-        let c = cache_at(&b, numbered(10_000), &t, n, cache_config()).await;
-        let (got, visited) = reask(&c, &t, &[re("i", "5000")], n, 256);
+        let now = now();
+        let cache_server = StubServer::start(Mode::Code(60));
+        let tenant = tenant(None);
+        let label_cache = cache_at(
+            &cache_server,
+            numbered(10_000),
+            &tenant,
+            now,
+            cache_config(),
+        )
+        .await;
+        let (got, visited) = reask(&label_cache, &tenant, &[re("i", "5000")], now, 256);
         assert_eq!(visited, 10_000);
         let got = got.expect("listed");
         assert_eq!(got.len(), 1, "{got:?}");
         assert_eq!(got[0].0, Fingerprint::from_raw(FP + 50_000 + 5_000));
         let (sent, _) = listed(
             numbered(10_000),
-            n,
+            now,
             cache_config(),
             r#"m{i=~"5000"}"#,
-            &future(n),
+            &future(now),
         )
         .await;
         assert_eq!(sent.len(), 1, "{sent:#?}");
@@ -1009,10 +1116,10 @@ mod split_lookup {
     /// keep today's nested read.
     #[tokio::test(flavor = "multi_thread")]
     async fn p3_e7_the_configured_cap_bounds_the_list() {
-        let n = now();
+        let now = now();
         let mut config = cache_config();
         config.cache_max_series = 128;
-        let (sent, _) = listed(held(129), n, config, r#"m{job="x"}"#, &future(n)).await;
+        let (sent, _) = listed(held(129), now, config, r#"m{job="x"}"#, &future(now)).await;
         assert_eq!(sent.len(), 1, "{sent:#?}");
         assert!(
             sent[0].contains("metric_series") && !is_lookup(&sent[0]),
@@ -1026,14 +1133,20 @@ mod split_lookup {
     fn p3_e6_the_walk_lists_256_and_declines_257() {
         let regex = super::super::labels::RegexCache::new(16);
         let mut index = LabelIndex::default();
-        let add = |index: &mut LabelIndex, k: usize| {
-            index.apply(Fingerprint::from_raw(FP + k as u128), "m", T, 0, || {
-                LabelSet::from_normalized([
-                    ("job".to_string(), "x".to_string()),
-                    ("i".to_string(), k.to_string()),
-                ])
-                .0
-            });
+        let add = |index: &mut LabelIndex, series: usize| {
+            index.apply(
+                Fingerprint::from_raw(FP + series as u128),
+                "m",
+                NOW_MS,
+                0,
+                || {
+                    LabelSet::from_normalized([
+                        ("job".to_string(), "x".to_string()),
+                        ("i".to_string(), series.to_string()),
+                    ])
+                    .0
+                },
+            );
         };
         for k in 0..256 {
             add(&mut index, k);
@@ -1053,38 +1166,38 @@ mod split_lookup {
     /// series in a fresh, covered window declines.
     #[tokio::test(flavor = "multi_thread")]
     async fn p3_u6_a_never_built_cache_declines() {
-        let n = now();
-        let b = StubServer::start(Mode::Code(60));
-        let t = tenant(None);
-        let c = cache_at(&b, held(1), &t, n, cache_config()).await;
-        let (built, _) = reask(&c, &t, &[eq("job", "x")], n, 256);
+        let now = now();
+        let cache_server = StubServer::start(Mode::Code(60));
+        let tenant = tenant(None);
+        let label_cache = cache_at(&cache_server, held(1), &tenant, now, cache_config()).await;
+        let (built, _) = reask(&label_cache, &tenant, &[eq("job", "x")], now, 256);
         assert_eq!(built.map(|v| v.len()), Some(1), "the same cache, built");
-        c.tenant_cache(&t).write_index().generation = 0;
-        let (got, _) = reask(&c, &t, &[eq("job", "x")], n, 256);
+        label_cache.tenant_cache(&tenant).write_index().generation = 0;
+        let (got, _) = reask(&label_cache, &tenant, &[eq("job", "x")], now, 256);
         assert_eq!(got, None);
     }
 
     /// **P3-U7**: a window starting before the covered edge declines.
     #[tokio::test(flavor = "multi_thread")]
     async fn p3_u7_a_window_before_the_covered_edge_declines() {
-        let n = now();
-        let b = StubServer::start(Mode::Code(60));
-        let t = tenant(None);
-        let c = cache_at(&b, held(1), &t, n, cache_config()).await;
-        let got = c.resident_list_upto(
+        let now = now();
+        let cache_server = StubServer::start(Mode::Code(60));
+        let tenant = tenant(None);
+        let label_cache = cache_at(&cache_server, held(1), &tenant, now, cache_config()).await;
+        let got = label_cache.resident_list_upto(
             Access::Serve,
-            &t,
+            &tenant,
             "m",
             &[eq("job", "x")],
             DataWindow {
-                start_ms: n - 25 * HOUR,
-                end_ms: n,
+                start_ms: now - 25 * HOUR,
+                end_ms: now,
             },
             10_000,
             256,
         );
         assert_eq!(got, None);
-        let (fresh, _) = reask(&c, &t, &[eq("job", "x")], n, 256);
+        let (fresh, _) = reask(&label_cache, &tenant, &[eq("job", "x")], now, 256);
         assert_eq!(
             fresh.map(|v| v.len()),
             Some(1),
@@ -1095,21 +1208,21 @@ mod split_lookup {
     /// **P3-U8**: a matcher that needs ClickHouse's regex engine declines.
     #[tokio::test(flavor = "multi_thread")]
     async fn p3_u8_a_matcher_needing_clickhouse_declines() {
-        let n = now();
-        let b = StubServer::start(Mode::Code(60));
-        let t = tenant(None);
-        let c = cache_at(&b, held(1), &t, n, cache_config()).await;
-        let m = re("job", r"[\p{Alphabetic}]");
+        let now = now();
+        let cache_server = StubServer::start(Mode::Code(60));
+        let tenant = tenant(None);
+        let label_cache = cache_at(&cache_server, held(1), &tenant, now, cache_config()).await;
+        let matcher = re("job", r"[\p{Alphabetic}]");
         assert!(
             super::super::re2_authority::first_matcher_requiring_re2_authority(
-                std::slice::from_ref(&m)
+                std::slice::from_ref(&matcher)
             )
             .is_some(),
             "the matcher needs ClickHouse"
         );
-        let (got, _) = reask(&c, &t, &[m], n, 256);
+        let (got, _) = reask(&label_cache, &tenant, &[matcher], now, 256);
         assert_eq!(got, None);
-        let (plain, _) = reask(&c, &t, &[re("job", "x")], n, 256);
+        let (plain, _) = reask(&label_cache, &tenant, &[re("job", "x")], now, 256);
         assert_eq!(
             plain.map(|v| v.len()),
             Some(1),
@@ -1121,8 +1234,8 @@ mod split_lookup {
 
     /// A resolution as the S3 tests compare it: `-`, `series` and its
     /// fingerprint literals, or `miss` and its reason.
-    fn shown(r: Option<&LabelledResolution>) -> String {
-        match r {
+    fn shown(resolution: Option<&LabelledResolution>) -> String {
+        match resolution {
             None => "-".to_string(),
             Some(LabelledResolution::Series { pairs, .. }) => {
                 let fps: Vec<String> = pairs
@@ -1135,17 +1248,17 @@ mod split_lookup {
         }
     }
 
-    /// Each of `n` selectors' (naming, replaced, inside): the naming as
+    /// Each of `series` selectors' (naming, replaced, inside): the naming as
     /// held, the first answer's reason when a list replaced it, and the
     /// inside reason as the explain note gives it.
-    fn plans(mut s: SeriesPlans, n: usize) -> Vec<(String, String, String)> {
-        (0..n)
+    fn plans(mut plans: SeriesPlans, series: usize) -> Vec<(String, String, String)> {
+        (0..series)
             .map(|id| {
-                let naming = shown(s.naming_for_test(id));
-                let replaced = s
+                let naming = shown(plans.naming_for_test(id));
+                let replaced = plans
                     .replaced_reason_for_test(id)
                     .map_or("-".to_string(), |r| format!("miss {r:?}"));
-                let inside = match s.take_for_test(id).map(|sel| sel.note().into_inside()) {
+                let inside = match plans.take_for_test(id).map(|sel| sel.note().into_inside()) {
                     Some(Some(why)) => why.to_string(),
                     _ => "-".to_string(),
                 };
@@ -1154,12 +1267,18 @@ mod split_lookup {
             .collect()
     }
 
-    /// Stage S of `q` over `p` on `e`.
-    async fn stage_s(e: &MetricsEngine, t: &Tenant, q: &str, p: &MetricQueryParams) -> SeriesPlans {
-        let expr = pulsus_promql::parse(q).expect("parses");
-        e.series_for(t, &expr, p)
+    /// Stage S of `query` over `params` on `engine`.
+    async fn stage_s(
+        engine: &MetricsEngine,
+        tenant: &Tenant,
+        query: &str,
+        params: &MetricQueryParams,
+    ) -> SeriesPlans {
+        let expr = pulsus_promql::parse(query).expect("parses");
+        engine
+            .series_for(tenant, &expr, params)
             .await
-            .unwrap_or_else(|err| panic!("{q}: {err:?}"))
+            .unwrap_or_else(|err| panic!("{query}: {err:?}"))
     }
 
     fn row(naming: &str, replaced: &str, inside: &str) -> (String, String, String) {
@@ -1173,33 +1292,64 @@ mod split_lookup {
     /// stale miss ending after now, asked again at now; (f) a lookup over
     /// its cap, which keeps the miss.
     async fn stage_s_cases() -> Vec<(&'static str, SeriesPlans)> {
-        let t = tenant(None);
-        let q = r#"m{job="x"}"#;
-        let b = StubServer::start(Mode::Code(60));
+        let tenant = tenant(None);
+        let query = r#"m{job="x"}"#;
+        let cache_server = StubServer::start(Mode::Code(60));
         let mut out = Vec::new();
-        let a = StubServer::start(Mode::Code(60));
-        let e = engine_over(&a, cache(&b, Some(3), &t).await, metrics_config()).await;
-        out.push(("a", stage_s(&e, &t, q, &range(T - HOUR, T)).await));
-        let a = StubServer::start(Mode::Script(vec![series_rows(&n_series(2))]));
-        let e = engine_over(&a, cache(&b, None, &t).await, metrics_config()).await;
-        out.push(("b", stage_s(&e, &t, q, &thirty_hours()).await));
-        let a = StubServer::start(Mode::Code(60));
-        let e = engine_over(&a, cache(&b, None, &t).await, metrics_config()).await;
+        let server = StubServer::start(Mode::Code(60));
+        let engine = engine_over(
+            &server,
+            cache(&cache_server, Some(3), &tenant).await,
+            metrics_config(),
+        )
+        .await;
+        out.push((
+            "a",
+            stage_s(&engine, &tenant, query, &range(NOW_MS - HOUR, NOW_MS)).await,
+        ));
+        let server = StubServer::start(Mode::Script(vec![series_rows(&n_series(2))]));
+        let engine = engine_over(
+            &server,
+            cache(&cache_server, None, &tenant).await,
+            metrics_config(),
+        )
+        .await;
+        out.push(("b", stage_s(&engine, &tenant, query, &thirty_hours()).await));
+        let server = StubServer::start(Mode::Code(60));
+        let engine = engine_over(
+            &server,
+            cache(&cache_server, None, &tenant).await,
+            metrics_config(),
+        )
+        .await;
         let pushed = r#"sum by (i) (rate(m{job="x"}[5m]))"#;
-        out.push(("c", stage_s(&e, &t, pushed, &thirty_hours()).await));
-        let e = engine_over(&a, cache(&b, Some(129), &t).await, metrics_config()).await;
-        out.push(("d", stage_s(&e, &t, q, &thirty_hours()).await));
-        let e = engine_over(
-            &a,
-            cache_at(&b, held(3), &t, T, cache_config()).await,
+        out.push((
+            "c",
+            stage_s(&engine, &tenant, pushed, &thirty_hours()).await,
+        ));
+        let engine = engine_over(
+            &server,
+            cache(&cache_server, Some(129), &tenant).await,
+            metrics_config(),
+        )
+        .await;
+        out.push(("d", stage_s(&engine, &tenant, query, &thirty_hours()).await));
+        let engine = engine_over(
+            &server,
+            cache_at(&cache_server, held(3), &tenant, NOW_MS, cache_config()).await,
             metrics_config(),
         )
         .await
-        .with_now_ms(T);
-        out.push(("e", stage_s(&e, &t, q, &future(T)).await));
-        let a = StubServer::start(Mode::Script(vec![series_rows(&n_series(257))]));
-        let e = engine_over(&a, cache(&b, None, &t).await, metrics_config()).await;
-        out.push(("f", stage_s(&e, &t, q, &thirty_hours()).await));
+        .with_now_ms(NOW_MS);
+        out.push(("e", stage_s(&engine, &tenant, query, &future(NOW_MS)).await));
+        let server = StubServer::start(Mode::Script(vec![series_rows(&n_series(257))]));
+        let engine = engine_over(
+            &server,
+            cache(&cache_server, None, &tenant).await,
+            metrics_config(),
+        )
+        .await;
+        out.push(("f", stage_s(&engine, &tenant, query, &thirty_hours()).await));
         out
     }
 
@@ -1207,7 +1357,7 @@ mod split_lookup {
     /// split tests' setups.
     #[tokio::test(flavor = "multi_thread")]
     async fn s3_1_stage_s_plans_each_selector() {
-        // `future(T)` ends the tolerance and an hour past the pass at `T`.
+        // `future(NOW_MS)` ends the tolerance and an hour past the pass at `NOW_MS`.
         let stale = format!("miss StaleCache {{ age_ms: {} }}", tolerance() + HOUR);
         let want = |case: &str| match case {
             "a" => row(S3_1_HELD, "-", "-"),
@@ -1297,24 +1447,28 @@ mod split_lookup {
     /// S3-1: `thirty_hours()` starts before the cache's covered edge.
     const S3_1_WIDE: &str = "miss OutOfWindow";
 
-    /// A label cache over `b` holding one series per `(metric, k)` of
+    /// A label cache over `cache_server` holding one series per `(metric, k)` of
     /// `residents`, labelled `{i="<k>"}`, fingerprint `FP + 60,000 + k`, each
-    /// registered an hour before `T`, listing at most `cap` series: last
-    /// pass at `T`, covered edge at `T − 24 h`.
-    async fn cache_of(b: &StubServer, residents: &[(&str, usize)], cap: u64) -> Arc<LabelCache> {
-        cache_labelled(b, residents, cap, &[]).await
+    /// registered an hour before `NOW_MS`, listing at most `cap` series: last
+    /// pass at `NOW_MS`, covered edge at `NOW_MS − 24 h`.
+    async fn cache_of(
+        cache_server: &StubServer,
+        residents: &[(&str, usize)],
+        cap: u64,
+    ) -> Arc<LabelCache> {
+        cache_labelled(cache_server, residents, cap, &[]).await
     }
 
     /// [`cache_of`], each series also carrying the labels `extra`.
     async fn cache_labelled(
-        b: &StubServer,
+        cache_server: &StubServer,
         residents: &[(&str, usize)],
         cap: u64,
         extra: &[(&str, &str)],
     ) -> Arc<LabelCache> {
         let mut config = cache_config();
         config.cache_max_series = cap;
-        let cache = Arc::new(LabelCache::new(stub_client(&[b]).await, config));
+        let cache = Arc::new(LabelCache::new(stub_client(&[cache_server]).await, config));
         *cache.tenant_cache(&tenant(None)).write_index() = labelled_index(residents, extra);
         cache
     }
@@ -1323,31 +1477,31 @@ mod split_lookup {
     /// `FP + 60,000 + k`, labelled `i="k"` and `extra`.
     fn labelled_index(residents: &[(&str, usize)], extra: &[(&str, &str)]) -> LabelIndex {
         let mut index = LabelIndex::default();
-        for &(metric, k) in residents {
+        for &(metric, series) in residents {
             index.apply(
-                Fingerprint::from_raw(FP + 60_000 + k as u128),
+                Fingerprint::from_raw(FP + 60_000 + series as u128),
                 metric,
-                T - HOUR,
+                NOW_MS - HOUR,
                 0,
                 || {
                     LabelSet::from_normalized(
-                        std::iter::once(("i".to_string(), k.to_string()))
+                        std::iter::once(("i".to_string(), series.to_string()))
                             .chain(extra.iter().map(|(k, v)| (k.to_string(), v.to_string()))),
                     )
                     .0
                 },
             );
         }
-        index.sweep_time_ms = T;
-        index.covered_from_ms = T - 24 * HOUR;
+        index.sweep_time_ms = NOW_MS;
+        index.covered_from_ms = NOW_MS - 24 * HOUR;
         index.generation = 1;
         index
     }
 
     /// Issue #989 step P2: a RowBinary string.
-    fn rb_str(out: &mut Vec<u8>, s: &str) {
-        out.push(u8::try_from(s.len()).expect("a short string"));
-        out.extend_from_slice(s.as_bytes());
+    fn rb_str(out: &mut Vec<u8>, text: &str) {
+        out.push(u8::try_from(text.len()).expect("a short string"));
+        out.extend_from_slice(text.as_bytes());
     }
 
     /// Issue #989 step P2: a RowBinary `Array(Tuple(String, String))`.
@@ -1411,23 +1565,25 @@ mod split_lookup {
 
     /// `p2_run` with every other statement answered by `otherwise`.
     async fn p2_run_over(verdict: Reply, otherwise: Reply) -> (crate::ReadError, Vec<String>) {
-        let a = StubServer::start(Mode::Needles {
+        let server = StubServer::start(Mode::Needles {
             routes: vec![("AS e1", verdict), ("SELECT gid, gi, agg", sentinel_rows())],
             otherwise,
         });
-        let b = StubServer::start(Mode::Code(60));
-        let c = cache_labelled(
-            &b,
+        let cache_server = StubServer::start(Mode::Code(60));
+        let label_cache = cache_labelled(
+            &cache_server,
             &[("m", 0), ("m", 1), ("n", 2), ("n", 3)],
             1_000,
             &[("job", "x")],
         )
         .await;
-        let e = engine_over(&a, c, metrics_config()).await;
-        let from = a.answered();
+        let engine = engine_over(&server, label_cache, metrics_config()).await;
+        let from = server.answered();
         let expr = pulsus_promql::parse(P2_Q).expect("parses");
-        let got = e.query(&tenant(None), &expr, &range(T - HOUR, T)).await;
-        (got.expect_err("an error"), since(&a, from))
+        let got = engine
+            .query(&tenant(None), &expr, &range(NOW_MS - HOUR, NOW_MS))
+            .await;
+        (got.expect_err("an error"), since(&server, from))
     }
 
     /// **T-P2-F (a)**: the side reads would fail; the verdict's error is
@@ -1495,9 +1651,9 @@ mod split_lookup {
     #[tokio::test]
     async fn t_p2_k_each_round_is_checked_before_it_is_sent() {
         use super::super::render::{alteration, check};
-        let breach = |e: &crate::ReadError| {
+        let breach = |err: &crate::ReadError| {
             matches!(
-                e,
+                err,
                 crate::ReadError::Contract(check::Breach {
                     rule: check::Rule::Tenancy,
                     ..
@@ -1511,9 +1667,9 @@ mod split_lookup {
         if !breach(&err) || sent.len() != 1 || !sent[0].contains("SELECT gid, gi, agg") {
             failures.push(format!("(a): {err:?}, sent {sent:#?}"));
         }
-        let n = resident_lit(2);
+        let id = resident_lit(2);
         alteration::set(
-            &[&n, "ORDER BY fingerprint, unix_milli"],
+            &[&id, "ORDER BY fingerprint, unix_milli"],
             "org_id = ''",
             "org_id = 't9'",
         );
@@ -1546,26 +1702,26 @@ mod split_lookup {
             ],
             out,
         );
-        let a = StubServer::start(Mode::Needles {
+        let server = StubServer::start(Mode::Needles {
             routes: vec![("AS e1", verdict_row()), ("SELECT gid, gi, agg", node)],
             otherwise: Reply::Code(241),
         });
-        let b = StubServer::start(Mode::Code(60));
-        let c = cache_labelled(
-            &b,
+        let cache_server = StubServer::start(Mode::Code(60));
+        let label_cache = cache_labelled(
+            &cache_server,
             &[("m", 0), ("m", 1), ("n", 2), ("n", 3)],
             1_000,
             &[("job", "x")],
         )
         .await;
-        let e = engine_over(&a, c, metrics_config()).await;
-        let from = a.answered();
+        let engine = engine_over(&server, label_cache, metrics_config()).await;
+        let from = server.answered();
         let expr = pulsus_promql::parse(P2_Q).expect("parses");
-        let err = e
-            .query(&tenant(None), &expr, &range(T - HOUR, T))
+        let err = engine
+            .query(&tenant(None), &expr, &range(NOW_MS - HOUR, NOW_MS))
             .await
             .expect_err("an error");
-        let sent = since(&a, from);
+        let sent = since(&server, from);
         assert!(
             matches!(
                 err,
@@ -1598,7 +1754,7 @@ mod split_lookup {
             ],
             hist,
         );
-        let a = StubServer::start(Mode::Needles {
+        let server = StubServer::start(Mode::Needles {
             routes: vec![
                 ("AS e1", Reply::Code(60)),
                 ("metric_name = 'p'", node2),
@@ -1606,9 +1762,9 @@ mod split_lookup {
             ],
             otherwise: Reply::Code(241),
         });
-        let b = StubServer::start(Mode::Code(60));
-        let c = cache_labelled(
-            &b,
+        let cache_server = StubServer::start(Mode::Code(60));
+        let label_cache = cache_labelled(
+            &cache_server,
             &[
                 ("m", 0),
                 ("m", 1),
@@ -1623,17 +1779,17 @@ mod split_lookup {
             &[("job", "x")],
         )
         .await;
-        let e = engine_over(&a, c, metrics_config()).await;
-        let from = a.answered();
+        let engine = engine_over(&server, label_cache, metrics_config()).await;
+        let from = server.answered();
         let expr = pulsus_promql::parse(
             "sum(rate(m[5m]) / on(job) rate(n[5m])) + sum(rate(p[5m]) / on(job) rate(q[5m]))",
         )
         .expect("parses");
-        let err = e
-            .query(&tenant(None), &expr, &range(T - HOUR, T))
+        let err = engine
+            .query(&tenant(None), &expr, &range(NOW_MS - HOUR, NOW_MS))
             .await
             .expect_err("an error");
-        let sent = since(&a, from);
+        let sent = since(&server, from);
         assert!(
             matches!(
                 err,
@@ -1664,23 +1820,26 @@ mod split_lookup {
         let run = |cap: Option<u64>| {
             let residents = residents.clone();
             async move {
-                let a = StubServer::start(Mode::Needles {
+                let server = StubServer::start(Mode::Needles {
                     routes: vec![
                         ("AS e1", verdict_row()),
                         ("SELECT gid, gi, agg", sentinel_rows()),
                     ],
                     otherwise: Reply::Code(241),
                 });
-                let b = StubServer::start(Mode::Code(60));
-                let c = cache_labelled(&b, &residents, 1_000, &[("job", "x")]).await;
-                let mut e = engine_over(&a, c, metrics_config()).await;
+                let cache_server = StubServer::start(Mode::Code(60));
+                let label_cache =
+                    cache_labelled(&cache_server, &residents, 1_000, &[("job", "x")]).await;
+                let mut engine = engine_over(&server, label_cache, metrics_config()).await;
                 if let Some(cap) = cap {
-                    e = e.with_statement_cap(cap);
+                    engine = engine.with_statement_cap(cap);
                 }
-                let from = a.answered();
+                let from = server.answered();
                 let expr = pulsus_promql::parse(P2_Q).expect("parses");
-                let got = e.query(&tenant(None), &expr, &range(T - HOUR, T)).await;
-                (got.expect_err("an error"), since(&a, from))
+                let got = engine
+                    .query(&tenant(None), &expr, &range(NOW_MS - HOUR, NOW_MS))
+                    .await;
+                (got.expect_err("an error"), since(&server, from))
             }
         };
         let (_, sent) = run(None).await;
@@ -1726,25 +1885,28 @@ mod split_lookup {
     /// today's route (`names::side_form`, `SideRole::Verdict`).
     #[tokio::test]
     async fn t_p2_f_g_a_verdict_names_at_most_500_listed_series() {
-        let run = |n: usize| async move {
+        let run = |series: usize| async move {
             let residents: Vec<(&str, usize)> = [("m", 0), ("m", 1)]
                 .into_iter()
-                .chain((2..2 + n).map(|k| ("n", k)))
+                .chain((2..2 + series).map(|k| ("n", k)))
                 .collect();
-            let a = StubServer::start(Mode::Needles {
+            let server = StubServer::start(Mode::Needles {
                 routes: vec![
                     ("AS e1", verdict_row()),
                     ("SELECT gid, gi, agg", sentinel_rows()),
                 ],
                 otherwise: Reply::Code(241),
             });
-            let b = StubServer::start(Mode::Code(60));
-            let c = cache_labelled(&b, &residents, 2_000, &[("job", "x")]).await;
-            let e = engine_over(&a, c, metrics_config()).await;
-            let from = a.answered();
+            let cache_server = StubServer::start(Mode::Code(60));
+            let label_cache =
+                cache_labelled(&cache_server, &residents, 2_000, &[("job", "x")]).await;
+            let engine = engine_over(&server, label_cache, metrics_config()).await;
+            let from = server.answered();
             let expr = pulsus_promql::parse(P2_Q).expect("parses");
-            let got = e.query(&tenant(None), &expr, &range(T - HOUR, T)).await;
-            (got.expect_err("an error"), since(&a, from))
+            let got = engine
+                .query(&tenant(None), &expr, &range(NOW_MS - HOUR, NOW_MS))
+                .await;
+            (got.expect_err("an error"), since(&server, from))
         };
         let (err, sent) = run(500).await;
         assert!(
@@ -1782,16 +1944,16 @@ mod split_lookup {
     /// statements are the base's.
     #[tokio::test]
     async fn s3_3_each_selector_is_resolved_once() {
-        let a = StubServer::start(empty_reads());
-        let b = StubServer::start(Mode::Code(60));
-        let c = cache_of(&b, &[("m", 0), ("n", 1)], 1_000).await;
+        let server = StubServer::start(empty_reads());
+        let cache_server = StubServer::start(Mode::Code(60));
+        let label_cache = cache_of(&cache_server, &[("m", 0), ("n", 1)], 1_000).await;
         super::super::labels::resolve_probe::CALLS.with(|c| c.set(0));
-        let e = engine_over(&a, c, metrics_config()).await;
-        let from = a.answered();
-        run(&e, &tenant(None), S3_Q, &range(T - HOUR, T)).await;
+        let engine = engine_over(&server, label_cache, metrics_config()).await;
+        let from = server.answered();
+        run(&engine, &tenant(None), S3_Q, &range(NOW_MS - HOUR, NOW_MS)).await;
         let calls = super::super::labels::resolve_probe::CALLS.with(|c| c.get());
         assert_eq!(calls, 2, "initial resolutions");
-        assert_eq!(since(&a, from), S3_3_SENT, "the base's statements");
+        assert_eq!(since(&server, from), S3_3_SENT, "the base's statements");
     }
 
     /// S3-3: the statements on the base (6bbab1a5).
@@ -1808,8 +1970,8 @@ mod split_lookup {
         labels: &'static [(&'static str, &'static str)],
         cap: u64,
         levels: Option<Levels>,
-        q: &'static str,
-        p: MetricQueryParams,
+        query: &'static str,
+        params: MetricQueryParams,
     }
 
     /// What one metered run did: its peak heap bytes, its allocations, and
@@ -1823,13 +1985,13 @@ mod split_lookup {
     /// A run's answer as every S3-5 case expects it: the stubs return no
     /// rows, so the query answers an empty matrix.
     fn answered_empty(
-        q: &str,
+        query: &str,
         got: Result<(crate::QueryResult, pulsus_promql::Annotations), crate::ReadError>,
     ) {
         match got {
             Ok((crate::QueryResult::Matrix(v), _)) if v.is_empty() => {}
             Ok((crate::QueryResult::Vector(v), _)) if v.is_empty() => {}
-            other => panic!("{q}: want an empty answer, got {other:?}"),
+            other => panic!("{query}: want an empty answer, got {other:?}"),
         }
     }
 
@@ -1838,28 +2000,29 @@ mod split_lookup {
     /// measures the engine alone. Both runs must answer.
     async fn metered(case: MeterCase) -> Metered {
         use super::super::promql_recent::tests::alloc_meter;
-        let a = StubServer::start(case.stub);
-        let b = StubServer::start(Mode::Code(60));
-        let c = cache_labelled(&b, &case.residents, case.cap, case.labels).await;
-        let mut e = engine_over(&a, c, metrics_config()).await;
+        let server = StubServer::start(case.stub);
+        let cache_server = StubServer::start(Mode::Code(60));
+        let label_cache =
+            cache_labelled(&cache_server, &case.residents, case.cap, case.labels).await;
+        let mut engine = engine_over(&server, label_cache, metrics_config()).await;
         if let Some(levels) = case.levels {
             let slot = LevelSlot::new();
             slot.set(levels);
-            e = e.with_rollup_levels(Arc::new(slot));
+            engine = engine.with_rollup_levels(Arc::new(slot));
         }
-        let t = tenant(None);
-        let expr = pulsus_promql::parse(case.q).expect("parses");
-        answered_empty(case.q, e.query(&t, &expr, &case.p).await);
-        let from = a.answered();
+        let tenant = tenant(None);
+        let expr = pulsus_promql::parse(case.query).expect("parses");
+        answered_empty(case.query, engine.query(&tenant, &expr, &case.params).await);
+        let from = server.answered();
         alloc_meter::watch();
-        let got = e.query(&t, &expr, &case.p).await;
+        let got = engine.query(&tenant, &expr, &case.params).await;
         let count = alloc_meter::count();
         let peak = alloc_meter::stop();
-        answered_empty(case.q, got);
+        answered_empty(case.query, got);
         Metered {
             peak,
             count,
-            sent: since(&a, from),
+            sent: since(&server, from),
         }
     }
 
@@ -1868,20 +2031,20 @@ mod split_lookup {
     fn lookup_rows(ks: std::ops::Range<usize>, pad: usize) -> Reply {
         let padding = "p".repeat(pad);
         let rows: Vec<(u128, String)> = ks
-            .map(|k| {
-                let i = k.to_string();
+            .map(|series| {
+                let label = series.to_string();
                 let labels = if pad == 0 {
-                    label_text(&[("i", &i)])
+                    label_text(&[("i", &label)])
                 } else {
-                    label_text(&[("i", &i), ("pad", &padding)])
+                    label_text(&[("i", &label), ("pad", &padding)])
                 };
-                (FP + 60_000 + k as u128, labels)
+                (FP + 60_000 + series as u128, labels)
             })
             .collect();
         series_rows(&rows)
     }
 
-    /// (a) `S3_Q` over `[T − 1 h, T]`, both selectors cached: a hit.
+    /// (a) `S3_Q` over `[NOW_MS − 1 h, NOW_MS]`, both selectors cached: a hit.
     fn hit_case() -> MeterCase {
         MeterCase {
             stub: empty_reads(),
@@ -1889,12 +2052,12 @@ mod split_lookup {
             labels: &[],
             cap: 1_000,
             levels: None,
-            q: S3_Q,
-            p: range(T - HOUR, T),
+            query: S3_Q,
+            params: range(NOW_MS - HOUR, NOW_MS),
         }
     }
 
-    /// (b) `S3_Q` over `[T − 1 h, T]`: `m` cached; `n` has two residents
+    /// (b) `S3_Q` over `[NOW_MS − 1 h, NOW_MS]`: `m` cached; `n` has two residents
     /// over a series cap of 1, so its lookup is sent and lists both.
     fn mixed_case() -> MeterCase {
         MeterCase {
@@ -1907,8 +2070,8 @@ mod split_lookup {
             labels: &[],
             cap: 1,
             levels: None,
-            q: S3_Q,
-            p: range(T - HOUR, T),
+            query: S3_Q,
+            params: range(NOW_MS - HOUR, NOW_MS),
         }
     }
 
@@ -1922,7 +2085,7 @@ mod split_lookup {
 
     /// A routed statement's header, `RoutedRow`'s columns.
     fn routed_header() -> Vec<(&'static str, &'static str)> {
-        let h: &'static str = Box::leak(
+        let hist_type: &'static str = Box::leak(
             format!("Array({})", super::super::render::routed::HIST_TUPLE).into_boxed_str(),
         );
         vec![
@@ -1937,7 +2100,7 @@ mod split_lookup {
             ("count", "UInt32"),
             ("inc", "Float64"),
             ("flags", "UInt8"),
-            ("h", h),
+            ("h", hist_type),
             ("labels", "String"),
             ("shard", "UInt32"),
         ]
@@ -1967,8 +2130,8 @@ mod split_lookup {
                 shards: 1,
                 counter_buckets: 0,
             }),
-            q: ROUTED_Q,
-            p: MetricQueryParams {
+            query: ROUTED_Q,
+            params: MetricQueryParams {
                 start_ms: ROUTED_END - 4 * HOUR,
                 end_ms: ROUTED_END,
                 step_ms: 720_000,
@@ -1981,14 +2144,14 @@ mod split_lookup {
     /// (arm 0) at each step end in `ends` with `max` = `k`, and a labels-arm
     /// row (arm 2) with the labels `{i="row<k>"}`; and the level's run row,
     /// built to `ends[0]`.
-    fn t62b_5_rows(n: usize, ends: &[i64]) -> Reply {
+    fn t62b_5_rows(series: usize, ends: &[i64]) -> Reply {
         let mut out = Vec::new();
         let mut row =
-            |arm: u8, fp: u128, t: i64, max: f64, count: u32, labels: &str, shard: u32| {
+            |arm: u8, fp: u128, at_ms: i64, max: f64, count: u32, labels: &str, shard: u32| {
                 out.push(arm);
                 out.extend_from_slice(&fp.to_le_bytes());
-                out.extend_from_slice(&t.to_le_bytes());
-                out.extend_from_slice(&t.to_le_bytes());
+                out.extend_from_slice(&at_ms.to_le_bytes());
+                out.extend_from_slice(&at_ms.to_le_bytes());
                 for v in [max, max, max, max] {
                     out.extend_from_slice(&v.to_le_bytes());
                 }
@@ -2001,21 +2164,21 @@ mod split_lookup {
             };
         // The level's run row: built to the last step end, on shard 1.
         row(0, 0, ends[0], 0., 0, "", 1);
-        for k in 0..n {
-            let fp = FP + 60_000 + k as u128;
+        for series in 0..series {
+            let fp = FP + 60_000 + series as u128;
             for &t in ends {
-                row(0, fp, t, k as f64, 1, "", 0);
+                row(0, fp, t, series as f64, 1, "", 0);
             }
         }
-        for k in 0..n {
-            let fp = FP + 60_000 + k as u128;
+        for series in 0..series {
+            let fp = FP + 60_000 + series as u128;
             row(
                 2,
                 fp,
                 0,
                 0.,
                 0,
-                &label_text(&[("i", &format!("row{k}"))]),
+                &label_text(&[("i", &format!("row{series}"))]),
                 0,
             );
         }
@@ -2028,16 +2191,16 @@ mod split_lookup {
     /// explain is the base's for this input.
     #[tokio::test]
     async fn t62b_5_a_routed_lookup_answers_with_its_rows_labels() {
-        const N: usize = 300;
+        const SERIES: usize = 300;
         let ends: Vec<i64> = (0..=20).map(|j| ROUTED_END - j * 720_000).collect();
-        let a = StubServer::start(Mode::Route {
+        let server = StubServer::start(Mode::Route {
             prefix: "WITH ifNull((SELECT count()",
-            reply: t62b_5_rows(N, &ends),
+            reply: t62b_5_rows(SERIES, &ends),
             otherwise: Reply::Empty(routed_header()),
         });
-        let b = StubServer::start(Mode::Code(60));
-        let residents: Vec<(&str, usize)> = (0..N).map(|k| ("m", k)).collect();
-        let c = cache_labelled(&b, &residents, 1_000, &[]).await;
+        let cache_server = StubServer::start(Mode::Code(60));
+        let residents: Vec<(&str, usize)> = (0..SERIES).map(|k| ("m", k)).collect();
+        let label_cache = cache_labelled(&cache_server, &residents, 1_000, &[]).await;
         let slot = LevelSlot::new();
         slot.set(Levels {
             levels: vec![Level {
@@ -2048,23 +2211,23 @@ mod split_lookup {
             shards: 1,
             counter_buckets: 0,
         });
-        let e = engine_over(&a, c, metrics_config())
+        let engine = engine_over(&server, label_cache, metrics_config())
             .await
             .with_rollup_levels(Arc::new(slot))
             .with_statement_cap(T62B_5_CAP);
         let expr = pulsus_promql::parse("max_over_time(m[12m])").expect("parses");
-        let p = MetricQueryParams {
+        let params = MetricQueryParams {
             start_ms: ROUTED_END - 4 * HOUR,
             end_ms: ROUTED_END,
             step_ms: 720_000,
             peer_view: None,
         };
-        let from = a.answered();
-        let (result, _, explain) = e
-            .query_explained(&tenant(None), &expr, &p)
+        let from = server.answered();
+        let (result, _, explain) = engine
+            .query_explained(&tenant(None), &expr, &params)
             .await
             .expect("answers");
-        let sent = since(&a, from);
+        let sent = since(&server, from);
         assert!(
             sent.iter().any(|s| s.contains("toUInt8(2) AS arm")),
             "the lookup with its labels arm: {sent:#?}"
@@ -2072,20 +2235,20 @@ mod split_lookup {
         let crate::QueryResult::Matrix(series) = &result else {
             panic!("a matrix: {result:?}")
         };
-        assert_eq!(series.len(), N, "every series answers");
+        assert_eq!(series.len(), SERIES, "every series answers");
         // Series `k` answers `k`, and its labels are its own row's.
-        for s in series {
-            let i = s
+        for one_series in series {
+            let label = one_series
                 .labels
                 .iter()
                 .find(|(k, _)| k == "i")
                 .map_or("", |(_, v)| v.as_str());
-            let k = s.points.first().map_or(-1.0, |(_, v)| *v);
+            let first_value = one_series.points.first().map_or(-1.0, |(_, v)| *v);
             assert_eq!(
-                i,
-                format!("row{k}"),
+                label,
+                format!("row{first_value}"),
                 "labels from its own row: {:?}",
-                s.labels
+                one_series.labels
             );
         }
         let stages: Vec<(String, String)> = explain
@@ -2192,16 +2355,17 @@ mod split_lookup {
 
     /// S3-5 (a) and (b): the base's exact peaks (6bbab1a5), 20 runs agreeing.
     /// Step 6.1 re-recorded both falls, 20 runs agreeing: (a) 26,449 →
-    /// 25,161; (b) 27,212 → 25,957.
-    const S3_5_HIT_PEAK: i64 = 25_161;
-    const S3_5_MIXED_PEAK: i64 = 25_957;
+    /// 25,161; (b) 27,212 → 25,957. Step 9c (a statement's settings built
+    /// once, not copied to be sent): → 23,151; → 23,947.
+    const S3_5_HIT_PEAK: i64 = 23_151;
+    const S3_5_MIXED_PEAK: i64 = 23_947;
     /// S3-5 (c): the peak with the histogram scope built before the split,
     /// as the base builds it, 20 runs agreeing; built after the split, the
     /// peak is 1,710,209. Step 5.1 re-recorded it, 20 runs agreeing:
     /// 1,714,885 → 1,709,982; step 6.1, 20 runs agreeing: → 1,709,980;
     /// step 6.2a, 20 runs agreeing: → 1,707,830; step 6.3a, 20 runs
-    /// agreeing: → 1,706,911.
-    const S3_5_ROUTED_PEAK: i64 = 1_706_911;
+    /// agreeing: → 1,706,911; step 9c: → 1,704,531.
+    const S3_5_ROUTED_PEAK: i64 = 1_704_531;
 
     /// What one S3-7 run saw: its allocations, its peak, each phase's peak
     /// (first answers, the split, the loop and the reads), and the live
@@ -2229,12 +2393,13 @@ mod split_lookup {
     async fn phased_as(case: MeterCase, explained: bool) -> (Phased, Vec<String>) {
         use super::super::promql_recent::tests::alloc_meter;
         use std::sync::atomic::{AtomicI64, Ordering};
-        let a = StubServer::start(case.stub);
-        let b = StubServer::start(Mode::Code(60));
-        let c = cache_labelled(&b, &case.residents, case.cap, case.labels).await;
+        let server = StubServer::start(case.stub);
+        let cache_server = StubServer::start(Mode::Code(60));
+        let label_cache =
+            cache_labelled(&cache_server, &case.residents, case.cap, case.labels).await;
         let live = Arc::new(AtomicI64::new(0));
         let seen = Arc::clone(&live);
-        let mut e = engine_over(&a, c, metrics_config())
+        let mut engine = engine_over(&server, label_cache, metrics_config())
             .await
             .with_after_resolution(Arc::new(|| {
                 alloc_meter::phase(1);
@@ -2247,33 +2412,37 @@ mod split_lookup {
         if let Some(levels) = case.levels {
             let slot = LevelSlot::new();
             slot.set(levels);
-            e = e.with_rollup_levels(Arc::new(slot));
+            engine = engine.with_rollup_levels(Arc::new(slot));
         }
-        let t = tenant(None);
-        let expr = pulsus_promql::parse(case.q).expect("parses");
-        answered_empty(case.q, e.query(&t, &expr, &case.p).await);
+        let tenant = tenant(None);
+        let expr = pulsus_promql::parse(case.query).expect("parses");
+        answered_empty(case.query, engine.query(&tenant, &expr, &case.params).await);
         let mut runs = Vec::new();
         let mut sent = Vec::new();
         for _ in 0..3 {
-            let from = a.answered();
+            let from = server.answered();
             live.store(i64::MIN, Ordering::Relaxed);
             alloc_meter::watch();
             let got = if explained {
-                e.query_explained(&t, &expr, &case.p)
+                engine
+                    .query_explained(&tenant, &expr, &case.params)
                     .await
                     .map(|(r, a, x)| ((r, a), Some(x)))
             } else {
-                e.query(&t, &expr, &case.p).await.map(|r| (r, None))
+                engine
+                    .query(&tenant, &expr, &case.params)
+                    .await
+                    .map(|r| (r, None))
             };
             let count = alloc_meter::count();
             let phases = alloc_meter::phase_peaks();
             let peak = alloc_meter::stop();
-            answered_empty(case.q, got.map(|(r, _)| r));
+            answered_empty(case.query, got.map(|(r, _)| r));
             assert_ne!(
                 live.load(Ordering::Relaxed),
                 i64::MIN,
                 "{}: the run recorded no live bytes at the end of the loop",
-                case.q
+                case.query
             );
             runs.push(Phased {
                 count,
@@ -2281,7 +2450,7 @@ mod split_lookup {
                 phases,
                 after_loop: live.load(Ordering::Relaxed),
             });
-            sent = since(&a, from);
+            sent = since(&server, from);
         }
         let most = |f: fn(&Phased) -> i64| runs.iter().map(f).max().unwrap_or(0);
         let phased = Phased {
@@ -2297,7 +2466,7 @@ mod split_lookup {
         (phased, sent)
     }
 
-    /// (c) `count by (job) (m{job="x"})` at `T` over 200 series the cache
+    /// (c) `count by (job) (m{job="x"})` at `NOW_MS` over 200 series the cache
     /// lists, all with `job="x"`: one group, so the grouped instant read is
     /// pushed, and its 200-series list is the accepted push's.
     fn pushed_case() -> MeterCase {
@@ -2321,10 +2490,10 @@ mod split_lookup {
             labels: &[("job", "x")],
             cap: 1_000,
             levels: None,
-            q: r#"count by (job) (m{job="x"})"#,
-            p: MetricQueryParams {
-                start_ms: T,
-                end_ms: T,
+            query: r#"count by (job) (m{job="x"})"#,
+            params: MetricQueryParams {
+                start_ms: NOW_MS,
+                end_ms: NOW_MS,
                 step_ms: 0,
                 peer_view: None,
             },
@@ -2399,15 +2568,16 @@ mod split_lookup {
     /// Step 6.2b, 20 runs agreeing (its count the most frequent, 5,369 to
     /// 5,373): count 5,375 → 5,373, phase 3 1,025,543 → 1,024,433, live
     /// 939,967 → 938,857. Step 9b-2 (its series list and raw arms no longer
-    /// grown as texts of their own): count 5,373 → 5,337.
+    /// grown as texts of their own): count 5,373 → 5,337. Step 9c: counts
+    /// 5,337 → 5,171 and 4,779 → 4,722.
     const S3_7_ROUTED: Phased = Phased {
-        count: 5_337,
+        count: 5_171,
         peak: 1_707_830,
         phases: [24_656, 1_707_830, 1_024_433],
         after_loop: 938_857,
     };
     const S3_7_PUSHED: Phased = Phased {
-        count: 4_779,
+        count: 4_722,
         peak: 74_228,
         phases: [34_482, 33_798, 74_228],
         after_loop: 18_201,
@@ -2417,7 +2587,7 @@ mod split_lookup {
 
     /// A labelled statement's header, `LabelledPairedRow`'s columns.
     fn labelled_header() -> Vec<(&'static str, &'static str)> {
-        let h: &'static str = Box::leak(
+        let hist_type: &'static str = Box::leak(
             format!("Array({})", super::super::render::routed::HIST_TUPLE_L).into_boxed_str(),
         );
         vec![
@@ -2425,7 +2595,7 @@ mod split_lookup {
             ("fingerprint", "UInt128"),
             ("t", "Int64"),
             ("v", "Float64"),
-            ("h", h),
+            ("h", hist_type),
         ]
     }
 
@@ -2460,9 +2630,9 @@ mod split_lookup {
         }
     }
 
-    /// One S3-10 case over `[T − 1 h, T]` (or at `T`), residents `m` 0–199
+    /// One S3-10 case over `[NOW_MS − 1 h, NOW_MS]` (or at `NOW_MS`), residents `m` 0–199
     /// and `n` 200–399.
-    fn nameless_case(stub: Mode, q: &'static str, p: MetricQueryParams) -> MeterCase {
+    fn nameless_case(stub: Mode, query: &'static str, params: MetricQueryParams) -> MeterCase {
         MeterCase {
             stub,
             residents: (0..200)
@@ -2472,8 +2642,8 @@ mod split_lookup {
             labels: &[],
             cap: 1_000,
             levels: None,
-            q,
-            p,
+            query,
+            params,
         }
     }
 
@@ -2481,8 +2651,8 @@ mod split_lookup {
     /// read; (d) the pushed index statement; (e) a pushed range over groups.
     fn nameless_cases() -> Vec<(&'static str, MeterCase)> {
         let at = MetricQueryParams {
-            start_ms: T,
-            end_ms: T,
+            start_ms: NOW_MS,
+            end_ms: NOW_MS,
             step_ms: 0,
             peer_view: None,
         };
@@ -2492,7 +2662,7 @@ mod split_lookup {
                 nameless_case(
                     empty_reads(),
                     r#"rate({__name__=~"m|n"}[5m])"#,
-                    range(T - HOUR, T),
+                    range(NOW_MS - HOUR, NOW_MS),
                 ),
             ),
             (
@@ -2500,7 +2670,7 @@ mod split_lookup {
                 nameless_case(
                     empty_reads(),
                     r#"rate({__name__=~"m|x"}[5m]) / rate({__name__=~"n|y"}[5m])"#,
-                    range(T - HOUR, T),
+                    range(NOW_MS - HOUR, NOW_MS),
                 ),
             ),
             (
@@ -2508,7 +2678,7 @@ mod split_lookup {
                 nameless_case(
                     empty_of(labelled_header()),
                     r#"{i="1"}"#,
-                    range(T - HOUR, T),
+                    range(NOW_MS - HOUR, NOW_MS),
                 ),
             ),
             (
@@ -2532,7 +2702,7 @@ mod split_lookup {
                         ("agg", "Nullable(Float64)"),
                     ]),
                     r#"sum(rate({__name__=~"m|n"}[5m]))"#,
-                    range(T - HOUR, T),
+                    range(NOW_MS - HOUR, NOW_MS),
                 ),
             ),
             ("f", padded_fan_out()),
@@ -2552,7 +2722,7 @@ mod split_lookup {
             ..nameless_case(
                 empty_reads(),
                 r#"rate({__name__=~"m|n"}[5m])"#,
-                range(T - HOUR, T),
+                range(NOW_MS - HOUR, NOW_MS),
             )
         }
     }
@@ -2619,27 +2789,30 @@ mod split_lookup {
     /// 2,335; (c) 469 → 464; (e) 2,184 → 2,154; (f) 2,848 → 2,821. Step
     /// 6.3a, 20 runs agreeing: (b) 2,335 → 2,223 (its fan-outs' settings
     /// are built only for a statement sent; the merged read answers them).
+    /// Step 9c re-recorded the counts: (a) 2,021 → 1,964; (b) 2,223 →
+    /// 2,157; (c) 464 → 400; (d) 527 → 464; (e) 1,709 → 1,646; (f) 2,821 →
+    /// 2,764.
     const S3_10: [Phased; 6] = [
         Phased {
-            count: 2_021,
+            count: 1_964,
             peak: 102_960,
             phases: [1_754, 1_870, 102_960],
             after_loop: 66_278,
         },
         Phased {
-            count: 2_223,
+            count: 2_157,
             peak: 113_979,
             phases: [2_976, 3_092, 113_979],
             after_loop: 68_738,
         },
         Phased {
-            count: 464,
+            count: 400,
             peak: 31_229,
             phases: [1_512, 1_628, 31_229],
             after_loop: 5_852,
         },
         Phased {
-            count: 527,
+            count: 464,
             peak: 30_229,
             phases: [3_304, 3_420, 30_229],
             after_loop: 8_324,
@@ -2649,7 +2822,7 @@ mod split_lookup {
         // statement is not written: 2,154 allocations, peak 116,528, 75,945
         // held after the loop on 2a3333f1.
         Phased {
-            count: 1_709,
+            count: 1_646,
             peak: 91_861,
             phases: [3_546, 3_662, 91_861],
             after_loop: 58_053,
@@ -2657,7 +2830,7 @@ mod split_lookup {
         // (f), added for code review r1's note 1: recorded on 5395d7e3,
         // whose S3-10 values (a) to (e) are the base's, 20 runs agreeing.
         Phased {
-            count: 2_821,
+            count: 2_764,
             peak: 1_761_760,
             phases: [1_754, 1_870, 1_761_760],
             after_loop: 1_725_078,
@@ -2666,15 +2839,15 @@ mod split_lookup {
 
     // -- issue #989 step 5.3: the settings each statement is sent with ----
 
-    /// Each statement `a` received since `from`, as its URL parameters
+    /// Each statement `server` received since `from`, as its URL parameters
     /// sorted, duplicates kept (review note 1): the settings as sent, after
     /// the client's own additions. `query_id` and `log_comment` differ per
     /// run and are left out.
-    fn sent_settings_since(a: &StubServer, from: usize) -> Vec<Vec<(String, String)>> {
-        a.recorded()[from..]
+    fn sent_settings_since(server: &StubServer, from: usize) -> Vec<Vec<(String, String)>> {
+        server.recorded()[from..]
             .iter()
-            .map(|r| {
-                let mut pairs: Vec<(String, String)> = r
+            .map(|request| {
+                let mut pairs: Vec<(String, String)> = request
                     .url_pairs()
                     .into_iter()
                     .filter(|(k, _)| k != "query_id" && k != "log_comment")
@@ -2690,45 +2863,60 @@ mod split_lookup {
     #[tokio::test(flavor = "multi_thread")]
     async fn t5_12_each_statement_is_sent_its_shapes_settings() {
         // (a) `m` over 1 h, `m` cached: one listed read.
-        let a = StubServer::start(Mode::Code(60));
-        let b = StubServer::start(Mode::Code(60));
-        let t = tenant(None);
-        let e = engine_over(&a, cache_of(&b, &[("m", 0)], 1_000).await, metrics_config()).await;
-        let from = a.recorded().len();
-        run(&e, &t, "m", &range(T - HOUR, T)).await;
-        let listed = sent_settings_since(&a, from);
+        let server = StubServer::start(Mode::Code(60));
+        let cache_server = StubServer::start(Mode::Code(60));
+        let tenant = tenant(None);
+        let engine = engine_over(
+            &server,
+            cache_of(&cache_server, &[("m", 0)], 1_000).await,
+            metrics_config(),
+        )
+        .await;
+        let from = server.recorded().len();
+        run(&engine, &tenant, "m", &range(NOW_MS - HOUR, NOW_MS)).await;
+        let listed = sent_settings_since(&server, from);
         // (b) E1's fixture: the lookup lists two series, then the listed
         // read.
-        let a = StubServer::start(Mode::Script(vec![
+        let server = StubServer::start(Mode::Script(vec![
             series_rows(&n_series(2)),
             Reply::Empty(paired_header()),
         ]));
-        let b = StubServer::start(Mode::Code(60));
-        let e = engine_over(&a, cache(&b, None, &t).await, metrics_config()).await;
-        let from = a.recorded().len();
-        run(&e, &t, r#"m{job="x"}"#, &thirty_hours()).await;
-        let lookup = sent_settings_since(&a, from);
+        let cache_server = StubServer::start(Mode::Code(60));
+        let engine = engine_over(
+            &server,
+            cache(&cache_server, None, &tenant).await,
+            metrics_config(),
+        )
+        .await;
+        let from = server.recorded().len();
+        run(&engine, &tenant, r#"m{job="x"}"#, &thirty_hours()).await;
+        let lookup = sent_settings_since(&server, from);
         // (c) E2's over-cap fixture: the lookup lists 257 series, so the
         // selector reads through today's fallback, its series inside
         // `IN (SELECT … FROM metric_series …)`.
-        let a = StubServer::start(Mode::Script(vec![
+        let server = StubServer::start(Mode::Script(vec![
             series_rows(&n_series(257)),
             Reply::Empty(paired_header()),
         ]));
-        let b = StubServer::start(Mode::Code(60));
-        let e = engine_over(&a, cache(&b, None, &t).await, metrics_config()).await;
-        let from = a.recorded().len();
-        run(&e, &t, r#"m{job="x"}"#, &thirty_hours()).await;
-        let fallback = sent_settings_since(&a, from);
+        let cache_server = StubServer::start(Mode::Code(60));
+        let engine = engine_over(
+            &server,
+            cache(&cache_server, None, &tenant).await,
+            metrics_config(),
+        )
+        .await;
+        let from = server.recorded().len();
+        run(&engine, &tenant, r#"m{job="x"}"#, &thirty_hours()).await;
+        let fallback = sent_settings_since(&server, from);
         let want = |set: &[&[(&str, &str)]]| -> Vec<Vec<(String, String)>> {
             set.iter()
                 .map(|pairs| {
-                    let mut v: Vec<(String, String)> = pairs
+                    let mut text: Vec<(String, String)> = pairs
                         .iter()
                         .map(|(k, v)| (k.to_string(), v.to_string()))
                         .collect();
-                    v.sort();
-                    v
+                    text.sort();
+                    text
                 })
                 .collect()
         };
@@ -2765,20 +2953,24 @@ mod split_lookup {
     /// `case` run once through its stubs: each statement's URL parameters,
     /// as [`sent_settings_since`] reads them.
     async fn recorded_settings(case: MeterCase) -> (Vec<String>, Vec<Vec<(String, String)>>) {
-        let a = StubServer::start(case.stub);
-        let b = StubServer::start(Mode::Code(60));
-        let c = cache_labelled(&b, &case.residents, case.cap, case.labels).await;
-        let mut e = engine_over(&a, c, metrics_config()).await;
+        let server = StubServer::start(case.stub);
+        let cache_server = StubServer::start(Mode::Code(60));
+        let label_cache =
+            cache_labelled(&cache_server, &case.residents, case.cap, case.labels).await;
+        let mut engine = engine_over(&server, label_cache, metrics_config()).await;
         if let Some(levels) = case.levels {
             let slot = LevelSlot::new();
             slot.set(levels);
-            e = e.with_rollup_levels(Arc::new(slot));
+            engine = engine.with_rollup_levels(Arc::new(slot));
         }
-        let (from, sent_from) = (a.recorded().len(), a.answered());
-        let expr = pulsus_promql::parse(case.q).expect("parses");
-        let got = e.query(&tenant(None), &expr, &case.p).await;
-        assert!(got.is_ok(), "{}: {got:?}", case.q);
-        (since(&a, sent_from), sent_settings_since(&a, from))
+        let (from, sent_from) = (server.recorded().len(), server.answered());
+        let expr = pulsus_promql::parse(case.query).expect("parses");
+        let got = engine.query(&tenant(None), &expr, &case.params).await;
+        assert!(got.is_ok(), "{}: {got:?}", case.query);
+        (
+            since(&server, sent_from),
+            sent_settings_since(&server, from),
+        )
     }
 
     /// **T5-12 (e), (f)**: a routed statement (S3-7's routed fixture) and a
@@ -2790,18 +2982,18 @@ mod split_lookup {
         let index = nameless_case(
             empty_of(labelled_header()),
             r#"{i="1"}"#,
-            range(T - HOUR, T),
+            range(NOW_MS - HOUR, NOW_MS),
         );
         let (nameless_sql, nameless) = recorded_settings(index).await;
         let want = |set: &[&[(&str, &str)]]| -> Vec<Vec<(String, String)>> {
             set.iter()
                 .map(|pairs| {
-                    let mut v: Vec<(String, String)> = pairs
+                    let mut text: Vec<(String, String)> = pairs
                         .iter()
                         .map(|(k, v)| (k.to_string(), v.to_string()))
                         .collect();
-                    v.sort();
-                    v
+                    text.sort();
+                    text
                 })
                 .collect()
         };
@@ -3251,25 +3443,27 @@ mod split_lookup {
                             || head.contains("query=select%201")
                             || head.contains("query=select+1");
                         if ping {
-                            let z = clickhouse::_priv::lz4_compress(b"1\n").expect("lz4");
-                            let reply =
-                                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", z.len());
+                            let compressed = clickhouse::_priv::lz4_compress(b"1\n").expect("lz4");
+                            let reply = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                                compressed.len()
+                            );
                             if sock
                                 .write_all(reply.as_bytes())
-                                .and_then(|()| sock.write_all(&z))
+                                .and_then(|()| sock.write_all(&compressed))
                                 .is_err()
                             {
                                 return;
                             }
                             continue;
                         }
-                        let z = clickhouse::_priv::lz4_compress(&block).expect("lz4");
+                        let compressed = clickhouse::_priv::lz4_compress(&block).expect("lz4");
                         let start = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
-                        let chunk = format!("{:x}\r\n", z.len());
+                        let chunk = format!("{:x}\r\n", compressed.len());
                         let _ = sock
                             .write_all(start)
                             .and_then(|()| sock.write_all(chunk.as_bytes()))
-                            .and_then(|()| sock.write_all(&z))
+                            .and_then(|()| sock.write_all(&compressed))
                             .and_then(|()| sock.write_all(b"\r\n"))
                             .and_then(|()| sock.flush());
                         let _ = release
@@ -3319,18 +3513,23 @@ mod split_lookup {
         })
         .await
         .expect("connect to the holding server");
-        let b = StubServer::start(Mode::Code(60));
+        let cache_server = StubServer::start(Mode::Code(60));
         let case = routed_case();
-        let cache = cache_labelled(&b, &[("m", 0)], 1_000, &[]).await;
+        let cache = cache_labelled(&cache_server, &[("m", 0)], 1_000, &[]).await;
         let slot = LevelSlot::new();
         slot.set(case.levels.expect("a level"));
         let probe = super::super::exec::StatementProbe::new();
-        let e = MetricsEngine::new(client, cache, metrics_config())
+        let engine = MetricsEngine::new(client, cache, metrics_config())
             .with_rollup_levels(Arc::new(slot))
             .with_statement_probe(Arc::clone(&probe));
         let expr = pulsus_promql::parse("rate(m[12m])").expect("parses");
-        let p = case.p;
-        let task = tokio::spawn(async move { e.query(&tenant(None), &expr, &p).await.map(|_| ()) });
+        let params = case.params;
+        let task = tokio::spawn(async move {
+            engine
+                .query(&tenant(None), &expr, &params)
+                .await
+                .map(|_| ())
+        });
         // Review r1, note 2: the probe is read once the client's drain has
         // taken the row, while the reply is still held open.
         let read = tokio::time::timeout(std::time::Duration::from_secs(20), async {
@@ -3366,32 +3565,32 @@ mod split_lookup {
     /// `job="x"`.
     fn push_case(
         stub: Mode,
-        q: &'static str,
-        p: MetricQueryParams,
+        query: &'static str,
+        params: MetricQueryParams,
         levels: Option<Levels>,
     ) -> MeterCase {
-        push_case_of(stub, q, p, levels, 200)
+        push_case_of(stub, query, params, levels, 200)
     }
 
-    /// [`push_case`] with `n` series a side (issue #989 step 8).
+    /// [`push_case`] with `series` series a side (issue #989 step 8).
     fn push_case_of(
         stub: Mode,
-        q: &'static str,
-        p: MetricQueryParams,
+        query: &'static str,
+        params: MetricQueryParams,
         levels: Option<Levels>,
-        n: usize,
+        series: usize,
     ) -> MeterCase {
         MeterCase {
             stub,
-            residents: (0..n)
+            residents: (0..series)
                 .map(|k| ("m", k))
-                .chain((n..2 * n).map(|k| ("n", k)))
+                .chain((series..2 * series).map(|k| ("n", k)))
                 .collect(),
             labels: &[("job", "x")],
             cap: 1_000,
             levels,
-            q,
-            p,
+            query,
+            params,
         }
     }
 
@@ -3408,14 +3607,19 @@ mod split_lookup {
         vec![
             (
                 "a",
-                push_case(range_rows(), "sum(rate(m[5m]))", range(T - HOUR, T), None),
+                push_case(
+                    range_rows(),
+                    "sum(rate(m[5m]))",
+                    range(NOW_MS - HOUR, NOW_MS),
+                    None,
+                ),
             ),
             (
                 "b",
                 push_case(
                     range_rows(),
                     "sum(rate(m[5m]) / on(job) rate(n[5m]))",
-                    range(T - HOUR, T),
+                    range(NOW_MS - HOUR, NOW_MS),
                     None,
                 ),
             ),
@@ -3434,8 +3638,8 @@ mod split_lookup {
                     pushed_case().stub,
                     r#"count({__name__=~"m|n"})"#,
                     MetricQueryParams {
-                        start_ms: T,
-                        end_ms: T,
+                        start_ms: NOW_MS,
+                        end_ms: NOW_MS,
                         step_ms: 0,
                         peer_view: None,
                     },
@@ -3446,7 +3650,12 @@ mod split_lookup {
             // accepted.
             (
                 "f",
-                push_case(empty_reads(), "sum by (job) (m)", range(T - HOUR, T), None),
+                push_case(
+                    empty_reads(),
+                    "sum by (job) (m)",
+                    range(NOW_MS - HOUR, NOW_MS),
+                    None,
+                ),
             ),
             // Step 4.2: two level join sides.
             (
@@ -3465,7 +3674,7 @@ mod split_lookup {
                 push_case_of(
                     range_rows(),
                     "sum(rate(m[5m]) / rate(n[5m]))",
-                    range(T - HOUR, T),
+                    range(NOW_MS - HOUR, NOW_MS),
                     None,
                     6,
                 ),
@@ -3475,7 +3684,7 @@ mod split_lookup {
                 push_case_of(
                     range_rows(),
                     "sum(rate(m[5m]) / on(job) rate(n[5m]))",
-                    range(T - HOUR, T),
+                    range(NOW_MS - HOUR, NOW_MS),
                     None,
                     16,
                 ),
@@ -3499,11 +3708,13 @@ mod split_lookup {
     fn p2_side_rows(from: usize, to: usize) -> Reply {
         let per = (P2_SIDE_ROWS / (to - from)) as i64;
         let mut out = Vec::new();
-        for k in from..to {
+        for series in from..to {
             for i in 1..=per {
                 out.push(3);
-                out.extend_from_slice(&(FP + 60_000 + k as u128).to_le_bytes());
-                out.extend_from_slice(&(T - 65 * 60_000 + i * (65 / per) * 60_000).to_le_bytes());
+                out.extend_from_slice(&(FP + 60_000 + series as u128).to_le_bytes());
+                out.extend_from_slice(
+                    &(NOW_MS - 65 * 60_000 + i * (65 / per) * 60_000).to_le_bytes(),
+                );
                 out.extend_from_slice(&(i as f64).to_le_bytes());
                 out.push(0);
             }
@@ -3512,11 +3723,11 @@ mod split_lookup {
     }
 
     /// T-P2-M: `sum(rate(m[5m]) * on(i) rate(n[5m]))` over residents `m`
-    /// 0..`k`, `n` `k`..2`k`, `job="x"` (no `i` in common, so the answer is
+    /// 0..`gap`, `n` `gap`..2`gap`, `job="x"` (no `i` in common, so the answer is
     /// empty), their indexes from `base`: 0, or 10^19 for 20-digit IDs. The
     /// node returns the matching sentinel, the verdict (P2) finds nothing,
     /// and each side read returns its series' rows, or none when `empty`.
-    fn p2_gap_case(k: usize, empty: bool, base: usize) -> MeterCase {
+    fn p2_gap_case(gap: usize, empty: bool, base: usize) -> MeterCase {
         let side = |from, to| {
             if empty {
                 Reply::Empty(paired_header())
@@ -3524,28 +3735,28 @@ mod split_lookup {
                 p2_side_rows(from, to)
             }
         };
-        let (m, n): (&'static str, &'static str) = (
+        let (left_id, right_id): (&'static str, &'static str) = (
             Box::leak(format!("'{}'", FP + 60_000 + base as u128).into_boxed_str()),
-            Box::leak(format!("'{}'", FP + 60_000 + (base + k) as u128).into_boxed_str()),
+            Box::leak(format!("'{}'", FP + 60_000 + (base + gap) as u128).into_boxed_str()),
         );
         MeterCase {
             stub: Mode::Needles {
                 routes: vec![
                     ("AS e1", Reply::Empty(verdict_header())),
                     ("SELECT gid, gi, agg", sentinel_rows()),
-                    (m, side(base, base + k)),
-                    (n, side(base + k, base + 2 * k)),
+                    (left_id, side(base, base + gap)),
+                    (right_id, side(base + gap, base + 2 * gap)),
                 ],
                 otherwise: Reply::Code(241),
             },
-            residents: (base..base + k)
+            residents: (base..base + gap)
                 .map(|i| ("m", i))
-                .chain((base + k..base + 2 * k).map(|i| ("n", i)))
+                .chain((base + gap..base + 2 * gap).map(|i| ("n", i)))
                 .collect(),
             ..push_case(
                 range_rows(),
                 "sum(rate(m[5m]) * on(i) rate(n[5m]))",
-                range(T - HOUR, T),
+                range(NOW_MS - HOUR, NOW_MS),
                 None,
             )
         }
@@ -3568,16 +3779,16 @@ mod split_lookup {
             (200, false, WIDE),
             (200, true, WIDE),
         ];
-        for (row, (k, explained, from)) in rows.into_iter().enumerate() {
-            let (got, sent) = phased_as(p2_gap_case(k, false, from), explained).await;
+        for (row, (gap, explained, from)) in rows.into_iter().enumerate() {
+            let (got, sent) = phased_as(p2_gap_case(gap, false, from), explained).await;
             let base = T_P2_M[row];
-            let k = format!("{k}{}", if from == 0 { "" } else { " wide" });
+            let label = format!("{gap}{}", if from == 0 { "" } else { " wide" });
             eprintln!(
-                "T-P2-M ({k}, {explained}) {got:?} lens {:?}",
+                "T-P2-M ({label}, {explained}) {got:?} lens {:?}",
                 sent.iter().map(|s| s.len()).collect::<Vec<_>>()
             );
             if sent.len() != 4 || !sent[1].contains("AS e1") {
-                failures.push(format!("({k}, {explained}) statements: {sent:#?}"));
+                failures.push(format!("({label}, {explained}) statements: {sent:#?}"));
                 continue;
             }
             // D9: an explained request's `match_verdict` stage holds the
@@ -3591,27 +3802,29 @@ mod split_lookup {
             };
             if got.peak > base.peak {
                 failures.push(format!(
-                    "({k}, {explained}) peak {}, entry {}",
+                    "({label}, {explained}) peak {}, entry {}",
                     got.peak, base.peak
                 ));
             }
-            for (i, (g, b)) in got.phases.iter().zip(base.phases).enumerate() {
-                if *g > b {
-                    failures.push(format!("({k}, {explained}) phase {i} peak {g}, entry {b}"));
+            for (i, (got_phase, base_phase)) in got.phases.iter().zip(base.phases).enumerate() {
+                if *got_phase > base_phase {
+                    failures.push(format!(
+                        "({label}, {explained}) phase {i} peak {got_phase}, entry {base_phase}"
+                    ));
                 }
             }
             if got.after_loop > base.after_loop {
                 failures.push(format!(
-                    "({k}, {explained}) live after the loop {}, entry {}",
+                    "({label}, {explained}) live after the loop {}, entry {}",
                     got.after_loop, base.after_loop
                 ));
             }
         }
         if std::env::var("P2_EMPTY").is_ok() {
-            for (k, explained, base) in rows {
-                let (got, sent) = phased_as(p2_gap_case(k, true, base), explained).await;
+            for (gap, explained, base) in rows {
+                let (got, sent) = phased_as(p2_gap_case(gap, true, base), explained).await;
                 eprintln!(
-                    "T-P2-M empty ({k}, {explained}) {got:?} lens {:?}",
+                    "T-P2-M empty ({gap}, {explained}) {got:?} lens {:?}",
                     sent.iter().map(|s| s.len()).collect::<Vec<_>>()
                 );
             }
@@ -3836,27 +4049,35 @@ mod split_lookup {
     #[tokio::test]
     async fn s3_12_each_route_takes_its_series() {
         use super::super::series::{ByIndex, Taken};
-        let a = StubServer::start(Mode::Code(60));
-        let b = StubServer::start(Mode::Code(60));
+        let server = StubServer::start(Mode::Code(60));
+        let cache_server = StubServer::start(Mode::Code(60));
         let mut cfg = metrics_config();
         cfg.cache_max_series = 1_000;
-        let e = engine_over(&a, cache_of(&b, &[("m", 0), ("n", 1)], 1_000).await, cfg).await;
-        let t = tenant(None);
-        let p = range(T - HOUR, T);
+        let engine = engine_over(
+            &server,
+            cache_of(&cache_server, &[("m", 0), ("n", 1)], 1_000).await,
+            cfg,
+        )
+        .await;
+        let tenant = tenant(None);
+        let params = range(NOW_MS - HOUR, NOW_MS);
         let window = DataWindow {
-            start_ms: T - HOUR,
-            end_ms: T,
+            start_ms: NOW_MS - HOUR,
+            end_ms: NOW_MS,
         };
-        let q = r#"m + {__name__="m",__name__!="m"} + {i="1"} + {__name__=~"m|n"}"#;
-        let expr = pulsus_promql::parse(q).expect("parses");
-        let (plan, mut series) = e.series_for_plan(&t, &expr, &p).await.expect("stage S");
+        let query = r#"m + {__name__="m",__name__!="m"} + {i="1"} + {__name__=~"m|n"}"#;
+        let expr = pulsus_promql::parse(query).expect("parses");
+        let (plan, mut series) = engine
+            .series_for_plan(&tenant, &expr, &params)
+            .await
+            .expect("stage S");
         let mut got = Vec::new();
         for (id, sel) in plan.selectors.iter().enumerate() {
             got.push(
-                match e.take_series(
+                match engine.take_series(
                     &crate::metrics::compiled::tests::compiled_for(
                         &crate::metrics::compiled::tests::TEST_GRID,
-                        &t,
+                        &tenant,
                     ),
                     &mut series,
                     id,
@@ -3874,8 +4095,8 @@ mod split_lookup {
                     Ok(Taken::ByIndex(ByIndex { ids_sql, cap, .. })) => {
                         format!("index {cap} {}", ids_sql == S3_12_IDS)
                     }
-                    Ok(Taken::Groups(g)) => {
-                        let ids: Vec<(String, Vec<String>)> = g
+                    Ok(Taken::Groups(groups)) => {
+                        let ids: Vec<(String, Vec<String>)> = groups
                             .groups()
                             .iter()
                             .map(|grp| {
@@ -3887,7 +4108,11 @@ mod split_lookup {
                                 (grp.metric_name.clone(), fps)
                             })
                             .collect();
-                        format!("groups {} {} {ids:?}", g.series_len(), g.names_len())
+                        format!(
+                            "groups {} {} {ids:?}",
+                            groups.series_len(),
+                            groups.names_len()
+                        )
                     }
                     Err(err) => format!("error {err:?}"),
                 },
@@ -3904,11 +4129,14 @@ mod split_lookup {
             ]
         );
         let bad = pulsus_promql::parse(r#"{__name__="m",__name__=~"[a--b]"}"#).expect("parses");
-        let (plan, mut series) = e.series_for_plan(&t, &bad, &p).await.expect("stage S");
-        match e.take_series(
+        let (plan, mut series) = engine
+            .series_for_plan(&tenant, &bad, &params)
+            .await
+            .expect("stage S");
+        match engine.take_series(
             &crate::metrics::compiled::tests::compiled_for(
                 &crate::metrics::compiled::tests::TEST_GRID,
-                &t,
+                &tenant,
             ),
             &mut series,
             0,
@@ -3923,7 +4151,7 @@ mod split_lookup {
         }
     }
 
-    /// S3-12: statement 1 of `{i="1"}` over `[T − 1 h, T]`, from the base's
+    /// S3-12: statement 1 of `{i="1"}` over `[NOW_MS − 1 h, NOW_MS]`, from the base's
     /// `nameless_ids_query` (1502b23a).
     const S3_12_IDS: &str = "SELECT fingerprint\nFROM metric_series\nWHERE org_id = ''\n  AND day BETWEEN '2025-12-06' AND '2025-12-06'\n  AND bitAnd(hours, multiIf(day = '2025-12-06' AND day = '2025-12-06', 48, day = '2025-12-06', 16777200, day = '2025-12-06', 63, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint FROM metric_label_index WHERE org_id = '' AND key = 'i' AND value = '1'\n    ))) AS fingerprint\n  )";
 
@@ -3931,20 +4159,25 @@ mod split_lookup {
     /// in its one resolution stage.
     #[tokio::test]
     async fn s3_13_an_excluded_name_answers_empty() {
-        let a = StubServer::start(Mode::Code(60));
-        let b = StubServer::start(Mode::Code(60));
-        let before = a.answered();
-        let e = engine_over(&a, cache_of(&b, &[("m", 0)], 1_000).await, metrics_config()).await;
+        let server = StubServer::start(Mode::Code(60));
+        let cache_server = StubServer::start(Mode::Code(60));
+        let before = server.answered();
+        let engine = engine_over(
+            &server,
+            cache_of(&cache_server, &[("m", 0)], 1_000).await,
+            metrics_config(),
+        )
+        .await;
         let expr = pulsus_promql::parse(r#"{__name__="m",__name__!="m"}"#).expect("parses");
-        let (result, _, explain) = e
-            .query_explained(&tenant(None), &expr, &range(T - HOUR, T))
+        let (result, _, explain) = engine
+            .query_explained(&tenant(None), &expr, &range(NOW_MS - HOUR, NOW_MS))
             .await
             .expect("answers");
         assert!(
             matches!(&result, crate::QueryResult::Matrix(v) if v.is_empty()),
             "{result:?}"
         );
-        assert_eq!(a.answered(), before, "no statement");
+        assert_eq!(server.answered(), before, "no statement");
         let stages: Vec<&str> = explain
             .stages
             .iter()
@@ -3963,18 +4196,25 @@ mod split_lookup {
     async fn s3_14_refusals_keep_their_selector_order() {
         let fan = r#"{__name__=~"m|n"}"#;
         let bad = r#"{__name__="m",__name__=~"[a--b]"}"#;
-        for (q, fan_first) in [
+        for (query, fan_first) in [
             (format!("{fan} + {bad}"), true),
             (format!("{bad} + {fan}"), false),
         ] {
-            let a = StubServer::start(Mode::Code(60));
-            let b = StubServer::start(Mode::Code(60));
-            let before = a.answered();
+            let server = StubServer::start(Mode::Code(60));
+            let cache_server = StubServer::start(Mode::Code(60));
+            let before = server.answered();
             let mut cfg = metrics_config();
             cfg.max_metric_fanout = 1;
-            let e = engine_over(&a, cache_of(&b, &[("m", 0), ("n", 1)], 1_000).await, cfg).await;
-            let expr = pulsus_promql::parse(&q).expect("parses");
-            let got = e.query(&tenant(None), &expr, &range(T - HOUR, T)).await;
+            let engine = engine_over(
+                &server,
+                cache_of(&cache_server, &[("m", 0), ("n", 1)], 1_000).await,
+                cfg,
+            )
+            .await;
+            let expr = pulsus_promql::parse(&query).expect("parses");
+            let got = engine
+                .query(&tenant(None), &expr, &range(NOW_MS - HOUR, NOW_MS))
+                .await;
             let ok = if fan_first {
                 matches!(
                     &got,
@@ -3990,8 +4230,8 @@ mod split_lookup {
                     })) if detail == BAD_RANGE
                 )
             };
-            assert!(ok, "{q}: {got:?}");
-            assert_eq!(a.answered(), before, "{q}: no statement");
+            assert!(ok, "{query}: {got:?}");
+            assert_eq!(server.answered(), before, "{query}: no statement");
         }
     }
 
@@ -3999,16 +4239,21 @@ mod split_lookup {
     /// stage: the lookup's.
     #[tokio::test(flavor = "multi_thread")]
     async fn s3_6_a_looked_up_selector_has_one_resolution_stage() {
-        let a = StubServer::start(Mode::Script(vec![
+        let server = StubServer::start(Mode::Script(vec![
             series_rows(&n_series(2)),
             Reply::Empty(paired_header()),
         ]));
-        let b = StubServer::start(Mode::Code(60));
-        let t = tenant(None);
-        let e = engine_over(&a, cache(&b, None, &t).await, metrics_config()).await;
+        let cache_server = StubServer::start(Mode::Code(60));
+        let tenant = tenant(None);
+        let engine = engine_over(
+            &server,
+            cache(&cache_server, None, &tenant).await,
+            metrics_config(),
+        )
+        .await;
         let expr = pulsus_promql::parse(r#"m{job="x"}"#).expect("parses");
-        let (_, _, explain) = e
-            .query_explained(&t, &expr, &thirty_hours())
+        let (_, _, explain) = engine
+            .query_explained(&tenant, &expr, &thirty_hours())
             .await
             .expect("answers");
         let notes = resolution_notes(&explain);
@@ -4043,38 +4288,40 @@ mod split_lookup {
     }
 
     /// The stubs, the empty tenant's warm cache of three series, the
-    /// planner count reset and `a`'s request count, before any engine is
+    /// planner count reset and `server`'s request count, before any engine is
     /// built.
     async fn setup() -> (StubServer, StubServer, Tenant, Arc<LabelCache>, usize) {
-        let a = StubServer::start(Mode::Code(60));
-        let b = StubServer::start(Mode::Code(60));
-        let t = tenant(None);
-        let c = cache(&b, Some(3), &t).await;
+        let server = StubServer::start(Mode::Code(60));
+        let cache_server = StubServer::start(Mode::Code(60));
+        let tenant = tenant(None);
+        let c = cache(&cache_server, Some(3), &tenant).await;
         super::super::compiled::plan_probe::CALLS.with(|c| c.set(0));
-        let before = a.requests().len();
-        (a, b, t, c, before)
+        let before = server.requests().len();
+        (server, cache_server, tenant, c, before)
     }
 
     /// **U2-1 (a)**: an instant query read from storage plans once.
     #[tokio::test]
     async fn u2_1a_a_storage_evaluation_plans_once() {
-        let (a, _b, t, c, before) = setup().await;
-        let e = engine_over(&a, c, metrics_config()).await;
-        run(&e, &t, r#"m{job="x"}"#, &instant(T)).await;
+        let (server, _b, tenant, label_cache, before) = setup().await;
+        let e = engine_over(&server, label_cache, metrics_config()).await;
+        run(&e, &tenant, r#"m{job="x"}"#, &instant(NOW_MS)).await;
         assert_eq!(calls(), 1, "planner calls");
-        assert!(!since(&a, before).is_empty(), "the storage path ran");
+        assert!(!since(&server, before).is_empty(), "the storage path ran");
     }
 
     /// **U2-1 (b)**: an explain-only query with the memory route's
     /// verdict plans once.
     #[tokio::test]
     async fn u2_1b_an_explain_only_query_with_a_verdict_plans_once() {
-        let (a, _b, t, c, _) = setup().await;
-        let route = memory_route(T - HOUR);
-        let e = engine_over(&a, c, metrics_config()).await.explain_only();
+        let (server, _b, tenant, label_cache, _) = setup().await;
+        let route = memory_route(NOW_MS - HOUR);
+        let engine = engine_over(&server, label_cache, metrics_config())
+            .await
+            .explain_only();
         let expr = pulsus_promql::parse(r#"m{job="x"}"#).expect("parses");
-        let answer = e
-            .query_explain_only(&t, &expr, &instant(T), Some(&route), false)
+        let answer = engine
+            .query_explain_only(&tenant, &expr, &instant(NOW_MS), Some(&route), false)
             .await
             .expect("lists");
         assert_eq!(calls(), 1, "planner calls");
@@ -4086,32 +4333,34 @@ mod split_lookup {
     /// `resolution` whatever the clock.
     #[tokio::test]
     async fn u2_1c_a_query_declined_before_the_slot_plans_once() {
-        let (a, _b, t, c, before) = setup().await;
-        let route = memory_route(T - HOUR);
-        let e = engine_over(&a, c, metrics_config())
+        let (server, _b, tenant, label_cache, before) = setup().await;
+        let route = memory_route(NOW_MS - HOUR);
+        let engine = engine_over(&server, label_cache, metrics_config())
             .await
             .with_recent(Arc::clone(&route));
-        run(&e, &t, r#"{job="x"}"#, &instant(T)).await;
+        run(&engine, &tenant, r#"{job="x"}"#, &instant(NOW_MS)).await;
         assert_eq!(calls(), 1, "planner calls");
         assert_eq!(route.outcome_total(Outcome::Resolution), 1);
-        assert!(!since(&a, before).is_empty(), "the storage path ran");
+        assert!(!since(&server, before).is_empty(), "the storage path ran");
     }
 
     /// **U2-1 (d)**: a plan error with the memory route on is counted once
     /// under the range kind, and planned once.
     #[tokio::test]
     async fn u2_1d_a_plan_error_is_counted_once() {
-        let (a, _b, t, c, _) = setup().await;
-        let route = memory_route(T - HOUR);
-        let e = engine_over(&a, c, metrics_config())
+        let (server, _b, tenant, label_cache, _) = setup().await;
+        let route = memory_route(NOW_MS - HOUR);
+        let engine = engine_over(&server, label_cache, metrics_config())
             .await
             .with_recent(Arc::clone(&route));
         let expr = pulsus_promql::parse(r#""s""#).expect("parses");
-        let got = e.query(&t, &expr, &range(T - HOUR, T)).await;
+        let got = engine
+            .query(&tenant, &expr, &range(NOW_MS - HOUR, NOW_MS))
+            .await;
         assert!(got.is_err(), "{got:?}");
         assert_eq!(route.range_outcome_total(Outcome::Error), 1);
         assert_eq!(route.outcome_total(Outcome::Error), 0);
-        assert_eq!(e.recent_outcome(), Some(Outcome::Error));
+        assert_eq!(engine.recent_outcome(), Some(Outcome::Error));
         assert_eq!(calls(), 1, "planner calls");
     }
 
@@ -4120,19 +4369,19 @@ mod split_lookup {
     /// the whole request's facts give the planning error as the base did.
     #[tokio::test]
     async fn v2_6_a_plan_error_is_kept_with_the_whole_request() {
-        let (a, _b, t, c, _) = setup().await;
-        let route = memory_route(T - HOUR);
-        let e = engine_over(&a, c, metrics_config())
+        let (server, _b, tenant, label_cache, _) = setup().await;
+        let route = memory_route(NOW_MS - HOUR);
+        let engine = engine_over(&server, label_cache, metrics_config())
             .await
             .with_recent(Arc::clone(&route));
         let expr = pulsus_promql::parse(r#""s""#).expect("parses");
-        let p = range(T - HOUR, T);
-        let whole = e.compile_whole(&expr, &p);
-        let got = e.query_whole(&t, &expr, &whole, &p).await;
+        let params = range(NOW_MS - HOUR, NOW_MS);
+        let whole = engine.compile_whole(&expr, &params);
+        let got = engine.query_whole(&tenant, &expr, &whole, &params).await;
         assert!(got.is_err(), "{got:?}");
         assert_eq!(route.range_outcome_total(Outcome::Error), 1);
         assert_eq!(calls(), 1, "planner calls");
-        let facts = e.compile_whole(&expr, &p).facts();
+        let facts = engine.compile_whole(&expr, &params).facts();
         assert_eq!(
             facts.map_err(|e| e.to_string()),
             Err(V2_6_ERROR.to_string())
@@ -4148,17 +4397,17 @@ mod split_lookup {
     /// request), then read from storage, plans once.
     #[tokio::test]
     async fn u2_1e_a_query_declined_after_the_slot_plans_once() {
-        let (a, _b, t, c, before) = setup().await;
-        let n = now();
-        let route = memory_route(n - HOUR);
-        let e = engine_over(&a, c, metrics_config())
+        let (server, _b, tenant, label_cache, before) = setup().await;
+        let now = now();
+        let route = memory_route(now - HOUR);
+        let engine = engine_over(&server, label_cache, metrics_config())
             .await
             .with_recent(Arc::clone(&route));
-        run(&e, &t, r#"m{job="x"}"#, &instant(n)).await;
+        run(&engine, &tenant, r#"m{job="x"}"#, &instant(now)).await;
         assert_eq!(route.resolutions(), 1, "the memory route resolved");
         assert_eq!(route.outcome_total(Outcome::Resolution), 1);
         assert_eq!(calls(), 1, "planner calls");
-        assert!(!since(&a, before).is_empty(), "the storage path ran");
+        assert!(!since(&server, before).is_empty(), "the storage path ran");
     }
 
     /// **U2-8 (code review r1, finding 5)**: an evaluation tries the memory
@@ -4167,49 +4416,49 @@ mod split_lookup {
     /// the decline on that route.
     #[tokio::test]
     async fn u2_8_the_compiled_route_dispatches_the_memory_verdict() {
-        let (a, _b, t, c, before) = setup().await;
-        let route = memory_route(T - HOUR);
-        let e = engine_over(&a, c, metrics_config()).await;
+        let (server, _b, tenant, label_cache, before) = setup().await;
+        let route = memory_route(NOW_MS - HOUR);
+        let engine = engine_over(&server, label_cache, metrics_config()).await;
         let expr = pulsus_promql::parse(r#"{job="x"}"#).expect("parses");
-        let p = instant(T);
-        let whole = e.compile_whole(&expr, &p);
-        let front = e.compile_front(
-            &t,
+        let params = instant(NOW_MS);
+        let whole = engine.compile_whole(&expr, &params);
+        let front = engine.compile_front(
+            &tenant,
             &expr,
             &whole,
-            &p,
+            &params,
             super::super::compiled::MemoryMode::Serve(&route),
         );
-        let _ = e.query_inner_facts(front, None, None).await;
+        let _ = engine.query_inner_facts(front, None, None).await;
         assert_eq!(route.outcome_total(Outcome::Resolution), 1);
-        assert_eq!(e.recent_outcome(), Some(Outcome::Resolution));
-        assert!(!since(&a, before).is_empty(), "the storage path ran");
+        assert_eq!(engine.recent_outcome(), Some(Outcome::Resolution));
+        assert!(!since(&server, before).is_empty(), "the storage path ran");
     }
 
     /// **U2-2**: #987's retry reads the compile's clock: a window ending
     /// after it is listed by the cache, one ending at it sends statement 1.
     #[tokio::test(flavor = "multi_thread")]
     async fn u2_2_the_retry_reads_the_compiled_clock() {
-        let p = future(T);
-        for (n, after) in [(T, true), (p.end_ms, false)] {
-            let a = StubServer::start(Mode::Code(60));
-            let b = StubServer::start(Mode::Code(60));
-            let t = tenant(None);
-            let e = engine_over(
-                &a,
-                cache_at(&b, held(3), &t, T, cache_config()).await,
+        let params = future(NOW_MS);
+        for (now, after) in [(NOW_MS, true), (params.end_ms, false)] {
+            let server = StubServer::start(Mode::Code(60));
+            let cache_server = StubServer::start(Mode::Code(60));
+            let tenant = tenant(None);
+            let engine = engine_over(
+                &server,
+                cache_at(&cache_server, held(3), &tenant, NOW_MS, cache_config()).await,
                 metrics_config(),
             )
             .await
             .explain_only()
-            .with_now_ms(n);
+            .with_now_ms(now);
             let expr = pulsus_promql::parse(r#"m{job="x"}"#).expect("parses");
-            let answer = e
-                .query_explain_only(&t, &expr, &p, None, false)
+            let answer = engine
+                .query_explain_only(&tenant, &expr, &params, None, false)
                 .await
                 .expect("lists");
             let sent: Vec<String> = answer.statements.into_iter().map(|s| s.sql).collect();
-            assert_eq!(sent.len(), 1, "now {n}: {sent:#?}");
+            assert_eq!(sent.len(), 1, "now {now}: {sent:#?}");
             // The stage's text, where the base writes it: its `sql` field.
             let notes: Vec<String> = answer
                 .explain
@@ -4224,14 +4473,14 @@ mod split_lookup {
             if after {
                 assert!(
                     (0..3).all(|k| sent[0].contains(&held_lit(k))),
-                    "now {n}: {}",
+                    "now {now}: {}",
                     sent[0]
                 );
                 assert!(!sent[0].contains("metric_series"), "{}", sent[0]);
-                assert!(noted, "now {n}: {notes:#?}");
+                assert!(noted, "now {now}: {notes:#?}");
             } else {
-                assert!(is_lookup(&sent[0]), "now {n}: {}", sent[0]);
-                assert!(!noted, "now {n}: {notes:#?}");
+                assert!(is_lookup(&sent[0]), "now {now}: {}", sent[0]);
+                assert!(!noted, "now {now}: {notes:#?}");
             }
         }
     }
@@ -4244,12 +4493,12 @@ mod split_lookup {
         stub: Mode,
         residents: Vec<Vec<(&'static str, String)>>,
         push: bool,
-        q: &'static str,
+        query: &'static str,
     }
 
-    /// `[T − 6 h, T]` at 60 s: 361 steps, inside the cache's 24 h.
+    /// `[NOW_MS − 6 h, NOW_MS]` at 60 s: 361 steps, inside the cache's 24 h.
     fn whole_grid() -> MetricQueryParams {
-        range(T - 6 * HOUR, T)
+        range(NOW_MS - 6 * HOUR, NOW_MS)
     }
 
     /// A pushed range statement's header, `RangeAggRow`'s columns.
@@ -4264,10 +4513,10 @@ mod split_lookup {
     /// `RangeAggRow`s: one per `(key value, gi, agg)` under label `key`.
     fn range_agg_rows(key: &str, rows: impl Iterator<Item = (String, u32, f64)>) -> Reply {
         let mut out = Vec::new();
-        for (v, gi, agg) in rows {
+        for (key_value, gi, agg) in rows {
             leb(&mut out, 1);
             string(&mut out, key);
-            string(&mut out, &v);
+            string(&mut out, &key_value);
             out.extend_from_slice(&gi.to_le_bytes());
             out.push(0);
             out.extend_from_slice(&agg.to_le_bytes());
@@ -4281,15 +4530,15 @@ mod split_lookup {
         if org.is_some() { 2.0 } else { 1.0 }
     }
 
-    /// Pod `k`'s first sample: pods start 10.8 s apart over the 6 h.
-    fn pod_start(k: usize) -> i64 {
-        T - 6 * HOUR + k as i64 * 10_800
+    /// Pod `pod`'s first sample: pods start 10.8 s apart over the 6 h.
+    fn pod_start(pod: usize) -> i64 {
+        NOW_MS - 6 * HOUR + pod as i64 * 10_800
     }
 
-    /// Pod `k`'s grid indexes with a rate: from its second sample to five
+    /// Pod `pod`'s grid indexes with a rate: from its second sample to five
     /// minutes after its fortieth, within the grid.
-    fn pod_steps(k: usize) -> std::ops::RangeInclusive<u32> {
-        let off = pod_start(k) - (T - 6 * HOUR);
+    fn pod_steps(pod: usize) -> std::ops::RangeInclusive<u32> {
+        let off = pod_start(pod) - (NOW_MS - 6 * HOUR);
         let lo = (off + 15_000 + 59_999) / 60_000;
         let hi = ((off + 39 * 15_000 + 300_000 - 1) / 60_000).min(360);
         lo as u32..=hi as u32
@@ -4298,9 +4547,9 @@ mod split_lookup {
     /// A: `sum by (job) (rate(m[5m]))`, shape A pushed: 2,000 series in 200
     /// jobs; the statement answers 200 groups at each of the 361 steps.
     fn whole_a(org: Option<&str>) -> WholeCase {
-        let s = scale(org);
+        let scale = scale(org);
         let rows = (0..200u32).flat_map(move |g| {
-            (0..361u32).map(move |gi| (format!("j{g}"), gi, f64::from(gi * 7 + g) / 8.0 * s))
+            (0..361u32).map(move |gi| (format!("j{g}"), gi, f64::from(gi * 7 + g) / 8.0 * scale))
         });
         WholeCase {
             stub: Mode::Route {
@@ -4312,16 +4561,22 @@ mod split_lookup {
                 .map(|k| vec![("job", format!("j{}", k % 200)), ("i", k.to_string())])
                 .collect(),
             push: true,
-            q: "sum by (job) (rate(m[5m]))",
+            query: "sum by (job) (rate(m[5m]))",
         }
     }
 
     /// AS: `sum by (pod) (rate(m[5m]))`, shape A pushed: 2,000 pods of ten
     /// minutes each; one group a pod, answered at its own steps only.
     fn whole_as(org: Option<&str>) -> WholeCase {
-        let s = scale(org);
-        let rows = (0..2_000usize).flat_map(move |k| {
-            pod_steps(k).map(move |gi| (format!("p{k}"), gi, (k as f64 + f64::from(gi)) / 4.0 * s))
+        let scale = scale(org);
+        let rows = (0..2_000usize).flat_map(move |pod| {
+            pod_steps(pod).map(move |gi| {
+                (
+                    format!("p{pod}"),
+                    gi,
+                    (pod as f64 + f64::from(gi)) / 4.0 * scale,
+                )
+            })
         });
         WholeCase {
             stub: Mode::Route {
@@ -4331,7 +4586,7 @@ mod split_lookup {
             },
             residents: (0..2_000).map(|k| vec![("pod", format!("p{k}"))]).collect(),
             push: true,
-            q: "sum by (pod) (rate(m[5m]))",
+            query: "sum by (pod) (rate(m[5m]))",
         }
     }
 
@@ -4347,15 +4602,15 @@ mod split_lookup {
     /// 15 s over the grid and its lookback, read as samples and evaluated
     /// in process.
     fn whole_sf(org: Option<&str>) -> WholeCase {
-        let s = scale(org);
-        let from = T - 6 * HOUR - 300_000;
-        let n = (6 * HOUR + 300_000) / 15_000;
-        let rows = (0..300usize).flat_map(move |k| {
-            (0..n).map(move |j| {
+        let scale = scale(org);
+        let from = NOW_MS - 6 * HOUR - 300_000;
+        let samples = (6 * HOUR + 300_000) / 15_000;
+        let rows = (0..300usize).flat_map(move |series| {
+            (0..samples).map(move |j| {
                 (
-                    k,
+                    series,
                     from + 15_000 + j * 15_000,
-                    (j * (1 + k as i64 % 7)) as f64 * s,
+                    (j * (1 + series as i64 % 7)) as f64 * scale,
                 )
             })
         });
@@ -4369,16 +4624,22 @@ mod split_lookup {
                 .map(|k| vec![("instance", format!("n{k}"))])
                 .collect(),
             push: false,
-            q: "sum by (instance) (rate(m[5m]))",
+            query: "sum by (instance) (rate(m[5m]))",
         }
     }
 
     /// SFS: `sum by (pod) (rate(m[5m]))`, push off: 2,000 pods of 40
     /// samples each.
     fn whole_sfs(org: Option<&str>) -> WholeCase {
-        let s = scale(org);
-        let rows = (0..2_000usize).flat_map(move |k| {
-            (0..40i64).map(move |j| (k, pod_start(k) + j * 15_000, (j * 3 + k as i64) as f64 * s))
+        let scale = scale(org);
+        let rows = (0..2_000usize).flat_map(move |pod| {
+            (0..40i64).map(move |j| {
+                (
+                    pod,
+                    pod_start(pod) + j * 15_000,
+                    (j * 3 + pod as i64) as f64 * scale,
+                )
+            })
         });
         WholeCase {
             stub: Mode::Route {
@@ -4388,7 +4649,7 @@ mod split_lookup {
             },
             residents: (0..2_000).map(|k| vec![("pod", format!("p{k}"))]).collect(),
             push: false,
-            q: "sum by (pod) (rate(m[5m]))",
+            query: "sum by (pod) (rate(m[5m]))",
         }
     }
 
@@ -4398,7 +4659,7 @@ mod split_lookup {
     fn whole_sb(org: Option<&str>) -> WholeCase {
         WholeCase {
             push: false,
-            q: "max by (pod) (m)",
+            query: "max by (pod) (m)",
             ..whole_sfs(org)
         }
     }
@@ -4407,36 +4668,36 @@ mod split_lookup {
     /// every label, every point's step and value bits, in order, and the
     /// annotations' text.
     fn whole_answer(
-        q: &str,
+        query: &str,
         got: Result<(crate::QueryResult, pulsus_promql::Annotations), crate::ReadError>,
     ) -> String {
         let (series, annotations) = match got {
             Ok((crate::QueryResult::Matrix(v), a)) if !v.is_empty() => (v, a),
-            other => panic!("{q}: want a matrix with series, got {other:?}"),
+            other => panic!("{query}: want a matrix with series, got {other:?}"),
         };
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         let mut eat = |b: &[u8]| {
             for x in b {
-                h = (h ^ u64::from(*x)).wrapping_mul(0x0100_0000_01b3);
+                hash = (hash ^ u64::from(*x)).wrapping_mul(0x0100_0000_01b3);
             }
         };
         let mut points = 0;
-        for s in &series {
-            for (k, v) in &s.labels {
-                eat(k.as_bytes());
+        for one_series in &series {
+            for (key, text) in &one_series.labels {
+                eat(key.as_bytes());
                 eat(&[0]);
-                eat(v.as_bytes());
+                eat(text.as_bytes());
                 eat(&[0]);
             }
-            for (t, v) in &s.points {
+            for (t, v) in &one_series.points {
                 eat(&t.to_le_bytes());
                 eat(&v.to_bits().to_le_bytes());
             }
             eat(&[1]);
-            points += s.points.len();
+            points += one_series.points.len();
         }
         eat(format!("{annotations:?}").as_bytes());
-        format!("series={} points={points} digest={h:016x}", series.len())
+        format!("series={} points={points} digest={hash:016x}", series.len())
     }
 
     /// What one T-P4a-15 case did in one tenant: every metered run's
@@ -4451,9 +4712,9 @@ mod split_lookup {
     /// the answer returned, on every thread of the request: the test's
     /// thread and its runtime's blocking thread join one meter, the
     /// stub's replies are paced, and the client holds one connection.
-    /// Three unmetered runs, then `n` metered runs, every one answering
+    /// Three unmetered runs, then `series` metered runs, every one answering
     /// the same.
-    fn whole(case: WholeCase, org: Option<&'static str>, n: usize) -> Whole {
+    fn whole(case: WholeCase, org: Option<&'static str>, series: usize) -> Whole {
         use super::super::pass_failure_tests::cache_config;
         use super::super::promql_recent::tests::alloc_meter::Shared;
         use super::super::stub_server::Pace;
@@ -4474,19 +4735,20 @@ mod split_lookup {
             .build()
             .expect("a runtime");
         rt.block_on(async move {
-            let a = StubServer::start_paced(case.stub, pace);
-            let b = StubServer::start(Mode::Code(60));
-            let t = tenant(org);
+            let server = StubServer::start_paced(case.stub, pace);
+            let cache_server = StubServer::start(Mode::Code(60));
+            let tenant = tenant(org);
             let mut config = cache_config();
             config.cache_max_series = 50_000;
-            let c = cache_at(&b, Some(case.residents), &t, T, config).await;
+            let label_cache =
+                cache_at(&cache_server, Some(case.residents), &tenant, NOW_MS, config).await;
             let cfg = metrics_config();
             let live = Arc::new(AtomicI64::new(0));
             let seen = Arc::clone(&live);
             let client = pulsus_clickhouse::ChClient::new(pulsus_clickhouse::ChConnConfig {
                 endpoints: vec![pulsus_clickhouse::ChEndpoint {
                     host: "127.0.0.1".to_string(),
-                    http_port: a.addr.port(),
+                    http_port: server.addr.port(),
                     zone: None,
                 }],
                 database: "default".to_string(),
@@ -4496,7 +4758,7 @@ mod split_lookup {
             })
             .await
             .expect("connect to the stub");
-            let e = MetricsEngine::new(client, c, cfg)
+            let engine = MetricsEngine::new(client, label_cache, cfg)
                 .with_after_resolution(Arc::new(move || {
                     meter.phase(1);
                     Box::pin(async {})
@@ -4505,12 +4767,19 @@ mod split_lookup {
                 .with_after_loop(Arc::new(move || {
                     seen.store(meter.live(), Ordering::Relaxed)
                 }));
-            let e = if case.push { e } else { e.without_push() };
-            let expr = pulsus_promql::parse(case.q).expect("parses");
-            let p = whole_grid();
-            let answer = whole_answer(case.q, e.query(&t, &expr, &p).await);
+            let engine = if case.push {
+                engine
+            } else {
+                engine.without_push()
+            };
+            let expr = pulsus_promql::parse(case.query).expect("parses");
+            let params = whole_grid();
+            let answer = whole_answer(case.query, engine.query(&tenant, &expr, &params).await);
             for _ in 1..3 {
-                assert_eq!(whole_answer(case.q, e.query(&t, &expr, &p).await), answer);
+                assert_eq!(
+                    whole_answer(case.query, engine.query(&tenant, &expr, &params).await),
+                    answer
+                );
             }
             // Each client's pool sweep task (pulsus-clickhouse tls.rs
             // `SweepTimer`: the engine's and the label cache's) allocates
@@ -4523,24 +4792,24 @@ mod split_lookup {
                 meter.background(),
                 2,
                 "{}: the two pools' sweep tasks",
-                case.q
+                case.query
             );
             let mut runs = Vec::new();
             let mut sent = Vec::new();
-            for _ in 0..n {
-                let from = a.answered();
+            for _ in 0..series {
+                let from = server.answered();
                 live.store(i64::MIN, Ordering::Relaxed);
                 meter.watch();
-                let got = e.query(&t, &expr, &p).await;
+                let got = engine.query(&tenant, &expr, &params).await;
                 let count = meter.count();
                 let bytes = meter.bytes();
                 let phases = meter.phase_peaks();
                 let peak = meter.stop();
                 assert_eq!(
-                    whole_answer(case.q, got),
+                    whole_answer(case.query, got),
                     answer,
                     "{}: the same answer",
-                    case.q
+                    case.query
                 );
                 runs.push((
                     Phased {
@@ -4551,7 +4820,7 @@ mod split_lookup {
                     },
                     bytes,
                 ));
-                sent = since(&a, from);
+                sent = since(&server, from);
             }
             Whole { runs, sent, answer }
         })
@@ -4570,30 +4839,36 @@ mod split_lookup {
     /// case's form, in the tenant.
     fn whole_check(name: &str, make: fn(Option<&str>) -> WholeCase, want: [WholeWant; 2]) {
         let mut failures = Vec::new();
-        for w in want {
-            let case = make(w.org);
-            let form = if case.push && !case.q.starts_with("max") {
+        for expected in want {
+            let case = make(expected.org);
+            let form = if case.push && !case.query.starts_with("max") {
                 "SELECT gid, gi, agg"
             } else {
                 "FROM metric_samples"
             };
-            let mut got = whole(case, w.org, 3);
-            let tn = w.org.unwrap_or("");
+            let mut got = whole(case, expected.org, 3);
+            let tn = expected.org.unwrap_or("");
             eprintln!("T-P4a-15 {name} '{tn}' {:?} {}", got.runs, got.answer);
             // A run off the row (the reply read in other pieces; seen in 3
             // of some 840 runs, on no fixed case) takes the three metered
             // runs once more; a change of the counted code moves every run.
-            if got.runs.iter().any(|r| *r != w.run) {
-                got = whole(make(w.org), w.org, 3);
+            if got.runs.iter().any(|r| *r != expected.run) {
+                got = whole(make(expected.org), expected.org, 3);
                 eprintln!("T-P4a-15 {name} '{tn}' again {:?} {}", got.runs, got.answer);
             }
             for (i, run) in got.runs.iter().enumerate() {
-                if *run != w.run {
-                    failures.push(format!("{name} '{tn}' run {i}: {run:?}, main {:?}", w.run));
+                if *run != expected.run {
+                    failures.push(format!(
+                        "{name} '{tn}' run {i}: {run:?}, main {:?}",
+                        expected.run
+                    ));
                 }
             }
-            if got.answer != w.answer {
-                failures.push(format!("{name} '{tn}': {}, main {}", got.answer, w.answer));
+            if got.answer != expected.answer {
+                failures.push(format!(
+                    "{name} '{tn}': {}, main {}",
+                    got.answer, expected.answer
+                ));
             }
             let tenant = format!("org_id = '{tn}'");
             if got.sent.len() != 1
@@ -4641,19 +4916,19 @@ mod split_lookup {
     const WHOLE_SB: [WholeWant; 2] = [
         want(
             None,
-            47_541,
-            48_529_913,
-            13_831_308,
-            [216_630, 208_746, 13_831_308],
+            47_487,
+            48_527_511,
+            13_828_706,
+            [216_630, 208_746, 13_828_706],
             358_712,
             "series=2000 points=28963 digest=0df9e3d13dfe2b84",
         ),
         want(
             Some("t2"),
-            47_541,
-            48_529_927,
-            13_831_308,
-            [216_630, 208_746, 13_831_308],
+            47_487,
+            48_527_525,
+            13_828_706,
+            [216_630, 208_746, 13_828_706],
             358_716,
             "series=2000 points=28963 digest=0f21e3071f7d40c4",
         ),
@@ -4704,11 +4979,14 @@ mod split_lookup {
     /// −32, in both tenants.
     /// Issue #989 step 9b-6: a staged push's statement holds its set, 8 bytes
     /// smaller: A and AS bytes −32, live after the loop −32, in both tenants.
+    /// Issue #989 step 9c: a statement's settings are built once, not copied
+    /// to be sent: A and AS count −57, bytes −2,500; SF, SFS and SB count
+    /// −54, bytes −2,402; SF's and SB's peak −2,602.
     const WHOLE_A: [WholeWant; 2] = [
         want(
             None,
-            242_885,
-            30_739_938,
+            242_828,
+            30_737_438,
             7_182_122,
             [321_062, 313_178, 7_182_122],
             376_360,
@@ -4716,8 +4994,8 @@ mod split_lookup {
         ),
         want(
             Some("t2"),
-            242_885,
-            30_739_970,
+            242_828,
+            30_737_470,
             7_182_122,
             [321_062, 313_178, 7_182_122],
             376_364,
@@ -4727,8 +5005,8 @@ mod split_lookup {
     const WHOLE_AS: [WholeWant; 2] = [
         want(
             None,
-            118_719,
-            13_969_764,
+            118_662,
+            13_967_264,
             3_557_146,
             [218_162, 210_278, 3_557_146],
             275_450,
@@ -4736,8 +5014,8 @@ mod split_lookup {
         ),
         want(
             Some("t2"),
-            118_719,
-            13_969_796,
+            118_662,
+            13_967_296,
             3_557_146,
             [218_162, 210_278, 3_557_146],
             275_454,
@@ -4747,19 +5025,19 @@ mod split_lookup {
     const WHOLE_SF: [WholeWant; 2] = [
         want(
             None,
-            11_940,
-            214_381_614,
-            61_640_526,
-            [35_240, 34_156, 61_640_526],
+            11_886,
+            214_379_212,
+            61_637_924,
+            [35_240, 34_156, 61_637_924],
             52_706,
             "series=300 points=108300 digest=51ff48849a7e36c0",
         ),
         want(
             Some("t2"),
-            11_940,
-            214_381_628,
-            61_640_526,
-            [35_240, 34_156, 61_640_526],
+            11_886,
+            214_379_226,
+            61_637_924,
+            [35_240, 34_156, 61_637_924],
             52_710,
             "series=300 points=108300 digest=6729fcd5ea42fc60",
         ),
@@ -4767,8 +5045,8 @@ mod split_lookup {
     const WHOLE_SFS: [WholeWant; 2] = [
         want(
             None,
-            49_255,
-            67_474_045,
+            49_201,
+            67_471_643,
             23_585_408,
             [216_630, 208_746, 23_585_408],
             358_712,
@@ -4776,8 +5054,8 @@ mod split_lookup {
         ),
         want(
             Some("t2"),
-            49_255,
-            67_474_059,
+            49_201,
+            67_471_657,
             23_585_408,
             [216_630, 208_746, 23_585_408],
             358_716,
@@ -4796,21 +5074,25 @@ mod split_lookup {
         from: &str,
         to: &str,
     ) -> (Result<(), crate::ReadError>, Vec<String>) {
-        let a = StubServer::start(case.stub);
-        let before = a.answered();
-        let b = StubServer::start(Mode::Code(60));
-        let c = cache_labelled(&b, &case.residents, case.cap, case.labels).await;
-        let mut e = engine_over(&a, c, metrics_config()).await;
+        let server = StubServer::start(case.stub);
+        let before = server.answered();
+        let cache_server = StubServer::start(Mode::Code(60));
+        let label_cache =
+            cache_labelled(&cache_server, &case.residents, case.cap, case.labels).await;
+        let mut engine = engine_over(&server, label_cache, metrics_config()).await;
         if let Some(levels) = case.levels {
             let slot = LevelSlot::new();
             slot.set(levels);
-            e = e.with_rollup_levels(Arc::new(slot));
+            engine = engine.with_rollup_levels(Arc::new(slot));
         }
-        let expr = pulsus_promql::parse(case.q).expect("parses");
+        let expr = pulsus_promql::parse(case.query).expect("parses");
         super::super::render::alteration::set(needles, from, to);
-        let got = e.query(&tenant(None), &expr, &case.p).await.map(|_| ());
+        let got = engine
+            .query(&tenant(None), &expr, &case.params)
+            .await
+            .map(|_| ());
         super::super::render::alteration::clear();
-        (got, since(&a, before))
+        (got, since(&server, before))
     }
 
     fn tenancy_breach(got: &Result<(), crate::ReadError>) -> bool {
@@ -4824,9 +5106,9 @@ mod split_lookup {
         )
     }
 
-    /// A series' literal, as the cache lists resident `k`.
-    fn resident_lit(k: usize) -> String {
-        format!("'{}'", FP + 60_000 + k as u128)
+    /// A series' literal, as the cache lists resident `resident`.
+    fn resident_lit(resident: usize) -> String {
+        format!("'{}'", FP + 60_000 + resident as u128)
     }
 
     /// The shape A sentinel row that counts one histogram sample (F6).
@@ -4855,10 +5137,10 @@ mod split_lookup {
     #[tokio::test]
     async fn t64_3_a_read_phase_breach_sends_nothing() {
         let mut failures = Vec::new();
-        let n = resident_lit(1);
+        let id = resident_lit(1);
         let (got, sent) = altered_run(
             hit_case(),
-            &[&n, "fingerprint IN ("],
+            &[&id, "fingerprint IN ("],
             "org_id = ''",
             "org_id = 't9'",
         )
@@ -4866,21 +5148,26 @@ mod split_lookup {
         if !tenancy_breach(&got) || !sent.is_empty() {
             failures.push(format!("(a): {got:?}, {} sent", sent.len()));
         }
-        let (_, b) = push_cases()
+        let (_, shape_b) = push_cases()
             .into_iter()
             .find(|(k, _)| *k == "b")
             .expect("T4-3 (b)");
-        let b = MeterCase {
+        let histogram_case = MeterCase {
             stub: Mode::Script(vec![
                 one_histogram_sample(),
                 Reply::Empty(paired_header()),
                 Reply::Empty(paired_header()),
             ]),
-            ..b
+            ..shape_b
         };
-        let n = resident_lit(200);
-        let (got, sent) =
-            altered_run(b, &[&n, "fingerprint IN ("], "org_id = ''", "org_id = 't9'").await;
+        let id = resident_lit(200);
+        let (got, sent) = altered_run(
+            histogram_case,
+            &[&id, "fingerprint IN ("],
+            "org_id = ''",
+            "org_id = 't9'",
+        )
+        .await;
         if !tenancy_breach(&got) || sent.len() != 1 || !sent[0].contains("SELECT gid, gi, agg") {
             failures.push(format!("(b): {got:?}, {} sent", sent.len()));
         }
@@ -4893,12 +5180,17 @@ mod split_lookup {
     /// statements).
     #[tokio::test]
     async fn t9a_4_a_pushed_statement_breach_sends_nothing() {
-        let (_, b) = push_cases()
+        let (_, shape_b) = push_cases()
             .into_iter()
             .find(|(k, _)| *k == "b")
             .expect("T4-3 (b)");
-        let (got, sent) =
-            altered_run(b, &["SELECT gid, gi, agg"], "org_id = ''", "org_id = 't9'").await;
+        let (got, sent) = altered_run(
+            shape_b,
+            &["SELECT gid, gi, agg"],
+            "org_id = ''",
+            "org_id = 't9'",
+        )
+        .await;
         assert!(
             tenancy_breach(&got) && sent.is_empty(),
             "T9a-4: {got:?}, {} sent",
@@ -4911,7 +5203,7 @@ mod split_lookup {
     /// written then: byte for byte the read `rate(m[5m])` sends.
     #[tokio::test]
     async fn u7_8_a_raw_fallback_is_written_when_it_is_sent() {
-        let a = || {
+        let shape_a = || {
             push_cases()
                 .into_iter()
                 .find(|(k, _)| *k == "a")
@@ -4920,7 +5212,7 @@ mod split_lookup {
         };
         let pushed = MeterCase {
             stub: Mode::Script(vec![one_histogram_sample(), Reply::Empty(paired_header())]),
-            ..a()
+            ..shape_a()
         };
         let (got, sent) = altered_run(pushed, &[], "\u{1}", "\u{1}").await;
         assert!(got.is_ok(), "{got:?}");
@@ -4928,8 +5220,8 @@ mod split_lookup {
         assert!(sent[0].contains("AS range_ms"), "{}", sent[0]);
         let plain = MeterCase {
             stub: Mode::Script(vec![Reply::Empty(paired_header())]),
-            q: "rate(m[5m])",
-            ..a()
+            query: "rate(m[5m])",
+            ..shape_a()
         };
         let (got, want) = altered_run(plain, &[], "\u{1}", "\u{1}").await;
         assert!(got.is_ok(), "{got:?}");
@@ -4966,10 +5258,10 @@ mod split_lookup {
     #[tokio::test]
     async fn t64b_3_a_read_without_its_window_sends_nothing() {
         use super::super::render::check::{Breach, Rule};
-        let n = resident_lit(1);
+        let id = resident_lit(1);
         let (got, sent) = altered_run(
             hit_case(),
-            &[&n, "fingerprint IN ("],
+            &[&id, "fingerprint IN ("],
             "unix_milli > 1764995800000 AND ",
             "",
         )
@@ -4989,11 +5281,11 @@ mod split_lookup {
 
     /// One `hist_n` row (arm 4, `t` the count), as a routed statement
     /// answers it.
-    fn rr_hist_reply(n: i64) -> Reply {
+    fn rr_hist_reply(now: i64) -> Reply {
         let mut out = Vec::new();
         out.push(4u8);
         out.extend_from_slice(&0u128.to_le_bytes());
-        out.extend_from_slice(&n.to_le_bytes());
+        out.extend_from_slice(&now.to_le_bytes());
         out.extend_from_slice(&0i64.to_le_bytes());
         for v in [0f64; 4] {
             out.extend_from_slice(&v.to_le_bytes());
@@ -5039,8 +5331,8 @@ mod split_lookup {
                 shards: 1,
                 counter_buckets: 0,
             }),
-            q: RR_Q,
-            p: MetricQueryParams {
+            query: RR_Q,
+            params: MetricQueryParams {
                 start_ms: ROUTED_END - 4 * HOUR,
                 end_ms: ROUTED_END,
                 step_ms: 720_000,
@@ -5050,8 +5342,8 @@ mod split_lookup {
     }
 
     /// A raw re-read statement: its opening.
-    fn is_reread(s: &str) -> bool {
-        s.starts_with("SELECT arm")
+    fn is_reread(text: &str) -> bool {
+        text.starts_with("SELECT arm")
     }
 
     /// **T64-11**: `o`'s raw re-read given another tenant: refused before
@@ -5059,10 +5351,10 @@ mod split_lookup {
     /// either.
     #[tokio::test]
     async fn t64_11_a_raw_reread_breach_sends_no_reread() {
-        let o = resident_lit(200);
+        let id = resident_lit(200);
         let (got, sent) = altered_run(
             rr_case(),
-            &["FROM (\n  SELECT toUInt8(3)", &o],
+            &["FROM (\n  SELECT toUInt8(3)", &id],
             "org_id = ''",
             "org_id = 't9'",
         )
@@ -5095,44 +5387,49 @@ mod split_lookup {
         use super::super::promql_recent::tests::alloc_meter;
         use std::sync::atomic::Ordering;
         let case = rr_case();
-        let a = StubServer::start(case.stub);
-        let b = StubServer::start(Mode::Code(60));
-        let c = cache_labelled(&b, &case.residents, case.cap, case.labels).await;
+        let server = StubServer::start(case.stub);
+        let cache_server = StubServer::start(Mode::Code(60));
+        let label_cache =
+            cache_labelled(&cache_server, &case.residents, case.cap, case.labels).await;
         let slot = LevelSlot::new();
         slot.set(case.levels.expect("levels"));
-        let e = engine_over(&a, c, metrics_config())
+        let engine = engine_over(&server, label_cache, metrics_config())
             .await
             .with_rollup_levels(Arc::new(slot));
-        super::super::exec::BEFORE_AGAIN.with(|h| {
-            *h.borrow_mut() = Some(Arc::new(|| {
+        super::super::exec::BEFORE_AGAIN.with(|hook| {
+            *hook.borrow_mut() = Some(Arc::new(|| {
                 rr_fired().fetch_add(1, Ordering::SeqCst);
                 alloc_meter::watch();
             }))
         });
-        let t = tenant(None);
+        let tenant = tenant(None);
         let expr = pulsus_promql::parse(RR_Q).expect("parses");
         let mut failures = Vec::new();
         for explained in [false, true] {
             let run = || async {
                 if explained {
-                    e.query_explained(&t, &expr, &case.p)
+                    engine
+                        .query_explained(&tenant, &expr, &case.params)
                         .await
                         .map(|(r, _, _)| r)
                 } else {
-                    e.query(&t, &expr, &case.p).await.map(|(r, _)| r)
+                    engine
+                        .query(&tenant, &expr, &case.params)
+                        .await
+                        .map(|(r, _)| r)
                 }
             };
             run().await.expect("answers");
             let _ = alloc_meter::stop();
             let mut best: Option<(i64, u64)> = None;
             for _ in 0..3 {
-                let from = a.answered();
+                let from = server.answered();
                 let fired = rr_fired().load(Ordering::SeqCst);
                 let got = run().await;
                 let count = alloc_meter::count();
                 let peak = alloc_meter::stop();
                 got.expect("answers");
-                let rereads = since(&a, from).iter().filter(|s| is_reread(s)).count();
+                let rereads = since(&server, from).iter().filter(|s| is_reread(s)).count();
                 if rr_fired().load(Ordering::SeqCst) != fired + 1 || rereads != 2 {
                     failures.push(format!(
                         "explained {explained}: the hook fired {} times, {rereads} re-reads",
@@ -5157,48 +5454,48 @@ mod split_lookup {
 
     /// The label cache of T4-3's residents (`m` 0–199, `n` 200–399, each
     /// `job="x"`) for both tenants.
-    async fn p3cut_cache(b: &StubServer) -> Arc<LabelCache> {
+    async fn p3cut_cache(cache_server: &StubServer) -> Arc<LabelCache> {
         let residents: Vec<(&str, usize)> = (0..200)
             .map(|k| ("m", k))
             .chain((200..400).map(|k| ("n", k)))
             .collect();
-        let cache = cache_labelled(b, &residents, 1_000, &[("job", "x")]).await;
+        let cache = cache_labelled(cache_server, &residents, 1_000, &[("job", "x")]).await;
         *cache.tenant_cache(&tenant(Some("t2"))).write_index() =
             labelled_index(&residents, &[("job", "x")]);
         cache
     }
 
-    /// One explain-only run of `q` at the 720 s level over four hours, in
+    /// One explain-only run of `query` at the 720 s level over four hours, in
     /// `org`: the answer, and the pushed nodes it rendered.
     async fn p3cut_explain_only(
-        q: &str,
+        query: &str,
         org: Option<&'static str>,
     ) -> (super::super::exec::ExplainOnly, usize) {
-        let a = StubServer::start(Mode::Code(60));
-        let b = StubServer::start(Mode::Code(60));
+        let server = StubServer::start(Mode::Code(60));
+        let cache_server = StubServer::start(Mode::Code(60));
         let slot = LevelSlot::new();
         slot.set(routed_case().levels.expect("a level"));
-        let e = engine_over(&a, p3cut_cache(&b).await, metrics_config())
+        let engine = engine_over(&server, p3cut_cache(&cache_server).await, metrics_config())
             .await
             .with_rollup_levels(Arc::new(slot))
             .explain_only();
-        let p = MetricQueryParams {
+        let params = MetricQueryParams {
             start_ms: ROUTED_END - 4 * HOUR,
             end_ms: ROUTED_END,
             step_ms: 720_000,
             peer_view: None,
         };
-        let expr = pulsus_promql::parse(q).expect("parses");
+        let expr = pulsus_promql::parse(query).expect("parses");
         super::super::exec::NODE_RENDERS.with(|n| n.set(0));
-        let answer = e
-            .query_explain_only(&tenant(org), &expr, &p, None, false)
+        let answer = engine
+            .query_explain_only(&tenant(org), &expr, &params, None, false)
             .await
             .expect("lists");
         let rendered = super::super::exec::NODE_RENDERS.with(|n| n.get());
         assert_eq!(
-            a.answered() + b.answered(),
+            server.answered() + cache_server.answered(),
             0,
-            "{q}: explain-only sends nothing"
+            "{query}: explain-only sends nothing"
         );
         (answer, rendered)
     }
@@ -5208,8 +5505,8 @@ mod split_lookup {
     /// statement never rendered; its side takes its routed read.
     #[tokio::test(flavor = "current_thread")]
     async fn t_pcut_7_an_empty_level_node_is_declined_at_staging() {
-        let q = r#"sum(rate(m{job="missing"}[12m])) or vector(0)"#;
-        let (answer, rendered) = p3cut_explain_only(q, None).await;
+        let query = r#"sum(rate(m{job="missing"}[12m])) or vector(0)"#;
+        let (answer, rendered) = p3cut_explain_only(query, None).await;
         let stages: Vec<(&str, &str)> = answer
             .explain
             .stages
@@ -5231,7 +5528,7 @@ mod split_lookup {
     #[tokio::test(flavor = "multi_thread")]
     async fn t_pcut_10_explain_only_lists_an_empty_level_nodes_routed_reads() {
         let mut failures = Vec::new();
-        for (id, q, sides) in [
+        for (id, query, sides) in [
             (
                 "c12miss",
                 r#"sum(rate(m{job="missing"}[12m])) or vector(0)"#,
@@ -5245,7 +5542,7 @@ mod split_lookup {
         ] {
             for org in [None, Some("t2")] {
                 let head = format!("{id} {org:?}");
-                let (answer, _) = p3cut_explain_only(q, org).await;
+                let (answer, _) = p3cut_explain_only(query, org).await;
                 let names: Vec<&str> = answer.explain.stages.iter().map(|s| s.name).collect();
                 let declined = answer.explain.stages.iter().position(|s| {
                     s.name == "pushed_aggregate" && s.sql == "declined: NoSeriesListed"
@@ -5313,15 +5610,15 @@ mod split_lookup {
             }
         }
 
-        /// A shape A row: `gid` one pair, `gi` 0, `agg` `v`.
-        fn sentinel(key: &str, value: &str, v: f64) -> Vec<u8> {
+        /// A shape A row: `gid` one pair, `gi` 0, `agg` as given.
+        fn sentinel(key: &str, value: &str, agg: f64) -> Vec<u8> {
             let mut out = Vec::new();
             leb(&mut out, 1);
             string(&mut out, key);
             string(&mut out, value);
             out.extend_from_slice(&0u32.to_le_bytes());
             out.push(0);
-            out.extend_from_slice(&v.to_le_bytes());
+            out.extend_from_slice(&agg.to_le_bytes());
             out
         }
 
@@ -5333,72 +5630,77 @@ mod split_lookup {
             ]
         }
 
-        /// A level node's reply whose `hist_n` row counts `n`.
-        fn node_hist_n(n: f64) -> Reply {
-            Reply::Rows(range_header(), sentinel("", "hist_n", n))
+        /// A level node's reply whose `hist_n` row counts `count`.
+        fn node_hist_n(count: f64) -> Reply {
+            Reply::Rows(range_header(), sentinel("", "hist_n", count))
         }
 
-        /// A raw node's reply whose histogram sentinel counts `n` (F6).
-        fn node_histograms(n: f64) -> Reply {
-            Reply::Rows(range_header(), sentinel("", "", n))
+        /// A raw node's reply whose histogram sentinel counts `count` (F6).
+        fn node_histograms(count: f64) -> Reply {
+            Reply::Rows(range_header(), sentinel("", "", count))
         }
 
         /// `m` 0–199 and `h` 400, each `job="x"`, in both tenants, at the
         /// cache cap `cap`.
-        async fn cache(b: &StubServer, cap: u64, n: usize) -> Arc<LabelCache> {
-            let residents: Vec<(&str, usize)> = (0..n)
+        async fn cache(cache_server: &StubServer, cap: u64, series: usize) -> Arc<LabelCache> {
+            let residents: Vec<(&str, usize)> = (0..series)
                 .map(|k| ("m", k))
-                .chain((200..200 + n).map(|k| ("n", k)))
+                .chain((200..200 + series).map(|k| ("n", k)))
                 .chain([("h", 400)])
                 .collect();
-            let c = cache_labelled(b, &residents, cap, &[("job", "x")]).await;
+            let c = cache_labelled(cache_server, &residents, cap, &[("job", "x")]).await;
             *c.tenant_cache(&tenant(Some("t2"))).write_index() =
                 labelled_index(&residents, &[("job", "x")]);
             c
         }
 
-        /// `q` over [`grid`] in `org`, on an engine over `mode` with the
+        /// `query` over [`grid`] in `org`, on an engine over `mode` with the
         /// level when `routed`: its answer and every statement sent.
         async fn run(
             mode: Mode,
-            q: &str,
+            query: &str,
             org: Option<&'static str>,
             routed: bool,
             cap: u64,
         ) -> (Result<(), crate::ReadError>, Vec<String>) {
-            run_with(mode, q, org, routed, cap, 200, None).await
+            run_with(mode, query, org, routed, cap, 200, None).await
         }
 
-        /// [`run`] with `n` series of `m` and, when given, the statement
+        /// [`run`] with `series` series of `m` and, when given, the statement
         /// cap `text`.
         async fn run_with(
             mode: Mode,
-            q: &str,
+            query: &str,
             org: Option<&'static str>,
             routed: bool,
             cap: u64,
-            n: usize,
+            series: usize,
             text: Option<u64>,
         ) -> (Result<(), crate::ReadError>, Vec<String>) {
-            let a = StubServer::start(mode);
-            let b = StubServer::start(Mode::Code(60));
-            let mut e = engine_over(&a, cache(&b, cap, n).await, metrics_config()).await;
+            let server = StubServer::start(mode);
+            let cache_server = StubServer::start(Mode::Code(60));
+            let mut engine = engine_over(
+                &server,
+                cache(&cache_server, cap, series).await,
+                metrics_config(),
+            )
+            .await;
             if let Some(t) = text {
-                e = e.with_statement_cap(t);
+                engine = engine.with_statement_cap(t);
             }
             if routed {
                 let slot = LevelSlot::new();
                 slot.set(levels());
-                e = e.with_rollup_levels(Arc::new(slot));
+                engine = engine.with_rollup_levels(Arc::new(slot));
             }
-            let from = a.answered();
-            let expr = pulsus_promql::parse(q).expect("parses");
-            let got = e.query(&tenant(org), &expr, &grid()).await.map(|_| ());
-            (got, since(&a, from))
+            let from = server.answered();
+            let expr = pulsus_promql::parse(query).expect("parses");
+            let got = engine.query(&tenant(org), &expr, &grid()).await.map(|_| ());
+            (got, since(&server, from))
         }
 
         fn paired_header() -> Vec<(&'static str, &'static str)> {
-            let h: &'static str = Box::leak(
+            let hist_type: &'static str = Box::leak(
                 format!("Array({})", super::super::super::render::routed::HIST_TUPLE)
                     .into_boxed_str(),
             );
@@ -5407,7 +5709,7 @@ mod split_lookup {
                 ("fingerprint", "UInt128"),
                 ("t", "Int64"),
                 ("v", "Float64"),
-                ("h", h),
+                ("h", hist_type),
             ]
         }
 
@@ -5426,16 +5728,16 @@ mod split_lookup {
 
         const P9_1_Q: &str = "sum(rate(m[12m])) + max_over_time(h[12m])";
 
-        fn is_raw_push(s: &str) -> bool {
-            s.contains(" AS grid_start") && !s.contains("_720s")
+        fn is_raw_push(text: &str) -> bool {
+            text.contains(" AS grid_start") && !text.contains("_720s")
         }
 
-        fn is_level_node(s: &str) -> bool {
-            s.contains(" AS grid_start") && s.contains("FROM metric_samples_720s")
+        fn is_level_node(text: &str) -> bool {
+            text.contains(" AS grid_start") && text.contains("FROM metric_samples_720s")
         }
 
-        fn is_reread(s: &str) -> bool {
-            s.starts_with("SELECT arm")
+        fn is_reread(text: &str) -> bool {
+            text.starts_with("SELECT arm")
         }
 
         /// **T-P9-1**: `m`'s kept level node, and the kept level join of `m`
@@ -5446,12 +5748,12 @@ mod split_lookup {
         #[tokio::test]
         async fn t_p9_1_a_kept_level_node_is_pushed_again_raw() {
             let mut failures = Vec::new();
-            for (org, q) in [None, Some("t2")]
+            for (org, query) in [None, Some("t2")]
                 .into_iter()
                 .flat_map(|org| [(org, P9_1_Q), (org, P9_4_Q)])
             {
-                let (got, sent) = run(p9_1_mode(), q, org, true, 1_000).await;
-                let (off, off_sent) = run(p9_1_mode(), q, org, false, 1_000).await;
+                let (got, sent) = run(p9_1_mode(), query, org, true, 1_000).await;
+                let (off, off_sent) = run(p9_1_mode(), query, org, false, 1_000).await;
                 let pushes: Vec<&String> = sent.iter().filter(|s| is_raw_push(s)).collect();
                 let want: Vec<&String> = off_sent.iter().filter(|s| is_raw_push(s)).collect();
                 if got.is_err()
@@ -5463,7 +5765,7 @@ mod split_lookup {
                     || pushes != want
                 {
                     failures.push(format!(
-                        "{org:?} {q}: {got:?} {off:?}, {} sent, {} pushes, {} routing-off pushes, equal {}",
+                        "{org:?} {query}: {got:?} {off:?}, {} sent, {} pushes, {} routing-off pushes, equal {}",
                         sent.len(),
                         pushes.len(),
                         want.len(),
@@ -5533,14 +5835,14 @@ mod split_lookup {
                 .await;
                 let kinds: Vec<&str> = sent
                     .iter()
-                    .map(|s| {
-                        if is_level_node(s) {
+                    .map(|sql| {
+                        if is_level_node(sql) {
                             "node"
-                        } else if is_raw_push(s) && s.contains("'9060401'") {
+                        } else if is_raw_push(sql) && sql.contains("'9060401'") {
                             "push h"
-                        } else if is_raw_push(s) {
+                        } else if is_raw_push(sql) {
                             "push m"
-                        } else if is_reread(s) {
+                        } else if is_reread(sql) {
                             "reread"
                         } else {
                             "other"
@@ -5555,16 +5857,20 @@ mod split_lookup {
                 // Explained: `h`'s raw push stage, then its decline, then its
                 // fallback's stage (`decline_node`), as the first round
                 // writes a range decline.
-                let a = StubServer::start(mode.clone());
-                let b = StubServer::start(Mode::Code(60));
+                let server = StubServer::start(mode.clone());
+                let cache_server = StubServer::start(Mode::Code(60));
                 let slot = LevelSlot::new();
                 slot.set(levels());
-                let e = engine_over(&a, cache(&b, 1_000, 200).await, metrics_config())
-                    .await
-                    .with_rollup_levels(Arc::new(slot));
+                let engine = engine_over(
+                    &server,
+                    cache(&cache_server, 1_000, 200).await,
+                    metrics_config(),
+                )
+                .await
+                .with_rollup_levels(Arc::new(slot));
                 let expr =
                     pulsus_promql::parse("sum(rate(m[12m])) + sum(rate(h[12m]))").expect("parses");
-                match e.query_explained(&tenant(org), &expr, &grid()).await {
+                match engine.query_explained(&tenant(org), &expr, &grid()).await {
                     Ok((_, _, explain)) => {
                         let at = explain.stages.iter().position(|s| {
                             s.note.as_deref()
@@ -5640,16 +5946,20 @@ mod split_lookup {
                 }
                 // Explained: no stage is marked pushed again, the fallback
                 // reads' stages included (no raw join was sent).
-                let a = StubServer::start(p9_1_mode());
-                let b = StubServer::start(Mode::Code(60));
+                let server = StubServer::start(p9_1_mode());
+                let cache_server = StubServer::start(Mode::Code(60));
                 let slot = LevelSlot::new();
                 slot.set(levels());
-                let e = engine_over(&a, cache(&b, 1_000, 2).await, metrics_config())
-                    .await
-                    .with_statement_cap(push)
-                    .with_rollup_levels(Arc::new(slot));
+                let engine = engine_over(
+                    &server,
+                    cache(&cache_server, 1_000, 2).await,
+                    metrics_config(),
+                )
+                .await
+                .with_statement_cap(push)
+                .with_rollup_levels(Arc::new(slot));
                 let expr = pulsus_promql::parse(P9_4M_Q).expect("parses");
-                match e.query_explained(&tenant(org), &expr, &grid()).await {
+                match engine.query_explained(&tenant(org), &expr, &grid()).await {
                     Ok((_, _, explain)) => {
                         let noted: Vec<_> = explain
                             .stages
@@ -5676,23 +5986,27 @@ mod split_lookup {
         async fn t_p9_5_a_raw_push_breach_is_refused_before_it_is_sent() {
             let mut failures = Vec::new();
             for (org, own) in [(None, "org_id = ''"), (Some("t2"), "org_id = 't2'")] {
-                let a = StubServer::start(p9_1_mode());
-                let b = StubServer::start(Mode::Code(60));
+                let server = StubServer::start(p9_1_mode());
+                let cache_server = StubServer::start(Mode::Code(60));
                 let slot = LevelSlot::new();
                 slot.set(levels());
-                let e = engine_over(&a, cache(&b, 1_000, 200).await, metrics_config())
-                    .await
-                    .with_rollup_levels(Arc::new(slot));
-                let from = a.answered();
+                let engine = engine_over(
+                    &server,
+                    cache(&cache_server, 1_000, 200).await,
+                    metrics_config(),
+                )
+                .await
+                .with_rollup_levels(Arc::new(slot));
+                let from = server.answered();
                 let expr = pulsus_promql::parse(P9_1_Q).expect("parses");
                 super::super::super::render::alteration::set(
                     &["AS range_ms", "FROM metric_samples\n"],
                     own,
                     "org_id = 't9'",
                 );
-                let got = e.query(&tenant(org), &expr, &grid()).await.map(|_| ());
+                let got = engine.query(&tenant(org), &expr, &grid()).await.map(|_| ());
                 super::super::super::render::alteration::clear();
-                let sent = since(&a, from);
+                let sent = since(&server, from);
                 if !(tenancy_breach(&got)
                     && !sent.iter().any(|s| is_raw_push(s))
                     && sent.len() == 2)
@@ -5711,17 +6025,21 @@ mod split_lookup {
         async fn t_p9_7_the_raw_push_is_explained() {
             let mut failures = Vec::new();
             for org in [None, Some("t2")] {
-                let a = StubServer::start(p9_1_mode());
-                let b = StubServer::start(Mode::Code(60));
+                let server = StubServer::start(p9_1_mode());
+                let cache_server = StubServer::start(Mode::Code(60));
                 let slot = LevelSlot::new();
                 slot.set(levels());
-                let e = engine_over(&a, cache(&b, 1_000, 200).await, metrics_config())
-                    .await
-                    .with_rollup_levels(Arc::new(slot));
+                let engine = engine_over(
+                    &server,
+                    cache(&cache_server, 1_000, 200).await,
+                    metrics_config(),
+                )
+                .await
+                .with_rollup_levels(Arc::new(slot));
                 let expr = pulsus_promql::parse(P9_1_Q).expect("parses");
-                let from = a.answered();
-                let got = e.query_explained(&tenant(org), &expr, &grid()).await;
-                let sent = since(&a, from);
+                let from = server.answered();
+                let got = engine.query_explained(&tenant(org), &expr, &grid()).await;
+                let sent = since(&server, from);
                 let Ok((_, _, explain)) = got else {
                     failures.push(format!("{org:?}: {got:?}"));
                     continue;
@@ -5761,21 +6079,23 @@ mod split_lookup {
         }
 
         /// A level instant node's `hist_n` row (arm 4, `t` the count).
-        fn level_hist_n(n: i64) -> Reply {
+        fn level_hist_n(now: i64) -> Reply {
             let mut out = vec![4u8];
             out.extend_from_slice(&0u32.to_le_bytes());
             out.extend_from_slice(&0u32.to_le_bytes());
             out.extend_from_slice(&0u32.to_le_bytes());
             out.extend_from_slice(&0f64.to_le_bytes());
             out.push(0);
-            out.extend_from_slice(&n.to_le_bytes());
+            out.extend_from_slice(&now.to_le_bytes());
             Reply::Rows(level_runs_header(), out)
         }
 
         const P9_8_Q: &str = "max by (job) (m) + max_over_time(h[12m])";
 
-        fn is_mem_push(s: &str) -> bool {
-            s.contains(" AS grid_start") && !s.contains("_720s") && !s.contains(" AS range_ms")
+        fn is_mem_push(text: &str) -> bool {
+            text.contains(" AS grid_start")
+                && !text.contains("_720s")
+                && !text.contains(" AS range_ms")
         }
 
         /// **T-P9-8**: P4b's level instant node `max by (job) (m)`, (a) kept
@@ -5786,7 +6106,7 @@ mod split_lookup {
         #[tokio::test]
         async fn t_p9_8_a_level_instant_node_is_pushed_again_raw() {
             let mut failures = Vec::new();
-            for (case, q, node, want) in [
+            for (case, query, node, want) in [
                 ("a", P9_8_Q, Reply::Empty(level_runs_header()), 3),
                 ("b", P9_8_Q, level_hist_n(1), 3),
                 ("c", "max by (job) (m)", level_hist_n(1), 2),
@@ -5806,7 +6126,7 @@ mod split_lookup {
                     ]),
                 };
                 for org in [None, Some("t2")] {
-                    let (got, sent) = run(mode.clone(), q, org, true, 1_000).await;
+                    let (got, sent) = run(mode.clone(), query, org, true, 1_000).await;
                     let routed = sent
                         .iter()
                         .filter(|s| s.starts_with("WITH ifNull((SELECT count()"))
@@ -5834,7 +6154,7 @@ mod split_lookup {
             let mut failures = Vec::new();
             // The distinct texts: each count of series and tenant its own, but
             // a join over 257 and 501 the same ID statements.
-            for (kind, q, distinct) in [
+            for (kind, query, distinct) in [
                 (
                     "range",
                     "sum by (job) (rate(m[12m])) or max_over_time(h[12m])",
@@ -5847,13 +6167,13 @@ mod split_lookup {
                 ),
                 ("instant", "max by (job) (m) or max_over_time(h[12m])", 6),
             ] {
-                let expr = pulsus_promql::parse(q).expect("parses");
+                let expr = pulsus_promql::parse(query).expect("parses");
                 let mut texts = std::collections::BTreeSet::new();
-                for n in [2, 257, 501] {
+                for series in [2, 257, 501] {
                     for org in [None, Some("t2")] {
-                        let residents: Vec<(&str, usize)> = (0..n)
+                        let residents: Vec<(&str, usize)> = (0..series)
                             .map(|k| ("m", k))
-                            .chain((1_000..1_000 + n).map(|k| ("n", k)))
+                            .chain((1_000..1_000 + series).map(|k| ("n", k)))
                             .chain([("h", 5_000)])
                             .collect();
                         let mut pushes = Vec::new();
@@ -5879,25 +6199,28 @@ mod split_lookup {
                             } else {
                                 p9_1_mode()
                             };
-                            let a = StubServer::start(mode);
-                            let b = StubServer::start(Mode::Code(60));
-                            let c = cache_labelled(&b, &residents, 1_000, &[("job", "x")]).await;
-                            *c.tenant_cache(&tenant(Some("t2"))).write_index() =
+                            let server = StubServer::start(mode);
+                            let cache_server = StubServer::start(Mode::Code(60));
+                            let label_cache =
+                                cache_labelled(&cache_server, &residents, 1_000, &[("job", "x")])
+                                    .await;
+                            *label_cache.tenant_cache(&tenant(Some("t2"))).write_index() =
                                 labelled_index(&residents, &[("job", "x")]);
-                            let mut e = engine_over(&a, c, metrics_config()).await;
+                            let mut engine =
+                                engine_over(&server, label_cache, metrics_config()).await;
                             if routed {
                                 let slot = LevelSlot::new();
                                 slot.set(levels());
-                                e = e.with_rollup_levels(Arc::new(slot));
+                                engine = engine.with_rollup_levels(Arc::new(slot));
                             }
-                            let from = a.answered();
-                            let got = e.query(&tenant(org), &expr, &grid()).await;
-                            let sent = since(&a, from);
+                            let from = server.answered();
+                            let got = engine.query(&tenant(org), &expr, &grid()).await;
+                            let sent = since(&server, from);
                             if got.is_err()
                                 || sent.iter().filter(|s| is_level_node(s)).count()
                                     != usize::from(routed)
                             {
-                                failures.push(format!("{kind} {n} {org:?} {routed}: {got:?}"));
+                                failures.push(format!("{kind} {series} {org:?} {routed}: {got:?}"));
                             }
                             pushes.push(
                                 sent.into_iter()
@@ -5906,7 +6229,7 @@ mod split_lookup {
                             );
                         }
                         if pushes[0].len() != 1 || pushes[0] != pushes[1] {
-                            failures.push(format!("{kind} {n} {org:?}: {pushes:#?}"));
+                            failures.push(format!("{kind} {series} {org:?}: {pushes:#?}"));
                         }
                         texts.extend(pushes.swap_remove(1));
                     }
@@ -5929,13 +6252,13 @@ mod split_lookup {
         async fn t_p9_15_the_declared_set_drives_the_decline() {
             use super::super::super::render::{Continuation, Then};
             let mut failures = Vec::new();
-            super::super::super::exec::LEVEL_INSTANT_SET.with(|s| {
-                s.set(Some(Then::of(&[
+            super::super::super::exec::LEVEL_INSTANT_SET.with(|slot| {
+                slot.set(Some(Then::of(&[
                     Continuation::Histograms,
                     Continuation::Reread,
                 ])))
             });
-            for (case, q, want) in [("b", P9_8_Q, 3), ("c", "max by (job) (m)", 2)] {
+            for (case, query, want) in [("b", P9_8_Q, 3), ("c", "max by (job) (m)", 2)] {
                 let mode = Mode::Needles {
                     routes: vec![
                         ("WITH ifNull((SELECT count()", rr_hist_reply(1)),
@@ -5951,7 +6274,7 @@ mod split_lookup {
                     ]),
                 };
                 for org in [None, Some("t2")] {
-                    let (got, sent) = run(mode.clone(), q, org, true, 1_000).await;
+                    let (got, sent) = run(mode.clone(), query, org, true, 1_000).await;
                     let routed = sent
                         .iter()
                         .filter(|s| s.starts_with("WITH ifNull((SELECT count()"))
@@ -5962,15 +6285,19 @@ mod split_lookup {
                     }
                 }
                 // Explained: the node's decline stage.
-                let a = StubServer::start(mode.clone());
-                let b = StubServer::start(Mode::Code(60));
+                let server = StubServer::start(mode.clone());
+                let cache_server = StubServer::start(Mode::Code(60));
                 let slot = LevelSlot::new();
                 slot.set(levels());
-                let e = engine_over(&a, cache(&b, 1_000, 200).await, metrics_config())
-                    .await
-                    .with_rollup_levels(Arc::new(slot));
-                let expr = pulsus_promql::parse(q).expect("parses");
-                match e.query_explained(&tenant(None), &expr, &grid()).await {
+                let engine = engine_over(
+                    &server,
+                    cache(&cache_server, 1_000, 200).await,
+                    metrics_config(),
+                )
+                .await
+                .with_rollup_levels(Arc::new(slot));
+                let expr = pulsus_promql::parse(query).expect("parses");
+                match engine.query_explained(&tenant(None), &expr, &grid()).await {
                     Ok((_, _, explain))
                         if explain.stages.iter().any(|s| {
                             s.name == "pushed_aggregate" && s.sql == "declined: HistogramSamples"
@@ -5998,25 +6325,29 @@ mod split_lookup {
         async fn t_p9_10_an_empty_recorded_list_sends_nothing() {
             let mut failures = Vec::new();
             for org in [None, Some("t2")] {
-                let a = StubServer::start(p9_1_mode());
-                let b = StubServer::start(Mode::Code(60));
+                let server = StubServer::start(p9_1_mode());
+                let cache_server = StubServer::start(Mode::Code(60));
                 let slot = LevelSlot::new();
                 slot.set(levels());
-                let e = engine_over(&a, cache(&b, 1_000, 200).await, metrics_config())
-                    .await
-                    .with_rollup_levels(Arc::new(slot));
-                let p = MetricQueryParams {
+                let engine = engine_over(
+                    &server,
+                    cache(&cache_server, 1_000, 200).await,
+                    metrics_config(),
+                )
+                .await
+                .with_rollup_levels(Arc::new(slot));
+                let params = MetricQueryParams {
                     start_ms: ROUTED_END,
                     end_ms: ROUTED_END,
                     step_ms: 0,
                     peer_view: None,
                 };
-                let from = a.answered();
+                let from = server.answered();
                 let expr =
                     pulsus_promql::parse(r#"sum(rate(m{i="none"}[12m])) + max_over_time(h[12m])"#)
                         .expect("parses");
-                let got = e.query(&tenant(org), &expr, &p).await.map(|_| ());
-                let sent = since(&a, from);
+                let got = engine.query(&tenant(org), &expr, &params).await.map(|_| ());
+                let sent = since(&server, from);
                 if got.is_err()
                     || sent.len() != 1
                     || !sent[0].starts_with("WITH ifNull((SELECT count()")
@@ -6025,7 +6356,9 @@ mod split_lookup {
                 }
                 // Explained: no stage says "pushed again raw", so `h`'s read
                 // keeps its own note.
-                let Ok((_, _, explain)) = e.query_explained(&tenant(org), &expr, &p).await else {
+                let Ok((_, _, explain)) =
+                    engine.query_explained(&tenant(org), &expr, &params).await
+                else {
                     failures.push(format!("{org:?}: explained refused"));
                     continue;
                 };
@@ -6062,34 +6395,42 @@ mod split_lookup {
         async fn t_p9_6_the_raw_stage_holds_what_it_declares() {
             use super::super::super::promql_recent::tests::alloc_meter;
             let mut failures = Vec::new();
-            for (n, explained, peak_pin, raw_pin, count_pin) in P9_METER {
-                let a = StubServer::start(p9_1_mode());
-                let b = StubServer::start(Mode::Code(60));
+            for (series, explained, peak_pin, raw_pin, count_pin) in P9_METER {
+                let server = StubServer::start(p9_1_mode());
+                let cache_server = StubServer::start(Mode::Code(60));
                 let slot = LevelSlot::new();
                 slot.set(levels());
-                let e = engine_over(&a, cache(&b, 1_000, n).await, metrics_config())
-                    .await
-                    .with_rollup_levels(Arc::new(slot));
+                let engine = engine_over(
+                    &server,
+                    cache(&cache_server, 1_000, series).await,
+                    metrics_config(),
+                )
+                .await
+                .with_rollup_levels(Arc::new(slot));
                 // Each run's raw round is met: a missed one would read 0.
                 let met = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let at = Arc::clone(&met);
-                super::super::super::exec::BEFORE_AGAIN.with(|h| {
-                    *h.borrow_mut() = Some(Arc::new(move || {
+                super::super::super::exec::BEFORE_AGAIN.with(|hook| {
+                    *hook.borrow_mut() = Some(Arc::new(move || {
                         at.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         alloc_meter::phase(1);
                     }))
                 });
                 let expr = pulsus_promql::parse(P9_1_Q).expect("parses");
-                let t = tenant(None);
+                let tenant = tenant(None);
                 let mut best: Option<(i64, i64, u64)> = None;
                 for _ in 0..4 {
                     alloc_meter::watch();
                     if explained {
-                        e.query_explained(&t, &expr, &grid())
+                        engine
+                            .query_explained(&tenant, &expr, &grid())
                             .await
                             .expect("answers");
                     } else {
-                        e.query(&t, &expr, &grid()).await.expect("answers");
+                        engine
+                            .query(&tenant, &expr, &grid())
+                            .await
+                            .expect("answers");
                     }
                     let count = alloc_meter::count();
                     let raw = alloc_meter::phase_peaks()[1];
@@ -6103,7 +6444,7 @@ mod split_lookup {
                 let (peak, raw, count) = best.expect("four runs");
                 if peak > peak_pin || raw > raw_pin || count > count_pin + COUNT_NOISE {
                     failures.push(format!(
-                        "{n} series, explained {explained}: peak {peak} ({peak_pin}), raw round {raw} ({raw_pin}), allocations {count} ({count_pin})"
+                        "{series} series, explained {explained}: peak {peak} ({peak_pin}), raw round {raw} ({raw_pin}), allocations {count} ({count_pin})"
                     ));
                 }
             }
@@ -6128,22 +6469,27 @@ mod split_lookup {
             /// [`level_rows`], the level built to `built`.
             fn level_rows_to(ks: std::ops::Range<usize>, built: i64) -> Reply {
                 let mut out = Vec::new();
-                let mut row =
-                    |arm: u8, fp: u128, t: i64, v: f64, n: u32, labels: &str, shard: u32| {
-                        out.push(arm);
-                        out.extend_from_slice(&fp.to_le_bytes());
-                        out.extend_from_slice(&t.to_le_bytes());
-                        out.extend_from_slice(&t.to_le_bytes());
-                        for x in [v, v, v, v] {
-                            out.extend_from_slice(&x.to_le_bytes());
-                        }
-                        out.extend_from_slice(&n.to_le_bytes());
-                        out.extend_from_slice(&v.to_le_bytes());
-                        out.push(0);
-                        leb(&mut out, 0);
-                        string(&mut out, labels);
-                        out.extend_from_slice(&shard.to_le_bytes());
-                    };
+                let mut row = |arm: u8,
+                               fp: u128,
+                               at_ms: i64,
+                               value: f64,
+                               count: u32,
+                               labels: &str,
+                               shard: u32| {
+                    out.push(arm);
+                    out.extend_from_slice(&fp.to_le_bytes());
+                    out.extend_from_slice(&at_ms.to_le_bytes());
+                    out.extend_from_slice(&at_ms.to_le_bytes());
+                    for x in [value, value, value, value] {
+                        out.extend_from_slice(&x.to_le_bytes());
+                    }
+                    out.extend_from_slice(&count.to_le_bytes());
+                    out.extend_from_slice(&value.to_le_bytes());
+                    out.push(0);
+                    leb(&mut out, 0);
+                    string(&mut out, labels);
+                    out.extend_from_slice(&shard.to_le_bytes());
+                };
                 row(0, 0, built, 0., 0, "", 1);
                 for k in ks.clone() {
                     for t in ENDS {
@@ -6165,12 +6511,12 @@ mod split_lookup {
                 end: i64,
             ) -> Reply {
                 let mut out = Vec::new();
-                for k in ks {
+                for series in ks {
                     for j in 0..20i64 {
                         out.push(3);
-                        out.extend_from_slice(&(FP + 60_000 + k as u128).to_le_bytes());
+                        out.extend_from_slice(&(FP + 60_000 + series as u128).to_le_bytes());
                         out.extend_from_slice(&(end - (19 - j) * 60_000).to_le_bytes());
-                        out.extend_from_slice(&((j as f64) * (k as f64 + 1.)).to_le_bytes());
+                        out.extend_from_slice(&((j as f64) * (series as f64 + 1.)).to_le_bytes());
                         leb(&mut out, 0);
                     }
                 }
@@ -6180,11 +6526,11 @@ mod split_lookup {
             /// [`float_rows`] in a fan-out's own float statement's columns.
             fn multi_rows(ks: std::ops::Range<usize>, end: i64) -> Reply {
                 let mut out = Vec::new();
-                for k in ks {
+                for series in ks {
                     for j in 0..20i64 {
-                        out.extend_from_slice(&(FP + 60_000 + k as u128).to_le_bytes());
+                        out.extend_from_slice(&(FP + 60_000 + series as u128).to_le_bytes());
                         out.extend_from_slice(&(end - (19 - j) * 60_000).to_le_bytes());
-                        out.extend_from_slice(&((j as f64) * (k as f64 + 1.)).to_le_bytes());
+                        out.extend_from_slice(&((j as f64) * (series as f64 + 1.)).to_le_bytes());
                     }
                 }
                 Reply::Rows(
@@ -6275,9 +6621,9 @@ mod split_lookup {
                 else {
                     unreachable!("rows")
                 };
-                for k in ks {
+                for series in ks {
                     out.push(2);
-                    out.extend_from_slice(&(FP + 60_000 + k as u128).to_le_bytes());
+                    out.extend_from_slice(&(FP + 60_000 + series as u128).to_le_bytes());
                     out.extend_from_slice(&0i64.to_le_bytes());
                     out.extend_from_slice(&0f64.to_le_bytes());
                     leb(&mut out, 1);
@@ -6290,7 +6636,7 @@ mod split_lookup {
                         leb(&mut out, 0);
                     }
                     out.push(0);
-                    let labels = label_text(&[("i", &k.to_string()), ("job", "x")]);
+                    let labels = label_text(&[("i", &series.to_string()), ("job", "x")]);
                     string(&mut out, &format!("{labels}\nm"));
                 }
                 Reply::Rows(header, out)
@@ -6302,20 +6648,20 @@ mod split_lookup {
             const LEVEL: &str = "FROM metric_samples_720s";
 
             fn grid_past(past: i64) -> MetricQueryParams {
-                let p = grid();
+                let params = grid();
                 MetricQueryParams {
-                    start_ms: p.start_ms + past,
-                    end_ms: p.end_ms + past,
-                    ..p
+                    start_ms: params.start_ms + past,
+                    end_ms: params.end_ms + past,
+                    ..params
                 }
             }
 
             #[derive(Clone)]
             struct Case {
                 name: &'static str,
-                q: &'static str,
+                query: &'static str,
                 /// Series of `m` and of `n`.
-                n: usize,
+                series: usize,
                 /// The label cache's series cap: 1 sends every lookup.
                 cache: u64,
                 routes: Vec<(&'static str, Reply)>,
@@ -6338,13 +6684,13 @@ mod split_lookup {
 
             fn case(
                 name: &'static str,
-                q: &'static str,
+                query: &'static str,
                 routes: Vec<(&'static str, Reply)>,
             ) -> Case {
                 Case {
                     name,
-                    q,
-                    n: 2,
+                    query,
+                    series: 2,
                     cache: 1_000,
                     routes,
                     levels: true,
@@ -6355,7 +6701,7 @@ mod split_lookup {
                         "looked up and kept, the query raw"
                         | "level instant looked up, the query raw" => &[1, 2],
                         "join too large" => &[2],
-                        n if n.ends_with("the query raw") || q.contains(" or ") => &[2],
+                        n if n.ends_with("the query raw") || query.contains(" or ") => &[2],
                         _ => &[1],
                     },
                     declines: false,
@@ -6363,26 +6709,26 @@ mod split_lookup {
             }
 
             fn cases() -> Vec<Case> {
-                let e = ROUTED_END;
+                let end = ROUTED_END;
                 let f6 = || node_histograms(1.);
-                let m = || level_rows(0..2);
+                let level_reply = || level_rows(0..2);
                 // Both sides' rows: a read keeps the series it named.
                 let joined = || level_rows(0..1);
-                let n = || float_rows(paired_header(), 200..201, e);
+                let float_reply = || float_rows(paired_header(), 200..201, end);
                 // Both sides' rows in one read's order.
                 let both = || {
-                    let (Reply::Rows(h, mut rows), Reply::Rows(_, n)) =
-                        (float_rows(paired_header(), 0..1, e), n())
+                    let (Reply::Rows(header, mut rows), Reply::Rows(_, more)) =
+                        (float_rows(paired_header(), 0..1, end), float_reply())
                     else {
                         unreachable!("rows")
                     };
-                    rows.extend(n);
-                    Reply::Rows(h, rows)
+                    rows.extend(more);
+                    Reply::Rows(header, rows)
                 };
                 let looked = || {
                     vec![
                         ("SELECT fingerprint, any(name)", lookup_rows(0..2, 0)),
-                        (ROUTED, m()),
+                        (ROUTED, level_reply()),
                         (" AS grid_start", f6()),
                     ]
                 };
@@ -6410,7 +6756,7 @@ mod split_lookup {
                     case(
                         "range F6",
                         "sum(rate(m[12m]))",
-                        vec![(ROUTED, m()), (" AS grid_start", f6())],
+                        vec![(ROUTED, level_reply()), (" AS grid_start", f6())],
                     ),
                     case(
                         "range F6 beside a routed read",
@@ -6424,15 +6770,19 @@ mod split_lookup {
                         ],
                     ),
                     Case {
-                        n: 1,
+                        series: 1,
                         ..case(
                             "mixed join F6",
                             "sum(rate(m[12m]) / on(job) irate(n[12m]))",
-                            vec![(ROUTED, joined()), (" AS grid_start", f6()), (PAIRED, n())],
+                            vec![
+                                (ROUTED, joined()),
+                                (" AS grid_start", f6()),
+                                (PAIRED, float_reply()),
+                            ],
                         )
                     },
                     Case {
-                        n: 1,
+                        series: 1,
                         ..case(
                             "level join F6",
                             "sum(rate(m[12m]) / on(job) rate(n[12m]))",
@@ -6444,7 +6794,7 @@ mod split_lookup {
                         )
                     },
                     Case {
-                        n: 1,
+                        series: 1,
                         ..case(
                             "level join, a match in doubt",
                             "sum(rate(m[12m]) / on(job) rate(n[12m]))",
@@ -6474,7 +6824,7 @@ mod split_lookup {
                             r#"sum(rate({job="x"}[5m]))"#,
                             vec![
                                 (" AS grid_start", nameless_histograms()),
-                                ("SELECT", nameless_rows(0..2, e)),
+                                ("SELECT", nameless_rows(0..2, end)),
                             ],
                         )
                     },
@@ -6485,9 +6835,12 @@ mod split_lookup {
                             r#"sum(rate({__name__=~"m|n"}[5m]))"#,
                             vec![
                                 (" AS grid_start", f6()),
-                                (PAIRED, float_rows(paired_header(), 0..2, e)),
+                                (PAIRED, float_rows(paired_header(), 0..2, end)),
                                 ("FROM metric_hist_samples", Reply::Empty(hist_header())),
-                                ("SELECT fingerprint, unix_milli, value", multi_rows(0..2, e)),
+                                (
+                                    "SELECT fingerprint, unix_milli, value",
+                                    multi_rows(0..2, end),
+                                ),
                             ],
                         )
                     },
@@ -6506,7 +6859,7 @@ mod split_lookup {
                         ],
                     ),
                     Case {
-                        n: 1,
+                        series: 1,
                         ..case(
                             "mixed join kept, the query raw",
                             "sum(rate(m[12m]) / on(job) irate(n[12m])) or max_over_time(h[12m])",
@@ -6537,7 +6890,7 @@ mod split_lookup {
                         ..case(
                             "range F6, off the level's buckets",
                             "sum(rate(m[12m])) or max_over_time(n[12m])",
-                            vec![(ROUTED, m()), (" AS grid_start", f6())],
+                            vec![(ROUTED, level_reply()), (" AS grid_start", f6())],
                         )
                     },
                     Case {
@@ -6598,7 +6951,7 @@ mod split_lookup {
                     // Its read's list form passes the cap, its node does not:
                     // the record names the lookup.
                     Case {
-                        n: 200,
+                        series: 200,
                         cap: Some(9_000),
                         ..case(
                             "level instant kept, its lookup recorded, the query raw",
@@ -6618,7 +6971,7 @@ mod split_lookup {
                             "level instant F6, its set declaring the decline",
                             "max by (job) (m)",
                             vec![
-                                (ROUTED, m()),
+                                (ROUTED, level_reply()),
                                 (LEVEL, level_hist_n(1)),
                                 ("SELECT arm", Reply::Empty(routed_header())),
                             ],
@@ -6634,20 +6987,24 @@ mod split_lookup {
                         ..case(
                             "range too large",
                             "sum(rate(m[12m]))",
-                            vec![(ROUTED, m()), (" AS grid_start", f6())],
+                            vec![(ROUTED, level_reply()), (" AS grid_start", f6())],
                         )
                     },
                     Case {
-                        n: 1,
+                        series: 1,
                         cap: Some(1),
                         ..case(
                             "join too large",
                             "sum(rate(m[12m]) / on(job) irate(n[12m]))",
-                            vec![(ROUTED, joined()), (" AS grid_start", f6()), (PAIRED, n())],
+                            vec![
+                                (ROUTED, joined()),
+                                (" AS grid_start", f6()),
+                                (PAIRED, float_reply()),
+                            ],
                         )
                     },
                     Case {
-                        n: 1,
+                        series: 1,
                         levels: false,
                         cap: Some(4_000),
                         ..case(
@@ -6661,7 +7018,7 @@ mod split_lookup {
                         ..case(
                             "level instant too large",
                             "max by (job) (m)",
-                            vec![(ROUTED, m())],
+                            vec![(ROUTED, level_reply())],
                         )
                     },
                 ]
@@ -6688,7 +7045,7 @@ mod split_lookup {
             /// the annotations.
             fn answer(got: &QueryResult, notes: &pulsus_promql::Annotations) -> String {
                 let points = match got {
-                    QueryResult::Matrix(v) => v
+                    QueryResult::Matrix(matrix) => matrix
                         .iter()
                         .map(|s| {
                             let bits: Vec<(i64, u64)> =
@@ -6719,8 +7076,8 @@ mod split_lookup {
             }
 
             /// An explain whole, a statement in it as its digest.
-            fn explained(x: &crate::logql::PlanExplain) -> Vec<String> {
-                let mut out: Vec<String> = x
+            fn explained(explain: &crate::logql::PlanExplain) -> Vec<String> {
+                let mut out: Vec<String> = explain
                     .stages
                     .iter()
                     .map(|s| {
@@ -6731,63 +7088,79 @@ mod split_lookup {
                     .collect();
                 out.push(format!(
                     "  {} {:?} rollup {} started {} plans {}",
-                    x.result_type,
-                    x.routing,
-                    x.rollup,
-                    x.fetch_started,
-                    digest(&format!("{:?} {:?}", x.plan, x.plans))
+                    explain.result_type,
+                    explain.routing,
+                    explain.rollup,
+                    explain.fetch_started,
+                    digest(&format!("{:?} {:?}", explain.plan, explain.plans))
                 ));
-                out.extend(x.undetermined.iter().map(|u| format!("  undetermined {u}")));
+                out.extend(
+                    explain
+                        .undetermined
+                        .iter()
+                        .map(|u| format!("  undetermined {u}")),
+                );
                 out
             }
 
             async fn engine_for(
-                a: &StubServer,
-                b: &StubServer,
-                c: &Case,
+                server: &StubServer,
+                cache_server: &StubServer,
+                case: &Case,
                 max_samples: Option<u64>,
             ) -> MetricsEngine {
-                engine_with(stub_client(&[a]).await, b, c, max_samples).await
+                engine_with(
+                    stub_client(&[server]).await,
+                    cache_server,
+                    case,
+                    max_samples,
+                )
+                .await
             }
 
             /// [`engine_for`], over `client`.
             async fn engine_with(
                 client: pulsus_clickhouse::ChClient,
-                b: &StubServer,
-                c: &Case,
+                cache_server: &StubServer,
+                case: &Case,
                 max_samples: Option<u64>,
             ) -> MetricsEngine {
                 let mut config = metrics_config();
                 if let Some(n) = max_samples {
                     config.max_samples = n;
                 }
-                let mut e = MetricsEngine::new(client, cache(b, c.cache, c.n).await, config);
-                if let Some(cap) = c.cap {
-                    e = e.with_statement_cap(cap);
+                let mut engine = MetricsEngine::new(
+                    client,
+                    cache(cache_server, case.cache, case.series).await,
+                    config,
+                );
+                if let Some(cap) = case.cap {
+                    engine = engine.with_statement_cap(cap);
                 }
-                if c.levels {
+                if case.levels {
                     let slot = LevelSlot::new();
                     slot.set(levels());
-                    e = e.with_rollup_levels(Arc::new(slot));
+                    engine = engine.with_rollup_levels(Arc::new(slot));
                 }
-                e
+                engine
             }
 
-            /// The statements that reached `a` since `from`, as [`line`]s in
+            /// The statements that reached `server` since `from`, as [`line`]s in
             /// the order they arrived, but sorted within each round: a
             /// round's reads are sent together.
-            fn sent(a: &StubServer, from: usize, rounds: &[usize]) -> Vec<String> {
-                let mut out: Vec<String> = a.recorded()[from..]
+            fn sent(server: &StubServer, from: usize, rounds: &[usize]) -> Vec<String> {
+                let mut out: Vec<String> = server.recorded()[from..]
                     .iter()
-                    .map(|r| {
-                        let mut params = r.url_pairs();
+                    .map(|request| {
+                        let mut params = request.url_pairs();
                         // A body with tables: its bytes, which `text` holds
                         // lossily.
-                        if r.body.contains('\u{fffd}') {
-                            let bytes: String = r.raw.iter().map(|b| format!("{b:02x}")).collect();
+                        if request.body.contains('\u{fffd}') {
+                            let bytes: String =
+                                request.raw.iter().map(|b| format!("{b:02x}")).collect();
                             params.push(("body".to_string(), digest(&bytes)));
                         }
-                        line(&r.text(), params.into_iter())
+                        line(&request.text(), params.into_iter())
                     })
                     .collect();
                 let mut rest = out.as_mut_slice();
@@ -6800,9 +7173,9 @@ mod split_lookup {
                 out
             }
 
-            fn stub(c: &Case) -> StubServer {
+            fn stub(case: &Case) -> StubServer {
                 StubServer::start(Mode::Needles {
-                    routes: c.routes.clone(),
+                    routes: case.routes.clone(),
                     otherwise: Reply::Code(60),
                 })
             }
@@ -6814,19 +7187,19 @@ mod split_lookup {
                 peak: i64,
             }
 
-            /// `c`'s query over `p`, one run to open the connection, then five
+            /// `case`'s query over `params`, one run to open the connection, then five
             /// measured. The replies are paced ([`Pace`]), so each is read
             /// whole, and the client has one connection: an idle one keeps its
             /// last statement's address, so with more, what a run frees before
             /// its peak depends on which it takes first.
             ///
             /// [`Pace`]: super::super::super::super::stub_server::Pace
-            fn held(c: &Case, p: &MetricQueryParams) -> Held {
-                held_as(c, p, false)
+            fn held(case: &Case, params: &MetricQueryParams) -> Held {
+                held_as(case, params, false)
             }
 
             /// [`held`], the query explained when `explained`.
-            fn held_as(c: &Case, p: &MetricQueryParams, explained: bool) -> Held {
+            fn held_as(case: &Case, params: &MetricQueryParams, explained: bool) -> Held {
                 use super::super::super::super::pass_failure_tests::stub_client_of;
                 use super::super::super::super::promql_recent::tests::alloc_meter;
                 use super::super::super::super::stub_server::Pace;
@@ -6840,32 +7213,32 @@ mod split_lookup {
                     .expect("a runtime");
                 rt.block_on(async {
                     let mode = Mode::Needles {
-                        routes: c.routes.clone(),
+                        routes: case.routes.clone(),
                         otherwise: Reply::Code(60),
                     };
-                    let a = StubServer::start_paced(mode, pace);
-                    let b = StubServer::start(Mode::Code(60));
-                    let client = stub_client_of(&[&a], 1).await;
-                    let e = engine_with(client, &b, c, None).await;
-                    let expr = pulsus_promql::parse(c.q).expect("parses");
+                    let server = StubServer::start_paced(mode, pace);
+                    let cache_server = StubServer::start(Mode::Code(60));
+                    let client = stub_client_of(&[&server], 1).await;
+                    let engine = engine_with(client, &cache_server, case, None).await;
+                    let expr = pulsus_promql::parse(case.query).expect("parses");
                     let mut out = Held {
                         statements: 0,
                         peak: i64::MAX,
                     };
                     for run in 0..6 {
-                        let from = a.answered();
+                        let from = server.answered();
                         alloc_meter::watch();
                         let got = if explained {
-                            let got = e.query_explained(&tenant(None), &expr, p).await;
+                            let got = engine.query_explained(&tenant(None), &expr, params).await;
                             got.map(|_| ())
                         } else {
-                            e.query(&tenant(None), &expr, p).await.map(|_| ())
+                            engine.query(&tenant(None), &expr, params).await.map(|_| ())
                         };
                         let peak = alloc_meter::stop();
-                        assert!(got.is_ok(), "{}: {got:?}", c.name);
-                        let sent = a.answered() - from;
+                        assert!(got.is_ok(), "{}: {got:?}", case.name);
+                        let sent = server.answered() - from;
                         if run > 0 {
-                            assert!(run == 1 || sent == out.statements, "{}: {sent}", c.name);
+                            assert!(run == 1 || sent == out.statements, "{}: {sent}", case.name);
                             out.statements = sent;
                             out.peak = out.peak.min(peak);
                         }
@@ -6876,24 +7249,26 @@ mod split_lookup {
 
             /// One case in one tenant: plain, explained and explain-only,
             /// then plain and explained at a budget one below the charge.
-            async fn record(c: &Case, org: Option<&'static str>) -> String {
+            async fn record(case: &Case, org: Option<&'static str>) -> String {
                 use super::super::super::super::render::{Continuation, Then};
-                let set = c
+                let set = case
                     .declines
                     .then(|| Then::of(&[Continuation::Histograms, Continuation::Reread]));
                 super::super::super::super::exec::LEVEL_INSTANT_SET.with(|s| s.set(set));
-                let (a, b) = (stub(c), StubServer::start(Mode::Code(60)));
-                let t = tenant(org);
-                let expr = pulsus_promql::parse(c.q).expect("parses");
-                let p = grid_past(c.past);
-                let mut out = vec![format!("=== {} | {org:?} | {}", c.name, c.q)];
-                let e = engine_for(&a, &b, c, None).await;
+                let (server, cache_server) = (stub(case), StubServer::start(Mode::Code(60)));
+                let tenant = tenant(org);
+                let expr = pulsus_promql::parse(case.query).expect("parses");
+                let params = grid_past(case.past);
+                let mut out = vec![format!("=== {} | {org:?} | {}", case.name, case.query)];
+                let engine = engine_for(&server, &cache_server, case, None).await;
                 // Every request that arrives counts, to the database and to
                 // the label cache's, `SELECT 1` included.
-                let arrived = |from: (usize, usize)| (a.arrived() - from.0, b.arrived() - from.1);
-                let start = (a.arrived(), b.arrived());
-                let from = a.recorded().len();
-                let charge = match e.query_with_facts(&t, &expr, &p).await {
+                let arrived = |from: (usize, usize)| {
+                    (server.arrived() - from.0, cache_server.arrived() - from.1)
+                };
+                let start = (server.arrived(), cache_server.arrived());
+                let from = server.recorded().len();
+                let charge = match engine.query_with_facts(&tenant, &expr, &params).await {
                     Ok((got, notes, facts)) => {
                         out.push(format!("plain {}", answer(&got, &notes)));
                         out.push(format!("charge {}", facts.charged_samples));
@@ -6905,11 +7280,11 @@ mod split_lookup {
                     }
                 };
                 out.push(format!("  requests {:?}", arrived(start)));
-                let plain = sent(&a, from, c.rounds);
+                let plain = sent(&server, from, case.rounds);
                 out.extend(plain.iter().map(|l| format!("  sent {l}")));
-                let from = a.recorded().len();
-                let start = (a.arrived(), b.arrived());
-                match e.query_explained(&t, &expr, &p).await {
+                let from = server.recorded().len();
+                let start = (server.arrived(), cache_server.arrived());
+                match engine.query_explained(&tenant, &expr, &params).await {
                     Ok((got, notes, x)) => {
                         out.push(format!("explained {}", answer(&got, &notes)));
                         out.extend(explained(&x));
@@ -6917,19 +7292,24 @@ mod split_lookup {
                     Err(err) => out.push(format!("explained {err:?}")),
                 }
                 out.push(format!("  requests {:?}", arrived(start)));
-                let again = sent(&a, from, c.rounds);
+                let again = sent(&server, from, case.rounds);
                 out.push(format!("  sent as plain: {}", again == plain));
                 // At the charge, and one below it: plain; explained.
                 for budget in charge.into_iter().flat_map(|n| [Some(n), n.checked_sub(1)]) {
                     let Some(budget) = budget else { continue };
-                    let e = engine_for(&a, &b, c, Some(budget)).await;
-                    let got = e.query(&t, &expr, &p).await.map(|_| ());
-                    let x = e.query_explained(&t, &expr, &p).await.map(|_| ());
+                    let e = engine_for(&server, &cache_server, case, Some(budget)).await;
+                    let got = e.query(&tenant, &expr, &params).await.map(|_| ());
+                    let x = e.query_explained(&tenant, &expr, &params).await.map(|_| ());
                     out.push(format!("budget {budget}: {got:?}; {x:?}"));
                 }
-                let e = engine_for(&a, &b, c, None).await.explain_only();
-                let from = (a.arrived(), b.arrived());
-                match e.query_explain_only(&t, &expr, &p, None, false).await {
+                let engine = engine_for(&server, &cache_server, case, None)
+                    .await
+                    .explain_only();
+                let from = (server.arrived(), cache_server.arrived());
+                match engine
+                    .query_explain_only(&tenant, &expr, &params, None, false)
+                    .await
+                {
                     Ok(got) => {
                         out.push("explain-only".to_string());
                         // In the order it lists them.
@@ -6973,9 +7353,9 @@ mod split_lookup {
             #[tokio::test(flavor = "multi_thread")]
             async fn t9b2_1_every_fallback_is_what_the_base_sends() {
                 let mut got = String::new();
-                for c in cases() {
+                for case in cases() {
                     for org in [None, Some("t2")] {
-                        got.push_str(&record(&c, org).await);
+                        got.push_str(&record(&case, org).await);
                         got.push('\n');
                     }
                 }
@@ -6996,29 +7376,29 @@ mod split_lookup {
                 Reply::Rows(range_header(), out)
             }
 
-            /// What `c` sends at each statement cap from 1 to `top`, one
+            /// What `case` sends at each statement cap from 1 to `top`, one
             /// entry a cap at which it changes.
-            async fn forms_of(c: Case, org: Option<&'static str>, top: u64) -> String {
+            async fn forms_of(case: Case, org: Option<&'static str>, top: u64) -> String {
                 const STEP: u64 = 61;
-                let b = StubServer::start(Mode::Code(60));
-                let expr = pulsus_promql::parse(c.q).expect("parses");
-                let labels = cache(&b, c.cache, c.n).await;
-                let t = tenant(org);
+                let cache_server = StubServer::start(Mode::Code(60));
+                let expr = pulsus_promql::parse(case.query).expect("parses");
+                let labels = cache(&cache_server, case.cache, case.series).await;
+                let tenant = tenant(org);
                 let at = async |cap: u64| -> String {
-                    let a = stub(&c);
-                    let mut e = engine_over(&a, Arc::clone(&labels), metrics_config())
+                    let server = stub(&case);
+                    let mut engine = engine_over(&server, Arc::clone(&labels), metrics_config())
                         .await
                         .with_statement_cap(cap);
-                    if c.levels {
+                    if case.levels {
                         let slot = LevelSlot::new();
                         slot.set(levels());
-                        e = e.with_rollup_levels(Arc::new(slot));
+                        engine = engine.with_rollup_levels(Arc::new(slot));
                     }
-                    let got = match e.query_with_facts(&t, &expr, &grid()).await {
+                    let got = match engine.query_with_facts(&tenant, &expr, &grid()).await {
                         Ok((_, _, facts)) => format!("answers, charge {}", facts.charged_samples),
                         Err(err) => format!("{err:?}"),
                     };
-                    format!("{got}\n    {}", sent(&a, 0, &[]).join("\n    "))
+                    format!("{got}\n    {}", sent(&server, 0, &[]).join("\n    "))
                 };
                 // The other two modes at a cap: explained, its answer,
                 // whether it sent what plain does, settings included, and
@@ -7026,35 +7406,42 @@ mod split_lookup {
                 // what it lists, in its order, and its explain whole; and
                 // whether plain's first round is what it lists.
                 let modes_at = async |cap: u64| -> String {
-                    let a = stub(&c);
-                    let c = Case {
+                    let server = stub(&case);
+                    let case = Case {
                         cap: Some(cap),
-                        ..c.clone()
+                        ..case.clone()
                     };
-                    let e = engine_for(&a, &b, &c, None).await.explain_only();
-                    let before = (a.arrived(), b.arrived());
-                    let only = e
-                        .query_explain_only(&t, &expr, &grid(), None, false)
+                    let engine = engine_for(&server, &cache_server, &case, None)
                         .await
-                        .unwrap_or_else(|err| panic!("{}: {err:?}", c.name));
-                    let after = (a.arrived() - before.0, b.arrived() - before.1);
+                        .explain_only();
+                    let before = (server.arrived(), cache_server.arrived());
+                    let only = engine
+                        .query_explain_only(&tenant, &expr, &grid(), None, false)
+                        .await
+                        .unwrap_or_else(|err| panic!("{}: {err:?}", case.name));
+                    let after = (
+                        server.arrived() - before.0,
+                        cache_server.arrived() - before.1,
+                    );
                     let listed: Vec<String> = only
                         .statements
                         .iter()
                         .map(|w| line(&w.sql, w.params.iter().cloned()))
                         .collect();
-                    let e = engine_for(&a, &b, &c, None).await;
-                    let start = (a.arrived(), b.arrived());
-                    let (plain_answer, charge) = match e.query_with_facts(&t, &expr, &grid()).await
+                    let engine = engine_for(&server, &cache_server, &case, None).await;
+                    let start = (server.arrived(), cache_server.arrived());
+                    let (plain_answer, charge) = match engine
+                        .query_with_facts(&tenant, &expr, &grid())
+                        .await
                     {
                         Ok((got, notes, facts)) => (answer(&got, &notes), facts.charged_samples),
                         Err(err) => (format!("{err:?}"), 0),
                     };
                     let rounds = [listed.len()];
-                    let plain = sent(&a, 0, &rounds);
-                    let middle = (a.arrived(), b.arrived());
-                    let from = a.recorded().len();
-                    let mut out = match e.query_explained(&t, &expr, &grid()).await {
+                    let plain = sent(&server, 0, &rounds);
+                    let middle = (server.arrived(), cache_server.arrived());
+                    let from = server.recorded().len();
+                    let mut out = match engine.query_explained(&tenant, &expr, &grid()).await {
                         Ok((got, notes, x)) => {
                             let mut out = vec![format!("explained {}", answer(&got, &notes))];
                             out.extend(explained(&x));
@@ -7062,7 +7449,7 @@ mod split_lookup {
                         }
                         Err(err) => vec![format!("explained {err:?}")],
                     };
-                    let end = (a.arrived(), b.arrived());
+                    let end = (server.arrived(), cache_server.arrived());
                     out.push(format!(
                         "  requests, plain and explained: {:?} {:?}",
                         (middle.0 - start.0, middle.1 - start.1),
@@ -7074,7 +7461,7 @@ mod split_lookup {
                     ));
                     out.push(format!(
                         "  sent as plain: {}",
-                        sent(&a, from, &rounds) == plain
+                        sent(&server, from, &rounds) == plain
                     ));
                     // By digest, a table node's of its whole body: the
                     // first round, then what follows it.
@@ -7096,9 +7483,9 @@ mod split_lookup {
                     ));
                     // At the charge, and one below it: plain; explained.
                     for budget in [charge, charge.saturating_sub(1)] {
-                        let e = engine_for(&a, &b, &c, Some(budget)).await;
-                        let got = e.query(&t, &expr, &grid()).await.map(|_| ());
-                        let x = e.query_explained(&t, &expr, &grid()).await.map(|_| ());
+                        let e = engine_for(&server, &cache_server, &case, Some(budget)).await;
+                        let got = e.query(&tenant, &expr, &grid()).await.map(|_| ());
+                        let x = e.query_explained(&tenant, &expr, &grid()).await.map(|_| ());
                         out.push(format!("  budget {budget}: {got:?}; {x:?}"));
                     }
                     out.push(format!("explain-only requests {after:?}"));
@@ -7106,7 +7493,7 @@ mod split_lookup {
                     out.extend(explained(&only.explain));
                     out.join("\n  ")
                 };
-                let mut got = format!("=== {} | {org:?} | {}\n", c.name, c.q);
+                let mut got = format!("=== {} | {org:?} | {}\n", case.name, case.query);
                 let mut low = 1;
                 let mut now = at(low).await;
                 let mut modes = modes_at(low).await;
@@ -7139,7 +7526,7 @@ mod split_lookup {
                 }
                 // Nothing changes past `top`: the last outcome is what a
                 // request under no cap has.
-                assert_eq!(now, at(1 << 20).await, "{}: past {top}", c.name);
+                assert_eq!(now, at(1 << 20).await, "{}: past {top}", case.name);
                 got
             }
 
@@ -7154,7 +7541,7 @@ mod split_lookup {
             #[tokio::test(flavor = "multi_thread")]
             async fn t9b2_2_the_form_of_each_fallback_changes_at_the_same_byte() {
                 let mut runs = Vec::new();
-                for (name, q, n, top) in [
+                for (name, query, series, top) in [
                     (
                         "range F6 beside a routed read",
                         "sum(rate(m[12m])) or max_over_time(n[12m])",
@@ -7180,16 +7567,16 @@ mod split_lookup {
                     ("kept, the query raw", "", 20, 8_600),
                     ("level instant kept, the query raw", "", 20, 8_600),
                 ] {
-                    let mut c = cases()
+                    let mut case = cases()
                         .into_iter()
                         .find(|c| c.name == name)
                         .expect("a case");
-                    c.n = n;
-                    if !q.is_empty() {
-                        c.q = q;
+                    case.series = series;
+                    if !query.is_empty() {
+                        case.query = query;
                     }
                     for org in [None, Some("t2")] {
-                        runs.push(tokio::spawn(forms_of(c.clone(), org, top)));
+                        runs.push(tokio::spawn(forms_of(case.clone(), org, top)));
                     }
                 }
                 let mut got = String::new();
@@ -7230,25 +7617,31 @@ mod split_lookup {
                 ] {
                     for (org, own) in [(None, "org_id = ''"), (Some("t2"), "org_id = 't2'")] {
                         for sent_fallback in [false, true] {
-                            let mut c = cases()
+                            let mut case = cases()
                                 .into_iter()
                                 .find(|c| c.name == name)
                                 .expect("a case");
                             if !sent_fallback {
-                                c.routes.insert(0, (" AS grid_start", kept.clone()));
+                                case.routes.insert(0, (" AS grid_start", kept.clone()));
                             }
-                            let (a, b) = (stub(&c), StubServer::start(Mode::Code(60)));
-                            let e = engine_for(&a, &b, &c, None).await;
-                            let expr = pulsus_promql::parse(c.q).expect("parses");
-                            let before = (a.arrived(), b.arrived());
+                            let (server, cache_server) =
+                                (stub(&case), StubServer::start(Mode::Code(60)));
+                            let engine = engine_for(&server, &cache_server, &case, None).await;
+                            let expr = pulsus_promql::parse(case.query).expect("parses");
+                            let before = (server.arrived(), cache_server.arrived());
                             alteration::set(&[needle], own, "org_id = 't9'");
-                            let got = e.query(&tenant(org), &expr, &grid()).await.map(|(r, _)| r);
+                            let got = engine
+                                .query(&tenant(org), &expr, &grid())
+                                .await
+                                .map(|(r, _)| r);
                             alteration::clear();
                             // `SELECT 1` and the label cache's included.
-                            let node_only = (a.arrived() - before.0, b.arrived() - before.1)
-                                == (1, 0)
-                                && a.requests().len() == 1
-                                && a.requests()[0].contains(" AS grid_start");
+                            let node_only = (
+                                server.arrived() - before.0,
+                                cache_server.arrived() - before.1,
+                            ) == (1, 0)
+                                && server.requests().len() == 1
+                                && server.requests()[0].contains(" AS grid_start");
                             let ok = match (&got, sent_fallback) {
                                 (Ok(QueryResult::Matrix(v)), false) => {
                                     v.len() == 1
@@ -7264,7 +7657,7 @@ mod split_lookup {
                             if !(ok && node_only) {
                                 failures.push(format!(
                                     "{name} {org:?} sent {sent_fallback}: {got:?}, {} sent",
-                                    a.requests().len()
+                                    server.requests().len()
                                 ));
                             }
                         }
@@ -7289,12 +7682,12 @@ mod split_lookup {
                     (None, 195_083, false),
                     (Some("t2"), 195_083, false),
                 ] {
-                    let t = tenant(org);
+                    let tenant = tenant(org);
                     let mut index = LabelIndex::default();
-                    for k in 0..count {
+                    for series in 0..count {
                         index.apply(
-                            Fingerprint::from_raw(u128::MAX - k),
-                            if k % 2 == 0 { "m" } else { "n" },
+                            Fingerprint::from_raw(u128::MAX - series),
+                            if series % 2 == 0 { "m" } else { "n" },
                             ROUTED_END - HOUR,
                             0,
                             LabelSet::default,
@@ -7303,25 +7696,32 @@ mod split_lookup {
                     index.sweep_time_ms = ROUTED_END;
                     index.covered_from_ms = ROUTED_END - 24 * HOUR;
                     index.generation = 1;
-                    let a = StubServer::start(Mode::Code(60));
-                    let b = StubServer::start(Mode::Code(60));
+                    let server = StubServer::start(Mode::Code(60));
+                    let cache_server = StubServer::start(Mode::Code(60));
                     let mut config = cache_config();
                     config.cache_max_series = 1_000_000;
-                    let labels = Arc::new(LabelCache::new(stub_client(&[&b]).await, config));
-                    *labels.tenant_cache(&t).write_index() = index;
+                    let labels =
+                        Arc::new(LabelCache::new(stub_client(&[&cache_server]).await, config));
+                    *labels.tenant_cache(&tenant).write_index() = index;
                     let mut cfg = metrics_config();
                     cfg.max_metric_fanout = 1_000_000;
                     cfg.max_cache_scan = 1_000_000;
                     cfg.cache_max_series = 1_000_000;
-                    let e = engine_over(&a, labels, cfg).await;
-                    let before = (a.arrived(), b.arrived());
-                    let got = e.query(&t, &expr, &grid()).await.map(|_| ());
-                    let sent = (a.arrived() - before.0, b.arrived() - before.1);
+                    let engine = engine_over(&server, labels, cfg).await;
+                    let before = (server.arrived(), cache_server.arrived());
+                    let got = engine.query(&tenant, &expr, &grid()).await.map(|_| ());
+                    let sent = (
+                        server.arrived() - before.0,
+                        cache_server.arrived() - before.1,
+                    );
                     let reason = match &got {
                         Err(crate::ReadError::QueryTooBroad(why)) => format!("{why:?}"),
                         _ => String::new(),
                     };
-                    let node = a.requests().iter().any(|r| r.contains(" AS grid_start"));
+                    let node = server
+                        .requests()
+                        .iter()
+                        .any(|r| r.contains(" AS grid_start"));
                     if refused {
                         assert_eq!((reason.as_str(), sent), (WANT, (0, 0)), "{org:?} {count}");
                     } else {
@@ -7393,28 +7793,28 @@ mod split_lookup {
                         8_129,
                     ),
                 ] {
-                    let mut c = cases()
+                    let mut case = cases()
                         .into_iter()
                         .find(|c| c.name == name)
                         .expect("a case");
-                    c.n = 200;
-                    let (a, b) = (stub(&c), StubServer::start(Mode::Code(60)));
-                    let e = engine_for(&a, &b, &c, None).await;
+                    case.series = 200;
+                    let (server, cache_server) = (stub(&case), StubServer::start(Mode::Code(60)));
+                    let engine = engine_for(&server, &cache_server, &case, None).await;
                     // What is held once the query is found raw.
                     let held = Arc::new(std::sync::atomic::AtomicI64::new(i64::MIN));
                     let at = Arc::clone(&held);
-                    super::super::super::super::exec::BEFORE_AGAIN.with(|h| {
-                        *h.borrow_mut() = Some(Arc::new(move || {
+                    super::super::super::super::exec::BEFORE_AGAIN.with(|hook| {
+                        *hook.borrow_mut() = Some(Arc::new(move || {
                             at.store(alloc_meter::live(), std::sync::atomic::Ordering::Relaxed);
                             alloc_meter::phase(1);
                         }));
                     });
-                    let expr = pulsus_promql::parse(c.q).expect("parses");
+                    let expr = pulsus_promql::parse(case.query).expect("parses");
                     let mut got = (u64::MAX, i64::MAX, i64::MAX);
                     let mut held_least = i64::MAX;
                     for _ in 0..5 {
                         alloc_meter::watch();
-                        let run = e.query(&tenant(None), &expr, &grid()).await;
+                        let run = engine.query(&tenant(None), &expr, &grid()).await;
                         let count = alloc_meter::count();
                         let after = alloc_meter::phase_peaks()[1];
                         let peak = alloc_meter::stop();
@@ -7458,7 +7858,7 @@ mod split_lookup {
                 let mut failures = Vec::new();
                 // Each with the length of every statement it sends, which
                 // tells its reads' forms apart.
-                for (name, q, cache, cap, form, count, peak) in [
+                for (name, query, cache, cap, form, count, peak) in [
                     ("listed", ONE, 1_000, None, &[11_589][..], 1_534, 100_186),
                     (
                         "listed, two selectors",
@@ -7502,19 +7902,19 @@ mod split_lookup {
                         (ROUTED, level_rows(0..2)),
                         ("SELECT fingerprint, any(name)", lookup_rows(0..2, 0)),
                     ];
-                    let c = Case {
-                        n: 200,
+                    let case = Case {
+                        series: 200,
                         cache,
                         cap,
-                        ..case(name, q, routes)
+                        ..case(name, query, routes)
                     };
-                    let (a, b) = (stub(&c), StubServer::start(Mode::Code(60)));
-                    let e = engine_for(&a, &b, &c, None).await;
-                    let expr = pulsus_promql::parse(q).expect("parses");
+                    let (server, cache_server) = (stub(&case), StubServer::start(Mode::Code(60)));
+                    let engine = engine_for(&server, &cache_server, &case, None).await;
+                    let expr = pulsus_promql::parse(query).expect("parses");
                     let mut got = (u64::MAX, i64::MAX);
                     for _ in 0..5 {
                         alloc_meter::watch();
-                        let run = e.query(&tenant(None), &expr, &grid()).await;
+                        let run = engine.query(&tenant(None), &expr, &grid()).await;
                         let count = alloc_meter::count();
                         let peak = alloc_meter::stop();
                         assert!(run.is_ok(), "{name}: {run:?}");
@@ -7522,7 +7922,7 @@ mod split_lookup {
                     }
                     println!("T9b2-8 {name}: {got:?}");
                     let mut sent: Vec<usize> =
-                        a.recorded().iter().map(|r| r.text().len()).collect();
+                        server.recorded().iter().map(|r| r.text().len()).collect();
                     sent.sort_unstable();
                     sent.dedup();
                     assert_eq!(sent, form, "{name}: the forms sent");
@@ -7568,22 +7968,23 @@ mod split_lookup {
                 type Node = fn(i64) -> Reply;
                 let nodes: [(&str, Node); 2] = [(RANGE, range_node), (INSTANT, instant_node)];
                 for org in [None, Some("t2")] {
-                    for (q, node) in nodes {
+                    for (query, node) in nodes {
                         for (by_node, by_read, last) in
                             [(1, 2, 1), (2, 1, 1), (0, 1, 0), (1, 0, 0), (2, 2, 2)]
                         {
-                            let c = case(
+                            let case = case(
                                 "built",
-                                q,
+                                query,
                                 vec![
                                     (ROUTED_READ, level_rows_to(200..201, ENDS[by_read])),
                                     (LEVEL, node(ENDS[by_node])),
                                 ],
                             );
-                            let (a, b) = (stub(&c), StubServer::start(Mode::Code(60)));
-                            let e = engine_for(&a, &b, &c, None).await;
-                            let expr = pulsus_promql::parse(q).expect("parses");
-                            let (got, _) = e
+                            let (server, cache_server) =
+                                (stub(&case), StubServer::start(Mode::Code(60)));
+                            let engine = engine_for(&server, &cache_server, &case, None).await;
+                            let expr = pulsus_promql::parse(query).expect("parses");
+                            let (got, _) = engine
                                 .query(&tenant(org), &expr, &grid())
                                 .await
                                 .expect("answers");
@@ -7598,7 +7999,7 @@ mod split_lookup {
                             assert_eq!(
                                 at,
                                 [want.clone(), want],
-                                "{q}, {org:?}: node built to step {by_node}, read to {by_read}"
+                                "{query}, {org:?}: node built to step {by_node}, read to {by_read}"
                             );
                         }
                     }
@@ -7619,11 +8020,11 @@ mod split_lookup {
                     run: bool,
                 ) -> Reply {
                     let mut out = Vec::new();
-                    let mut row = |arm: u8, t: i64, v: f64, texts: &[&str]| {
+                    let mut row = |arm: u8, at_ms: i64, value: f64, texts: &[&str]| {
                         out.push(arm);
                         out.extend_from_slice(&0u128.to_le_bytes());
-                        out.extend_from_slice(&t.to_le_bytes());
-                        out.extend_from_slice(&v.to_le_bytes());
+                        out.extend_from_slice(&at_ms.to_le_bytes());
+                        out.extend_from_slice(&value.to_le_bytes());
                         leb(&mut out, texts.len());
                         for text in texts {
                             out.push(0);
@@ -7648,27 +8049,30 @@ mod split_lookup {
 
                 fn raw(
                     name: &'static str,
-                    q: &'static str,
+                    query: &'static str,
                     routes: Vec<(&'static str, Reply)>,
                 ) -> Case {
                     Case {
                         levels: false,
-                        ..case(name, q, routes)
+                        ..case(name, query, routes)
                     }
                 }
 
                 /// Every form with every outcome its staging has, by each
                 /// caller, but for those [`super::cases`] holds.
-                fn cases() -> Vec<Case> {
-                    let e = ROUTED_END;
+                pub(super) fn cases() -> Vec<Case> {
+                    let end = ROUTED_END;
                     let run = || vec![(" AS grid_start", raw_run())];
                     let kept = || vec![(" AS grid_start", kept_row())];
-                    let read = || vec![(PAIRED, float_rows(paired_header(), 0..2, e))];
+                    let read = || vec![(PAIRED, float_rows(paired_header(), 0..2, end))];
                     let fan = || {
                         vec![
-                            (PAIRED, float_rows(paired_header(), 0..2, e)),
+                            (PAIRED, float_rows(paired_header(), 0..2, end)),
                             ("FROM metric_hist_samples", Reply::Empty(hist_header())),
-                            ("SELECT fingerprint, unix_milli, value", multi_rows(0..2, e)),
+                            (
+                                "SELECT fingerprint, unix_milli, value",
+                                multi_rows(0..2, end),
+                            ),
                         ]
                     };
                     let one = || members((2, 1.), JOB_X, None, true);
@@ -7793,8 +8197,8 @@ mod split_lookup {
                                 "a join before an instant, both too large",
                                 "sum(rate(m[5m]) / on(job) rate(n[5m])) or max by (i) (n)",
                                 vec![
-                                    ("WITH CAST([", float_rows(paired_header(), 0..1, e)),
-                                    (PAIRED, float_rows(paired_header(), 0..1, e)),
+                                    ("WITH CAST([", float_rows(paired_header(), 0..1, end)),
+                                    (PAIRED, float_rows(paired_header(), 0..1, end)),
                                 ],
                             )
                         },
@@ -7824,9 +8228,9 @@ mod split_lookup {
                 #[tokio::test(flavor = "multi_thread")]
                 async fn t9b3_1_every_form_is_staged_as_the_base_stages_it() {
                     let mut got = String::new();
-                    for c in cases() {
+                    for case in cases() {
                         for org in [None, Some("t2")] {
-                            got.push_str(&record(&c, org).await);
+                            got.push_str(&record(&case, org).await);
                             got.push('\n');
                         }
                     }
@@ -7843,22 +8247,22 @@ mod split_lookup {
                 #[tokio::test(flavor = "multi_thread")]
                 async fn t9b3_2_each_form_is_declined_at_the_same_byte() {
                     let mut runs = Vec::new();
-                    for (name, n, top) in [
+                    for (name, series, top) in [
                         ("listed instant too large", 20, 4_000),
                         ("groups instant too large", 20, 5_000),
                         ("raw range past the cap", 20, 6_000),
                         ("a join before an instant, both too large", 20, 14_000),
                     ] {
-                        let mut c = cases()
+                        let mut case = cases()
                             .into_iter()
                             .find(|c| c.name == name)
                             .expect("a case");
-                        c.n = n;
+                        case.series = series;
                         // An instant's statement, then a range's or a join's.
                         let sent = [(" AS lookback", raw_run()), (" AS grid_start", kept_row())];
-                        c.routes.splice(0..0, sent);
+                        case.routes.splice(0..0, sent);
                         for org in [None, Some("t2")] {
-                            runs.push(tokio::spawn(forms_of(c.clone(), org, top)));
+                            runs.push(tokio::spawn(forms_of(case.clone(), org, top)));
                         }
                     }
                     let mut got = String::new();
@@ -7945,14 +8349,14 @@ mod split_lookup {
                         ("nine joins", 9, 858816),
                         ("a join, two ranges, four joins", 7, 576886),
                     ] {
-                        let mut c = cases()
+                        let mut case = cases()
                             .into_iter()
                             .chain(super::cases())
                             .chain(many_joins())
                             .find(|c| c.name == name)
                             .expect("a case");
-                        c.n = 200;
-                        let got = held(&c, &grid());
+                        case.series = 200;
+                        let got = held(&case, &grid());
                         println!("T9b3-6 {name}: {} {}", got.statements, got.peak);
                         if got.statements != statements || got.peak > peak {
                             failures.push(format!(
@@ -7983,20 +8387,25 @@ mod split_lookup {
                         Some((m, o)) => format!("rate({m}[{r}] offset{o})"),
                         None => format!("rate({s}[{r}])"),
                     };
-                    let b = StubServer::start(Mode::Code(60));
+                    let cache_server = StubServer::start(Mode::Code(60));
                     let mut failures = Vec::new();
-                    for (levels, r) in [(false, "5m"), (true, "12m")] {
-                        let c = Case {
+                    for (levels, range_text) in [(false, "5m"), (true, "12m")] {
+                        let case = Case {
                             levels,
                             ..case("pairs", "", vec![(" AS grid_start", kept_row())])
                         };
-                        let a = stub(&c);
-                        let only = engine_for(&a, &b, &c, None).await.explain_only();
-                        for (lhs, l) in sides {
+                        let server = stub(&case);
+                        let only = engine_for(&server, &cache_server, &case, None)
+                            .await
+                            .explain_only();
+                        for (lhs, left_ok) in sides {
                             for (rhs, r_ok) in sides {
-                                let q =
-                                    format!("sum({} / on(job) {})", range(lhs, r), range(rhs, r));
-                                let expr = pulsus_promql::parse(&q).expect("parses");
+                                let query = format!(
+                                    "sum({} / on(job) {})",
+                                    range(lhs, range_text),
+                                    range(rhs, range_text)
+                                );
+                                let expr = pulsus_promql::parse(&query).expect("parses");
                                 let got = only
                                     .query_explain_only(&tenant(None), &expr, &grid(), None, false)
                                     .await
@@ -8010,9 +8419,11 @@ mod split_lookup {
                                             && !s.sql.starts_with("declined: Selector")
                                     })
                                     .count();
-                                if pushed != usize::from(l && r_ok) {
-                                    failures
-                                        .push(format!("{q}: {pushed} {:?}", got.explain.stages));
+                                if pushed != usize::from(left_ok && r_ok) {
+                                    failures.push(format!(
+                                        "{query}: {pushed} {:?}",
+                                        got.explain.stages
+                                    ));
                                 }
                             }
                         }
@@ -8028,7 +8439,7 @@ mod split_lookup {
                     // A bucket end of the 720 s level, the last whose raw
                     // grid's end does not hold a 12 m range.
                     const LAST: i64 = 9_223_372_036_853_340_000;
-                    let p = MetricQueryParams {
+                    let params = MetricQueryParams {
                         start_ms: LAST - 14_000_000,
                         end_ms: LAST + 800_000,
                         step_ms: 1_000_000,
@@ -8037,7 +8448,7 @@ mod split_lookup {
                     let expr = pulsus_promql::parse("sum(rate(m[12m])) or max_over_time(h[12m])")
                         .expect("parses");
                     for org in [None, Some("t2")] {
-                        let c = Case {
+                        let case = Case {
                             cache: 1,
                             ..case(
                                 "no raw push",
@@ -8050,17 +8461,19 @@ mod split_lookup {
                                 ],
                             )
                         };
-                        let (a, b) = (stub(&c), StubServer::start(Mode::Code(60)));
-                        let e = engine_for(&a, &b, &c, None).await;
-                        let (got, notes, _) = e
-                            .query_with_facts(&tenant(org), &expr, &p)
+                        let (server, cache_server) =
+                            (stub(&case), StubServer::start(Mode::Code(60)));
+                        let engine = engine_for(&server, &cache_server, &case, None).await;
+                        let (got, notes, _) = engine
+                            .query_with_facts(&tenant(org), &expr, &params)
                             .await
                             .expect("answers");
                         assert_eq!(
                             answer(&got, &notes),
                             "[] Annotations { index: {}, items: [] }"
                         );
-                        let sent: Vec<String> = a.recorded().iter().map(|r| r.text()).collect();
+                        let sent: Vec<String> =
+                            server.recorded().iter().map(|r| r.text()).collect();
                         let again: Vec<&String> = sent
                             .iter()
                             .filter(|s| s.starts_with("SELECT arm"))
@@ -8069,8 +8482,8 @@ mod split_lookup {
                         let window = format!(
                             "unix_milli > {} AND unix_milli <= {}",
                             // The range, and the lookback a read keeps.
-                            p.start_ms - 720_000 - 300_000,
-                            p.end_ms
+                            params.start_ms - 720_000 - 300_000,
+                            params.end_ms
                         );
                         assert!(again[0].contains(&window), "{org:?}: {}", again[0]);
                         assert!(again[0].contains("metric_samples"), "{org:?}: {}", again[0]);
@@ -8143,16 +8556,19 @@ mod split_lookup {
                      or max_over_time(h[12m])";
 
                 fn cases() -> Vec<Case> {
-                    let e = ROUTED_END;
-                    let m = "'9060001'";
+                    let end = ROUTED_END;
+                    let first_id = "'9060001'";
                     let one = |name, q, levels, rounds, routes| Case {
                         levels,
                         rounds,
                         ..case(name, q, routes)
                     };
                     let sides = move || {
-                        let read = float_rows(paired_header(), 200..201, e);
-                        vec![(m, float_rows(paired_header(), 0..1, e)), (PAIRED, read)]
+                        let read = float_rows(paired_header(), 200..201, end);
+                        vec![
+                            (first_id, float_rows(paired_header(), 0..1, end)),
+                            (PAIRED, read),
+                        ]
                     };
                     let none = || Reply::Empty(verdict_header());
                     let with = |mut routes: Vec<(&'static str, Reply)>| {
@@ -8223,9 +8639,9 @@ mod split_lookup {
                 #[tokio::test(flavor = "multi_thread")]
                 async fn t9b4_1_each_node_keeps_its_own_match() {
                     let mut got = String::new();
-                    for c in cases() {
+                    for case in cases() {
                         for org in [None, Some("t2")] {
-                            got.push_str(&record(&c, org).await);
+                            got.push_str(&record(&case, org).await);
                             got.push('\n');
                         }
                     }
@@ -8242,7 +8658,7 @@ mod split_lookup {
                 /// entered.
                 #[tokio::test(flavor = "multi_thread")]
                 async fn t9b4_3_the_staged_nodes_are_sent_together() {
-                    let c = Case {
+                    let case = Case {
                         levels: false,
                         ..case(
                             "four nodes kept",
@@ -8250,16 +8666,16 @@ mod split_lookup {
                             vec![(" AS lookback", raw_run()), (GRID, kept_row())],
                         )
                     };
-                    let (a, b) = (stub(&c), StubServer::start(Mode::Code(60)));
+                    let (server, cache_server) = (stub(&case), StubServer::start(Mode::Code(60)));
                     let probe = super::super::super::super::super::exec::StatementProbe::new();
-                    let e = engine_for(&a, &b, &c, None)
+                    let engine = engine_for(&server, &cache_server, &case, None)
                         .await
                         .with_statement_probe(Arc::clone(&probe));
-                    let from = a.recorded().len();
-                    let expr = pulsus_promql::parse(c.q).expect("parses");
-                    let got = e.query(&tenant(None), &expr, &grid()).await;
+                    let from = server.recorded().len();
+                    let expr = pulsus_promql::parse(case.query).expect("parses");
+                    let got = engine.query(&tenant(None), &expr, &grid()).await;
                     assert!(got.is_ok(), "{got:?}");
-                    assert_eq!(a.recorded().len() - from, 4, "the four nodes alone");
+                    assert_eq!(server.recorded().len() - from, 4, "the four nodes alone");
                     assert!(probe.max_in_flight() >= 2, "{}", probe.max_in_flight());
                 }
 
@@ -8282,7 +8698,7 @@ mod split_lookup {
                         _ => join(k),
                     };
                     let mut failures = Vec::new();
-                    for (name, q, statements, peak) in [
+                    for (name, query, statements, peak) in [
                         ("twelve instants", of(12, &instant), 12, 193376),
                         ("forty instants", of(40, &instant), 40, 671048),
                         (
@@ -8297,12 +8713,12 @@ mod split_lookup {
                         ("forty joins", of(40, &join), 40, 1595424),
                         ("thirty of three kinds", of(30, &any), 30, 761880),
                     ] {
-                        let c = Case {
-                            n: 20,
+                        let case = Case {
+                            series: 20,
                             levels: false,
                             ..case(
                                 name,
-                                Box::leak(q.into_boxed_str()),
+                                Box::leak(query.into_boxed_str()),
                                 vec![
                                     (
                                         " AS mem",
@@ -8318,7 +8734,7 @@ mod split_lookup {
                                 ],
                             )
                         };
-                        let got = held(&c, &grid());
+                        let got = held(&case, &grid());
                         println!("T9b4-2 {name}: {} {}", got.statements, got.peak);
                         if got.statements != statements || got.peak > peak {
                             failures.push(format!(
@@ -8340,7 +8756,7 @@ mod split_lookup {
                 /// after it is: the plan's order and the staging order differ.
                 /// Beside them `h`, whose histogram turns a request read at a
                 /// level raw, so all three are staged, checked and sent again.
-                const Q: &str = "sum(rate(m[12m]) / on(job) rate(n[12m])) \
+                const JOIN_RANGE_INSTANT: &str = "sum(rate(m[12m]) / on(job) rate(n[12m])) \
                      or sum(rate(n[24m])) or max by (i) (m) or max_over_time(h[12m])";
 
                 /// The node a statement is, `h`'s own read left out.
@@ -8355,7 +8771,7 @@ mod split_lookup {
                     .map(|(_, name)| name)
                 }
 
-                /// [`Q`]'s replies: at a level every node is kept and `h`
+                /// [`JOIN_RANGE_INSTANT`]'s replies: at a level every node is kept and `h`
                 /// holds a histogram; each raw node as given, else its rows.
                 fn asked(levels: bool, raw: [Option<i32>; 3]) -> Case {
                     let or = |code: Option<i32>, rows| code.map_or(rows, Reply::Code);
@@ -8364,7 +8780,7 @@ mod split_lookup {
                         levels,
                         ..case(
                             "a join written first",
-                            Q,
+                            JOIN_RANGE_INSTANT,
                             vec![
                                 (" AS row_shard", level_run()),
                                 (ROUTED, rr_hist_reply(1)),
@@ -8378,9 +8794,9 @@ mod split_lookup {
                     }
                 }
 
-                async fn asked_of(c: &Case) -> (StubServer, StubServer, MetricsEngine) {
-                    let (a, b) = (stub(c), StubServer::start(Mode::Code(60)));
-                    let e = engine_for(&a, &b, c, None).await;
+                async fn asked_of(case: &Case) -> (StubServer, StubServer, MetricsEngine) {
+                    let (a, b) = (stub(case), StubServer::start(Mode::Code(60)));
+                    let e = engine_for(&a, &b, case, None).await;
                     (a, b, e)
                 }
 
@@ -8392,10 +8808,10 @@ mod split_lookup {
                     org: Option<&'static str>,
                     needles: &[&str],
                 ) -> (String, usize) {
-                    let c = asked(levels, [None; 3]);
-                    let (a, _b, e) = asked_of(&c).await;
-                    let expr = pulsus_promql::parse(Q).expect("parses");
-                    let from = a.recorded().len();
+                    let case = asked(levels, [None; 3]);
+                    let (server, _b, engine) = asked_of(&case).await;
+                    let expr = pulsus_promql::parse(JOIN_RANGE_INSTANT).expect("parses");
+                    let from = server.recorded().len();
                     // Raw statements alone read the samples by this line.
                     let mut held = vec!["FROM metric_samples\n", " AS grid_start"];
                     held.extend(needles);
@@ -8405,10 +8821,10 @@ mod split_lookup {
                         &own,
                         "org_id = 't9'",
                     );
-                    let got = e.query(&tenant(org), &expr, &grid()).await.map(|_| ());
+                    let got = engine.query(&tenant(org), &expr, &grid()).await.map(|_| ());
                     super::super::super::super::super::render::alteration::clear();
                     assert!(tenancy_breach(&got), "{needles:?}: {got:?}");
-                    (format!("{got:?}"), a.recorded().len() - from)
+                    (format!("{got:?}"), server.recorded().len() - from)
                 }
 
                 /// Each surface the staging order decides, read raw or,
@@ -8416,16 +8832,16 @@ mod split_lookup {
                 /// each round. What is left open and the dispatch are the
                 /// first round's; the refusals and the errors the last's.
                 async fn orders(levels: bool, org: Option<&'static str>) -> Vec<String> {
-                    let expr = pulsus_promql::parse(Q).expect("parses");
-                    let t = tenant(org);
+                    let expr = pulsus_promql::parse(JOIN_RANGE_INSTANT).expect("parses");
+                    let tenant = tenant(org);
                     let mut out = Vec::new();
 
-                    let (_a, _b, e) = asked_of(&asked(levels, [None; 3])).await;
-                    let (_, _, x) = e
-                        .query_explained(&t, &expr, &grid())
+                    let (_a, _b, engine) = asked_of(&asked(levels, [None; 3])).await;
+                    let (_, _, explain) = engine
+                        .query_explained(&tenant, &expr, &grid())
                         .await
                         .expect("explained");
-                    let stages: Vec<String> = x
+                    let stages: Vec<String> = explain
                         .stages
                         .iter()
                         .filter(|s| ["pushed_aggregate", "grouped_fetch"].contains(&s.name))
@@ -8436,7 +8852,7 @@ mod split_lookup {
                         })
                         .collect();
                     out.push(format!("stages {}", stages.join(", ")));
-                    let open: Vec<&str> = x
+                    let open: Vec<&str> = explain
                         .undetermined
                         .iter()
                         .filter_map(|u| u.split(':').next())
@@ -8446,10 +8862,10 @@ mod split_lookup {
 
                     // The statements in the order they are dispatched, which
                     // an engine that withholds them keeps.
-                    let (_a, _b, e) = asked_of(&asked(levels, [None; 3])).await;
-                    let e = e.explain_only();
-                    let _ = e.query(&t, &expr, &grid()).await;
-                    let sent = e.take_explain_only().statements;
+                    let (_a, _b, engine) = asked_of(&asked(levels, [None; 3])).await;
+                    let engine = engine.explain_only();
+                    let _ = engine.query(&tenant, &expr, &grid()).await;
+                    let sent = engine.take_explain_only().statements;
                     let sent: Vec<&str> = sent.iter().filter_map(|w| node(&w.sql)).collect();
                     out.push(format!("dispatched {}", sent.join(", ")));
 
@@ -8487,8 +8903,8 @@ mod split_lookup {
                         [None, Some(62), Some(43)],
                         [None, None, Some(43)],
                     ] {
-                        let (_a, _b, e) = asked_of(&asked(levels, raw)).await;
-                        let got = e.query(&t, &expr, &grid()).await.map(|_| ());
+                        let (_a, _b, engine) = asked_of(&asked(levels, raw)).await;
+                        let got = engine.query(&tenant, &expr, &grid()).await.map(|_| ());
                         let code = match &got {
                             Err(crate::ReadError::Clickhouse(
                                 pulsus_clickhouse::ChError::Server { code, .. },
@@ -8545,11 +8961,11 @@ mod split_lookup {
                     let range = |k: usize| format!("sum(rate(m[12m])) * {}", k + 1);
                     let join =
                         |k: usize| format!("sum(rate(m[12m]) / on(job) rate(n[12m])) * {}", k + 1);
-                    let any = |k: usize| {
-                        if k.is_multiple_of(2) {
-                            range(k)
+                    let any = |node: usize| {
+                        if node.is_multiple_of(2) {
+                            range(node)
                         } else {
-                            join(k)
+                            join(node)
                         }
                     };
                     let read = |k: usize| format!("max_over_time(m[12m]) * {}", k + 1);
@@ -8558,7 +8974,7 @@ mod split_lookup {
                     };
                     let raw = " or max_over_time(h[12m])";
                     let mut failures = Vec::new();
-                    for (name, q, past, statements, peak) in [
+                    for (name, query, past, statements, peak) in [
                         ("one range", range(0), 0, 1, 41544),
                         ("one range, filled", range(0), 80_000, 1, 41544),
                         ("forty ranges", of(40, &range), 0, 40, 1415776),
@@ -8568,11 +8984,11 @@ mod split_lookup {
                         ("twelve again raw", of(12, &any) + raw, 0, 25, 538202),
                         ("thirty-two again raw", of(32, &any) + raw, 0, 65, 1535453),
                     ] {
-                        let c = Case {
-                            n: 20,
+                        let case = Case {
+                            series: 20,
                             ..case(
                                 name,
-                                Box::leak(q.into_boxed_str()),
+                                Box::leak(query.into_boxed_str()),
                                 vec![
                                     ("max, sum, count, inc, flags, h, labels, shard FROM (", {
                                         if name.ends_with("again raw") {
@@ -8585,8 +9001,8 @@ mod split_lookup {
                                 ],
                             )
                         };
-                        let p = grid_past(past);
-                        let got = held(&c, &p);
+                        let params = grid_past(past);
+                        let got = held(&case, &params);
                         println!("T9b5-2 {name}: {} {}", got.statements, got.peak);
                         if got.statements != statements || got.peak > peak {
                             failures.push(format!(
@@ -8602,41 +9018,41 @@ mod split_lookup {
             mod s9b6 {
                 use super::*;
 
-                /// `q` at one time, over a level, `h`'s read, when `q` has
+                /// `query` at one time, over a level, `h`'s read, when `query` has
                 /// it, finding a histogram: explained, what is left open,
                 /// whether a level answered, how many nodes were pushed again
                 /// raw and how many statements were sent; explain-only, what
                 /// is left open and how many it lists.
-                async fn asked(q: &str, org: Option<&'static str>) -> [String; 2] {
+                async fn asked(query: &str, org: Option<&'static str>) -> [String; 2] {
                     // No pushed statement finds a series that does not exist.
-                    let rows = if q.contains(r#"i="none""#) {
+                    let rows = if query.contains(r#"i="none""#) {
                         Reply::Empty(range_header())
                     } else {
                         kept_row_at(0)
                     };
-                    let c = case(
+                    let case = case(
                         "at one time",
                         "",
                         vec![(ROUTED, rr_hist_reply(1)), (" AS grid_start", rows)],
                     );
-                    let (a, b) = (stub(&c), StubServer::start(Mode::Code(60)));
-                    let e = engine_for(&a, &b, &c, None).await;
-                    let expr = pulsus_promql::parse(q).expect("parses");
-                    let p = MetricQueryParams {
+                    let (server, cache_server) = (stub(&case), StubServer::start(Mode::Code(60)));
+                    let engine = engine_for(&server, &cache_server, &case, None).await;
+                    let expr = pulsus_promql::parse(query).expect("parses");
+                    let params = MetricQueryParams {
                         start_ms: ROUTED_END,
                         end_ms: ROUTED_END,
                         step_ms: 0,
                         peer_view: None,
                     };
-                    let from = a.recorded().len();
-                    let (r, _, x) = e
-                        .query_explained(&tenant(org), &expr, &p)
+                    let from = server.recorded().len();
+                    let (result, _, explain) = engine
+                        .query_explained(&tenant(org), &expr, &params)
                         .await
-                        .unwrap_or_else(|e| panic!("{q}: {e:?}"));
-                    let crate::QueryResult::Vector(r) = r else {
-                        panic!("{q}: {r:?}");
+                        .unwrap_or_else(|e| panic!("{query}: {e:?}"));
+                    let crate::QueryResult::Vector(samples) = result else {
+                        panic!("{query}: {result:?}");
                     };
-                    let again = x
+                    let again = explain
                         .stages
                         .iter()
                         .filter(|s| {
@@ -8645,18 +9061,20 @@ mod split_lookup {
                                 .is_some_and(|n| n.contains("pushed again raw"))
                         })
                         .count();
-                    let sent = a.recorded().len() - from;
-                    let e = engine_for(&a, &b, &c, None).await.explain_only();
-                    let only = e
-                        .query_explain_only(&tenant(org), &expr, &p, None, false)
+                    let sent = server.recorded().len() - from;
+                    let engine = engine_for(&server, &cache_server, &case, None)
                         .await
-                        .unwrap_or_else(|e| panic!("{q}: {e:?}"));
+                        .explain_only();
+                    let only = engine
+                        .query_explain_only(&tenant(org), &expr, &params, None, false)
+                        .await
+                        .unwrap_or_else(|e| panic!("{query}: {e:?}"));
                     [
                         format!(
                             "{:?} level {} again {again} sent {sent} series {}",
-                            x.undetermined,
-                            x.rollup,
-                            r.len()
+                            explain.undetermined,
+                            explain.rollup,
+                            samples.len()
                         ),
                         format!(
                             "{:?} listed {}",
@@ -8681,7 +9099,7 @@ mod split_lookup {
                     // Whether the node reads a level, and how many statements
                     // its raw push sends with no series: for each the
                     // request alone, then with `h`.
-                    for (q, sels, level, bare) in [
+                    for (query, sels, level, bare) in [
                         ("sum(rate(m{@}[12m]))", 1, true, 0),
                         ("sum(rate(m{@}[12m]) / on(job) rate(n{@}[12m]))", 2, true, 0),
                         (
@@ -8692,7 +9110,7 @@ mod split_lookup {
                         ),
                         ("sum(irate(m{@}[12m]))", 1, false, 0),
                     ] {
-                        let h = format!(
+                        let depends = format!(
                             "\"selector {sels}: what it sends after this statement depends on its rows\""
                         );
                         let raw = usize::from(level);
@@ -8703,10 +9121,10 @@ mod split_lookup {
                                     format!("[] level {level} again 0 sent 0 series 0"),
                                     "[] listed 0".to_string(),
                                     format!(
-                                        "[{h}] level false again {bare} sent {} series 0",
+                                        "[{depends}] level false again {bare} sent {} series 0",
                                         1 + bare
                                     ),
-                                    format!("[{h}] listed 1"),
+                                    format!("[{depends}] listed 1"),
                                 ],
                             ),
                             (
@@ -8715,21 +9133,22 @@ mod split_lookup {
                                     format!("[{NODE}] level {level} again 0 sent 1 series 1"),
                                     format!("[{NODE}] listed 1"),
                                     format!(
-                                        "[{h}, {NODE}] level false again {raw} sent {} series 1",
+                                        "[{depends}, {NODE}] level false again {raw} sent {} series 1",
                                         2 + raw
                                     ),
-                                    format!("[{h}, {NODE}] listed 2"),
+                                    format!("[{depends}, {NODE}] listed 2"),
                                 ],
                             ),
                         ] {
-                            let q = q.replace('@', which);
+                            let query = query.replace('@', which);
                             for org in [None, Some("t2")] {
-                                let [a, b] = asked(&q, org).await;
-                                let [c, d] =
-                                    asked(&format!("{q} or max_over_time(h[12m])"), org).await;
-                                let got = [a, b, c, d];
+                                let [alone, alone_listed] = asked(&query, org).await;
+                                let [beside, beside_listed] =
+                                    asked(&format!("{query} or max_over_time(h[12m])"), org).await;
+                                let got = [alone, alone_listed, beside, beside_listed];
                                 if got != want {
-                                    failures.push(format!("{q} {org:?}: {got:#?}, want {want:#?}"));
+                                    failures
+                                        .push(format!("{query} {org:?}: {got:#?}, want {want:#?}"));
                                 }
                             }
                         }
@@ -8742,25 +9161,25 @@ mod split_lookup {
                 /// their level answers kept, and read again raw.
                 #[test]
                 fn t9b6_2_many_level_reads_hold_no_more() {
-                    let of = |n: usize| {
-                        (0..n)
+                    let of = |series: usize| {
+                        (0..series)
                             .map(|k| format!("max_over_time(m[12m]) * {}", k + 1))
                             .collect::<Vec<_>>()
                             .join(" or ")
                     };
                     let raw = " or max_over_time(h[12m])";
                     let mut failures = Vec::new();
-                    for (name, q, series, statements, peak) in [
+                    for (name, query, series, statements, peak) in [
                         ("one read", of(1), 20, 1, 56931),
                         ("forty reads", of(40), 20, 40, 1952278),
                         ("one, again raw", of(1) + raw, 0, 3, 75872),
                         ("forty, again raw", of(40) + raw, 0, 81, 2002611),
                     ] {
-                        let c = Case {
-                            n: 20,
+                        let case = Case {
+                            series: 20,
                             ..case(
                                 name,
-                                Box::leak(q.into_boxed_str()),
+                                Box::leak(query.into_boxed_str()),
                                 vec![
                                     // `h`'s, which counts its own list first.
                                     ("((fingerprint IN ('9060401')", rr_hist_reply(1)),
@@ -8776,16 +9195,17 @@ mod split_lookup {
                             .build()
                             .expect("a runtime");
                         let answered = rt.block_on(async {
-                            let (a, b) = (stub(&c), StubServer::start(Mode::Code(60)));
-                            let e = engine_for(&a, &b, &c, None).await;
-                            let expr = pulsus_promql::parse(c.q).expect("parses");
-                            match e.query(&tenant(None), &expr, &grid()).await {
+                            let (server, cache_server) =
+                                (stub(&case), StubServer::start(Mode::Code(60)));
+                            let engine = engine_for(&server, &cache_server, &case, None).await;
+                            let expr = pulsus_promql::parse(case.query).expect("parses");
+                            match engine.query(&tenant(None), &expr, &grid()).await {
                                 Ok((crate::QueryResult::Matrix(got), _)) => got.len(),
                                 got => panic!("{name}: {got:?}"),
                             }
                         });
                         assert_eq!(answered, series, "{name}: series");
-                        let got = held(&c, &grid());
+                        let got = held(&case, &grid());
                         println!("T9b6-2 {name}: {} {}", got.statements, got.peak);
                         if got.statements != statements || got.peak > peak {
                             failures.push(format!(
@@ -8807,22 +9227,22 @@ mod split_lookup {
                 const GRID: &str = " AS grid_start";
                 const ONE_MEMBER: Option<&str> = Some(r#"["9060001"]"#);
 
-                /// A grouped instant's rows, read raw: group 0 at `v`.
-                fn run_of(v: f64) -> Reply {
+                /// A grouped instant's rows, read raw: group 0 at `value`.
+                fn run_of(value: f64) -> Reply {
                     let mut out = Vec::new();
                     for x in [0u32, 2, 5] {
                         out.extend_from_slice(&x.to_le_bytes());
                     }
-                    out.extend_from_slice(&v.to_le_bytes());
+                    out.extend_from_slice(&value.to_le_bytes());
                     out.push(1);
                     Reply::Rows(level_runs_header()[1..6].to_vec(), out)
                 }
 
-                /// A level instant's rows: [`level_run`]'s, at `v`, the level
+                /// A level instant's rows: [`level_run`]'s, at `value`, the level
                 /// built to `built`.
-                fn level_run_of(v: f64, built: i64) -> Reply {
+                fn level_run_of(value: f64, built: i64) -> Reply {
                     let mut out = Vec::new();
-                    for (arm, lo, hi, agg) in [(0u8, 0u32, 0u32, built as f64), (5, 2, 5, v)] {
+                    for (arm, lo, hi, agg) in [(0u8, 0u32, 0u32, built as f64), (5, 2, 5, value)] {
                         out.push(arm);
                         out.extend_from_slice(&0u32.to_le_bytes());
                         out.extend_from_slice(&lo.to_le_bytes());
@@ -8875,12 +9295,12 @@ mod split_lookup {
                     ]
                 }
 
-                fn cases() -> Vec<Case> {
-                    let e = ROUTED_END;
+                pub(super) fn cases() -> Vec<Case> {
+                    let end = ROUTED_END;
                     let sides = move || {
                         vec![
-                            ("'9060001'", float_rows(paired_header(), 0..1, e)),
-                            (PAIRED, float_rows(paired_header(), 200..201, e)),
+                            ("'9060001'", float_rows(paired_header(), 0..1, end)),
+                            (PAIRED, float_rows(paired_header(), 200..201, end)),
                         ]
                     };
                     let with = move |mut routes: Vec<(&'static str, Reply)>| {
@@ -8897,7 +9317,7 @@ mod split_lookup {
                         // different steps; a raw range declined by its
                         // histograms; a raw join whose match is in doubt.
                         Case {
-                            n: 1,
+                            series: 1,
                             rounds: &[4, 2],
                             ..case(
                                 "each outcome in one round",
@@ -8927,7 +9347,7 @@ mod split_lookup {
                         // declined by its histograms, a join in doubt, an
                         // instant kept.
                         Case {
-                            n: 1,
+                            series: 1,
                             rounds: &[4, 3],
                             ..case(
                                 "each outcome in the raw round",
@@ -8975,7 +9395,7 @@ mod split_lookup {
                         // Each read's list passes the cap and its node does
                         // not: pushed again raw, each looks its members up.
                         Case {
-                            n: 200,
+                            series: 200,
                             cap: Some(9_000),
                             rounds: &[3, 2],
                             ..case(
@@ -9000,9 +9420,9 @@ mod split_lookup {
                 #[tokio::test(flavor = "multi_thread")]
                 async fn t9b7_1_each_node_has_its_own_outcome() {
                     let mut got = String::new();
-                    for c in cases() {
+                    for case in cases() {
                         for org in [None, Some("t2")] {
-                            got.push_str(&record(&c, org).await);
+                            got.push_str(&record(&case, org).await);
                             got.push('\n');
                         }
                     }
@@ -9053,7 +9473,7 @@ mod split_lookup {
                         ]
                     };
                     let mut failures = Vec::new();
-                    for (name, q, levels, routes, statements, peaks) in [
+                    for (name, query, levels, routes, statements, peaks) in [
                         (
                             "one level instant",
                             of(1, &instant),
@@ -9143,13 +9563,13 @@ mod split_lookup {
                             [1693901, 2968827],
                         ),
                     ] {
-                        let c = Case {
-                            n: 20,
+                        let case = Case {
+                            series: 20,
                             levels,
-                            ..case(name, Box::leak(q.into_boxed_str()), routes)
+                            ..case(name, Box::leak(query.into_boxed_str()), routes)
                         };
                         for (explained, peak) in [false, true].into_iter().zip(peaks) {
-                            let got = held_as(&c, &grid(), explained);
+                            let got = held_as(&case, &grid(), explained);
                             println!("T9b7-2 {name} {explained}: {} {}", got.statements, got.peak);
                             if got.statements != statements || got.peak > peak {
                                 failures.push(format!(
@@ -9161,6 +9581,453 @@ mod split_lookup {
                         }
                     }
                     assert!(failures.is_empty(), "T9b7-2:\n{}", failures.join("\n"));
+                }
+            }
+
+            /// Issue #989 step 9c: a statement holds what it is sent with.
+            mod s9c {
+                use super::super::super::super::super::exec::LEVEL_INSTANT_SET;
+                use super::super::super::super::super::render::{Continuation, Then};
+                use super::*;
+
+                /// Reads no case of the earlier steps makes: a selector's
+                /// listed read split at the cap; a fan-out in one statement,
+                /// and in two at the cap; a name-less read; a lookup past its
+                /// cap and the nested read that follows; pushed nodes
+                /// over 600 IDs, listed, nested and declined.
+                fn more() -> Vec<Case> {
+                    let plain = |name, query, series, cap| Case {
+                        levels: false,
+                        series,
+                        cap,
+                        rounds: &[],
+                        ..case(name, query, vec![])
+                    };
+                    vec![
+                        plain("a listed read", "m", 2, None),
+                        plain("a listed read in parts", "m", 600, Some(10_000)),
+                        plain("two listed reads merged", "m + n", 2, None),
+                        plain("a fan-out", r#"{__name__=~"m|n"}"#, 2, None),
+                        plain("a fan-out in two", r#"{__name__=~"m|n"}"#, 20, Some(1_500)),
+                        plain("a name-less read", r#"{i="1"}"#, 2, None),
+                        Case {
+                            cache: 1,
+                            routes: vec![("SELECT fingerprint, any(name)", lookup_rows(0..257, 0))],
+                            ..plain("a lookup past its cap", r#"m{job="x"}"#, 2, None)
+                        },
+                        plain("a range over 600", "sum(rate(m[5m]))", 600, None),
+                        plain("a range nested", "sum(rate(m[5m]))", 600, Some(11_000)),
+                        plain(
+                            "a join over 600",
+                            "sum(rate(m[5m]) / rate(n[5m]))",
+                            600,
+                            None,
+                        ),
+                        plain(
+                            "a join too large",
+                            "sum(rate(m[5m]) / rate(n[5m]))",
+                            600,
+                            Some(12_000),
+                        ),
+                        plain("an instant over 600", "max by (job) (m)", 600, None),
+                    ]
+                }
+
+                /// Each request's tenant, and whether its engine is clustered:
+                /// unclustered with no comment, and clustered with one.
+                const ENGINES: [(Option<&str>, bool); 2] = [(None, false), (Some("t2"), true)];
+
+                /// The distinct lists of settings sent, in the order first
+                /// seen; a statement is written with its list's number.
+                #[derive(Default)]
+                struct Lists(Vec<String>);
+
+                impl Lists {
+                    /// `params`, sorted: the client sends them in the order of
+                    /// a hash map. `query_id` and the text are left out.
+                    fn of(&mut self, params: &[(String, String)]) -> usize {
+                        let mut list: Vec<String> = params
+                            .iter()
+                            .filter(|(k, _)| k != "query_id" && k != "query")
+                            .map(|(k, v)| format!("{k}={v}"))
+                            .collect();
+                        list.sort();
+                        let list = list.join("&");
+                        match self.0.iter().position(|l| *l == list) {
+                            Some(at) => at,
+                            None => {
+                                self.0.push(list);
+                                self.0.len() - 1
+                            }
+                        }
+                    }
+
+                    fn line(&mut self, sql: &str, params: &[(String, String)]) -> String {
+                        let head: String = sql.chars().take(28).collect();
+                        let len = sql.replace('?', "??").len();
+                        format!("S{} {len} {} {head:?}", self.of(params), digest(sql))
+                    }
+
+                    /// What `server` received since `from`, sorted: a round's
+                    /// statements are sent together.
+                    fn sent(&mut self, server: &StubServer, from: usize) -> Vec<String> {
+                        let mut out: Vec<String> = server.recorded()[from..]
+                            .iter()
+                            .map(|r| self.line(&r.text(), &r.url_pairs()))
+                            .collect();
+                        out.sort();
+                        out
+                    }
+                }
+
+                /// The engine of [`engine_for`], clustered and with the
+                /// request's comment when `clustered`.
+                async fn engine_as(
+                    server: &StubServer,
+                    cache_server: &StubServer,
+                    case: &Case,
+                    clustered: bool,
+                ) -> MetricsEngine {
+                    let mut config = metrics_config();
+                    config.distributed = clustered;
+                    let client = stub_client(&[server]).await;
+                    let mut engine = MetricsEngine::new(
+                        client,
+                        cache(cache_server, case.cache, case.series).await,
+                        config,
+                    );
+                    if let Some(cap) = case.cap {
+                        engine = engine.with_statement_cap(cap);
+                    }
+                    if case.levels {
+                        let slot = LevelSlot::new();
+                        slot.set(levels());
+                        engine = engine.with_rollup_levels(Arc::new(slot));
+                    }
+                    if clustered {
+                        engine = engine.with_query_log_comment("request 7");
+                    }
+                    engine
+                }
+
+                /// A range and a join at a level over 600 IDs, at a cap of
+                /// their own length, each engine's own: the join's sides are
+                /// sent as tables.
+                async fn at_own_length(org: Option<&'static str>, clustered: bool) -> Vec<Case> {
+                    let mut out = Vec::new();
+                    for (name, query) in [
+                        ("a range at its own length", "sum(rate(m[12m]))"),
+                        ("a join over tables", "sum(rate(m[12m]) / rate(n[12m]))"),
+                    ] {
+                        let mut case = Case {
+                            series: 600,
+                            rounds: &[],
+                            ..case(name, query, vec![])
+                        };
+                        let (server, cache_server) =
+                            (stub(&case), StubServer::start(Mode::Code(60)));
+                        let only = engine_as(&server, &cache_server, &case, clustered)
+                            .await
+                            .explain_only();
+                        let expr = pulsus_promql::parse(query).expect("parses");
+                        let got = only
+                            .query_explain_only(&tenant(org), &expr, &grid(), None, false)
+                            .await
+                            .expect("explained");
+                        case.cap = Some(got.statements[0].sql.len() as u64);
+                        out.push(case);
+                    }
+                    out
+                }
+
+                /// One case: what plain sends, whether explained sends the
+                /// same, and what explain-only lists.
+                async fn one(
+                    lists: &mut Lists,
+                    case: &Case,
+                    org: Option<&'static str>,
+                    clustered: bool,
+                ) -> String {
+                    let set = case
+                        .declines
+                        .then(|| Then::of(&[Continuation::Histograms, Continuation::Reread]));
+                    LEVEL_INSTANT_SET.with(|s| s.set(set));
+                    let (server, cache_server) = (stub(case), StubServer::start(Mode::Code(60)));
+                    let tenant = tenant(org);
+                    let expr = pulsus_promql::parse(case.query).expect("parses");
+                    let grid = grid_past(case.past);
+                    let mut out = vec![format!(
+                        "=== {} | {org:?} | clustered {clustered} | {}",
+                        case.name, case.query
+                    )];
+                    let engine = engine_as(&server, &cache_server, case, clustered).await;
+                    let from = server.recorded().len();
+                    let _ = engine.query(&tenant, &expr, &grid).await;
+                    let plain = lists.sent(&server, from);
+                    out.extend(plain.iter().map(|l| format!("  sent {l}")));
+                    let from = server.recorded().len();
+                    let _ = engine.query_explained(&tenant, &expr, &grid).await;
+                    let same = lists.sent(&server, from) == plain;
+                    out.push(format!("  explained sends the same: {same}"));
+                    let engine = engine_as(&server, &cache_server, case, clustered)
+                        .await
+                        .explain_only();
+                    let from = server.arrived();
+                    match engine
+                        .query_explain_only(&tenant, &expr, &grid, None, false)
+                        .await
+                    {
+                        Ok(got) => out.extend(got.statements.iter().map(|w| {
+                            let params: Vec<_> = w.params.to_vec();
+                            format!("  listed {}", lists.line(&w.sql, &params))
+                        })),
+                        Err(err) => out.push(format!("  explain-only {err:?}")),
+                    }
+                    assert_eq!(
+                        server.arrived(),
+                        from,
+                        "{}: explain-only sends nothing",
+                        case.name
+                    );
+                    LEVEL_INSTANT_SET.with(|s| s.set(None));
+                    out.join("\n") + "\n"
+                }
+
+                /// The reads outside a compiled query: discovery with and
+                /// without a selector, by name and by a regular expression,
+                /// its names listed by the label cache, asked and refused, and
+                /// asked and answered, alone and beside a selector that names
+                /// its metric; metadata; and the exemplar statements, their
+                /// rows read, and thinned when a node refuses to read them.
+                async fn text_reads(
+                    lists: &mut Lists,
+                    org: Option<&'static str>,
+                    clustered: bool,
+                ) -> String {
+                    let tenant = tenant(org);
+                    let window = DataWindow {
+                        start_ms: NOW_MS - HOUR,
+                        end_ms: NOW_MS,
+                    };
+                    let count = |stored: u64| {
+                        let mut rows = stored.to_le_bytes().to_vec();
+                        rows.extend_from_slice(&(NOW_MS - 1_000).to_le_bytes());
+                        rows.extend_from_slice(&(NOW_MS - 500).to_le_bytes());
+                        Reply::Rows(
+                            vec![("n", "UInt64"), ("lo", "Int64"), ("hi", "Int64")],
+                            rows,
+                        )
+                    };
+                    let row = || {
+                        let mut row = 9_000_001u128.to_le_bytes().to_vec();
+                        row.extend_from_slice(&(NOW_MS - 1_000).to_le_bytes());
+                        row.extend_from_slice(&1.0f64.to_le_bytes());
+                        row.extend_from_slice(&[1u8; 16]);
+                        row.extend_from_slice(&[2u8; 8]);
+                        leb(&mut row, 2);
+                        row.extend_from_slice(b"{}");
+                        Reply::Rows(
+                            vec![
+                                ("fingerprint", "UInt128"),
+                                ("unix_milli", "Int64"),
+                                ("value", "Float64"),
+                                ("trace_id", "FixedString(16)"),
+                                ("span_id", "FixedString(8)"),
+                                ("labels", "String"),
+                            ],
+                            row,
+                        )
+                    };
+                    let names = || {
+                        let mut row = Vec::new();
+                        leb(&mut row, 1);
+                        row.extend_from_slice(b"m");
+                        Reply::Rows(vec![("metric_name", "String")], row)
+                    };
+                    let mut out = String::new();
+                    let refused = || vec![Reply::Code(60)];
+                    for (name, query, replies) in [
+                        ("label_names", "", refused()),
+                        ("label_values job", "", refused()),
+                        ("label_values __name__", "", refused()),
+                        ("label_values __name__", r#"m{job="x"}"#, refused()),
+                        ("label_names", r#"m{job="x"}"#, refused()),
+                        ("series", r#"m{job="x"}"#, refused()),
+                        ("series", r#"{__name__=~"m|n"}"#, refused()),
+                        ("series", r#"{__name__=~"what?|n"}"#, refused()),
+                        ("series, names asked", r#"{__name__=~"m|n"}"#, refused()),
+                        (
+                            "series, names answered",
+                            r#"{__name__=~"m|n"}"#,
+                            vec![names(), Reply::Code(60)],
+                        ),
+                        (
+                            "series, one named and names answered",
+                            r#"m{job="x"} or {__name__=~"m|n"}"#,
+                            vec![names(), Reply::Code(60)],
+                        ),
+                        ("metadata", "", refused()),
+                        ("exemplars", "m", vec![count(2), row(), Reply::Code(60)]),
+                        (
+                            "exemplars",
+                            "m",
+                            vec![count(2), Reply::Code(158), row(), Reply::Code(60)],
+                        ),
+                    ] {
+                        let of = if query.is_empty() {
+                            Vec::new()
+                        } else {
+                            super::super::super::super::filters(query)
+                        };
+                        // Past the label cache's cap, the names are asked of
+                        // the database.
+                        let case = Case {
+                            cache: if name.starts_with("series, ") {
+                                1
+                            } else {
+                                1_000
+                            },
+                            ..case("", "", vec![])
+                        };
+                        let server = StubServer::start(Mode::Script(replies));
+                        let cache_server = StubServer::start(Mode::Code(60));
+                        out.push_str(&format!(
+                            "=== {name} | {org:?} | clustered {clustered} | {query}\n"
+                        ));
+                        let engine = engine_as(&server, &cache_server, &case, clustered).await;
+                        let from = server.recorded().len();
+                        let run = async |engine: &MetricsEngine| match name {
+                            "label_names" => {
+                                engine.label_names(&tenant, &of, window).await.map(|_| ())
+                            }
+                            "label_values job" => engine
+                                .label_values(&tenant, "job", &of, window)
+                                .await
+                                .map(|_| ()),
+                            "label_values __name__" => engine
+                                .label_values(&tenant, "__name__", &of, window)
+                                .await
+                                .map(|_| ()),
+                            name if name.starts_with("series") => {
+                                engine.series(&tenant, &of, window).await.map(|_| ())
+                            }
+                            "metadata" => {
+                                engine.metadata(&tenant, None, None, None).await.map(|_| ())
+                            }
+                            _ => engine.exemplars(&tenant, &of, window).await.map(|_| ()),
+                        };
+                        let _ = run(&engine).await;
+                        for line in lists.sent(&server, from) {
+                            out.push_str(&format!("  sent {line}\n"));
+                        }
+                        let only = engine_as(&server, &cache_server, &case, clustered)
+                            .await
+                            .explain_only();
+                        let from = server.arrived();
+                        let _ = run(&only).await;
+                        assert_eq!(server.arrived(), from, "{name}: explain-only sends nothing");
+                        for listed in only.take_explain_only().statements {
+                            let line = lists.line(&listed.sql, &listed.params);
+                            out.push_str(&format!("  listed {line}\n"));
+                        }
+                    }
+                    out
+                }
+
+                /// **T9c-1**: every parameter sent with every statement, as
+                /// step 9b-7 sends them: each earlier
+                /// step's cases, [`more`], [`at_own_length`] and [`text_reads`],
+                /// plain, explained and explain-only, by each of [`ENGINES`].
+                #[tokio::test(flavor = "multi_thread")]
+                async fn t9c_1_each_statement_is_sent_its_settings() {
+                    let mut lists = Lists::default();
+                    let mut got = String::new();
+                    let all = super::cases()
+                        .into_iter()
+                        .chain(super::s9b3::cases())
+                        .chain(super::s9b7::cases())
+                        .chain(more());
+                    for case in all {
+                        for (org, clustered) in ENGINES {
+                            got.push_str(&one(&mut lists, &case, org, clustered).await);
+                        }
+                    }
+                    for (org, clustered) in ENGINES {
+                        for case in at_own_length(org, clustered).await {
+                            got.push_str(&one(&mut lists, &case, org, clustered).await);
+                        }
+                    }
+                    for (org, clustered) in ENGINES {
+                        got.push_str(&text_reads(&mut lists, org, clustered).await);
+                    }
+                    for (number, list) in lists.0.iter().enumerate() {
+                        got.push_str(&format!("S{number} {list}\n"));
+                    }
+                    compare(
+                        "p9c_settings.txt",
+                        &got,
+                        include_str!("../../tests/golden/promql_compiler/p9c_settings.txt"),
+                    );
+                }
+
+                /// **T9c-2**: each read that builds its own settings, over
+                /// `series` series, holds no more than step 9b-7's, to the byte
+                /// ([`held`]).
+                #[test]
+                fn t9c_2_no_read_holds_more() {
+                    let empty = || vec![("SELECT", Reply::Empty(paired_header()))];
+                    let hists = || {
+                        vec![
+                            ("FROM metric_hist_samples", Reply::Empty(hist_header())),
+                            (
+                                "SELECT fingerprint, unix_milli, value",
+                                multi_rows(0..2, ROUTED_END),
+                            ),
+                        ]
+                    };
+                    let mut failures = Vec::new();
+                    for (name, series, cap, routes, statements, peak) in [
+                        ("a listed read", 200, None, empty(), 1, 71353),
+                        (
+                            "a listed read in parts",
+                            6_000,
+                            Some(100_000),
+                            empty(),
+                            12,
+                            1948854,
+                        ),
+                        (
+                            "a listed read in parts",
+                            20_000,
+                            Some(330_000),
+                            empty(),
+                            40,
+                            6785078,
+                        ),
+                        ("two listed reads merged", 200, None, empty(), 1, 125539),
+                        ("a fan-out", 200, None, empty(), 1, 123760),
+                        ("a fan-out in two", 200, Some(1_500), hists(), 2, 115035),
+                        ("a name-less read", 200, None, empty(), 1, 31229),
+                    ] {
+                        let case = more().into_iter().find(|c| c.name == name);
+                        let case = Case {
+                            series,
+                            // The label cache lists every series.
+                            cache: 100_000,
+                            cap,
+                            routes,
+                            ..case.expect("a case")
+                        };
+                        let got = held(&case, &grid());
+                        println!("T9c-2 {name} {series}: {} {}", got.statements, got.peak);
+                        if got.statements != statements || got.peak > peak {
+                            failures.push(format!(
+                                "{name} {series}: {} statements, {} bytes, want {statements}, {peak}",
+                                got.statements, got.peak
+                            ));
+                        }
+                    }
+                    assert!(failures.is_empty(), "T9c-2:\n{}", failures.join("\n"));
                 }
             }
         }
@@ -9223,22 +10090,24 @@ mod split_lookup {
         }
 
         /// `[[["i","s0"]],…]`: one group a series of [`n_series`].
-        fn keys_of(n: usize) -> String {
-            let k: Vec<String> = (0..n).map(|k| format!(r#"[["i","s{k}"]]"#)).collect();
+        fn keys_of(series: usize) -> String {
+            let k: Vec<String> = (0..series).map(|k| format!(r#"[["i","s{k}"]]"#)).collect();
             format!("[{}]", k.join(","))
         }
 
-        /// The IDs text of [`n_series`]' first `n`, in gid order.
-        fn ids_of(n: usize) -> String {
-            let k: Vec<String> = (0..n).map(|k| format!(r#""{}""#, FP + k as u128)).collect();
+        /// The IDs text of [`n_series`]' first `series`, in gid order.
+        fn ids_of(series: usize) -> String {
+            let k: Vec<String> = (0..series)
+                .map(|k| format!(r#""{}""#, FP + k as u128))
+                .collect();
             format!("[{}]", k.join(","))
         }
 
         /// A range answer: each series' labels and `(t, value bits)` points.
         type Series = Vec<(Vec<(String, String)>, Vec<(i64, u64)>)>;
 
-        fn org(t: Option<&'static str>) -> String {
-            format!("org_id = '{}'", t.unwrap_or(""))
+        fn org(org_id: Option<&'static str>) -> String {
+            format!("org_id = '{}'", org_id.unwrap_or(""))
         }
 
         /// A range answer as `(labels, points)`, in order, values by bits.
@@ -9246,12 +10115,16 @@ mod split_lookup {
             got: &Result<(QueryResult, pulsus_promql::Annotations), crate::ReadError>,
         ) -> Series {
             match got {
-                Ok((QueryResult::Matrix(m), _)) => m
+                Ok((QueryResult::Matrix(matrix), _)) => matrix
                     .iter()
-                    .map(|s| {
+                    .map(|series| {
                         (
-                            s.labels.clone(),
-                            s.points.iter().map(|(t, v)| (*t, v.to_bits())).collect(),
+                            series.labels.clone(),
+                            series
+                                .points
+                                .iter()
+                                .map(|(t, v)| (*t, v.to_bits()))
+                                .collect(),
                         )
                     })
                     .collect(),
@@ -9259,15 +10132,15 @@ mod split_lookup {
             }
         }
 
-        /// `count by (i)`'s expected answer over `p`: series `s0`… `s{n-1}`,
+        /// `count by (i)`'s expected answer over `params`: series `s0`… `s{series-1}`,
         /// each 1 at every point.
-        fn ones(n: usize, p: &MetricQueryParams) -> Series {
+        fn ones(series: usize, params: &MetricQueryParams) -> Series {
             let points: Vec<(i64, u64)> = (0..)
-                .map(|k| p.start_ms + k * p.step_ms)
-                .take_while(|t| *t <= p.end_ms)
+                .map(|k| params.start_ms + k * params.step_ms)
+                .take_while(|t| *t <= params.end_ms)
                 .map(|t| (t, 1f64.to_bits()))
                 .collect();
-            (0..n)
+            (0..series)
                 .map(|k| (vec![("i".to_string(), format!("s{k}"))], points.clone()))
                 .collect()
         }
@@ -9281,9 +10154,9 @@ mod split_lookup {
         /// the answer: 300 at every point.
         #[tokio::test(flavor = "multi_thread")]
         async fn t_p4a2_6_the_sentinel_decides_the_second_statement() {
-            let q = r#"count by (i) (m{job="x"})"#;
-            let p = thirty_hours();
-            for t in [None, Some("t2")] {
+            let query = r#"count by (i) (m{job="x"})"#;
+            let params = thirty_hours();
+            for org_id in [None, Some("t2")] {
                 for (case, mem, more, want) in [
                     (
                         "b",
@@ -9293,17 +10166,17 @@ mod split_lookup {
                             (1, 0, 1800, 1),
                             (2, 0, 1800, 1),
                         ])),
-                        ones(3, &p),
+                        ones(3, &params),
                     ),
                     (
                         "a",
                         mem_reply(&[(0, 0, 1800, 300.0)], (300, 1.0), &keys_of(1), None),
                         None,
-                        ones(1, &p)
+                        ones(1, &params)
                             .into_iter()
-                            .map(|(l, pts)| {
+                            .map(|(labels, pts)| {
                                 (
-                                    l,
+                                    labels,
                                     pts.into_iter()
                                         .map(|(t, _)| (t, 300f64.to_bits()))
                                         .collect(),
@@ -9315,15 +10188,20 @@ mod split_lookup {
                 ] {
                     let mut script = vec![series_rows(&n_series(257)), mem];
                     script.extend(more);
-                    let a = StubServer::start(Mode::Script(script));
-                    let b = StubServer::start(Mode::Code(60));
-                    let tn = tenant(t);
-                    let e = engine_over(&a, cache(&b, None, &tn).await, metrics_config()).await;
-                    let from = a.answered();
-                    let expr = pulsus_promql::parse(q).expect("parses");
-                    let got = e.query(&tn, &expr, &p).await;
-                    let sent = since(&a, from);
-                    let head = format!("({case}) {t:?}");
+                    let server = StubServer::start(Mode::Script(script));
+                    let cache_server = StubServer::start(Mode::Code(60));
+                    let tn = tenant(org_id);
+                    let engine = engine_over(
+                        &server,
+                        cache(&cache_server, None, &tn).await,
+                        metrics_config(),
+                    )
+                    .await;
+                    let from = server.answered();
+                    let expr = pulsus_promql::parse(query).expect("parses");
+                    let got = engine.query(&tn, &expr, &params).await;
+                    let sent = since(&server, from);
+                    let head = format!("({case}) {org_id:?}");
                     assert_eq!(
                         sent.len(),
                         if case == "b" { 3 } else { 2 },
@@ -9358,10 +10236,10 @@ mod split_lookup {
                         );
                         assert!(!sent[2].contains("AS mem"), "{head}: {}", sent[2]);
                     }
-                    for s in &sent {
-                        assert!(s.contains(&org(t)), "{head}: {s}");
-                        if t.is_some() {
-                            assert!(!s.contains("org_id = ''"), "{head}: {s}");
+                    for sql in &sent {
+                        assert!(sql.contains(&org(org_id)), "{head}: {sql}");
+                        if org_id.is_some() {
+                            assert!(!sql.contains("org_id = ''"), "{head}: {sql}");
                         }
                     }
                     assert_eq!(series_of(&got), want, "{head}");
@@ -9374,22 +10252,23 @@ mod split_lookup {
         /// `max_samples` 3 and are refused at 2; both tenants.
         #[tokio::test(flavor = "multi_thread")]
         async fn t_p4a2_6_the_follow_up_is_charged_by_its_runs() {
-            let q = r#"count by (i) (m{job="x"})"#;
-            for t in [None, Some("t2")] {
+            let query = r#"count by (i) (m{job="x"})"#;
+            for org_id in [None, Some("t2")] {
                 for (cap, refused) in [(3u64, false), (2, true)] {
-                    let a = StubServer::start(Mode::Script(vec![
+                    let server = StubServer::start(Mode::Script(vec![
                         series_rows(&n_series(257)),
                         mem_reply(&[], (3, 3.0), &keys_of(3), Some(&ids_of(3))),
                         count_runs(&[(0, 0, 1800, 1), (1, 0, 1800, 1), (2, 0, 1800, 1)]),
                     ]));
-                    let b = StubServer::start(Mode::Code(60));
-                    let tn = tenant(t);
+                    let cache_server = StubServer::start(Mode::Code(60));
+                    let tn = tenant(org_id);
                     let mut cfg = metrics_config();
                     cfg.max_samples = cap;
-                    let e = engine_over(&a, cache(&b, None, &tn).await, cfg).await;
-                    let expr = pulsus_promql::parse(q).expect("parses");
-                    let got = e.query(&tn, &expr, &thirty_hours()).await;
-                    let head = format!("{t:?} cap {cap}");
+                    let engine =
+                        engine_over(&server, cache(&cache_server, None, &tn).await, cfg).await;
+                    let expr = pulsus_promql::parse(query).expect("parses");
+                    let got = engine.query(&tn, &expr, &thirty_hours()).await;
+                    let head = format!("{org_id:?} cap {cap}");
                     if refused {
                         assert!(
                             matches!(
@@ -9414,11 +10293,11 @@ mod split_lookup {
         /// answered alike, so the order the stub answers them in is free.
         #[tokio::test(flavor = "multi_thread")]
         async fn t_p4a2_6_two_nodes_follow_up_together() {
-            let q = r#"count by (i) (m{job="x"}) + count by (i) (n{job="x"})"#;
-            let p = thirty_hours();
+            let query = r#"count by (i) (m{job="x"}) + count by (i) (n{job="x"})"#;
+            let params = thirty_hours();
             let runs = || count_runs(&[(0, 0, 1800, 1), (1, 0, 1800, 1), (2, 0, 1800, 1)]);
             let first = || mem_reply(&[], (3, 3.0), &keys_of(3), Some(&ids_of(3)));
-            let a = StubServer::start(Mode::Script(vec![
+            let server = StubServer::start(Mode::Script(vec![
                 series_rows(&n_series(257)),
                 series_rows(&n_series(257)),
                 first(),
@@ -9426,28 +10305,33 @@ mod split_lookup {
                 runs(),
                 runs(),
             ]));
-            let b = StubServer::start(Mode::Code(60));
-            let t = tenant(None);
-            let e = engine_over(&a, cache(&b, None, &t).await, metrics_config()).await;
-            let from = a.answered();
-            let expr = pulsus_promql::parse(q).expect("parses");
-            let got = e.query(&t, &expr, &p).await;
-            let sent = since(&a, from);
+            let cache_server = StubServer::start(Mode::Code(60));
+            let tenant = tenant(None);
+            let engine = engine_over(
+                &server,
+                cache(&cache_server, None, &tenant).await,
+                metrics_config(),
+            )
+            .await;
+            let from = server.answered();
+            let expr = pulsus_promql::parse(query).expect("parses");
+            let got = engine.query(&tenant, &expr, &params).await;
+            let sent = since(&server, from);
             assert_eq!(sent.len(), 6, "{sent:#?}");
-            for s in &sent[2..4] {
+            for sql in &sent[2..4] {
                 assert!(
-                    s.contains(ONE) && s.contains("AS mem"),
-                    "a first statement: {s}"
+                    sql.contains(ONE) && sql.contains("AS mem"),
+                    "a first statement: {sql}"
                 );
             }
             for s in &sent[4..6] {
                 assert!(s.contains("arraySort(groupArray((lo"), "a listed read: {s}");
             }
-            let want: Series = ones(3, &p)
+            let want: Series = ones(3, &params)
                 .into_iter()
-                .map(|(l, pts)| {
+                .map(|(labels, pts)| {
                     (
-                        l,
+                        labels,
                         pts.into_iter().map(|(t, _)| (t, 2f64.to_bits())).collect(),
                     )
                 })
@@ -9464,8 +10348,8 @@ mod split_lookup {
         #[tokio::test(flavor = "multi_thread")]
         async fn t_p4a2_6_a_follow_up_breach_refuses_every_follow_up() {
             use crate::metrics::render::check::{Breach, Rule};
-            let q = r#"count by (i) (m{job="x"}) + count by (i) (n{job="x"})"#;
-            let p = thirty_hours();
+            let query = r#"count by (i) (m{job="x"}) + count by (i) (n{job="x"})"#;
+            let params = thirty_hours();
             let far: Vec<String> = (1000..1003).map(lit).collect();
             let far_ids = format!(
                 "[{}]",
@@ -9474,32 +10358,37 @@ mod split_lookup {
                     .collect::<Vec<_>>()
                     .join(",")
             );
-            let lower = format!("unix_milli > {} AND ", p.start_ms - 300_000);
+            let lower = format!("unix_milli > {} AND ", params.start_ms - 300_000);
             let mut failures = Vec::new();
-            for t in [None, Some("t2")] {
+            for org_id in [None, Some("t2")] {
                 for (rule, from, to) in [
-                    (Rule::Tenancy, org(t), "org_id = 't9'".to_string()),
+                    (Rule::Tenancy, org(org_id), "org_id = 't9'".to_string()),
                     (Rule::Window, lower.clone(), String::new()),
                 ] {
-                    let a = StubServer::start(Mode::Script(vec![
+                    let server = StubServer::start(Mode::Script(vec![
                         series_rows(&n_series(257)),
                         series_rows(&n_series(257)),
                         mem_reply(&[], (3, 3.0), &keys_of(3), Some(&ids_of(3))),
                         mem_reply(&[], (3, 3.0), &keys_of(3), Some(&far_ids)),
                     ]));
-                    let b = StubServer::start(Mode::Code(60));
-                    let tn = tenant(t);
-                    let from_n = a.answered();
-                    let e = engine_over(&a, cache(&b, None, &tn).await, metrics_config()).await;
-                    let expr = pulsus_promql::parse(q).expect("parses");
+                    let cache_server = StubServer::start(Mode::Code(60));
+                    let tn = tenant(org_id);
+                    let from_n = server.answered();
+                    let engine = engine_over(
+                        &server,
+                        cache(&cache_server, None, &tn).await,
+                        metrics_config(),
+                    )
+                    .await;
+                    let expr = pulsus_promql::parse(query).expect("parses");
                     crate::metrics::render::alteration::set(
                         &[&far[0], "arraySort(groupArray((lo"],
                         &from,
                         &to,
                     );
-                    let got = e.query(&tn, &expr, &p).await.map(|_| ());
+                    let got = engine.query(&tn, &expr, &params).await.map(|_| ());
                     crate::metrics::render::alteration::clear();
-                    let sent = since(&a, from_n);
+                    let sent = since(&server, from_n);
                     let refused = matches!(
                         &got,
                         Err(crate::ReadError::Contract(Breach { rule: r, .. })) if *r == rule
@@ -9515,7 +10404,7 @@ mod split_lookup {
                         .count();
                     if !refused || !firsts || listed != 0 {
                         failures.push(format!(
-                            "{t:?} {rule:?}: {got:?}, {} sent, {listed} listed",
+                            "{org_id:?} {rule:?}: {got:?}, {} sent, {listed} listed",
                             sent.len()
                         ));
                     }
@@ -9535,13 +10424,13 @@ mod split_lookup {
         /// instant nothing is gated and nothing follows.
         #[tokio::test(flavor = "multi_thread")]
         async fn t_p4a2_6_name_less_cap_and_follow_up() {
-            let q = r#"count by (i) ({i="1"})"#;
-            let p = range(T - HOUR, T);
+            let query = r#"count by (i) ({i="1"})"#;
+            let hour_params = range(NOW_MS - HOUR, NOW_MS);
             let id = r#"["9060001"]"#;
             let keys = r#"[[["i","1"]]]"#;
             let at = MetricQueryParams {
-                start_ms: T,
-                end_ms: T,
+                start_ms: NOW_MS,
+                end_ms: NOW_MS,
                 step_ms: 0,
                 peer_view: None,
             };
@@ -9549,7 +10438,7 @@ mod split_lookup {
                 (
                     "d",
                     vec![mem_reply(&[], (50_001, 50_001.0), keys, Some(id))],
-                    range(T - HOUR, T),
+                    range(NOW_MS - HOUR, NOW_MS),
                     1,
                 ),
                 (
@@ -9558,7 +10447,7 @@ mod split_lookup {
                         mem_reply(&[], (1, 1.0), keys, Some(id)),
                         count_runs(&[(0, 0, 60, 1)]),
                     ],
-                    p,
+                    hour_params,
                     2,
                 ),
                 (
@@ -9568,15 +10457,15 @@ mod split_lookup {
                     1,
                 ),
             ] {
-                let a = StubServer::start(Mode::Script(script));
-                let b = StubServer::start(Mode::Code(60));
+                let server = StubServer::start(Mode::Script(script));
+                let cache_server = StubServer::start(Mode::Code(60));
                 let residents: Vec<(&str, usize)> = (0..200).map(|k| ("m", k)).collect();
-                let c = cache_labelled(&b, &residents, 1_000, &[]).await;
-                let e = engine_over(&a, c, metrics_config()).await;
-                let from = a.answered();
-                let expr = pulsus_promql::parse(q).expect("parses");
-                let got = e.query(&tenant(None), &expr, &params).await;
-                let sent = since(&a, from);
+                let label_cache = cache_labelled(&cache_server, &residents, 1_000, &[]).await;
+                let engine = engine_over(&server, label_cache, metrics_config()).await;
+                let from = server.answered();
+                let expr = pulsus_promql::parse(query).expect("parses");
+                let got = engine.query(&tenant(None), &expr, &params).await;
+                let sent = since(&server, from);
                 assert_eq!(sent.len(), sends, "({case}): {sent:#?}");
                 assert_eq!(sent[0].contains(ONE), case != "f", "({case}): {}", sent[0]);
                 match case {
@@ -9596,7 +10485,7 @@ mod split_lookup {
                             sent[1]
                         );
                         let points: Vec<(i64, u64)> = (0..=60)
-                            .map(|k| (T - HOUR + k * 60_000, 1f64.to_bits()))
+                            .map(|k| (NOW_MS - HOUR + k * 60_000, 1f64.to_bits()))
                             .collect();
                         let want = vec![(vec![("i".to_string(), "1".to_string())], points)];
                         assert_eq!(series_of(&got), want, "({case})");
@@ -9619,21 +10508,26 @@ mod split_lookup {
         /// by (job) (m))` at an instant: `max` lowered, `count` residual.
         #[tokio::test(flavor = "multi_thread")]
         async fn t_p4a2_9_explain_names_the_follow_up_and_the_pushed_node() {
-            let a = StubServer::start(Mode::Script(vec![
+            let server = StubServer::start(Mode::Script(vec![
                 series_rows(&n_series(257)),
                 mem_reply(&[], (3, 3.0), &keys_of(3), Some(&ids_of(3))),
                 count_runs(&[(0, 0, 1800, 1), (1, 0, 1800, 1), (2, 0, 1800, 1)]),
             ]));
-            let b = StubServer::start(Mode::Code(60));
-            let t = tenant(None);
-            let e = engine_over(&a, cache(&b, None, &t).await, metrics_config()).await;
-            let from = a.answered();
+            let cache_server = StubServer::start(Mode::Code(60));
+            let tenant = tenant(None);
+            let engine = engine_over(
+                &server,
+                cache(&cache_server, None, &tenant).await,
+                metrics_config(),
+            )
+            .await;
+            let from = server.answered();
             let expr = pulsus_promql::parse(r#"count by (i) (m{job="x"})"#).expect("parses");
-            let (_, _, explain) = e
-                .query_explained(&t, &expr, &thirty_hours())
+            let (_, _, explain) = engine
+                .query_explained(&tenant, &expr, &thirty_hours())
                 .await
                 .expect("answers");
-            let sent = since(&a, from);
+            let sent = since(&server, from);
             let stages: Vec<(&str, Option<&str>)> = explain
                 .stages
                 .iter()
@@ -9653,21 +10547,29 @@ mod split_lookup {
             assert_eq!(explain.stages[3].sql, sent[2]);
             assert_eq!(explain.stages[2].sql, sent[1]);
 
-            let a = StubServer::start(Mode::Script(vec![
+            let server = StubServer::start(Mode::Script(vec![
                 series_rows(&n_series(257)),
                 mem_reply(&[(0, 0, 0, 1.0)], (257, 1.0), r#"[[["job","x"]]]"#, None),
             ]));
-            let e = engine_over(&a, cache(&b, None, &t).await, metrics_config()).await;
+            let engine = engine_over(
+                &server,
+                cache(&cache_server, None, &tenant).await,
+                metrics_config(),
+            )
+            .await;
             let expr = pulsus_promql::parse(r#"count(max by (job) (m{job="x"}))"#).expect("parses");
             let at = MetricQueryParams {
-                start_ms: T,
-                end_ms: T,
+                start_ms: NOW_MS,
+                end_ms: NOW_MS,
                 step_ms: 0,
                 peer_view: None,
             };
-            let (_, _, explain) = e.query_explained(&t, &expr, &at).await.expect("answers");
-            let v = serde_json::to_value(&explain.plans[0]).expect("serialize");
-            let links: Vec<(String, String)> = v["links"]
+            let (_, _, explain) = engine
+                .query_explained(&tenant, &expr, &at)
+                .await
+                .expect("answers");
+            let json = serde_json::to_value(&explain.plans[0]).expect("serialize");
+            let links: Vec<(String, String)> = json["links"]
                 .as_array()
                 .expect("links")
                 .iter()
@@ -9692,23 +10594,29 @@ mod split_lookup {
         async fn t_p4a2_10_explain_only_lists_the_first_statement_and_the_follow_up() {
             let residents: Vec<(&str, usize)> = (0..200).map(|k| ("m", k)).collect();
             let at = MetricQueryParams {
-                start_ms: T,
-                end_ms: T,
+                start_ms: NOW_MS,
+                end_ms: NOW_MS,
                 step_ms: 0,
                 peer_view: None,
             };
-            for (case, p, want) in [
-                ("range", range(T - HOUR, T), vec![FOLLOWS.to_string()]),
+            for (case, params, want) in [
+                (
+                    "range",
+                    range(NOW_MS - HOUR, NOW_MS),
+                    vec![FOLLOWS.to_string()],
+                ),
                 ("instant", at, Vec::new()),
             ] {
-                let a = StubServer::start(Mode::Code(60));
-                let b = StubServer::start(Mode::Code(60));
-                let c = cache_labelled(&b, &residents, 1_000, &[]).await;
-                let only = engine_over(&a, c, metrics_config()).await.explain_only();
-                let a0 = a.arrived();
+                let server = StubServer::start(Mode::Code(60));
+                let cache_server = StubServer::start(Mode::Code(60));
+                let label_cache = cache_labelled(&cache_server, &residents, 1_000, &[]).await;
+                let only = engine_over(&server, label_cache, metrics_config())
+                    .await
+                    .explain_only();
+                let a0 = server.arrived();
                 let expr = pulsus_promql::parse(r#"count by (i) ({i="1"})"#).expect("parses");
                 let answer = only
-                    .query_explain_only(&tenant(None), &expr, &p, None, false)
+                    .query_explain_only(&tenant(None), &expr, &params, None, false)
                     .await
                     .expect("lists");
                 assert_eq!(
@@ -9723,21 +10631,25 @@ mod split_lookup {
                     "{case}"
                 );
                 assert_eq!(answer.explain.undetermined, want, "{case}");
-                assert_eq!(a.arrived(), a0, "{case}: nothing arrived");
+                assert_eq!(server.arrived(), a0, "{case}: nothing arrived");
             }
             // 7wski's route: 30 h starts before the cache's covered edge, so
             // the cache cannot list `m`, and its 300 residents in the
             // window's hours skip the split lookup; the naming stays the
             // nested lookup; the gated statement is listed with the follow-up's
             // entry, and nothing is sent.
-            for t in [None, Some("t2")] {
-                let a = StubServer::start(Mode::Code(60));
-                let b = StubServer::start(Mode::Code(60));
-                let tn = tenant(t);
-                let only = engine_over(&a, cache(&b, Some(300), &tn).await, metrics_config())
-                    .await
-                    .explain_only();
-                let a0 = a.arrived();
+            for org_id in [None, Some("t2")] {
+                let server = StubServer::start(Mode::Code(60));
+                let cache_server = StubServer::start(Mode::Code(60));
+                let tn = tenant(org_id);
+                let only = engine_over(
+                    &server,
+                    cache(&cache_server, Some(300), &tn).await,
+                    metrics_config(),
+                )
+                .await
+                .explain_only();
+                let a0 = server.arrived();
                 let expr = pulsus_promql::parse(r#"count by (i) (m{job="x"})"#).expect("parses");
                 let answer = only
                     .query_explain_only(&tn, &expr, &thirty_hours(), None, false)
@@ -9746,26 +10658,33 @@ mod split_lookup {
                 assert_eq!(
                     answer.statements.len(),
                     1,
-                    "{t:?}: {:#?}",
+                    "{org_id:?}: {:#?}",
                     answer.statements
                 );
                 let sql = &answer.statements[0].sql;
-                assert!(sql.contains(ONE) && sql.contains("AS mem"), "{t:?}: {sql}");
-                assert!(sql.contains(&org(t)), "{t:?}: {sql}");
+                assert!(
+                    sql.contains(ONE) && sql.contains("AS mem"),
+                    "{org_id:?}: {sql}"
+                );
+                assert!(sql.contains(&org(org_id)), "{org_id:?}: {sql}");
                 assert_eq!(
                     answer.explain.undetermined,
                     vec![FOLLOWS.to_string()],
-                    "{t:?}"
+                    "{org_id:?}"
                 );
-                assert_eq!(a.arrived(), a0, "{t:?}: nothing arrived");
+                assert_eq!(server.arrived(), a0, "{org_id:?}: nothing arrived");
             }
-            for t in [None, Some("t2")] {
-                let a = StubServer::start(Mode::Code(60));
-                let b = StubServer::start(Mode::Code(60));
-                let tn = tenant(t);
-                let only = engine_over(&a, cache(&b, None, &tn).await, metrics_config())
-                    .await
-                    .explain_only();
+            for org_id in [None, Some("t2")] {
+                let server = StubServer::start(Mode::Code(60));
+                let cache_server = StubServer::start(Mode::Code(60));
+                let tn = tenant(org_id);
+                let only = engine_over(
+                    &server,
+                    cache(&cache_server, None, &tn).await,
+                    metrics_config(),
+                )
+                .await
+                .explain_only();
                 let expr = pulsus_promql::parse(r#"count by (i) (m{job="x"})"#).expect("parses");
                 let answer = only
                     .query_explain_only(&tn, &expr, &thirty_hours(), None, false)
@@ -9774,14 +10693,17 @@ mod split_lookup {
                 assert_eq!(
                     answer.statements.len(),
                     1,
-                    "{t:?}: {:#?}",
+                    "{org_id:?}: {:#?}",
                     answer.statements
                 );
-                assert!(answer.statements[0].sql.ends_with("\nLIMIT 257"), "{t:?}");
+                assert!(
+                    answer.statements[0].sql.ends_with("\nLIMIT 257"),
+                    "{org_id:?}"
+                );
                 assert_eq!(
                     answer.explain.undetermined,
                     vec![super::super::super::exec::STOPPED_ENTRY.to_string()],
-                    "{t:?}"
+                    "{org_id:?}"
                 );
             }
         }
@@ -9805,43 +10727,46 @@ mod series_ids {
     use super::super::render::sample;
     use super::super::rollup::{Level, LevelSlot, Levels, slot_probe};
     use super::super::stub_server::{Mode, StubServer};
-    use super::T;
+    use super::NOW_MS;
 
     const HOUR: i64 = 3_600_000;
     /// The first series' ID; series `i` is `FP + i`.
     const FP: u128 = 7_000_000;
 
-    /// A label cache over `b` holding `n` series `m{i="1".."n"}` for the
-    /// empty tenant, covering `T − 24 h` to `T`, as `split_lookup::cache`.
-    async fn cache(b: &StubServer, n: usize) -> Arc<LabelCache> {
-        let t = Tenant::from_header(None, false).expect("the empty tenant");
-        let cache = Arc::new(LabelCache::new(stub_client(&[b]).await, cache_config()));
+    /// A label cache over `cache_server` holding `series` series `m{i="1".."n"}` for the
+    /// empty tenant, covering `NOW_MS − 24 h` to `NOW_MS`, as `split_lookup::cache`.
+    async fn cache(cache_server: &StubServer, series: usize) -> Arc<LabelCache> {
+        let tenant = Tenant::from_header(None, false).expect("the empty tenant");
+        let cache = Arc::new(LabelCache::new(
+            stub_client(&[cache_server]).await,
+            cache_config(),
+        ));
         let mut index = LabelIndex::default();
-        for i in 1..=n {
+        for i in 1..=series {
             index.apply(
                 Fingerprint::from_raw(FP + i as u128),
                 "m",
-                T - HOUR,
+                NOW_MS - HOUR,
                 0,
                 || LabelSet::from_normalized([("i".to_string(), i.to_string())]).0,
             );
         }
-        index.sweep_time_ms = T;
-        index.covered_from_ms = T - 24 * HOUR;
+        index.sweep_time_ms = NOW_MS;
+        index.covered_from_ms = NOW_MS - 24 * HOUR;
         index.generation = 1;
-        *cache.tenant_cache(&t).write_index() = index;
+        *cache.tenant_cache(&tenant).write_index() = index;
         cache
     }
 
     /// An explain-only engine over the cache, with one 720 s level.
-    async fn engine(a: &StubServer, cache: Arc<LabelCache>) -> MetricsEngine {
-        engine_at(a, cache, 0).await.0
+    async fn engine(server: &StubServer, cache: Arc<LabelCache>) -> MetricsEngine {
+        engine_at(server, cache, 0).await.0
     }
 
     /// An explain-only engine over the cache, with one 720 s level that a
     /// span of `from_ms` or more reads, and its level slot.
     async fn engine_at(
-        a: &StubServer,
+        server: &StubServer,
         cache: Arc<LabelCache>,
         from_ms: u64,
     ) -> (MetricsEngine, Arc<LevelSlot>) {
@@ -9855,34 +10780,35 @@ mod series_ids {
             shards: 1,
             counter_buckets: 0,
         });
-        let e = MetricsEngine::new(stub_client(&[a]).await, cache, metrics_config())
+        let e = MetricsEngine::new(stub_client(&[server]).await, cache, metrics_config())
             .with_rollup_levels(Arc::clone(&slot))
             .explain_only();
         (e, slot)
     }
 
-    /// The statements `q` over `[T − 20 h, T]` at 1440 s would send first.
-    async fn listed(e: &MetricsEngine, q: &str) -> Vec<String> {
-        let t = Tenant::from_header(None, false).expect("the empty tenant");
-        let p = MetricQueryParams {
-            start_ms: T - 20 * HOUR,
-            end_ms: T,
+    /// The statements `query` over `[NOW_MS − 20 h, NOW_MS]` at 1440 s would send first.
+    async fn listed(engine: &MetricsEngine, query: &str) -> Vec<String> {
+        let tenant = Tenant::from_header(None, false).expect("the empty tenant");
+        let params = MetricQueryParams {
+            start_ms: NOW_MS - 20 * HOUR,
+            end_ms: NOW_MS,
             step_ms: 1_440_000,
             peer_view: None,
         };
-        let expr = pulsus_promql::parse(q).expect("parses");
-        e.query_explain_only(&t, &expr, &p, None, false)
+        let expr = pulsus_promql::parse(query).expect("parses");
+        engine
+            .query_explain_only(&tenant, &expr, &params, None, false)
             .await
-            .unwrap_or_else(|err| panic!("{q}: {err:?}"))
+            .unwrap_or_else(|err| panic!("{query}: {err:?}"))
             .statements
             .into_iter()
             .map(|s| s.sql)
             .collect()
     }
 
-    /// The cache's `n` IDs as a statement lists them.
-    fn list(n: usize) -> String {
-        let fps: Vec<_> = (1..=n)
+    /// The cache's `series` IDs as a statement lists them.
+    fn list(series: usize) -> String {
+        let fps: Vec<_> = (1..=series)
             .map(|i| Fingerprint::from_raw(FP + i as u128).sql_literal())
             .collect();
         sample::render_fingerprint_list(&fps)
@@ -9893,20 +10819,20 @@ mod series_ids {
     /// once, as `series_ids`.
     #[tokio::test]
     async fn e1_a_level_statement_names_its_ids_once_above_256() {
-        for n in [256usize, 257] {
-            let a = StubServer::start(Mode::Code(60));
-            let b = StubServer::start(Mode::Code(60));
-            let e = engine(&a, cache(&b, n).await).await;
-            let sent = listed(&e, "sum(rate(m[24m]))").await;
-            assert_eq!(sent.len(), 1, "{n}: {sent:#?}");
+        for series in [256usize, 257] {
+            let server = StubServer::start(Mode::Code(60));
+            let cache_server = StubServer::start(Mode::Code(60));
+            let engine = engine(&server, cache(&cache_server, series).await).await;
+            let sent = listed(&engine, "sum(rate(m[24m]))").await;
+            assert_eq!(sent.len(), 1, "{series}: {sent:#?}");
             let sql = &sent[0];
-            let ids = list(n);
-            assert!(sql.contains(&ids), "{n}: the listed IDs: {sql}");
+            let ids = list(series);
+            assert!(sql.contains(&ids), "{series}: the listed IDs: {sql}");
             assert!(
                 !sql.contains("metric_series"),
-                "{n}: the listed route: {sql}"
+                "{series}: the listed route: {sql}"
             );
-            if n == 256 {
+            if series == 256 {
                 assert!(!sql.contains("series_ids"), "{sql}");
                 assert_eq!(sql.matches(ids.as_str()).count(), 4, "{sql}");
             } else {
@@ -9921,33 +10847,38 @@ mod series_ids {
     /// them from the label table) none for `without`.
     #[tokio::test]
     async fn r1_no_grouping_formats_no_member() {
-        for (q, calls) in [
+        for (query, calls) in [
             ("sum(rate(m[24m]))", 0u64),
             ("sum by (i) (rate(m[24m]))", 1),
             ("sum without (i) (rate(m[24m]))", 0),
         ] {
             members_probe::CALLS.with(|c| c.set(0));
-            let a = StubServer::start(Mode::Code(60));
-            let b = StubServer::start(Mode::Code(60));
-            let e = engine(&a, cache(&b, 300).await).await;
-            let sent = listed(&e, q).await;
-            assert_eq!(sent.len(), 1, "{q}: {sent:#?}");
-            assert_eq!(members_probe::CALLS.with(|c| c.get()), calls, "{q}");
+            let server = StubServer::start(Mode::Code(60));
+            let cache_server = StubServer::start(Mode::Code(60));
+            let e = engine(&server, cache(&cache_server, 300).await).await;
+            let sent = listed(&e, query).await;
+            assert_eq!(sent.len(), 1, "{query}: {sent:#?}");
+            assert_eq!(members_probe::CALLS.with(|c| c.get()), calls, "{query}");
         }
     }
 
     // -- issue #989 step 2.1: routes decided once -------------------------
 
-    /// On the 720 s grid: `T` is not.
-    const A: i64 = 1_764_999_360_000;
+    /// On the 720 s grid: `NOW_MS` is not.
+    const ON_LEVEL_GRID: i64 = 1_764_999_360_000;
 
-    /// The statements `q` over `p` would send first.
-    async fn listed_at(e: &MetricsEngine, q: &str, p: &MetricQueryParams) -> Vec<String> {
-        let t = Tenant::from_header(None, false).expect("the empty tenant");
-        let expr = pulsus_promql::parse(q).expect("parses");
-        e.query_explain_only(&t, &expr, p, None, false)
+    /// The statements `query` over `params` would send first.
+    async fn listed_at(
+        engine: &MetricsEngine,
+        query: &str,
+        params: &MetricQueryParams,
+    ) -> Vec<String> {
+        let tenant = Tenant::from_header(None, false).expect("the empty tenant");
+        let expr = pulsus_promql::parse(query).expect("parses");
+        engine
+            .query_explain_only(&tenant, &expr, params, None, false)
             .await
-            .unwrap_or_else(|err| panic!("{q}: {err:?}"))
+            .unwrap_or_else(|err| panic!("{query}: {err:?}"))
             .statements
             .into_iter()
             .map(|s| s.sql)
@@ -9959,16 +10890,16 @@ mod series_ids {
     /// read the routing-off window.
     #[tokio::test]
     async fn u2_5_an_instant_level_read_leads_by_the_build_age() {
-        let a = StubServer::start(Mode::Code(60));
-        let b = StubServer::start(Mode::Code(60));
-        let e = engine(&a, cache(&b, 3).await).await;
-        let p = MetricQueryParams {
-            start_ms: A,
-            end_ms: A,
+        let server = StubServer::start(Mode::Code(60));
+        let cache_server = StubServer::start(Mode::Code(60));
+        let engine = engine(&server, cache(&cache_server, 3).await).await;
+        let params = MetricQueryParams {
+            start_ms: ON_LEVEL_GRID,
+            end_ms: ON_LEVEL_GRID,
             step_ms: 0,
             peer_view: None,
         };
-        let sent = listed_at(&e, "rate(m[3h])", &p).await;
+        let sent = listed_at(&engine, "rate(m[3h])", &params).await;
         assert_eq!(sent.len(), 1, "{sent:#?}");
         let sql = &sent[0];
         assert!(
@@ -10001,20 +10932,20 @@ mod series_ids {
     /// on the request grid is read at its rounded range. `rate(m[13m])`
     /// beside `irate` (so no lattice) at 720 s: 13 min is not a whole
     /// number of 720 s buckets, so the serving path rounds it to 24 min
-    /// and reads the level from `A − 4 h − 24 min − 5 min`. Without the
+    /// and reads the level from `ON_LEVEL_GRID − 4 h − 24 min − 5 min`. Without the
     /// rounding the side reads raw samples only.
     #[tokio::test]
     async fn u2_9_a_counter_that_misses_reads_its_rounded_range() {
-        let a = StubServer::start(Mode::Code(60));
-        let b = StubServer::start(Mode::Code(60));
-        let e = engine(&a, cache(&b, 3).await).await;
-        let p = MetricQueryParams {
-            start_ms: A - 4 * HOUR,
-            end_ms: A,
+        let server = StubServer::start(Mode::Code(60));
+        let cache_server = StubServer::start(Mode::Code(60));
+        let engine = engine(&server, cache(&cache_server, 3).await).await;
+        let params = MetricQueryParams {
+            start_ms: ON_LEVEL_GRID - 4 * HOUR,
+            end_ms: ON_LEVEL_GRID,
             step_ms: 720_000,
             peer_view: None,
         };
-        let sent = listed_at(&e, "rate(m[13m]) + irate(m[13m])", &p).await;
+        let sent = listed_at(&engine, "rate(m[13m]) + irate(m[13m])", &params).await;
         assert_eq!(sent.len(), 2, "the `irate` side, then both: {sent:#?}");
         let sql = sent.iter().find(|s| s.contains("FROM metric_samples_720s"));
         let sql = sql.unwrap_or_else(|| panic!("the rounded side reads the level: {sent:#?}"));
@@ -10038,8 +10969,8 @@ mod series_ids {
             (
                 "rate(m[12m]) + irate(m[12m])",
                 MetricQueryParams {
-                    start_ms: A - 4 * HOUR,
-                    end_ms: A,
+                    start_ms: ON_LEVEL_GRID - 4 * HOUR,
+                    end_ms: ON_LEVEL_GRID,
                     step_ms: 720_000,
                     peer_view: None,
                 },
@@ -10048,8 +10979,8 @@ mod series_ids {
             (
                 "rate(m[3h])",
                 MetricQueryParams {
-                    start_ms: A,
-                    end_ms: A,
+                    start_ms: ON_LEVEL_GRID,
+                    end_ms: ON_LEVEL_GRID,
                     step_ms: 0,
                     peer_view: None,
                 },
@@ -10058,8 +10989,8 @@ mod series_ids {
             (
                 "rate(m[24m])",
                 MetricQueryParams {
-                    start_ms: T - 20 * HOUR,
-                    end_ms: T,
+                    start_ms: NOW_MS - 20 * HOUR,
+                    end_ms: NOW_MS,
                     step_ms: 1_440_000,
                     peer_view: None,
                 },
@@ -10067,19 +10998,19 @@ mod series_ids {
             ),
         ];
         let mut failures = Vec::new();
-        for (q, p, want) in cases {
-            let a = StubServer::start(Mode::Code(60));
-            let b = StubServer::start(Mode::Code(60));
-            let c = cache(&b, 3).await;
+        for (query, params, want) in cases {
+            let server = StubServer::start(Mode::Code(60));
+            let cache_server = StubServer::start(Mode::Code(60));
+            let label_cache = cache(&cache_server, 3).await;
             super::super::rollup::route_probe::CALLS.with(|c| c.set(0));
-            let e = engine(&a, c).await;
-            let sent = listed_at(&e, q, &p).await;
+            let engine = engine(&server, label_cache).await;
+            let sent = listed_at(&engine, query, &params).await;
             let asked = routes_asked();
             if asked != 1 {
-                failures.push(format!("{q}: {asked} route evaluations"));
+                failures.push(format!("{query}: {asked} route evaluations"));
             }
             if sent != want {
-                failures.push(format!("{q}: statements {sent:#?}"));
+                failures.push(format!("{query}: statements {sent:#?}"));
             }
         }
         assert!(failures.is_empty(), "U2-7:\n{}", failures.join("\n"));
@@ -10090,8 +11021,8 @@ mod series_ids {
     /// `[A − 4 h, A]` at 720 s.
     fn four_hours() -> MetricQueryParams {
         MetricQueryParams {
-            start_ms: A - 4 * HOUR,
-            end_ms: A,
+            start_ms: ON_LEVEL_GRID - 4 * HOUR,
+            end_ms: ON_LEVEL_GRID,
             step_ms: 720_000,
             peer_view: None,
         }
@@ -10099,13 +11030,14 @@ mod series_ids {
 
     /// The statements `whole`'s grid `grid` would send first.
     async fn listed_whole(
-        e: &MetricsEngine,
+        engine: &MetricsEngine,
         expr: &pulsus_promql::parser::Expr,
         whole: &WholeRequest,
         grid: &MetricQueryParams,
     ) -> Vec<String> {
-        let t = Tenant::from_header(None, false).expect("the empty tenant");
-        e.query_explain_only_whole(&t, expr, whole, grid, None, false)
+        let tenant = Tenant::from_header(None, false).expect("the empty tenant");
+        engine
+            .query_explain_only_whole(&tenant, expr, whole, grid, None, false)
             .await
             .expect("lists")
             .statements
@@ -10118,15 +11050,15 @@ mod series_ids {
     /// `compile_whole` through its evaluation.
     #[tokio::test]
     async fn v2_2_a_request_reads_the_level_slot_once() {
-        let a = StubServer::start(Mode::Code(60));
-        let b = StubServer::start(Mode::Code(60));
-        let (e, _slot) = engine_at(&a, cache(&b, 3).await, 0).await;
-        let t = Tenant::from_header(None, false).expect("the empty tenant");
+        let server = StubServer::start(Mode::Code(60));
+        let cache_server = StubServer::start(Mode::Code(60));
+        let (engine, _slot) = engine_at(&server, cache(&cache_server, 3).await, 0).await;
+        let tenant = Tenant::from_header(None, false).expect("the empty tenant");
         let expr = pulsus_promql::parse("rate(m[12m])").expect("parses");
-        let p = four_hours();
+        let params = four_hours();
         slot_probe::GETS.with(|c| c.set(0));
-        let whole = e.compile_whole(&expr, &p);
-        let _ = e.query_whole(&t, &expr, &whole, &p).await;
+        let whole = engine.compile_whole(&expr, &params);
+        let _ = engine.query_whole(&tenant, &expr, &whole, &params).await;
         assert_eq!(slot_probe::GETS.with(|c| c.get()), 1, "level slot reads");
     }
 
@@ -10135,22 +11067,22 @@ mod series_ids {
     #[tokio::test]
     async fn v2_3_the_evaluation_reads_the_compiled_level_list() {
         let expr = pulsus_promql::parse("rate(m[12m])").expect("parses");
-        let p = four_hours();
-        let a = StubServer::start(Mode::Code(60));
-        let b = StubServer::start(Mode::Code(60));
-        let (e, _slot) = engine_at(&a, cache(&b, 3).await, 0).await;
-        let whole = e.compile_whole(&expr, &p);
-        let with_level = listed_whole(&e, &expr, &whole, &p).await;
+        let params = four_hours();
+        let server = StubServer::start(Mode::Code(60));
+        let cache_server = StubServer::start(Mode::Code(60));
+        let (engine, _slot) = engine_at(&server, cache(&cache_server, 3).await, 0).await;
+        let whole = engine.compile_whole(&expr, &params);
+        let with_level = listed_whole(&engine, &expr, &whole, &params).await;
         assert!(
             with_level
                 .iter()
                 .any(|s| s.contains("FROM metric_samples_720s")),
             "the level is read: {with_level:#?}"
         );
-        let a = StubServer::start(Mode::Code(60));
-        let b = StubServer::start(Mode::Code(60));
-        let (e, slot) = engine_at(&a, cache(&b, 3).await, 0).await;
-        let whole = e.compile_whole(&expr, &p);
+        let server = StubServer::start(Mode::Code(60));
+        let cache_server = StubServer::start(Mode::Code(60));
+        let (engine, slot) = engine_at(&server, cache(&cache_server, 3).await, 0).await;
+        let whole = engine.compile_whole(&expr, &params);
         let id = whole.levels_id();
         assert_ne!(id, 0, "a level list's identity");
         slot.set(Levels {
@@ -10158,7 +11090,7 @@ mod series_ids {
             shards: 1,
             counter_buckets: 0,
         });
-        let sent = listed_whole(&e, &expr, &whole, &p).await;
+        let sent = listed_whole(&engine, &expr, &whole, &params).await;
         assert_eq!(sent, with_level, "the statements read with the level");
         assert_eq!(whole.levels_id(), id, "the identity");
     }
@@ -10168,16 +11100,16 @@ mod series_ids {
     /// too. The statements are the base's, with `with_request(whole)`.
     #[tokio::test]
     async fn v2_4_a_tail_is_routed_by_its_whole_request() {
-        let a = StubServer::start(Mode::Code(60));
-        let b = StubServer::start(Mode::Code(60));
-        let (e, _slot) = engine_at(&a, cache(&b, 3).await, 7_200_000).await;
+        let server = StubServer::start(Mode::Code(60));
+        let cache_server = StubServer::start(Mode::Code(60));
+        let (engine, _slot) = engine_at(&server, cache(&cache_server, 3).await, 7_200_000).await;
         let expr = pulsus_promql::parse("rate(m[12m])").expect("parses");
-        let whole = e.compile_whole(&expr, &four_hours());
+        let whole = engine.compile_whole(&expr, &four_hours());
         let tail = MetricQueryParams {
-            start_ms: A - HOUR,
+            start_ms: ON_LEVEL_GRID - HOUR,
             ..four_hours()
         };
-        let sent = listed_whole(&e, &expr, &whole, &tail).await;
+        let sent = listed_whole(&engine, &expr, &whole, &tail).await;
         assert!(
             sent.iter().any(|s| s.contains("FROM metric_samples_720s")),
             "the tail reads the level: {sent:#?}"
@@ -10216,30 +11148,35 @@ mod trailing_end {
         Tenant::from_header(None, false).expect("the empty tenant")
     }
 
-    /// A label cache over `b`, its last pass at `n` and its covered edge
+    /// A label cache over `cache_server`, its last pass at `now` and its covered edge
     /// at `n − 24 h`, holding `m{job="x", i}` for each `(count, newest
     /// activity)` of `groups`, and listing at most `cap` series.
-    async fn cache(b: &StubServer, n: i64, groups: &[(usize, i64)], cap: usize) -> Arc<LabelCache> {
+    async fn cache(
+        cache_server: &StubServer,
+        now: i64,
+        groups: &[(usize, i64)],
+        cap: usize,
+    ) -> Arc<LabelCache> {
         let mut cfg = cache_config();
         cfg.cache_max_series = cap as u64;
-        let cache = Arc::new(LabelCache::new(stub_client(&[b]).await, cfg));
+        let cache = Arc::new(LabelCache::new(stub_client(&[cache_server]).await, cfg));
         let mut index = LabelIndex::default();
-        let mut k = 0u128;
+        let mut added = 0u128;
         for &(count, at) in groups {
             for _ in 0..count {
-                index.apply(Fingerprint::from_raw(8_000_000 + k), "m", at, 0, || {
+                index.apply(Fingerprint::from_raw(8_000_000 + added), "m", at, 0, || {
                     LabelSet::from_normalized(
-                        [("job", "x".to_string()), ("i", k.to_string())]
+                        [("job", "x".to_string()), ("i", added.to_string())]
                             .into_iter()
                             .map(|(k, v)| (k.to_string(), v)),
                     )
                     .0
                 });
-                k += 1;
+                added += 1;
             }
         }
-        index.sweep_time_ms = n;
-        index.covered_from_ms = n - 24 * HOUR;
+        index.sweep_time_ms = now;
+        index.covered_from_ms = now - 24 * HOUR;
         index.generation = 1;
         *cache.tenant_cache(&tenant()).write_index() = index;
         cache
@@ -10250,21 +11187,21 @@ mod trailing_end {
         at.div_euclid(HOUR) * HOUR
     }
 
-    /// What an explain-only engine over `cache` lists for `q` at `p`: the
+    /// What an explain-only engine over `cache` lists for `query` at `params`: the
     /// statements, and the notes of its `series_resolution` stages.
     async fn listed(
         cache: Arc<LabelCache>,
-        q: &str,
-        p: &MetricQueryParams,
+        query: &str,
+        params: &MetricQueryParams,
     ) -> (Vec<String>, Vec<String>) {
-        let a = StubServer::start(Mode::Code(60));
-        let e =
-            MetricsEngine::new(stub_client(&[&a]).await, cache, metrics_config()).explain_only();
-        let expr = pulsus_promql::parse(q).expect("parses");
-        let got = e
-            .query_explain_only(&tenant(), &expr, p, None, false)
+        let server = StubServer::start(Mode::Code(60));
+        let engine = MetricsEngine::new(stub_client(&[&server]).await, cache, metrics_config())
+            .explain_only();
+        let expr = pulsus_promql::parse(query).expect("parses");
+        let got = engine
+            .query_explain_only(&tenant(), &expr, params, None, false)
             .await
-            .unwrap_or_else(|err| panic!("{q}: {err:?}"));
+            .unwrap_or_else(|err| panic!("{query}: {err:?}"));
         let notes = got
             .explain
             .stages
@@ -10275,12 +11212,12 @@ mod trailing_end {
         (got.statements.into_iter().map(|s| s.sql).collect(), notes)
     }
 
-    /// 30 h at 24 min ending 2 h before the pass at `n`: out of the
+    /// 30 h at 24 min ending 2 h before the pass at `now`: out of the
     /// cache's window, its end past the count's tolerance.
-    fn trailing(n: i64) -> MetricQueryParams {
+    fn trailing(now: i64) -> MetricQueryParams {
         MetricQueryParams {
-            start_ms: n - 2 * HOUR - 30 * HOUR,
-            end_ms: n - 2 * HOUR,
+            start_ms: now - 2 * HOUR - 30 * HOUR,
+            end_ms: now - 2 * HOUR,
             step_ms: STEP,
             peer_view: None,
         }
@@ -10294,17 +11231,18 @@ mod trailing_end {
     /// the lookup inside, and the note says why.
     #[tokio::test]
     async fn s3_9g_the_note_says_why_the_lookup_stays_inside() {
-        let n = now_unix_ms();
-        let a = StubServer::start(Mode::Code(60));
-        let b = StubServer::start(Mode::Code(60));
-        let c = cache(&b, n, &[(300, hour_of(n - 2 * HOUR))], 1_000).await;
-        let e = MetricsEngine::new(stub_client(&[&a]).await, c, metrics_config());
+        let now = now_unix_ms();
+        let server = StubServer::start(Mode::Code(60));
+        let cache_server = StubServer::start(Mode::Code(60));
+        let label_cache = cache(&cache_server, now, &[(300, hour_of(now - 2 * HOUR))], 1_000).await;
+        let engine =
+            MetricsEngine::new(stub_client(&[&server]).await, label_cache, metrics_config());
         let expr = pulsus_promql::parse(r#"m{job="x"}"#).expect("parses");
-        let mut s = e
-            .series_for(&tenant(), &expr, &trailing(n))
+        let mut plans = engine
+            .series_for(&tenant(), &expr, &trailing(now))
             .await
             .expect("stage S");
-        let sel = s.take_for_test(0).expect("a concrete-name selector");
+        let sel = plans.take_for_test(0).expect("a concrete-name selector");
         match sel.note() {
             super::super::series::Note::Fallback { reason, inside, .. } => {
                 assert_eq!(
@@ -10323,25 +11261,31 @@ mod trailing_end {
     /// the lookup inside, and say why.
     #[tokio::test]
     async fn s3_1g_a_lookup_certain_to_be_spent_stays_inside() {
-        let n = now_unix_ms();
-        let a = StubServer::start(Mode::Code(60));
-        let b = StubServer::start(Mode::Code(60));
-        let c = cache(&b, n, &[(300, hour_of(n - 2 * HOUR))], 1_000).await;
-        let e = MetricsEngine::new(stub_client(&[&a]).await, c, metrics_config());
+        let now = now_unix_ms();
+        let server = StubServer::start(Mode::Code(60));
+        let cache_server = StubServer::start(Mode::Code(60));
+        let label_cache = cache(&cache_server, now, &[(300, hour_of(now - 2 * HOUR))], 1_000).await;
+        let engine =
+            MetricsEngine::new(stub_client(&[&server]).await, label_cache, metrics_config());
         let expr = pulsus_promql::parse(r#"m{job="x"}"#).expect("parses");
-        let mut s = e
-            .series_for(&tenant(), &expr, &trailing(n))
+        let mut plans = engine
+            .series_for(&tenant(), &expr, &trailing(now))
             .await
             .expect("stage S");
-        assert!(s.replaced_reason_for_test(0).is_none(), "nothing replaced");
+        assert!(
+            plans.replaced_reason_for_test(0).is_none(),
+            "nothing replaced"
+        );
         assert!(
             matches!(
-                s.naming_for_test(0),
+                plans.naming_for_test(0),
                 Some(super::super::labels::LabelledResolution::SqlFallback { .. })
             ),
             "the miss is read"
         );
-        let inside = s.take_for_test(0).and_then(|sel| sel.note().into_inside());
+        let inside = plans
+            .take_for_test(0)
+            .and_then(|sel| sel.note().into_inside());
         assert_eq!(
             inside,
             Some("over 256 resident in the window's hours"),
@@ -10353,10 +11297,10 @@ mod trailing_end {
     /// 1 is not sent, and the stage says why.
     #[tokio::test]
     async fn e1_a_lookup_certain_to_be_spent_is_not_sent() {
-        let n = now_unix_ms();
-        let b = StubServer::start(Mode::Code(60));
-        let c = cache(&b, n, &[(300, hour_of(n - 2 * HOUR))], 1_000).await;
-        let (sent, notes) = listed(c, r#"m{job="x"}"#, &trailing(n)).await;
+        let now = now_unix_ms();
+        let cache_server = StubServer::start(Mode::Code(60));
+        let c = cache(&cache_server, now, &[(300, hour_of(now - 2 * HOUR))], 1_000).await;
+        let (sent, notes) = listed(c, r#"m{job="x"}"#, &trailing(now)).await;
         assert_eq!(statement_one(&sent), 0, "{sent:#?}");
         assert!(notes.iter().any(|x| x.contains(NOTE)), "{notes:#?}");
     }
@@ -10365,17 +11309,17 @@ mod trailing_end {
     /// hours (and 50 newer) send statement 1, as today; 257 do not.
     #[tokio::test]
     async fn e2_statement_one_is_sent_up_to_256_in_the_windows_hours() {
-        let n = now_unix_ms();
+        let now = now_unix_ms();
         for (inside, sends) in [(256usize, 1usize), (257, 0)] {
-            let b = StubServer::start(Mode::Code(60));
-            let c = cache(
-                &b,
-                n,
-                &[(inside, hour_of(n - 2 * HOUR)), (50, hour_of(n))],
+            let cache_server = StubServer::start(Mode::Code(60));
+            let label_cache = cache(
+                &cache_server,
+                now,
+                &[(inside, hour_of(now - 2 * HOUR)), (50, hour_of(now))],
                 1_000,
             )
             .await;
-            let (sent, notes) = listed(c, r#"m{job="x"}"#, &trailing(n)).await;
+            let (sent, notes) = listed(label_cache, r#"m{job="x"}"#, &trailing(now)).await;
             assert_eq!(statement_one(&sent), sends, "{inside}: {sent:#?}");
             assert_eq!(
                 notes.iter().any(|x| x.contains(NOTE)),
@@ -10389,17 +11333,17 @@ mod trailing_end {
     /// most 200 series of the 300: no statement 1.
     #[tokio::test]
     async fn e3_an_instant_query_skips_it_too() {
-        let n = now_unix_ms();
-        let b = StubServer::start(Mode::Code(60));
-        let c = cache(&b, n, &[(300, hour_of(n - 2 * HOUR))], 200).await;
-        let at = n - 2 * HOUR;
-        let p = MetricQueryParams {
+        let now = now_unix_ms();
+        let cache_server = StubServer::start(Mode::Code(60));
+        let label_cache = cache(&cache_server, now, &[(300, hour_of(now - 2 * HOUR))], 200).await;
+        let at = now - 2 * HOUR;
+        let params = MetricQueryParams {
             start_ms: at,
             end_ms: at,
             step_ms: 0,
             peer_view: None,
         };
-        let (sent, notes) = listed(c, r#"m{job="x"}"#, &p).await;
+        let (sent, notes) = listed(label_cache, r#"m{job="x"}"#, &params).await;
         assert_eq!(statement_one(&sent), 0, "{sent:#?}");
         assert!(notes.iter().any(|x| x.contains(NOTE)), "{notes:#?}");
     }
@@ -10408,24 +11352,35 @@ mod trailing_end {
     /// needs ClickHouse's regex engine.
     #[tokio::test]
     async fn u3_no_count_without_a_built_cache_or_with_a_server_regex() {
-        let n = now_unix_ms();
-        let w = DataWindow {
-            start_ms: n - 32 * HOUR,
-            end_ms: n - 2 * HOUR,
+        let now = now_unix_ms();
+        let window = DataWindow {
+            start_ms: now - 32 * HOUR,
+            end_ms: now - 2 * HOUR,
         };
         let job = LabelMatcher {
             key: "job".to_string(),
             op: MatchOp::Eq,
             value: "x".to_string(),
         };
-        let b = StubServer::start(Mode::Code(60));
-        let cold = Arc::new(LabelCache::new(stub_client(&[&b]).await, cache_config()));
+        let cache_server = StubServer::start(Mode::Code(60));
+        let cold = Arc::new(LabelCache::new(
+            stub_client(&[&cache_server]).await,
+            cache_config(),
+        ));
         assert_eq!(
-            cold.resident_count_in_hours(Access::Serve, &tenant(), "m", &[job], w, 10_000, 256),
+            cold.resident_count_in_hours(
+                Access::Serve,
+                &tenant(),
+                "m",
+                &[job],
+                window,
+                10_000,
+                256
+            ),
             None,
             "never built"
         );
-        let warm = cache(&b, n, &[(300, hour_of(n - 2 * HOUR))], 1_000).await;
+        let warm = cache(&cache_server, now, &[(300, hour_of(now - 2 * HOUR))], 1_000).await;
         let server_regex = LabelMatcher {
             key: "i".to_string(),
             op: MatchOp::Re,
@@ -10437,7 +11392,7 @@ mod trailing_end {
                 &tenant(),
                 "m",
                 &[server_regex],
-                w,
+                window,
                 10_000,
                 256
             ),
@@ -10453,24 +11408,25 @@ mod trailing_end {
     #[tokio::test]
     async fn e4_a_selector_the_cache_counted_is_not_counted_again() {
         use super::super::labels::hours_probe;
-        let n = now_unix_ms();
-        for (end, calls) in [(n - 60_000, 0u64), (n - 2 * HOUR, 1)] {
-            let b = StubServer::start(Mode::Code(60));
-            let c = cache(&b, n, &[(128, hour_of(n - 2 * HOUR))], 1_000).await;
-            let p = MetricQueryParams {
+        let now = now_unix_ms();
+        for (end, calls) in [(now - 60_000, 0u64), (now - 2 * HOUR, 1)] {
+            let cache_server = StubServer::start(Mode::Code(60));
+            let label_cache =
+                cache(&cache_server, now, &[(128, hour_of(now - 2 * HOUR))], 1_000).await;
+            let params = MetricQueryParams {
                 start_ms: end - 30 * HOUR,
                 end_ms: end,
                 step_ms: STEP,
                 peer_view: None,
             };
             hours_probe::CALLS.with(|x| x.set(0));
-            let (sent, _) = listed(c, r#"m{job="x"}"#, &p).await;
-            assert_eq!(statement_one(&sent), 1, "{}: {sent:#?}", n - end);
+            let (sent, _) = listed(label_cache, r#"m{job="x"}"#, &params).await;
+            assert_eq!(statement_one(&sent), 1, "{}: {sent:#?}", now - end);
             assert_eq!(
                 hours_probe::CALLS.with(|x| x.get()),
                 calls,
                 "counts in the window's hours, the end {} ms behind",
-                n - end
+                now - end
             );
         }
     }
@@ -10490,7 +11446,7 @@ mod listed_push {
     use super::super::read_cache_stub_tests::metrics_config;
     use super::super::rollup::{Level, LevelSlot, Levels};
     use super::super::stub_server::{Mode, StubServer};
-    use super::T;
+    use super::NOW_MS;
 
     const MIN: i64 = 60_000;
     const HOUR: i64 = 3_600_000;
@@ -10503,68 +11459,74 @@ mod listed_push {
     /// Series `s`'s labels.
     type Labels<'a> = &'a dyn Fn(usize) -> Vec<(String, String)>;
 
-    /// `w904_land`'s ten labels for series `s`.
-    fn w904_labels(s: usize) -> Vec<(String, String)> {
+    /// `w904_land`'s ten labels for series `series`.
+    fn w904_labels(series: usize) -> Vec<(String, String)> {
         let mut out = vec![
-            ("instance".to_string(), format!("i{s}")),
+            ("instance".to_string(), format!("i{series}")),
             ("job".to_string(), "api".to_string()),
         ];
         for (k, m) in [3, 5, 7, 11, 13, 17, 19, 23].into_iter().enumerate() {
             let key = format!("k{}", k + 1);
             let letter = (b'a' + k as u8) as char;
-            out.push((key, format!("{letter}{}", s % m)));
+            out.push((key, format!("{letter}{}", series % m)));
         }
         out
     }
 
-    /// A label cache over `b` holding, for each `(metric, n, labels)`, `n`
-    /// series of `metric` labelled by `labels(s)`; its last pass at `T`,
+    /// A label cache over `cache_server` holding, for each `(metric, series, labels)`, `series`
+    /// series of `metric` labelled by `labels(s)`; its last pass at `NOW_MS`,
     /// covered from `from`.
     async fn cache(
-        b: &StubServer,
+        cache_server: &StubServer,
         metrics: &[(&str, usize, Labels<'_>)],
         from: i64,
     ) -> Arc<LabelCache> {
         // Wide enough to list 4,000 series of a metric.
         let mut cfg = cache_config();
         cfg.cache_max_series = 50_000;
-        let cache = Arc::new(LabelCache::new(stub_client(&[b]).await, cfg));
+        let cache = Arc::new(LabelCache::new(stub_client(&[cache_server]).await, cfg));
         let mut index = LabelIndex::default();
-        for (m, (metric, n, labels)) in metrics.iter().enumerate() {
-            for s in 0..*n {
+        for (metric_index, (metric, series, labels)) in metrics.iter().enumerate() {
+            for number in 0..*series {
                 index.apply(
-                    Fingerprint::from_raw(5_000_000 + (m as u128) * 1_000_000 + s as u128),
+                    Fingerprint::from_raw(
+                        5_000_000 + (metric_index as u128) * 1_000_000 + number as u128,
+                    ),
                     metric,
-                    T - HOUR,
+                    NOW_MS - HOUR,
                     0,
-                    || LabelSet::from_normalized(labels(s)).0,
+                    || LabelSet::from_normalized(labels(number)).0,
                 );
             }
         }
-        index.sweep_time_ms = T;
+        index.sweep_time_ms = NOW_MS;
         index.covered_from_ms = from;
         index.generation = 1;
         *cache.tenant_cache(&tenant()).write_index() = index;
         cache
     }
 
-    /// What an explain-only engine with one 60 s level lists for `q` over
-    /// `steps` steps of 60 s ending at `T`: the statements, and the
+    /// What an explain-only engine with one 60 s level lists for `query` over
+    /// `steps` steps of 60 s ending at `NOW_MS`: the statements, and the
     /// explain's `(stage, statement or note)` pairs.
     async fn listed(
         cache: Arc<LabelCache>,
-        q: &str,
+        query: &str,
         steps: i64,
     ) -> (Vec<String>, Vec<(String, String)>) {
-        let got = listed_run(cache, q, steps).await;
+        let got = listed_run(cache, query, steps).await;
         let stages = got
             .explain
             .stages
             .iter()
-            .map(|s| {
+            .map(|statement| {
                 (
-                    s.name.to_string(),
-                    format!("{}\t{}", s.sql, s.note.clone().unwrap_or_default()),
+                    statement.name.to_string(),
+                    format!(
+                        "{}\t{}",
+                        statement.sql,
+                        statement.note.clone().unwrap_or_default()
+                    ),
                 )
             })
             .collect();
@@ -10574,22 +11536,22 @@ mod listed_push {
     /// [`listed`]'s explain-only run, whole.
     async fn listed_run(
         cache: Arc<LabelCache>,
-        q: &str,
+        query: &str,
         steps: i64,
     ) -> super::super::exec::ExplainOnly {
-        listed_run_with(cache, q, steps, None, false).await
+        listed_run_with(cache, query, steps, None, false).await
     }
 
     /// [`listed_run`] under a statement cap when given, and as a clustered
     /// engine when `distributed`.
     async fn listed_run_with(
         cache: Arc<LabelCache>,
-        q: &str,
+        query: &str,
         steps: i64,
         cap: Option<u64>,
         distributed: bool,
     ) -> super::super::exec::ExplainOnly {
-        let a = StubServer::start(Mode::Code(60));
+        let server = StubServer::start(Mode::Code(60));
         let slot = LevelSlot::new();
         slot.set(Levels {
             levels: vec![Level {
@@ -10604,23 +11566,24 @@ mod listed_push {
             distributed,
             ..metrics_config()
         };
-        let e = MetricsEngine::new(stub_client(&[&a]).await, cache, cfg)
+        let engine = MetricsEngine::new(stub_client(&[&server]).await, cache, cfg)
             .with_rollup_levels(Arc::new(slot))
             .explain_only();
-        let e = match cap {
-            Some(c) => e.with_statement_cap(c),
-            None => e,
+        let engine = match cap {
+            Some(c) => engine.with_statement_cap(c),
+            None => engine,
         };
-        let p = MetricQueryParams {
-            start_ms: T - (steps - 1) * MIN,
-            end_ms: T,
+        let params = MetricQueryParams {
+            start_ms: NOW_MS - (steps - 1) * MIN,
+            end_ms: NOW_MS,
             step_ms: MIN,
             peer_view: None,
         };
-        let expr = pulsus_promql::parse(q).expect("parses");
-        e.query_explain_only(&tenant(), &expr, &p, None, false)
+        let expr = pulsus_promql::parse(query).expect("parses");
+        engine
+            .query_explain_only(&tenant(), &expr, &params, None, false)
             .await
-            .unwrap_or_else(|err| panic!("{q}: {err:?}"))
+            .unwrap_or_else(|err| panic!("{query}: {err:?}"))
     }
 
     fn declined(stages: &[(String, String)]) -> bool {
@@ -10631,39 +11594,39 @@ mod listed_push {
 
     /// The 4,000-series cache of `metrics`, covered through 346 steps and
     /// their lookback.
-    async fn four_thousand(b: &StubServer, metrics: &[&str]) -> Arc<LabelCache> {
+    async fn four_thousand(cache_server: &StubServer, metrics: &[&str]) -> Arc<LabelCache> {
         let w: Labels<'_> = &w904_labels;
         let specs: Vec<(&str, usize, Labels<'_>)> =
             metrics.iter().map(|m| (*m, 4_000, w)).collect();
-        cache(b, &specs, T - 346 * MIN - 5 * MIN - HOUR).await
+        cache(cache_server, &specs, NOW_MS - 346 * MIN - 5 * MIN - HOUR).await
     }
 
-    /// Asserts `q` over 346 steps is pushed in one statement naming its IDs
+    /// Asserts `query` over 346 steps is pushed in one statement naming its IDs
     /// once, with no members' label text, no decline and no routed read.
-    async fn pushed_alone(q: &str) {
-        let b = StubServer::start(Mode::Code(60));
-        let (sent, stages) = listed(four_thousand(&b, &["m"]).await, q, 346).await;
+    async fn pushed_alone(query: &str) {
+        let cache_server = StubServer::start(Mode::Code(60));
+        let (sent, stages) = listed(four_thousand(&cache_server, &["m"]).await, query, 346).await;
         assert!(
             stages
                 .iter()
                 .any(|(n, s)| n == "series_resolution" && s.contains("label cache: 4000")),
-            "{q}: {stages:#?}"
+            "{query}: {stages:#?}"
         );
-        assert!(!declined(&stages), "{q}: {stages:#?}");
+        assert!(!declined(&stages), "{query}: {stages:#?}");
         assert!(
             !stages.iter().any(|(n, _)| n == "rollup_piece"),
-            "{q}: a routed read: {stages:#?}"
+            "{query}: a routed read: {stages:#?}"
         );
-        assert_eq!(sent.len(), 1, "{q}: {sent:#?}");
+        assert_eq!(sent.len(), 1, "{query}: {sent:#?}");
         assert_eq!(
             sent[0].matches("AS series_ids").count(),
             1,
-            "{q}: {}",
+            "{query}: {}",
             sent[0]
         );
         assert!(
             !sent[0].contains("JSONExtractKeysAndValues(m.3"),
-            "{q}: members' label text: {}",
+            "{query}: members' label text: {}",
             sent[0]
         );
     }
@@ -10678,18 +11641,19 @@ mod listed_push {
     /// **U1-2**: the same with `by` and `without`.
     #[tokio::test]
     async fn u1_2_a_large_listed_grouped_sum_is_pushed() {
-        let b = StubServer::start(Mode::Code(60));
-        for q in [
+        let cache_server = StubServer::start(Mode::Code(60));
+        for query in [
             "sum by (k1) (rate(m[5m]))",
             "sum without (instance) (rate(m[5m]))",
         ] {
-            let (sent, stages) = listed(four_thousand(&b, &["m"]).await, q, 346).await;
-            assert!(!declined(&stages), "{q}: {stages:#?}");
-            assert_eq!(sent.len(), 1, "{q}: {sent:#?}");
+            let (sent, stages) =
+                listed(four_thousand(&cache_server, &["m"]).await, query, 346).await;
+            assert!(!declined(&stages), "{query}: {stages:#?}");
+            assert_eq!(sent.len(), 1, "{query}: {sent:#?}");
             assert_eq!(
                 sent[0].matches("AS series_ids").count(),
                 1,
-                "{q}: {}",
+                "{query}: {}",
                 sent[0]
             );
         }
@@ -10697,28 +11661,31 @@ mod listed_push {
         // labels read from the label table by `series_ids`, its groups
         // numbered, and each key returned once, by the same tenant, name
         // and IDs.
-        let q = "sum without (instance) (rate(m[5m]))";
-        let (sent, _) = listed(four_thousand(&b, &["m"]).await, q, 346).await;
+        let query = "sum without (instance) (rate(m[5m]))";
+        let (sent, _) = listed(four_thousand(&cache_server, &["m"]).await, query, 346).await;
         let sql = &sent[0];
-        assert!(!sql.contains("'{\""), "{q}: label text: {sql}");
+        assert!(!sql.contains("'{\""), "{query}: label text: {sql}");
         assert!(
             sql.contains("dense_rank() OVER (ORDER BY gk)"),
-            "{q}: {sql}"
+            "{query}: {sql}"
         );
-        assert!(sql.contains("GROUP BY gx, gi"), "{q}: {sql}");
+        assert!(sql.contains("GROUP BY gx, gi"), "{query}: {sql}");
         let member = "FROM metric_labels\n";
-        assert!(sql.contains(member), "{q}: {sql}");
+        assert!(sql.contains(member), "{query}: {sql}");
         let keys = sql
             .split_once("toUInt8(2) AS arm")
             .map(|(_, k)| k)
-            .unwrap_or_else(|| panic!("{q}: no key arm: {sql}"));
+            .unwrap_or_else(|| panic!("{query}: no key arm: {sql}"));
         for part in [
             member,
             "org_id = ''",
             "metric_name = 'm'",
             "fingerprint IN (SELECT arrayJoin(series_ids))",
         ] {
-            assert!(keys.contains(part), "{q}: the key arm lacks {part}: {keys}");
+            assert!(
+                keys.contains(part),
+                "{query}: the key arm lacks {part}: {keys}"
+            );
         }
     }
 
@@ -10727,9 +11694,9 @@ mod listed_push {
     /// holds the node's entry and none for its two selectors.
     #[tokio::test]
     async fn u1_3_a_large_listed_join_is_pushed() {
-        let b = StubServer::start(Mode::Code(60));
-        let q = "sum(rate(m[5m]) / rate(m2[5m]))";
-        let got = listed_run(four_thousand(&b, &["m", "m2"]).await, q, 346).await;
+        let cache_server = StubServer::start(Mode::Code(60));
+        let query = "sum(rate(m[5m]) / rate(m2[5m]))";
+        let got = listed_run(four_thousand(&cache_server, &["m", "m2"]).await, query, 346).await;
         let stages = &got.explain.stages;
         let declines: Vec<&str> = stages
             .iter()
@@ -10740,25 +11707,33 @@ mod listed_push {
             .iter()
             .filter(|s| s.name == "pushed_aggregate")
             .count();
-        assert!(declines.is_empty(), "{q}: {declines:?}");
-        assert_eq!((pushed, got.statements.len()), (1, 1), "{q}: {stages:#?}");
-        let u = &got.explain.undetermined;
-        let count = |p: &str| u.iter().filter(|e| e.starts_with(p)).count();
-        assert_eq!((count("node "), count("selector ")), (1, 0), "{q}: {u:?}");
+        assert!(declines.is_empty(), "{query}: {declines:?}");
+        assert_eq!(
+            (pushed, got.statements.len()),
+            (1, 1),
+            "{query}: {stages:#?}"
+        );
+        let undetermined = &got.explain.undetermined;
+        let count = |p: &str| undetermined.iter().filter(|e| e.starts_with(p)).count();
+        assert_eq!(
+            (count("node "), count("selector ")),
+            (1, 0),
+            "{query}: {undetermined:?}"
+        );
     }
 
     /// The text inside each `IN (` … `)` of `sql` that opens a sub-select,
     /// to its matching parenthesis.
     fn in_subselects(sql: &str) -> impl Iterator<Item = &str> {
-        sql.match_indices(" IN (").filter_map(move |(i, m)| {
-            let start = i + m.len();
+        sql.match_indices(" IN (").filter_map(move |(i, opening)| {
+            let start = i + opening.len();
             let rest = &sql[start..];
             if !rest.trim_start().starts_with("SELECT") {
                 return None;
             }
             let mut depth = 1usize;
-            for (j, c) in rest.char_indices() {
-                match c {
+            for (j, character) in rest.char_indices() {
+                match character {
                     '(' => depth += 1,
                     ')' => {
                         depth -= 1;
@@ -10786,8 +11761,8 @@ mod listed_push {
             ("fallback_to_stale_replicas_for_distributed_queries", "1"),
             ("prefer_localhost_replica", "1"),
         ];
-        let first = T - 345 * MIN;
-        let covered = T - 346 * MIN - 5 * MIN - HOUR;
+        let first = NOW_MS - 345 * MIN;
+        let covered = NOW_MS - 346 * MIN - 5 * MIN - HOUR;
         // `(row, query, series of m, series of m2, covered from, cap)`, and
         // per statement wanted, in sorted order of `(lag guard)`: `true`
         // where it holds all three.
@@ -10864,7 +11839,7 @@ mod listed_push {
                     "sum(rate(m[5m]))",
                     129,
                     0,
-                    T - 30 * MIN,
+                    NOW_MS - 30 * MIN,
                     false,
                 ),
                 &[false],
@@ -10881,20 +11856,20 @@ mod listed_push {
                 &[true],
             ),
         ];
-        let w: Labels<'_> = &w904_labels;
+        let label_of: Labels<'_> = &w904_labels;
         let mut failures = Vec::new();
         let mut nested = Vec::new();
-        for ((row, q, n_m, n_m2, from, tables), want) in rows {
-            let b = StubServer::start(Mode::Code(60));
-            let mut specs: Vec<(&str, usize, Labels<'_>)> = vec![("m", n_m, w)];
+        for ((row, query, n_m, n_m2, from, tables), want) in rows {
+            let cache_server = StubServer::start(Mode::Code(60));
+            let mut specs: Vec<(&str, usize, Labels<'_>)> = vec![("m", n_m, label_of)];
             if n_m2 > 0 {
-                specs.push(("m2", n_m2, w));
+                specs.push(("m2", n_m2, label_of));
             }
-            let c = cache(&b, &specs, from).await;
+            let label_cache = cache(&cache_server, &specs, from).await;
             // Row 8: row 2 at its node's own length, so the node does not
             // fit and P3b's table form is sent.
             let cap = if tables {
-                let at = listed_run_with(Arc::clone(&c), q, 346, None, true).await;
+                let at = listed_run_with(Arc::clone(&label_cache), query, 346, None, true).await;
                 let len: Vec<u64> = at.statements.iter().map(|s| s.sql.len() as u64).collect();
                 if len.len() != 1 {
                     failures.push(format!("row {row}: the uncapped node: {len:?}"));
@@ -10904,7 +11879,7 @@ mod listed_push {
             } else {
                 None
             };
-            let got = listed_run_with(c, q, 346, cap, true).await;
+            let got = listed_run_with(label_cache, query, 346, cap, true).await;
             let declined: Vec<&str> = got
                 .explain
                 .stages
@@ -10966,14 +11941,19 @@ mod listed_push {
     /// `sum(rate(m[5m]))` over 4,097 steps (the counted members past
     /// 50,000, series × steps past 1,048,576).
     async fn u1_4_run() -> (Vec<String>, Vec<(String, String)>) {
-        let b = StubServer::start(Mode::Code(60));
+        let cache_server = StubServer::start(Mode::Code(60));
         let wide: Labels<'_> = &|s: usize| {
             (0..200)
                 .map(|k| (format!("l{k:03}"), format!("v{s}")))
                 .collect()
         };
-        let c = cache(&b, &[("m", 256, wide)], T - 4_097 * MIN - 5 * MIN - HOUR).await;
-        listed(c, "sum(rate(m[5m]))", 4_097).await
+        let label_cache = cache(
+            &cache_server,
+            &[("m", 256, wide)],
+            NOW_MS - 4_097 * MIN - 5 * MIN - HOUR,
+        )
+        .await;
+        listed(label_cache, "sum(rate(m[5m]))", 4_097).await
     }
 
     /// **U1-4**, amended by P4c (T-P4c-4): that node, on a range grid of
@@ -11063,7 +12043,7 @@ mod shapes {
     use super::super::rollup::{Level, LevelSlot, Levels};
     use super::super::shape::ShapeKind;
     use super::super::stub_server::{Mode, Reply, StubServer};
-    use super::T;
+    use super::NOW_MS;
 
     const HOUR: i64 = 3_600_000;
     /// The first fixture fingerprint, as `split_lookup`'s.
@@ -11077,24 +12057,28 @@ mod shapes {
         Tenant::from_header(None, false).expect("the empty tenant")
     }
 
-    /// A label cache over `b` holding `residents`, the k-th as `FP +
-    /// 60,000 + k`, each registered an hour before `T`: last pass at `T`,
-    /// covered edge at `T − 24 h`, a series cap of 1,000.
-    async fn cache(b: &StubServer, residents: Vec<Resident>) -> Arc<LabelCache> {
-        cache_in(b, residents, &tenant()).await
+    /// A label cache over `cache_server` holding `residents`, the k-th as `FP +
+    /// 60,000 + k`, each registered an hour before `NOW_MS`: last pass at `NOW_MS`,
+    /// covered edge at `NOW_MS − 24 h`, a series cap of 1,000.
+    async fn cache(cache_server: &StubServer, residents: Vec<Resident>) -> Arc<LabelCache> {
+        cache_in(cache_server, residents, &tenant()).await
     }
 
-    /// [`cache`], in tenant `t`.
-    async fn cache_in(b: &StubServer, residents: Vec<Resident>, t: &Tenant) -> Arc<LabelCache> {
+    /// [`cache`], in tenant `tenant`.
+    async fn cache_in(
+        cache_server: &StubServer,
+        residents: Vec<Resident>,
+        tenant: &Tenant,
+    ) -> Arc<LabelCache> {
         let mut config = cache_config();
         config.cache_max_series = 1_000;
-        let cache = Arc::new(LabelCache::new(stub_client(&[b]).await, config));
+        let cache = Arc::new(LabelCache::new(stub_client(&[cache_server]).await, config));
         let mut index = LabelIndex::default();
-        for (k, (name, labels)) in residents.into_iter().enumerate() {
+        for (series, (name, labels)) in residents.into_iter().enumerate() {
             index.apply(
-                Fingerprint::from_raw(FP + 60_000 + k as u128),
+                Fingerprint::from_raw(FP + 60_000 + series as u128),
                 name,
-                T - HOUR,
+                NOW_MS - HOUR,
                 0,
                 || {
                     LabelSet::from_normalized(
@@ -11104,10 +12088,10 @@ mod shapes {
                 },
             );
         }
-        index.sweep_time_ms = T;
-        index.covered_from_ms = T - 24 * HOUR;
+        index.sweep_time_ms = NOW_MS;
+        index.covered_from_ms = NOW_MS - 24 * HOUR;
         index.generation = 1;
-        *cache.tenant_cache(t).write_index() = index;
+        *cache.tenant_cache(tenant).write_index() = index;
         cache
     }
 
@@ -11139,27 +12123,27 @@ mod shapes {
         lookup_n(3)
     }
 
-    /// A split lookup's answer: `n` series `m{job="x", i="s<k>"}`.
-    fn lookup_n(n: u128) -> Reply {
+    /// A split lookup's answer: `series` series `m{job="x", i="s<k>"}`.
+    fn lookup_n(series: u128) -> Reply {
         let mut out = Vec::new();
-        for k in 0..n {
-            out.extend_from_slice(&(FP + k).to_le_bytes());
+        for series in 0..series {
+            out.extend_from_slice(&(FP + series).to_le_bytes());
             let (labels, _) = LabelSet::from_normalized([
                 ("job".to_string(), "x".to_string()),
-                ("i".to_string(), format!("s{k}")),
+                ("i".to_string(), format!("s{series}")),
             ]);
-            for s in ["m", labels.to_canonical_json().as_str()] {
-                let mut n = s.len();
+            for text in ["m", labels.to_canonical_json().as_str()] {
+                let mut left = text.len();
                 loop {
-                    let byte = (n & 0x7f) as u8;
-                    n >>= 7;
-                    if n == 0 {
+                    let byte = (left & 0x7f) as u8;
+                    left >>= 7;
+                    if left == 0 {
                         out.push(byte);
                         break;
                     }
                     out.push(byte | 0x80);
                 }
-                out.extend_from_slice(s.as_bytes());
+                out.extend_from_slice(text.as_bytes());
             }
         }
         Reply::Rows(
@@ -11197,7 +12181,11 @@ mod shapes {
         ColdLevel(Reply),
     }
 
-    async fn engine(a: &StubServer, b: &StubServer, fixture: &Fixture) -> MetricsEngine {
+    async fn engine(
+        server: &StubServer,
+        cache_server: &StubServer,
+        fixture: &Fixture,
+    ) -> MetricsEngine {
         let (residents, levels) = match fixture {
             Fixture::Cached(r) => (Some(r.clone()), false),
             Fixture::Level(r) => (Some(r.clone()), true),
@@ -11205,30 +12193,33 @@ mod shapes {
             Fixture::ColdLevel(_) => (None, true),
         };
         let cache = match residents {
-            Some(r) => cache(b, r).await,
-            None => Arc::new(LabelCache::new(stub_client(&[b]).await, cache_config())),
+            Some(r) => cache(cache_server, r).await,
+            None => Arc::new(LabelCache::new(
+                stub_client(&[cache_server]).await,
+                cache_config(),
+            )),
         };
-        let e = MetricsEngine::new(stub_client(&[a]).await, cache, metrics_config());
+        let engine = MetricsEngine::new(stub_client(&[server]).await, cache, metrics_config());
         if levels {
-            e.with_rollup_levels(level())
+            engine.with_rollup_levels(level())
         } else {
-            e
+            engine
         }
     }
 
     fn hour() -> MetricQueryParams {
         MetricQueryParams {
-            start_ms: T - HOUR,
-            end_ms: T,
+            start_ms: NOW_MS - HOUR,
+            end_ms: NOW_MS,
             step_ms: 60_000,
             peer_view: None,
         }
     }
 
-    fn at(t: i64) -> MetricQueryParams {
+    fn at(at_ms: i64) -> MetricQueryParams {
         MetricQueryParams {
-            start_ms: t,
-            end_ms: t,
+            start_ms: at_ms,
+            end_ms: at_ms,
             step_ms: 0,
             peer_view: None,
         }
@@ -11261,21 +12252,21 @@ mod shapes {
                 3,
                 r#"count by (job) (m{job="x"})"#,
                 Fixture::Cached(a()),
-                at(T),
+                at(NOW_MS),
                 vec![Instant],
             ),
             (
                 4,
                 r#"count(m{job="x"})"#,
                 Fixture::Cold(e7_lookup()),
-                at(T),
+                at(NOW_MS),
                 vec![Instant],
             ),
             (
                 5,
                 r#"max by (i) (g{job="x"})"#,
                 Fixture::Cached(g()),
-                at(T),
+                at(NOW_MS),
                 vec![Instant],
             ),
             (
@@ -11317,7 +12308,7 @@ mod shapes {
                 11,
                 r#"count({i="1"})"#,
                 Fixture::Cached(d()),
-                at(T),
+                at(NOW_MS),
                 vec![IndexPush],
             ),
             (
@@ -11338,7 +12329,7 @@ mod shapes {
                 14,
                 r#"count({__name__=~"m|n"})"#,
                 Fixture::Cached(d()),
-                at(T),
+                at(NOW_MS),
                 vec![GroupsInstant],
             ),
             (
@@ -11380,7 +12371,7 @@ mod shapes {
                 20,
                 r#"count by (i) ({__name__=~"m|n"})"#,
                 Fixture::Cached(d()),
-                at(T),
+                at(NOW_MS),
                 vec![GroupsInstant],
             ),
             // T-P4a2-12: a split lookup over 256 rows keeps the lookup,
@@ -11400,18 +12391,18 @@ mod shapes {
     #[tokio::test(flavor = "multi_thread")]
     async fn t4_1_each_selector_has_one_shape() {
         let mut failures = Vec::new();
-        for (n, q, fixture, p, want) in t4_1_cases() {
+        for (number, query, fixture, params, want) in t4_1_cases() {
             let stub = match &fixture {
                 Fixture::Cold(reply) => Mode::Script(vec![reply.clone()]),
                 _ => Mode::Code(60),
             };
-            let a = StubServer::start(stub);
-            let b = StubServer::start(Mode::Code(60));
-            let e = engine(&a, &b, &fixture).await;
-            let expr = pulsus_promql::parse(q).expect("parses");
-            match e.shapes_for(&tenant(), &expr, &p).await {
+            let server = StubServer::start(stub);
+            let cache_server = StubServer::start(Mode::Code(60));
+            let engine = engine(&server, &cache_server, &fixture).await;
+            let expr = pulsus_promql::parse(query).expect("parses");
+            match engine.shapes_for(&tenant(), &expr, &params).await {
                 Ok(got) if got == want => {}
-                other => failures.push(format!("#{n} {q}: {other:?}, want {want:?}")),
+                other => failures.push(format!("#{number} {query}: {other:?}, want {want:?}")),
             }
         }
         assert!(failures.is_empty(), "T4-1:\n{}", failures.join("\n"));
@@ -11460,25 +12451,28 @@ mod shapes {
             ),
         ];
         let mut failures = Vec::new();
-        for (q, fixture, p, (kind, lookup, allocations)) in cases {
+        for (query, fixture, params, (kind, lookup, allocations)) in cases {
             let stub = match &fixture {
                 Fixture::Cold(reply) | Fixture::ColdLevel(reply) => {
                     Mode::Script(vec![reply.clone()])
                 }
                 _ => Mode::Code(60),
             };
-            let a = StubServer::start(stub);
-            let b = StubServer::start(Mode::Code(60));
-            let e = engine(&a, &b, &fixture).await;
-            let expr = pulsus_promql::parse(q).expect("parses");
+            let server = StubServer::start(stub);
+            let cache_server = StubServer::start(Mode::Code(60));
+            let engine = engine(&server, &cache_server, &fixture).await;
+            let expr = pulsus_promql::parse(query).expect("parses");
             let want = vec![ChoiceCount {
                 kind,
                 lookup,
                 allocations,
             }];
-            match e.shape_allocations_for(&tenant(), &expr, &p).await {
+            match engine
+                .shape_allocations_for(&tenant(), &expr, &params)
+                .await
+            {
                 Ok(got) if got == want => {}
-                other => failures.push(format!("{q}: {other:?}, want {want:?}")),
+                other => failures.push(format!("{query}: {other:?}, want {want:?}")),
             }
         }
         assert!(failures.is_empty(), "T-P4b-5:\n{}", failures.join("\n"));
@@ -11518,21 +12512,21 @@ mod shapes {
             ),
         ];
         let mut failures = Vec::new();
-        for (q, fixture, p, kind) in cases {
+        for (query, fixture, params, kind) in cases {
             let stub = match &fixture {
                 Fixture::Cold(reply) | Fixture::ColdLevel(reply) => {
                     Mode::Script(vec![reply.clone()])
                 }
                 _ => Mode::Code(60),
             };
-            let a = StubServer::start(stub);
-            let b = StubServer::start(Mode::Code(60));
-            let e = engine(&a, &b, &fixture).await;
-            let expr = pulsus_promql::parse(q).expect("parses");
+            let server = StubServer::start(stub);
+            let cache_server = StubServer::start(Mode::Code(60));
+            let engine = engine(&server, &cache_server, &fixture).await;
+            let expr = pulsus_promql::parse(query).expect("parses");
             let want = vec![kind];
-            match e.shapes_for(&tenant(), &expr, &p).await {
+            match engine.shapes_for(&tenant(), &expr, &params).await {
                 Ok(got) if got == want => {}
-                other => failures.push(format!("{q} {p:?}: {other:?}, want {want:?}")),
+                other => failures.push(format!("{query} {params:?}: {other:?}, want {want:?}")),
             }
         }
         assert!(failures.is_empty(), "T-P4b-5:\n{}", failures.join("\n"));
@@ -11554,24 +12548,24 @@ mod shapes {
         let mut failures = Vec::new();
         for org in [None, Some("t2")] {
             let header = org.map(http::HeaderValue::from_static);
-            let t = Tenant::from_header(header.as_ref(), false).expect("a tenant");
-            for (q, node) in [
+            let tenant = Tenant::from_header(header.as_ref(), false).expect("a tenant");
+            for (query, node) in [
                 ("max by (job) (m)", true),
                 ("count(m)", true),
                 (r#"count(m{i="nope"}) or vector(1)"#, false),
             ] {
-                let head = format!("{q} {org:?}");
-                let a = StubServer::start(Mode::Code(60));
-                let b = StubServer::start(Mode::Code(60));
+                let head = format!("{query} {org:?}");
+                let server = StubServer::start(Mode::Code(60));
+                let cache_server = StubServer::start(Mode::Code(60));
                 let mut config = cache_config();
                 config.cache_max_series = 1_000;
-                let cache = Arc::new(LabelCache::new(stub_client(&[&b]).await, config));
+                let cache = Arc::new(LabelCache::new(stub_client(&[&cache_server]).await, config));
                 let mut index = LabelIndex::default();
-                for (k, (name, labels)) in d().into_iter().enumerate() {
+                for (series, (name, labels)) in d().into_iter().enumerate() {
                     index.apply(
-                        Fingerprint::from_raw(FP + 60_000 + k as u128),
+                        Fingerprint::from_raw(FP + 60_000 + series as u128),
                         name,
-                        T - HOUR,
+                        NOW_MS - HOUR,
                         0,
                         || {
                             LabelSet::from_normalized(
@@ -11581,16 +12575,17 @@ mod shapes {
                         },
                     );
                 }
-                index.sweep_time_ms = T;
-                index.covered_from_ms = T - 24 * HOUR;
+                index.sweep_time_ms = NOW_MS;
+                index.covered_from_ms = NOW_MS - 24 * HOUR;
                 index.generation = 1;
-                *cache.tenant_cache(&t).write_index() = index;
-                let e = MetricsEngine::new(stub_client(&[&a]).await, cache, metrics_config())
-                    .with_rollup_levels(level())
-                    .explain_only();
-                let expr = pulsus_promql::parse(q).expect("parses");
-                let got = match e
-                    .query_explain_only(&t, &expr, &four_hours(), None, false)
+                *cache.tenant_cache(&tenant).write_index() = index;
+                let engine =
+                    MetricsEngine::new(stub_client(&[&server]).await, cache, metrics_config())
+                        .with_rollup_levels(level())
+                        .explain_only();
+                let expr = pulsus_promql::parse(query).expect("parses");
+                let got = match engine
+                    .query_explain_only(&tenant, &expr, &four_hours(), None, false)
                     .await
                 {
                     Ok(got) => got,
@@ -11600,9 +12595,12 @@ mod shapes {
                     }
                 };
                 let names: Vec<&str> = got.explain.stages.iter().map(|s| s.name).collect();
-                let u = &got.explain.undetermined;
-                if !a.recorded().is_empty() {
-                    failures.push(format!("{head}: {} statements sent", a.recorded().len()));
+                let undetermined = &got.explain.undetermined;
+                if !server.recorded().is_empty() {
+                    failures.push(format!(
+                        "{head}: {} statements sent",
+                        server.recorded().len()
+                    ));
                 }
                 if node {
                     let route = names.iter().position(|n| *n == "rollup_route");
@@ -11612,13 +12610,15 @@ mod shapes {
                         });
                     let ok = matches!((route, fetch), (Some(r), Some(f)) if f == r + 1)
                         && !names.contains(&"rollup_piece")
-                        && u.len() == 1
-                        && u[0].starts_with("node 0: ")
+                        && undetermined.len() == 1
+                        && undetermined[0].starts_with("node 0: ")
                         && got.statements.len() == 1
                         && fetch
                             .is_some_and(|f| got.explain.stages[f].sql == got.statements[0].sql);
                     if !ok {
-                        failures.push(format!("{head}: stages {names:?}, undetermined {u:?}"));
+                        failures.push(format!(
+                            "{head}: stages {names:?}, undetermined {undetermined:?}"
+                        ));
                     }
                 } else {
                     let declined = got.explain.stages.iter().any(|s| {
@@ -11626,15 +12626,17 @@ mod shapes {
                     });
                     let ok = declined
                         && names.contains(&"rollup_piece")
-                        && u.len() == 1
-                        && u[0].starts_with("selector 0: ")
+                        && undetermined.len() == 1
+                        && undetermined[0].starts_with("selector 0: ")
                         && got.statements.len() == 1;
                     if !ok {
-                        failures.push(format!("{head}: stages {names:?}, undetermined {u:?}"));
+                        failures.push(format!(
+                            "{head}: stages {names:?}, undetermined {undetermined:?}"
+                        ));
                     }
                 }
-                for w in &got.statements {
-                    let mut set: Vec<String> = w
+                for statement in &got.statements {
+                    let mut set: Vec<String> = statement
                         .params
                         .iter()
                         .filter(|(k, _)| lag.iter().any(|l| l.starts_with(&format!("{k}="))))
@@ -11666,15 +12668,15 @@ mod shapes {
             ("flags", "UInt8"),
             ("t", "Int64"),
         ];
-        let row = |arm: u8, agg: f64, t: i64| {
-            let mut v = vec![arm];
+        let row = |arm: u8, agg: f64, at_ms: i64| {
+            let mut out = vec![arm];
             for x in [0u32, 0, 0] {
-                v.extend_from_slice(&x.to_le_bytes());
+                out.extend_from_slice(&x.to_le_bytes());
             }
-            v.extend_from_slice(&agg.to_le_bytes());
-            v.push(0);
-            v.extend_from_slice(&t.to_le_bytes());
-            v
+            out.extend_from_slice(&agg.to_le_bytes());
+            out.push(0);
+            out.extend_from_slice(&at_ms.to_le_bytes());
+            out
         };
         let hist: &'static str = Box::leak(
             format!("Array({})", super::super::render::routed::HIST_TUPLE).into_boxed_str(),
@@ -11717,7 +12719,7 @@ mod shapes {
         let _ = (routed, hist_n, kept);
         // Issue #989 step P9: both nodes' counts see the histogram, and each
         // is pushed again raw from its list; their answers: no run.
-        let a = StubServer::start(Mode::Needles {
+        let server = StubServer::start(Mode::Needles {
             routes: vec![
                 ("metric_samples_720s", declined),
                 (
@@ -11738,29 +12740,29 @@ mod shapes {
                 ("agg", "UInt32"),
             ]),
         });
-        let b = StubServer::start(Mode::Code(60));
-        let e = engine(&a, &b, &Fixture::Level(d())).await;
+        let cache_server = StubServer::start(Mode::Code(60));
+        let engine = engine(&server, &cache_server, &Fixture::Level(d())).await;
         let expr = pulsus_promql::parse("max by (job) (m) or count(n)").expect("parses");
-        let got = e.query(&tenant(), &expr, &four_hours()).await;
-        let sent: Vec<(String, Vec<String>)> = a
+        let got = engine.query(&tenant(), &expr, &four_hours()).await;
+        let sent: Vec<(String, Vec<String>)> = server
             .recorded()
             .into_iter()
-            .map(|r| {
-                let mut set: Vec<String> = r
+            .map(|request| {
+                let mut set: Vec<String> = request
                     .url_pairs()
                     .into_iter()
-                    .filter(|(k, _)| {
+                    .filter(|(key, _)| {
                         [
                             "max_replica_delay_for_distributed_queries",
                             "fallback_to_stale_replicas_for_distributed_queries",
                             "prefer_localhost_replica",
                         ]
-                        .contains(&k.as_str())
+                        .contains(&key.as_str())
                     })
                     .map(|(k, v)| format!("{k}={v}"))
                     .collect();
                 set.sort();
-                (r.text(), set)
+                (request.text(), set)
             })
             .collect();
         let kind = |sql: &str| {
@@ -11793,10 +12795,10 @@ mod shapes {
         }
         // The nodes keep the three; a raw push, as the routing-off request's
         // raw statements, none.
-        for (q, set) in &sent {
-            let want: &[&str] = if kind(q) == "raw push" { &[] } else { &lag };
+        for (query, set) in &sent {
+            let want: &[&str] = if kind(query) == "raw push" { &[] } else { &lag };
             if set != want {
-                failures.push(format!("{}: {set:?}", kind(q)));
+                failures.push(format!("{}: {set:?}", kind(query)));
             }
         }
         assert!(failures.is_empty(), "T-P4b-4 (c):\n{}", failures.join("\n"));
@@ -11806,18 +12808,18 @@ mod shapes {
     /// lookup, and no node statement (the raw side's listed count is 0).
     #[tokio::test(flavor = "multi_thread")]
     async fn t4_7_an_empty_raw_range_sends_no_statement() {
-        let a = StubServer::start(Mode::Code(60));
-        let b = StubServer::start(Mode::Code(60));
-        let before = a.answered();
-        let e = engine(&a, &b, &Fixture::Cached(d())).await;
-        let q = r#"sum(rate(m{i="none"}[5m]))"#;
-        let expr = pulsus_promql::parse(q).expect("parses");
-        let got = e.query(&tenant(), &expr, &hour()).await;
+        let server = StubServer::start(Mode::Code(60));
+        let cache_server = StubServer::start(Mode::Code(60));
+        let before = server.answered();
+        let engine = engine(&server, &cache_server, &Fixture::Cached(d())).await;
+        let query = r#"sum(rate(m{i="none"}[5m]))"#;
+        let expr = pulsus_promql::parse(query).expect("parses");
+        let got = engine.query(&tenant(), &expr, &hour()).await;
         assert!(
             matches!(&got, Ok((crate::QueryResult::Matrix(v), _)) if v.is_empty()),
-            "{q}: {got:?}"
+            "{query}: {got:?}"
         );
-        assert_eq!(a.answered(), before, "{q}: no statement");
+        assert_eq!(server.answered(), before, "{query}: no statement");
     }
 
     /// **T5-6 (d)** (issue #989 step 5.1, review note 2): the production
@@ -11830,11 +12832,11 @@ mod shapes {
     async fn t5_6_d_the_range_completion_reads_the_drains_series_count() {
         fn row(out: &mut Vec<u8>, gid: &[(&str, &str)], gi: u32, agg: f64) {
             out.push(gid.len() as u8);
-            for (k, v) in gid {
-                out.push(k.len() as u8);
-                out.extend_from_slice(k.as_bytes());
-                out.push(v.len() as u8);
-                out.extend_from_slice(v.as_bytes());
+            for (key, text) in gid {
+                out.push(key.len() as u8);
+                out.extend_from_slice(key.as_bytes());
+                out.push(text.len() as u8);
+                out.extend_from_slice(text.as_bytes());
             }
             out.extend_from_slice(&gi.to_le_bytes());
             out.push(0); // not NULL
@@ -11843,7 +12845,7 @@ mod shapes {
         let mut rows = Vec::new();
         row(&mut rows, &[("", "series")], 0, 1.0);
         row(&mut rows, &[], 0, 5.0);
-        let a = StubServer::start(Mode::Script(vec![Reply::Rows(
+        let server = StubServer::start(Mode::Script(vec![Reply::Rows(
             vec![
                 ("gid", "Array(Tuple(String, String))"),
                 ("gi", "UInt32"),
@@ -11851,16 +12853,16 @@ mod shapes {
             ],
             rows,
         )]));
-        let b = StubServer::start(Mode::Code(60));
-        let e = engine(&a, &b, &Fixture::Cached(d())).await;
-        let q = r#"sum(rate({i="1"}[5m]))"#;
-        let expr = pulsus_promql::parse(q).expect("parses");
-        let got = e.query(&tenant(), &expr, &hour()).await;
+        let cache_server = StubServer::start(Mode::Code(60));
+        let engine = engine(&server, &cache_server, &Fixture::Cached(d())).await;
+        let query = r#"sum(rate({i="1"}[5m]))"#;
+        let expr = pulsus_promql::parse(query).expect("parses");
+        let got = engine.query(&tenant(), &expr, &hour()).await;
         assert!(
             matches!(&got, Ok((crate::QueryResult::Matrix(v), _)) if v.len() == 1),
-            "{q}: {got:?}"
+            "{query}: {got:?}"
         );
-        assert_eq!(a.answered(), 1, "{q}: statement R's one statement");
+        assert_eq!(server.answered(), 1, "{query}: statement R's one statement");
     }
 
     /// **T4-4**: a join owner over a name-less source, which the query path
@@ -11870,9 +12872,9 @@ mod shapes {
     async fn t4_4_a_join_owner_over_a_name_less_source_is_read_alone() {
         use super::super::series::{ByIndex, Taken};
         use super::super::shape::choose;
-        let q = "sum(rate(m[5m]) / on(job) rate(n[5m]))";
+        let query = "sum(rate(m[5m]) / on(job) rate(n[5m]))";
         let plan = pulsus_promql::plan(
-            &pulsus_promql::parse(q).expect("parses"),
+            &pulsus_promql::parse(query).expect("parses"),
             hour().plan_params(true, 300_000),
         )
         .expect("plans");
@@ -11900,19 +12902,19 @@ mod shapes {
             &arms,
         );
         assert_eq!(index.shape.kind(), ShapeKind::IndexRead);
-        let a = StubServer::start(Mode::Code(60));
-        let b = StubServer::start(Mode::Code(60));
-        let e = engine(&a, &b, &Fixture::Cached(d())).await;
+        let server = StubServer::start(Mode::Code(60));
+        let cache_server = StubServer::start(Mode::Code(60));
+        let engine = engine(&server, &cache_server, &Fixture::Cached(d())).await;
         let expr = pulsus_promql::parse(r#"{__name__=~"m|n"}"#).expect("parses");
-        let (plan, mut series) = e
+        let (plan, mut series) = engine
             .series_for_plan(&tenant(), &expr, &hour())
             .await
             .expect("stage S");
         let window = super::super::matcher::DataWindow {
-            start_ms: T - HOUR,
-            end_ms: T,
+            start_ms: NOW_MS - HOUR,
+            end_ms: NOW_MS,
         };
-        let taken = e
+        let taken = engine
             .take_series(
                 &crate::metrics::compiled::tests::compiled_for(
                     &crate::metrics::compiled::tests::TEST_GRID,
@@ -11948,36 +12950,44 @@ mod shapes {
     /// statement `name[#digest]`; then its result type, its routing, its rollup and
     /// fetch-started flags, a digest of its plan shapes, and each
     /// undetermined entry.
-    fn explain_lines(x: &crate::logql::PlanExplain, texts: &[String]) -> Vec<String> {
-        let mut out: Vec<String> = x
+    fn explain_lines(explain: &crate::logql::PlanExplain, texts: &[String]) -> Vec<String> {
+        let mut out: Vec<String> = explain
             .stages
             .iter()
-            .map(|s| {
-                let text = match texts.iter().position(|t| *t == s.sql) {
+            .map(|stage| {
+                let text = match texts.iter().position(|t| *t == stage.sql) {
                     Some(k) => format!("={k}"),
-                    None if ["SELECT", "WITH", "("].iter().any(|p| s.sql.starts_with(p)) => {
-                        format!("#{}", digest(&s.sql))
+                    None if ["SELECT", "WITH", "("]
+                        .iter()
+                        .any(|p| stage.sql.starts_with(p)) =>
+                    {
+                        format!("#{}", digest(&stage.sql))
                     }
-                    None => s.sql.clone(),
+                    None => stage.sql.clone(),
                 };
-                format!("{}[{text}]\t{:?}", s.name, s.note)
+                format!("{}[{text}]\t{:?}", stage.name, stage.note)
             })
             .collect();
         out.push(format!(
             "result_type {} routing {:?}",
-            x.result_type, x.routing
+            explain.result_type, explain.routing
         ));
         out.push(format!(
             "rollup {} fetch_started {} plans #{}",
-            x.rollup,
-            x.fetch_started,
-            digest(&format!("{:?} {:?}", x.plan, x.plans))
+            explain.rollup,
+            explain.fetch_started,
+            digest(&format!("{:?} {:?}", explain.plan, explain.plans))
         ));
-        out.extend(x.undetermined.iter().map(|u| format!("undetermined\t{u}")));
+        out.extend(
+            explain
+                .undetermined
+                .iter()
+                .map(|u| format!("undetermined\t{u}")),
+        );
         out
     }
 
-    /// Step 9b-1: an explain-only run of `q` over `residents` in tenant
+    /// Step 9b-1: an explain-only run of `query` over `residents` in tenant
     /// `org`, under statement cap `cap` when given. The statements it
     /// lists (sorted by text), each as `(escaped length, digest of its
     /// text and its settings, sorted, all but `query_id`)`; then its
@@ -11985,52 +12995,52 @@ mod shapes {
     /// request, `SELECT 1` included, reaches either stub during the run
     /// (asserted).
     async fn capped(
-        q: &str,
+        query: &str,
         residents: Vec<Resident>,
-        p: &MetricQueryParams,
+        params: &MetricQueryParams,
         org: Option<&'static str>,
         cap: Option<u64>,
     ) -> (Vec<(usize, String)>, Vec<String>) {
         let header = org.map(http::HeaderValue::from_static);
-        let t = Tenant::from_header(header.as_ref(), false).expect("a tenant");
-        let a = StubServer::start(Mode::Code(60));
-        let b = StubServer::start(Mode::Code(60));
-        let e = MetricsEngine::new(
-            stub_client(&[&a]).await,
-            cache_in(&b, residents, &t).await,
+        let tenant = Tenant::from_header(header.as_ref(), false).expect("a tenant");
+        let server = StubServer::start(Mode::Code(60));
+        let cache_server = StubServer::start(Mode::Code(60));
+        let engine = MetricsEngine::new(
+            stub_client(&[&server]).await,
+            cache_in(&cache_server, residents, &tenant).await,
             metrics_config(),
         )
         .explain_only();
-        let e = match cap {
-            Some(c) => e.with_statement_cap(c),
-            None => e,
+        let engine = match cap {
+            Some(c) => engine.with_statement_cap(c),
+            None => engine,
         };
-        let expr = pulsus_promql::parse(q).expect("parses");
-        let before = (a.arrived(), b.arrived());
-        let got = e
-            .query_explain_only(&t, &expr, p, None, false)
+        let expr = pulsus_promql::parse(query).expect("parses");
+        let before = (server.arrived(), cache_server.arrived());
+        let got = engine
+            .query_explain_only(&tenant, &expr, params, None, false)
             .await
-            .unwrap_or_else(|err| panic!("{q} {org:?} {cap:?}: {err:?}"));
+            .unwrap_or_else(|err| panic!("{query} {org:?} {cap:?}: {err:?}"));
         assert_eq!(
-            (a.arrived(), b.arrived()),
+            (server.arrived(), cache_server.arrived()),
             before,
-            "{q}: a request reached a stub"
+            "{query}: a request reached a stub"
         );
         let statements = got
             .statements
             .iter()
-            .map(|w| {
+            .map(|statement| {
                 // The request's own id is the one parameter a run draws;
                 // the parameters' order is a map's, so they are sorted.
-                let mut settings: Vec<String> = w
+                let mut settings: Vec<String> = statement
                     .params
                     .iter()
                     .filter(|(k, _)| k != "query_id")
                     .map(|(k, v)| format!("{k}={v}"))
                     .collect();
                 settings.sort();
-                let text = format!("{}\n{}", w.sql, settings.join("&"));
-                (w.sql.replace('?', "??").len(), digest(&text))
+                let text = format!("{}\n{}", statement.sql, settings.join("&"));
+                (statement.sql.replace('?', "??").len(), digest(&text))
             })
             .collect();
         let texts: Vec<String> = got.statements.iter().map(|w| w.sql.clone()).collect();
@@ -12040,7 +13050,7 @@ mod shapes {
     /// Step 9b-1: the statements a run lists, `(escaped length, digest)`.
     type Listed = &'static [(usize, &'static str)];
 
-    /// Step 9b-1: what `capped` gives for `q` in each tenant at each cap:
+    /// Step 9b-1: what `capped` gives for `query` in each tenant at each cap:
     /// `(org, cap, statements, stages)`, `None` uncapped.
     type Want = [(
         Option<&'static str>,
@@ -12049,10 +13059,15 @@ mod shapes {
         &'static [&'static str],
     )];
 
-    async fn check(q: &str, residents: fn() -> Vec<Resident>, p: &MetricQueryParams, want: &Want) {
+    async fn check(
+        query: &str,
+        residents: fn() -> Vec<Resident>,
+        params: &MetricQueryParams,
+        want: &Want,
+    ) {
         let mut failures = Vec::new();
         for (org, cap, statements, stages) in want {
-            let (got, got_stages) = capped(q, residents(), p, *org, *cap).await;
+            let (got, got_stages) = capped(query, residents(), params, *org, *cap).await;
             let want_statements: Vec<(usize, String)> = statements
                 .iter()
                 .map(|(l, d)| (*l, d.to_string()))
@@ -12061,7 +13076,7 @@ mod shapes {
                 failures.push(format!("{org:?} {cap:?}: {got:?} {got_stages:#?}"));
             }
         }
-        assert!(failures.is_empty(), "{q}:\n{}", failures.join("\n"));
+        assert!(failures.is_empty(), "{query}:\n{}", failures.join("\n"));
     }
 
     const ROUTING: &str = "result_type metrics routing Some(RoutingDecision { chosen: Raw, reason: \"no rollup levels\" })";
@@ -12102,7 +13117,7 @@ mod shapes {
             (Some("t2"), Some(2382), fetch_t, LISTED_DECLINED),
             (Some("t2"), Some(2381), fetch_t, LISTED_DECLINED),
         ];
-        check(r#"max by (i) (g{job="x"})"#, g, &at(T), want).await;
+        check(r#"max by (i) (g{job="x"})"#, g, &at(NOW_MS), want).await;
     }
 
     const GROUPS: &str = "series_resolution[label cache: 400 matching series across 2 metric names \
@@ -12145,7 +13160,7 @@ mod shapes {
             (Some("t2"), Some(7535), FAN_OUT.1, GROUPS_DECLINED),
             (Some("t2"), Some(7534), FAN_OUT.1, GROUPS_DECLINED),
         ];
-        check(r#"count({__name__=~"m|n"})"#, d, &at(T), want).await;
+        check(r#"count({__name__=~"m|n"})"#, d, &at(NOW_MS), want).await;
     }
 
     /// **T9b1-3**: a listed grouped instant whose list holds no series is
@@ -12159,17 +13174,17 @@ mod shapes {
     /// the same two reads alone list one merged statement.
     #[tokio::test(flavor = "multi_thread")]
     async fn t9b1_3_a_listed_instant_with_no_series_sends_nothing() {
-        let q = r#"count(m{i="none"})"#;
-        let expr = pulsus_promql::parse(q).expect("parses");
+        let query = r#"count(m{i="none"})"#;
+        let expr = pulsus_promql::parse(query).expect("parses");
         let only: &[&str] = &[
             "series_resolution[label cache: 0 matching series]\tNone",
             ROUTING,
             "rollup false fetch_started true plans #5319210a0fc63fb6",
         ];
         check(
-            q,
+            query,
             d,
-            &at(T),
+            &at(NOW_MS),
             &[(None, None, &[], only), (Some("t2"), None, &[], only)],
         )
         .await;
@@ -12177,25 +13192,31 @@ mod shapes {
         let explained_want = only;
         for org in ORGS {
             let header = org.map(http::HeaderValue::from_static);
-            let t = Tenant::from_header(header.as_ref(), false).expect("a tenant");
-            let a = StubServer::start(Mode::Code(60));
-            let b = StubServer::start(Mode::Code(60));
-            let e = MetricsEngine::new(
-                stub_client(&[&a]).await,
-                cache_in(&b, d(), &t).await,
+            let tenant = Tenant::from_header(header.as_ref(), false).expect("a tenant");
+            let server = StubServer::start(Mode::Code(60));
+            let cache_server = StubServer::start(Mode::Code(60));
+            let engine = MetricsEngine::new(
+                stub_client(&[&server]).await,
+                cache_in(&cache_server, d(), &tenant).await,
                 metrics_config(),
             );
-            let before = (a.arrived(), b.arrived());
-            let shapes = e.shapes_for(&t, &expr, &at(T)).await.expect("shapes");
+            let before = (server.arrived(), cache_server.arrived());
+            let shapes = engine
+                .shapes_for(&tenant, &expr, &at(NOW_MS))
+                .await
+                .expect("shapes");
             assert_eq!(shapes, vec![ShapeKind::Instant], "{org:?}");
-            let (plain, _, facts) = e.query_with_facts(&t, &expr, &at(T)).await.expect("plain");
+            let (plain, _, facts) = engine
+                .query_with_facts(&tenant, &expr, &at(NOW_MS))
+                .await
+                .expect("plain");
             assert!(
                 matches!(&plain, crate::QueryResult::Vector(v) if v.is_empty()),
                 "{org:?}: {plain:?}"
             );
             assert_eq!(facts.charged_samples, 0, "{org:?}: the charge");
-            let (got, _, explain) = e
-                .query_explained(&t, &expr, &at(T))
+            let (got, _, explain) = engine
+                .query_explained(&tenant, &expr, &at(NOW_MS))
                 .await
                 .expect("explained");
             assert!(
@@ -12203,27 +13224,31 @@ mod shapes {
                 "{org:?}: {got:?}"
             );
             assert_eq!(explain_lines(&explain, &[]), explained_want, "{org:?}");
-            assert_eq!((a.arrived(), b.arrived()), before, "{org:?}: a request");
-            let merged = |q: &'static str| {
-                let t = t.clone();
+            assert_eq!(
+                (server.arrived(), cache_server.arrived()),
+                before,
+                "{org:?}: a request"
+            );
+            let merged = |query: &'static str| {
+                let tenant = tenant.clone();
                 async move {
                     let quiet = StubServer::start(Mode::Code(60));
-                    let expr = pulsus_promql::parse(q).expect("parses");
-                    let e = MetricsEngine::new(
+                    let expr = pulsus_promql::parse(query).expect("parses");
+                    let engine = MetricsEngine::new(
                         stub_client(&[&quiet]).await,
-                        cache_in(&quiet, d(), &t).await,
+                        cache_in(&quiet, d(), &tenant).await,
                         metrics_config(),
                     )
                     .explain_only();
                     let before = quiet.arrived();
-                    let n = e
-                        .query_explain_only(&t, &expr, &at(T), None, false)
+                    let listed = engine
+                        .query_explain_only(&tenant, &expr, &at(NOW_MS), None, false)
                         .await
                         .expect("explain-only")
                         .statements
                         .len();
-                    assert_eq!(quiet.arrived(), before, "{q}: a request");
-                    n
+                    assert_eq!(quiet.arrived(), before, "{query}: a request");
+                    listed
                 }
             };
             assert_eq!(
@@ -12241,7 +13266,7 @@ mod shapes {
     /// `t2`) `count({__name__=~"m|n"})` declines its node and sends the
     /// fan-out's two statements, each answered by the stub: the float one
     /// with one sample of `m` series 0 and one of `n` series 200, the
-    /// histogram one with one sample of `n` series 201, each at `T - 1
+    /// histogram one with one sample of `n` series 201, each at `NOW_MS - 1
     /// min`. Plain and explained, both tenants: the answer is one sample of
     /// value 3 (bits), no labels; the charge is 3 (plain: its figure; both:
     /// a budget of 3 answers, 2 refuses); the statements sent (sorted)
@@ -12254,7 +13279,7 @@ mod shapes {
         let mut floats = Vec::new();
         for k in [0u128, 200] {
             floats.extend_from_slice(&(FP + 60_000 + k).to_le_bytes());
-            floats.extend_from_slice(&(T - 60_000).to_le_bytes());
+            floats.extend_from_slice(&(NOW_MS - 60_000).to_le_bytes());
             floats.extend_from_slice(&1.0f64.to_le_bytes());
         }
         let floats = Reply::Rows(
@@ -12270,7 +13295,7 @@ mod shapes {
         // values, reset hint 0.
         let mut hist = Vec::new();
         hist.extend_from_slice(&(FP + 60_000 + 201).to_le_bytes());
-        hist.extend_from_slice(&(T - 60_000).to_le_bytes());
+        hist.extend_from_slice(&(NOW_MS - 60_000).to_le_bytes());
         hist.push(0);
         hist.extend_from_slice(&0f64.to_le_bytes());
         hist.extend_from_slice(&0u64.to_le_bytes());
@@ -12298,8 +13323,8 @@ mod shapes {
             ],
             hist,
         );
-        let q = r#"count({__name__=~"m|n"})"#;
-        let expr = pulsus_promql::parse(q).expect("parses");
+        let query = r#"count({__name__=~"m|n"})"#;
+        let expr = pulsus_promql::parse(query).expect("parses");
         // A statement's text and its settings, sorted, all but `query_id`.
         let keyed = |sql: &str, params: &mut dyn Iterator<Item = (String, String)>| {
             let mut settings: Vec<String> = params
@@ -12313,19 +13338,19 @@ mod shapes {
         let mut failures = Vec::new();
         for (org, cap, listed) in [(None, 7_531, FAN_OUT.0), (Some("t2"), 7_535, FAN_OUT.1)] {
             let header = org.map(http::HeaderValue::from_static);
-            let t = Tenant::from_header(header.as_ref(), false).expect("a tenant");
+            let tenant = Tenant::from_header(header.as_ref(), false).expect("a tenant");
             // T9b1-2's listing, whole: the statements this request sends.
             let quiet = StubServer::start(Mode::Code(60));
-            let e = MetricsEngine::new(
+            let engine = MetricsEngine::new(
                 stub_client(&[&quiet]).await,
-                cache_in(&quiet, d(), &t).await,
+                cache_in(&quiet, d(), &tenant).await,
                 metrics_config(),
             )
             .explain_only()
             .with_statement_cap(cap);
             let before = quiet.arrived();
-            let withheld = e
-                .query_explain_only(&t, &expr, &at(T), None, false)
+            let withheld = engine
+                .query_explain_only(&tenant, &expr, &at(NOW_MS), None, false)
                 .await
                 .expect("explain-only");
             assert_eq!(quiet.arrived(), before, "{org:?}: explain-only sent");
@@ -12346,33 +13371,35 @@ mod shapes {
                 .collect();
             want.sort();
             for (explained, budget) in [(false, 3), (true, 3), (false, 2), (true, 2)] {
-                let a = StubServer::start(Mode::Needles {
+                let server = StubServer::start(Mode::Needles {
                     routes: vec![("metric_hist_samples", hists.clone())],
                     otherwise: floats.clone(),
                 });
-                let b = StubServer::start(Mode::Code(60));
+                let cache_server = StubServer::start(Mode::Code(60));
                 let config = super::super::exec::MetricsConfig {
                     max_samples: budget,
                     ..metrics_config()
                 };
-                let e = MetricsEngine::new(
-                    stub_client(&[&a]).await,
-                    cache_in(&b, d(), &t).await,
+                let engine = MetricsEngine::new(
+                    stub_client(&[&server]).await,
+                    cache_in(&cache_server, d(), &tenant).await,
                     config,
                 )
                 .with_statement_cap(cap);
                 let head = format!("{org:?} explained {explained} budget {budget}");
-                let (a_before, b_before) = (a.arrived(), b.arrived());
+                let (a_before, b_before) = (server.arrived(), cache_server.arrived());
                 let got = if explained {
-                    e.query_explained(&t, &expr, &at(T))
+                    engine
+                        .query_explained(&tenant, &expr, &at(NOW_MS))
                         .await
                         .map(|(got, _, explain)| (got, None, Some(explain)))
                 } else {
-                    e.query_with_facts(&t, &expr, &at(T))
+                    engine
+                        .query_with_facts(&tenant, &expr, &at(NOW_MS))
                         .await
                         .map(|(got, _, facts)| (got, Some(facts.charged_samples), None))
                 };
-                if b.arrived() != b_before {
+                if cache_server.arrived() != b_before {
                     failures.push(format!("{head}: the cache's stub was asked"));
                 }
                 if budget == 2 {
@@ -12388,8 +13415,8 @@ mod shapes {
                 }
                 // The fan-out's two statements and nothing else, `SELECT 1`
                 // included.
-                if a.arrived() - a_before != 2 {
-                    failures.push(format!("{head}: {} requests", a.arrived() - a_before));
+                if server.arrived() - a_before != 2 {
+                    failures.push(format!("{head}: {} requests", server.arrived() - a_before));
                 }
                 let (got, charged, explain) = match got {
                     Ok(got) => got,
@@ -12405,7 +13432,7 @@ mod shapes {
                         .collect(),
                     other => panic!("{head}: {other:?}"),
                 };
-                let mut sent: Vec<String> = a
+                let mut sent: Vec<String> = server
                     .recorded()
                     .into_iter()
                     .map(|r| keyed(&r.text(), &mut r.url_pairs().into_iter()))
@@ -12471,11 +13498,11 @@ mod exemplar_settings {
     use crate::metrics::stub_server::Reply;
 
     /// A RowBinary length.
-    fn leb(out: &mut Vec<u8>, mut n: usize) {
+    fn leb(out: &mut Vec<u8>, mut left: usize) {
         loop {
-            let byte = (n & 0x7f) as u8;
-            n >>= 7;
-            if n == 0 {
+            let byte = (left & 0x7f) as u8;
+            left >>= 7;
+            if left == 0 {
                 out.push(byte);
                 return;
             }
@@ -12488,23 +13515,23 @@ mod exemplar_settings {
     #[tokio::test(flavor = "multi_thread")]
     async fn t5_13_each_exemplar_statement_is_sent_its_settings() {
         use super::super::matcher::DataWindow;
-        let w = DataWindow {
-            start_ms: T - 3_600_000,
-            end_ms: T,
+        let window = DataWindow {
+            start_ms: NOW_MS - 3_600_000,
+            end_ms: NOW_MS,
         };
         let mut count = Vec::new();
         count.extend_from_slice(&2u64.to_le_bytes());
-        count.extend_from_slice(&(T - 1_000).to_le_bytes());
-        count.extend_from_slice(&(T - 500).to_le_bytes());
+        count.extend_from_slice(&(NOW_MS - 1_000).to_le_bytes());
+        count.extend_from_slice(&(NOW_MS - 500).to_le_bytes());
         let mut row = Vec::new();
         row.extend_from_slice(&9_000_001u128.to_le_bytes());
-        row.extend_from_slice(&(T - 1_000).to_le_bytes());
+        row.extend_from_slice(&(NOW_MS - 1_000).to_le_bytes());
         row.extend_from_slice(&1.0f64.to_le_bytes());
         row.extend_from_slice(&[1u8; 16]);
         row.extend_from_slice(&[2u8; 8]);
         leb(&mut row, 2);
         row.extend_from_slice(b"{}");
-        let a = StubServer::start(Mode::Script(vec![
+        let server = StubServer::start(Mode::Script(vec![
             Reply::Rows(
                 vec![("n", "UInt64"), ("lo", "Int64"), ("hi", "Int64")],
                 count,
@@ -12526,16 +13553,16 @@ mod exemplar_settings {
                 ("series_labels", "String"),
             ]),
         ]));
-        let b = StubServer::start(Mode::Code(60));
-        let e = engine(&a, &b).await;
+        let cache_server = StubServer::start(Mode::Code(60));
+        let engine = engine(&server, &cache_server).await;
         let tenant = Tenant::from_header(None, false).expect("the empty tenant");
-        let from = a.recorded().len();
-        let got = e.exemplars(&tenant, &filters("m"), w).await;
+        let from = server.recorded().len();
+        let got = engine.exemplars(&tenant, &filters("m"), window).await;
         assert!(got.is_ok(), "{got:?}");
-        let sent: Vec<Vec<(String, String)>> = a.recorded()[from..]
+        let sent: Vec<Vec<(String, String)>> = server.recorded()[from..]
             .iter()
-            .map(|r| {
-                let mut pairs: Vec<(String, String)> = r
+            .map(|request| {
+                let mut pairs: Vec<(String, String)> = request
                     .url_pairs()
                     .into_iter()
                     .filter(|(k, _)| k != "query_id" && k != "log_comment")
@@ -12547,12 +13574,12 @@ mod exemplar_settings {
         let want: Vec<Vec<(String, String)>> = T5_13
             .iter()
             .map(|pairs| {
-                let mut v: Vec<(String, String)> = pairs
+                let mut text: Vec<(String, String)> = pairs
                     .iter()
                     .map(|(k, v)| (k.to_string(), v.to_string()))
                     .collect();
-                v.sort();
-                v
+                text.sort();
+                text
             })
             .collect();
         assert_eq!(sent, want, "count, rows and series statements");
@@ -12699,18 +13726,18 @@ async fn t63c_2_the_compiled_query_carries_the_requests_tenant() {
     let mut failures = Vec::new();
     for id in ["1", "8", "14"] {
         let case = cases().into_iter().find(|c| c.id == id).expect("a C1 case");
-        let (_a, _b, e) = case_engine(&case, "t2").await;
-        let expr = pulsus_promql::parse(case.q).expect("parses");
+        let (_a, _b, engine) = case_engine(&case, "t2").await;
+        let expr = pulsus_promql::parse(case.query).expect("parses");
         // The handoff: a `Front` for `t2` gives a compiled query for `t2`.
-        let whole = e.compile_whole(&expr, &case.p);
-        let front = e.compile_front(&t2, &expr, &whole, &case.p, MemoryMode::Off);
+        let whole = engine.compile_whole(&expr, &case.params);
+        let front = engine.compile_front(&t2, &expr, &whole, &case.params, MemoryMode::Off);
         let Front {
             grid,
             tenant,
             planned,
             ..
         } = front;
-        let cq = e.compile(grid, tenant, planned.expect("the case plans"));
+        let cq = engine.compile(grid, tenant, planned.expect("the case plans"));
         if cq.tenant().as_str() != "t2" {
             failures.push(format!(
                 "case {id}: the compiled query's tenant is {:?}",
@@ -12718,12 +13745,12 @@ async fn t63c_2_the_compiled_query_carries_the_requests_tenant() {
             ));
         }
         // End to end, through `query_inner_facts`.
-        let answer = e
+        let answer = engine
             .query_explain_only_whole(
                 &t2,
                 &expr,
-                &e.compile_whole(&expr, &case.p),
-                &case.p,
+                &engine.compile_whole(&expr, &case.params),
+                &case.params,
                 None,
                 false,
             )
@@ -12732,8 +13759,8 @@ async fn t63c_2_the_compiled_query_carries_the_requests_tenant() {
         if answer.statements.is_empty() {
             failures.push(format!("case {id}: no statement"));
         }
-        for s in &answer.statements {
-            let data = s.sql.replace(SHARED_MARKERS, "");
+        for text in &answer.statements {
+            let data = text.sql.replace(SHARED_MARKERS, "");
             let orgs: Vec<&str> = org
                 .captures_iter(&data)
                 .map(|c| c.get(1).expect("the literal").as_str())

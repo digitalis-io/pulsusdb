@@ -3,6 +3,7 @@
 
 use pulsus_model::{FpLiteral, Tenant};
 
+use super::super::exec::BareText;
 use super::super::matcher::{DataWindow, DiscoveryFilter, LabelMatcher};
 use super::names::{Col, Set, member};
 use super::series_where::{Lookup, SeriesTables, SeriesWhere};
@@ -166,7 +167,7 @@ pub fn series_labels_by_fingerprint(
     ids_sql: &str,
 ) -> String {
     let lit = TenantLit::of(tenant);
-    let r = table_read(labels_table, None, &lit);
+    let labels_read = table_read(labels_table, None, &lit);
     sql_text(format_args!(
         "SELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels\n\
          FROM (\n\
@@ -178,40 +179,40 @@ pub fn series_labels_by_fingerprint(
          )\n\
          GROUP BY fingerprint\n\
          ORDER BY metric_name, fingerprint",
-        r.from(),
-        r.org(),
+        labels_read.from(),
+        labels_read.org(),
         names_scope(metric_names),
         member(Col::Fp, Set::Lookup(ids_sql)).close("    "),
     ))
 }
 
-/// [`discovery_query`] over `t` (issue #635): a name-less filter with a
-/// positive label matcher reads its IDs from the label index when `t`
+/// [`discovery_query`] over `tables` (issue #635): a name-less filter with a
+/// positive label matcher reads its IDs from the label index when `tables`
 /// names it; every other filter renders [`discovery_query`]'s text.
 pub(in crate::metrics) fn discovery_series_query(
     tenant: &Tenant,
-    t: SeriesTables<'_>,
+    tables: SeriesTables<'_>,
     filter: &DiscoveryFilter,
     window: DataWindow,
-) -> String {
-    discovery_read(tenant, filter, window).with_labels(t)
+) -> BareText {
+    discovery_read(tenant, filter, window).labelled(tables)
 }
 
 /// Issue #635 part 3, statement R: the names and label sets of the series a
 /// selector with no metric name and no `__name__` matcher selects in
-/// `window`, through the label index when `t` names it, in `(metric_name,
+/// `window`, through the label index when `tables` names it, in `(metric_name,
 /// fingerprint)` order and capped at `cap + 1` rows, so a caller can tell
 /// a result past `cap` from one at it.
 pub(in crate::metrics) fn nameless_resolution_query(
     tenant: &Tenant,
-    t: SeriesTables<'_>,
+    tables: SeriesTables<'_>,
     matchers: &[LabelMatcher],
     window: DataWindow,
     cap: u64,
 ) -> String {
     format!(
         "{}\nLIMIT {}",
-        discovery_series_query(tenant, t, &nameless_filter(matchers), window),
+        discovery_read(tenant, &nameless_filter(matchers), window).with_labels(tables),
         one_past(cap)
     )
 }
@@ -220,11 +221,11 @@ pub(in crate::metrics) fn nameless_resolution_query(
 /// selects, as the sub-query the sample statements nest.
 pub(in crate::metrics) fn nameless_ids_query(
     tenant: &Tenant,
-    t: SeriesTables<'_>,
+    tables: SeriesTables<'_>,
     matchers: &[LabelMatcher],
     window: DataWindow,
 ) -> String {
-    discovery_read(tenant, &nameless_filter(matchers), window).ids(t)
+    discovery_read(tenant, &nameless_filter(matchers), window).ids(tables)
 }
 
 /// Issue #904 part 5: the names and label sets of the series statement 1
@@ -237,7 +238,7 @@ pub(in crate::metrics) fn nameless_series_labels(
     cap: u64,
 ) -> String {
     let lit = TenantLit::of(tenant);
-    let r = table_read(labels_table, None, &lit);
+    let labels_read = table_read(labels_table, None, &lit);
     sql_text(format_args!(
         "SELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels\n\
          FROM (\n\
@@ -248,8 +249,8 @@ pub(in crate::metrics) fn nameless_series_labels(
          )\n\
          GROUP BY fingerprint\n\
          LIMIT {}",
-        r.from(),
-        r.org(),
+        labels_read.from(),
+        labels_read.org(),
         member(Col::Fp, Set::Lookup(ids_sql)).close("    "),
         one_past(cap)
     ))

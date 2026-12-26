@@ -206,11 +206,11 @@ fn name_regex_filter(pattern: &str, job: Option<&str>) -> DiscoveryFilter {
             value: pattern.to_string(),
         }],
         matchers: job
-            .map(|v| {
+            .map(|job| {
                 vec![LabelMatcher {
                     key: "job".to_string(),
                     op: MatchOp::Eq,
-                    value: v.to_string(),
+                    value: job.to_string(),
                 }]
             })
             .unwrap_or_default(),
@@ -327,7 +327,7 @@ async fn degraded_regex_name_discovery_matches_the_warm_path_byte_for_byte() {
     // a degraded name-matcher filter produces, under a query_id, then read
     // `system.query_log`.
     // The builder emits un-doubled SQL (the snapshot-testable contract);
-    // the engine's `fetch_rows` doubles the literal `?` of the `^(?:…)$`
+    // the dispatcher doubles the literal `?` of the `^(?:…)$`
     // regex template at the execution boundary before it reaches the
     // `clickhouse` crate's `SqlBuilder`. Reproduce that here for the raw
     // recording query.
@@ -339,6 +339,7 @@ async fn degraded_regex_name_discovery_matches_the_warm_path_byte_for_byte() {
         window,
         1_000,
     )
+    .sql()
     .replace('?', "??");
     // Unique to this run: the log keeps earlier runs' rows.
     let query_id = &pulsus_testkit::test_ident(&format!(
@@ -470,23 +471,23 @@ struct SeedLabelRow {
 async fn seed_series_rows(client: &ChClient, rows: &[SeedSeriesRow]) {
     let activity: Vec<SeedActivityRow> = rows
         .iter()
-        .map(|r| SeedActivityRow {
+        .map(|row| SeedActivityRow {
             org_id: String::new(),
-            day: r.unix_milli.div_euclid(86_400_000) as u16,
-            fingerprint: r.fingerprint,
-            metric_name: r.metric_name.clone(),
-            hours: 1u32 << (r.unix_milli.rem_euclid(86_400_000) / 3_600_000),
+            day: row.unix_milli.div_euclid(86_400_000) as u16,
+            fingerprint: row.fingerprint,
+            metric_name: row.metric_name.clone(),
+            hours: 1u32 << (row.unix_milli.rem_euclid(86_400_000) / 3_600_000),
         })
         .collect();
     let labels: Vec<SeedLabelRow> = rows
         .iter()
-        .map(|r| SeedLabelRow {
+        .map(|row| SeedLabelRow {
             org_id: String::new(),
-            metric_name: r.metric_name.clone(),
-            fingerprint: r.fingerprint,
-            labels: r.labels.clone(),
-            first_seen: r.unix_milli,
-            last_seen: r.unix_milli,
+            metric_name: row.metric_name.clone(),
+            fingerprint: row.fingerprint,
+            labels: row.labels.clone(),
+            first_seen: row.unix_milli,
+            last_seen: row.unix_milli,
         })
         .collect();
     client

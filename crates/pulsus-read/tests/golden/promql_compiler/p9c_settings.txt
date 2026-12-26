@@ -1,0 +1,943 @@
+=== range kept | None | clustered false | sum(rate(m[12m]))
+  sent S0 5752 5206225cde7d86dc "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S0 5752 5206225cde7d86dc "WITH 1764984960000 AS grid_s"
+=== range kept | Some("t2") | clustered true | sum(rate(m[12m]))
+  sent S1 5767 2d6cdfb956dd450f "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S1 5767 2d6cdfb956dd450f "WITH 1764984960000 AS grid_s"
+=== mixed join kept | None | clustered false | sum(rate(m[12m]) / on(job) irate(n[12m]))
+  sent S0 11068 8d28e544b98770ed "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S0 11068 8d28e544b98770ed "WITH 1764984960000 AS grid_s"
+=== mixed join kept | Some("t2") | clustered true | sum(rate(m[12m]) / on(job) irate(n[12m]))
+  sent S1 11087 cce7c934bde65b5d "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S1 11087 cce7c934bde65b5d "WITH 1764984960000 AS grid_s"
+=== no name kept | None | clustered false | sum(rate({job="x"}[5m]))
+  sent S2 6116 b18a2a68eec729e7 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S2 6116 b18a2a68eec729e7 "WITH 1764984960000 AS grid_s"
+=== no name kept | Some("t2") | clustered true | sum(rate({job="x"}[5m]))
+  sent S3 6126 935601e0e8fa09b0 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S3 6126 935601e0e8fa09b0 "WITH 1764984960000 AS grid_s"
+=== names by regex kept | None | clustered false | sum(rate({__name__=~"m|n"}[5m]))
+  sent S2 6800 5b63412edf1bb74c "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S2 6800 5b63412edf1bb74c "WITH 1764984960000 AS grid_s"
+=== names by regex kept | Some("t2") | clustered true | sum(rate({__name__=~"m|n"}[5m]))
+  sent S3 6818 597bf138f0d1e436 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S3 6818 597bf138f0d1e436 "WITH 1764984960000 AS grid_s"
+=== range F6 | None | clustered false | sum(rate(m[12m]))
+  sent S0 2877 1ee70a5f163237da "WITH ifNull((SELECT count() "
+  sent S0 5752 5206225cde7d86dc "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S0 5752 5206225cde7d86dc "WITH 1764984960000 AS grid_s"
+=== range F6 | Some("t2") | clustered true | sum(rate(m[12m]))
+  sent S1 2894 fb698313e6e8b3e6 "WITH ifNull((SELECT count() "
+  sent S1 5767 2d6cdfb956dd450f "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S1 5767 2d6cdfb956dd450f "WITH 1764984960000 AS grid_s"
+=== range F6 beside a routed read | None | clustered false | sum(rate(m[12m])) or max_over_time(n[12m])
+  sent S0 2983 30c0e9a0faea115c "WITH ifNull((SELECT count() "
+  sent S0 2983 efbc0b7acdd94425 "WITH ifNull((SELECT count() "
+  sent S0 5858 7e2cdcf69363e2e0 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S0 5858 7e2cdcf69363e2e0 "WITH 1764984960000 AS grid_s"
+  listed S0 2983 30c0e9a0faea115c "WITH ifNull((SELECT count() "
+=== range F6 beside a routed read | Some("t2") | clustered true | sum(rate(m[12m])) or max_over_time(n[12m])
+  sent S1 3000 3f79284a75cffcff "WITH ifNull((SELECT count() "
+  sent S1 3000 710c7a551d020af4 "WITH ifNull((SELECT count() "
+  sent S1 5873 bc6743b6ff59eec1 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S1 5873 bc6743b6ff59eec1 "WITH 1764984960000 AS grid_s"
+  listed S1 3000 3f79284a75cffcff "WITH ifNull((SELECT count() "
+=== mixed join F6 | None | clustered false | sum(rate(m[12m]) / on(job) irate(n[12m]))
+  sent S0 10968 5cafbc2d58a5ee6f "WITH 1764984960000 AS grid_s"
+  sent S0 2833 995897c5a600f11f "WITH ifNull((SELECT count() "
+  sent S4 1124 9723a0ee5c3d3446 "(SELECT toUInt8(3) AS arm, f"
+  explained sends the same: true
+  listed S0 10968 5cafbc2d58a5ee6f "WITH 1764984960000 AS grid_s"
+=== mixed join F6 | Some("t2") | clustered true | sum(rate(m[12m]) / on(job) irate(n[12m]))
+  sent S1 10987 20c316d186f37dcb "WITH 1764984960000 AS grid_s"
+  sent S1 2850 ee6369bb92b09535 "WITH ifNull((SELECT count() "
+  sent S5 1128 d58d65c700be8881 "(SELECT toUInt8(3) AS arm, f"
+  explained sends the same: true
+  listed S1 10987 20c316d186f37dcb "WITH 1764984960000 AS grid_s"
+=== level join F6 | None | clustered false | sum(rate(m[12m]) / on(job) rate(n[12m]))
+  sent S0 11551 75f92dc861cea2e9 "WITH 1764984960000 AS grid_s"
+  sent S0 2928 6c521153e18dda89 "WITH ifNull((SELECT count() "
+  sent S0 2928 ef4398e0f2a95826 "WITH ifNull((SELECT count() "
+  explained sends the same: true
+  listed S0 11551 75f92dc861cea2e9 "WITH 1764984960000 AS grid_s"
+=== level join F6 | Some("t2") | clustered true | sum(rate(m[12m]) / on(job) rate(n[12m]))
+  sent S1 11577 c297c283580d4c45 "WITH 1764984960000 AS grid_s"
+  sent S1 2945 195808ef86e014a2 "WITH ifNull((SELECT count() "
+  sent S1 2945 d386e8ad0aa3fdee "WITH ifNull((SELECT count() "
+  explained sends the same: true
+  listed S1 11577 c297c283580d4c45 "WITH 1764984960000 AS grid_s"
+=== level join, a match in doubt | None | clustered false | sum(rate(m[12m]) / on(job) rate(n[12m]))
+  sent S0 11551 75f92dc861cea2e9 "WITH 1764984960000 AS grid_s"
+  sent S0 2928 6c521153e18dda89 "WITH ifNull((SELECT count() "
+  sent S0 2928 ef4398e0f2a95826 "WITH ifNull((SELECT count() "
+  explained sends the same: true
+  listed S0 11551 75f92dc861cea2e9 "WITH 1764984960000 AS grid_s"
+=== level join, a match in doubt | Some("t2") | clustered true | sum(rate(m[12m]) / on(job) rate(n[12m]))
+  sent S1 11577 c297c283580d4c45 "WITH 1764984960000 AS grid_s"
+  sent S1 2945 195808ef86e014a2 "WITH ifNull((SELECT count() "
+  sent S1 2945 d386e8ad0aa3fdee "WITH ifNull((SELECT count() "
+  explained sends the same: true
+  listed S1 11577 c297c283580d4c45 "WITH 1764984960000 AS grid_s"
+=== no name F6 | None | clustered false | sum(rate({job="x"}[5m]))
+  sent S2 3095 2556b28189f9957a "(SELECT toUInt8(3) AS arm, f"
+  sent S2 6116 b18a2a68eec729e7 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S2 6116 b18a2a68eec729e7 "WITH 1764984960000 AS grid_s"
+=== no name F6 | Some("t2") | clustered true | sum(rate({job="x"}[5m]))
+  sent S3 3113 5e2e7334e85a53a1 "(SELECT toUInt8(3) AS arm, f"
+  sent S3 6126 935601e0e8fa09b0 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S3 6126 935601e0e8fa09b0 "WITH 1764984960000 AS grid_s"
+=== names by regex F6 | None | clustered false | sum(rate({__name__=~"m|n"}[5m]))
+  sent S2 6800 5b63412edf1bb74c "WITH 1764984960000 AS grid_s"
+  sent S4 1190 a5e218a0a5fef94f "(SELECT toUInt8(3) AS arm, f"
+  explained sends the same: true
+  listed S2 6800 5b63412edf1bb74c "WITH 1764984960000 AS grid_s"
+=== names by regex F6 | Some("t2") | clustered true | sum(rate({__name__=~"m|n"}[5m]))
+  sent S3 6818 597bf138f0d1e436 "WITH 1764984960000 AS grid_s"
+  sent S5 1194 04b8a07ece72ce73 "(SELECT toUInt8(3) AS arm, f"
+  explained sends the same: true
+  listed S3 6818 597bf138f0d1e436 "WITH 1764984960000 AS grid_s"
+=== looked up, range F6 | None | clustered false | sum(rate(m[12m]))
+  sent S0 2877 1ee70a5f163237da "WITH ifNull((SELECT count() "
+  sent S0 5732 207d813e071e5873 "WITH 1764984960000 AS grid_s"
+  sent S2 777 3c077e0859bdc6b7 "SELECT fingerprint, any(name"
+  explained sends the same: true
+  listed S2 777 3c077e0859bdc6b7 "SELECT fingerprint, any(name"
+=== looked up, range F6 | Some("t2") | clustered true | sum(rate(m[12m]))
+  sent S1 2894 fb698313e6e8b3e6 "WITH ifNull((SELECT count() "
+  sent S1 5747 6ee4cffd7427acbd "WITH 1764984960000 AS grid_s"
+  sent S3 783 7739192bca6a4b36 "SELECT fingerprint, any(name"
+  explained sends the same: true
+  listed S3 783 7739192bca6a4b36 "SELECT fingerprint, any(name"
+=== kept, the query raw | None | clustered false | sum(rate(m[12m])) or max_over_time(h[12m])
+  sent S0 2939 db1f5551ccd72fd8 "WITH ifNull((SELECT count() "
+  sent S0 4877 84dc3ec01ecc2ebd "WITH 1764984960000 AS grid_s"
+  sent S0 5847 6b0d055f0610dbb7 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S0 5847 6b0d055f0610dbb7 "WITH 1764984960000 AS grid_s"
+  listed S0 2939 db1f5551ccd72fd8 "WITH ifNull((SELECT count() "
+=== kept, the query raw | Some("t2") | clustered true | sum(rate(m[12m])) or max_over_time(h[12m])
+  sent S1 2956 1c071558e9a7d091 "WITH ifNull((SELECT count() "
+  sent S1 4881 5bd31ff50ad8eb50 "WITH 1764984960000 AS grid_s"
+  sent S1 5862 d4de14c6ff1d03f1 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S1 5862 d4de14c6ff1d03f1 "WITH 1764984960000 AS grid_s"
+  listed S1 2956 1c071558e9a7d091 "WITH ifNull((SELECT count() "
+=== mixed join kept, the query raw | None | clustered false | sum(rate(m[12m]) / on(job) irate(n[12m])) or max_over_time(h[12m])
+  sent S0 11063 13a9040b791220af "WITH 1764984960000 AS grid_s"
+  sent S0 2928 a92089d674a64abc "WITH ifNull((SELECT count() "
+  sent S2 11850 18cee2be6f4b60f4 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S0 11063 13a9040b791220af "WITH 1764984960000 AS grid_s"
+  listed S0 2928 a92089d674a64abc "WITH ifNull((SELECT count() "
+=== mixed join kept, the query raw | Some("t2") | clustered true | sum(rate(m[12m]) / on(job) irate(n[12m])) or max_over_time(h[12m])
+  sent S1 11082 894b9052ee5daeb5 "WITH 1764984960000 AS grid_s"
+  sent S1 2945 16880dc65adcbb19 "WITH ifNull((SELECT count() "
+  sent S3 11872 3528ae77840286f2 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S1 11082 894b9052ee5daeb5 "WITH 1764984960000 AS grid_s"
+  listed S1 2945 16880dc65adcbb19 "WITH ifNull((SELECT count() "
+=== looked up and kept, the query raw | None | clustered false | sum(rate(m[12m])) or max_over_time(h[12m])
+  sent S0 2833 f533007e80e548d5 "WITH ifNull((SELECT count() "
+  sent S0 5827 9d2a8f72f85f5c1c "WITH 1764984960000 AS grid_s"
+  sent S2 6639 c7a2dad734ada2fc "WITH 1764984960000 AS grid_s"
+  sent S2 777 3c077e0859bdc6b7 "SELECT fingerprint, any(name"
+  explained sends the same: true
+  listed S2 777 3c077e0859bdc6b7 "SELECT fingerprint, any(name"
+=== looked up and kept, the query raw | Some("t2") | clustered true | sum(rate(m[12m])) or max_over_time(h[12m])
+  sent S1 2850 b56c554e7420a31d "WITH ifNull((SELECT count() "
+  sent S1 5842 0e240ddd95f5a958 "WITH 1764984960000 AS grid_s"
+  sent S3 6657 3aceec4a0f8966b9 "WITH 1764984960000 AS grid_s"
+  sent S3 783 7739192bca6a4b36 "SELECT fingerprint, any(name"
+  explained sends the same: true
+  listed S3 783 7739192bca6a4b36 "SELECT fingerprint, any(name"
+=== range F6, off the level's buckets | None | clustered false | sum(rate(m[12m])) or max_over_time(n[12m])
+  sent S0 2983 ba46917dedd907c0 "WITH ifNull((SELECT count() "
+  sent S0 2983 c3053de095e8866b "WITH ifNull((SELECT count() "
+  sent S0 5858 61f87235aa5e9c14 "WITH 1764985680000 AS grid_s"
+  explained sends the same: true
+  listed S0 5858 61f87235aa5e9c14 "WITH 1764985680000 AS grid_s"
+  listed S0 2983 c3053de095e8866b "WITH ifNull((SELECT count() "
+=== range F6, off the level's buckets | Some("t2") | clustered true | sum(rate(m[12m])) or max_over_time(n[12m])
+  sent S1 3000 7a613301796f68b9 "WITH ifNull((SELECT count() "
+  sent S1 3000 c1a717ce504a3e03 "WITH ifNull((SELECT count() "
+  sent S1 5873 54d9df0131d61237 "WITH 1764985680000 AS grid_s"
+  explained sends the same: true
+  listed S1 5873 54d9df0131d61237 "WITH 1764985680000 AS grid_s"
+  listed S1 3000 c1a717ce504a3e03 "WITH ifNull((SELECT count() "
+=== kept off the level's buckets, the query raw | None | clustered false | sum(rate(m[12m])) or max_over_time(h[12m])
+  sent S0 2939 e6b3eb6628ae5700 "WITH ifNull((SELECT count() "
+  sent S0 4877 1ae91bff49866d38 "WITH 1764985040000 AS grid_s"
+  sent S0 5847 c32755b5008becd9 "WITH 1764985680000 AS grid_s"
+  explained sends the same: true
+  listed S0 5847 c32755b5008becd9 "WITH 1764985680000 AS grid_s"
+  listed S0 2939 e6b3eb6628ae5700 "WITH ifNull((SELECT count() "
+=== kept off the level's buckets, the query raw | Some("t2") | clustered true | sum(rate(m[12m])) or max_over_time(h[12m])
+  sent S1 2956 81292fe92780a213 "WITH ifNull((SELECT count() "
+  sent S1 4881 2d3ee1d00c7ab87f "WITH 1764985040000 AS grid_s"
+  sent S1 5862 81bfe87e6ea7df62 "WITH 1764985680000 AS grid_s"
+  explained sends the same: true
+  listed S1 5862 81bfe87e6ea7df62 "WITH 1764985680000 AS grid_s"
+  listed S1 2956 81292fe92780a213 "WITH ifNull((SELECT count() "
+=== level instant kept off the level's buckets, the query raw | None | clustered false | max by (job) (m) or max_over_time(h[12m])
+  sent S0 2939 f4bb7d6d318ae597 "WITH ifNull((SELECT count() "
+  sent S4 3648 b7c89828025853e8 "WITH 1764985680000 AS grid_s"
+  sent S6 2727 dc62f426957dc8f7 "WITH 1764985040000 AS grid_s"
+  explained sends the same: true
+  listed S4 3648 b7c89828025853e8 "WITH 1764985680000 AS grid_s"
+  listed S0 2939 f4bb7d6d318ae597 "WITH ifNull((SELECT count() "
+=== level instant kept off the level's buckets, the query raw | Some("t2") | clustered true | max by (job) (m) or max_over_time(h[12m])
+  sent S1 2956 14167e63aa82a46f "WITH ifNull((SELECT count() "
+  sent S5 3661 dfcbcfa3fcf08a7c "WITH 1764985680000 AS grid_s"
+  sent S7 2731 1fdbaf42a8b5a087 "WITH 1764985040000 AS grid_s"
+  explained sends the same: true
+  listed S5 3661 dfcbcfa3fcf08a7c "WITH 1764985680000 AS grid_s"
+  listed S1 2956 14167e63aa82a46f "WITH ifNull((SELECT count() "
+=== level instant kept | None | clustered false | max by (job) (m)
+  sent S4 3553 809bd0cc7e7fb99d "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S4 3553 809bd0cc7e7fb99d "WITH 1764984960000 AS grid_s"
+=== level instant kept | Some("t2") | clustered true | max by (job) (m)
+  sent S5 3566 e6c87e9a4515d0ef "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S5 3566 e6c87e9a4515d0ef "WITH 1764984960000 AS grid_s"
+=== level instant kept, the query raw | None | clustered false | max by (job) (m) or max_over_time(h[12m])
+  sent S0 2939 2811c9bbc96dde02 "WITH ifNull((SELECT count() "
+  sent S4 3648 da9627c3a8552d62 "WITH 1764984960000 AS grid_s"
+  sent S6 2727 b4948c1c562137af "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S4 3648 da9627c3a8552d62 "WITH 1764984960000 AS grid_s"
+  listed S0 2939 2811c9bbc96dde02 "WITH ifNull((SELECT count() "
+=== level instant kept, the query raw | Some("t2") | clustered true | max by (job) (m) or max_over_time(h[12m])
+  sent S1 2956 53a5ce8851aeb946 "WITH ifNull((SELECT count() "
+  sent S5 3661 364179cbccc47f20 "WITH 1764984960000 AS grid_s"
+  sent S7 2731 879c380f4edf8b65 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S5 3661 364179cbccc47f20 "WITH 1764984960000 AS grid_s"
+  listed S1 2956 53a5ce8851aeb946 "WITH ifNull((SELECT count() "
+=== level instant looked up, the query raw | None | clustered false | max by (job) (m) or max_over_time(h[12m])
+  sent S0 2833 f533007e80e548d5 "WITH ifNull((SELECT count() "
+  sent S2 777 3c077e0859bdc6b7 "SELECT fingerprint, any(name"
+  sent S4 3648 da9627c3a8552d62 "WITH 1764984960000 AS grid_s"
+  sent S6 2727 b4948c1c562137af "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S2 777 3c077e0859bdc6b7 "SELECT fingerprint, any(name"
+=== level instant looked up, the query raw | Some("t2") | clustered true | max by (job) (m) or max_over_time(h[12m])
+  sent S1 2850 b56c554e7420a31d "WITH ifNull((SELECT count() "
+  sent S3 783 7739192bca6a4b36 "SELECT fingerprint, any(name"
+  sent S5 3661 364179cbccc47f20 "WITH 1764984960000 AS grid_s"
+  sent S7 2731 879c380f4edf8b65 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S3 783 7739192bca6a4b36 "SELECT fingerprint, any(name"
+=== level instant kept, its lookup recorded, the query raw | None | clustered false | max by (job) (m) or max_over_time(h[12m])
+  sent S0 5117 3f2b9df289035610 "WITH ifNull((SELECT count() "
+  sent S2 5148 9b9a3dcbf1f337a0 "WITH 1764984960000 AS grid_s"
+  sent S4 8598 85acff482d314e86 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S4 8598 85acff482d314e86 "WITH 1764984960000 AS grid_s"
+  listed S0 5117 3f2b9df289035610 "WITH ifNull((SELECT count() "
+=== level instant kept, its lookup recorded, the query raw | Some("t2") | clustered true | max by (job) (m) or max_over_time(h[12m])
+  sent S1 5134 33992f8df78a6e2d "WITH ifNull((SELECT count() "
+  sent S3 5158 8a1bbf28af78d1c0 "WITH 1764984960000 AS grid_s"
+  sent S5 8611 64185bd1e087231b "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S5 8611 64185bd1e087231b "WITH 1764984960000 AS grid_s"
+  listed S1 5134 33992f8df78a6e2d "WITH ifNull((SELECT count() "
+=== level instant F6, its set declaring the decline | None | clustered false | max by (job) (m)
+  sent S0 1579 5870c40eed1819e2 "SELECT arm, fingerprint, t, "
+  sent S0 2877 399705ee75474db6 "WITH ifNull((SELECT count() "
+  sent S4 3553 809bd0cc7e7fb99d "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S4 3553 809bd0cc7e7fb99d "WITH 1764984960000 AS grid_s"
+=== level instant F6, its set declaring the decline | Some("t2") | clustered true | max by (job) (m)
+  sent S1 1583 55941d1cb06a8da9 "SELECT arm, fingerprint, t, "
+  sent S1 2894 3601e082b688e968 "WITH ifNull((SELECT count() "
+  sent S5 3566 e6c87e9a4515d0ef "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S5 3566 e6c87e9a4515d0ef "WITH 1764984960000 AS grid_s"
+=== no series | None | clustered false | sum(rate(m{i="none"}[12m]))
+  sent S0 2797 5c291104c768d0b0 "WITH ifNull((SELECT count() "
+  explained sends the same: true
+  listed S0 2797 5c291104c768d0b0 "WITH ifNull((SELECT count() "
+=== no series | Some("t2") | clustered true | sum(rate(m{i="none"}[12m]))
+  sent S1 2814 77fc3aa9a49940d8 "WITH ifNull((SELECT count() "
+  explained sends the same: true
+  listed S1 2814 77fc3aa9a49940d8 "WITH ifNull((SELECT count() "
+=== range too large | None | clustered false | sum(rate(m[12m]))
+  sent S2 5866 d3c9483a9db04c1a "WITH ifNull((SELECT count() "
+  explained sends the same: true
+  listed S2 5866 d3c9483a9db04c1a "WITH ifNull((SELECT count() "
+=== range too large | Some("t2") | clustered true | sum(rate(m[12m]))
+  sent S3 5905 acd5da5e1d3bb905 "WITH ifNull((SELECT count() "
+  explained sends the same: true
+  listed S3 5905 acd5da5e1d3bb905 "WITH ifNull((SELECT count() "
+=== join too large | None | clustered false | sum(rate(m[12m]) / on(job) irate(n[12m]))
+  sent S2 5866 d3c9483a9db04c1a "WITH ifNull((SELECT count() "
+  sent S4 1124 9723a0ee5c3d3446 "(SELECT toUInt8(3) AS arm, f"
+  explained sends the same: true
+  listed S4 1124 9723a0ee5c3d3446 "(SELECT toUInt8(3) AS arm, f"
+  listed S2 5866 d3c9483a9db04c1a "WITH ifNull((SELECT count() "
+=== join too large | Some("t2") | clustered true | sum(rate(m[12m]) / on(job) irate(n[12m]))
+  sent S3 5905 acd5da5e1d3bb905 "WITH ifNull((SELECT count() "
+  sent S5 1128 d58d65c700be8881 "(SELECT toUInt8(3) AS arm, f"
+  explained sends the same: true
+  listed S5 1128 d58d65c700be8881 "(SELECT toUInt8(3) AS arm, f"
+  listed S3 5905 acd5da5e1d3bb905 "WITH ifNull((SELECT count() "
+=== raw join too large, its sides' reads merged | None | clustered false | sum(rate(m[5m]) / on(job) rate(n[5m]))
+  sent S4 1174 d1a505d03957d591 "WITH CAST(['9060001', '90602"
+  explained sends the same: true
+  listed S4 1174 d1a505d03957d591 "WITH CAST(['9060001', '90602"
+=== raw join too large, its sides' reads merged | Some("t2") | clustered true | sum(rate(m[5m]) / on(job) rate(n[5m]))
+  sent S5 1178 fb579a743aa09017 "WITH CAST(['9060001', '90602"
+  explained sends the same: true
+  listed S5 1178 fb579a743aa09017 "WITH CAST(['9060001', '90602"
+=== level instant too large | None | clustered false | max by (job) (m)
+  sent S2 5866 a19cb12a7dedcf0f "WITH ifNull((SELECT count() "
+  explained sends the same: true
+  listed S2 5866 a19cb12a7dedcf0f "WITH ifNull((SELECT count() "
+=== level instant too large | Some("t2") | clustered true | max by (job) (m)
+  sent S3 5905 af12f4481bbb5826 "WITH ifNull((SELECT count() "
+  explained sends the same: true
+  listed S3 5905 af12f4481bbb5826 "WITH ifNull((SELECT count() "
+=== listed instant | None | clustered false | max by (job) (m)
+  sent S6 2727 b4948c1c562137af "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S6 2727 b4948c1c562137af "WITH 1764984960000 AS grid_s"
+=== listed instant | Some("t2") | clustered true | max by (job) (m)
+  sent S7 2731 879c380f4edf8b65 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S7 2731 879c380f4edf8b65 "WITH 1764984960000 AS grid_s"
+=== listed instant too large | None | clustered false | max by (job) (m)
+  sent S4 1146 9efb644fb7e4f348 "(SELECT toUInt8(3) AS arm, f"
+  explained sends the same: true
+  listed S4 1146 9efb644fb7e4f348 "(SELECT toUInt8(3) AS arm, f"
+=== listed instant too large | Some("t2") | clustered true | max by (job) (m)
+  sent S5 1150 22f4575d2b0fa801 "(SELECT toUInt8(3) AS arm, f"
+  explained sends the same: true
+  listed S5 1150 22f4575d2b0fa801 "(SELECT toUInt8(3) AS arm, f"
+=== listed instant, no series | None | clustered false | max by (job) (m{i="none"})
+  explained sends the same: true
+=== listed instant, no series | Some("t2") | clustered true | max by (job) (m{i="none"})
+  explained sends the same: true
+=== groups instant | None | clustered false | max by (job) ({__name__=~"m|n"})
+  sent S6 2755 09f6cbd88d9b3c81 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S6 2755 09f6cbd88d9b3c81 "WITH 1764984960000 AS grid_s"
+=== groups instant | Some("t2") | clustered true | max by (job) ({__name__=~"m|n"})
+  sent S7 2759 19f81360a3b4bcad "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S7 2759 19f81360a3b4bcad "WITH 1764984960000 AS grid_s"
+=== groups instant too large | None | clustered false | max by (job) ({__name__=~"m|n"})
+  sent S4 265 991439c4bf014e67 "SELECT fingerprint, unix_mil"
+  sent S4 428 b49b2c383db93462 "SELECT fingerprint, unix_mil"
+  explained sends the same: true
+  listed S4 428 b49b2c383db93462 "SELECT fingerprint, unix_mil"
+  listed S4 265 991439c4bf014e67 "SELECT fingerprint, unix_mil"
+=== groups instant too large | Some("t2") | clustered true | max by (job) ({__name__=~"m|n"})
+  sent S5 267 5e21139308e8edfc "SELECT fingerprint, unix_mil"
+  sent S5 430 b13e0ba1080345e3 "SELECT fingerprint, unix_mil"
+  explained sends the same: true
+  listed S5 430 b13e0ba1080345e3 "SELECT fingerprint, unix_mil"
+  listed S5 267 5e21139308e8edfc "SELECT fingerprint, unix_mil"
+=== no-name instant | None | clustered false | max by (job) ({job="x"})
+  sent S2 5129 06f1656e689611f3 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S2 5129 06f1656e689611f3 "WITH 1764984960000 AS grid_s"
+=== no-name instant | Some("t2") | clustered true | max by (job) ({job="x"})
+  sent S3 5139 ded3e53fac07e158 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S3 5139 ded3e53fac07e158 "WITH 1764984960000 AS grid_s"
+=== no-name instant, any length | None | clustered false | max by (job) ({job="x"})
+  sent S2 5129 06f1656e689611f3 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S2 5129 06f1656e689611f3 "WITH 1764984960000 AS grid_s"
+=== no-name instant, any length | Some("t2") | clustered true | max by (job) ({job="x"})
+  sent S3 5139 ded3e53fac07e158 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S3 5139 ded3e53fac07e158 "WITH 1764984960000 AS grid_s"
+=== no-name instant, one member a group | None | clustered false | max by (job) ({job="x"})
+  sent S2 5129 06f1656e689611f3 "WITH 1764984960000 AS grid_s"
+  sent S6 2525 c2811c3ad4641721 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S2 5129 06f1656e689611f3 "WITH 1764984960000 AS grid_s"
+=== no-name instant, one member a group | Some("t2") | clustered true | max by (job) ({job="x"})
+  sent S3 5139 ded3e53fac07e158 "WITH 1764984960000 AS grid_s"
+  sent S7 2529 436422056d40a4f4 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S3 5139 ded3e53fac07e158 "WITH 1764984960000 AS grid_s"
+=== looked-up instant | None | clustered false | max by (job) (m)
+  sent S2 5148 9b9a3dcbf1f337a0 "WITH 1764984960000 AS grid_s"
+  sent S2 777 3c077e0859bdc6b7 "SELECT fingerprint, any(name"
+  explained sends the same: true
+  listed S2 777 3c077e0859bdc6b7 "SELECT fingerprint, any(name"
+=== looked-up instant | Some("t2") | clustered true | max by (job) (m)
+  sent S3 5158 8a1bbf28af78d1c0 "WITH 1764984960000 AS grid_s"
+  sent S3 783 7739192bca6a4b36 "SELECT fingerprint, any(name"
+  explained sends the same: true
+  listed S3 783 7739192bca6a4b36 "SELECT fingerprint, any(name"
+=== raw range | None | clustered false | sum(rate(m[5m]))
+  sent S0 4877 bfdba0ce301a3b85 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S0 4877 bfdba0ce301a3b85 "WITH 1764984960000 AS grid_s"
+=== raw range | Some("t2") | clustered true | sum(rate(m[5m]))
+  sent S1 4881 121bc8a1bc3ae03f "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S1 4881 121bc8a1bc3ae03f "WITH 1764984960000 AS grid_s"
+=== raw range past the cap | None | clustered false | sum(rate(m[5m]))
+  sent S2 6639 8396892676c42059 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S2 6639 8396892676c42059 "WITH 1764984960000 AS grid_s"
+=== raw range past the cap | Some("t2") | clustered true | sum(rate(m[5m]))
+  sent S3 6657 7a5dc69c04fc9e0c "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S3 6657 7a5dc69c04fc9e0c "WITH 1764984960000 AS grid_s"
+=== raw range, no series | None | clustered false | sum(rate(m{i="none"}[5m]))
+  explained sends the same: true
+=== raw range, no series | Some("t2") | clustered true | sum(rate(m{i="none"}[5m]))
+  explained sends the same: true
+=== raw range looked up | None | clustered false | sum(rate(m[5m]))
+  sent S2 6639 8396892676c42059 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S2 6639 8396892676c42059 "WITH 1764984960000 AS grid_s"
+=== raw range looked up | Some("t2") | clustered true | sum(rate(m[5m]))
+  sent S3 6657 7a5dc69c04fc9e0c "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S3 6657 7a5dc69c04fc9e0c "WITH 1764984960000 AS grid_s"
+=== raw join | None | clustered false | sum(rate(m[5m]) / on(job) rate(n[5m]))
+  sent S0 10966 4ad2976f8eabc8c1 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S0 10966 4ad2976f8eabc8c1 "WITH 1764984960000 AS grid_s"
+=== raw join | Some("t2") | clustered true | sum(rate(m[5m]) / on(job) rate(n[5m]))
+  sent S1 10976 c0a749b2d1a7620f "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S1 10976 c0a749b2d1a7620f "WITH 1764984960000 AS grid_s"
+=== raw join, no series | None | clustered false | sum(rate(m{i="none"}[5m]) / on(job) rate(n{i="none"}[5m]))
+  explained sends the same: true
+=== raw join, no series | Some("t2") | clustered true | sum(rate(m{i="none"}[5m]) / on(job) rate(n{i="none"}[5m]))
+  explained sends the same: true
+=== level join kept | None | clustered false | sum(rate(m[12m]) / on(job) rate(n[12m]))
+  sent S0 11687 27334b8f4c8076a4 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S0 11687 27334b8f4c8076a4 "WITH 1764984960000 AS grid_s"
+=== level join kept | Some("t2") | clustered true | sum(rate(m[12m]) / on(job) rate(n[12m]))
+  sent S1 11713 13416117f62c1250 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S1 11713 13416117f62c1250 "WITH 1764984960000 AS grid_s"
+=== level range, a rounded increase | None | clustered false | sum(increase(m[10m]))
+  sent S0 5741 7668f3bb78e9232d "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S0 5741 7668f3bb78e9232d "WITH 1764984960000 AS grid_s"
+=== level range, a rounded increase | Some("t2") | clustered true | sum(increase(m[10m]))
+  sent S1 5756 e701f6e01bedd7c5 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S1 5756 e701f6e01bedd7c5 "WITH 1764984960000 AS grid_s"
+=== level join, no series | None | clustered false | sum(rate(m{i="none"}[12m]) / on(job) rate(n{i="none"}[12m]))
+  sent S0 2883 3caf69eaa86ecfcf "WITH ifNull((SELECT count() "
+  sent S0 2883 3caf69eaa86ecfcf "WITH ifNull((SELECT count() "
+  explained sends the same: true
+  listed S0 2883 3caf69eaa86ecfcf "WITH ifNull((SELECT count() "
+  listed S0 2883 3caf69eaa86ecfcf "WITH ifNull((SELECT count() "
+=== level join, no series | Some("t2") | clustered true | sum(rate(m{i="none"}[12m]) / on(job) rate(n{i="none"}[12m]))
+  sent S1 2900 4bbab1823dc10849 "WITH ifNull((SELECT count() "
+  sent S1 2900 4bbab1823dc10849 "WITH ifNull((SELECT count() "
+  explained sends the same: true
+  listed S1 2900 4bbab1823dc10849 "WITH ifNull((SELECT count() "
+  listed S1 2900 4bbab1823dc10849 "WITH ifNull((SELECT count() "
+=== level instant, no series | None | clustered false | max by (job) (m{i="none"})
+  sent S0 2797 6384e8ea20e69fae "WITH ifNull((SELECT count() "
+  explained sends the same: true
+  listed S0 2797 6384e8ea20e69fae "WITH ifNull((SELECT count() "
+=== level instant, no series | Some("t2") | clustered true | max by (job) (m{i="none"})
+  sent S1 2814 e9d2a24d31f7bac3 "WITH ifNull((SELECT count() "
+  explained sends the same: true
+  listed S1 2814 e9d2a24d31f7bac3 "WITH ifNull((SELECT count() "
+=== a join before an instant | None | clustered false | sum(rate(m[5m]) / on(job) rate(n[5m])) or max by (i) (n)
+  sent S0 10966 4ad2976f8eabc8c1 "WITH 1764984960000 AS grid_s"
+  sent S6 2539 733500e826cf7516 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S0 10966 4ad2976f8eabc8c1 "WITH 1764984960000 AS grid_s"
+  listed S6 2539 733500e826cf7516 "WITH 1764984960000 AS grid_s"
+=== a join before an instant | Some("t2") | clustered true | sum(rate(m[5m]) / on(job) rate(n[5m])) or max by (i) (n)
+  sent S1 10976 c0a749b2d1a7620f "WITH 1764984960000 AS grid_s"
+  sent S7 2543 e98a064a3c6e43f6 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S1 10976 c0a749b2d1a7620f "WITH 1764984960000 AS grid_s"
+  listed S7 2543 e98a064a3c6e43f6 "WITH 1764984960000 AS grid_s"
+=== a join before an instant, both too large | None | clustered false | sum(rate(m[5m]) / on(job) rate(n[5m])) or max by (i) (n)
+  sent S4 1146 938251126df1225a "(SELECT toUInt8(3) AS arm, f"
+  sent S4 1146 afcffadf79068eb0 "(SELECT toUInt8(3) AS arm, f"
+  sent S4 1146 f3d55b434d2c9ce4 "(SELECT toUInt8(3) AS arm, f"
+  explained sends the same: true
+  listed S4 1146 f3d55b434d2c9ce4 "(SELECT toUInt8(3) AS arm, f"
+  listed S4 1146 afcffadf79068eb0 "(SELECT toUInt8(3) AS arm, f"
+  listed S4 1146 938251126df1225a "(SELECT toUInt8(3) AS arm, f"
+=== a join before an instant, both too large | Some("t2") | clustered true | sum(rate(m[5m]) / on(job) rate(n[5m])) or max by (i) (n)
+  sent S5 1150 3a937fc2d1f5ff91 "(SELECT toUInt8(3) AS arm, f"
+  sent S5 1150 74c48e040736146c "(SELECT toUInt8(3) AS arm, f"
+  sent S5 1150 cc2fe40bb8bc5e3d "(SELECT toUInt8(3) AS arm, f"
+  explained sends the same: true
+  listed S5 1150 cc2fe40bb8bc5e3d "(SELECT toUInt8(3) AS arm, f"
+  listed S5 1150 3a937fc2d1f5ff91 "(SELECT toUInt8(3) AS arm, f"
+  listed S5 1150 74c48e040736146c "(SELECT toUInt8(3) AS arm, f"
+=== a join before an instant, both failing | None | clustered false | sum(rate(m[5m]) / on(job) rate(n[5m])) or max by (i) (n)
+  sent S0 10966 4ad2976f8eabc8c1 "WITH 1764984960000 AS grid_s"
+  sent S6 2539 733500e826cf7516 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S0 10966 4ad2976f8eabc8c1 "WITH 1764984960000 AS grid_s"
+  listed S6 2539 733500e826cf7516 "WITH 1764984960000 AS grid_s"
+=== a join before an instant, both failing | Some("t2") | clustered true | sum(rate(m[5m]) / on(job) rate(n[5m])) or max by (i) (n)
+  sent S1 10976 c0a749b2d1a7620f "WITH 1764984960000 AS grid_s"
+  sent S7 2543 e98a064a3c6e43f6 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S1 10976 c0a749b2d1a7620f "WITH 1764984960000 AS grid_s"
+  listed S7 2543 e98a064a3c6e43f6 "WITH 1764984960000 AS grid_s"
+=== two joins and a range | None | clustered false | sum(rate(m[5m]) / on(job) rate(n[5m])) or sum(rate(m[5m])) or sum(irate(n[5m]) * on(job) rate(m[5m]))
+  sent S0 10535 dd7c29988a7a7dda "WITH 1764984960000 AS grid_s"
+  sent S0 10966 4ad2976f8eabc8c1 "WITH 1764984960000 AS grid_s"
+  sent S0 4877 bfdba0ce301a3b85 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S0 10966 4ad2976f8eabc8c1 "WITH 1764984960000 AS grid_s"
+  listed S0 10535 dd7c29988a7a7dda "WITH 1764984960000 AS grid_s"
+  listed S0 4877 bfdba0ce301a3b85 "WITH 1764984960000 AS grid_s"
+=== two joins and a range | Some("t2") | clustered true | sum(rate(m[5m]) / on(job) rate(n[5m])) or sum(rate(m[5m])) or sum(irate(n[5m]) * on(job) rate(m[5m]))
+  sent S1 10545 9b89469c042b7b07 "WITH 1764984960000 AS grid_s"
+  sent S1 10976 c0a749b2d1a7620f "WITH 1764984960000 AS grid_s"
+  sent S1 4881 121bc8a1bc3ae03f "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S1 10976 c0a749b2d1a7620f "WITH 1764984960000 AS grid_s"
+  listed S1 10545 9b89469c042b7b07 "WITH 1764984960000 AS grid_s"
+  listed S1 4881 121bc8a1bc3ae03f "WITH 1764984960000 AS grid_s"
+=== each outcome in one round | None | clustered false | max by (job) (m) or sum(rate(m[12m])) or sum(irate(n[12m])) or sum(irate(m[5m]) / on(job) irate(n[5m]))
+  sent S0 10442 4a1590c7edc5b119 "WITH 1764984960000 AS grid_s"
+  sent S0 4428 3401da29a3cfe535 "WITH 1764984960000 AS grid_s"
+  sent S0 5780 0828aed224b31a43 "WITH 1764984960000 AS grid_s"
+  sent S0 8991 7c6475d715d6d218 "WITH 1764984960000 AS grid_s"
+  sent S4 1124 03cf5bb575b8ce41 "(SELECT toUInt8(3) AS arm, f"
+  sent S4 1124 41c34f938da2729c "(SELECT toUInt8(3) AS arm, f"
+  sent S4 1124 9723a0ee5c3d3446 "(SELECT toUInt8(3) AS arm, f"
+  sent S4 3444 79f2e5533d341ff5 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S0 5780 0828aed224b31a43 "WITH 1764984960000 AS grid_s"
+  listed S0 10442 4a1590c7edc5b119 "WITH 1764984960000 AS grid_s"
+  listed S4 3444 79f2e5533d341ff5 "WITH 1764984960000 AS grid_s"
+  listed S0 4428 3401da29a3cfe535 "WITH 1764984960000 AS grid_s"
+=== each outcome in one round | Some("t2") | clustered true | max by (job) (m) or sum(rate(m[12m])) or sum(irate(n[12m])) or sum(irate(m[5m]) / on(job) irate(n[5m]))
+  sent S1 10454 b45e9d493627342a "WITH 1764984960000 AS grid_s"
+  sent S1 4432 2a66cd89f940ea5a "WITH 1764984960000 AS grid_s"
+  sent S1 5795 ac58b05a439a7b14 "WITH 1764984960000 AS grid_s"
+  sent S1 8999 149ff8c2edc3f5c4 "WITH 1764984960000 AS grid_s"
+  sent S5 1128 d58d65c700be8881 "(SELECT toUInt8(3) AS arm, f"
+  sent S5 1128 d9451337cae500ad "(SELECT toUInt8(3) AS arm, f"
+  sent S5 1128 f554f6307157df28 "(SELECT toUInt8(3) AS arm, f"
+  sent S5 3457 07833c5834f9c523 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S1 5795 ac58b05a439a7b14 "WITH 1764984960000 AS grid_s"
+  listed S1 10454 b45e9d493627342a "WITH 1764984960000 AS grid_s"
+  listed S5 3457 07833c5834f9c523 "WITH 1764984960000 AS grid_s"
+  listed S1 4432 2a66cd89f940ea5a "WITH 1764984960000 AS grid_s"
+=== two level instants, each its own stage | None | clustered false | max by (job) (m) or min by (i) (n)
+  sent S4 3480 b0139ab4aa9d5199 "WITH 1764984960000 AS grid_s"
+  sent S4 3659 54c72bb6e16fc023 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S4 3659 54c72bb6e16fc023 "WITH 1764984960000 AS grid_s"
+  listed S4 3480 b0139ab4aa9d5199 "WITH 1764984960000 AS grid_s"
+=== two level instants, each its own stage | Some("t2") | clustered true | max by (job) (m) or min by (i) (n)
+  sent S5 3493 f9c6fddcfef7313d "WITH 1764984960000 AS grid_s"
+  sent S5 3672 4659dd8a986b2088 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S5 3672 4659dd8a986b2088 "WITH 1764984960000 AS grid_s"
+  listed S5 3493 f9c6fddcfef7313d "WITH 1764984960000 AS grid_s"
+=== each outcome in the raw round | None | clustered false | sum(rate(m[12m])) or max by (job) (m) or sum(rate(n[12m]) / on(job) irate(m[12m])) or max_over_time(h[12m])
+  sent S0 11255 6760d311a571efe5 "WITH 1764984960000 AS grid_s"
+  sent S0 3118 933c54c19bf76f2b "WITH ifNull((SELECT count() "
+  sent S0 4855 21c92a2e3aee205c "WITH 1764984960000 AS grid_s"
+  sent S0 5970 1cd1966811c1bd4d "WITH 1764984960000 AS grid_s"
+  sent S2 11850 ebb4762731f4dd04 "WITH 1764984960000 AS grid_s"
+  sent S2 3134 2a6300de7066bd71 "(SELECT toUInt8(3) AS arm, f"
+  sent S4 1124 9723a0ee5c3d3446 "(SELECT toUInt8(3) AS arm, f"
+  sent S4 1124 e3a49a8c2b280624 "(SELECT toUInt8(3) AS arm, f"
+  sent S4 3634 9f9f5362acf62733 "WITH 1764984960000 AS grid_s"
+  sent S6 2525 c2811c3ad4641721 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S0 5970 1cd1966811c1bd4d "WITH 1764984960000 AS grid_s"
+  listed S0 11255 6760d311a571efe5 "WITH 1764984960000 AS grid_s"
+  listed S4 3634 9f9f5362acf62733 "WITH 1764984960000 AS grid_s"
+  listed S0 3118 933c54c19bf76f2b "WITH ifNull((SELECT count() "
+=== each outcome in the raw round | Some("t2") | clustered true | sum(rate(m[12m])) or max by (job) (m) or sum(rate(n[12m]) / on(job) irate(m[12m])) or max_over_time(h[12m])
+  sent S1 11274 9af6107133710cd4 "WITH 1764984960000 AS grid_s"
+  sent S1 3135 8ecbf43c8064a0ce "WITH ifNull((SELECT count() "
+  sent S1 4859 7f0febdfd0552439 "WITH 1764984960000 AS grid_s"
+  sent S1 5985 b7d7a8b4d33119e8 "WITH 1764984960000 AS grid_s"
+  sent S3 11872 bf88f53b63b15408 "WITH 1764984960000 AS grid_s"
+  sent S3 3152 550413cd5a4a7077 "(SELECT toUInt8(3) AS arm, f"
+  sent S5 1128 3530093a483c70df "(SELECT toUInt8(3) AS arm, f"
+  sent S5 1128 d58d65c700be8881 "(SELECT toUInt8(3) AS arm, f"
+  sent S5 3647 6582a47db219b98d "WITH 1764984960000 AS grid_s"
+  sent S7 2529 436422056d40a4f4 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S1 5985 b7d7a8b4d33119e8 "WITH 1764984960000 AS grid_s"
+  listed S1 11274 9af6107133710cd4 "WITH 1764984960000 AS grid_s"
+  listed S5 3647 6582a47db219b98d "WITH 1764984960000 AS grid_s"
+  listed S1 3135 8ecbf43c8064a0ce "WITH ifNull((SELECT count() "
+=== two listed reads that follow | None | clustered false | max by (job) ({job="x"}) or max by (i) (m) or min by (i) ({i="1"})
+  sent S2 5125 b3feb73fa03338c4 "WITH 1764984960000 AS grid_s"
+  sent S2 5129 06f1656e689611f3 "WITH 1764984960000 AS grid_s"
+  sent S6 2525 811c828553fe61d3 "WITH 1764984960000 AS grid_s"
+  sent S6 2525 c2811c3ad4641721 "WITH 1764984960000 AS grid_s"
+  sent S6 2539 1bb948ca758fd3c8 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S6 2539 1bb948ca758fd3c8 "WITH 1764984960000 AS grid_s"
+  listed S2 5125 b3feb73fa03338c4 "WITH 1764984960000 AS grid_s"
+  listed S2 5129 06f1656e689611f3 "WITH 1764984960000 AS grid_s"
+=== two listed reads that follow | Some("t2") | clustered true | max by (job) ({job="x"}) or max by (i) (m) or min by (i) ({i="1"})
+  sent S3 5135 17204586f82e2327 "WITH 1764984960000 AS grid_s"
+  sent S3 5139 ded3e53fac07e158 "WITH 1764984960000 AS grid_s"
+  sent S7 2529 436422056d40a4f4 "WITH 1764984960000 AS grid_s"
+  sent S7 2529 b1a8226368d0758b "WITH 1764984960000 AS grid_s"
+  sent S7 2543 e1b60d7ad6e162aa "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S7 2543 e1b60d7ad6e162aa "WITH 1764984960000 AS grid_s"
+  listed S3 5135 17204586f82e2327 "WITH 1764984960000 AS grid_s"
+  listed S3 5139 ded3e53fac07e158 "WITH 1764984960000 AS grid_s"
+=== a listed read that follows, failing, after a node that fails | None | clustered false | max by (job) ({job="x"}) or max by (i) (m) or min by (i) ({i="1"})
+  sent S2 5125 b3feb73fa03338c4 "WITH 1764984960000 AS grid_s"
+  sent S2 5129 06f1656e689611f3 "WITH 1764984960000 AS grid_s"
+  sent S6 2525 811c828553fe61d3 "WITH 1764984960000 AS grid_s"
+  sent S6 2525 c2811c3ad4641721 "WITH 1764984960000 AS grid_s"
+  sent S6 2539 1bb948ca758fd3c8 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S6 2539 1bb948ca758fd3c8 "WITH 1764984960000 AS grid_s"
+  listed S2 5125 b3feb73fa03338c4 "WITH 1764984960000 AS grid_s"
+  listed S2 5129 06f1656e689611f3 "WITH 1764984960000 AS grid_s"
+=== a listed read that follows, failing, after a node that fails | Some("t2") | clustered true | max by (job) ({job="x"}) or max by (i) (m) or min by (i) ({i="1"})
+  sent S3 5135 17204586f82e2327 "WITH 1764984960000 AS grid_s"
+  sent S3 5139 ded3e53fac07e158 "WITH 1764984960000 AS grid_s"
+  sent S7 2529 436422056d40a4f4 "WITH 1764984960000 AS grid_s"
+  sent S7 2529 b1a8226368d0758b "WITH 1764984960000 AS grid_s"
+  sent S7 2543 e1b60d7ad6e162aa "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S7 2543 e1b60d7ad6e162aa "WITH 1764984960000 AS grid_s"
+  listed S3 5135 17204586f82e2327 "WITH 1764984960000 AS grid_s"
+  listed S3 5139 ded3e53fac07e158 "WITH 1764984960000 AS grid_s"
+=== a listed read that follows, failing, before a node that fails | None | clustered false | max by (job) ({job="x"}) or max by (i) (m) or min by (i) ({i="1"})
+  sent S2 5125 b3feb73fa03338c4 "WITH 1764984960000 AS grid_s"
+  sent S2 5129 06f1656e689611f3 "WITH 1764984960000 AS grid_s"
+  sent S6 2525 811c828553fe61d3 "WITH 1764984960000 AS grid_s"
+  sent S6 2525 c2811c3ad4641721 "WITH 1764984960000 AS grid_s"
+  sent S6 2539 1bb948ca758fd3c8 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S6 2539 1bb948ca758fd3c8 "WITH 1764984960000 AS grid_s"
+  listed S2 5125 b3feb73fa03338c4 "WITH 1764984960000 AS grid_s"
+  listed S2 5129 06f1656e689611f3 "WITH 1764984960000 AS grid_s"
+=== a listed read that follows, failing, before a node that fails | Some("t2") | clustered true | max by (job) ({job="x"}) or max by (i) (m) or min by (i) ({i="1"})
+  sent S3 5135 17204586f82e2327 "WITH 1764984960000 AS grid_s"
+  sent S3 5139 ded3e53fac07e158 "WITH 1764984960000 AS grid_s"
+  sent S7 2529 436422056d40a4f4 "WITH 1764984960000 AS grid_s"
+  sent S7 2529 b1a8226368d0758b "WITH 1764984960000 AS grid_s"
+  sent S7 2543 e1b60d7ad6e162aa "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S7 2543 e1b60d7ad6e162aa "WITH 1764984960000 AS grid_s"
+  listed S3 5135 17204586f82e2327 "WITH 1764984960000 AS grid_s"
+  listed S3 5139 ded3e53fac07e158 "WITH 1764984960000 AS grid_s"
+=== a listed read that follows, over no member, beside one over one | None | clustered false | max by (job) ({job="x"}) or max by (i) (m) or min by (i) ({i="1"})
+  sent S2 5125 b3feb73fa03338c4 "WITH 1764984960000 AS grid_s"
+  sent S2 5129 06f1656e689611f3 "WITH 1764984960000 AS grid_s"
+  sent S6 2525 811c828553fe61d3 "WITH 1764984960000 AS grid_s"
+  sent S6 2539 1bb948ca758fd3c8 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S6 2539 1bb948ca758fd3c8 "WITH 1764984960000 AS grid_s"
+  listed S2 5125 b3feb73fa03338c4 "WITH 1764984960000 AS grid_s"
+  listed S2 5129 06f1656e689611f3 "WITH 1764984960000 AS grid_s"
+=== a listed read that follows, over no member, beside one over one | Some("t2") | clustered true | max by (job) ({job="x"}) or max by (i) (m) or min by (i) ({i="1"})
+  sent S3 5135 17204586f82e2327 "WITH 1764984960000 AS grid_s"
+  sent S3 5139 ded3e53fac07e158 "WITH 1764984960000 AS grid_s"
+  sent S7 2529 b1a8226368d0758b "WITH 1764984960000 AS grid_s"
+  sent S7 2543 e1b60d7ad6e162aa "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S7 2543 e1b60d7ad6e162aa "WITH 1764984960000 AS grid_s"
+  listed S3 5135 17204586f82e2327 "WITH 1764984960000 AS grid_s"
+  listed S3 5139 ded3e53fac07e158 "WITH 1764984960000 AS grid_s"
+=== two listed reads that follow in the raw round | None | clustered false | max by (job) (m) or max_over_time(h[12m]) or min by (i) (m)
+  sent S0 7401 10ac683d218dc60d "WITH ifNull((SELECT count() "
+  sent S2 5146 9d6d24653acb7cc6 "WITH 1764984960000 AS grid_s"
+  sent S2 5148 9b9a3dcbf1f337a0 "WITH 1764984960000 AS grid_s"
+  sent S4 8503 750b0c7177176374 "WITH 1764984960000 AS grid_s"
+  sent S4 8614 9efef078201d4fae "WITH 1764984960000 AS grid_s"
+  sent S6 2525 811c828553fe61d3 "WITH 1764984960000 AS grid_s"
+  sent S6 2525 c2811c3ad4641721 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S4 8503 750b0c7177176374 "WITH 1764984960000 AS grid_s"
+  listed S4 8614 9efef078201d4fae "WITH 1764984960000 AS grid_s"
+  listed S0 7401 10ac683d218dc60d "WITH ifNull((SELECT count() "
+=== two listed reads that follow in the raw round | Some("t2") | clustered true | max by (job) (m) or max_over_time(h[12m]) or min by (i) (m)
+  sent S1 7418 91718dc30aa8e3c1 "WITH ifNull((SELECT count() "
+  sent S3 5156 23aa505b743a3ae0 "WITH 1764984960000 AS grid_s"
+  sent S3 5158 8a1bbf28af78d1c0 "WITH 1764984960000 AS grid_s"
+  sent S5 8516 21f2afe7bfc32cee "WITH 1764984960000 AS grid_s"
+  sent S5 8627 cf4600192fe9e15b "WITH 1764984960000 AS grid_s"
+  sent S7 2529 436422056d40a4f4 "WITH 1764984960000 AS grid_s"
+  sent S7 2529 b1a8226368d0758b "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S5 8516 21f2afe7bfc32cee "WITH 1764984960000 AS grid_s"
+  listed S5 8627 cf4600192fe9e15b "WITH 1764984960000 AS grid_s"
+  listed S1 7418 91718dc30aa8e3c1 "WITH ifNull((SELECT count() "
+=== a listed read | None | clustered false | m
+  sent S4 1146 9efb644fb7e4f348 "(SELECT toUInt8(3) AS arm, f"
+  explained sends the same: true
+  listed S4 1146 9efb644fb7e4f348 "(SELECT toUInt8(3) AS arm, f"
+=== a listed read | Some("t2") | clustered true | m
+  sent S5 1150 22f4575d2b0fa801 "(SELECT toUInt8(3) AS arm, f"
+  explained sends the same: true
+  listed S5 1150 22f4575d2b0fa801 "(SELECT toUInt8(3) AS arm, f"
+=== a listed read in parts | None | clustered false | m
+  sent S4 12102 24a12f97ff50d80f "(SELECT toUInt8(3) AS arm, f"
+  sent S4 3302 d8df434bb6461d1a "(SELECT toUInt8(3) AS arm, f"
+  explained sends the same: true
+  listed S4 12102 24a12f97ff50d80f "(SELECT toUInt8(3) AS arm, f"
+  listed S4 3302 d8df434bb6461d1a "(SELECT toUInt8(3) AS arm, f"
+=== a listed read in parts | Some("t2") | clustered true | m
+  sent S5 12106 b91f491d8fb26053 "(SELECT toUInt8(3) AS arm, f"
+  sent S5 3306 77f7cdb3d8fffcee "(SELECT toUInt8(3) AS arm, f"
+  explained sends the same: true
+  listed S5 12106 b91f491d8fb26053 "(SELECT toUInt8(3) AS arm, f"
+  listed S5 3306 77f7cdb3d8fffcee "(SELECT toUInt8(3) AS arm, f"
+=== two listed reads merged | None | clustered false | m + n
+  sent S4 1196 5a4f4d3cc1f5d395 "WITH CAST(['9060001', '90600"
+  explained sends the same: true
+  listed S4 1196 5a4f4d3cc1f5d395 "WITH CAST(['9060001', '90600"
+=== two listed reads merged | Some("t2") | clustered true | m + n
+  sent S5 1200 f2cc68296f44935f "WITH CAST(['9060001', '90600"
+  explained sends the same: true
+  listed S5 1200 f2cc68296f44935f "WITH CAST(['9060001', '90600"
+=== a fan-out | None | clustered false | {__name__=~"m|n"}
+  sent S4 1190 2caeb864dc63be54 "(SELECT toUInt8(3) AS arm, f"
+  explained sends the same: true
+  listed S4 1190 2caeb864dc63be54 "(SELECT toUInt8(3) AS arm, f"
+=== a fan-out | Some("t2") | clustered true | {__name__=~"m|n"}
+  sent S5 1194 01648044effb01ee "(SELECT toUInt8(3) AS arm, f"
+  explained sends the same: true
+  listed S5 1194 01648044effb01ee "(SELECT toUInt8(3) AS arm, f"
+=== a fan-out in two | None | clustered false | {__name__=~"m|n"}
+  sent S4 661 21d4f56854e21978 "SELECT fingerprint, unix_mil"
+  sent S4 824 f56018131e9a27cc "SELECT fingerprint, unix_mil"
+  explained sends the same: true
+  listed S4 824 f56018131e9a27cc "SELECT fingerprint, unix_mil"
+  listed S4 661 21d4f56854e21978 "SELECT fingerprint, unix_mil"
+=== a fan-out in two | Some("t2") | clustered true | {__name__=~"m|n"}
+  sent S5 663 f113c4fc951d1bb0 "SELECT fingerprint, unix_mil"
+  sent S5 826 1d3177b85cff97df "SELECT fingerprint, unix_mil"
+  explained sends the same: true
+  listed S5 826 1d3177b85cff97df "SELECT fingerprint, unix_mil"
+  listed S5 663 f113c4fc951d1bb0 "SELECT fingerprint, unix_mil"
+=== a name-less read | None | clustered false | {i="1"}
+  sent S2 3089 04b5624f34fe43bb "(SELECT toUInt8(3) AS arm, f"
+  explained sends the same: true
+  listed S2 3089 04b5624f34fe43bb "(SELECT toUInt8(3) AS arm, f"
+=== a name-less read | Some("t2") | clustered true | {i="1"}
+  sent S3 3107 806bbdd911df99ea "(SELECT toUInt8(3) AS arm, f"
+  explained sends the same: true
+  listed S3 3107 806bbdd911df99ea "(SELECT toUInt8(3) AS arm, f"
+=== a lookup past its cap | None | clustered false | m{job="x"}
+  sent S2 3287 a140f4e7f2896913 "(SELECT toUInt8(3) AS arm, f"
+  sent S2 828 92be0403a9aea19b "SELECT fingerprint, any(name"
+  explained sends the same: true
+  listed S2 828 92be0403a9aea19b "SELECT fingerprint, any(name"
+=== a lookup past its cap | Some("t2") | clustered true | m{job="x"}
+  sent S3 3305 d6f5366ad7f9be1a "(SELECT toUInt8(3) AS arm, f"
+  sent S3 834 faf17acc207274c9 "SELECT fingerprint, any(name"
+  explained sends the same: true
+  listed S3 834 faf17acc207274c9 "SELECT fingerprint, any(name"
+=== a range over 600 | None | clustered false | sum(rate(m[5m]))
+  sent S0 11535 35b53c5a5529d0ec "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S0 11535 35b53c5a5529d0ec "WITH 1764984960000 AS grid_s"
+=== a range over 600 | Some("t2") | clustered true | sum(rate(m[5m]))
+  sent S1 11539 aefce47ca8b85309 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S1 11539 aefce47ca8b85309 "WITH 1764984960000 AS grid_s"
+=== a range nested | None | clustered false | sum(rate(m[5m]))
+  sent S2 6639 8396892676c42059 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S2 6639 8396892676c42059 "WITH 1764984960000 AS grid_s"
+=== a range nested | Some("t2") | clustered true | sum(rate(m[5m]))
+  sent S3 6657 7a5dc69c04fc9e0c "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S3 6657 7a5dc69c04fc9e0c "WITH 1764984960000 AS grid_s"
+=== a join over 600 | None | clustered false | sum(rate(m[5m]) / rate(n[5m]))
+  sent S2 12748 3a7838733e58f62d "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S2 12748 3a7838733e58f62d "WITH 1764984960000 AS grid_s"
+=== a join over 600 | Some("t2") | clustered true | sum(rate(m[5m]) / rate(n[5m]))
+  sent S3 12782 54849d9f8aae8e24 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S3 12782 54849d9f8aae8e24 "WITH 1764984960000 AS grid_s"
+=== a join too large | None | clustered false | sum(rate(m[5m]) / rate(n[5m]))
+  sent S4 12102 c90ff515f6fcf22e "(SELECT toUInt8(3) AS arm, f"
+  sent S4 3302 39b7a2e97750e22b "(SELECT toUInt8(3) AS arm, f"
+  sent S4 5502 20682ba7da7c5bbb "(SELECT toUInt8(3) AS arm, f"
+  explained sends the same: true
+  listed S4 12102 c90ff515f6fcf22e "(SELECT toUInt8(3) AS arm, f"
+  listed S4 3302 39b7a2e97750e22b "(SELECT toUInt8(3) AS arm, f"
+  listed S4 5502 20682ba7da7c5bbb "(SELECT toUInt8(3) AS arm, f"
+=== a join too large | Some("t2") | clustered true | sum(rate(m[5m]) / rate(n[5m]))
+  sent S5 12106 fc42df78df4662b9 "(SELECT toUInt8(3) AS arm, f"
+  sent S5 3306 b8b09191660c1f23 "(SELECT toUInt8(3) AS arm, f"
+  sent S5 5506 8ad82f043633c878 "(SELECT toUInt8(3) AS arm, f"
+  explained sends the same: true
+  listed S5 12106 fc42df78df4662b9 "(SELECT toUInt8(3) AS arm, f"
+  listed S5 3306 b8b09191660c1f23 "(SELECT toUInt8(3) AS arm, f"
+  listed S5 5506 8ad82f043633c878 "(SELECT toUInt8(3) AS arm, f"
+=== an instant over 600 | None | clustered false | max by (job) (m)
+  sent S6 11099 148c4715af7829f6 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S6 11099 148c4715af7829f6 "WITH 1764984960000 AS grid_s"
+=== an instant over 600 | Some("t2") | clustered true | max by (job) (m)
+  sent S7 11103 51c5d263561fcca4 "WITH 1764984960000 AS grid_s"
+  explained sends the same: true
+  listed S7 11103 51c5d263561fcca4 "WITH 1764984960000 AS grid_s"
+=== a range at its own length | None | clustered false | sum(rate(m[12m]))
+  sent S2 5866 d3c9483a9db04c1a "WITH ifNull((SELECT count() "
+  explained sends the same: true
+  listed S2 5866 d3c9483a9db04c1a "WITH ifNull((SELECT count() "
+=== a join over tables | None | clustered false | sum(rate(m[12m]) / rate(n[12m]))
+  sent S8 50790 8690fcb29ec43be7 "--pulsusdb-external-tables-7"
+  explained sends the same: true
+  listed S8 10291 3f431a787c59b0e1 "WITH 1764984960000 AS grid_s"
+=== a range at its own length | Some("t2") | clustered true | sum(rate(m[12m]))
+  sent S3 5905 acd5da5e1d3bb905 "WITH ifNull((SELECT count() "
+  explained sends the same: true
+  listed S3 5905 acd5da5e1d3bb905 "WITH ifNull((SELECT count() "
+=== a join over tables | Some("t2") | clustered true | sum(rate(m[12m]) / rate(n[12m]))
+  sent S9 50816 ef9021a16bf16d6e "--pulsusdb-external-tables-7"
+  explained sends the same: true
+  listed S9 10317 1bc37a9a0fc01708 "WITH 1764984960000 AS grid_s"
+=== label_names | None | clustered false | 
+  sent S2 370 4f134df4769045e3 "SELECT DISTINCT key\nFROM met"
+  listed S2 370 4f134df4769045e3 "SELECT DISTINCT key\nFROM met"
+=== label_values job | None | clustered false | 
+  sent S2 392 3dce5c7dd40baf7b "SELECT DISTINCT value\nFROM m"
+  listed S2 392 3dce5c7dd40baf7b "SELECT DISTINCT value\nFROM m"
+=== label_values __name__ | None | clustered false | 
+  sent S0 278 ab617d1bf7a126b9 "SELECT DISTINCT metric_name\n"
+  listed S0 278 ab617d1bf7a126b9 "SELECT DISTINCT metric_name\n"
+=== label_values __name__ | None | clustered false | m{job="x"}
+  sent S2 450 ebcefdcbdeeb1a70 "SELECT DISTINCT metric_name\n"
+  listed S2 450 ebcefdcbdeeb1a70 "SELECT DISTINCT metric_name\n"
+=== label_names | None | clustered false | m{job="x"}
+  sent S2 837 0383cd64f4f994fb "SELECT fingerprint, any(name"
+  listed S2 837 0383cd64f4f994fb "SELECT fingerprint, any(name"
+=== series | None | clustered false | m{job="x"}
+  sent S2 837 0383cd64f4f994fb "SELECT fingerprint, any(name"
+  listed S2 837 0383cd64f4f994fb "SELECT fingerprint, any(name"
+=== series | None | clustered false | {__name__=~"m|n"}
+  sent S2 895 a055a11d41046a61 "SELECT fingerprint, any(name"
+  listed S2 895 a055a11d41046a61 "SELECT fingerprint, any(name"
+=== series | None | clustered false | {__name__=~"what?|n"}
+  sent S2 841 50c4d1e77c8bbb79 "SELECT fingerprint, any(name"
+  listed S2 841 50c4d1e77c8bbb79 "SELECT fingerprint, any(name"
+=== series, names asked | None | clustered false | {__name__=~"m|n"}
+  sent S6 477 a93e986a810ea121 "SELECT DISTINCT metric_name\n"
+  listed S6 477 a93e986a810ea121 "SELECT DISTINCT metric_name\n"
+=== series, names answered | None | clustered false | {__name__=~"m|n"}
+  sent S2 741 b72db3c6d71994e8 "SELECT fingerprint, any(name"
+  sent S6 477 a93e986a810ea121 "SELECT DISTINCT metric_name\n"
+  listed S6 477 a93e986a810ea121 "SELECT DISTINCT metric_name\n"
+=== series, one named and names answered | None | clustered false | m{job="x"} or {__name__=~"m|n"}
+  sent S2 741 b72db3c6d71994e8 "SELECT fingerprint, any(name"
+  sent S2 837 0383cd64f4f994fb "SELECT fingerprint, any(name"
+  sent S6 477 a93e986a810ea121 "SELECT DISTINCT metric_name\n"
+  listed S6 477 a93e986a810ea121 "SELECT DISTINCT metric_name\n"
+  listed S2 837 0383cd64f4f994fb "SELECT fingerprint, any(name"
+=== metadata | None | clustered false | 
+  sent S4 174 d1db88807d48b9d8 "SELECT metric_name, metric_t"
+  listed S4 174 d1db88807d48b9d8 "SELECT metric_name, metric_t"
+=== exemplars | None | clustered false | m
+  sent S10 716 c22600b4f8da9b62 "SELECT fingerprint, unix_mil"
+  sent S11 407 dc876867abe07273 "SELECT fingerprint, any(metr"
+  sent S2 570 0157fee8d6d5002b "SELECT count() AS n, min(uni"
+  listed S2 570 0157fee8d6d5002b "SELECT count() AS n, min(uni"
+=== exemplars | None | clustered false | m
+  sent S10 716 c22600b4f8da9b62 "SELECT fingerprint, unix_mil"
+  sent S11 407 dc876867abe07273 "SELECT fingerprint, any(metr"
+  sent S11 890 03a54cb03a07de25 "SELECT e.1 AS fingerprint, e"
+  sent S2 570 0157fee8d6d5002b "SELECT count() AS n, min(uni"
+  listed S2 570 0157fee8d6d5002b "SELECT count() AS n, min(uni"
+=== label_names | Some("t2") | clustered true | 
+  sent S3 374 286bdec67f78c63f "SELECT DISTINCT key\nFROM met"
+  listed S3 374 286bdec67f78c63f "SELECT DISTINCT key\nFROM met"
+=== label_values job | Some("t2") | clustered true | 
+  sent S3 396 1c1f835d6d454507 "SELECT DISTINCT value\nFROM m"
+  listed S3 396 1c1f835d6d454507 "SELECT DISTINCT value\nFROM m"
+=== label_values __name__ | Some("t2") | clustered true | 
+  sent S1 280 91383e2ac53ba408 "SELECT DISTINCT metric_name\n"
+  listed S1 280 91383e2ac53ba408 "SELECT DISTINCT metric_name\n"
+=== label_values __name__ | Some("t2") | clustered true | m{job="x"}
+  sent S3 454 aa9335df72e19b93 "SELECT DISTINCT metric_name\n"
+  listed S3 454 aa9335df72e19b93 "SELECT DISTINCT metric_name\n"
+=== label_names | Some("t2") | clustered true | m{job="x"}
+  sent S3 843 537f72f0cf2db7e5 "SELECT fingerprint, any(name"
+  listed S3 843 537f72f0cf2db7e5 "SELECT fingerprint, any(name"
+=== series | Some("t2") | clustered true | m{job="x"}
+  sent S3 843 537f72f0cf2db7e5 "SELECT fingerprint, any(name"
+  listed S3 843 537f72f0cf2db7e5 "SELECT fingerprint, any(name"
+=== series | Some("t2") | clustered true | {__name__=~"m|n"}
+  sent S3 901 2c751ae98d06063e "SELECT fingerprint, any(name"
+  listed S3 901 2c751ae98d06063e "SELECT fingerprint, any(name"
+=== series | Some("t2") | clustered true | {__name__=~"what?|n"}
+  sent S3 847 ebfd4a37df54d240 "SELECT fingerprint, any(name"
+  listed S3 847 ebfd4a37df54d240 "SELECT fingerprint, any(name"
+=== series, names asked | Some("t2") | clustered true | {__name__=~"m|n"}
+  sent S7 481 ca502e27b4e0fa17 "SELECT DISTINCT metric_name\n"
+  listed S7 481 ca502e27b4e0fa17 "SELECT DISTINCT metric_name\n"
+=== series, names answered | Some("t2") | clustered true | {__name__=~"m|n"}
+  sent S3 747 899938aee9635e2f "SELECT fingerprint, any(name"
+  sent S7 481 ca502e27b4e0fa17 "SELECT DISTINCT metric_name\n"
+  listed S7 481 ca502e27b4e0fa17 "SELECT DISTINCT metric_name\n"
+=== series, one named and names answered | Some("t2") | clustered true | m{job="x"} or {__name__=~"m|n"}
+  sent S3 747 899938aee9635e2f "SELECT fingerprint, any(name"
+  sent S3 843 537f72f0cf2db7e5 "SELECT fingerprint, any(name"
+  sent S7 481 ca502e27b4e0fa17 "SELECT DISTINCT metric_name\n"
+  listed S7 481 ca502e27b4e0fa17 "SELECT DISTINCT metric_name\n"
+  listed S3 843 537f72f0cf2db7e5 "SELECT fingerprint, any(name"
+=== metadata | Some("t2") | clustered true | 
+  sent S5 176 428b71c4a05c7269 "SELECT metric_name, metric_t"
+  listed S5 176 428b71c4a05c7269 "SELECT metric_name, metric_t"
+=== exemplars | Some("t2") | clustered true | m
+  sent S12 729 4e9d390b4b08d28e "SELECT fingerprint, unix_mil"
+  sent S13 418 02b045213dea7179 "SELECT fingerprint, any(metr"
+  sent S3 583 bdea6208ea3f983a "SELECT count() AS n, min(uni"
+  listed S3 583 bdea6208ea3f983a "SELECT count() AS n, min(uni"
+=== exemplars | Some("t2") | clustered true | m
+  sent S12 729 4e9d390b4b08d28e "SELECT fingerprint, unix_mil"
+  sent S13 418 02b045213dea7179 "SELECT fingerprint, any(metr"
+  sent S14 903 807cde3767885a46 "SELECT e.1 AS fingerprint, e"
+  sent S3 583 bdea6208ea3f983a "SELECT count() AS n, min(uni"
+  listed S3 583 bdea6208ea3f983a "SELECT count() AS n, min(uni"
+S0 compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&fallback_to_stale_replicas_for_distributed_queries=1&group_by_overflow_mode=throw&join_algorithm=hash&join_overflow_mode=throw&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&max_replica_delay_for_distributed_queries=5&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&prefer_localhost_replica=1&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw
+S1 compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&distributed_product_mode=local&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&fallback_to_stale_replicas_for_distributed_queries=1&group_by_overflow_mode=throw&join_algorithm=hash&join_overflow_mode=throw&log_comment=request 7&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&max_replica_delay_for_distributed_queries=5&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&prefer_localhost_replica=1&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw
+S2 compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&group_by_overflow_mode=throw&join_algorithm=hash&join_overflow_mode=throw&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw
+S3 compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&distributed_product_mode=local&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&group_by_overflow_mode=throw&join_algorithm=hash&join_overflow_mode=throw&log_comment=request 7&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw
+S4 compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&fallback_to_stale_replicas_for_distributed_queries=1&group_by_overflow_mode=throw&join_overflow_mode=throw&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&max_replica_delay_for_distributed_queries=5&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&prefer_localhost_replica=1&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw
+S5 compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&fallback_to_stale_replicas_for_distributed_queries=1&group_by_overflow_mode=throw&join_overflow_mode=throw&log_comment=request 7&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&max_replica_delay_for_distributed_queries=5&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&prefer_localhost_replica=1&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw
+S6 compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&group_by_overflow_mode=throw&join_overflow_mode=throw&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw
+S7 compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&group_by_overflow_mode=throw&join_overflow_mode=throw&log_comment=request 7&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw
+S8 compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&fallback_to_stale_replicas_for_distributed_queries=1&group_by_overflow_mode=throw&ids_lhs_format=RowBinary&ids_lhs_structure=fp UInt128, rank UInt64, labels String&ids_rhs_format=RowBinary&ids_rhs_structure=fp UInt128, rank UInt64, labels String&join_algorithm=hash&join_overflow_mode=throw&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&max_replica_delay_for_distributed_queries=5&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&prefer_localhost_replica=1&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw
+S9 compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&distributed_product_mode=local&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&fallback_to_stale_replicas_for_distributed_queries=1&group_by_overflow_mode=throw&ids_lhs_format=RowBinary&ids_lhs_structure=fp UInt128, rank UInt64, labels String&ids_rhs_format=RowBinary&ids_rhs_structure=fp UInt128, rank UInt64, labels String&join_algorithm=hash&join_overflow_mode=throw&log_comment=request 7&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&max_replica_delay_for_distributed_queries=5&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&prefer_localhost_replica=1&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw
+S10 compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&group_by_overflow_mode=throw&join_algorithm=hash&join_overflow_mode=throw&max_block_size=4096&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&max_result_bytes=268435456&max_rows_to_group_by=100000&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw
+S11 compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&group_by_overflow_mode=throw&join_algorithm=hash&join_overflow_mode=throw&max_block_size=4096&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&max_result_bytes=268435456&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw
+S12 compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&distributed_product_mode=local&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&group_by_overflow_mode=throw&join_algorithm=hash&join_overflow_mode=throw&log_comment=request 7&max_block_size=4096&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&max_result_bytes=268435456&max_rows_to_group_by=100000&network_compression_method=lz4&optimize_distributed_group_by_sharding_key=0&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw
+S13 compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&distributed_product_mode=local&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&group_by_overflow_mode=throw&join_algorithm=hash&join_overflow_mode=throw&log_comment=request 7&max_block_size=4096&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&max_result_bytes=268435456&network_compression_method=lz4&optimize_distributed_group_by_sharding_key=0&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw
+S14 compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&distributed_product_mode=local&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&group_by_overflow_mode=throw&join_algorithm=hash&join_overflow_mode=throw&log_comment=request 7&max_block_size=4096&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&max_result_bytes=268435456&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw

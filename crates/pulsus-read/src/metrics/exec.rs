@@ -45,7 +45,7 @@ use pulsus_promql::{
     Sample, SelectorId, SelectorSpec, SeriesData,
 };
 
-use super::charge::{ChargeRule, InFlight, LabelledClass, Meter, Metered};
+use super::charge::{ChargeRule, LabelledClass, Meter, Metered};
 use super::compile;
 use super::compiled::{CompiledQuery, Front, MemoryGate, MemoryMode};
 use super::labels::MetricSeriesGroup;
@@ -257,9 +257,9 @@ impl Limits<'_> {
     pub(super) fn fits_with_tables(&self, sql: &str) -> bool {
         sql.len() <= pulsus_clickhouse::TABLE_QUERY_TEXT_MAX
     }
-    /// The one `info()` refusal: `n` series past the info cap.
-    pub(super) fn info_bound(&self, n: u64) -> Option<TooBroadReason> {
-        info_cardinality_bound(n, self.max_info_series())
+    /// The one `info()` refusal: so many `series` past the info cap.
+    pub(super) fn info_bound(&self, series: u64) -> Option<TooBroadReason> {
+        info_cardinality_bound(series, self.max_info_series())
     }
 }
 
@@ -407,12 +407,12 @@ impl FetchProbe {
     /// until [`FetchProbe::release`] — returning a guard whose `Drop`
     /// decrements `in_flight`, keeping it a true gauge.
     pub(crate) async fn enter(&self) -> ProbeGuard<'_> {
-        let n = self
+        let in_flight = self
             .in_flight
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
         self.max_in_flight
-            .fetch_max(n, std::sync::atomic::Ordering::SeqCst);
+            .fetch_max(in_flight, std::sync::atomic::Ordering::SeqCst);
         let mut rx = self.release.subscribe();
         // `wait_for` checks the CURRENT retained value first: a late
         // `enter()` (subscribing after `release()` already ran) observes
@@ -457,13 +457,13 @@ impl Drop for ProbeGuard<'_> {
 }
 
 /// TEST SEAM (issue #623) — never installed by `pulsus-server`. Entered by
-/// every sample statement, on all three fetch paths, at
-/// [`MetricsEngine::fetch_rows_with`] (the one point they all pass, with a
-/// sample budget). The first statement waits there until a second has
-/// entered, for at most [`StatementProbe::WAIT`]; [`Self::max_in_flight`]
-/// then says whether a selector's float and histogram reads were in flight
-/// together. A path that sent one only after the other finished parks its
-/// first for the whole wait and records one.
+/// every charged statement where the dispatcher sends it, the one point they
+/// all pass (`MetricsDispatch::fetch_each_charged`). The first statement
+/// waits there until a second has entered, for at most
+/// [`StatementProbe::WAIT`]; [`Self::max_in_flight`] then says whether a
+/// selector's float and histogram reads were in flight together. A path
+/// that sent one only after the other finished parks its first for the
+/// whole wait and records one.
 #[derive(Debug)]
 pub struct StatementProbe {
     in_flight: std::sync::atomic::AtomicUsize,
@@ -492,12 +492,12 @@ impl StatementProbe {
     /// until a second statement has entered — at most [`Self::WAIT`], the
     /// one bounded wait. The guard counts it out when the statement ends.
     pub(crate) async fn enter(&self) -> StatementGuard<'_> {
-        let n = self
+        let in_flight = self
             .in_flight
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
         self.max_in_flight
-            .fetch_max(n, std::sync::atomic::Ordering::SeqCst);
+            .fetch_max(in_flight, std::sync::atomic::Ordering::SeqCst);
         self.entered.send_modify(|entered| *entered += 1);
         let mut rx = self.entered.subscribe();
         // `wait_for` reads the retained count first, so the second
@@ -945,7 +945,7 @@ impl MetricsEngine {
         self
     }
 
-    /// Issue #914: the statements `expr` over `p` would send first, none
+    /// Issue #914: the statements `expr` over `params` would send first, none
     /// sent, sorted by text, with the memory route's verdict when `route`
     /// is given. The run stops at the first statement it would send; what
     /// it cannot settle is in `explain.undetermined`.
@@ -953,12 +953,19 @@ impl MetricsEngine {
         &self,
         tenant: &Tenant,
         expr: &Expr,
-        p: &MetricQueryParams,
+        params: &MetricQueryParams,
         route: Option<&std::sync::Arc<super::promql_recent::RecentRoute>>,
         stats: bool,
     ) -> Result<ExplainOnly, ReadError> {
-        self.query_explain_only_whole(tenant, expr, &self.compile_whole(expr, p), p, route, stats)
-            .await
+        self.query_explain_only_whole(
+            tenant,
+            expr,
+            &self.compile_whole(expr, params),
+            params,
+            route,
+            stats,
+        )
+        .await
     }
 
     /// [`MetricsEngine::query_explain_only`] over a compiled first pass.
@@ -1072,11 +1079,14 @@ impl MetricsEngine {
         self
     }
 
-    /// TEST SEAM (issue #778): this engine reports `f` as its server
+    /// TEST SEAM (issue #778): this engine reports `failure` as its server
     /// failure.
     #[cfg(test)]
-    pub(crate) fn with_injected_failure(mut self, f: pulsus_clickhouse::ServerFailure) -> Self {
-        self.injected_failure = Some(f);
+    pub(crate) fn with_injected_failure(
+        mut self,
+        failure: pulsus_clickhouse::ServerFailure,
+    ) -> Self {
+        self.injected_failure = Some(failure);
         self
     }
 
@@ -1123,9 +1133,9 @@ impl MetricsEngine {
         &self,
         tenant: &Tenant,
         expr: &Expr,
-        p: &MetricQueryParams,
+        params: &MetricQueryParams,
     ) -> Result<(QueryResult, pulsus_promql::Annotations, QueryFacts), ReadError> {
-        self.query_whole(tenant, expr, &self.compile_whole(expr, p), p)
+        self.query_whole(tenant, expr, &self.compile_whole(expr, params), params)
             .await
     }
 
@@ -1227,9 +1237,9 @@ impl MetricsEngine {
         &self,
         tenant: &Tenant,
         expr: &Expr,
-        p: &MetricQueryParams,
+        params: &MetricQueryParams,
     ) -> Result<(QueryResult, pulsus_promql::Annotations), ReadError> {
-        self.query_inner(tenant, expr, p, None).await
+        self.query_inner(tenant, expr, params, None).await
     }
 
     /// [`MetricsEngine::query`] plus its `X-Pulsus-Explain` trace, in the
@@ -1239,11 +1249,11 @@ impl MetricsEngine {
         &self,
         tenant: &Tenant,
         expr: &Expr,
-        p: &MetricQueryParams,
+        params: &MetricQueryParams,
     ) -> Result<(QueryResult, pulsus_promql::Annotations, PlanExplain), ReadError> {
         let mut explain = PlanExplain::new("metrics");
         let (result, annotations) = self
-            .query_inner(tenant, expr, p, Some(&mut explain))
+            .query_inner(tenant, expr, params, Some(&mut explain))
             .await?;
         Ok((result, annotations, explain))
     }
@@ -1252,15 +1262,15 @@ impl MetricsEngine {
         &self,
         tenant: &Tenant,
         expr: &Expr,
-        p: &MetricQueryParams,
+        params: &MetricQueryParams,
         explain: Option<&mut PlanExplain>,
     ) -> Result<(QueryResult, pulsus_promql::Annotations), ReadError> {
-        let whole = self.compile_whole(expr, p);
+        let whole = self.compile_whole(expr, params);
         let front = self.compile_front(
             tenant,
             expr,
             &whole,
-            p,
+            params,
             self.memory_mode(explain.as_deref()),
         );
         self.query_inner_facts(front, explain, None).await
@@ -1310,8 +1320,8 @@ impl MetricsEngine {
                         .await?
                     {
                         Recent::Served(result, annotations, plan_facts) => {
-                            if let Some(f) = facts {
-                                *f = QueryFacts {
+                            if let Some(facts_out) = facts {
+                                *facts_out = QueryFacts {
                                     charged_samples: 0,
                                     plan: plan_facts,
                                     reads: ReadMix::Unrouted,
@@ -1329,8 +1339,8 @@ impl MetricsEngine {
         let budget = SampleBudget::new(self.limits().max_samples());
         let route = &compiled.route;
         // Issue #914: the routing decision, from the planned reads.
-        if let Some(e) = explain.as_mut() {
-            e.set_routing(routing_decision(
+        if let Some(plan_explain) = explain.as_mut() {
+            plan_explain.set_routing(routing_decision(
                 &route.arms,
                 route.reads,
                 route.has_levels,
@@ -1341,18 +1351,18 @@ impl MetricsEngine {
         let rollup_before = explain.as_ref().is_some_and(|e| e.rollup);
         let filled = match &route.lattice {
             None => false,
-            Some((_, l)) => {
+            Some((_, lattice)) => {
                 // D9: `rollup_lattice` first, then the reads' stages.
-                if let Some(e) = explain.as_mut() {
-                    e.push(
+                if let Some(plan_explain) = explain.as_mut() {
+                    plan_explain.push(
                         "rollup_lattice",
                         String::new(),
-                        Some(lattice_note(l, route.read_grid.start_ms)),
+                        Some(lattice_note(lattice, route.read_grid.start_ms)),
                     );
                     // A filled step takes its bucket's value.
-                    e.rollup |= l.until_ms.is_some();
+                    plan_explain.rollup |= lattice.until_ms.is_some();
                 }
-                l.until_ms.is_some()
+                lattice.until_ms.is_some()
             }
         };
         let Read { data, raw, built } = if filled {
@@ -1366,7 +1376,7 @@ impl MetricsEngine {
         // make the request's future larger (step 9b-5).
         let plan_facts = facts.as_ref().map(|_| compiled.facts());
         let (reads, route_res) = (compiled.route.reads, compiled.route.route_res);
-        let p = compiled.grid;
+        let grid = compiled.grid;
         // D9: a statement counted a native-histogram sample of a routed
         // selector: every read returned, or was read again for, the raw
         // samples, and the query is evaluated as with routing off.
@@ -1382,12 +1392,12 @@ impl MetricsEngine {
         // is answered; an instant query read at a level is evaluated as of
         // that bucket, keeping the request's time.
         let built = built.filter(|_| !raw);
-        if let (Some(b), Some(res)) = (built, route_res)
+        if let (Some(built_ms), Some(res)) = (built, route_res)
             && kind == Kind::Instant
             && reads == ReadMix::AllRouted
-            && b < p.end_ms
+            && built_ms < grid.end_ms
         {
-            let at = b.div_euclid(res.max(1)) * res.max(1);
+            let at = built_ms.div_euclid(res.max(1)) * res.max(1);
             plan.params.start_ms = at;
             plan.params.end_ms = at;
         }
@@ -1397,7 +1407,7 @@ impl MetricsEngine {
         // blocking pool so a heavy range eval cannot stall a tokio worker
         // (the sole latency win here). `plan`/`data` are owned
         // (`QueryPlan`/`SeriesData` carry no lifetimes) and `Send + 'static`,
-        // and `fetch_rows` fully drained every `ChRowStream` into a `Vec`
+        // and the fetch fully drained every `ChRowStream` into a `Vec`
         // before `join_all` completed above, so NO pooled-connection lease
         // is held across this offload.
         //
@@ -1435,8 +1445,8 @@ impl MetricsEngine {
             pulsus_promql::evaluate_cancellable,
         )
         .await?;
-        if let (Some(f), Some(pf)) = (facts, plan_facts) {
-            *f = QueryFacts {
+        if let (Some(facts_out), Some(pf)) = (facts, plan_facts) {
+            *facts_out = QueryFacts {
                 charged_samples: budget.used(),
                 plan: pf,
                 reads,
@@ -1468,8 +1478,8 @@ impl MetricsEngine {
         compiled.plan.params = asked;
         let route = &compiled.route;
         let (width_ms, until_ms) = (route.read_grid.step_ms, route.read_grid.end_ms);
-        for s in compiled.plan.selectors.iter_mut() {
-            s.fill = Some(pulsus_promql::SelectorFill {
+        for selector in compiled.plan.selectors.iter_mut() {
+            selector.fill = Some(pulsus_promql::SelectorFill {
                 width_ms,
                 until_ms,
                 tail_range_ms: None,
@@ -1491,7 +1501,7 @@ impl MetricsEngine {
     ) -> Result<Read, ReadError> {
         let (plan, route, raw_plan, now_ms) = (&cq.plan, &cq.route, &cq.raw_plan, cq.now_ms);
         let plan_params = plan.params;
-        let q = &route.read_grid;
+        let read_grid = &route.read_grid;
         let read_until = route.read_until;
         // Issue #579 part 4: each selector's arm, stage R's.
         let arms = &route.arms;
@@ -1651,8 +1661,8 @@ impl MetricsEngine {
                         window,
                     } = by_index;
                     let sql = self.index_read(cq, &ids, cap, window);
-                    if let Some(e) = explain.as_mut() {
-                        e.push(
+                    if let Some(plan_explain) = explain.as_mut() {
+                        plan_explain.push(
                             "series_resolution",
                             format!(
                                 "label index: read in the sample statement \
@@ -1660,7 +1670,7 @@ impl MetricsEngine {
                             ),
                             None,
                         );
-                        e.push("sample_fetch", sql.sql().to_string(), None);
+                        plan_explain.push("sample_fetch", sql.sql().to_string(), None);
                         reads.push(compile::SelectorRead {
                             selector: selector_id,
                             pred: compile::selector_pred(
@@ -1922,7 +1932,7 @@ impl MetricsEngine {
         // nothing: phase 2 below fetches and evaluates exactly as it did
         // before this existed.
         if let Some(e) = explain.as_mut() {
-            for shape in compile::plan_shapes(plan, &reads, q)? {
+            for shape in compile::plan_shapes(plan, &reads, read_grid)? {
                 e.push_plan(shape);
             }
         }
@@ -1943,17 +1953,17 @@ impl MetricsEngine {
         // what the statements sent here cannot settle: the selectors and
         // nodes whose rows decide what is sent next.
         let mut piece_at: Vec<Option<usize>> = vec![None; fetch_plans.len()];
-        if let Some(e) = explain.as_mut() {
-            e.fetch_started = true;
+        if let Some(plan_explain) = explain.as_mut() {
+            plan_explain.fetch_started = true;
             for (i, fetch_plan) in fetch_plans.iter().enumerate() {
                 if let SelectorFetchPlan::Rollup(rf) = fetch_plan {
-                    e.push("rollup_piece", rf.sql.sql().to_string(), None);
-                    piece_at[i] = Some(e.stages.len() - 1);
+                    plan_explain.push("rollup_piece", rf.sql.sql().to_string(), None);
+                    piece_at[i] = Some(plan_explain.stages.len() - 1);
                 }
             }
             for (i, fetch_plan) in fetch_plans.iter().enumerate() {
                 if fetch_plan.statements().any(|s| s.then().decides()) {
-                    e.undetermined.push(selector_entry(i));
+                    plan_explain.undetermined.push(selector_entry(i));
                 }
             }
             // P4a2, step 9a: a node with no statement leaves nothing open.
@@ -1961,7 +1971,7 @@ impl MetricsEngine {
                 if let Some(sql) = node.statement()
                     && let Some(entry) = render::continuation_entry(node.self_pos, sql.then())
                 {
-                    e.undetermined.push(entry);
+                    plan_explain.undetermined.push(entry);
                 }
             }
         }
@@ -2099,27 +2109,27 @@ impl MetricsEngine {
             // Issue #989 step P2: a matching node whose sides are both read
             // raw asks for its verdict at its first bad step instead of
             // reading its sides in.
-            if let Reason::Matched(at, MatchJoin { shape: j, spec }) = reason
+            if let Reason::Matched(at, MatchJoin { shape: join, spec }) = reason
                 && sides.iter().all(|(_, f)| matches!(f, Fallback::Raw { .. }))
             {
                 // The first bad step's one-point grid, built once: the
                 // verdict reads it and the request's errors are ordered by
                 // it.
-                let at = j.grid.point(at);
-                if let Some(stmt) = self.render_verdict(cq, j, spec, &sides, at)
+                let at = join.grid.point(at);
+                if let Some(stmt) = self.render_verdict(cq, join, spec, &sides, at)
                     && self.limits().fits_text(stmt.sql())
                 {
-                    let stage = explain.as_mut().map(|e| {
-                        reason.stage(e);
-                        e.push("match_verdict", stmt.sql().to_string(), None);
-                        e.stages.len()
+                    let stage = explain.as_mut().map(|plan_explain| {
+                        reason.stage(plan_explain);
+                        plan_explain.push("match_verdict", stmt.sql().to_string(), None);
+                        plan_explain.stages.len()
                     });
                     asks.push(VerdictAsk {
                         stmt,
                         stage,
                         t_ms: at.start_ms,
                         spec: spec.clone(),
-                        one_name: spec.many_one(&j.lhs, &j.rhs).1.metric_name.clone(),
+                        one_name: spec.many_one(&join.lhs, &join.rhs).1.metric_name.clone(),
                         fallbacks: sides,
                     });
                     continue;
@@ -2184,18 +2194,22 @@ impl MetricsEngine {
                     // The node's side-read stages go where today's are:
                     // right after its own stages.
                     let mut stages = ask.stage.map(|_| PlanExplain::new("metrics"));
-                    for (s, f) in ask.fallbacks {
-                        let f = self.fallback_plan(cq, &plan.selectors[s], f, scope);
+                    for (selector, fallback) in ask.fallbacks {
+                        let resolved =
+                            self.fallback_plan(cq, &plan.selectors[selector], fallback, scope);
                         if let Some(stages) = stages.as_mut() {
-                            push_fallback_stages(stages, &f);
+                            push_fallback_stages(stages, &resolved);
                         }
-                        gap.push((s, f));
+                        gap.push((selector, resolved));
                     }
-                    if let (Some(e), Some(at), Some(stages)) = (explain.as_mut(), ask.stage, stages)
+                    if let (Some(plan_explain), Some(at), Some(stages)) =
+                        (explain.as_mut(), ask.stage, stages)
                     {
-                        let n = stages.stages.len();
-                        e.stages.splice(at + moved..at + moved, stages.stages);
-                        moved += n;
+                        let added = stages.stages.len();
+                        plan_explain
+                            .stages
+                            .splice(at + moved..at + moved, stages.stages);
+                        moved += added;
                     }
                 }
             }
@@ -2501,7 +2515,7 @@ impl MetricsEngine {
     fn render_verdict(
         &self,
         cq: &CompiledQuery<'_>,
-        j: &super::grouped::JoinShape,
+        join: &super::grouped::JoinShape,
         spec: &super::grouped::MatchSpec,
         fallbacks: &[(SelectorId, Fallback)],
         at: super::grouped::Grid,
@@ -2537,11 +2551,11 @@ impl MetricsEngine {
             };
             Some((SideForm::new(kind, written), ids, *window))
         };
-        let (lf, lids, lw) = named(j.lhs.selector)?;
-        let (rf, rids, rw) = named(j.rhs.selector)?;
+        let (lf, lids, lw) = named(join.lhs.selector)?;
+        let (rf, rids, rw) = named(join.rhs.selector)?;
         let (ls, rs) = (
-            super::shape::join_spec(&j.lhs),
-            super::shape::join_spec(&j.rhs),
+            super::shape::join_spec(&join.lhs),
+            super::shape::join_spec(&join.rhs),
         );
         let side = |form, ids, spec, window| {
             render::NodeSide::new(
@@ -2556,7 +2570,7 @@ impl MetricsEngine {
             )
         };
         let sides = [side(&lf, lids, &ls, lw), side(&rf, rids, &rs, rw)];
-        Some(render::match_verdict(cq, spec, j.bin, &sides, at))
+        Some(render::match_verdict(cq, spec, join.bin, &sides, at))
     }
 
     /// The fetch plan of a concrete-name selector from its resolution —
@@ -2628,7 +2642,7 @@ impl MetricsEngine {
                         shape: compile::PqlShape::Samples,
                     });
                 }
-                if let Some(e) = explain.as_mut() {
+                if let Some(plan_explain) = explain.as_mut() {
                     // Chunk elision (finding 5): only the first chunk's
                     // SQL is surfaced verbatim; a note names how many
                     // more chunks (and total fingerprints) were fetched
@@ -2641,7 +2655,7 @@ impl MetricsEngine {
                                 sqls.len() - 1
                             )
                         });
-                        e.push("sample_fetch", first.sql().to_string(), note);
+                        plan_explain.push("sample_fetch", first.sql().to_string(), note);
                     }
                 }
                 SelectorFetchPlan::Chunks {
@@ -3218,8 +3232,8 @@ impl MetricsEngine {
             cap,
             window: (start_ms, end_ms),
         } = by_index;
-        if let Some(e) = explain {
-            e.push(
+        if let Some(plan_explain) = explain {
+            plan_explain.push(
                 "series_resolution",
                 format!(
                     "label index: read in the pushed statement (name-less selector, cap {cap})"
@@ -3333,10 +3347,9 @@ impl MetricsEngine {
             labels: Vec::new(),
             ids_seen: None,
         };
-        let (sql, settings, mut meter) = self.charged(sql, budget)?;
+        let (sql, mut meter) = self.charged(sql, budget)?;
         self.fetch_each_charged::<LabelledPairedRow, _>(
             sql,
-            &settings,
             &mut meter,
             clickhouse::query::NoTables,
             |row, class| {
@@ -3402,8 +3415,8 @@ impl MetricsEngine {
         for &selector in &selectors {
             out[selector] = Some(Vec::new());
         }
-        if let Some(e) = explain {
-            e.push(
+        if let Some(plan_explain) = explain {
+            plan_explain.push(
                 "combined_read",
                 sql.sql().to_string(),
                 Some(format!(
@@ -3415,16 +3428,16 @@ impl MetricsEngine {
         // Issue #989 step 5.1: each delivered copy is charged, by the one
         // charger made before the drain; step 6.3a: the statement's own
         // rule.
-        let (sql, settings, mut meter) = self.charged(sql, budget)?;
+        let (sql, mut meter) = self.charged(sql, budget)?;
         let copies = meter.copy_charger()?;
         let unnamed = || ReadError::NamelessSelectorUnresolvable {
             reason: "issue #904 part 4: a merged row names no read".into(),
         };
-        // Bit `k` of a series' entry for each read `k` that lists it, and
+        // Bit `read_index` of a series' entry for each read that lists it, and
         // each read's window.
         let mut held: HashMap<Fingerprint, u64> = HashMap::new();
         let mut windows: Vec<(i64, i64)> = Vec::with_capacity(selectors.len());
-        for (k, &selector) in selectors.iter().enumerate() {
+        for (read_index, &selector) in selectors.iter().enumerate() {
             let (fps, window): (Vec<Fingerprint>, (i64, i64)) = match &plans[selector] {
                 SelectorFetchPlan::Chunks {
                     labels_by_fp,
@@ -3437,7 +3450,7 @@ impl MetricsEngine {
                 _ => return Err(unnamed()),
             };
             for fp in fps {
-                *held.entry(fp).or_default() |= 1u64 << k;
+                *held.entry(fp).or_default() |= 1u64 << read_index;
             }
             windows.push(window);
         }
@@ -3449,7 +3462,6 @@ impl MetricsEngine {
         // last and charged once per copy.
         self.fetch_each_charged::<PairedSampleRow, _>(
             sql,
-            &settings,
             &mut meter,
             clickhouse::query::NoTables,
             |paired, ()| {
@@ -3464,19 +3476,19 @@ impl MetricsEngine {
                 let mut mask = 0u64;
                 let mut rest = bits;
                 while rest != 0 {
-                    let k = rest.trailing_zeros() as usize;
+                    let read_index = rest.trailing_zeros() as usize;
                     rest &= rest - 1;
-                    let (lo, hi) = windows[k];
+                    let (lo, hi) = windows[read_index];
                     if paired.t > lo && paired.t <= hi {
-                        mask |= 1u64 << k;
+                        mask |= 1u64 << read_index;
                     }
                 }
                 if mask == 0 {
                     return Err(unnamed());
                 }
-                let mut push = |k: usize, row: PairedSampleRow| -> Result<(), ReadError> {
+                let mut push = |read_index: usize, row: PairedSampleRow| -> Result<(), ReadError> {
                     let read = selectors
-                        .get(k)
+                        .get(read_index)
                         .and_then(|&selector| out[selector].as_mut())
                         .ok_or_else(unnamed)?;
                     copies.charge()?;
@@ -3548,22 +3560,12 @@ impl MetricsEngine {
                 let paired = match read {
                     Some(rows) => rows,
                     None => {
-                        let (sqls, settings) = self.group_settings(sqls);
-                        match settings {
-                            None => Vec::new(),
-                            Some(settings) => {
-                                let settings = &settings;
-                                fetch_all_concurrently(sqls, |stmt| async move {
-                                    let (stmt, mut meter) =
-                                        Meter::of(stmt, budget, &self.limits())?;
-                                    self.fetch_charged::<PairedSampleRow>(
-                                        stmt, settings, &mut meter,
-                                    )
-                                    .await
-                                })
-                                .await?
-                            }
-                        }
+                        fetch_all_concurrently(sqls, |stmt| async move {
+                            let (stmt, mut meter) = self.charged(stmt, budget)?;
+                            self.fetch_charged::<PairedSampleRow>(stmt, &mut meter)
+                                .await
+                        })
+                        .await?
                     }
                 };
                 if let Some(p) = &self.split_probe {
@@ -3650,19 +3652,18 @@ impl MetricsEngine {
                 let (rows, hist_rows): (Vec<MultiSampleRow>, Vec<MultiHistSampleRow>) = match sql {
                     // #835 addendum: both parts in one statement.
                     MultiSql::One(sql) => {
-                        let (sql, settings, mut meter) = self.charged(sql, budget)?;
+                        let (sql, mut meter) = self.charged(sql, budget)?;
                         let paired: Vec<PairedSampleRow> =
-                            self.fetch_charged(sql, &settings, &mut meter).await?;
+                            self.fetch_charged(sql, &mut meter).await?;
                         split_paired_multi(paired)
                     }
                     // Past the text limit: today's two, concurrently.
                     MultiSql::Two { sql, hist_sql } => {
-                        // One value for the pair, as the base built one.
-                        let (sql, settings, mut floats) = self.charged(sql, budget)?;
-                        let (hist_sql, mut hists) = Meter::of(hist_sql, budget, &self.limits())?;
+                        let (sql, mut floats) = self.charged(sql, budget)?;
+                        let (hist_sql, mut hists) = self.charged(hist_sql, budget)?;
                         fetch_dual_concurrently(
-                            self.fetch_charged(sql, &settings, &mut floats),
-                            self.fetch_charged(hist_sql, &settings, &mut hists),
+                            self.fetch_charged(sql, &mut floats),
+                            self.fetch_charged(hist_sql, &mut hists),
                         )
                         .await?
                     }
@@ -3696,12 +3697,12 @@ impl MetricsEngine {
             }
             Err(why)
         };
-        let i = form.fit();
-        if let Some(why) = i.split {
+        let inputs = form.fit();
+        if let Some(why) = inputs.split {
             return decline(why);
         }
-        if i.listed == Some(0) {
-            return match i.on_empty {
+        if inputs.listed == Some(0) {
+            return match inputs.on_empty {
                 OnEmpty::NoStatement => Ok(None),
                 OnEmpty::Decline(why) => decline(why),
             };
@@ -3710,14 +3711,14 @@ impl MetricsEngine {
         let fits = |s: &Statement| limits.fits_text(s.sql());
         // Tries 1 and 2, each rendering tested once; one that does not fit
         // is dropped before the next is tested, as before.
-        let first = if !i.first_forms || limits.cannot_fit(i.lower) {
+        let first = if !inputs.first_forms || limits.cannot_fit(inputs.lower) {
             None
         } else {
-            let with = form.render(i.conditions.with.as_deref());
+            let with = form.render(inputs.conditions.with.as_deref());
             if fits(&with) {
                 Some(with)
-            } else if i.conditions.droppable {
-                let without = form.render(i.conditions.without.as_deref());
+            } else if inputs.conditions.droppable {
+                let without = form.render(inputs.conditions.without.as_deref());
                 drop(with);
                 fits(&without).then_some(without)
             } else {
@@ -3742,13 +3743,13 @@ impl MetricsEngine {
         sel: &SelectorSpec,
         place: RoutedPlace,
         series: RollupSeries,
-        p: &pulsus_promql::PlanParams,
+        params: &pulsus_promql::PlanParams,
         explain: Option<&mut PlanExplain>,
         scope: &HistScope,
     ) -> SelectorFetchPlan {
         let form = self.choose_routed(cq, sel, &place, series, scope);
         if let Some(e) = explain {
-            push_rollup_route(e, sel, &place.route, p);
+            push_rollup_route(e, sel, &place.route, params);
         }
         self.routed_plan(cq, sel, place, form.others, form.series.named(), scope)
     }
@@ -3924,8 +3925,8 @@ impl MetricsEngine {
         let stmt = self.render_again(cq, sel, &again)?;
         // The trace keeps the text; the send takes the one copy the base
         // made to send.
-        let (sent, settings, mut meter) = self.charged(stmt.clone(), budget)?;
-        let rows: Vec<RoutedRow> = self.fetch_charged(sent, &settings, &mut meter).await?;
+        let (sent, mut meter) = self.charged(stmt.clone(), budget)?;
+        let rows: Vec<RoutedRow> = self.fetch_charged(sent, &mut meter).await?;
         let sql = stmt.into_sql();
         let labels = routed_labels(&rows, again.named.as_ref().labels_from(), again.labels);
         let series = raw_routed_series(&rows, &labels, metric_name)?;
@@ -3961,8 +3962,8 @@ impl MetricsEngine {
         let reread = plan.sql.then().has(Continuation::Reread);
         // The trace keeps the text; the send takes the one copy the base
         // made to send.
-        let (sent, settings, mut meter) = self.charged(plan.sql.clone(), budget)?;
-        let rows: Vec<RoutedRow> = self.fetch_charged(sent, &settings, &mut meter).await?;
+        let (sent, mut meter) = self.charged(plan.sql.clone(), budget)?;
+        let rows: Vec<RoutedRow> = self.fetch_charged(sent, &mut meter).await?;
         let hist_n = rows
             .iter()
             .find(|r| super::rollup::routed_is_hist_n(r))
@@ -4010,24 +4011,27 @@ impl MetricsEngine {
             }));
             seq.clear();
         };
-        for r in rows.iter().filter(|r| super::rollup::routed_is_level(r)) {
-            if at.is_some_and(|fp| fp != r.fingerprint) {
+        for row in rows
+            .iter()
+            .filter(|row| super::rollup::routed_is_level(row))
+        {
+            if at.is_some_and(|fp| fp != row.fingerprint) {
                 flush(at.expect("a series"), &mut seq, &mut points);
             }
-            at = Some(r.fingerprint);
+            at = Some(row.fingerprint);
             seq.push(Tagged::Level {
                 res_ms,
                 row: super::rollup::LevelRow {
-                    fingerprint: r.fingerprint,
-                    t_end: r.t,
-                    t_last: r.t_last,
-                    last: r.last,
-                    min: r.min,
-                    max: r.max,
-                    sum: r.sum,
-                    count: r.count,
-                    inc: r.inc,
-                    flags: r.flags,
+                    fingerprint: row.fingerprint,
+                    t_end: row.t,
+                    t_last: row.t_last,
+                    last: row.last,
+                    min: row.min,
+                    max: row.max,
+                    sum: row.sum,
+                    count: row.count,
+                    inc: row.inc,
+                    flags: row.flags,
                 },
             });
         }
@@ -4137,11 +4141,10 @@ impl MetricsEngine {
                 let sql = sql.expect("a node that reads statement R has a statement");
                 // Issue #904 part 6: each row charged as it arrives; the
                 // cap and the route judged after the stream.
-                let (sql, settings, mut meter) = self.charged(sql, budget)?;
+                let (sql, mut meter) = self.charged(sql, budget)?;
                 let mut read = MemRunsRead::default();
                 self.fetch_each_charged::<LabelledPairedRow, _>(
                     sql,
-                    &settings,
                     &mut meter,
                     clickhouse::query::NoTables,
                     |row, class| read.row(row, class),
@@ -4219,10 +4222,10 @@ impl MetricsEngine {
         explain: Option<&mut PlanExplain>,
     ) -> Vec<(SelectorId, SelectorFetchPlan)> {
         let written: Vec<_> = self.write_fallbacks(cq, plan, fallbacks, scope).collect();
-        if let Some(e) = explain {
-            reason.stage(e);
+        if let Some(plan_explain) = explain {
+            reason.stage(plan_explain);
             for (_, fallback) in &written {
-                push_fallback_stages(e, fallback);
+                push_fallback_stages(plan_explain, fallback);
             }
         }
         written
@@ -4261,22 +4264,22 @@ impl MetricsEngine {
         // Step 9a: the form `mem_result` established, rendered as it is: the
         // follow-up makes no decision of its own.
         let stmts: Vec<Option<Statement>> = follow_ups(sent)
-            .map(|f| {
+            .map(|follow_up| {
                 grouped_statement(
                     cq,
                     &self.config.samples_table,
                     &self.config.hist_samples_table,
-                    &f.push,
-                    f.window.0,
-                    f.window.1,
-                    f.shape,
+                    &follow_up.push,
+                    follow_up.window.0,
+                    follow_up.window.1,
+                    follow_up.shape,
                 )
             })
             .collect();
         self.check_phase(cq, Phase::Follow(&stmts))?;
-        if let Some(e) = explain.as_mut() {
+        if let Some(plan_explain) = explain.as_mut() {
             for stmt in stmts.iter().flatten() {
-                e.push(
+                plan_explain.push(
                     INSTANT_STAGE,
                     stmt.sql().to_string(),
                     Some("sent: every group has one member".to_string()),
@@ -4297,7 +4300,7 @@ impl MetricsEngine {
         budget: &SampleBudget,
         tables: C,
     ) -> Result<super::grouped::RangeRows, ReadError> {
-        let (sql, settings, mut meter) = self.charged(sql, budget)?;
+        let (sql, mut meter) = self.charged(sql, budget)?;
         let mut read = super::grouped::RangeRows::default();
         Ok(match meter.rule() {
             // Issue #904 part 6: statement R inside it; the cap
@@ -4305,7 +4308,6 @@ impl MetricsEngine {
             ChargeRule::RangeSentinels => {
                 self.fetch_each_charged::<super::grouped_rows::RangeAggRow, _>(
                     sql,
-                    &settings,
                     &mut meter,
                     tables,
                     |row, class| {
@@ -4320,7 +4322,6 @@ impl MetricsEngine {
             ChargeRule::KeyedValues => {
                 self.fetch_each_charged::<super::grouped_rows::KeyedAggRow, _>(
                     sql,
-                    &settings,
                     &mut meter,
                     tables,
                     |row, class| {
@@ -4335,7 +4336,6 @@ impl MetricsEngine {
             _ => {
                 self.fetch_each_charged::<super::grouped_rows::RangeAggRow, _>(
                     sql,
-                    &settings,
                     &mut meter,
                     tables,
                     |row, class| {
@@ -4363,19 +4363,19 @@ impl MetricsEngine {
     ) -> Result<(Vec<super::grouped::Run>, i64, Option<i64>), ReadError> {
         use super::charge::{LevelClass, level_class};
         use super::grouped_rows::LevelRunRow;
-        let (sql, settings, mut meter) = self.charged(sql, budget)?;
-        let rows: Vec<LevelRunRow> = self.fetch_charged(sql, &settings, &mut meter).await?;
+        let (sql, mut meter) = self.charged(sql, budget)?;
+        let rows: Vec<LevelRunRow> = self.fetch_charged(sql, &mut meter).await?;
         let flagged = push.op.carries_flags();
         let (mut hist_n, mut built) = (0, None);
         let mut runs = Vec::with_capacity(rows.len());
-        for r in rows {
-            match level_class(&r) {
+        for row in rows {
+            match level_class(&row) {
                 LevelClass::Run => runs.push(super::grouped::Run {
-                    gid: r.gid,
-                    gi_start: r.gi_start,
-                    gi_end: r.gi_end,
-                    agg: r.agg,
-                    flags: flagged.then_some(r.flags),
+                    gid: row.gid,
+                    gi_start: row.gi_start,
+                    gi_end: row.gi_end,
+                    agg: row.agg,
+                    flags: flagged.then_some(row.flags),
                 }),
                 LevelClass::Built(b) => built = Some(b),
                 LevelClass::HistN(n) => hist_n = n,
@@ -4400,15 +4400,15 @@ impl MetricsEngine {
             return Ok(Vec::new());
         };
         // Issue #989 step 6.3a: the rule `render::grouped` bound.
-        let (sql, settings, mut meter) = self.charged(sql, budget)?;
+        let (sql, mut meter) = self.charged(sql, budget)?;
         Ok(if push.op.carries_flags() {
-            self.fetch_charged::<GroupedRunRow>(sql, &settings, &mut meter)
+            self.fetch_charged::<GroupedRunRow>(sql, &mut meter)
                 .await?
                 .into_iter()
                 .map(GroupedRunRow::into_run)
                 .collect()
         } else {
-            self.fetch_charged::<GroupedCountRow>(sql, &settings, &mut meter)
+            self.fetch_charged::<GroupedCountRow>(sql, &mut meter)
                 .await?
                 .into_iter()
                 .map(GroupedCountRow::into_run)
@@ -4416,57 +4416,36 @@ impl MetricsEngine {
         })
     }
 
-    /// [`Self::fetch_rows_with`] under the standard [`metrics_read_settings`]
-    /// — every dispatch except the `SqlFallback` sample fetch (issue #136)
-    /// and the series reads that nest the label table
-    /// ([`Self::fetch_series_rows`]), which carry [`series_read_settings`]. Never
-    /// charges the sample budget (issue #138): this is the probe/
-    /// hydration/discovery dispatch — sample fetches go through
-    /// [`Self::fetch_charged`] and [`Self::fetch_each_charged`].
-    async fn fetch_rows<R: ChRow>(&self, sql: String) -> Result<Vec<R>, ReadError> {
-        self.fetch_rows_with(sql, &self.read_settings(ReadShape::Samples))
-            .await
-    }
-
-    /// Issue #989 step 5.1: the in-flight statement probe's token (issue
-    /// #623 TEST SEAM), held by a charged statement until its drain ends.
-    /// `None` in production: one `Option` branch.
-    async fn in_flight(&self) -> InFlight<'_> {
-        InFlight::enter(self.statement_probe.as_deref()).await
-    }
-
-    /// Issue #989 step 6.3a: `stmt`, sent with `settings` and charged by
-    /// `meter`, whose rule must be the statement's; its rows collected. Its
-    /// text moves to the transport, which drops it when the stream opens,
-    /// as the base dropped its `String`.
+    /// Issue #989 step 6.3a: `stmt`, charged by `meter`, its rows collected.
     async fn fetch_charged<R: ChRow + Metered>(
         &self,
         stmt: Statement,
-        settings: &QuerySettings,
         meter: &mut Meter<'_>,
     ) -> Result<Vec<R>, ReadError> {
-        let sql = meter.sendable(stmt)?;
-        let in_flight = self.in_flight().await;
-        self.dispatch
-            .fetch_rows_charged(sql, settings, in_flight, meter)
-            .await
+        let mut out = Vec::new();
+        self.fetch_each_charged(stmt, meter, clickhouse::query::NoTables, |row, _| {
+            out.push(row);
+            Ok(())
+        })
+        .await?;
+        Ok(out)
     }
 
-    /// Issue #989 step 6.3a: [`Self::fetch_charged`], each row handed to
-    /// `each` with its class as it arrives.
-    async fn fetch_each_charged<R: ChRow + Metered, C: clickhouse::query::Tables>(
+    /// Issue #989 step 6.3a: the one charged send: `stmt`, sent with its
+    /// recorded settings (step 9c) and charged by `meter`, whose rule must be
+    /// the statement's; each row handed to `each` with its class as it
+    /// arrives. Its text moves to the transport, which drops it when the
+    /// stream opens, as the base dropped its `String`.
+    fn fetch_each_charged<R: ChRow + Metered, C: clickhouse::query::Tables>(
         &self,
         stmt: Statement,
-        settings: &QuerySettings,
         meter: &mut Meter<'_>,
         tables: C,
         each: impl FnMut(R, R::Class) -> Result<(), ReadError>,
-    ) -> Result<(), ReadError> {
-        let sql = meter.sendable(stmt)?;
-        let in_flight = self.in_flight().await;
+    ) -> impl Future<Output = Result<(), ReadError>> {
+        let probe = self.statement_probe.as_deref();
         self.dispatch
-            .fetch_each_charged(sql, settings, in_flight, meter, tables, each)
-            .await
+            .fetch_each_charged(self.outgoing(stmt), probe, meter, tables, each)
     }
 
     /// Issue #989 step 6.3a: a lookup statement, sent uncharged. The queue
@@ -4488,33 +4467,18 @@ impl MetricsEngine {
                 detail: "a charged statement sent as a lookup",
             }));
         }
-        self.fetch_rows_with(stmt.sql().to_string(), &self.read_settings(stmt.shape()))
+        self.dispatch
+            .fetch_rows_with(self.outgoing(stmt.clone()))
             .await
     }
 
-    /// [`Self::fetch_rows`] for a series read that nests the label table
-    /// (issue #623): the discovery reads and the `info()` cardinality probe
-    /// carry [`series_read_settings`]. Never charges the sample budget.
-    pub(super) async fn fetch_series_rows<R: ChRow>(
-        &self,
-        sql: String,
-    ) -> Result<Vec<R>, ReadError> {
-        self.fetch_rows_with(sql, &self.read_settings(ReadShape::Series))
-            .await
-    }
-
-    /// Delegates to the sealed [`MetricsDispatch::fetch_rows_with`] —
-    /// the metrics path's only ClickHouse dispatch, and (issue #280) the
-    /// only place a metrics `ChError` is classified. See that module's
-    /// header for why the handle is sealed rather than held here. Never
-    /// charges the sample budget: a charged statement goes through
-    /// [`Self::fetch_charged`] or [`Self::fetch_each_charged`].
-    async fn fetch_rows_with<R: ChRow>(
-        &self,
-        sql: String,
-        settings: &QuerySettings,
-    ) -> Result<Vec<R>, ReadError> {
-        self.dispatch.fetch_rows_with(sql, settings).await
+    /// Issue #989 step 9c: a read outside a compiled query: a discovery or
+    /// metadata read, the name probe, the exemplars' count. Sent with the
+    /// settings its writer gave it, by the sealed
+    /// [`MetricsDispatch::fetch_rows_with`], and never charged to the sample
+    /// budget (issue #138).
+    async fn fetch_text<R: ChRow>(&self, text: BareText) -> Result<Vec<R>, ReadError> {
+        self.dispatch.fetch_rows_with(self.outgoing(text)).await
     }
 
     /// Discovery resolution shared by [`MetricsEngine::label_names`],
@@ -4552,7 +4516,7 @@ impl MetricsEngine {
         // contributes no query at all. A regex/negated-`__name__` filter
         // against a degraded/cold cache yields a [`DiscoveryQuery::Probe`]
         // (issue #96) rather than a named error.
-        let mut fetch_sqls: Vec<String> = Vec::with_capacity(effective.len());
+        let mut fetch_sqls: Vec<BareText> = Vec::with_capacity(effective.len());
         let mut probe_specs: Vec<ProbeSpec> = Vec::new();
         for filter in &effective {
             match self.discovery_query_for(
@@ -4574,6 +4538,12 @@ impl MetricsEngine {
                 None => {}
             }
         }
+        let read = |sqls: Vec<BareText>| {
+            join_all(
+                sqls.into_iter()
+                    .map(|sql| self.fetch_text::<super::rows::SeriesRow>(sql)),
+            )
+        };
         // Wave 1 (issue #96): run every degraded-cache name probe
         // concurrently; each non-empty probe result feeds the SAME flat
         // `metric_name IN (…)` fetch shape (with label matchers in SQL),
@@ -4589,10 +4559,8 @@ impl MetricsEngine {
             });
             let probe_results: Vec<Result<Vec<String>, ReadError>> = if self.dispatch.withholding()
             {
-                let fetches = std::mem::take(&mut fetch_sqls)
-                    .into_iter()
-                    .map(|sql| self.fetch_series_rows::<super::rows::SeriesRow>(sql));
-                let (probes, fetched) = join(join_all(probe_futs), join_all(fetches)).await;
+                let fetches = read(std::mem::take(&mut fetch_sqls));
+                let (probes, fetched) = join(join_all(probe_futs), fetches).await;
                 direct = fetched;
                 probes
             } else {
@@ -4613,10 +4581,7 @@ impl MetricsEngine {
             }
         }
         // Wave 2: fetch every (direct + probe-derived) query concurrently.
-        let fetches = fetch_sqls
-            .into_iter()
-            .map(|sql| self.fetch_series_rows::<super::rows::SeriesRow>(sql));
-        let results: Vec<Result<Vec<super::rows::SeriesRow>, ReadError>> = join_all(fetches).await;
+        let results: Vec<Result<Vec<super::rows::SeriesRow>, ReadError>> = read(fetch_sqls).await;
         let mut seen: std::collections::HashSet<(String, Fingerprint)> =
             std::collections::HashSet::new();
         let mut out = Vec::new();
@@ -4689,7 +4654,7 @@ impl MetricsEngine {
         filters: &[DiscoveryFilter],
         window: DataWindow,
     ) -> Result<(Vec<String>, Vec<(String, LabelSet)>), ReadError> {
-        let mut sqls: Vec<String> = Vec::new();
+        let mut sqls: Vec<BareText> = Vec::new();
         let mut rest: Vec<DiscoveryFilter> = Vec::new();
         for filter in effective_filters(filters) {
             if matches!(
@@ -4703,10 +4668,10 @@ impl MetricsEngine {
                         &filter,
                         window,
                     ),
-                    Some(k) => super::sql::discovery_label_values_query(
+                    Some(label) => super::sql::discovery_label_values_query(
                         tenant,
                         self.series_tables(),
-                        k,
+                        label,
                         &filter,
                         window,
                     ),
@@ -4719,7 +4684,7 @@ impl MetricsEngine {
             match key {
                 None => {
                     join_all(sqls.into_iter().map(|sql| async move {
-                        self.fetch_series_rows::<super::rows::LabelKeyRow>(sql)
+                        self.fetch_text::<super::rows::LabelKeyRow>(sql)
                             .await
                             .map(|rows| rows.into_iter().map(|r| r.key).collect::<Vec<_>>())
                     }))
@@ -4727,7 +4692,7 @@ impl MetricsEngine {
                 }
                 Some(_) => {
                     join_all(sqls.into_iter().map(|sql| async move {
-                        self.fetch_series_rows::<super::rows::LabelValueRow>(sql)
+                        self.fetch_text::<super::rows::LabelValueRow>(sql)
                             .await
                             .map(|rows| rows.into_iter().map(|r| r.value).collect::<Vec<_>>())
                     }))
@@ -4892,9 +4857,9 @@ impl MetricsEngine {
         );
         // Issue #914: the probe's names decide the fetch, and its note
         // says why the label cache could not answer.
-        self.note(&sql, || format!("label cache cannot list: {reason:?}"));
+        self.note(sql.sql(), || format!("label cache cannot list: {reason:?}"));
         self.lead();
-        let rows: Vec<super::rows::MetricNameRow> = self.fetch_rows(sql).await?;
+        let rows: Vec<super::rows::MetricNameRow> = self.fetch_text(sql).await?;
         if let Some(reason) = probe_fanout_bound(rows.len(), cap) {
             return Err(ReadError::QueryTooBroad(reason));
         }
@@ -4953,7 +4918,7 @@ impl MetricsEngine {
         window: DataWindow,
     ) -> Result<Vec<String>, ReadError> {
         let effective = effective_filters(filters);
-        let mut narrow_sqls: Vec<String> = Vec::with_capacity(effective.len());
+        let mut narrow_sqls: Vec<BareText> = Vec::with_capacity(effective.len());
         let mut wide: Vec<DiscoveryFilter> = Vec::new();
         for filter in &effective {
             if route(filter.metric_name.as_deref(), &filter.name_matchers) == Route::Cache {
@@ -4982,7 +4947,7 @@ impl MetricsEngine {
         let narrow = async {
             let fetches = narrow_sqls
                 .into_iter()
-                .map(|sql| self.fetch_series_rows::<super::rows::MetricNameRow>(sql));
+                .map(|sql| self.fetch_text::<super::rows::MetricNameRow>(sql));
             join_all(fetches).await
         };
         let wide_series = async {
@@ -5089,15 +5054,11 @@ impl MetricsEngine {
             exemplar_count_query, exemplar_rows_query, exemplar_series_query,
             exemplar_thinned_query,
         };
-        let t = self.exemplar_tables();
-        let settings = |statement| self.read_settings(ReadShape::Exemplar(statement));
+        let tables = self.exemplar_tables();
         // Issue #914: C's count decides whether A, T and H are sent.
         self.lead();
         let counts: Vec<super::rows::ExemplarCountRow> = self
-            .fetch_rows_with(
-                exemplar_count_query(tenant, t, filters, window),
-                &settings(ExemplarStatement::Count),
-            )
+            .fetch_text(exemplar_count_query(tenant, tables, filters, window))
             .await?;
         let Some(count) = counts.into_iter().next().filter(|c| c.n > 0) else {
             return Ok(Vec::new());
@@ -5107,30 +5068,32 @@ impl MetricsEngine {
         // A's outcome decides the branch (r8 §3.3): at most the cap is the
         // answer; its sentinel row, or a node's own code 158, sends the
         // request to T. The drain has released A's charge either way.
-        let a = self
+        let read = exemplar_rows_query(tenant, tables, filters, window, count.lo, count.hi);
+        let answer = self
             .dispatch
             .fetch_rows_charged_bytes(
-                exemplar_rows_query(tenant, t, filters, window, count.lo, count.hi),
-                &settings(ExemplarStatement::Rows),
+                self.outgoing(read),
                 &mut budget,
                 exemplar_row_charge,
                 keep_exemplar,
                 Some(EXEMPLAR_SENTINEL_ROW),
             )
             .await;
-        let rows = match a {
+        let rows = match answer {
             Ok(Drained::Rows(rows)) => rows,
             Ok(Drained::Sentinel)
             | Err(ReadError::Clickhouse(ChError::Server {
                 code: CODE_TOO_MANY_ROWS,
                 ..
             })) => {
-                let w = slice_width(window, count.lo, count.hi);
+                let slice_ms = slice_width(window, count.lo, count.hi);
+                let read = exemplar_thinned_query(
+                    tenant, tables, filters, window, count.lo, count.hi, slice_ms,
+                );
                 match self
                     .dispatch
                     .fetch_rows_charged_bytes(
-                        exemplar_thinned_query(tenant, t, filters, window, count.lo, count.hi, w),
-                        &settings(ExemplarStatement::Thinned),
+                        self.outgoing(read),
                         &mut budget,
                         exemplar_row_charge,
                         keep_exemplar,
@@ -5147,11 +5110,11 @@ impl MetricsEngine {
         let fps: Vec<Fingerprint> = rows.iter().map(|(fp, _)| *fp).collect();
         let mut series = Vec::new();
         for chunk in hydration_chunks(&fps) {
+            let read = exemplar_series_query(tenant, tables, &chunk);
             match self
                 .dispatch
                 .fetch_rows_charged_bytes(
-                    exemplar_series_query(tenant, t, &chunk),
-                    &settings(ExemplarStatement::Series),
+                    self.outgoing(read),
                     &mut budget,
                     series_row_charge,
                     keep_series,
@@ -5200,14 +5163,14 @@ impl MetricsEngine {
             limit,
             limit_per_metric,
         );
-        let rows: Vec<MetricMetaRow> = self.fetch_rows(sql).await?;
+        let rows: Vec<MetricMetaRow> = self.fetch_text(sql).await?;
         Ok(rows
             .into_iter()
-            .map(|r| MetricMeta {
-                name: r.metric_name,
-                metric_type: r.metric_type,
-                help: r.help,
-                unit: r.unit,
+            .map(|row| MetricMeta {
+                name: row.metric_name,
+                metric_type: row.metric_type,
+                help: row.help,
+                unit: row.unit,
             })
             .collect())
     }
@@ -5234,14 +5197,14 @@ impl MetricsEngine {
 
 /// The metrics read-path settings (issue #35): `max_query_size` plus
 /// (issue #398) the per-query memory ceiling. Closes a live gap:
-/// `fetch_rows` previously sent `QuerySettings::new()` (no settings at
+/// the fetch previously sent `QuerySettings::new()` (no settings at
 /// all), so a broad selector's rendered `metric_name IN (...)`/
 /// `fingerprint IN (...)` lists could trip ClickHouse's 262,144-byte
 /// `max_query_size` default with an opaque parse error instead of the
 /// engine's own `422 query_too_broad`.
 ///
 /// **Issue #398 narrows, but does not reverse, the standing scope
-/// decision** recorded on [`MetricsEngine::fetch_rows`]: BYTE budgets
+/// decision** recorded on [`MetricsEngine::fetch_text`]: BYTE budgets
 /// (`max_bytes_to_read`) remain out of scope for the metrics path, so this
 /// stays narrower than `logql::exec::read_query_settings`. What comes in
 /// is the MEMORY ceiling — `max_memory_usage` from
@@ -5280,29 +5243,31 @@ impl MetricsEngine {
 fn metrics_read_settings(
     read_max_memory_bytes: u64,
     skip_unavailable_shards: bool,
-    max_replica_delay_secs: u64,
+    lag_guard_secs: Option<u64>,
 ) -> QuerySettings {
-    lag_guard(
-        QuerySettings::new()
-            .answer_pins(false, skip_unavailable_shards)
-            .set("max_query_size", crate::querytext::MAX_QUERY_TEXT_BYTES)
-            .set("max_memory_usage", read_max_memory_bytes)
-            .set("max_bytes_before_external_group_by", 0u64)
-            .set("max_block_size", CH_DEFAULT_MAX_BLOCK_SIZE)
-            .set("empty_result_for_aggregation_by_empty_set", 0u64)
-            .set("optimize_empty_string_comparisons", 0u64),
-        max_replica_delay_secs,
-    )
+    let settings = QuerySettings::new()
+        .answer_pins(false, skip_unavailable_shards)
+        .set("max_query_size", crate::querytext::MAX_QUERY_TEXT_BYTES)
+        .set("max_memory_usage", read_max_memory_bytes)
+        .set("max_bytes_before_external_group_by", 0u64)
+        .set("max_block_size", CH_DEFAULT_MAX_BLOCK_SIZE)
+        .set("empty_result_for_aggregation_by_empty_set", 0u64)
+        .set("optimize_empty_string_comparisons", 0u64);
+    match lag_guard_secs {
+        Some(secs) => lag_guard(settings, secs),
+        None => settings,
+    }
 }
 
-/// Issue #18 part 2c: ClickHouse's own lag guard on every PromQL read. A
-/// Distributed-table access skips the replicas whose copy lags by
-/// `max_replica_delay_secs` or more, the local one included while another
-/// is within it; when every copy of a shard lags that much the read still
-/// answers (`fallback_to_stale_replicas_for_distributed_queries = 1`),
-/// from the local copy when the host holds one. `prefer_localhost_replica`
-/// is pinned at the engine's default so a server profile cannot change
-/// which copy is preferred. On one node it changes nothing.
+/// Issue #18 part 2c: ClickHouse's own lag guard, on every PromQL read whose
+/// text keeps it ([`ReadSettings`]). A Distributed-table access skips the
+/// replicas whose copy lags by `max_replica_delay_secs` or more, the local
+/// one included while another is within it; when every copy of a shard lags
+/// that much the read still answers
+/// (`fallback_to_stale_replicas_for_distributed_queries = 1`), from the
+/// local copy when the host holds one. `prefer_localhost_replica` is pinned
+/// at the engine's default so a server profile cannot change which copy is
+/// preferred. On one node it changes nothing.
 pub(crate) fn lag_guard(settings: QuerySettings, max_replica_delay_secs: u64) -> QuerySettings {
     settings
         .set(
@@ -5342,7 +5307,7 @@ fn series_read_settings(
     read_max_memory_bytes: u64,
     distributed: bool,
     skip_unavailable_shards: bool,
-    max_replica_delay_secs: u64,
+    lag_guard_secs: Option<u64>,
 ) -> QuerySettings {
     // The label joins' build side is the scoped metrics' label rows; the
     // plain hash join, for `refresh::sweep_settings`' reason. The unnamed
@@ -5350,7 +5315,7 @@ fn series_read_settings(
     let base = metrics_read_settings(
         read_max_memory_bytes,
         skip_unavailable_shards,
-        max_replica_delay_secs,
+        lag_guard_secs,
     )
     .set("join_algorithm", "hash");
     if distributed {
@@ -5372,60 +5337,124 @@ pub(super) enum ReadShape {
     Exemplar(ExemplarStatement),
 }
 
+/// Issue #989 step 9c: what a read is sent with, all but what is the same for
+/// every read of the request: a statement records it ([`Statement::settings`])
+/// and `MetricsEngine::sent_settings` gives the list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ReadSettings {
+    pub(super) shape: ReadShape,
+    /// Whether the lag guard's three are among them ([`lag_guard`]).
+    pub(super) lag_guard: bool,
+}
+
+impl ReadSettings {
+    /// What `sql` is sent with, beside the tables `supplied`: its shape's,
+    /// and the lag guard when it reads one table per access. The one place
+    /// that is judged.
+    pub(super) fn of(shape: ReadShape, sql: &str, supplied: &[Option<&str>]) -> Self {
+        ReadSettings {
+            shape,
+            lag_guard: super::dispatch::one_table_per_access(sql, supplied),
+        }
+    }
+}
+
+/// Issue #989 step 9c: a read the transport sends, which says what it is sent
+/// with.
+pub(super) trait Sendable {
+    fn settings(&self) -> ReadSettings;
+    fn into_sql(self) -> String;
+}
+
+impl Sendable for Statement {
+    fn settings(&self) -> ReadSettings {
+        Statement::settings(self)
+    }
+
+    fn into_sql(self) -> String {
+        Statement::into_sql(self)
+    }
+}
+
+/// Issue #989 step 9c: the text of a read outside a compiled query, and its
+/// shape, given together by the function that writes the text. The engine
+/// makes none, so whoever sends one chooses nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BareText {
+    shape: ReadShape,
+    sql: String,
+}
+
+impl BareText {
+    pub(super) fn new(shape: ReadShape, sql: String) -> Self {
+        BareText { shape, sql }
+    }
+
+    pub fn sql(&self) -> &str {
+        &self.sql
+    }
+}
+
+impl Sendable for BareText {
+    /// Judged as a statement's is when it is checked; no table is sent with
+    /// it.
+    fn settings(&self) -> ReadSettings {
+        ReadSettings::of(self.shape, &self.sql, &[])
+    }
+
+    fn into_sql(self) -> String {
+        self.sql
+    }
+}
+
 impl MetricsEngine {
-    /// Issue #989 step 6.3a: the settings `stmt` is sent with: its shape's.
-    /// By value in and out, so no caller's future borrows the statement.
-    pub(super) fn settings_of(&self, stmt: Statement) -> (Statement, QuerySettings) {
-        let settings = self.read_settings(stmt.shape());
-        (stmt, settings)
-    }
-
-    /// Issue #989 step 6.3a: one group of a constructor's statements (a
-    /// listed read's chunks) shares one value, as the base built one per
-    /// read; `None` for no statement.
-    pub(super) fn group_settings(
-        &self,
-        stmts: Vec<Statement>,
-    ) -> (Vec<Statement>, Option<QuerySettings>) {
-        let settings = stmts.first().map(|s| self.read_settings(s.shape()));
-        (stmts, settings)
-    }
-
-    /// Issue #989 step 6.3a: one charged send's parts: the statement, its
-    /// settings and its meter, each read from the statement alone.
+    /// Issue #989 step 6.3a: one charged send's parts: the statement and its
+    /// meter, read from the statement alone. By value in and out, so no
+    /// caller's future borrows the statement.
     pub(super) fn charged<'b>(
         &self,
         stmt: Statement,
         budget: &'b SampleBudget,
-    ) -> Result<(Statement, QuerySettings, Meter<'b>), ReadError> {
-        let (stmt, settings) = self.settings_of(stmt);
-        let (stmt, meter) = Meter::of(stmt, budget, &self.limits())?;
-        Ok((stmt, settings, meter))
+    ) -> Result<(Statement, Meter<'b>), ReadError> {
+        Meter::of(stmt, budget, &self.limits())
     }
 
-    /// The one place a statement's settings are built from the config,
-    /// by its shape.
-    pub(super) fn read_settings(&self, shape: ReadShape) -> QuerySettings {
-        let c = &self.config;
-        match shape {
+    /// Issue #989 step 9c: `read` as it is sent, with its own settings: the
+    /// one place a read and its list are put together.
+    fn outgoing<T: Sendable>(&self, read: T) -> super::dispatch::Outgoing<T> {
+        super::dispatch::Outgoing::of(read, |of| self.sent_settings(of))
+    }
+
+    /// Issue #989 step 9c: the settings a read is sent with, the client's own
+    /// additions apart: `of`'s, from the config, and the request's
+    /// `log_comment`. The one place they are made, for every send and for
+    /// whatever says what is sent.
+    pub(super) fn sent_settings(&self, of: ReadSettings) -> QuerySettings {
+        let config = &self.config;
+        let lag_guard_secs = of.lag_guard.then_some(config.max_replica_delay_secs);
+        let settings = match of.shape {
             ReadShape::Samples => metrics_read_settings(
-                c.read_max_memory_bytes,
-                c.skip_unavailable_shards,
-                c.max_replica_delay_secs,
+                config.read_max_memory_bytes,
+                config.skip_unavailable_shards,
+                lag_guard_secs,
             ),
             ReadShape::Series => series_read_settings(
-                c.read_max_memory_bytes,
-                c.distributed,
-                c.skip_unavailable_shards,
-                c.max_replica_delay_secs,
+                config.read_max_memory_bytes,
+                config.distributed,
+                config.skip_unavailable_shards,
+                lag_guard_secs,
             ),
             ReadShape::Exemplar(statement) => exemplar_settings(
                 statement,
-                c.read_max_memory_bytes,
-                c.distributed,
-                c.skip_unavailable_shards,
-                c.max_replica_delay_secs,
+                config.read_max_memory_bytes,
+                config.distributed,
+                config.skip_unavailable_shards,
+                lag_guard_secs,
             ),
+        };
+        match self.dispatch.log_comment() {
+            Some(comment) => settings.set("log_comment", comment),
+            None => settings,
         }
     }
 }
@@ -5461,14 +5490,14 @@ fn exemplar_settings(
     read_max_memory_bytes: u64,
     distributed: bool,
     skip_unavailable_shards: bool,
-    max_replica_delay_secs: u64,
+    lag_guard_secs: Option<u64>,
 ) -> QuerySettings {
     use super::exemplars::{EXEMPLAR_ANSWER_BYTES, EXEMPLAR_ANSWER_CAP, EXEMPLAR_MAX_BLOCK_ROWS};
     let mut settings = series_read_settings(
         read_max_memory_bytes,
         distributed,
         skip_unavailable_shards,
-        max_replica_delay_secs,
+        lag_guard_secs,
     );
     if statement == ExemplarStatement::Rows {
         settings = settings
@@ -5563,7 +5592,7 @@ enum DiscoveryQuery {
     /// A ready-to-run `metric_series` fetch SQL (concrete-name, matcher-
     /// only, or the warm name-matcher [`super::sql::discovery_fetch_multi`]
     /// path).
-    Sql(String),
+    Sql(BareText),
     /// Issue #96: the degraded-cache name-matcher route — the name matchers
     /// bound a probe; the label matchers apply in the probe-derived fetch.
     Probe {
@@ -5588,19 +5617,19 @@ struct ProbeSpec {
 /// (issue #980 part 2: a looked-up selector's stage is the lookup's). An
 /// index read's stage is its renderer's.
 fn series_note(
-    e: &mut PlanExplain,
+    explain: &mut PlanExplain,
     taken: &Taken<'_, '_>,
     sel: &SelectorSpec,
     limits: &Limits<'_>,
 ) {
     match taken {
-        Taken::Excluded => e.push(
+        Taken::Excluded => explain.push(
             "series_resolution",
             "name matchers exclude the selector's concrete metric name (empty result)".to_string(),
             None,
         ),
         Taken::ByIndex(_) => {}
-        Taken::Groups(groups) => e.push(
+        Taken::Groups(groups) => explain.push(
             "series_resolution",
             format!(
                 "label cache: {} matching series across {} metric names \
@@ -5613,7 +5642,7 @@ fn series_note(
         ),
         Taken::Concrete { series, .. } => match series.note() {
             Note::LookupStaged => {}
-            Note::Listed(n) => e.push(
+            Note::Listed(n) => explain.push(
                 "series_resolution",
                 format!("label cache: {n} matching series"),
                 None,
@@ -5635,7 +5664,7 @@ fn series_note(
                 } else {
                     format!("{reason:?}{lookup_inside}")
                 };
-                e.push("series_resolution", sql.to_string(), Some(note));
+                explain.push("series_resolution", sql.to_string(), Some(note));
             }
         },
     }
@@ -5643,9 +5672,9 @@ fn series_note(
 
 /// Issue #18, D9: the `rollup_lattice` stage's note; `g0` is the first
 /// bucket a filled lattice reads.
-fn lattice_note(l: &super::rollup::Lattice, g0: i64) -> String {
-    let width = super::rollup::duration_text(l.width);
-    let Some(gu) = l.until_ms else {
+fn lattice_note(lattice: &super::rollup::Lattice, g0: i64) -> String {
+    let width = super::rollup::duration_text(lattice.width);
+    let Some(gu) = lattice.until_ms else {
         return format!("lattice {width} on the request's steps");
     };
     format!("lattice {width} from {g0} to {gu}, each step takes the bucket that holds it")
@@ -5695,12 +5724,12 @@ fn routing_decision(
     match reads {
         ReadMix::AllRouted => rollup(format!("level {ws} ms for every selector{suffix}")),
         ReadMix::Mixed => {
-            let k = arms
+            let at_level = arms
                 .values()
                 .filter(|a| matches!(a, super::grouped::Arm::Level(_)))
                 .count();
             rollup(format!(
-                "level {ws} ms for {k} of {} selectors; the rest raw{suffix}",
+                "level {ws} ms for {at_level} of {} selectors; the rest raw{suffix}",
                 arms.len()
             ))
         }
@@ -5709,23 +5738,23 @@ fn routing_decision(
     }
 }
 
-/// Issue #836: a range answer's points at or before `b`, a series with
+/// Issue #836: a range answer's points at or before `built_ms`, a series with
 /// none dropped.
-fn answered_through(result: QueryResult, b: i64) -> QueryResult {
+fn answered_through(result: QueryResult, built_ms: i64) -> QueryResult {
     match result {
-        QueryResult::Matrix(mut m) => {
-            for s in &mut m {
-                s.points.retain(|(t, _)| *t <= b);
+        QueryResult::Matrix(mut matrix) => {
+            for s in &mut matrix {
+                s.points.retain(|(t, _)| *t <= built_ms);
             }
-            m.retain(|s| !s.points.is_empty());
-            QueryResult::Matrix(m)
+            matrix.retain(|s| !s.points.is_empty());
+            QueryResult::Matrix(matrix)
         }
-        QueryResult::MatrixHist(mut m) => {
-            for s in &mut m {
-                s.points.retain(|(t, _)| *t <= b);
+        QueryResult::MatrixHist(mut matrix) => {
+            for s in &mut matrix {
+                s.points.retain(|(t, _)| *t <= built_ms);
             }
-            m.retain(|s| !s.points.is_empty());
-            QueryResult::MatrixHist(m)
+            matrix.retain(|s| !s.points.is_empty());
+            QueryResult::MatrixHist(matrix)
         }
         other => other,
     }
@@ -5803,9 +5832,9 @@ const P9_NOTE: &str = "native histograms in the query: pushed again raw";
 /// fallback stage, so a declined push or a push of no statement notes none.
 fn p9_note(explain: Option<&mut PlanExplain>, before: usize, staged: bool) {
     if staged
-        && let Some(e) = explain
-        && e.stages.len() > before
-        && let Some(stage) = e.stages.last_mut()
+        && let Some(plan_explain) = explain
+        && plan_explain.stages.len() > before
+        && let Some(stage) = plan_explain.stages.last_mut()
     {
         stage.note = Some(P9_NOTE.to_string());
     }
@@ -5884,10 +5913,10 @@ pub(super) fn routed_window(
 
 /// Issue #18 part B: a routed selector's `rollup_route` explain stage.
 fn push_rollup_route(
-    e: &mut PlanExplain,
+    explain: &mut PlanExplain,
     sel: &SelectorSpec,
     route: &super::rollup::Route,
-    p: &pulsus_promql::PlanParams,
+    params: &pulsus_promql::PlanParams,
 ) {
     let mut range = sel
         .range_ms
@@ -5897,48 +5926,48 @@ fn push_rollup_route(
     {
         range = format!("{range} (asked {})", super::rollup::promql_duration_text(w));
     }
-    e.push(
+    explain.push(
         "rollup_route",
         String::new(),
         Some(format!(
             "{}, use {:?}, step {}, range {range}",
             route.table,
             route.use_,
-            super::rollup::duration_text(p.step_ms)
+            super::rollup::duration_text(params.step_ms)
         )),
     );
 }
 
 /// #835 addendum: the multi-name read's statements, for explain.
-fn push_multi_stages(e: &mut PlanExplain, sql: &MultiSql) {
+fn push_multi_stages(explain: &mut PlanExplain, sql: &MultiSql) {
     match sql {
-        MultiSql::One(sql) => e.push("sample_fetch", sql.sql().to_string(), None),
+        MultiSql::One(sql) => explain.push("sample_fetch", sql.sql().to_string(), None),
         MultiSql::Two { sql, hist_sql } => {
-            e.push("sample_fetch", sql.sql().to_string(), None);
-            e.push("hist_sample_fetch", hist_sql.sql().to_string(), None);
+            explain.push("sample_fetch", sql.sql().to_string(), None);
+            explain.push("hist_sample_fetch", hist_sql.sql().to_string(), None);
         }
     }
 }
 
 /// Issue #579: the statements a pushed node's fallback sends, for explain.
-fn push_fallback_stages(e: &mut PlanExplain, fallback: &SelectorFetchPlan) {
+fn push_fallback_stages(explain: &mut PlanExplain, fallback: &SelectorFetchPlan) {
     match fallback {
         SelectorFetchPlan::Chunks { sqls, .. } => {
             if let Some(first) = sqls.first() {
-                e.push("sample_fetch", first.sql().to_string(), None);
+                explain.push("sample_fetch", first.sql().to_string(), None);
             }
         }
         // Issue #579 part 2: a multi-name node's fallback is the fan-out's
         // fetch.
-        SelectorFetchPlan::Multi { sql, .. } => push_multi_stages(e, sql),
+        SelectorFetchPlan::Multi { sql, .. } => push_multi_stages(explain, sql),
         // Issue #579 part 3: a node pushed over the SQL route falls back to
         // that route's fetch.
         SelectorFetchPlan::Fallback { sql, .. } => {
-            e.push("sample_fetch", sql.sql().to_string(), None);
+            explain.push("sample_fetch", sql.sql().to_string(), None);
         }
         // Issue #904 part 6: a name-less node's fallback is part 5's read.
         SelectorFetchPlan::Nameless { sql, .. } => {
-            e.push("sample_fetch", sql.sql().to_string(), None);
+            explain.push("sample_fetch", sql.sql().to_string(), None);
         }
         // Part 4: a `Level` side's fallback is the level route, whose
         // pieces reach explain when it runs.
@@ -6035,19 +6064,19 @@ fn take_trace(
     if let Some(b) = trace.built.filter(|_| sel.at_ms.is_none()) {
         lower_built(built, b.saturating_add(sel.offset_ms));
     }
-    if let Some(e) = explain {
+    if let Some(plan_explain) = explain {
         let mut stages = trace.stages.into_iter();
         if let Some(i) = piece
             && let Some((_, note)) = stages.next()
         {
-            e.stages[i].note = Some(note);
+            plan_explain.stages[i].note = Some(note);
         }
         for (sql, note) in stages {
-            e.push("rollup_piece", sql, Some(note));
+            plan_explain.push("rollup_piece", sql, Some(note));
         }
         // D8: a rounded range answers a `rate` over the range read, not the
         // range asked.
-        e.rollup |= trace.served_from_level || sel.written_range_ms != sel.range_ms;
+        plan_explain.rollup |= trace.served_from_level || sel.written_range_ms != sel.range_ms;
     }
 }
 
@@ -6167,9 +6196,9 @@ impl Fallback {
     /// offered, ascending: the rows of the table its side may be sent as.
     /// `None` for any other fallback, whose side is sent as no table.
     fn table_pairs(&self) -> Option<&[(Fingerprint, LabelSet)]> {
-        if let Fallback::Routed(r) = self
-            && let Naming::Listed(pairs) = &r.naming
-            && r.first_form
+        if let Fallback::Routed(routed) = self
+            && let Naming::Listed(pairs) = &routed.naming
+            && routed.first_form
         {
             Some(pairs)
         } else {
@@ -6976,11 +7005,11 @@ impl StagedForm for MemRange<'_, '_, '_> {
         )
     }
     fn reads(&self, reads: &mut compile::SelectorReads) {
-        let s = self.shape;
+        let shape = self.shape;
         reads.push(range_read(
-            s.selector,
-            s.grid,
-            s.range_ms,
+            shape.selector,
+            shape.grid,
+            shape.range_ms,
             &self.members.ids_sql,
         ));
     }
@@ -7049,11 +7078,11 @@ impl StagedForm for RawRange<'_, '_, '_> {
         ))
     }
     fn reads(&self, reads: &mut compile::SelectorReads) {
-        let s = self.shape;
+        let shape = self.shape;
         reads.push(range_read(
-            s.selector,
-            s.grid,
-            s.range_ms,
+            shape.selector,
+            shape.grid,
+            shape.range_ms,
             &self.side.ids_sql,
         ));
     }
@@ -7171,19 +7200,19 @@ impl<'e, 'q, 'n> Sided<'e, 'q, 'n> {
                     side.window,
                     side.level
                         .as_ref()
-                        .map(|l| super::render::grouped::LevelRead {
-                            table: &l.table,
-                            res_ms: l.res_ms,
-                            served: (l.window.0, grid_end.min(l.window.1)),
+                        .map(|level| super::render::grouped::LevelRead {
+                            table: &level.table,
+                            res_ms: level.res_ms,
+                            served: (level.window.0, grid_end.min(level.window.1)),
                             // Issue #836: on a range grid, no step after the
                             // side's built point.
                             built: reads_built_point(grid).then(|| {
                                 super::render::grouped::BuiltCut {
                                     shard: render::routed::shard_expr(config.distributed),
-                                    shards: l.shards,
+                                    shards: level.shards,
                                 }
                             }),
-                            markers_hi: l.window.1,
+                            markers_hi: level.window.1,
                         }),
                 )
             })
@@ -7212,9 +7241,9 @@ impl<'e, 'q, 'n> Sided<'e, 'q, 'n> {
             .as_slice()
             .iter()
             .enumerate()
-            .map(|(i, s)| {
-                s.form.to_table(
-                    s.fallback.table_pairs().is_some(),
+            .map(|(i, side)| {
+                side.form.to_table(
+                    side.fallback.table_pairs().is_some(),
                     super::render::names::TableName::of_side(i),
                 )
             })
@@ -7296,18 +7325,18 @@ impl StagedForm for Sided<'_, '_, '_> {
         let reread = then.has(Continuation::Reread);
         let mut again = Vec::new();
         let mut fallbacks = Vec::with_capacity(self.specs.len());
-        for s in self.sides {
-            if reread && s.level.is_none() {
+        for side in self.sides {
+            if reread && side.level.is_none() {
                 again.push((
-                    s.selector,
+                    side.selector,
                     KeptRead {
-                        naming: Naming::Lookup(s.ids_sql),
-                        raw_window: self.at.scope.raw_window(s.selector, s.window),
+                        naming: Naming::Lookup(side.ids_sql),
+                        raw_window: self.at.scope.raw_window(side.selector, side.window),
                         whole: false,
                     },
                 ));
             }
-            fallbacks.push((s.selector, s.fallback));
+            fallbacks.push((side.selector, side.fallback));
         }
         let kind = StagedKind::Range {
             push,
@@ -7492,12 +7521,12 @@ enum Reason<'c> {
 
 impl Reason<'_> {
     /// The discarded node's stage: the decline, and its note.
-    fn stage(self, e: &mut PlanExplain) {
+    fn stage(self, explain: &mut PlanExplain) {
         let (declined, note) = match self {
             Reason::Histograms => HISTOGRAMS,
             Reason::Matched(..) => MATCHING,
         };
-        e.push(NODE_STAGE, declined.to_string(), Some(note.to_string()));
+        explain.push(NODE_STAGE, declined.to_string(), Some(note.to_string()));
     }
 }
 
@@ -7865,23 +7894,23 @@ fn raw_routed_series(
     let hists: Vec<HistSampleRow> = rows
         .iter()
         .filter(|r| super::rollup::routed_is_raw_hist(r))
-        .filter_map(|r| {
-            r.h.first().map(|h| HistSampleRow {
-                fingerprint: r.fingerprint,
-                unix_milli: r.t,
-                schema: h.schema,
-                zero_threshold: h.zero_threshold,
-                zero_count: h.zero_count,
-                count: h.count,
-                sum: h.sum,
-                pos_span_offsets: h.pos_span_offsets.clone(),
-                pos_span_lengths: h.pos_span_lengths.clone(),
-                pos_bucket_deltas: h.pos_bucket_deltas.clone(),
-                neg_span_offsets: h.neg_span_offsets.clone(),
-                neg_span_lengths: h.neg_span_lengths.clone(),
-                neg_bucket_deltas: h.neg_bucket_deltas.clone(),
-                custom_values: h.custom_values.clone(),
-                counter_reset_hint: h.counter_reset_hint,
+        .filter_map(|row| {
+            row.h.first().map(|hist| HistSampleRow {
+                fingerprint: row.fingerprint,
+                unix_milli: row.t,
+                schema: hist.schema,
+                zero_threshold: hist.zero_threshold,
+                zero_count: hist.zero_count,
+                count: hist.count,
+                sum: hist.sum,
+                pos_span_offsets: hist.pos_span_offsets.clone(),
+                pos_span_lengths: hist.pos_span_lengths.clone(),
+                pos_bucket_deltas: hist.pos_bucket_deltas.clone(),
+                neg_span_offsets: hist.neg_span_offsets.clone(),
+                neg_span_lengths: hist.neg_span_lengths.clone(),
+                neg_bucket_deltas: hist.neg_bucket_deltas.clone(),
+                custom_values: hist.custom_values.clone(),
+                counter_reset_hint: hist.counter_reset_hint,
             })
         })
         .collect();
@@ -8138,8 +8167,8 @@ pub(super) fn fits_text(sql: &str, cap: u64) -> bool {
 pub(super) fn text_len(text: std::fmt::Arguments<'_>) -> u64 {
     struct Len(u64);
     impl std::fmt::Write for Len {
-        fn write_str(&mut self, s: &str) -> std::fmt::Result {
-            self.0 += crate::logql::exec::escaped_len(s) as u64;
+        fn write_str(&mut self, piece: &str) -> std::fmt::Result {
+            self.0 += crate::logql::exec::escaped_len(piece) as u64;
             Ok(())
         }
     }
@@ -8179,11 +8208,11 @@ pub(super) struct IndexMembers {
 }
 
 impl From<IndexMembers> for MemMembers {
-    fn from(m: IndexMembers) -> Self {
+    fn from(members: IndexMembers) -> Self {
         MemMembers {
-            ids_sql: m.ids_sql,
-            r_sql: m.r_sql,
-            cap: Some(m.cap),
+            ids_sql: members.ids_sql,
+            r_sql: members.r_sql,
+            cap: Some(members.cap),
         }
     }
 }
@@ -8197,7 +8226,7 @@ fn follow_results<'c>(
 ) -> Vec<Result<NodeReply<'c>, ReadError>> {
     let mut runs = runs.into_iter();
     sent.into_iter()
-        .map(|r| match r? {
+        .map(|result| match result? {
             Sent::Reply(reply) => Ok(reply),
             Sent::Follow(f) => {
                 let runs = runs.next().expect("a follow-up's runs")?;
@@ -8306,9 +8335,9 @@ impl MemRunsRead {
     fn row(&mut self, row: LabelledPairedRow, class: LabelledClass) -> Result<(), ReadError> {
         match class {
             LabelledClass::Sentinel => {
-                let mut h = row.h.into_iter().map(|x| x.labels);
-                let text = h.next().unwrap_or_default();
-                let ids = h.next();
+                let mut labels = row.h.into_iter().map(|x| x.labels);
+                let text = labels.next().unwrap_or_default();
+                let ids = labels.next();
                 // Both counts are lengths, so whole and non-negative.
                 self.sentinel = Some((u64::try_from(row.t).unwrap_or(0), row.v as u64, text, ids));
             }
@@ -8427,22 +8456,22 @@ fn split_paired_multi(
             .collect(),
         hists
             .into_iter()
-            .map(|h| MultiHistSampleRow {
-                fingerprint: h.fingerprint,
-                unix_milli: h.unix_milli,
-                schema: h.schema,
-                zero_threshold: h.zero_threshold,
-                zero_count: h.zero_count,
-                count: h.count,
-                sum: h.sum,
-                pos_span_offsets: h.pos_span_offsets,
-                pos_span_lengths: h.pos_span_lengths,
-                pos_bucket_deltas: h.pos_bucket_deltas,
-                neg_span_offsets: h.neg_span_offsets,
-                neg_span_lengths: h.neg_span_lengths,
-                neg_bucket_deltas: h.neg_bucket_deltas,
-                custom_values: h.custom_values,
-                counter_reset_hint: h.counter_reset_hint,
+            .map(|hist_row| MultiHistSampleRow {
+                fingerprint: hist_row.fingerprint,
+                unix_milli: hist_row.unix_milli,
+                schema: hist_row.schema,
+                zero_threshold: hist_row.zero_threshold,
+                zero_count: hist_row.zero_count,
+                count: hist_row.count,
+                sum: hist_row.sum,
+                pos_span_offsets: hist_row.pos_span_offsets,
+                pos_span_lengths: hist_row.pos_span_lengths,
+                pos_bucket_deltas: hist_row.pos_bucket_deltas,
+                neg_span_offsets: hist_row.neg_span_offsets,
+                neg_span_lengths: hist_row.neg_span_lengths,
+                neg_bucket_deltas: hist_row.neg_bucket_deltas,
+                custom_values: hist_row.custom_values,
+                counter_reset_hint: hist_row.counter_reset_hint,
             })
             .collect(),
     )
@@ -8459,32 +8488,32 @@ fn paired_is_hist(row: &PairedSampleRow) -> bool {
 fn split_paired(rows: Vec<PairedSampleRow>) -> (Vec<SampleRow>, Vec<HistSampleRow>) {
     let mut floats = Vec::new();
     let mut hists = Vec::new();
-    for r in rows {
-        if paired_is_hist(&r) {
-            if let Some(h) = r.h.into_iter().next() {
+    for row in rows {
+        if paired_is_hist(&row) {
+            if let Some(hist) = row.h.into_iter().next() {
                 hists.push(HistSampleRow {
-                    fingerprint: r.fingerprint,
-                    unix_milli: r.t,
-                    schema: h.schema,
-                    zero_threshold: h.zero_threshold,
-                    zero_count: h.zero_count,
-                    count: h.count,
-                    sum: h.sum,
-                    pos_span_offsets: h.pos_span_offsets,
-                    pos_span_lengths: h.pos_span_lengths,
-                    pos_bucket_deltas: h.pos_bucket_deltas,
-                    neg_span_offsets: h.neg_span_offsets,
-                    neg_span_lengths: h.neg_span_lengths,
-                    neg_bucket_deltas: h.neg_bucket_deltas,
-                    custom_values: h.custom_values,
-                    counter_reset_hint: h.counter_reset_hint,
+                    fingerprint: row.fingerprint,
+                    unix_milli: row.t,
+                    schema: hist.schema,
+                    zero_threshold: hist.zero_threshold,
+                    zero_count: hist.zero_count,
+                    count: hist.count,
+                    sum: hist.sum,
+                    pos_span_offsets: hist.pos_span_offsets,
+                    pos_span_lengths: hist.pos_span_lengths,
+                    pos_bucket_deltas: hist.pos_bucket_deltas,
+                    neg_span_offsets: hist.neg_span_offsets,
+                    neg_span_lengths: hist.neg_span_lengths,
+                    neg_bucket_deltas: hist.neg_bucket_deltas,
+                    custom_values: hist.custom_values,
+                    counter_reset_hint: hist.counter_reset_hint,
                 });
             }
         } else {
             floats.push(SampleRow {
-                fingerprint: r.fingerprint,
-                unix_milli: r.t,
-                value: r.v,
+                fingerprint: row.fingerprint,
+                unix_milli: row.t,
+                value: row.v,
             });
         }
     }
@@ -8609,24 +8638,24 @@ trait FloatPoint {
 /// `to_columns()` to compare would allocate seven vectors per comparison
 /// on a read path.
 macro_rules! same_stored_histogram {
-    ($a:expr, $b:expr) => {
-        $a.schema == $b.schema
-            && $a.zero_threshold.to_bits() == $b.zero_threshold.to_bits()
-            && $a.zero_count == $b.zero_count
-            && $a.count == $b.count
-            && $a.sum.to_bits() == $b.sum.to_bits()
-            && $a.counter_reset_hint == $b.counter_reset_hint
-            && $a.pos_span_offsets == $b.pos_span_offsets
-            && $a.pos_span_lengths == $b.pos_span_lengths
-            && $a.pos_bucket_deltas == $b.pos_bucket_deltas
-            && $a.neg_span_offsets == $b.neg_span_offsets
-            && $a.neg_span_lengths == $b.neg_span_lengths
-            && $a.neg_bucket_deltas == $b.neg_bucket_deltas
-            && $a.custom_values.len() == $b.custom_values.len()
-            && $a
+    ($left:expr, $right:expr) => {
+        $left.schema == $right.schema
+            && $left.zero_threshold.to_bits() == $right.zero_threshold.to_bits()
+            && $left.zero_count == $right.zero_count
+            && $left.count == $right.count
+            && $left.sum.to_bits() == $right.sum.to_bits()
+            && $left.counter_reset_hint == $right.counter_reset_hint
+            && $left.pos_span_offsets == $right.pos_span_offsets
+            && $left.pos_span_lengths == $right.pos_span_lengths
+            && $left.pos_bucket_deltas == $right.pos_bucket_deltas
+            && $left.neg_span_offsets == $right.neg_span_offsets
+            && $left.neg_span_lengths == $right.neg_span_lengths
+            && $left.neg_bucket_deltas == $right.neg_bucket_deltas
+            && $left.custom_values.len() == $right.custom_values.len()
+            && $left
                 .custom_values
                 .iter()
-                .zip(&$b.custom_values)
+                .zip(&$right.custom_values)
                 .all(|(x, y)| x.to_bits() == y.to_bits())
     };
 }
@@ -8636,37 +8665,37 @@ macro_rules! same_stored_histogram {
 /// Floats enter as `to_bits()`, so `0.0` and `-0.0` digest differently
 /// exactly as they compare differently.
 macro_rules! stored_histogram_identity {
-    ($h:expr) => {{
+    ($hist:expr) => {{
         use xxhash_rust::xxh3::Xxh3;
-        let mut d = Xxh3::new();
-        d.update(&($h.schema as i64).to_le_bytes());
-        d.update(&$h.zero_threshold.to_bits().to_le_bytes());
-        d.update(&$h.zero_count.to_le_bytes());
-        d.update(&$h.count.to_le_bytes());
-        d.update(&$h.sum.to_bits().to_le_bytes());
-        d.update(&[$h.counter_reset_hint]);
-        for v in &$h.pos_span_offsets {
-            d.update(&v.to_le_bytes());
+        let mut digest = Xxh3::new();
+        digest.update(&($hist.schema as i64).to_le_bytes());
+        digest.update(&$hist.zero_threshold.to_bits().to_le_bytes());
+        digest.update(&$hist.zero_count.to_le_bytes());
+        digest.update(&$hist.count.to_le_bytes());
+        digest.update(&$hist.sum.to_bits().to_le_bytes());
+        digest.update(&[$hist.counter_reset_hint]);
+        for v in &$hist.pos_span_offsets {
+            digest.update(&v.to_le_bytes());
         }
-        for v in &$h.pos_span_lengths {
-            d.update(&v.to_le_bytes());
+        for v in &$hist.pos_span_lengths {
+            digest.update(&v.to_le_bytes());
         }
-        for v in &$h.pos_bucket_deltas {
-            d.update(&v.to_le_bytes());
+        for v in &$hist.pos_bucket_deltas {
+            digest.update(&v.to_le_bytes());
         }
-        for v in &$h.neg_span_offsets {
-            d.update(&v.to_le_bytes());
+        for v in &$hist.neg_span_offsets {
+            digest.update(&v.to_le_bytes());
         }
-        for v in &$h.neg_span_lengths {
-            d.update(&v.to_le_bytes());
+        for v in &$hist.neg_span_lengths {
+            digest.update(&v.to_le_bytes());
         }
-        for v in &$h.neg_bucket_deltas {
-            d.update(&v.to_le_bytes());
+        for v in &$hist.neg_bucket_deltas {
+            digest.update(&v.to_le_bytes());
         }
-        for v in &$h.custom_values {
-            d.update(&v.to_bits().to_le_bytes());
+        for v in &$hist.custom_values {
+            digest.update(&v.to_bits().to_le_bytes());
         }
-        d.digest128()
+        digest.digest128()
     }};
 }
 
@@ -8789,23 +8818,26 @@ fn emit_histogram_run<H: HistPoint>(
     hists: &[H],
 ) -> Result<(), ReadError> {
     if hists.len() <= RUN_LINEAR_MAX {
-        for (k, h) in hists.iter().enumerate() {
-            if hists[..k].iter().any(|prev| prev.same_stored_value(h)) {
+        for (position, hist) in hists.iter().enumerate() {
+            if hists[..position]
+                .iter()
+                .any(|prev| prev.same_stored_value(hist))
+            {
                 continue;
             }
-            out.push(Sample::hist(t_ms, h.decode()?));
+            out.push(Sample::hist(t_ms, hist.decode()?));
         }
         return Ok(());
     }
     let mut by_identity: HashMap<u128, Vec<usize>> = HashMap::new();
-    for (k, h) in hists.iter().enumerate() {
-        let identity = h.identity();
+    for (position, hist) in hists.iter().enumerate() {
+        let identity = hist.identity();
         let seen = by_identity.entry(identity).or_default();
-        if seen.iter().any(|&j| hists[j].same_stored_value(h)) {
+        if seen.iter().any(|&j| hists[j].same_stored_value(hist)) {
             continue;
         }
-        seen.push(k);
-        out.push(Sample::hist(t_ms, h.decode()?));
+        seen.push(position);
+        out.push(Sample::hist(t_ms, hist.decode()?));
     }
     Ok(())
 }
@@ -8850,8 +8882,8 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn count_examined(n: u64) {
-    RUN_SAMPLES_EXAMINED.with(|c| c.set(c.get() + n));
+fn count_examined(count: u64) {
+    RUN_SAMPLES_EXAMINED.with(|c| c.set(c.get() + count));
 }
 
 #[cfg(not(test))]
@@ -9135,11 +9167,11 @@ pub(super) fn group_merged_runs(
     metric_name: &str,
 ) -> Result<Vec<FetchedSeries>, ReadError> {
     // Per run, its next row and its end.
-    let runs = |starts: &[usize], n: usize| -> Vec<(usize, usize)> {
+    let runs = |starts: &[usize], total: usize| -> Vec<(usize, usize)> {
         starts
             .iter()
             .enumerate()
-            .map(|(i, &s)| (s, starts.get(i + 1).copied().unwrap_or(n)))
+            .map(|(i, &s)| (s, starts.get(i + 1).copied().unwrap_or(total)))
             .filter(|(a, b)| a < b)
             .collect()
     };
@@ -9167,12 +9199,12 @@ pub(super) fn group_merged_runs(
         // This fingerprint's rows in each run, which are contiguous.
         let take = |runs: &mut Vec<(usize, usize)>, at: &dyn Fn(usize) -> Fingerprint| {
             let mut spans = Vec::with_capacity(runs.len());
-            for (c, e) in runs.iter_mut() {
-                let from = *c;
-                while *c < *e && at(*c) == fp {
-                    *c += 1;
+            for (cursor, end) in runs.iter_mut() {
+                let from = *cursor;
+                while *cursor < *end && at(*cursor) == fp {
+                    *cursor += 1;
                 }
-                spans.push((from, *c));
+                spans.push((from, *cursor));
             }
             spans
         };
@@ -9315,13 +9347,13 @@ pub(super) fn plan_facts_of(plan: &pulsus_promql::QueryPlan) -> PlanFacts {
     let reach_ms = plan
         .selectors
         .iter()
-        .map(|s| {
-            let upper_extra = if s.smoothed {
+        .map(|selector| {
+            let upper_extra = if selector.smoothed {
                 plan.params.lookback_ms
             } else {
                 0
             };
-            upper_extra - s.fetch.total_offset_ms
+            upper_extra - selector.fetch.total_offset_ms
         })
         .max()
         .unwrap_or(0)
@@ -9335,38 +9367,43 @@ pub(super) fn plan_facts_of(plan: &pulsus_promql::QueryPlan) -> PlanFacts {
 
 pub(super) fn value_to_query_result(value: QueryValue) -> QueryResult {
     match value {
-        QueryValue::Vector(v) => {
-            if v.iter().any(|s| s.h.is_some()) {
+        QueryValue::Vector(vector) => {
+            if vector.iter().any(|s| s.h.is_some()) {
                 QueryResult::VectorHist(
-                    v.into_iter()
-                        .map(|s| HistVectorSample {
-                            labels: with_metric_name(s.labels, s.metric_name),
-                            value: match s.h {
+                    vector
+                        .into_iter()
+                        .map(|sample| HistVectorSample {
+                            labels: with_metric_name(sample.labels, sample.metric_name),
+                            value: match sample.h {
                                 Some(h) => HistOrFloat::Hist(h),
-                                None => HistOrFloat::Float(s.v),
+                                None => HistOrFloat::Float(sample.v),
                             },
                         })
                         .collect(),
                 )
             } else {
-                vector_to_query_result(v)
+                vector_to_query_result(vector)
             }
         }
-        QueryValue::Matrix(m) => {
-            if m.iter().any(|s| s.points.iter().any(|p| p.h.is_some())) {
+        QueryValue::Matrix(matrix) => {
+            if matrix
+                .iter()
+                .any(|s| s.points.iter().any(|p| p.h.is_some()))
+            {
                 QueryResult::MatrixHist(
-                    m.into_iter()
-                        .map(|s: RangeSeries| HistMatrixSeries {
-                            labels: with_metric_name(s.labels, s.metric_name),
-                            points: s
+                    matrix
+                        .into_iter()
+                        .map(|series: RangeSeries| HistMatrixSeries {
+                            labels: with_metric_name(series.labels, series.metric_name),
+                            points: series
                                 .points
                                 .into_iter()
-                                .map(|p| {
-                                    let v = match p.h {
+                                .map(|point| {
+                                    let value = match point.h {
                                         Some(h) => HistOrFloat::Hist(h),
-                                        None => HistOrFloat::Float(p.v),
+                                        None => HistOrFloat::Float(point.v),
                                     };
-                                    (p.t_ms, v)
+                                    (point.t_ms, value)
                                 })
                                 .collect(),
                         })
@@ -9374,7 +9411,8 @@ pub(super) fn value_to_query_result(value: QueryValue) -> QueryResult {
                 )
             } else {
                 QueryResult::Matrix(
-                    m.into_iter()
+                    matrix
+                        .into_iter()
                         .map(|s: RangeSeries| MatrixSeries {
                             labels: with_metric_name(s.labels, s.metric_name),
                             points: s.points.into_iter().map(|p| (p.t_ms, p.v)).collect(),
@@ -9403,24 +9441,24 @@ mod tests {
         let mut failures = Vec::new();
         let mut defined = 0;
         for (name, lines) in crate::metrics::series::tests::metrics_product() {
-            for (k, line) in lines.iter().enumerate() {
+            for (number, line) in lines.iter().enumerate() {
                 let code = line.split("//").next().unwrap_or("");
                 if code.contains("without_push") {
-                    let gated = k >= 1
-                        && lines[k.saturating_sub(3)..k]
+                    let gated = number >= 1
+                        && lines[number.saturating_sub(3)..number]
                             .iter()
                             .any(|l| l.contains("#[cfg(any(test, feature = \"test-support\"))]"));
                     if code.contains("fn without_push") && gated {
                         defined += 1;
                     } else {
-                        failures.push(format!("{name}:{}: {}", k + 1, line.trim()));
+                        failures.push(format!("{name}:{}: {}", number + 1, line.trim()));
                     }
                 }
                 if code
                     .replace("\"grouped_push\"", "")
                     .contains("grouped_push")
                 {
-                    failures.push(format!("{name}:{}: {}", k + 1, line.trim()));
+                    failures.push(format!("{name}:{}: {}", number + 1, line.trim()));
                 }
             }
             if name == "exec.rs" {
@@ -9451,8 +9489,8 @@ mod tests {
     fn t63c_4_the_read_future_is_send() {
         fn assert_send<T: Send>(_: T) {}
         #[allow(dead_code)]
-        fn read_is_send(e: &MetricsEngine, cq: &mut CompiledQuery<'_>, budget: &SampleBudget) {
-            assert_send(e.read_selectors(cq, budget, None));
+        fn read_is_send(engine: &MetricsEngine, cq: &mut CompiledQuery<'_>, budget: &SampleBudget) {
+            assert_send(engine.read_selectors(cq, budget, None));
         }
     }
 
@@ -9468,13 +9506,13 @@ mod tests {
     fn the_histogram_scope_reads_each_selectors_first_answer() {
         use super::super::labels::LabelledResolution;
         let expr = pulsus_promql::parse("rate(a[5m]) + rate(b[5m])").expect("parses");
-        let p = MetricQueryParams {
+        let params = MetricQueryParams {
             start_ms: 1_000_000_000,
             end_ms: 1_000_000_000,
             step_ms: 0,
             peer_view: None,
         };
-        let plan = pulsus_promql::plan(&expr, p.plan_params(false, 300_000)).expect("plans");
+        let plan = pulsus_promql::plan(&expr, params.plan_params(false, 300_000)).expect("plans");
         let level = super::super::grouped::Arm::Level(super::super::rollup::Route {
             level: 0,
             res_ms: 60_000,
@@ -9570,10 +9608,10 @@ mod tests {
             }
         }
 
-        fn row(&mut self, r: LabelledPairedRow) -> Result<(), ReadError> {
+        fn row(&mut self, row: LabelledPairedRow) -> Result<(), ReadError> {
             use super::super::charge::Metered;
-            let class = r.take(&mut self.meter)?;
-            self.read.row(r, class)
+            let class = row.take(&mut self.meter)?;
+            self.read.row(row, class)
         }
 
         async fn drain(
@@ -9611,9 +9649,9 @@ mod tests {
             code: 241,
             message: "memory limit".to_string(),
         };
-        let refused = |e: &ReadError| {
+        let refused = |error: &ReadError| {
             matches!(
-                e,
+                error,
                 ReadError::QueryTooBroad(TooBroadReason::MetricSamples { cap: 2 })
             )
         };
@@ -9666,11 +9704,11 @@ mod tests {
         assert!(charge.finish().expect("empty").is_empty());
 
         // Shape B: refused on the third run row, the fourth poll.
-        let labelled = |arm: u8, t: i64, v: f64, text: &str| LabelledPairedRow {
+        let labelled = |arm: u8, at_ms: i64, value: f64, text: &str| LabelledPairedRow {
             arm,
             fingerprint: Fingerprint::from_raw(9),
-            t,
-            v,
+            t: at_ms,
+            v: value,
             h: vec![super::super::rollup::LabelledHistTuple {
                 hist: super::super::rollup::HistTuple {
                     schema: 0,
@@ -9715,11 +9753,11 @@ mod tests {
     fn a_name_less_run_statement_keeps_the_runs_route() {
         let budget = SampleBudget::new(100);
         let mut charge = MemDrain::new(&budget);
-        let row = |arm: u8, fp: u128, t: i64, v: f64, text: &str| LabelledPairedRow {
+        let row = |arm: u8, fp: u128, at_ms: i64, value: f64, text: &str| LabelledPairedRow {
             arm,
             fingerprint: Fingerprint::from_raw(fp),
-            t,
-            v,
+            t: at_ms,
+            v: value,
             h: vec![super::super::rollup::LabelledHistTuple {
                 hist: super::super::rollup::HistTuple {
                     schema: 0,
@@ -9740,13 +9778,13 @@ mod tests {
             }],
         };
         let keys = r#"[[["s","0"]],[["s","1"]],[["s","2"]]]"#;
-        for r in [
+        for run_row in [
             row(6, 0, 3, 3.0, keys),
             row(5, 0, 0, 1.0, "raw"),
             row(5, 1, 0, 1.0, "raw"),
             row(5, 2, 0, 1.0, "raw"),
         ] {
-            charge.row(r).expect("charged");
+            charge.row(run_row).expect("charged");
         }
         let MemRead {
             keys_json, runs, ..
@@ -9756,12 +9794,12 @@ mod tests {
     }
 
     /// One run-statement row for the addendum 4 charge tests.
-    fn mem_row(arm: u8, gid: u128, t: i64, v: f64, text: &str) -> LabelledPairedRow {
+    fn mem_row(arm: u8, gid: u128, at_ms: i64, value: f64, text: &str) -> LabelledPairedRow {
         LabelledPairedRow {
             arm,
             fingerprint: Fingerprint::from_raw(gid),
-            t,
-            v,
+            t: at_ms,
+            v: value,
             h: vec![super::super::rollup::LabelledHistTuple {
                 hist: super::super::rollup::HistTuple {
                     schema: 0,
@@ -10108,12 +10146,12 @@ mod tests {
     #[test]
     fn t_p4a2_13_each_follow_up_keeps_its_own_runs() {
         use super::super::grouped::{Grid, GroupedOp, GroupedPush, Run};
-        let push = |n: u128| GroupedPush {
+        let push = |id: u128| GroupedPush {
             op: GroupedOp::Count,
             selector: 0,
             metric_name: Some("m".to_string()),
             gids: vec![0],
-            fingerprints: vec![Fingerprint::from_raw(n)],
+            fingerprints: vec![Fingerprint::from_raw(id)],
             groups: vec![(pulsus_promql::Labels::default(), None::<String>)],
             grid: Grid {
                 start_ms: 0,
@@ -10131,11 +10169,11 @@ mod tests {
             agg,
             flags: None,
         };
-        let follow = |p: usize, n: u128| {
+        let follow = |position: usize, id: u128| {
             Ok(Sent::Follow(FollowUp {
-                self_pos: p,
+                self_pos: position,
                 then: Then::FOLLOW,
-                push: push(n),
+                push: push(id),
                 window: (0, 120_000),
                 shape: super::super::render::grouped::RunShape::PerSeries,
             }))
@@ -10152,7 +10190,7 @@ mod tests {
         );
         let seen: Vec<(usize, Fingerprint, Vec<u64>)> = got
             .into_iter()
-            .map(|r| match r {
+            .map(|reply| match reply {
                 Ok(NodeReply {
                     node:
                         NodeRows {
@@ -10317,8 +10355,8 @@ mod tests {
     /// `__name__` matcher, or with a concrete name, does not.
     #[test]
     fn a_selector_with_no_name_and_no_name_matcher_resolves_through_the_index() {
-        let selector = |q: &str| {
-            let expr = pulsus_promql::parser::parse(q).expect("parse");
+        let selector = |query: &str| {
+            let expr = pulsus_promql::parser::parse(query).expect("parse");
             let params = MetricQueryParams {
                 start_ms: 0,
                 end_ms: 0,
@@ -10331,25 +10369,25 @@ mod tests {
                 .selectors
                 .remove(0)
         };
-        for q in [r#"{job="api", status=~"5.."}"#, r#"{status=~"5.."}"#] {
-            let sel = selector(q);
+        for query in [r#"{job="api", status=~"5.."}"#, r#"{status=~"5.."}"#] {
+            let sel = selector(query);
             assert_eq!(
                 route(sel.metric_name.as_deref(), &sel.name_matchers),
                 Route::Index,
-                "{q}"
+                "{query}"
             );
         }
-        for q in [
+        for query in [
             r#"{__name__=~"m_1.*", job="api"}"#,
             r#"{__name__!="up", job="api"}"#,
             r#"up{job="api"}"#,
             r#"{__name__="up", job="api"}"#,
         ] {
-            let sel = selector(q);
+            let sel = selector(query);
             assert_ne!(
                 route(sel.metric_name.as_deref(), &sel.name_matchers),
                 Route::Index,
-                "{q}"
+                "{query}"
             );
         }
     }
@@ -10425,9 +10463,9 @@ mod tests {
         let cap: u64 = 10_000;
         let budget = SampleBudget::new(cap);
         let admitted = std::sync::atomic::AtomicU64::new(0);
-        std::thread::scope(|s| {
+        std::thread::scope(|scope| {
             for _ in 0..2 {
-                s.spawn(|| {
+                scope.spawn(|| {
                     for _ in 0..cap {
                         if budget.charge_one().is_ok() {
                             admitted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -10473,14 +10511,17 @@ mod tests {
     /// comes in — so the byte-budget keys must still be absent.
     #[test]
     fn metrics_read_settings_carry_the_memory_ceiling() {
-        let s = metrics_read_settings(TEST_READ_MEM, false, 5);
+        let settings = metrics_read_settings(TEST_READ_MEM, false, Some(5));
         assert_eq!(
-            s.get("max_memory_usage"),
+            settings.get("max_memory_usage"),
             Some(TEST_READ_MEM.to_string().as_str())
         );
-        assert_eq!(s.get("max_bytes_before_external_group_by"), Some("0"));
         assert_eq!(
-            s.get("max_bytes_to_read"),
+            settings.get("max_bytes_before_external_group_by"),
+            Some("0")
+        );
+        assert_eq!(
+            settings.get("max_bytes_to_read"),
             None,
             "byte budgets remain out of scope for the metrics path (issue #398 narrows that \
              decision, it does not reverse it)"
@@ -10488,20 +10529,20 @@ mod tests {
         // Issue #913 (D8): a lookup that matches nothing stays one empty
         // row, whatever a profile says.
         assert_eq!(
-            s.get("empty_result_for_aggregation_by_empty_set"),
+            settings.get("empty_result_for_aggregation_by_empty_set"),
             Some("0")
         );
         // The `SqlFallback` variant layers on top and must keep both.
         for distributed in [false, true] {
-            let f = series_read_settings(TEST_READ_MEM, distributed, false, 5);
+            let series = series_read_settings(TEST_READ_MEM, distributed, false, Some(5));
             assert_eq!(
-                f.get("max_memory_usage"),
+                series.get("max_memory_usage"),
                 Some(TEST_READ_MEM.to_string().as_str()),
                 "series_read_settings(distributed={distributed}) must carry the ceiling"
             );
-            assert_eq!(f.get("max_bytes_before_external_group_by"), Some("0"));
+            assert_eq!(series.get("max_bytes_before_external_group_by"), Some("0"));
             assert_eq!(
-                f.get("empty_result_for_aggregation_by_empty_set"),
+                series.get("empty_result_for_aggregation_by_empty_set"),
                 Some("0"),
                 "series_read_settings(distributed={distributed}) must pin the empty set"
             );
@@ -10516,37 +10557,43 @@ mod tests {
     /// exists to remove.
     #[test]
     fn label_cache_sweep_carries_the_memory_ceiling() {
-        let s = crate::metrics::refresh::sweep_settings(TEST_READ_MEM);
+        let settings = crate::metrics::refresh::sweep_settings(TEST_READ_MEM);
         assert_eq!(
-            s.get("max_memory_usage"),
+            settings.get("max_memory_usage"),
             Some(TEST_READ_MEM.to_string().as_str())
         );
-        assert_eq!(s.get("max_bytes_before_external_group_by"), Some("0"));
+        assert_eq!(
+            settings.get("max_bytes_before_external_group_by"),
+            Some("0")
+        );
         // Issue #623: the label side nests the series read, and the join
         // is the plain hash join.
-        assert_eq!(s.get("distributed_product_mode"), Some("local"));
-        assert_eq!(s.get("join_algorithm"), Some("hash"));
+        assert_eq!(settings.get("distributed_product_mode"), Some("local"));
+        assert_eq!(settings.get("join_algorithm"), Some("hash"));
         // U42 (issue #778, addendum 6): the sweep names its task.
-        assert_eq!(s.get("log_comment"), Some("background:label-cache-sweep"));
+        assert_eq!(
+            settings.get("log_comment"),
+            Some("background:label-cache-sweep")
+        );
         // Issue #880: every cache statement reads every shard and refuses
         // a replica 30 s or more behind, whatever the server is set to.
-        assert_eq!(s.get("skip_unavailable_shards"), Some("0"));
+        assert_eq!(settings.get("skip_unavailable_shards"), Some("0"));
         assert_eq!(
-            s.get("max_replica_delay_for_distributed_queries"),
+            settings.get("max_replica_delay_for_distributed_queries"),
             Some("30")
         );
         assert_eq!(
-            s.get("fallback_to_stale_replicas_for_distributed_queries"),
+            settings.get("fallback_to_stale_replicas_for_distributed_queries"),
             Some("0")
         );
-        assert_eq!(s.get("prefer_localhost_replica"), Some("1"));
+        assert_eq!(settings.get("prefer_localhost_replica"), Some("1"));
     }
 
     #[test]
     fn metrics_read_settings_sets_the_raised_query_text_cap() {
-        let s = metrics_read_settings(TEST_READ_MEM, false, 5);
+        let settings = metrics_read_settings(TEST_READ_MEM, false, Some(5));
         assert_eq!(
-            s.get("max_query_size"),
+            settings.get("max_query_size"),
             Some(crate::querytext::MAX_QUERY_TEXT_BYTES.to_string().as_str())
         );
     }
@@ -10554,7 +10601,7 @@ mod tests {
     /// Acceptance criterion 3: the metrics path's own default-scale
     /// envelope (50,000 fingerprints) fits under the raised cap while exceeding ClickHouse's
     /// 262,144-byte default — proving the newly-sent setting is
-    /// load-bearing here too (`fetch_rows` previously sent NO settings at
+    /// load-bearing here too (the fetch previously sent NO settings at
     /// all).
     #[test]
     fn metrics_default_envelope_fits_the_query_text_cap_and_exceeds_the_ch_default() {
@@ -10597,7 +10644,10 @@ mod tests {
 
     #[test]
     fn series_read_settings_carries_the_read_settings_and_omits_local_product_mode_unclustered() {
-        let unclustered = format!("{:?}", series_read_settings(TEST_READ_MEM, false, false, 5));
+        let unclustered = format!(
+            "{:?}",
+            series_read_settings(TEST_READ_MEM, false, false, Some(5))
+        );
         assert!(
             unclustered.contains("max_query_size"),
             "missing max_query_size in {unclustered}"
@@ -10610,7 +10660,10 @@ mod tests {
 
     #[test]
     fn series_read_settings_adds_the_local_product_mode_when_clustered() {
-        let clustered = format!("{:?}", series_read_settings(TEST_READ_MEM, true, false, 5));
+        let clustered = format!(
+            "{:?}",
+            series_read_settings(TEST_READ_MEM, true, false, Some(5))
+        );
         assert!(clustered.contains("max_query_size"));
         assert!(clustered.contains("distributed_product_mode"));
         assert!(clustered.contains("local"));
@@ -10622,7 +10675,7 @@ mod tests {
     fn the_exemplar_statements_carry_their_settings() {
         use ExemplarStatement::{Count, Rows, Series, Thinned};
         let get = |st, distributed, key: &str| {
-            exemplar_settings(st, TEST_READ_MEM, distributed, false, 5)
+            exemplar_settings(st, TEST_READ_MEM, distributed, false, Some(5))
                 .get(key)
                 .map(str::to_string)
         };
@@ -10689,7 +10742,7 @@ mod tests {
     /// the lag guard.** `metrics_read_settings`, `series_read_settings` and
     /// each `exemplar_settings`, clustered or not, set the configured delay,
     /// stale replicas as the last resort, and the local copy preferred.
-    /// Which statements keep the guard when sent is the dispatcher's choice
+    /// Which statements keep the guard when sent is `ReadSettings::of`'s
     /// (U8). The label cache's own guard is in
     /// `label_cache_sweep_carries_the_memory_ceiling` (issue #880).
     #[test]
@@ -10699,27 +10752,27 @@ mod tests {
             let mut builders: Vec<(String, QuerySettings)> = vec![
                 (
                     "metrics_read_settings".to_string(),
-                    metrics_read_settings(TEST_READ_MEM, false, 7),
+                    metrics_read_settings(TEST_READ_MEM, false, Some(7)),
                 ),
                 (
                     "series_read_settings".to_string(),
-                    series_read_settings(TEST_READ_MEM, distributed, false, 7),
+                    series_read_settings(TEST_READ_MEM, distributed, false, Some(7)),
                 ),
             ];
             for st in [Count, Rows, Thinned, Series] {
                 builders.push((
                     format!("exemplar_settings({st:?})"),
-                    exemplar_settings(st, TEST_READ_MEM, distributed, false, 7),
+                    exemplar_settings(st, TEST_READ_MEM, distributed, false, Some(7)),
                 ));
             }
-            for (builder, s) in &builders {
+            for (builder, settings) in &builders {
                 for (name, want) in [
                     ("max_replica_delay_for_distributed_queries", "7"),
                     ("fallback_to_stale_replicas_for_distributed_queries", "1"),
                     ("prefer_localhost_replica", "1"),
                 ] {
                     assert_eq!(
-                        s.get(name),
+                        settings.get(name),
                         Some(want),
                         "{builder}, distributed {distributed}: {name}"
                     );
@@ -10740,23 +10793,23 @@ mod tests {
                 let mut builders: Vec<(String, QuerySettings)> = vec![
                     (
                         "metrics_read_settings".to_string(),
-                        metrics_read_settings(TEST_READ_MEM, skip, 5),
+                        metrics_read_settings(TEST_READ_MEM, skip, Some(5)),
                     ),
                     (
                         "series_read_settings".to_string(),
-                        series_read_settings(TEST_READ_MEM, distributed, skip, 5),
+                        series_read_settings(TEST_READ_MEM, distributed, skip, Some(5)),
                     ),
                 ];
                 for st in [Count, Rows, Thinned, Series] {
                     builders.push((
                         format!("exemplar_settings({st:?})"),
-                        exemplar_settings(st, TEST_READ_MEM, distributed, skip, 5),
+                        exemplar_settings(st, TEST_READ_MEM, distributed, skip, Some(5)),
                     ));
                 }
-                for (builder, s) in &builders {
+                for (builder, settings) in &builders {
                     for name in pulsus_clickhouse::ANSWER_PIN_NAMES {
                         assert_eq!(
-                            s.get(name),
+                            settings.get(name),
                             pins.get(name),
                             "{builder}, distributed {distributed}, skip {skip}: {name}"
                         );
@@ -10776,22 +10829,22 @@ mod tests {
             let mut builders: Vec<(String, QuerySettings)> = vec![
                 (
                     "metrics_read_settings".to_string(),
-                    metrics_read_settings(TEST_READ_MEM, false, 5),
+                    metrics_read_settings(TEST_READ_MEM, false, Some(5)),
                 ),
                 (
                     "series_read_settings".to_string(),
-                    series_read_settings(TEST_READ_MEM, distributed, false, 5),
+                    series_read_settings(TEST_READ_MEM, distributed, false, Some(5)),
                 ),
             ];
             for st in [Count, Rows, Thinned, Series] {
                 builders.push((
                     format!("exemplar_settings({st:?})"),
-                    exemplar_settings(st, TEST_READ_MEM, distributed, false, 5),
+                    exemplar_settings(st, TEST_READ_MEM, distributed, false, Some(5)),
                 ));
             }
-            for (builder, s) in &builders {
+            for (builder, settings) in &builders {
                 assert_eq!(
-                    s.get("optimize_empty_string_comparisons"),
+                    settings.get("optimize_empty_string_comparisons"),
                     Some("0"),
                     "{builder}, distributed {distributed}"
                 );
@@ -10835,11 +10888,11 @@ mod tests {
     /// limit, today's chunks or today's two past it.**
     #[test]
     fn a_read_is_one_statement_until_the_text_limit() {
-        let t = no_tenant();
+        let tenant = no_tenant();
         let fps: Vec<Fingerprint> = (1..=1_200).map(Fingerprint::from_raw).collect();
         let lits = sql_literals(&fps);
         let one = sample::paired_fetch(
-            &t,
+            &tenant,
             "metric_samples",
             "metric_hist_samples",
             sample::PairedSeries::List(&lits),
@@ -10852,7 +10905,7 @@ mod tests {
             listed_statements(
                 &crate::metrics::compiled::tests::compiled_for(
                     &crate::metrics::compiled::tests::TEST_GRID,
-                    &t,
+                    &tenant,
                 ),
                 "metric_samples",
                 "metric_hist_samples",
@@ -10868,12 +10921,12 @@ mod tests {
         assert_eq!(listed(len + 1), vec![one.clone()], "listed: over, one");
         let chunks: Vec<String> = sample::chunk_fingerprints(&lits, sample::CHUNK_THRESHOLD)
             .into_iter()
-            .map(|c| {
+            .map(|chunk| {
                 sample::paired_fetch(
-                    &t,
+                    &tenant,
                     "metric_samples",
                     "metric_hist_samples",
-                    sample::PairedSeries::List(c),
+                    sample::PairedSeries::List(chunk),
                     0,
                     100,
                 )
@@ -10883,7 +10936,7 @@ mod tests {
         assert_eq!(listed(len), chunks, "listed: under, today's chunks paired");
         let ten = &lits[..10];
         let one = sample::paired_fetch(
-            &t,
+            &tenant,
             "metric_samples",
             "metric_hist_samples",
             sample::PairedSeries::List(ten),
@@ -10896,7 +10949,7 @@ mod tests {
             match multi_statements(
                 &crate::metrics::compiled::tests::compiled_for(
                     &crate::metrics::compiled::tests::TEST_GRID,
-                    &t,
+                    &tenant,
                 ),
                 "metric_samples",
                 "metric_hist_samples",
@@ -10915,8 +10968,8 @@ mod tests {
         assert_eq!(
             multi(len),
             vec![
-                sample::sample_fetch_multi(&t, "metric_samples", ten, 0, 100).expect("sql"),
-                sample::hist_sample_fetch_multi(&t, "metric_hist_samples", ten, 0, 100)
+                sample::sample_fetch_multi(&tenant, "metric_samples", ten, 0, 100).expect("sql"),
+                sample::hist_sample_fetch_multi(&tenant, "metric_hist_samples", ten, 0, 100)
                     .expect("sql"),
             ],
             "multi: under, today's two"
@@ -11045,12 +11098,12 @@ mod tests {
         let to_vector = |series: &[FetchedSeries]| -> Vec<InstantSample> {
             series
                 .iter()
-                .map(|s| InstantSample {
-                    labels: s.labels.clone(),
+                .map(|sample| InstantSample {
+                    labels: sample.labels.clone(),
                     metric_name: None,
                     drop_name: false,
                     t_ms: 0,
-                    v: s.samples[0].v,
+                    v: sample.samples[0].v,
                     h: None,
                 })
                 .collect()
@@ -11117,11 +11170,11 @@ mod tests {
             let name = sel.metric_name.clone().unwrap();
             let mut series = Vec::new();
             if name == "foo" {
-                for g in 0..GROUPS {
+                for group in 0..GROUPS {
                     series.push(FetchedSeries {
-                        fingerprint: Fingerprint::from_raw(u128::from(g as u64)),
+                        fingerprint: Fingerprint::from_raw(u128::from(group as u64)),
                         metric_name: Some("foo".to_string()),
-                        labels: Labels::new([("g".to_string(), format!("g{g}"))]),
+                        labels: Labels::new([("g".to_string(), format!("g{group}"))]),
                         samples: samples(1.0),
                         start_ts: None,
                         raw_overlay: None,
@@ -11129,14 +11182,14 @@ mod tests {
                 }
             } else {
                 let mut fp = 100_000u64;
-                for g in 0..GROUPS {
-                    for m in 0..MANY {
+                for group in 0..GROUPS {
+                    for member in 0..MANY {
                         series.push(FetchedSeries {
                             fingerprint: Fingerprint::from_raw(u128::from(fp)),
                             metric_name: Some("bar".to_string()),
                             labels: Labels::new([
-                                ("g".to_string(), format!("g{g}")),
-                                ("inst".to_string(), format!("i{m}")),
+                                ("g".to_string(), format!("g{group}")),
+                                ("inst".to_string(), format!("i{member}")),
                                 ("region".to_string(), "us-east-1".to_string()),
                             ]),
                             samples: samples(2.0),
@@ -11223,9 +11276,9 @@ mod tests {
         let held = gate.acquire().await;
 
         let (plan, data) = heavy_eval_fixture();
-        let g = Arc::clone(&gate);
+        let eval_gate = Arc::clone(&gate);
         let handle = tokio::spawn(async move {
-            evaluate_offloaded(&g, plan, data, pulsus_promql::evaluate_cancellable)
+            evaluate_offloaded(&eval_gate, plan, data, pulsus_promql::evaluate_cancellable)
                 .await
                 .unwrap()
         });
@@ -11262,19 +11315,19 @@ mod tests {
     /// comment 5026188137): proves the permit is held for the WHOLE
     /// DURATION of the blocking eval *inside* `evaluate_offloaded`, not
     /// merely queued-before / released-after. This is AC2's counting-gate
-    /// shape driven THROUGH `evaluate_offloaded`: `N + K` concurrent calls
+    /// shape driven THROUGH `evaluate_offloaded`: `PERMITS + QUEUED` concurrent calls
     /// share an `EvalGate::new(N)`, and each injected eval closure counts
     /// the evals concurrently in flight *inside the offloaded blocking
     /// task* via a `fetch_max` (read only after every task joins — no race,
     /// no wall-time assert). If the permit were dropped before the spawn,
-    /// all `N + K` eval closures would run at once and `max_seen` would
-    /// exceed `N`. The closure ends by running the real
+    /// all `PERMITS + QUEUED` eval closures would run at once and `max_seen` would
+    /// exceed `PERMITS`. The closure ends by running the real
     /// `pulsus_promql::evaluate`, so the integration still exercises actual
     /// eval work.
     ///
     /// The round-1 version of this test had two defects, both fixed here:
     /// 1. **Vacuous-pass window:** `entered.acquire_many(N)` only proves the
-    ///    first `N` closures entered — nothing forced the `K` excess
+    ///    first `PERMITS` closures entered — nothing forced the `QUEUED` excess
     ///    `evaluate_offloaded` calls to have been *polled* before the
     ///    assertions ran, so under the exact regression this test exists to
     ///    catch (permit dropped before `spawn_blocking`), the excess
@@ -11295,8 +11348,8 @@ mod tests {
     ///
     /// `contended_total == K` is a load-bearing identity precondition: it
     /// only holds because no permit is released (`release`/`admitted`)
-    /// before the second rendezvous completes — every one of the first `N`
-    /// holders is still parked, so exactly `N` fast-path successes and `K`
+    /// before the second rendezvous completes — every one of the first `PERMITS`
+    /// holders is still parked, so exactly `PERMITS` fast-path successes and `QUEUED`
     /// slow-path acquisitions have occurred by that point.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn offloaded_evaluate_holds_its_permit_for_the_whole_eval_bounding_concurrency() {
@@ -11305,10 +11358,10 @@ mod tests {
         use std::time::Duration;
         use tokio::sync::Semaphore as TokioSemaphore;
 
-        const N: usize = 2;
-        const K: usize = 3;
+        const PERMITS: usize = 2;
+        const QUEUED: usize = 3;
 
-        let gate = Arc::new(crate::eval_gate::EvalGate::new(N));
+        let gate = Arc::new(crate::eval_gate::EvalGate::new(PERMITS));
         let release = Arc::new(AtomicBool::new(false));
         // Counts eval closures that have started running (i.e. hold a permit).
         let entered = Arc::new(TokioSemaphore::new(0));
@@ -11316,7 +11369,7 @@ mod tests {
         let max_seen = Arc::new(AtomicUsize::new(0));
 
         let mut handles = Vec::new();
-        for _ in 0..(N + K) {
+        for _ in 0..(PERMITS + QUEUED) {
             let gate = Arc::clone(&gate);
             let release = Arc::clone(&release);
             let entered = Arc::clone(&entered);
@@ -11345,14 +11398,14 @@ mod tests {
 
         // Wait until exactly N eval closures are running (parked on the
         // release flag); the K extra provably queue at the gate.
-        let admitted = entered.acquire_many(N as u32).await.unwrap();
+        let admitted = entered.acquire_many(PERMITS as u32).await.unwrap();
         assert_eq!(
             entered.available_permits(),
             0,
             "only N eval closures may run inside evaluate_offloaded while the gate is full"
         );
         assert!(
-            max_seen.load(Ordering::SeqCst) <= N,
+            max_seen.load(Ordering::SeqCst) <= PERMITS,
             "evaluate_offloaded must never run more than N eval closures concurrently"
         );
         assert_eq!(
@@ -11370,7 +11423,7 @@ mod tests {
                 0,
                 "over-admission: more than N eval closures entered while the gate is full"
             );
-            if gate.snapshot().waiting == K as u64 {
+            if gate.snapshot().waiting == QUEUED as u64 {
                 break;
             }
             tokio::task::yield_now().await;
@@ -11382,15 +11435,15 @@ mod tests {
         );
         assert_eq!(
             gate.snapshot().contended_total,
-            K as u64,
+            QUEUED as u64,
             "exactly the K excess acquisitions take the contended slow path"
         );
 
         // Release everyone and let all N+K run to completion.
         drop(admitted);
         release.store(true, Ordering::SeqCst);
-        for h in handles {
-            let out = h.await.unwrap();
+        for handle in handles {
+            let out = handle.await.unwrap();
             assert!(
                 matches!(out.0, pulsus_promql::QueryValue::Matrix(ref m) if !m.is_empty()),
                 "each offloaded eval must produce the heavy fixture's non-empty matrix"
@@ -11399,12 +11452,12 @@ mod tests {
 
         assert_eq!(
             max_seen.load(Ordering::SeqCst),
-            N,
+            PERMITS,
             "the bound is tight: exactly N evals ran concurrently inside evaluate_offloaded"
         );
         assert_eq!(
             gate.snapshot().available,
-            N,
+            PERMITS,
             "every eval permit is returned after evaluate_offloaded completes"
         );
     }
@@ -11443,15 +11496,15 @@ mod tests {
         let finished_uncancelled = Arc::new(AtomicBool::new(false));
 
         let (plan, data) = heavy_eval_fixture();
-        let g = Arc::clone(&gate);
-        let s = Arc::clone(&started);
+        let eval_gate = Arc::clone(&gate);
+        let eval_started = Arc::clone(&started);
         let oc = Arc::clone(&observed_cancel);
         let fu = Arc::clone(&finished_uncancelled);
         let awaiter = tokio::spawn(async move {
-            evaluate_offloaded(&g, plan, data, move |plan, data, cancel| {
+            evaluate_offloaded(&eval_gate, plan, data, move |plan, data, cancel| {
                 // Signals the closure is running on the blocking pool
                 // (holds the eval-gate permit) before the abort below.
-                s.add_permits(1);
+                eval_started.add_permits(1);
                 for _ in 0..CAP_ITERS {
                     if cancel.is_cancelled() {
                         oc.store(true, Ordering::SeqCst);
@@ -11550,27 +11603,27 @@ mod tests {
     /// labels from its own ID's entry, float and histogram alike.
     #[test]
     fn a_multi_fetch_gives_each_id_its_own_name_and_labels() {
-        let (a, b) = (Fingerprint::from_raw(7), Fingerprint::from_raw(9));
+        let (first_id, second_id) = (Fingerprint::from_raw(7), Fingerprint::from_raw(9));
         let rows = vec![
-            multi_float_row(a, 0, 1.0),
-            multi_float_row(a, 1_000, 2.0),
-            multi_float_row(b, 0, 9.0),
+            multi_float_row(first_id, 0, 1.0),
+            multi_float_row(first_id, 1_000, 2.0),
+            multi_float_row(second_id, 0, 9.0),
         ];
         let mut labels_by = HashMap::new();
-        labels_by.insert(a, ("aaa".to_string(), ls(&[("job", "a")])));
-        labels_by.insert(b, ("bbb".to_string(), ls(&[("job", "b")])));
+        labels_by.insert(first_id, ("aaa".to_string(), ls(&[("job", "a")])));
+        labels_by.insert(second_id, ("bbb".to_string(), ls(&[("job", "b")])));
         let series = group_multi_rows(rows.clone(), &labels_by);
         assert_eq!(series.len(), 2, "{series:?}");
-        assert_eq!(series[0].fingerprint, a);
+        assert_eq!(series[0].fingerprint, first_id);
         assert_eq!(series[0].metric_name.as_deref(), Some("aaa"));
         assert_eq!(series[0].labels, to_promql_labels(&ls(&[("job", "a")])));
         assert_eq!(series[0].samples.len(), 2);
-        assert_eq!(series[1].fingerprint, b);
+        assert_eq!(series[1].fingerprint, second_id);
         assert_eq!(series[1].metric_name.as_deref(), Some("bbb"));
         assert_eq!(series[1].labels, to_promql_labels(&ls(&[("job", "b")])));
         assert_eq!(series[1].samples.len(), 1);
 
-        let hist = vec![multi_hist_row(b, 5)];
+        let hist = vec![multi_hist_row(second_id, 5)];
         let merged = group_merged_multi_rows(rows, hist, &labels_by).unwrap();
         assert_eq!(merged.len(), 2, "{merged:?}");
         assert_eq!(merged[0].metric_name.as_deref(), Some("aaa"));
@@ -11594,12 +11647,12 @@ mod tests {
             float_row(Fingerprint::from_raw(1), 0, 1.0),
             float_row(Fingerprint::from_raw(3), 0, 3.0),
         ];
-        let h = vec![hist_row(Fingerprint::from_raw(2), 0, &hist)];
+        let hists = vec![hist_row(Fingerprint::from_raw(2), 0, &hist)];
         let mut labels = HashMap::new();
         labels.insert(Fingerprint::from_raw(1), ls(&[("job", "a")]));
         let plain = group_rows(float.clone(), &labels, "m");
         assert_eq!(plain.len(), 1, "{plain:?}");
-        let merged = group_merged_rows(float, h, &labels, "m").unwrap();
+        let merged = group_merged_rows(float, hists, &labels, "m").unwrap();
         assert_eq!(merged.len(), 1, "{merged:?}");
         assert_eq!(merged[0].fingerprint, Fingerprint::from_raw(1));
     }
@@ -11608,14 +11661,14 @@ mod tests {
     /// follow-on rows, which must not attach to the preceding series.
     #[test]
     fn group_multi_rows_skips_a_wholly_unknown_id_and_all_its_rows() {
-        let (a, unknown) = (Fingerprint::from_raw(7), Fingerprint::from_raw(9));
+        let (known, unknown) = (Fingerprint::from_raw(7), Fingerprint::from_raw(9));
         let rows = vec![
-            multi_float_row(a, 0, 1.0),
+            multi_float_row(known, 0, 1.0),
             multi_float_row(unknown, 0, 2.0),
             multi_float_row(unknown, 1_000, 3.0),
         ];
         let mut labels_by = HashMap::new();
-        labels_by.insert(a, ("aaa".to_string(), ls(&[("job", "a")])));
+        labels_by.insert(known, ("aaa".to_string(), ls(&[("job", "a")])));
         let series = group_multi_rows(rows, &labels_by);
         assert_eq!(series.len(), 1, "unknown ID never surfaces: {series:?}");
         assert_eq!(series[0].metric_name.as_deref(), Some("aaa"));
@@ -11671,14 +11724,16 @@ mod tests {
             h: None,
         }];
         match vector_to_query_result(vector) {
-            QueryResult::Vector(v) => {
-                assert_eq!(v.len(), 1);
+            QueryResult::Vector(vector) => {
+                assert_eq!(vector.len(), 1);
                 assert!(
-                    v[0].labels
+                    vector[0]
+                        .labels
                         .contains(&("__name__".to_string(), "up".to_string()))
                 );
                 assert!(
-                    v[0].labels
+                    vector[0]
+                        .labels
                         .contains(&("job".to_string(), "api".to_string()))
                 );
             }
@@ -11753,10 +11808,11 @@ mod tests {
             points: vec![Point::float(0, 1.0), Point::float(1000, 2.0)],
         }];
         match value_to_query_result(QueryValue::Matrix(matrix)) {
-            QueryResult::Matrix(m) => {
-                assert_eq!(m.len(), 1);
+            QueryResult::Matrix(matrix) => {
+                assert_eq!(matrix.len(), 1);
                 assert!(
-                    m[0].labels
+                    matrix[0]
+                        .labels
                         .contains(&("__name__".to_string(), "up".to_string()))
                 );
             }
@@ -11810,11 +11866,11 @@ mod tests {
         }
     }
 
-    fn float_row(fp: Fingerprint, t: i64, v: f64) -> SampleRow {
+    fn float_row(fp: Fingerprint, at_ms: i64, value: f64) -> SampleRow {
         SampleRow {
             fingerprint: fp,
-            unix_milli: t,
-            value: v,
+            unix_milli: at_ms,
+            value,
         }
     }
 
@@ -11823,53 +11879,53 @@ mod tests {
         HashMap::from([(Fingerprint::from_raw(fp), ls(&[("job", "a")]))])
     }
 
-    fn multi_float_row(fp: Fingerprint, t: i64, v: f64) -> MultiSampleRow {
+    fn multi_float_row(fp: Fingerprint, at_ms: i64, value: f64) -> MultiSampleRow {
         MultiSampleRow {
             fingerprint: fp,
-            unix_milli: t,
-            value: v,
+            unix_milli: at_ms,
+            value,
         }
     }
 
-    fn multi_hist_row(fp: Fingerprint, t: i64) -> MultiHistSampleRow {
-        let r = hist_row(fp, t, &single_histogram());
+    fn multi_hist_row(fp: Fingerprint, at_ms: i64) -> MultiHistSampleRow {
+        let row = hist_row(fp, at_ms, &single_histogram());
         MultiHistSampleRow {
             fingerprint: fp,
-            unix_milli: t,
-            schema: r.schema,
-            zero_threshold: r.zero_threshold,
-            zero_count: r.zero_count,
-            count: r.count,
-            sum: r.sum,
-            pos_span_offsets: r.pos_span_offsets,
-            pos_span_lengths: r.pos_span_lengths,
-            pos_bucket_deltas: r.pos_bucket_deltas,
-            neg_span_offsets: r.neg_span_offsets,
-            neg_span_lengths: r.neg_span_lengths,
-            neg_bucket_deltas: r.neg_bucket_deltas,
-            custom_values: r.custom_values,
-            counter_reset_hint: r.counter_reset_hint,
+            unix_milli: at_ms,
+            schema: row.schema,
+            zero_threshold: row.zero_threshold,
+            zero_count: row.zero_count,
+            count: row.count,
+            sum: row.sum,
+            pos_span_offsets: row.pos_span_offsets,
+            pos_span_lengths: row.pos_span_lengths,
+            pos_bucket_deltas: row.pos_bucket_deltas,
+            neg_span_offsets: row.neg_span_offsets,
+            neg_span_lengths: row.neg_span_lengths,
+            neg_bucket_deltas: row.neg_bucket_deltas,
+            custom_values: row.custom_values,
+            counter_reset_hint: row.counter_reset_hint,
         }
     }
 
-    fn hist_row(fp: Fingerprint, t: i64, h: &NativeHistogram) -> HistSampleRow {
-        let c = h.to_columns().expect("to_columns");
+    fn hist_row(fp: Fingerprint, at_ms: i64, hist: &NativeHistogram) -> HistSampleRow {
+        let columns = hist.to_columns().expect("to_columns");
         HistSampleRow {
             fingerprint: fp,
-            unix_milli: t,
-            schema: c.schema,
-            zero_threshold: c.zero_threshold,
-            zero_count: c.zero_count,
-            count: c.count,
-            sum: c.sum,
-            pos_span_offsets: c.pos_span_offsets,
-            pos_span_lengths: c.pos_span_lengths,
-            pos_bucket_deltas: c.pos_bucket_deltas,
-            neg_span_offsets: c.neg_span_offsets,
-            neg_span_lengths: c.neg_span_lengths,
-            neg_bucket_deltas: c.neg_bucket_deltas,
-            custom_values: c.custom_values,
-            counter_reset_hint: c.counter_reset_hint,
+            unix_milli: at_ms,
+            schema: columns.schema,
+            zero_threshold: columns.zero_threshold,
+            zero_count: columns.zero_count,
+            count: columns.count,
+            sum: columns.sum,
+            pos_span_offsets: columns.pos_span_offsets,
+            pos_span_lengths: columns.pos_span_lengths,
+            pos_bucket_deltas: columns.pos_bucket_deltas,
+            neg_span_offsets: columns.neg_span_offsets,
+            neg_span_lengths: columns.neg_span_lengths,
+            neg_bucket_deltas: columns.neg_bucket_deltas,
+            custom_values: columns.custom_values,
+            counter_reset_hint: columns.counter_reset_hint,
         }
     }
 
@@ -11877,12 +11933,12 @@ mod tests {
 
     #[test]
     fn decode_hist_round_trips_a_hist_row_bit_for_bit() {
-        for h in [single_histogram(), custom_buckets_histogram()] {
-            let row = hist_row(Fingerprint::from_raw(1), 0, &h);
+        for hist in [single_histogram(), custom_buckets_histogram()] {
+            let row = hist_row(Fingerprint::from_raw(1), 0, &hist);
             let back = decode_hist(&row.to_columns()).expect("decode");
             assert!(
-                back.bits_eq(&h.to_float()),
-                "round-trip mismatch: {back:?} != {h:?}"
+                back.bits_eq(&hist.to_float()),
+                "round-trip mismatch: {back:?} != {hist:?}"
             );
         }
     }
@@ -11895,8 +11951,8 @@ mod tests {
             float_row(Fingerprint::from_raw(1), 0, 1.0),
             float_row(Fingerprint::from_raw(1), 20, 2.0),
         ];
-        let h = [hist_row(Fingerprint::from_raw(1), 10, &hist)];
-        let merged = merge_series(&float, &h).unwrap();
+        let hists = [hist_row(Fingerprint::from_raw(1), 10, &hist)];
+        let merged = merge_series(&float, &hists).unwrap();
         assert_eq!(merged.len(), 3);
         assert_eq!((merged[0].t_ms, merged[0].h.is_none()), (0, true));
         assert_eq!(merged[0].v, 1.0);
@@ -11911,8 +11967,8 @@ mod tests {
         // float dropped, and BOTH cursors advance (one value per timestamp).
         let hist = single_histogram();
         let float = [float_row(Fingerprint::from_raw(1), 10, 99.0)];
-        let h = [hist_row(Fingerprint::from_raw(1), 10, &hist)];
-        let merged = merge_series(&float, &h).unwrap();
+        let hists = [hist_row(Fingerprint::from_raw(1), 10, &hist)];
+        let merged = merge_series(&float, &hists).unwrap();
         assert_eq!(merged.len(), 1, "the float at the collision is dropped");
         assert_eq!(merged[0].t_ms, 10);
         assert!(merged[0].h.as_deref().unwrap().bits_eq(&hist.to_float()));
@@ -12031,10 +12087,10 @@ mod tests {
     #[test]
     fn two_differing_histograms_at_one_millisecond_are_two_samples() {
         let fp = Fingerprint::from_raw(1);
-        let a = single_histogram();
-        let mut b = single_histogram();
-        b.count += 1;
-        let h = [hist_row(fp, 1, &a), hist_row(fp, 1, &b)];
+        let first = single_histogram();
+        let mut second = single_histogram();
+        second.count += 1;
+        let h = [hist_row(fp, 1, &first), hist_row(fp, 1, &second)];
         let merged = merge_series::<SampleRow, _>(&[], &h).unwrap();
         assert_eq!(merged.len(), 2, "different stored columns are two samples");
     }
@@ -12044,11 +12100,11 @@ mod tests {
     #[test]
     fn two_histograms_differing_only_in_a_nan_payload_are_two_samples() {
         let fp = Fingerprint::from_raw(1);
-        let mut a = single_histogram();
-        a.sum = f64::from_bits(0x7ff8_0000_0000_0001);
-        let mut b = single_histogram();
-        b.sum = f64::from_bits(0x7ff8_0000_0000_0002);
-        let h = [hist_row(fp, 1, &a), hist_row(fp, 1, &b)];
+        let mut first = single_histogram();
+        first.sum = f64::from_bits(0x7ff8_0000_0000_0001);
+        let mut second = single_histogram();
+        second.sum = f64::from_bits(0x7ff8_0000_0000_0002);
+        let h = [hist_row(fp, 1, &first), hist_row(fp, 1, &second)];
         let merged = merge_series::<SampleRow, _>(&[], &h).unwrap();
         assert_eq!(merged.len(), 2);
     }
@@ -12061,11 +12117,11 @@ mod tests {
             float_row(Fingerprint::from_raw(1), 0, 1.0),
             float_row(Fingerprint::from_raw(1), 10, 2.0),
         ];
-        let h = vec![hist_row(Fingerprint::from_raw(2), 0, &hist)];
+        let hists = vec![hist_row(Fingerprint::from_raw(2), 0, &hist)];
         let mut labels = HashMap::new();
         labels.insert(Fingerprint::from_raw(1), ls(&[("job", "a")]));
         labels.insert(Fingerprint::from_raw(2), ls(&[("job", "b")]));
-        let series = group_merged_rows(float, h, &labels, "m").unwrap();
+        let series = group_merged_rows(float, hists, &labels, "m").unwrap();
         assert_eq!(series.len(), 2);
         assert_eq!(series[0].fingerprint, Fingerprint::from_raw(1));
         assert!(series[0].samples.iter().all(|s| s.h.is_none()));
@@ -12106,16 +12162,16 @@ mod tests {
         let barrier = Arc::new(Barrier::new(2));
         let (bf, bh) = (barrier.clone(), barrier.clone());
         let float_fut = fetch_all_concurrently(vec!["f".to_string()], move |_| {
-            let b = bf.clone();
+            let float_barrier = bf.clone();
             async move {
-                b.wait().await;
+                float_barrier.wait().await;
                 Ok(vec![float_row(Fingerprint::from_raw(1), 0, 1.0)])
             }
         });
         let hist_fut = fetch_all_concurrently(vec!["h".to_string()], move |_| {
-            let b = bh.clone();
+            let hist_barrier = bh.clone();
             async move {
-                b.wait().await;
+                hist_barrier.wait().await;
                 Ok(Vec::<HistSampleRow>::new())
             }
         });
@@ -12345,7 +12401,7 @@ mod tests {
     #[test]
     fn only_listed_reads_merge() {
         const CAP: u64 = crate::querytext::MAX_QUERY_TEXT_BYTES;
-        let t = no_tenant();
+        let tenant = no_tenant();
         let fps = |vs: &[u128]| -> Vec<Fingerprint> {
             vs.iter().map(|&v| Fingerprint::from_raw(v)).collect()
         };
@@ -12394,7 +12450,7 @@ mod tests {
         let merge = |plans: &[SelectorFetchPlan], pushed: bool, cap: u64| {
             let mut cq = crate::metrics::compiled::tests::compiled_for(
                 &crate::metrics::compiled::tests::TEST_GRID,
-                &t,
+                &tenant,
             );
             if pushed {
                 cq.nodes.hold(vec![no_statement()]);
@@ -12414,7 +12470,7 @@ mod tests {
         assert_eq!(
             sql.sql(),
             sample::paired_fetch_merged(
-                &t,
+                &tenant,
                 "metric_samples",
                 "metric_hist_samples",
                 &[part(&lits), part(&lits)]
@@ -12529,7 +12585,7 @@ mod tests {
         assert_eq!(
             sql.sql(),
             sample::paired_fetch_merged(
-                &t,
+                &tenant,
                 "metric_samples",
                 "metric_hist_samples",
                 &[part(&lits), part(&fan)]
@@ -12543,7 +12599,7 @@ mod tests {
     /// count where it was; two listed reads collect both.
     #[test]
     fn a_single_listed_read_collects_nothing() {
-        let t = no_tenant();
+        let tenant = no_tenant();
         let listed = || SelectorFetchPlan::Chunks {
             sqls: vec![test_statement::listed()],
             labels_by_fp: [205u128, 101]
@@ -12557,7 +12613,7 @@ mod tests {
             merged_listed_read(
                 &crate::metrics::compiled::tests::compiled_for(
                     &crate::metrics::compiled::tests::TEST_GRID,
-                    &t,
+                    &tenant,
                 ),
                 "metric_samples",
                 "metric_hist_samples",
@@ -12662,11 +12718,11 @@ mod timestamp_run_cost {
     const N2: usize = 20_000;
     const N4: usize = 40_000;
 
-    /// Samples examined while emitting one run of `n` at one millisecond,
+    /// Samples examined while emitting one run of `run_len` at one millisecond,
     /// `distinct` of them carrying different values — read from the
     /// production counter, not from a stand-in.
-    fn examined_for(n: usize, distinct: usize) -> (u64, usize) {
-        let floats: Vec<SampleRow> = (0..n)
+    fn examined_for(run_len: usize, distinct: usize) -> (u64, usize) {
+        let floats: Vec<SampleRow> = (0..run_len)
             .map(|i| SampleRow {
                 fingerprint: Fingerprint::from_raw(1),
                 unix_milli: 1,
@@ -12682,19 +12738,19 @@ mod timestamp_run_cost {
         (RUN_SAMPLES_EXAMINED.with(Cell::get), out.len())
     }
 
-    /// The worst case: a run of `n` samples in which every one carries a
+    /// The worst case: a run of `run_len` samples in which every one carries a
     /// different value, so the run the scan would walk grows with the
     /// input.
     ///
     /// It is a named function taking one argument rather than an entry in
     /// a list of distinctness values, because a list is what a later edit
-    /// shortens. `distinct` is fixed to `n` in this one place.
-    fn examined_all_distinct(n: usize) -> u64 {
-        let (examined, emitted) = examined_for(n, n);
+    /// shortens. `distinct` is fixed to `run_len` in this one place.
+    fn examined_all_distinct(run_len: usize) -> u64 {
+        let (examined, emitted) = examined_for(run_len, run_len);
         assert_eq!(
-            emitted, n,
+            emitted, run_len,
             "this function measures the worst case, in which the emitted \
-             run grows with the input; a run of {n} that emitted {emitted} \
+             run grows with the input; a run of {run_len} that emitted {emitted} \
              is a weaker fixture and cannot fail on a quadratic build"
         );
         examined
@@ -12736,17 +12792,17 @@ mod timestamp_run_cost {
     /// times.
     #[test]
     fn a_long_timestamp_run_costs_no_more_than_linear() {
-        let a = examined_all_distinct(N1);
-        let b = examined_all_distinct(N2);
+        let at_n1 = examined_all_distinct(N1);
+        let at_n2 = examined_all_distinct(N2);
         assert!(
-            b <= a * 3,
-            "all distinct: {a} samples examined for {N1} and {b} for {N2} — \
+            at_n2 <= at_n1 * 3,
+            "all distinct: {at_n1} samples examined for {N1} and {at_n2} for {N2} — \
              doubling the run more than tripled the work"
         );
-        let c = examined_all_distinct(N4);
+        let at_n4 = examined_all_distinct(N4);
         assert!(
-            c <= a * 6,
-            "all distinct: {a} samples examined for {N1} and {c} for {N4}"
+            at_n4 <= at_n1 * 6,
+            "all distinct: {at_n1} samples examined for {N1} and {at_n4} for {N4}"
         );
 
         // The low-distinctness runs are kept because they pin the rule's
@@ -12754,11 +12810,11 @@ mod timestamp_run_cost {
         // the gate: none of them can fail on a quadratic build, because
         // the run they emit never grows.
         for distinct in [1usize, 2, 1_000] {
-            let (a, _) = examined_for(N1, distinct);
-            let (b, _) = examined_for(N2, distinct);
+            let (at_n1, _) = examined_for(N1, distinct);
+            let (at_n2, _) = examined_for(N2, distinct);
             assert!(
-                b <= a * 3,
-                "distinct={distinct}: {a} samples examined for {N1} and {b} for {N2}"
+                at_n2 <= at_n1 * 3,
+                "distinct={distinct}: {at_n1} samples examined for {N1} and {at_n2} for {N2}"
             );
         }
     }
@@ -12778,14 +12834,14 @@ mod timestamp_run_cost {
     /// lengths, which is `8 * 9 / 2 + n`.
     #[test]
     fn the_counter_matches_the_closed_form_the_two_branches_give() {
-        let l = RUN_LINEAR_MAX as u64;
-        for n in [N1, N2, N4] {
-            let expected = l * (l + 1) / 2 + n as u64;
+        let linear_max = RUN_LINEAR_MAX as u64;
+        for run_len in [N1, N2, N4] {
+            let expected = linear_max * (linear_max + 1) / 2 + run_len as u64;
             assert_eq!(
-                examined_all_distinct(n),
+                examined_all_distinct(run_len),
                 expected,
-                "a run of {n} all-distinct samples examines L(L+1)/2 + n with \
-                 L = RUN_LINEAR_MAX = {l}; a figure that is not this one means \
+                "a run of {run_len} all-distinct samples examines L(L+1)/2 + n with \
+                 L = RUN_LINEAR_MAX = {linear_max}; a figure that is not this one means \
                  a branch of RunDedup::push_float is not counted, and the ratio \
                  assertions cannot see that"
             );
@@ -12806,20 +12862,20 @@ mod timestamp_run_cost {
     /// the assertion.
     #[test]
     fn the_sizes_can_tell_the_two_shapes_apart() {
-        const fn quadratic(n: u64) -> u64 {
-            n * (n - 1) / 2
+        const fn quadratic(run_len: u64) -> u64 {
+            run_len * (run_len - 1) / 2
         }
-        let a = quadratic(N1 as u64);
-        let b = quadratic(N2 as u64);
-        let c = quadratic(N4 as u64);
+        let at_n1 = quadratic(N1 as u64);
+        let at_n2 = quadratic(N2 as u64);
+        let at_n4 = quadratic(N4 as u64);
         assert!(
-            b > a * 3,
-            "a quadratic build examines {a} at {N1} and {b} at {N2}: the \
+            at_n2 > at_n1 * 3,
+            "a quadratic build examines {at_n1} at {N1} and {at_n2} at {N2}: the \
              doubling bound could not fail at these sizes"
         );
         assert!(
-            c > a * 6,
-            "a quadratic build examines {a} at {N1} and {c} at {N4}: the \
+            at_n4 > at_n1 * 6,
+            "a quadratic build examines {at_n1} at {N1} and {at_n4} at {N4}: the \
              quadrupling bound could not fail at these sizes"
         );
     }
@@ -12841,8 +12897,8 @@ mod timestamp_run_cost {
     #[test]
     #[ignore]
     fn the_wall_clock_figures_for_the_record() {
-        for n in [10_000usize, 20_000] {
-            let floats: Vec<SampleRow> = (0..n)
+        for run_len in [10_000usize, 20_000] {
+            let floats: Vec<SampleRow> = (0..run_len)
                 .map(|i| SampleRow {
                     fingerprint: Fingerprint::from_raw(1),
                     unix_milli: 1,
@@ -12852,12 +12908,12 @@ mod timestamp_run_cost {
             let mut out = Vec::new();
             let mut run = RunDedup::default();
             RUN_SAMPLES_EXAMINED.with(|c| c.set(0));
-            let t = std::time::Instant::now();
+            let started = std::time::Instant::now();
             emit_timestamp_run::<SampleRow, HistSampleRow>(&mut out, 1, &floats, &[], &mut run)
                 .expect("float-only run");
-            let elapsed = t.elapsed();
+            let elapsed = started.elapsed();
             println!(
-                "TIMING n={n} elapsed={elapsed:?} samples_examined={}",
+                "TIMING n={run_len} elapsed={elapsed:?} samples_examined={}",
                 RUN_SAMPLES_EXAMINED.with(Cell::get)
             );
         }
@@ -12886,7 +12942,7 @@ mod routed_series_tests {
         };
         // A UTC midnight, on every level's grid.
         let start = 1_788_825_600_000;
-        let p = pulsus_promql::PlanParams {
+        let params = pulsus_promql::PlanParams {
             start_ms: start,
             end_ms: start + 86_400_000,
             step_ms: 720_000,
@@ -12894,12 +12950,12 @@ mod routed_series_tests {
             experimental_functions: false,
         };
         let mut plan =
-            pulsus_promql::plan(&pulsus_promql::parse("rate(m[1h])").unwrap(), p).unwrap();
+            pulsus_promql::plan(&pulsus_promql::parse("rate(m[1h])").unwrap(), params).unwrap();
         let mut routes = super::super::route::Routes::new(&levels);
         let arm = super::super::route::select(
             &mut routes,
             &mut plan.selectors[0],
-            &p,
+            &params,
             super::super::promql_recent::Kind::Range,
             720_000,
         );
@@ -12962,30 +13018,30 @@ mod instant_routing_tests {
         use crate::metrics::pass_failure_tests::{cache_config, stub_client};
         use crate::metrics::stub_server::{Mode, StubServer};
         // A UTC midnight, on every level's grid.
-        let t = 1_788_825_600_000;
-        let p = MetricQueryParams {
-            start_ms: t,
-            end_ms: t,
+        let at_ms = 1_788_825_600_000;
+        let params = MetricQueryParams {
+            start_ms: at_ms,
+            end_ms: at_ms,
             step_ms: 0,
             peer_view: None,
         };
-        let a = StubServer::start(Mode::Code(60));
+        let server = StubServer::start(Mode::Code(60));
         let slot = super::super::rollup::LevelSlot::new();
         slot.set((*defaults()).clone());
-        let e = MetricsEngine::new(
-            stub_client(&[&a]).await,
+        let engine = MetricsEngine::new(
+            stub_client(&[&server]).await,
             std::sync::Arc::new(super::super::labels::LabelCache::new(
-                stub_client(&[&a]).await,
+                stub_client(&[&server]).await,
                 cache_config(),
             )),
             crate::metrics::read_cache_stub_tests::metrics_config(),
         )
         .with_rollup_levels(std::sync::Arc::new(slot));
         let tenant = Tenant::from_header(None, false).expect("the empty tenant");
-        let got = |q: &str| {
-            let expr = pulsus_promql::parse(q).unwrap();
-            let whole = e.compile_whole(&expr, &p);
-            let front = e.compile_front(&tenant, &expr, &whole, &p, MemoryMode::Off);
+        let got = |query: &str| {
+            let expr = pulsus_promql::parse(query).unwrap();
+            let whole = engine.compile_whole(&expr, &params);
+            let front = engine.compile_front(&tenant, &expr, &whole, &params, MemoryMode::Off);
             front
                 .planned
                 .expect("plans")
@@ -13021,22 +13077,22 @@ mod split_lookup_query_tests {
     /// of its three reads.
     #[test]
     fn split_lookup_query_is_the_labels_of_the_id_statement_with_a_limit() {
-        const T: i64 = 1_765_000_000_000;
-        let w = DataWindow {
-            start_ms: T - 30 * 3_600_000,
-            end_ms: T,
+        const NOW_MS: i64 = 1_765_000_000_000;
+        let window = DataWindow {
+            start_ms: NOW_MS - 30 * 3_600_000,
+            end_ms: NOW_MS,
         };
         let header = http::HeaderValue::from_static("t2");
         let t2 = Tenant::from_header(Some(&header), false).expect("tenant t2");
-        let m = [eq("job", "x")];
+        let matchers = [eq("job", "x")];
         for tenant in [no_tenant(), t2.clone()] {
             let ids = super::super::render::series::historical_series_subquery(
                 &tenant,
                 "metric_series",
                 "metric_labels",
                 "m",
-                w,
-                &m,
+                window,
+                &matchers,
             );
             let labels = super::super::render::series::series_labels_by_fingerprint(
                 &tenant,
@@ -13045,12 +13101,27 @@ mod split_lookup_query_tests {
                 &ids,
             );
             for (cap, limit) in [(256u64, "\nLIMIT 257"), (3, "\nLIMIT 4")] {
-                let got =
-                    split_lookup_query(&tenant, "metric_series", "metric_labels", "m", w, &m, cap);
+                let got = split_lookup_query(
+                    &tenant,
+                    "metric_series",
+                    "metric_labels",
+                    "m",
+                    window,
+                    &matchers,
+                    cap,
+                );
                 assert_eq!(got, format!("{labels}{limit}"), "cap {cap}");
             }
         }
-        let got = split_lookup_query(&t2, "metric_series", "metric_labels", "m", w, &m, 256);
+        let got = split_lookup_query(
+            &t2,
+            "metric_series",
+            "metric_labels",
+            "m",
+            window,
+            &matchers,
+            256,
+        );
         assert_eq!(got.matches("org_id = 't2'").count(), 3, "{got}");
         assert!(!got.contains("org_id = ''"), "{got}");
     }
@@ -13079,31 +13150,31 @@ mod limits_tests {
     async fn t5_8_each_cap_is_read_through_its_accessor() {
         use super::super::pass_failure_tests::{cache_config, stub_client};
         use crate::metrics::stub_server::{Mode, StubServer};
-        let a = StubServer::start(Mode::Code(60));
+        let server = StubServer::start(Mode::Code(60));
         let mut config = crate::metrics::read_cache_stub_tests::metrics_config();
         config.max_samples = 1;
         config.cache_max_series = 2;
         config.max_metric_fanout = 3;
         config.max_cache_scan = 4;
         config.max_info_series = 5;
-        let e = MetricsEngine::new(
-            stub_client(&[&a]).await,
+        let engine = MetricsEngine::new(
+            stub_client(&[&server]).await,
             std::sync::Arc::new(super::super::labels::LabelCache::new(
-                stub_client(&[&a]).await,
+                stub_client(&[&server]).await,
                 cache_config(),
             )),
             config,
         )
         .with_statement_cap(100);
-        let l = e.limits();
+        let limits = engine.limits();
         assert_eq!(
             (
-                l.max_samples(),
-                l.cache_max_series(),
-                l.max_metric_fanout(),
-                l.max_cache_scan(),
-                l.max_info_series(),
-                l.text_cap()
+                limits.max_samples(),
+                limits.cache_max_series(),
+                limits.max_metric_fanout(),
+                limits.max_cache_scan(),
+                limits.max_info_series(),
+                limits.text_cap()
             ),
             (1, 2, 3, 4, 5, 100)
         );
@@ -13112,16 +13183,19 @@ mod limits_tests {
             crate::logql::exec::escape_query_placeholders(&text(99)).len(),
             99
         );
-        assert!(l.fits_text(&text(99)), "99 escaped bytes fit a cap of 100");
-        assert!(!l.fits_text(&text(100)), "100 do not");
-        assert_eq!(l.info_bound(5), None);
+        assert!(
+            limits.fits_text(&text(99)),
+            "99 escaped bytes fit a cap of 100"
+        );
+        assert!(!limits.fits_text(&text(100)), "100 do not");
+        assert_eq!(limits.info_bound(5), None);
         assert!(
             matches!(
-                l.info_bound(6),
+                limits.info_bound(6),
                 Some(TooBroadReason::InfoCardinality { matched: 6, cap: 5 })
             ),
             "{:?}",
-            l.info_bound(6)
+            limits.info_bound(6)
         );
     }
 
@@ -13179,16 +13253,18 @@ mod limits_tests {
                     continue;
                 }
                 let text = joined(lines);
-                let mut n = hits(&text, cap);
+                let mut outside = hits(&text, cap);
                 if cap == "config.cache_max_series" {
-                    n -= hits(&text, "resolver.config.cache_max_series")
+                    outside -= hits(&text, "resolver.config.cache_max_series")
                         + hits(&text, "cache.config.cache_max_series");
                 }
                 if name == "exec.rs" {
-                    n -= hits(&limits, cap);
+                    outside -= hits(&limits, cap);
                 }
-                if n != 0 {
-                    failures.push(format!("{name}: `{cap}` {n} times outside `impl Limits`"));
+                if outside != 0 {
+                    failures.push(format!(
+                        "{name}: `{cap}` {outside} times outside `impl Limits`"
+                    ));
                 }
             }
             if hits(&limits, cap) != 1 {
@@ -13307,24 +13383,24 @@ mod limits_tests {
 
 /// Issue #989 step 5.3: the settings each statement's shape resolves to.
 #[cfg(test)]
-mod read_settings_tests {
+pub(in crate::metrics) mod read_settings_tests {
     use super::super::series::tests::{block, count, metrics_product};
     use super::*;
 
     /// An engine over a config with the plan's values.
-    async fn engine(distributed: bool) -> MetricsEngine {
+    pub(in crate::metrics) async fn engine(distributed: bool) -> MetricsEngine {
         use super::super::pass_failure_tests::{cache_config, stub_client};
         use crate::metrics::stub_server::{Mode, StubServer};
-        let a = StubServer::start(Mode::Code(60));
+        let server = StubServer::start(Mode::Code(60));
         let mut config = crate::metrics::read_cache_stub_tests::metrics_config();
         config.read_max_memory_bytes = 1_000;
         config.skip_unavailable_shards = true;
         config.max_replica_delay_secs = 30;
         config.distributed = distributed;
         MetricsEngine::new(
-            stub_client(&[&a]).await,
+            stub_client(&[&server]).await,
             std::sync::Arc::new(super::super::labels::LabelCache::new(
-                stub_client(&[&a]).await,
+                stub_client(&[&server]).await,
                 cache_config(),
             )),
             config,
@@ -13339,7 +13415,13 @@ mod read_settings_tests {
         let shown = |s: &QuerySettings| format!("{s:?}");
         let mut failures = Vec::new();
         for distributed in [false, true] {
-            let e = engine(distributed).await;
+            let engine = engine(distributed).await;
+            let sent = |shape| {
+                engine.sent_settings(ReadSettings {
+                    shape,
+                    lag_guard: true,
+                })
+            };
             let mut check = |name: String,
                              got: QuerySettings,
                              want: QuerySettings,
@@ -13374,14 +13456,14 @@ mod read_settings_tests {
             };
             check(
                 format!("Samples ({distributed})"),
-                e.read_settings(ReadShape::Samples),
-                metrics_read_settings(1_000, true, 30),
+                sent(ReadShape::Samples),
+                metrics_read_settings(1_000, true, Some(30)),
                 &common(&[("join_algorithm", None), ("distributed_product_mode", None)]),
             );
             check(
                 format!("Series ({distributed})"),
-                e.read_settings(ReadShape::Series),
-                series_read_settings(1_000, distributed, true, 30),
+                sent(ReadShape::Series),
+                series_read_settings(1_000, distributed, true, Some(30)),
                 &[
                     common(&[("join_algorithm", Some("hash"))]).as_slice(),
                     &[("distributed_product_mode", product)],
@@ -13394,8 +13476,8 @@ mod read_settings_tests {
                 let sharding = (distributed && matches!(st, Rows | Series)).then_some("0");
                 check(
                     format!("Exemplar({st:?}) ({distributed})"),
-                    e.read_settings(ReadShape::Exemplar(st)),
-                    exemplar_settings(st, 1_000, distributed, true, 30),
+                    sent(ReadShape::Exemplar(st)),
+                    exemplar_settings(st, 1_000, distributed, true, Some(30)),
                     &common(&[
                         ("join_algorithm", Some("hash")),
                         ("distributed_product_mode", product),
@@ -13405,6 +13487,36 @@ mod read_settings_tests {
                         ("optimize_distributed_group_by_sharding_key", sharding),
                     ]),
                 );
+            }
+            // Step 9c: a text that does not keep the guard is sent the same
+            // but its three.
+            for shape in [
+                ReadShape::Samples,
+                ReadShape::Series,
+                ReadShape::Exemplar(Count),
+                ReadShape::Exemplar(Rows),
+                ReadShape::Exemplar(Thinned),
+                ReadShape::Exemplar(Series),
+            ] {
+                let guarded = sent(shape);
+                let want: Vec<(&str, &str)> = guarded
+                    .entries()
+                    .filter(|(key, _)| {
+                        ![
+                            "max_replica_delay_for_distributed_queries",
+                            "fallback_to_stale_replicas_for_distributed_queries",
+                            "prefer_localhost_replica",
+                        ]
+                        .contains(key)
+                    })
+                    .collect();
+                let got = engine.sent_settings(ReadSettings {
+                    shape,
+                    lag_guard: false,
+                });
+                if got.entries().collect::<Vec<_>>() != want {
+                    failures.push(format!("{shape:?} with no guard: {}", shown(&got)));
+                }
             }
         }
         assert!(failures.is_empty(), "T5-10:\n{}", failures.join("\n"));
@@ -13416,14 +13528,14 @@ mod read_settings_tests {
     fn t5_12_d_a_fan_out_read_nests_or_not() {
         use super::super::render::names::Form;
         use super::super::render::{Forms, paired_multi};
-        let t = Tenant::from_header(None, false).expect("the empty tenant");
+        let tenant = Tenant::from_header(None, false).expect("the empty tenant");
         let lits = [Fingerprint::from_raw(1).sql_literal()];
         // Review r1 finding 3: the series source alone decides the facts.
         let facts = |series| {
-            let s = paired_multi(
+            let stmt = paired_multi(
                 &crate::metrics::compiled::tests::compiled_for(
                     &crate::metrics::compiled::tests::TEST_GRID,
-                    &t,
+                    &tenant,
                 ),
                 "s",
                 "h",
@@ -13431,7 +13543,7 @@ mod read_settings_tests {
                 0,
                 1,
             );
-            (s.shape(), s.form())
+            (stmt.shape(), stmt.form())
         };
         assert_eq!(
             facts(sample::PairedSeries::Ids("IDS")),
@@ -13444,8 +13556,8 @@ mod read_settings_tests {
     }
 
     /// **T5-11**: each settings builder is called only by the one function
-    /// that resolves a shape (and the builders that build on each other);
-    /// the dispatcher computes the sent settings in one function.
+    /// that makes the sent settings (and the builders that build on each
+    /// other), and there is one.
     #[test]
     fn t5_11_settings_are_chosen_by_shape_in_one_place() {
         let files = metrics_product();
@@ -13456,11 +13568,11 @@ mod read_settings_tests {
         let owners = |names: &[&str]| -> Vec<(usize, usize)> {
             (0..exec.len())
                 .filter(|&i| {
-                    let l = exec[i]
+                    let line = exec[i]
                         .trim()
                         .trim_start_matches("pub(super) ")
                         .trim_start_matches("pub(crate) ");
-                    names.iter().any(|n| l.starts_with(&format!("fn {n}(")))
+                    names.iter().any(|n| line.starts_with(&format!("fn {n}(")))
                 })
                 .map(|i| (i, i + block(exec, i).len()))
                 .collect()
@@ -13468,25 +13580,30 @@ mod read_settings_tests {
         for (call, allowed) in [
             (
                 "metrics_read_settings(",
-                &["read_settings", "series_read_settings"][..],
+                &["sent_settings", "series_read_settings"][..],
             ),
             (
                 "series_read_settings(",
-                &["read_settings", "exemplar_settings"][..],
+                &["sent_settings", "exemplar_settings"][..],
             ),
-            ("exemplar_settings(", &["read_settings"][..]),
+            ("exemplar_settings(", &["sent_settings"][..]),
         ] {
             let spans = owners(allowed);
-            for (i, l) in exec.iter().enumerate() {
-                let t = l.trim();
-                if t.starts_with("fn ") || t.starts_with("pub(super) fn ") || t.starts_with("//") {
+            for (i, line) in exec.iter().enumerate() {
+                let code = line.trim();
+                if code.starts_with("fn ")
+                    || code.starts_with("pub(super) fn ")
+                    || code.starts_with("//")
+                {
                     continue;
                 }
-                if t.contains(call)
-                    && !t.contains(&format!("_{call}"))
+                if code.contains(call)
+                    && !code.contains(&format!("_{call}"))
                     && !spans.iter().any(|&(a, b)| i > a && i < b)
                 {
-                    failures.push(format!("exec.rs: `{t}` calls `{call}` outside {allowed:?}"));
+                    failures.push(format!(
+                        "exec.rs: `{code}` calls `{call}` outside {allowed:?}"
+                    ));
                 }
             }
         }
@@ -13512,19 +13629,16 @@ mod read_settings_tests {
                 count(exec, "series_settings(")
             ));
         }
-        let dispatch = file("dispatch.rs");
-        if count(dispatch, "charged_bytes_settings") != 0
-            || count(dispatch, "rows_with_settings") != 0
-            || dispatch
+        // Step 9c: one function makes the list; the dispatcher sends it.
+        let makers = |wanted: &str| {
+            file(wanted)
                 .iter()
                 .filter(|l| l.contains("fn sent_settings("))
                 .count()
-                != 1
-        {
-            failures.push(
-                "dispatch.rs: the sent settings are not computed by one `fn sent_settings`"
-                    .to_string(),
-            );
+        };
+        if makers("exec.rs") != 1 || makers("dispatch.rs") != 0 {
+            failures
+                .push("the sent settings are not computed by one `fn sent_settings`".to_string());
         }
         assert!(failures.is_empty(), "T5-11:\n{}", failures.join("\n"));
     }
@@ -13538,8 +13652,8 @@ mod routed_form_tests {
     use super::super::rollup::RoutedRow;
     use super::*;
 
-    fn set(v: &str) -> LabelSet {
-        LabelSet::from_normalized([("i".to_string(), v.to_string())]).0
+    fn set(value: &str) -> LabelSet {
+        LabelSet::from_normalized([("i".to_string(), value.to_string())]).0
     }
 
     fn label_row(fp: u128, labels: &LabelSet) -> RoutedRow {
@@ -13592,12 +13706,12 @@ mod routed_form_tests {
             .into_iter()
             .map(|(name, lines)| (name, code(&lines)))
             .collect();
-        let file = |n: &str| {
+        let file = |wanted: &str| {
             files
                 .iter()
-                .find(|(name, _)| name == n)
+                .find(|(name, _)| name == wanted)
                 .map(|(_, t)| t.as_str())
-                .unwrap_or_else(|| panic!("no {n}"))
+                .unwrap_or_else(|| panic!("no {wanted}"))
         };
         let (exec, rollup, routed) = (file("exec.rs"), file("rollup.rs"), file("render/routed.rs"));
         // A function's whole text, by its bare name.
@@ -13701,22 +13815,22 @@ mod routed_form_tests {
     async fn t_p9_16_a_recorded_lookup_keeps_its_facts() {
         use super::super::pass_failure_tests::{cache_config, stub_client};
         use crate::metrics::stub_server::{Mode, StubServer};
-        let a = StubServer::start(Mode::Code(60));
+        let server = StubServer::start(Mode::Code(60));
         let expr = pulsus_promql::parse("max_over_time(m[12m])").expect("parses");
         let end = 1_764_999_360_000;
-        let p = MetricQueryParams {
+        let params = MetricQueryParams {
             start_ms: end - 4 * 3_600_000,
             end_ms: end,
             step_ms: 720_000,
             peer_view: None,
         };
-        let plan = pulsus_promql::plan(&expr, p.plan_params(false, 300_000)).expect("plans");
+        let plan = pulsus_promql::plan(&expr, params.plan_params(false, 300_000)).expect("plans");
         let sel = &plan.selectors[0];
         let (lo, hi) = sel.fetch_window(&plan.params);
-        let e = MetricsEngine::new(
-            stub_client(&[&a]).await,
+        let engine = MetricsEngine::new(
+            stub_client(&[&server]).await,
             std::sync::Arc::new(super::super::labels::LabelCache::new(
-                stub_client(&[&a]).await,
+                stub_client(&[&server]).await,
                 cache_config(),
             )),
             crate::metrics::read_cache_stub_tests::metrics_config(),
@@ -13727,7 +13841,7 @@ mod routed_form_tests {
             &tenant,
         );
         let text = "SELECT fingerprint FROM recorded";
-        let side = e.concrete_raw_side(
+        let side = engine.concrete_raw_side(
             &cq,
             sel,
             DataWindow {
@@ -13750,16 +13864,16 @@ mod routed_form_tests {
     async fn t62b_6_a_lookup_plan_keeps_no_pairs() {
         use super::super::pass_failure_tests::{cache_config, stub_client};
         use crate::metrics::stub_server::{Mode, StubServer};
-        let a = StubServer::start(Mode::Code(60));
+        let server = StubServer::start(Mode::Code(60));
         let expr = pulsus_promql::parse("max_over_time(m[12m])").expect("parses");
         let end = 1_764_999_360_000;
-        let p = MetricQueryParams {
+        let params = MetricQueryParams {
             start_ms: end - 4 * 3_600_000,
             end_ms: end,
             step_ms: 720_000,
             peer_view: None,
         };
-        let plan = pulsus_promql::plan(&expr, p.plan_params(false, 300_000)).expect("plans");
+        let plan = pulsus_promql::plan(&expr, params.plan_params(false, 300_000)).expect("plans");
         let sel = &plan.selectors[0];
         let route = super::super::rollup::Route {
             level: 0,
@@ -13781,29 +13895,29 @@ mod routed_form_tests {
             (Some(2_000), Form::Lookup, false),
             (None, Form::Inline, true),
         ] {
-            let e = MetricsEngine::new(
-                stub_client(&[&a]).await,
+            let engine = MetricsEngine::new(
+                stub_client(&[&server]).await,
                 std::sync::Arc::new(super::super::labels::LabelCache::new(
-                    stub_client(&[&a]).await,
+                    stub_client(&[&server]).await,
                     cache_config(),
                 )),
                 crate::metrics::read_cache_stub_tests::metrics_config(),
             );
-            let e = match cap {
-                Some(c) => e.with_statement_cap(c),
-                None => e,
+            let engine = match cap {
+                Some(c) => engine.with_statement_cap(c),
+                None => engine,
             };
             let tenant = Tenant::from_header(None, false).expect("the empty tenant");
             let cq = crate::metrics::compiled::tests::compiled_for(
                 &crate::metrics::compiled::tests::TEST_GRID,
                 &tenant,
             );
-            let got = e.rollup_fetch_plan(
+            let got = engine.rollup_fetch_plan(
                 &cq,
                 sel,
                 RoutedPlace::of(sel.id, &route, window, 1, false, &scope),
                 rollup_series(Naming::Listed(pairs.clone()), || {
-                    e.id_statement(&cq, sel, window)
+                    engine.id_statement(&cq, sel, window)
                 }),
                 &plan.params,
                 None,
@@ -13844,6 +13958,8 @@ mod verdict_tests {
                     .into_iter()
                     .chain(head.rfind("\n    async fn "))
                     .chain(head.rfind("\n    pub fn "))
+                    .chain(head.rfind("\n    pub async fn "))
+                    .chain(head.rfind("\n    pub(super) async fn "))
                     .chain(head.rfind("\n    pub(super) fn "))
                     .chain(head.rfind("\nfn "))
                     .chain(head.rfind("\nasync fn "))
@@ -13851,6 +13967,7 @@ mod verdict_tests {
                     .chain(head.rfind("\npub(crate) fn "))
                     .chain(head.rfind("\npub(super) fn "))
                     .chain(head.rfind("\n    pub(in crate::metrics) fn "))
+                    .chain(head.rfind("\n        pub(in crate::metrics) fn "))
                     .chain(head.rfind("\npub(in crate::metrics) fn "))
                     .max()
                     .expect("a function");
@@ -13877,8 +13994,8 @@ mod verdict_tests {
         }
     }
 
-    fn text(spec: &MatchSpec, name: &str, r: MatchVerdictRow) -> String {
-        match verdict_error(spec, name, r) {
+    fn text(spec: &MatchSpec, name: &str, row: MatchVerdictRow) -> String {
+        match verdict_error(spec, name, row) {
             PromqlError::BadMatching { detail } => detail,
             other => panic!("{other:?}"),
         }
@@ -13896,11 +14013,14 @@ mod verdict_tests {
             let rest = &product[from..];
             &rest[..rest.find("\n}\n").expect("its end")]
         };
-        let n = |hay: &str, needle: &str| hay.matches(needle).count();
+        let occurrences = |hay: &str, needle: &str| hay.matches(needle).count();
         let check = body("    fn check_phase(");
         let check = &check[..check.find("\n    }\n").expect("its end")];
         assert_eq!(
-            (n(product, "check::phase("), n(check, "check::phase(")),
+            (
+                occurrences(product, "check::phase("),
+                occurrences(check, "check::phase(")
+            ),
             // Issue #989 step P9: + `Phase::RawPush`.
             (5, 5),
             "U9a-2: check_phase is the one caller of check::phase"
@@ -13923,7 +14043,7 @@ mod verdict_tests {
             // once where its rows are read and rendered as it is; the
             // instant push's own, by its stager.
             ("RunShape::range(", "\nfn mem_result(", Some(1), 1),
-            ("f.shape,", "    async fn follow_listed(", None, 1),
+            ("follow_up.shape,", "    async fn follow_listed(", None, 1),
             (
                 "RunShape::of(",
                 "\nimpl StagedForm for ListedInstant<",
@@ -14027,10 +14147,14 @@ mod verdict_tests {
             ),
         ] {
             if let Some(times) = times {
-                assert_eq!(n(product, fact), times, "U9a-2: `{fact}` computed {times}");
+                assert_eq!(
+                    occurrences(product, fact),
+                    times,
+                    "U9a-2: `{fact}` computed {times}"
+                );
             }
             assert_eq!(
-                n(fn_text(home), fact),
+                occurrences(fn_text(home), fact),
                 here,
                 "U9a-2: `{fact}` in `{}`",
                 home.trim()
@@ -14055,7 +14179,11 @@ mod verdict_tests {
             "U9a-2: the window decides"
         );
         // The match is the first bad step's presence, read once.
-        assert_eq!(n(product, ".matched()"), 0, "U9a-2: the match read twice");
+        assert_eq!(
+            occurrences(product, ".matched()"),
+            0,
+            "U9a-2: the match read twice"
+        );
         // The driver names no node's rows: a verdict's alone, matched once.
         let code: String = fn_text("    async fn continue_reads(")
             .lines()
@@ -14087,14 +14215,14 @@ mod verdict_tests {
             ("Then::ROUTED", 1),
         ] {
             assert_eq!(
-                n(product, set),
+                occurrences(product, set),
                 writers,
                 "U9a-2: {set} written once a stager"
             );
         }
         // Step 9b-7: each is its statement's, read back by no other name.
         assert_eq!(
-            n(product, "    fn then(&self) -> Then {"),
+            occurrences(product, "    fn then(&self) -> Then {"),
             0,
             "U9a-2: a reader of its own"
         );
@@ -14102,7 +14230,10 @@ mod verdict_tests {
         // the renderer that writes the statement's gate.
         let mem = body("impl<'e, 'q, 'n> MemInstant<'e, 'q, 'n> {");
         assert_eq!(
-            (n(product, "is_instant("), n(mem, "is_instant(")),
+            (
+                occurrences(product, "is_instant("),
+                occurrences(mem, "is_instant(")
+            ),
             (1, 1),
             "U9a-2: the follow-up decided once, in the form's `new`"
         );
@@ -14134,9 +14265,13 @@ mod verdict_tests {
                 "U9a-2: the follow-up's form decided again (`{decision}`)"
             );
         }
-        assert_eq!(n(product, "level_sides"), 0, "U9a-2: no second record");
         assert_eq!(
-            n(product, "continuation_entry("),
+            occurrences(product, "level_sides"),
+            0,
+            "U9a-2: no second record"
+        );
+        assert_eq!(
+            occurrences(product, "continuation_entry("),
             1,
             "U9a-2: one entry writer"
         );
@@ -14307,6 +14442,135 @@ mod verdict_tests {
             failures.push(format!("the stagers: {stagers:?}"));
         }
         assert!(failures.is_empty(), "U9b3-1:\n{}", failures.join("\n"));
+    }
+
+    /// **U9c-1** (issue #989 step 9c): what a statement is sent with is
+    /// judged once, recorded where the statement is checked, and made into
+    /// the list in one place, for every send; no caller passes settings
+    /// beside a statement.
+    #[test]
+    fn u9c_1_a_statements_settings_have_one_place() {
+        let cut = |text: &'static str| match text.find("\nmod tests {") {
+            Some(at) => &text[..at],
+            None => text,
+        };
+        let exec = cut(include_str!("exec.rs"));
+        let dispatch = cut(include_str!("dispatch.rs"));
+        let render = cut(include_str!("render/mod.rs"));
+        let check = cut(include_str!("render/check.rs"));
+        let sql = cut(include_str!("sql.rs"));
+        let series = cut(include_str!("render/series.rs"));
+        let series_where = cut(include_str!("render/series_where.rs"));
+        let mut failures = Vec::new();
+        for (file, hay, needle, want) in [
+            // Whether the text keeps the lag guard.
+            ("exec", exec, "one_table_per_access(", &["of"][..]),
+            ("dispatch", dispatch, "one_table_per_access(", &[]),
+            ("render", render, "one_table_per_access(", &[]),
+            // Recorded with the mark, and judged at the send only for a text
+            // no statement holds.
+            ("render", render, "ReadSettings::of(", &["mark_checked"]),
+            ("check", check, ".mark_checked()", &["at_build"]),
+            ("exec", exec, "ReadSettings::of(", &["settings"]),
+            // The tables sent with it, named once for the two readers.
+            ("render", render, ".external_names()", &["mark_checked"]),
+            ("check", check, ".external_names()", &["for_statement"]),
+            ("check", check, ".table_sides()", &[]),
+            // A read and its list are put together once: by the read itself.
+            ("dispatch", dispatch, "read.settings()", &["of"]),
+            ("exec", exec, "stmt.settings()", &[]),
+            ("exec", exec, "Outgoing::of(", &["outgoing"]),
+            (
+                "exec",
+                exec,
+                "self.outgoing(",
+                &[
+                    "fetch_each_charged",
+                    "fetch_lookup",
+                    "fetch_text",
+                    "exemplars",
+                    "exemplars",
+                    "exemplars",
+                ],
+            ),
+            // A bare text's shape is its writer's: the engine gives none,
+            // and sends every one by one entry.
+            ("exec", exec, "BareText::new(", &[]),
+            ("exec", exec, "BareText { shape", &["new"]),
+            ("exec", exec, "fetch_rows(", &[]),
+            ("exec", exec, "fetch_series_rows", &[]),
+            ("series", series, "BareText::new(", &[]),
+            // The labelled series read, whichever way its series are named.
+            (
+                "series_where",
+                series_where,
+                "BareText::new(",
+                &["labelled"],
+            ),
+            ("series", series, ".labelled(", &["discovery_series_query"]),
+            // A statement's shape, told once from its other facts.
+            ("render", render, "ReadShape::Samples", &["given", "shape"]),
+            (
+                "render",
+                render,
+                "ReadShape::Series",
+                &["new", "given", "shape"],
+            ),
+            (
+                "render",
+                render,
+                "Facts::new(",
+                &["given", "unchecked_for_test"],
+            ),
+            (
+                "sql",
+                sql,
+                ".labelled(",
+                &["discovery_fetch_multi", "discovery_fetch_by_names"],
+            ),
+            (
+                "sql",
+                sql,
+                "BareText::new(",
+                &[
+                    "discovery_names_query",
+                    "discovery_label_names_query",
+                    "discovery_label_values_query",
+                    "distinct_metric_names_probe",
+                    "metadata_query",
+                    "exemplar_count_query",
+                    "exemplar_rows_query",
+                    "exemplar_thinned_query",
+                    "exemplar_series_query",
+                ],
+            ),
+            // The list, made in one place, the comment in it.
+            ("exec", exec, ".sent_settings(", &["outgoing"]),
+            ("dispatch", dispatch, "sent_settings(", &[]),
+            (
+                "exec",
+                exec,
+                "lag_guard(settings",
+                &["metrics_read_settings"],
+            ),
+            ("exec", exec, ".log_comment()", &["sent_settings"]),
+            ("exec", exec, "\"log_comment\"", &["sent_settings"]),
+            ("dispatch", dispatch, "\"log_comment\"", &[]),
+            // The dispatcher changes none, and sends them once.
+            ("dispatch", dispatch, ".set(", &[]),
+            ("dispatch", dispatch, ".without(", &[]),
+            ("dispatch", dispatch, "settings.clone()", &[]),
+            // None beside a statement.
+            ("exec", exec, "&settings", &[]),
+            ("exec", exec, ": &QuerySettings", &[]),
+            ("dispatch", dispatch, ": &QuerySettings", &[]),
+        ] {
+            let got = homes(hay, needle);
+            if got != want {
+                failures.push(format!("{file}: `{needle}`: {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "U9c-1:\n{}", failures.join("\n"));
     }
 
     /// **U9b4-1** (issue #989 step 9b-4): a staged node is an owned record,
@@ -14529,8 +14793,11 @@ mod verdict_tests {
             // Why a node is discarded, and its stage.
             ("Reason::Histograms", &["stage", "of"]),
             ("Reason::Matched(", &["continue_reads", "stage", "of"]),
-            ("reason.stage(e)", &["continue_reads", "decline_node"]),
-            ("e.push(NODE_STAGE", &["stage"]),
+            (
+                "reason.stage(plan_explain)",
+                &["continue_reads", "decline_node"],
+            ),
+            ("explain.push(NODE_STAGE", &["stage"]),
             ("=> HISTOGRAMS", &["stage"]),
             ("=> MATCHING", &["stage"]),
             // What a level's answer says, beside its rows.
@@ -14755,7 +15022,7 @@ mod verdict_tests {
             // A kept node's re-reads are made only in the raw round.
             (product, ".into_again(", vec!["continue_reads"]),
             // P3b: a table node reads the recorded form, twice nowhere.
-            (product, "r.first_form", vec!["table_pairs"]),
+            (product, "routed.first_form", vec!["table_pairs"]),
             (product, ".table_pairs(", vec!["table_form", "node_tables"]),
             (product, "Then::ROUTED", vec!["of"]),
             // A read's series order, list text and raw window, and which
@@ -14857,7 +15124,7 @@ mod verdict_tests {
     fn u9b1_1_one_fit() {
         let text = include_str!("exec.rs");
         let product = &text[..text.find("\nmod tests {").expect("the tests")];
-        let n = |hay: &str, needle: &str| hay.matches(needle).count();
+        let occurrences = |hay: &str, needle: &str| hay.matches(needle).count();
         let fn_text = |head: &str| -> &str {
             let from = product.find(head).unwrap_or_else(|| panic!("{head}"));
             let rest = &product[from..];
@@ -14877,9 +15144,13 @@ mod verdict_tests {
             "\nimpl StagedForm for RawRange<",
             "\nimpl StagedForm for Sided<",
         ];
-        assert_eq!(n(product, ".fit_node("), 1, "U9b1-1: one stager fits");
-        assert_eq!(n(fn_text("    fn stage_form<"), ".fit_node("), 1);
-        assert_eq!(n(product, " StagedForm for "), forms.len());
+        assert_eq!(
+            occurrences(product, ".fit_node("),
+            1,
+            "U9b1-1: one stager fits"
+        );
+        assert_eq!(occurrences(fn_text("    fn stage_form<"), ".fit_node("), 1);
+        assert_eq!(occurrences(product, " StagedForm for "), forms.len());
         for head in forms {
             for own in [
                 "fits_text(",
@@ -14891,7 +15162,7 @@ mod verdict_tests {
                 "staged.push(",
             ] {
                 assert_eq!(
-                    n(fn_text(head), own),
+                    occurrences(fn_text(head), own),
                     0,
                     "U9b1-1: {head} does `{own}` itself"
                 );
@@ -14909,7 +15180,11 @@ mod verdict_tests {
             ("\"pushed_aggregate\"", 0),
             (r#""grouped_push""#, 0),
         ] {
-            assert_eq!(n(fit, fact), times, "U9b1-1: `{fact}` in fit_node");
+            assert_eq!(
+                occurrences(fit, fact),
+                times,
+                "U9b1-1: `{fact}` in fit_node"
+            );
         }
         // Each kind's records are chosen once, by its stager.
         for (record, head, times) in [
@@ -14921,7 +15196,7 @@ mod verdict_tests {
             ("&NODE_SPLIT", forms[5], 1),
         ] {
             assert_eq!(
-                n(fn_text(head), record),
+                occurrences(fn_text(head), record),
                 times,
                 "U9b1-1: {record} in {head}"
             );
@@ -14932,11 +15207,15 @@ mod verdict_tests {
             ("&NODE_SPLIT", 1),
             ("&NODE_TOO_LARGE", 2),
         ] {
-            assert_eq!(n(product, record), want, "U9b1-1: {record} chosen");
+            assert_eq!(
+                occurrences(product, record),
+                want,
+                "U9b1-1: {record} chosen"
+            );
         }
         // A raw range's lookup form is classified once, in its inputs.
         assert_eq!(
-            n(
+            occurrences(
                 fn_text(forms[4]),
                 "form != super::render::names::SideForm::Lookup"
             ),
@@ -14948,8 +15227,8 @@ mod verdict_tests {
         let steps = fn_text(forms[0]);
         assert_eq!(
             (
-                n(steps, "grouped_run_statement("),
-                n(steps, "grouped_statement(")
+                occurrences(steps, "grouped_run_statement("),
+                occurrences(steps, "grouped_statement(")
             ),
             (1, 0),
             "U9b1-1: the instant's steps"
@@ -14961,7 +15240,11 @@ mod verdict_tests {
             ("first_forms: self.side.form != ", 1),
             (".render_as(&super::render::names::SideForm::Lookup)", 1),
         ] {
-            assert_eq!(n(product, fact), times, "U9b1-1: `{fact}` in exec.rs");
+            assert_eq!(
+                occurrences(product, fact),
+                times,
+                "U9b1-1: `{fact}` in exec.rs"
+            );
         }
     }
 
@@ -15029,9 +15312,9 @@ mod verdict_tests {
             text(&on_name, "n_total", named),
             "found duplicate series for the match group {__name__=\"n_total\", job=\"x\"} on the right hand-side of the operation: [{__name__=\"n_total\", i=\"e\", job=\"x\"}, {__name__=\"n_total\", i=\"d\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side"
         );
-        for g in [Group::Left(Vec::new()), Group::Right(vec!["i".to_string()])] {
+        for group in [Group::Left(Vec::new()), Group::Right(vec!["i".to_string()])] {
             assert_eq!(
-                text(&on(g), "n_total", row(0)),
+                text(&on(group), "n_total", row(0)),
                 "multiple matches for labels: grouping labels must ensure unique matches"
             );
         }
@@ -15064,14 +15347,14 @@ pub(crate) mod statement_tests {
             let pairs = (1..=n).map(|i| (Fingerprint::from_raw(i), LabelSet::default()));
             Naming::Listed(pairs.collect())
         };
-        for (n, whole) in [(2, true), (1, false), (0, true)] {
-            let (naming, got, window) = taken(list(n), whole);
+        for (ids_listed, whole) in [(2, true), (1, false), (0, true)] {
+            let (naming, got, window) = taken(list(ids_listed), whole);
             let listed = naming.listed_len();
-            assert!(matches!(&naming, Naming::Listed(p) if p.len() == n as usize));
+            assert!(matches!(&naming, Naming::Listed(p) if p.len() == ids_listed as usize));
             assert_eq!(
                 (listed, got, window),
-                (Some(n as usize), whole, (90, 190)),
-                "T-P9-11: a list of {n}"
+                (Some(ids_listed as usize), whole, (90, 190)),
+                "T-P9-11: a list of {ids_listed}"
             );
         }
         let (naming, whole, window) = taken(Naming::Lookup("SELECT 1".to_string()), true);
@@ -15093,18 +15376,18 @@ pub(crate) mod statement_tests {
     async fn t9b3_5_a_declined_raw_push_explains_each_read_once() {
         use super::super::pass_failure_tests::{cache_config, stub_client};
         use crate::metrics::compiled::tests::compiled_for;
-        let a = StubServer::start(Mode::Code(60));
+        let server = StubServer::start(Mode::Code(60));
         let end = 1_764_999_360_000;
-        let p = MetricQueryParams {
+        let params = MetricQueryParams {
             start_ms: end - 4 * 3_600_000,
             end_ms: end,
             step_ms: 720_000,
             peer_view: None,
         };
-        let e = MetricsEngine::new(
-            stub_client(&[&a]).await,
+        let engine = MetricsEngine::new(
+            stub_client(&[&server]).await,
             std::sync::Arc::new(super::super::labels::LabelCache::new(
-                stub_client(&[&a]).await,
+                stub_client(&[&server]).await,
                 cache_config(),
             )),
             crate::metrics::read_cache_stub_tests::metrics_config(),
@@ -15114,7 +15397,7 @@ pub(crate) mod statement_tests {
             let tenant =
                 Tenant::from_header(org.map(http::HeaderValue::from_static).as_ref(), false)
                     .expect("a tenant");
-            for (q, want) in [
+            for (query, want) in [
                 ("max by (job) (m)", &["grouped_push", "sample_fetch"][..]),
                 (
                     "sum(rate(m[12m]) / on(job) rate(n[12m]))",
@@ -15128,15 +15411,15 @@ pub(crate) mod statement_tests {
                 ),
             ] {
                 const LOOKUP: &str = "SELECT fingerprint FROM recorded_n";
-                let looked_up = |id: SelectorId| id == 1 && q.contains("irate(");
-                let expr = pulsus_promql::parse(q).expect("parses");
-                let cq = compiled_for(&p, &tenant);
+                let looked_up = |id: SelectorId| id == 1 && query.contains("irate(");
+                let expr = pulsus_promql::parse(query).expect("parses");
+                let cq = compiled_for(&params, &tenant);
                 let raw_plan =
-                    pulsus_promql::plan(&expr, p.plan_params(false, 300_000)).expect("plans");
+                    pulsus_promql::plan(&expr, params.plan_params(false, 300_000)).expect("plans");
                 assert!(cq.raw_plan.selectors.len() < 2 && cq.raw_plan != raw_plan);
                 let nodes = super::super::grouped::pushed_nodes(&raw_plan, &raw_plan.params, true);
                 let [node] = nodes.as_slice() else {
-                    panic!("{q}: one node");
+                    panic!("{query}: one node");
                 };
                 let ids: Vec<SelectorId> = node.selector_ids().collect();
                 let record = |id: &SelectorId| {
@@ -15156,24 +15439,29 @@ pub(crate) mod statement_tests {
                 };
                 let reversed = ids.iter().rev().map(record).collect();
                 for records in [ids.iter().map(record).collect(), reversed] {
-                    let (mut x, mut pending) = (PlanExplain::new("metrics"), Vec::new());
+                    let (mut explain, mut pending) = (PlanExplain::new("metrics"), Vec::new());
                     let mut back = Vec::new();
-                    e.stage_raw_again(
-                        &cq,
-                        &raw_plan,
-                        node,
-                        records,
-                        Some(&mut x),
-                        &mut pending,
-                        &mut |id, _| back.push(id),
-                    )
-                    .expect("staged");
-                    assert_eq!((back, pending.len()), (ids.clone(), 0), "{q} {org:?}");
-                    let stages: Vec<&str> = x.stages.iter().map(|s| s.name).collect();
-                    assert_eq!(stages, want, "{q} {org:?}: {:?}", x.stages);
-                    assert!(x.stages[0].sql.starts_with("declined: StatementTooLarge"));
-                    for (s, id) in x.stages[1..].iter().zip(&ids) {
-                        assert_eq!(s.note, None, "{q} {org:?}");
+                    engine
+                        .stage_raw_again(
+                            &cq,
+                            &raw_plan,
+                            node,
+                            records,
+                            Some(&mut explain),
+                            &mut pending,
+                            &mut |id, _| back.push(id),
+                        )
+                        .expect("staged");
+                    assert_eq!((back, pending.len()), (ids.clone(), 0), "{query} {org:?}");
+                    let stages: Vec<&str> = explain.stages.iter().map(|s| s.name).collect();
+                    assert_eq!(stages, want, "{query} {org:?}: {:?}", explain.stages);
+                    assert!(
+                        explain.stages[0]
+                            .sql
+                            .starts_with("declined: StatementTooLarge")
+                    );
+                    for (stage, id) in explain.stages[1..].iter().zip(&ids) {
+                        assert_eq!(stage.note, None, "{query} {org:?}");
                         for part in [
                             format!("org_id = '{}'", org.unwrap_or("")),
                             "unix_milli > 90 AND unix_milli <= 190".to_string(),
@@ -15183,7 +15471,11 @@ pub(crate) mod statement_tests {
                                 format!("'{}'", 9_060_001 + id)
                             },
                         ] {
-                            assert!(s.sql.contains(&part), "{q} {org:?}: {part}: {}", s.sql);
+                            assert!(
+                                stage.sql.contains(&part),
+                                "{query} {org:?}: {part}: {}",
+                                stage.sql
+                            );
                         }
                     }
                 }
@@ -15301,7 +15593,7 @@ pub(crate) mod statement_tests {
     }
 
     fn paired_header() -> Vec<(&'static str, &'static str)> {
-        let h: &'static str = Box::leak(
+        let hist_type: &'static str = Box::leak(
             format!("Array({})", super::super::render::routed::HIST_TUPLE).into_boxed_str(),
         );
         vec![
@@ -15309,29 +15601,29 @@ pub(crate) mod statement_tests {
             ("fingerprint", "UInt128"),
             ("t", "Int64"),
             ("v", "Float64"),
-            ("h", h),
+            ("h", hist_type),
         ]
     }
 
-    /// `n` float rows of one series.
-    fn paired_rows(n: usize) -> Reply {
+    /// `row_count` float rows of one series.
+    fn paired_rows(row_count: usize) -> Reply {
         let mut out = Vec::new();
-        for k in 0..n {
+        for row_index in 0..row_count {
             out.push(3);
             out.extend_from_slice(&9_000_001u128.to_le_bytes());
-            out.extend_from_slice(&(k as i64).to_le_bytes());
+            out.extend_from_slice(&(row_index as i64).to_le_bytes());
             out.extend_from_slice(&1.0f64.to_le_bytes());
             out.push(0);
         }
         Reply::Rows(paired_header(), out)
     }
 
-    async fn engine(a: &StubServer) -> MetricsEngine {
+    async fn engine(server: &StubServer) -> MetricsEngine {
         use super::super::pass_failure_tests::{cache_config, stub_client};
         MetricsEngine::new(
-            stub_client(&[a]).await,
+            stub_client(&[server]).await,
             std::sync::Arc::new(super::super::labels::LabelCache::new(
-                stub_client(&[a]).await,
+                stub_client(&[server]).await,
                 cache_config(),
             )),
             crate::metrics::read_cache_stub_tests::metrics_config(),
@@ -15353,12 +15645,12 @@ pub(crate) mod statement_tests {
     #[tokio::test]
     async fn t63a_3_a_meter_sends_its_statement_once() {
         use super::render::check::{Breach, Rule};
-        let a = StubServer::start(Mode::Route {
+        let server = StubServer::start(Mode::Route {
             prefix: "",
             reply: paired_rows(1),
             otherwise: paired_rows(1),
         });
-        let e = engine(&a).await;
+        let engine = engine(&server).await;
         let budget = SampleBudget::new(100);
         let lookup = Statement::for_test(
             "SELECT 1",
@@ -15368,10 +15660,10 @@ pub(crate) mod statement_tests {
             LabelSource::Rows,
         );
         let mut failures = Vec::new();
-        let from = a.answered();
+        let from = server.answered();
         // Review r1 finding 1: each breach is an internal error; step
         // 6.4a: a `Contract` breach of the send rule.
-        let of = Meter::of(lookup, &budget, &e.limits()).map(|_| ());
+        let of = Meter::of(lookup, &budget, &engine.limits()).map(|_| ());
         if !matches!(
             of,
             Err(ReadError::Contract(Breach {
@@ -15382,7 +15674,10 @@ pub(crate) mod statement_tests {
             failures.push(format!("a lookup's meter: {of:?}"));
         }
         let stmt = charged("SELECT 2", ChargeRule::Every);
-        let looked = e.fetch_lookup::<PairedSampleRow>(&stmt).await.map(|_| ());
+        let looked = engine
+            .fetch_lookup::<PairedSampleRow>(&stmt)
+            .await
+            .map(|_| ());
         if !matches!(
             looked,
             Err(ReadError::Contract(Breach {
@@ -15392,15 +15687,18 @@ pub(crate) mod statement_tests {
         ) {
             failures.push(format!("a charged statement sent as a lookup: {looked:?}"));
         }
-        if a.answered() != from {
-            failures.push(format!("{} sent before the meter", a.answered() - from));
+        if server.answered() != from {
+            failures.push(format!(
+                "{} sent before the meter",
+                server.answered() - from
+            ));
         }
         // A statement sent with another rule's meter: refused, nothing sent.
         let merged = charged("SELECT 3", ChargeRule::PerCopy);
-        let (merged, mut meter) = Meter::of(merged, &budget, &e.limits()).expect("a meter");
-        let (listed_s, settings) = e.settings_of(charged("SELECT 4", ChargeRule::Every));
-        let other = e
-            .fetch_charged::<PairedSampleRow>(listed_s, &settings, &mut meter)
+        let (merged, mut meter) = Meter::of(merged, &budget, &engine.limits()).expect("a meter");
+        let listed_s = charged("SELECT 4", ChargeRule::Every);
+        let other = engine
+            .fetch_charged::<PairedSampleRow>(listed_s, &mut meter)
             .await;
         if !matches!(
             other,
@@ -15408,20 +15706,20 @@ pub(crate) mod statement_tests {
                 rule: Rule::Send,
                 ..
             }))
-        ) || a.answered() != from
+        ) || server.answered() != from
         {
             failures.push(format!(
                 "another rule's meter: {other:?}, {} sent",
-                a.answered() - from
+                server.answered() - from
             ));
         }
-        let own = e
-            .fetch_charged::<PairedSampleRow>(merged, &settings, &mut meter)
+        let own = engine
+            .fetch_charged::<PairedSampleRow>(merged, &mut meter)
             .await;
-        if a.answered() != from + 1 {
+        if server.answered() != from + 1 {
             failures.push(format!(
                 "its own meter: {own:?}, {} sent",
-                a.answered() - from
+                server.answered() - from
             ));
         }
         assert!(failures.is_empty(), "T63a-3:\n{}", failures.join("\n"));
@@ -15432,13 +15730,13 @@ pub(crate) mod statement_tests {
     #[tokio::test]
     async fn t64_4_an_entry_refuses_an_unchecked_statement() {
         use super::render::check::UNCHECKED;
-        let a = StubServer::start(Mode::Route {
+        let server = StubServer::start(Mode::Route {
             prefix: "",
             reply: paired_rows(1),
             otherwise: paired_rows(1),
         });
-        let from = a.answered();
-        let e = engine(&a).await;
+        let from = server.answered();
+        let engine = engine(&server).await;
         let budget = SampleBudget::new(100);
         let unchecked = |sql: &str, rule: Option<ChargeRule>| {
             Statement::unchecked_for_test(
@@ -15454,12 +15752,11 @@ pub(crate) mod statement_tests {
         let (stmt, mut meter) = Meter::of(
             unchecked("SELECT 1", Some(ChargeRule::Every)),
             &budget,
-            &e.limits(),
+            &engine.limits(),
         )
         .expect("a meter");
-        let (stmt, settings) = e.settings_of(stmt);
-        let got = e
-            .fetch_charged::<PairedSampleRow>(stmt, &settings, &mut meter)
+        let got = engine
+            .fetch_charged::<PairedSampleRow>(stmt, &mut meter)
             .await
             .map(|_| ());
         if !refused(&got) {
@@ -15468,14 +15765,12 @@ pub(crate) mod statement_tests {
         let (stmt, mut meter) = Meter::of(
             unchecked("SELECT 2", Some(ChargeRule::Every)),
             &budget,
-            &e.limits(),
+            &engine.limits(),
         )
         .expect("a meter");
-        let (stmt, settings) = e.settings_of(stmt);
-        let got = e
+        let got = engine
             .fetch_each_charged::<PairedSampleRow, _>(
                 stmt,
-                &settings,
                 &mut meter,
                 clickhouse::query::NoTables,
                 |_, _| Ok(()),
@@ -15491,59 +15786,17 @@ pub(crate) mod statement_tests {
             Forms::One(Form::Lookup),
             LabelSource::Rows,
         );
-        let got = e.fetch_lookup::<PairedSampleRow>(&lookup).await.map(|_| ());
+        let got = engine
+            .fetch_lookup::<PairedSampleRow>(&lookup)
+            .await
+            .map(|_| ());
         if !refused(&got) {
             failures.push(format!("fetch_lookup: {got:?}"));
         }
-        if a.answered() != from {
-            failures.push(format!("{} sent", a.answered() - from));
+        if server.answered() != from {
+            failures.push(format!("{} sent", server.answered() - from));
         }
         assert!(failures.is_empty(), "T64-4:\n{}", failures.join("\n"));
-    }
-
-    /// **T63a-8**: a statement's settings are its shape's; a read's chunks
-    /// share one value, and no chunk has none.
-    #[tokio::test]
-    async fn t63a_8_settings_follow_the_statement() {
-        let a = StubServer::start(Mode::Code(60));
-        let e = engine(&a).await;
-        let series = || {
-            Statement::for_test(
-                "S",
-                ReadShape::Series,
-                Some(ChargeRule::Every),
-                Forms::One(Form::Lookup),
-                LabelSource::Rows,
-            )
-        };
-        let fmt = |s: &QuerySettings| format!("{s:?}");
-        let mut failures = Vec::new();
-        let (_, got) = e.settings_of(charged("S", ChargeRule::Every));
-        if fmt(&got) != fmt(&e.read_settings(ReadShape::Samples)) {
-            failures.push("a samples statement".to_string());
-        }
-        let (_, got) = e.settings_of(series());
-        if fmt(&got) != fmt(&e.read_settings(ReadShape::Series)) {
-            failures.push("a series statement".to_string());
-        }
-        let (back, got) = e.group_settings(vec![
-            charged("A", ChargeRule::Every),
-            charged("B", ChargeRule::Every),
-        ]);
-        if back.len() != 2
-            || got.as_ref().map(fmt) != Some(fmt(&e.read_settings(ReadShape::Samples)))
-        {
-            failures.push(format!(
-                "two chunks: {} back, {:?}",
-                back.len(),
-                got.as_ref().map(fmt)
-            ));
-        }
-        let (_, got) = e.group_settings(Vec::new());
-        if got.is_some() {
-            failures.push("no chunk has settings".to_string());
-        }
-        assert!(failures.is_empty(), "T63a-8:\n{}", failures.join("\n"));
     }
 
     /// **T63a-7**: a charged statement's text is freed when its stream
@@ -15552,7 +15805,7 @@ pub(crate) mod statement_tests {
     #[tokio::test]
     async fn t63a_7_a_sent_text_is_freed_before_its_rows_drain() {
         use crate::metrics::promql_recent::tests::alloc_meter;
-        const N: usize = 1 << 20;
+        const TEXT_BYTES: usize = 1 << 20;
         const ROWS: usize = 4_000;
         let stub = || {
             StubServer::start(Mode::Route {
@@ -15561,21 +15814,20 @@ pub(crate) mod statement_tests {
                 otherwise: paired_rows(ROWS),
             })
         };
-        let a = stub();
-        let e = engine(&a).await;
+        let server = stub();
+        let held_engine = engine(&server).await;
         let budget = SampleBudget::new(1_000_000);
-        let text = || format!("SELECT 1 /* {} */", "x".repeat(N));
+        let text = || format!("SELECT 1 /* {} */", "x".repeat(TEXT_BYTES));
         let mut failures = Vec::new();
         // (a) each row as it arrives: the bytes held at each row.
         alloc_meter::watch();
-        let (stmt, settings, mut meter) = e
+        let (stmt, mut meter) = held_engine
             .charged(charged(&text(), ChargeRule::Every), &budget)
             .expect("parts");
         let mut held = 0i64;
-        let got = e
+        let got = held_engine
             .fetch_each_charged::<PairedSampleRow, _>(
                 stmt,
-                &settings,
                 &mut meter,
                 clickhouse::query::NoTables,
                 |_, _| {
@@ -15586,9 +15838,9 @@ pub(crate) mod statement_tests {
             .await;
         alloc_meter::stop();
         eprintln!("T63a-7 (a) held at the rows {held}, {got:?}");
-        if got.is_err() || held >= N as i64 {
+        if got.is_err() || held >= TEXT_BYTES as i64 {
             failures.push(format!(
-                "(a) {held} bytes held at the rows, text {N}: {got:?}"
+                "(a) {held} bytes held at the rows, text {TEXT_BYTES}: {got:?}"
             ));
         }
         // (b) the rows collected, 40,000 of them: with the text built
@@ -15602,10 +15854,10 @@ pub(crate) mod statement_tests {
         };
         let budget = &budget;
         let peak_with = |len: usize| {
-            let b = many();
+            let many_server = many();
             async move {
-                let e = engine(&b).await;
-                let parts = e
+                let many_engine = engine(&many_server).await;
+                let parts = many_engine
                     .charged(
                         charged(
                             &format!("SELECT 1 /* {} */", "x".repeat(len)),
@@ -15614,10 +15866,10 @@ pub(crate) mod statement_tests {
                         budget,
                     )
                     .expect("parts");
-                let (stmt, settings, mut meter) = parts;
+                let (stmt, mut meter) = parts;
                 alloc_meter::watch();
-                let got = e
-                    .fetch_charged::<PairedSampleRow>(stmt, &settings, &mut meter)
+                let got = many_engine
+                    .fetch_charged::<PairedSampleRow>(stmt, &mut meter)
                     .await;
                 assert!(got.is_ok(), "{got:?}");
                 drop(got);
@@ -15625,23 +15877,23 @@ pub(crate) mod statement_tests {
             }
         };
         let rows_only = peak_with(1).await;
-        let with_text = peak_with(N / 4).await;
+        let with_text = peak_with(TEXT_BYTES / 4).await;
         eprintln!(
             "T63a-7 (b) peak {with_text}, rows alone {rows_only}, text {}",
-            N / 4
+            TEXT_BYTES / 4
         );
-        if with_text > rows_only - (N / 8) as i64 {
+        if with_text > rows_only - (TEXT_BYTES / 8) as i64 {
             failures.push(format!(
                 "(b) peak {with_text}: the text {} and the rows {rows_only} at once",
-                N / 4
+                TEXT_BYTES / 4
             ));
         }
         // (c) a lookup: its sent copy freed when its stream opens; the
         // queued statement, built before the watch, is the caller's.
         let lookup_peak = |len: usize| {
-            let b = many();
+            let many_server = many();
             async move {
-                let e = engine(&b).await;
+                let many_engine = engine(&many_server).await;
                 let stmt = Statement::for_test(
                     &format!("SELECT 1 /* {} */", "x".repeat(len)),
                     ReadShape::Series,
@@ -15650,22 +15902,22 @@ pub(crate) mod statement_tests {
                     LabelSource::Rows,
                 );
                 alloc_meter::watch();
-                let got = e.fetch_lookup::<PairedSampleRow>(&stmt).await;
+                let got = many_engine.fetch_lookup::<PairedSampleRow>(&stmt).await;
                 assert!(got.is_ok(), "{got:?}");
                 drop(got);
                 alloc_meter::stop()
             }
         };
         let rows_only = lookup_peak(1).await;
-        let with_text = lookup_peak(N / 4).await;
+        let with_text = lookup_peak(TEXT_BYTES / 4).await;
         eprintln!(
             "T63a-7 (c) peak {with_text}, rows alone {rows_only}, text {}",
-            N / 4
+            TEXT_BYTES / 4
         );
-        if with_text >= rows_only + (N / 8) as i64 {
+        if with_text >= rows_only + (TEXT_BYTES / 8) as i64 {
             failures.push(format!(
                 "(c) peak {with_text}: the copy {} and the rows {rows_only} at once",
-                N / 4
+                TEXT_BYTES / 4
             ));
         }
         assert!(failures.is_empty(), "T63a-7:\n{}", failures.join("\n"));
@@ -15694,27 +15946,26 @@ pub(crate) mod statement_tests {
     #[tokio::test]
     async fn t63a_4_the_entries_futures_do_not_grow() {
         use std::mem::size_of_val;
-        let a = StubServer::start(Mode::Code(60));
-        let e = engine(&a).await;
+        let server = StubServer::start(Mode::Code(60));
+        let engine = engine(&server).await;
         let budget = SampleBudget::new(10);
-        let (stmt, settings, mut meter) = e
+        let (stmt, mut meter) = engine
             .charged(charged("S", ChargeRule::Every), &budget)
             .expect("parts");
-        let f = e.fetch_charged::<PairedSampleRow>(stmt, &settings, &mut meter);
-        let charged_n = size_of_val(&f);
-        drop(f);
-        let (stmt, settings, mut meter) = e
+        let collected = engine.fetch_charged::<PairedSampleRow>(stmt, &mut meter);
+        let charged_n = size_of_val(&collected);
+        drop(collected);
+        let (stmt, mut meter) = engine
             .charged(charged("S", ChargeRule::Every), &budget)
             .expect("parts");
-        let f = e.fetch_each_charged::<PairedSampleRow, _>(
+        let each_future = engine.fetch_each_charged::<PairedSampleRow, _>(
             stmt,
-            &settings,
             &mut meter,
             clickhouse::query::NoTables,
             |_, _| Ok(()),
         );
-        let each_n = size_of_val(&f);
-        drop(f);
+        let each_n = size_of_val(&each_future);
+        drop(each_future);
         let stmt = Statement::for_test(
             "S",
             ReadShape::Series,
@@ -15722,9 +15973,9 @@ pub(crate) mod statement_tests {
             Forms::One(Form::Lookup),
             LabelSource::Rows,
         );
-        let f = e.fetch_lookup::<super::super::rows::SeriesRow>(&stmt);
-        let lookup_n = size_of_val(&f);
-        drop(f);
+        let lookup_future = engine.fetch_lookup::<super::super::rows::SeriesRow>(&stmt);
+        let lookup_n = size_of_val(&lookup_future);
+        drop(lookup_future);
         eprintln!("T63a-4 futures: charged {charged_n}, each {each_n}, lookup {lookup_n}");
         assert!(
             charged_n <= 1_528 && each_n <= 1_416 && lookup_n <= 1_440,
@@ -15746,11 +15997,11 @@ pub(crate) mod statement_tests {
         fn size<F: FnOnce() -> Fut, Fut>(_: &F) -> usize {
             std::mem::size_of::<Fut>()
         }
-        let a = StubServer::start(Mode::Code(60));
-        let e = engine(&a).await;
+        let server = StubServer::start(Mode::Code(60));
+        let engine = engine(&server).await;
         let budget = SampleBudget::new(10);
-        let rs = || e.read_selectors(todo!(), &budget, None);
-        let qf = || e.query_inner_facts(todo!(), None, None);
+        let rs = || engine.read_selectors(todo!(), &budget, None);
+        let qf = || engine.query_inner_facts(todo!(), None, None);
         let (rs, qf) = (size(&rs), size(&qf));
         assert!(
             rs <= 2_736 && qf <= 5_008,
@@ -15764,46 +16015,47 @@ pub(crate) mod statement_tests {
     /// the listed read one row past four.
     #[tokio::test]
     async fn t63a_6_each_read_is_charged_by_its_own_rule() {
-        let a = StubServer::start(Mode::Route {
+        let server = StubServer::start(Mode::Route {
             prefix: "",
             reply: paired_rows(4),
             otherwise: paired_rows(4),
         });
-        let e = engine(&a).await;
-        async fn merged(e: &MetricsEngine, budget: &SampleBudget) -> Result<(), ReadError> {
+        let engine = engine(&server).await;
+        async fn merged(engine: &MetricsEngine, budget: &SampleBudget) -> Result<(), ReadError> {
             let stmt = charged("SELECT merged", ChargeRule::PerCopy);
-            let (stmt, settings, mut meter) = e.charged(stmt, budget)?;
+            let (stmt, mut meter) = engine.charged(stmt, budget)?;
             let copies = meter.copy_charger()?;
-            e.fetch_each_charged::<PairedSampleRow, _>(
-                stmt,
-                &settings,
-                &mut meter,
-                clickhouse::query::NoTables,
-                |_, _| {
-                    copies.charge()?;
-                    copies.charge()
-                },
-            )
-            .await
+            engine
+                .fetch_each_charged::<PairedSampleRow, _>(
+                    stmt,
+                    &mut meter,
+                    clickhouse::query::NoTables,
+                    |_, _| {
+                        copies.charge()?;
+                        copies.charge()
+                    },
+                )
+                .await
         }
-        async fn listed(e: &MetricsEngine, budget: &SampleBudget) -> Result<(), ReadError> {
+        async fn listed(engine: &MetricsEngine, budget: &SampleBudget) -> Result<(), ReadError> {
             let stmt = charged("SELECT listed", ChargeRule::Every);
-            let (stmt, settings, mut meter) = e.charged(stmt, budget)?;
-            e.fetch_charged::<PairedSampleRow>(stmt, &settings, &mut meter)
+            let (stmt, mut meter) = engine.charged(stmt, budget)?;
+            engine
+                .fetch_charged::<PairedSampleRow>(stmt, &mut meter)
                 .await
                 .map(|_| ())
         }
         let mut failures = Vec::new();
         for (name, cap, ok) in [("merged", 8, true), ("merged", 7, false)] {
             let budget = SampleBudget::new(cap);
-            let got = merged(&e, &budget).await;
+            let got = merged(&engine, &budget).await;
             if got.is_ok() != ok {
                 failures.push(format!("{name} at {cap}: {got:?}"));
             }
         }
         for (name, cap, ok) in [("listed", 4, true), ("listed", 3, false)] {
             let budget = SampleBudget::new(cap);
-            let got = listed(&e, &budget).await;
+            let got = listed(&engine, &budget).await;
             if got.is_ok() != ok {
                 failures.push(format!("{name} at {cap}: {got:?}"));
             }
@@ -15822,11 +16074,11 @@ pub(crate) mod statement_tests {
             at += 24;
             let (mut len, mut shift) = (0usize, 0);
             loop {
-                let b = data[at];
+                let byte = data[at];
                 at += 1;
-                len |= ((b & 0x7f) as usize) << shift;
+                len |= ((byte & 0x7f) as usize) << shift;
                 shift += 7;
-                if b & 0x80 == 0 {
+                if byte & 0x80 == 0 {
                     break;
                 }
             }
@@ -15998,10 +16250,10 @@ pub(crate) mod statement_tests {
         .await
     }
 
-    /// The 12j fixture's cache and levels, `q` over 48 h at 12 m (or the
+    /// The 12j fixture's cache and levels, `query` over 48 h at 12 m (or the
     /// one point at its end when `instant`), under `cap` when given.
     pub(crate) async fn p4c_explain_only(
-        q: &str,
+        query: &str,
         instant: Option<bool>,
         cap: Option<u64>,
     ) -> ExplainOnly {
@@ -16014,17 +16266,22 @@ pub(crate) mod statement_tests {
         use crate::metrics::rollup::{Level, LevelSlot, Levels};
         const MIN: i64 = 60_000;
         const HOUR: i64 = 3_600_000;
-        const T: i64 = 1_764_999_360_000;
+        const NOW_MS: i64 = 1_764_999_360_000;
         let tenant = Tenant::from_header(None, false).expect("the empty tenant");
-        let b = StubServer::start(Mode::Code(60));
-        let cache = Arc::new(LabelCache::new(stub_client(&[&b]).await, cache_config()));
+        let cache_server = StubServer::start(Mode::Code(60));
+        let cache = Arc::new(LabelCache::new(
+            stub_client(&[&cache_server]).await,
+            cache_config(),
+        ));
         let mut index = LabelIndex::default();
-        for (m, metric) in ["m_total", "n_total"].into_iter().enumerate() {
-            for (s, i) in ["a", "b", "c", "d", "e", "f", "g"].into_iter().enumerate() {
+        for (metric_index, metric) in ["m_total", "n_total"].into_iter().enumerate() {
+            for (series, i) in ["a", "b", "c", "d", "e", "f", "g"].into_iter().enumerate() {
                 index.apply(
-                    Fingerprint::from_raw(7_000_000 + (m as u128) * 1_000 + s as u128),
+                    Fingerprint::from_raw(
+                        7_000_000 + (metric_index as u128) * 1_000 + series as u128,
+                    ),
                     metric,
-                    T - HOUR,
+                    NOW_MS - HOUR,
                     0,
                     || {
                         LabelSet::from_normalized(vec![
@@ -16036,32 +16293,32 @@ pub(crate) mod statement_tests {
                 );
             }
         }
-        index.sweep_time_ms = T;
-        index.covered_from_ms = T - 50 * HOUR;
+        index.sweep_time_ms = NOW_MS;
+        index.covered_from_ms = NOW_MS - 50 * HOUR;
         index.generation = 1;
         *cache.tenant_cache(&tenant).write_index() = index;
-        let p = match instant {
+        let params = match instant {
             Some(true) => MetricQueryParams {
-                start_ms: T,
-                end_ms: T,
+                start_ms: NOW_MS,
+                end_ms: NOW_MS,
                 step_ms: 0,
                 peer_view: None,
             },
             Some(false) => MetricQueryParams {
-                start_ms: T - 12 * MIN,
-                end_ms: T,
+                start_ms: NOW_MS - 12 * MIN,
+                end_ms: NOW_MS,
                 step_ms: 12 * MIN,
                 peer_view: None,
             },
             None => MetricQueryParams {
-                start_ms: T - 48 * HOUR,
-                end_ms: T,
+                start_ms: NOW_MS - 48 * HOUR,
+                end_ms: NOW_MS,
                 step_ms: 12 * MIN,
                 peer_view: None,
             },
         };
-        let expr = pulsus_promql::parse(q).expect("parses");
-        let a = StubServer::start(Mode::Code(60));
+        let expr = pulsus_promql::parse(query).expect("parses");
+        let server = StubServer::start(Mode::Code(60));
         let slot = LevelSlot::new();
         slot.set(Levels {
             levels: [60_000i64, 720_000]
@@ -16075,14 +16332,15 @@ pub(crate) mod statement_tests {
             shards: 1,
             counter_buckets: 0,
         });
-        let e = MetricsEngine::new(stub_client(&[&a]).await, cache, metrics_config())
+        let engine = MetricsEngine::new(stub_client(&[&server]).await, cache, metrics_config())
             .with_rollup_levels(Arc::new(slot))
             .explain_only();
-        let e = match cap {
-            Some(c) => e.with_statement_cap(c),
-            None => e,
+        let engine = match cap {
+            Some(c) => engine.with_statement_cap(c),
+            None => engine,
         };
-        e.query_explain_only(&tenant, &expr, &p, None, false)
+        engine
+            .query_explain_only(&tenant, &expr, &params, None, false)
             .await
             .unwrap_or_else(|err| panic!("{err:?}"))
     }
@@ -16164,7 +16422,7 @@ pub(crate) mod statement_tests {
         let node: Vec<usize> = uncapped.statements.iter().map(|s| s.sql.len()).collect();
         assert_eq!(node, vec![11_362], "the uncapped node's length");
         let mut failures = Vec::new();
-        for (row, q, cap, want) in [
+        for (row, query, cap, want) in [
             (
                 1,
                 sibling.as_str(),
@@ -16179,7 +16437,7 @@ pub(crate) mod statement_tests {
             (7, join, 11_362, (2, 0, 1, 1)),
         ] {
             NODE_RENDERS.with(|n| n.set(0));
-            let got = p4c_explain_only(q, None, Some(cap)).await;
+            let got = p4c_explain_only(query, None, Some(cap)).await;
             let rendered = NODE_RENDERS.with(|n| n.get());
             let declined = got
                 .explain
@@ -16205,11 +16463,11 @@ pub(crate) mod statement_tests {
     /// and are not counted on a range grid.
     #[tokio::test]
     async fn t_p4c_8b_the_count_stays_on_an_instant_grid() {
-        let q = r#"sum(rate(m_total{job="x"}[12m]) / rate(n_total{job="x"}[12m]))"#;
+        let query = r#"sum(rate(m_total{job="x"}[12m]) / rate(n_total{job="x"}[12m]))"#;
         let mut failures = Vec::new();
         for (what, instant, split) in [("instant", true, true), ("2-point range", false, false)] {
             COUNT_INPUTS.with(|c| c.set(Some((60_000, 1_048_577))));
-            let got = p4c_explain_only(q, Some(instant), None).await;
+            let got = p4c_explain_only(query, Some(instant), None).await;
             COUNT_INPUTS.with(|c| c.set(None));
             let declined = got
                 .explain
@@ -16292,10 +16550,12 @@ pub(crate) mod statement_tests {
                             }
                             continue;
                         }
-                        let mut a = header.clone();
-                        a.extend_from_slice(&first);
-                        let (a, b) = (block(&a).to_vec(), block(&second).to_vec());
-                        if !reply(&mut sock, &[a.clone(), b.clone()]) || sock.write_all(&a).is_err()
+                        let mut first_part = header.clone();
+                        first_part.extend_from_slice(&first);
+                        let (first_block, second_block) =
+                            (block(&first_part).to_vec(), block(&second).to_vec());
+                        if !reply(&mut sock, &[first_block.clone(), second_block.clone()])
+                            || sock.write_all(&first_block).is_err()
                         {
                             return;
                         }
@@ -16309,7 +16569,7 @@ pub(crate) mod statement_tests {
                             }
                             std::thread::sleep(std::time::Duration::from_millis(10));
                         }
-                        let _ = sock.write_all(&b);
+                        let _ = sock.write_all(&second_block);
                         let _ = sock.flush();
                         let _ = tx.send((target, body, waited_out));
                     }
@@ -16353,9 +16613,9 @@ pub(crate) mod statement_tests {
         let of = |stmt: &Statement| node_tables(stmt, &push, &fallbacks);
         let mut failures = Vec::new();
         // An unmarked table statement: refused, nothing sent.
-        let a = StubServer::start(Mode::Code(60));
-        let from = a.answered();
-        let e = engine(&a).await;
+        let server = StubServer::start(Mode::Code(60));
+        let from = server.answered();
+        let engine = engine(&server).await;
         let unmarked = Statement::unchecked_for_test(
             "SELECT gid, gi, agg FROM ids_lhs",
             ReadShape::Samples,
@@ -16364,42 +16624,42 @@ pub(crate) mod statement_tests {
             LabelSource::Groups,
         );
         let tables = of(&unmarked);
-        let got = e
+        let got = engine
             .range_rows(unmarked, &SampleBudget::new(100), tables)
             .await;
         if !matches!(&got, Err(ReadError::Contract(b)) if *b == UNCHECKED) {
             failures.push(format!("unmarked: {:?}", got.err()));
         }
-        if a.answered() != from || !a.recorded().is_empty() {
-            failures.push(format!("unmarked: {} sent", a.answered() - from));
+        if server.answered() != from || !server.recorded().is_empty() {
+            failures.push(format!("unmarked: {} sent", server.answered() - from));
         }
         // A marked one through the held server.
         let header = {
-            let mut h = vec![3u8];
+            let mut bytes = vec![3u8];
             for name in ["gid", "gi", "agg"] {
-                h.push(name.len() as u8);
-                h.extend_from_slice(name.as_bytes());
+                bytes.push(name.len() as u8);
+                bytes.extend_from_slice(name.as_bytes());
             }
             for ty in [
                 "Array(Tuple(String, String))",
                 "UInt32",
                 "Nullable(Float64)",
             ] {
-                h.push(ty.len() as u8);
-                h.extend_from_slice(ty.as_bytes());
+                bytes.push(ty.len() as u8);
+                bytes.extend_from_slice(ty.as_bytes());
             }
-            h
+            bytes
         };
-        let row = |gi: u32, v: f64| {
-            let mut r = vec![1u8];
+        let row = |gi: u32, value: f64| {
+            let mut bytes = vec![1u8];
             for s in [held_rows::KEY, "x"] {
-                r.push(s.len() as u8);
-                r.extend_from_slice(s.as_bytes());
+                bytes.push(s.len() as u8);
+                bytes.extend_from_slice(s.as_bytes());
             }
-            r.extend_from_slice(&gi.to_le_bytes());
-            r.push(0);
-            r.extend_from_slice(&v.to_le_bytes());
-            r
+            bytes.extend_from_slice(&gi.to_le_bytes());
+            bytes.push(0);
+            bytes.extend_from_slice(&value.to_le_bytes());
+            bytes
         };
         held_rows::TAKEN.store(0, std::sync::atomic::Ordering::SeqCst);
         let (port, rx) = held_server(header, row(0, 1.0), row(1, 2.0));
@@ -16416,10 +16676,10 @@ pub(crate) mod statement_tests {
         })
         .await
         .expect("connect to the held server");
-        let e = MetricsEngine::new(
+        let engine = MetricsEngine::new(
             client,
             std::sync::Arc::new(super::super::labels::LabelCache::new(
-                stub_client_of(&a).await,
+                stub_client_of(&server).await,
                 super::super::pass_failure_tests::cache_config(),
             )),
             crate::metrics::read_cache_stub_tests::metrics_config(),
@@ -16435,7 +16695,9 @@ pub(crate) mod statement_tests {
         if tables.len() != 1 {
             failures.push(format!("{} tables for one table side", tables.len()));
         }
-        let got = e.range_rows(marked, &SampleBudget::new(100), tables).await;
+        let got = engine
+            .range_rows(marked, &SampleBudget::new(100), tables)
+            .await;
         match rx.recv_timeout(std::time::Duration::from_secs(10)) {
             Ok((target, body, waited_out)) => {
                 if waited_out {
@@ -16455,7 +16717,7 @@ pub(crate) mod statement_tests {
         assert!(failures.is_empty(), "T-P3b-8:\n{}", failures.join("\n"));
     }
 
-    async fn stub_client_of(a: &StubServer) -> ChClient {
-        super::super::pass_failure_tests::stub_client(&[a]).await
+    async fn stub_client_of(server: &StubServer) -> ChClient {
+        super::super::pass_failure_tests::stub_client(&[server]).await
     }
 }

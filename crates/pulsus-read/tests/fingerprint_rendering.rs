@@ -78,8 +78,8 @@ fn literals() -> Vec<FpLiteral> {
 /// No boundary value appears written bare: every occurrence's preceding
 /// byte is the opening quote of `'<decimal>'`, alone or inside a call.
 fn assert_no_boundary_value_is_written_bare(site: &str, sql: &str) {
-    for v in BOUNDARY {
-        let decimal = v.to_string();
+    for value in BOUNDARY {
+        let decimal = value.to_string();
         let mut from = 0usize;
         while let Some(at) = sql[from..].find(&decimal) {
             let at = from + at;
@@ -111,8 +111,8 @@ fn assert_every_boundary_value_is_in_the_set_form(site: &str, sql: &str) {
         "{site}: the rendered statement does not carry the set {}\n{sql}",
         set_form()
     );
-    for v in BOUNDARY {
-        let call = format!("toUInt128('{v}')");
+    for value in BOUNDARY {
+        let call = format!("toUInt128('{value}')");
         assert!(
             !sql.contains(&call),
             "{site}: a set element is rendered as the call {call}\n{sql}"
@@ -278,7 +278,7 @@ fn site_6_discovery_fetch_multi_renders_the_set_form() {
         },
     )
     .expect("fits");
-    assert_every_boundary_value_is_in_the_set_form("discovery_fetch_multi", &sql);
+    assert_every_boundary_value_is_in_the_set_form("discovery_fetch_multi", sql.sql());
     let _ = DiscoveryFilter::default();
 }
 

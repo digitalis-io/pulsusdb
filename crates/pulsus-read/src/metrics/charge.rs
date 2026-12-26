@@ -393,8 +393,8 @@ impl Metered for RangeAggRow {
                 let cap = meter.cap;
                 let in_cap = |n: Option<u64>| n.is_some_and(|n| n > 0 && within_cap(n, cap));
                 match class {
-                    RangeClass::SeriesSentinel(n) => {
-                        meter.series_n = Some(n);
+                    RangeClass::SeriesSentinel(series) => {
+                        meter.series_n = Some(series);
                         if std::mem::take(&mut meter.hist_waiting) && in_cap(meter.series_n) {
                             meter
                                 .budget
@@ -601,12 +601,12 @@ mod tests {
         }
     }
 
-    fn labelled(arm: u8, t: i64, v: f64, labels: Option<&str>) -> LabelledPairedRow {
+    fn labelled(arm: u8, at_ms: i64, value: f64, labels: Option<&str>) -> LabelledPairedRow {
         LabelledPairedRow {
             arm,
             fingerprint: Fingerprint::from_raw(5),
-            t,
-            v,
+            t: at_ms,
+            v: value,
             h: labels
                 .map(|l| LabelledHistTuple {
                     hist: hist(),
@@ -692,14 +692,14 @@ mod tests {
                 .collect()
         };
         let fn_named = |names: &'static [&'static str]| {
-            move |l: &str| {
-                let l = l
+            move |line: &str| {
+                let line = line
                     .trim_start_matches("pub(crate) ")
                     .trim_start_matches("pub(super) ")
                     .trim_start_matches("pub ")
                     .trim_start_matches("async ");
                 names.iter().any(|n| {
-                    l.starts_with(&format!("fn {n}(")) || l.starts_with(&format!("fn {n}<"))
+                    line.starts_with(&format!("fn {n}(")) || line.starts_with(&format!("fn {n}<"))
                 })
             }
         };
@@ -736,29 +736,29 @@ mod tests {
         ];
         for (name, lines) in &files {
             let owners = blocks(lines, &fn_named(CLASSIFIERS));
-            for (i, l) in lines.iter().enumerate() {
-                let t = l.trim();
-                if t.starts_with("pub fn is_") || t.starts_with("fn is_") {
+            for (i, line) in lines.iter().enumerate() {
+                let code = line.trim();
+                if code.starts_with("pub fn is_") || code.starts_with("fn is_") {
                     continue;
                 }
-                if tests.iter().any(|tok| t.contains(tok)) && !within(&owners, i) {
-                    failures.push(format!("(a) {name}: `{t}` outside the classifiers"));
+                if tests.iter().any(|tok| code.contains(tok)) && !within(&owners, i) {
+                    failures.push(format!("(a) {name}: `{code}` outside the classifiers"));
                 }
             }
         }
         // (b) the budget is charged only by `take`, the copy charger and the
         // budget itself.
         for (name, lines) in &files {
-            let owners = blocks(lines, &|l: &str| {
-                l.starts_with("impl Metered for")
-                    || l.starts_with("macro_rules! every_row")
-                    || l.starts_with("impl CopyCharger")
-                    || l.starts_with("impl SampleBudget")
+            let owners = blocks(lines, &|line: &str| {
+                line.starts_with("impl Metered for")
+                    || line.starts_with("macro_rules! every_row")
+                    || line.starts_with("impl CopyCharger")
+                    || line.starts_with("impl SampleBudget")
             });
-            for (i, l) in lines.iter().enumerate() {
-                let t = l.trim();
-                if t.contains("charge_one(") && !within(&owners, i) {
-                    failures.push(format!("(b) {name}: `{t}`"));
+            for (i, line) in lines.iter().enumerate() {
+                let code = line.trim();
+                if code.contains("charge_one(") && !within(&owners, i) {
+                    failures.push(format!("(b) {name}: `{code}`"));
                 }
             }
         }
@@ -766,12 +766,13 @@ mod tests {
         // engine function.
         let exec = file("exec.rs");
         for (call, owner) in [
-            ("self.dispatch.fetch_rows_charged(", "fetch_charged"),
             ("self.dispatch.fetch_each_charged(", "fetch_each_charged"),
+            // Step 9c: a read whose rows are collected goes through it.
+            ("Vec::new();self.fetch_each_charged(", "fetch_charged"),
         ] {
             let owners = blocks(exec, &|l: &str| {
-                l.starts_with(&format!("async fn {owner}<"))
-                    || l.starts_with(&format!("async fn {owner}("))
+                l.starts_with(&format!("fn {owner}<"))
+                    || l.starts_with(&format!("async fn {owner}<"))
             });
             // Counted over the text with its whitespace removed, so a call
             // rustfmt breaks across lines is still one call.
@@ -792,14 +793,26 @@ mod tests {
                 ));
             }
         }
-        let probe_owners = blocks(exec, &fn_named(&["in_flight", "with_statement_probe"]));
+        let probe_owners = blocks(
+            exec,
+            &fn_named(&["fetch_each_charged", "with_statement_probe"]),
+        );
         let probes: Vec<usize> = (0..exec.len())
             .filter(|&i| exec[i].contains("self.statement_probe") && !within(&probe_owners, i))
             .collect();
-        if !probes.is_empty() || !exec.iter().any(|l| l.contains("fn in_flight(")) {
+        if !probes.is_empty() {
             failures.push(format!(
-                "(c) `self.statement_probe` outside `fn in_flight` at {probes:?}"
+                "(c) `self.statement_probe` outside the charged entry at {probes:?}"
             ));
+        }
+        // Step 9c: it is entered in one place, where the stream is drained.
+        let entered: Vec<(&str, usize)> = files
+            .iter()
+            .map(|(name, lines)| (name.as_str(), count(lines, "InFlight::enter(")))
+            .filter(|(_, n)| *n != 0)
+            .collect();
+        if entered != [("dispatch.rs", 1)] {
+            failures.push(format!("(c) `InFlight::enter(` in {entered:?}"));
         }
         // (d) no closure-era state.
         for token in ["mem_cap", "fetch_rows_charging"] {
@@ -850,11 +863,12 @@ mod tests {
             if name == "charge.rs" || name == "render/mod.rs" {
                 continue;
             }
-            for l in lines {
-                if l.match_indices("ChargeRule::")
-                    .any(|(at, _)| !pattern(&l[at..]))
+            for line in lines {
+                if line
+                    .match_indices("ChargeRule::")
+                    .any(|(at, _)| !pattern(&line[at..]))
                 {
-                    failures.push(format!("(f) {name} builds a rule: `{}`", l.trim()));
+                    failures.push(format!("(f) {name} builds a rule: `{}`", line.trim()));
                 }
             }
         }
