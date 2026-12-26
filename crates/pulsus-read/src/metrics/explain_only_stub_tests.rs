@@ -4708,7 +4708,7 @@ mod split_lookup {
         want(
             None,
             242_885,
-            30_740_018,
+            30_739_938,
             7_182_122,
             [321_062, 313_178, 7_182_122],
             376_360,
@@ -4717,7 +4717,7 @@ mod split_lookup {
         want(
             Some("t2"),
             242_885,
-            30_740_050,
+            30_739_970,
             7_182_122,
             [321_062, 313_178, 7_182_122],
             376_364,
@@ -4728,7 +4728,7 @@ mod split_lookup {
         want(
             None,
             118_719,
-            13_969_844,
+            13_969_764,
             3_557_146,
             [218_162, 210_278, 3_557_146],
             275_450,
@@ -4737,7 +4737,7 @@ mod split_lookup {
         want(
             Some("t2"),
             118_719,
-            13_969_876,
+            13_969_796,
             3_557_146,
             [218_162, 210_278, 3_557_146],
             275_454,
@@ -6822,6 +6822,11 @@ mod split_lookup {
             ///
             /// [`Pace`]: super::super::super::super::stub_server::Pace
             fn held(c: &Case, p: &MetricQueryParams) -> Held {
+                held_as(c, p, false)
+            }
+
+            /// [`held`], the query explained when `explained`.
+            fn held_as(c: &Case, p: &MetricQueryParams, explained: bool) -> Held {
                 use super::super::super::super::pass_failure_tests::stub_client_of;
                 use super::super::super::super::promql_recent::tests::alloc_meter;
                 use super::super::super::super::stub_server::Pace;
@@ -6850,7 +6855,12 @@ mod split_lookup {
                     for run in 0..6 {
                         let from = a.answered();
                         alloc_meter::watch();
-                        let got = e.query(&tenant(None), &expr, p).await;
+                        let got = if explained {
+                            let got = e.query_explained(&tenant(None), &expr, p).await;
+                            got.map(|_| ())
+                        } else {
+                            e.query(&tenant(None), &expr, p).await.map(|_| ())
+                        };
                         let peak = alloc_meter::stop();
                         assert!(got.is_ok(), "{}: {got:?}", c.name);
                         let sent = a.answered() - from;
@@ -8785,6 +8795,372 @@ mod split_lookup {
                         }
                     }
                     assert!(failures.is_empty(), "T9b6-2:\n{}", failures.join("\n"));
+                }
+            }
+
+            /// Issue #989 step 9b-7: what each node's rows decide, beside
+            /// other nodes' in one request.
+            mod s9b7 {
+                use super::s9b3::{JOB_X, members};
+                use super::*;
+
+                const GRID: &str = " AS grid_start";
+                const ONE_MEMBER: Option<&str> = Some(r#"["9060001"]"#);
+
+                /// A grouped instant's rows, read raw: group 0 at `v`.
+                fn run_of(v: f64) -> Reply {
+                    let mut out = Vec::new();
+                    for x in [0u32, 2, 5] {
+                        out.extend_from_slice(&x.to_le_bytes());
+                    }
+                    out.extend_from_slice(&v.to_le_bytes());
+                    out.push(1);
+                    Reply::Rows(level_runs_header()[1..6].to_vec(), out)
+                }
+
+                /// A level instant's rows: [`level_run`]'s, at `v`, the level
+                /// built to `built`.
+                fn level_run_of(v: f64, built: i64) -> Reply {
+                    let mut out = Vec::new();
+                    for (arm, lo, hi, agg) in [(0u8, 0u32, 0u32, built as f64), (5, 2, 5, v)] {
+                        out.push(arm);
+                        out.extend_from_slice(&0u32.to_le_bytes());
+                        out.extend_from_slice(&lo.to_le_bytes());
+                        out.extend_from_slice(&hi.to_le_bytes());
+                        out.extend_from_slice(&agg.to_le_bytes());
+                        out.push(1);
+                        out.extend_from_slice(&0i64.to_le_bytes());
+                    }
+                    Reply::Rows(level_runs_header(), out)
+                }
+
+                fn in_doubt() -> Reply {
+                    Reply::Rows(range_header(), sentinel("", "match", f64::NAN))
+                }
+
+                /// A verdict that finds nothing.
+                fn no_verdict() -> Reply {
+                    const PAIRS: &str = "Array(Tuple(String, String))";
+                    Reply::Empty(vec![
+                        ("e1", "UInt8"),
+                        ("sig", PAIRS),
+                        ("sample", PAIRS),
+                        ("duplicate", PAIRS),
+                    ])
+                }
+
+                /// The members of [`FOLLOWED`]'s last node: `m`'s second series.
+                fn second_members() -> Reply {
+                    let ids = Some(r#"["9060002"]"#);
+                    members((1, 1.), r#"[[["i","1"]]]"#, ids, false)
+                }
+
+                /// Two name-less aggregates, one member a group, a listed
+                /// read following each, around one answered at once.
+                const FOLLOWED: &str =
+                    r#"max by (job) ({job="x"}) or max by (i) (m) or min by (i) ({i="1"})"#;
+
+                /// [`FOLLOWED`]'s first replies, `direct` the middle node's.
+                fn followed(
+                    direct: Reply,
+                    first: Reply,
+                    second: Reply,
+                ) -> Vec<(&'static str, Reply)> {
+                    vec![
+                        ("IN ('i')", second_members()),
+                        (" AS mem", members((1, 1.), JOB_X, ONE_MEMBER, false)),
+                        ("CAST(['9060001', '9060002']", direct),
+                        ("'9060002'", second),
+                        (GRID, first),
+                    ]
+                }
+
+                fn cases() -> Vec<Case> {
+                    let e = ROUTED_END;
+                    let sides = move || {
+                        vec![
+                            ("'9060001'", float_rows(paired_header(), 0..1, e)),
+                            (PAIRED, float_rows(paired_header(), 200..201, e)),
+                        ]
+                    };
+                    let with = move |mut routes: Vec<(&'static str, Reply)>| {
+                        routes.extend(sides());
+                        routes
+                    };
+                    let raw = |name, rounds, routes| Case {
+                        levels: false,
+                        rounds,
+                        ..case(name, FOLLOWED, routes)
+                    };
+                    vec![
+                        // The first round: two level answers kept, built to
+                        // different steps; a raw range declined by its
+                        // histograms; a raw join whose match is in doubt.
+                        Case {
+                            n: 1,
+                            rounds: &[4, 2],
+                            ..case(
+                                "each outcome in one round",
+                                "max by (job) (m) or sum(rate(m[12m])) or sum(irate(n[12m])) \
+                                 or sum(irate(m[5m]) / on(job) irate(n[5m]))",
+                                with(vec![
+                                    (" AS row_shard", level_run_of(7., ENDS[1])),
+                                    (LEVEL, kept_row()),
+                                    ("AS e1", no_verdict()),
+                                    (" AS any_many", in_doubt()),
+                                    (GRID, node_histograms(1.)),
+                                ]),
+                            )
+                        },
+                        Case {
+                            rounds: &[2],
+                            ..case(
+                                "two level instants, each its own stage",
+                                "max by (job) (m) or min by (i) (n)",
+                                vec![
+                                    ("CAST(['9060201'", level_run_of(9., ENDS[1])),
+                                    (LEVEL, level_run_of(7., ENDS[2])),
+                                ],
+                            )
+                        },
+                        // Every kind kept at a level, then again raw: a range
+                        // declined by its histograms, a join in doubt, an
+                        // instant kept.
+                        Case {
+                            n: 1,
+                            rounds: &[4, 3],
+                            ..case(
+                                "each outcome in the raw round",
+                                "sum(rate(m[12m])) or max by (job) (m) \
+                                 or sum(rate(n[12m]) / on(job) irate(m[12m])) \
+                                 or max_over_time(h[12m])",
+                                with(vec![
+                                    (ROUTED, rr_hist_reply(1)),
+                                    (" AS row_shard", level_run()),
+                                    (LEVEL, kept_row()),
+                                    (" AS any_many", in_doubt()),
+                                    (" AS lookback", run_of(8.)),
+                                    (GRID, node_histograms(1.)),
+                                ]),
+                            )
+                        },
+                        raw(
+                            "two listed reads that follow",
+                            &[3, 2],
+                            followed(run_of(3.), run_of(5.), run_of(4.)),
+                        ),
+                        raw(
+                            "a listed read that follows, failing, after a node that fails",
+                            &[3, 2],
+                            followed(Reply::Code(62), run_of(5.), Reply::Code(47)),
+                        ),
+                        raw(
+                            "a listed read that follows, failing, before a node that fails",
+                            &[3, 2],
+                            followed(Reply::Code(62), Reply::Code(47), run_of(4.)),
+                        ),
+                        // The first's reply says one member a group and lists
+                        // none: nothing is sent for it, and the last's runs
+                        // are the last's.
+                        raw(
+                            "a listed read that follows, over no member, beside one over one",
+                            &[3, 1],
+                            vec![
+                                ("IN ('i')", second_members()),
+                                (" AS mem", members((1, 1.), JOB_X, None, false)),
+                                ("CAST(['9060001', '9060002']", run_of(5.)),
+                                ("'9060002'", run_of(4.)),
+                            ],
+                        ),
+                        // Each read's list passes the cap and its node does
+                        // not: pushed again raw, each looks its members up.
+                        Case {
+                            n: 200,
+                            cap: Some(9_000),
+                            rounds: &[3, 2],
+                            ..case(
+                                "two listed reads that follow in the raw round",
+                                "max by (job) (m) or max_over_time(h[12m]) or min by (i) (m)",
+                                vec![
+                                    (ROUTED, rr_hist_reply(1)),
+                                    (LEVEL, level_run()),
+                                    ("SELECT arm", Reply::Empty(routed_header())),
+                                    ("IN ('i')", second_members()),
+                                    (" AS mem", members((1, 1.), JOB_X, ONE_MEMBER, false)),
+                                    ("'9060002'", run_of(4.)),
+                                    (GRID, run_of(5.)),
+                                ],
+                            )
+                        },
+                    ]
+                }
+
+                /// **T9b7-1**: each case of [`cases`] in both tenants, whole,
+                /// as step 9b-6 answers it: what [`super::record`] holds.
+                #[tokio::test(flavor = "multi_thread")]
+                async fn t9b7_1_each_node_has_its_own_outcome() {
+                    let mut got = String::new();
+                    for c in cases() {
+                        for org in [None, Some("t2")] {
+                            got.push_str(&record(&c, org).await);
+                            got.push('\n');
+                        }
+                    }
+                    compare(
+                        "p9b7_rows.txt",
+                        &got,
+                        include_str!("../../tests/golden/promql_compiler/p9b7_rows.txt"),
+                    );
+                }
+
+                /// **T9b7-2**: requests of many nodes, over 20 series, hold no
+                /// more than recorded ([`held`]), to the byte, whatever their
+                /// rows decide: kept at a level; pushed again raw; followed by
+                /// a listed read; declined; in doubt.
+                #[test]
+                fn t9b7_2_no_outcome_holds_more() {
+                    let instant = |k: usize| format!("max by (job) (m) * {}", k + 1);
+                    let looked = |k: usize| format!("max by (job) ({{job=\"x\"}}) * {}", k + 1);
+                    let level = |k: usize| format!("sum(rate(m[12m])) * {}", k + 1);
+                    let range = |k: usize| format!("sum(rate(m[5m])) * {}", k + 1);
+                    let join =
+                        |k: usize| format!("sum(rate(m[5m]) / on(job) rate(n[5m])) * {}", k + 1);
+                    let of = |n: usize, f: &dyn Fn(usize) -> String| {
+                        (0..n).map(f).collect::<Vec<_>>().join(" or ")
+                    };
+                    let raw = " or max_over_time(h[12m])";
+                    let one = || members((1, 1.), JOB_X, ONE_MEMBER, false);
+                    let answered = || vec![(LEVEL, level_run()), (GRID, raw_run())];
+                    let again = || {
+                        vec![
+                            (ROUTED, rr_hist_reply(1)),
+                            (LEVEL, level_run()),
+                            ("SELECT arm", Reply::Empty(routed_header())),
+                            (GRID, raw_run()),
+                        ]
+                    };
+                    let counted = || {
+                        vec![
+                            (GRID, node_histograms(1.)),
+                            (PAIRED, float_rows(paired_header(), 0..20, ROUTED_END)),
+                        ]
+                    };
+                    let doubted = || {
+                        vec![
+                            ("AS e1", no_verdict()),
+                            (GRID, in_doubt()),
+                            (PAIRED, Reply::Empty(paired_header())),
+                        ]
+                    };
+                    let mut failures = Vec::new();
+                    for (name, q, levels, routes, statements, peaks) in [
+                        (
+                            "one level instant",
+                            of(1, &instant),
+                            true,
+                            answered(),
+                            1,
+                            [36172, 40985],
+                        ),
+                        (
+                            "twelve level instants",
+                            of(12, &instant),
+                            true,
+                            answered(),
+                            12,
+                            [288496, 384722],
+                        ),
+                        (
+                            "forty level instants",
+                            of(40, &instant),
+                            true,
+                            answered(),
+                            40,
+                            [1328936, 1984558],
+                        ),
+                        (
+                            "forty level ranges",
+                            of(40, &level),
+                            true,
+                            vec![(GRID, kept_row())],
+                            40,
+                            [1415776, 2189998],
+                        ),
+                        (
+                            "one instant again raw",
+                            of(1, &instant) + raw,
+                            true,
+                            again(),
+                            3,
+                            [56811, 65384],
+                        ),
+                        (
+                            "forty instants again raw",
+                            of(40, &instant) + raw,
+                            true,
+                            again(),
+                            81,
+                            [1355989, 2030676],
+                        ),
+                        (
+                            "one that a read follows",
+                            of(1, &looked),
+                            false,
+                            vec![(" AS mem", one()), (GRID, raw_run())],
+                            2,
+                            [33629, 41134],
+                        ),
+                        (
+                            "forty that a read follows",
+                            of(40, &looked),
+                            false,
+                            vec![(" AS mem", one()), (GRID, raw_run())],
+                            80,
+                            [732208, 1016710],
+                        ),
+                        (
+                            "one range declined",
+                            of(1, &range),
+                            false,
+                            counted(),
+                            2,
+                            [76847, 87169],
+                        ),
+                        (
+                            "forty ranges declined",
+                            of(40, &range),
+                            false,
+                            counted(),
+                            80,
+                            [1185370, 1590744],
+                        ),
+                        (
+                            "forty joins in doubt",
+                            of(40, &join),
+                            false,
+                            doubted(),
+                            160,
+                            [1693901, 2968827],
+                        ),
+                    ] {
+                        let c = Case {
+                            n: 20,
+                            levels,
+                            ..case(name, Box::leak(q.into_boxed_str()), routes)
+                        };
+                        for (explained, peak) in [false, true].into_iter().zip(peaks) {
+                            let got = held_as(&c, &grid(), explained);
+                            println!("T9b7-2 {name} {explained}: {} {}", got.statements, got.peak);
+                            if got.statements != statements || got.peak > peak {
+                                failures.push(format!(
+                                    "{name}, explained {explained}: {} statements, {} bytes, \
+                                     want {statements}, {peak}",
+                                    got.statements, got.peak
+                                ));
+                            }
+                        }
+                    }
+                    assert!(failures.is_empty(), "T9b7-2:\n{}", failures.join("\n"));
                 }
             }
         }
