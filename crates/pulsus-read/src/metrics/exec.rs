@@ -14032,6 +14032,7 @@ mod verdict_tests {
                     .chain(head.rfind("\n    pub fn "))
                     .chain(head.rfind("\n    pub(super) fn "))
                     .chain(head.rfind("\nfn "))
+                    .chain(head.rfind("\nasync fn "))
                     .chain(head.rfind("\npub fn "))
                     .chain(head.rfind("\npub(crate) fn "))
                     .chain(head.rfind("\npub(super) fn "))
@@ -14694,6 +14695,104 @@ mod verdict_tests {
             }
         }
         assert!(failures.is_empty(), "U9b6-1:\n{}", failures.join("\n"));
+    }
+
+    /// **U9b7-1** (issue #989 step 9b-7): what a pushed node's rows decide is
+    /// decided once, where they are read, for every kind of node and both
+    /// rounds; the driver takes the outcome and tells no kind apart; a node a
+    /// listed read is owed to is no reply until it is read; and the evaluator
+    /// is given the rows alone.
+    #[test]
+    fn u9b7_1_a_nodes_rows_are_judged_where_they_are_read() {
+        let text = include_str!("exec.rs");
+        let product = &text[..text.find("\nmod tests {").expect("the tests")];
+        let mut failures = Vec::new();
+        for (needle, want) in [
+            ("PushResult", &[][..]),
+            // The one decision, of a range node's rows and of an instant's,
+            // which one maker gives for a level's and a raw one's; and the
+            // sets it reads.
+            ("Fired::of(", &["run_push", "of_instant"]),
+            ("NodeReply::of_instant(", &["run_push", "instant"]),
+            ("then.has(Continuation::Histograms)", &["of"]),
+            ("then.has(Continuation::Reread)", &["staged", "of"]),
+            (
+                "Fired::Declined {",
+                &["continue_reads", "continue_reads", "of"],
+            ),
+            (
+                "Fired::Kept {",
+                &["continue_reads", "continue_reads", "of", "of"],
+            ),
+            // The re-read's records, made where a node is kept.
+            (".kept()", &["of"]),
+            // Why a node is discarded, and its stage.
+            ("Reason::Histograms", &["stage", "of"]),
+            ("Reason::Matched(", &["continue_reads", "stage", "of"]),
+            ("reason.stage(e)", &["continue_reads", "decline_node"]),
+            ("e.push(NODE_STAGE", &["stage"]),
+            ("=> HISTOGRAMS", &["stage"]),
+            ("=> MATCHING", &["stage"]),
+            // What a level's answer says, beside its rows.
+            ("lower_built(&mut built, b)", &["continue_reads"]),
+            ("served_note(", &["fetch_rollup", "run_push"]),
+            ("e.rollup = true", &["continue_reads"]),
+            // The nodes a listed read is owed to.
+            (
+                "Sent::Follow(",
+                &["follow_ups", "follow_results", "mem_result"],
+            ),
+            (
+                "follow_ups(",
+                &["follow_if_any", "follow_listed", "follow_listed"],
+            ),
+            // A node's rows, told apart by the evaluator alone.
+            ("Rows::Instant {", &["answer", "of_instant"]),
+            ("Rows::Range {", &["run_push", "answer"]),
+            (".answer(&token)", &["nodes_offloaded"]),
+            // An instant's runs, direct or followed: one reader, given the
+            // statement or none.
+            ("self.fetch_grouped_runs(", &["run_push", "follow_listed"]),
+            // What the raw round does not keep of its fallbacks' replies.
+            ("&mut None", &["take_raw_fallbacks"]),
+            ("take_raw_fallbacks(", &["continue_reads", "continue_reads"]),
+        ] {
+            let got = homes(product, needle);
+            if got != want {
+                failures.push(format!("`{needle}`: {got:?}, want {want:?}"));
+            }
+        }
+        // An instant with no statement has no runs: the reader says so, and
+        // neither of its callers.
+        let mut empty = homes(product, "Vec::new()");
+        empty.retain(|f| ["run_push", "follow_listed", "fetch_grouped_runs"].contains(&f.as_str()));
+        if empty != ["fetch_grouped_runs"] {
+            failures.push(format!("no runs, said in {empty:?}"));
+        }
+        // No set is held once the rows are read, but by a node still owed a
+        // read, whose reply it decides; no kept node holds what is sent.
+        for (head, words, times) in [
+            ("\nstruct NodeReply<'c> {", "Then", 0),
+            ("\nstruct NodeRows {", "Then|Fallback|KeptRead|MatchJoin", 0),
+            ("\nenum Rows {", "Then|Fallback|KeptRead|MatchJoin", 0),
+            ("\nstruct FollowUp {", "Then", 1),
+        ] {
+            let got = product.find(head).map(|at| {
+                let item = &product[at..];
+                let item: String = item[..item.find("\n}").expect("its end")]
+                    .lines()
+                    .filter(|l| !l.trim_start().starts_with("//"))
+                    .collect();
+                regex::Regex::new(&format!(r"\b(?:{words})\b"))
+                    .expect("a pattern")
+                    .find_iter(&item)
+                    .count()
+            });
+            if got != Some(times) {
+                failures.push(format!("`{}`: {got:?} of {words}", head.trim()));
+            }
+        }
+        assert!(failures.is_empty(), "U9b7-1:\n{}", failures.join("\n"));
     }
 
     /// **U9b2-1** (issue #989 step 9b-2): each decision of a fallback is made
