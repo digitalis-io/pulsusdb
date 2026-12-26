@@ -1870,7 +1870,7 @@ mod tests {
                 .map(|i| Fingerprint::from_raw(9_100_000 + i).sql_literal())
                 .collect()
         }
-        fn m(op: MatchOp, key: &str, value: &str) -> LabelMatcher {
+        fn matcher(op: MatchOp, key: &str, value: &str) -> LabelMatcher {
             LabelMatcher {
                 key: key.into(),
                 op,
@@ -1888,51 +1888,66 @@ mod tests {
             end_ms: NOW_MS,
         };
         let matcher_sets: Vec<(&str, Vec<LabelMatcher>)> = vec![
-            ("eq", vec![m(MatchOp::Eq, "job", "x")]),
+            ("eq", vec![matcher(MatchOp::Eq, "job", "x")]),
             (
                 "eq+re",
-                vec![m(MatchOp::Eq, "job", "x"), m(MatchOp::Re, "i", "a|b")],
+                vec![
+                    matcher(MatchOp::Eq, "job", "x"),
+                    matcher(MatchOp::Re, "i", "a|b"),
+                ],
             ),
             (
                 "eq+neq",
-                vec![m(MatchOp::Eq, "job", "x"), m(MatchOp::Neq, "i", "a")],
+                vec![
+                    matcher(MatchOp::Eq, "job", "x"),
+                    matcher(MatchOp::Neq, "i", "a"),
+                ],
             ),
-            ("re", vec![m(MatchOp::Re, "job", "x|y")]),
-            ("nre", vec![m(MatchOp::Nre, "job", "y")]),
-            ("eq-empty", vec![m(MatchOp::Eq, "job", "")]),
+            ("re", vec![matcher(MatchOp::Re, "job", "x|y")]),
+            ("nre", vec![matcher(MatchOp::Nre, "job", "y")]),
+            ("eq-empty", vec![matcher(MatchOp::Eq, "job", "")]),
             (
                 "eq+re+neq",
                 vec![
-                    m(MatchOp::Eq, "job", "x"),
-                    m(MatchOp::Re, "i", "a|b"),
-                    m(MatchOp::Neq, "z", "q"),
+                    matcher(MatchOp::Eq, "job", "x"),
+                    matcher(MatchOp::Re, "i", "a|b"),
+                    matcher(MatchOp::Neq, "z", "q"),
                 ],
             ),
             (
                 "eq+neq-empty",
-                vec![m(MatchOp::Eq, "job", "x"), m(MatchOp::Neq, "i", "")],
+                vec![
+                    matcher(MatchOp::Eq, "job", "x"),
+                    matcher(MatchOp::Neq, "i", ""),
+                ],
             ),
             (
                 "eq+re-matches-empty",
-                vec![m(MatchOp::Eq, "job", "x"), m(MatchOp::Re, "i", "a|")],
+                vec![
+                    matcher(MatchOp::Eq, "job", "x"),
+                    matcher(MatchOp::Re, "i", "a|"),
+                ],
             ),
             (
                 "eq+nre-matches-empty",
-                vec![m(MatchOp::Eq, "job", "x"), m(MatchOp::Nre, "i", "a|")],
+                vec![
+                    matcher(MatchOp::Eq, "job", "x"),
+                    matcher(MatchOp::Nre, "i", "a|"),
+                ],
             ),
             (
                 "eq+neq+neq",
                 vec![
-                    m(MatchOp::Eq, "job", "x"),
-                    m(MatchOp::Neq, "i", "a"),
-                    m(MatchOp::Neq, "z", "q"),
+                    matcher(MatchOp::Eq, "job", "x"),
+                    matcher(MatchOp::Neq, "i", "a"),
+                    matcher(MatchOp::Neq, "z", "q"),
                 ],
             ),
             // A label value holding a FROM, a WHERE and a table name:
             // quoted, so never a read.
             (
                 "eq-quoted-from",
-                vec![m(MatchOp::Eq, "job", "a FROM metric_samples WHERE b")],
+                vec![matcher(MatchOp::Eq, "job", "a FROM metric_samples WHERE b")],
             ),
         ];
         let indexed = SeriesTables {
@@ -2039,7 +2054,7 @@ mod tests {
                                 tenant,
                                 "metric_series",
                                 labels_table,
-                                &[m(MatchOp::Re, "__name__", "m_.*")],
+                                &[matcher(MatchOp::Re, "__name__", "m_.*")],
                                 ms,
                                 window,
                             ),
@@ -3234,8 +3249,8 @@ mod tests {
                 continue;
             }
             let line = |at: usize| text[..at].matches('\n').count() + 1;
-            for m in raw.find_iter(&text) {
-                failures.push(format!("{name}:{}: `Fingerprint`", line(m.start())));
+            for found in raw.find_iter(&text) {
+                failures.push(format!("{name}:{}: `Fingerprint`", line(found.start())));
             }
             if name != "render/tenancy.rs" {
                 for (at, _) in text.match_indices("sql_literal") {

@@ -138,8 +138,8 @@ impl SourceName for PqlSource {
         self.0
     }
 
-    fn named(s: SourceRef) -> Self {
-        PqlSource(s)
+    fn named(source: SourceRef) -> Self {
+        PqlSource(source)
     }
 }
 
@@ -318,9 +318,9 @@ impl Lang for Pql {
     /// value carries no separator — and that is the safe direction: the
     /// core compares it against a ceiling, so over-counting can only make
     /// it cut earlier.
-    fn handoff_cost(n: u64) -> HandoffCost {
+    fn handoff_cost(values: u64) -> HandoffCost {
         HandoffCost {
-            text_bytes: 17 + n * 43,
+            text_bytes: 17 + values * 43,
             ast_elements: 4,
         }
     }
@@ -382,9 +382,9 @@ impl Lower<Pql> for NodeLower {
     /// the binary-operator tree — is unwritten rather than unwritable,
     /// and a `Never` here would put a word on a public surface that no
     /// code can produce.
-    fn capability(&self, s: &PqlLink, rel: &Relation<Pql>) -> Capability {
+    fn capability(&self, link: &PqlLink, rel: &Relation<Pql>) -> Capability {
         if let PqlShape::GroupedRuns { node } = rel.shape
-            && let PqlLink::Node(NodeKind::Aggregate(_, _, pos)) = s
+            && let PqlLink::Node(NodeKind::Aggregate(_, _, pos)) = link
             && *pos == node
         {
             return Capability::Yes;
@@ -548,19 +548,24 @@ impl Owner {
 /// the counting are stated.
 pub fn chain_of(plan: &pulsus_promql::QueryPlan) -> Vec<Chain> {
     let flat = flatten(&plan.root);
-    let n = flat.nodes.len();
+    let node_count = flat.nodes.len();
 
     // Pass 2: each node's owner, folded upward. Reverse pre-order, so a
     // node is merged into its parent after every one of its descendants
     // has been merged into it.
     let mut owner = flat.direct;
-    for i in (0..n).rev() {
-        let (Some(mine), Some(Some(p))) = (owner.get(i).copied(), flat.parent.get(i).copied())
+    for i in (0..node_count).rev() {
+        let (Some(mine), Some(Some(parent_index))) =
+            (owner.get(i).copied(), flat.parent.get(i).copied())
         else {
             continue;
         };
-        let merged = owner.get(p).copied().unwrap_or(Owner::None).merge(mine);
-        owner.set(p, merged);
+        let merged = owner
+            .get(parent_index)
+            .copied()
+            .unwrap_or(Owner::None)
+            .merge(mine);
+        owner.set(parent_index, merged);
     }
 
     // Pass 3: one bucket per entry, filled in ONE pass over the nodes.
@@ -649,15 +654,15 @@ mod counted {
         /// which is what the round-4 probe exploited when only finished
         /// collections were counted.
         #[inline]
-        pub(crate) fn push(&mut self, v: T) {
+        pub(crate) fn push(&mut self, value: T) {
             super::charge(1);
-            self.0.push(v);
+            self.0.push(value);
         }
 
         /// Appends every element of `it`, charged one by one.
         pub(super) fn extend(&mut self, it: impl Iterator<Item = T>) {
-            for v in it {
-                self.push(v);
+            for value in it {
+                self.push(value);
             }
         }
 
@@ -713,18 +718,18 @@ mod counted {
     impl<T: Copy, C: DerefMut<Target = [T]>> Counted<C> {
         /// Replaces one element. Charged: a write is an access.
         #[inline]
-        pub(super) fn set(&mut self, i: usize, v: T) {
+        pub(super) fn set(&mut self, i: usize, value: T) {
             super::charge(1);
-            self.0[i] = v;
+            self.0[i] = value;
         }
 
         /// Replaces one element if there is one there. Charged once
         /// whether or not there is, because the reach is the work.
         #[inline]
-        pub(super) fn try_set(&mut self, i: usize, v: T) {
+        pub(super) fn try_set(&mut self, i: usize, value: T) {
             super::charge(1);
             if let Some(slot) = self.0.get_mut(i) {
-                *slot = v;
+                *slot = value;
             }
         }
     }
@@ -734,10 +739,10 @@ mod counted {
         /// reaching it, which is what a per-entry scan over the outer
         /// collection would pay per entry.
         #[inline]
-        pub(super) fn push_into(&mut self, i: usize, v: T) {
+        pub(super) fn push_into(&mut self, i: usize, value: T) {
             super::charge(1);
             if let Some(inner) = self.0.get_mut(i) {
-                inner.push(v);
+                inner.push(value);
             }
         }
 
@@ -765,7 +770,7 @@ use counted::Counted;
 /// `&*reads` does not compile.
 pub(crate) type SelectorReads = Counted<Vec<SelectorRead>>;
 
-/// Charges `n` element accesses.
+/// Charges `accesses` element accesses.
 ///
 /// **Test-only, and nothing at all in every other build** — measured on
 /// both built libraries, and the artifact is named in the notes because
@@ -774,8 +779,8 @@ pub(crate) type SelectorReads = Counted<Vec<SelectorRead>>;
 /// fail, and a wall clock is not one: a clock is not scale-invariant and
 /// measures the machine rather than the algorithm.
 #[cfg(test)]
-fn charge(n: u64) {
-    WORK.with(|c| c.set(c.get() + n));
+fn charge(accesses: u64) {
+    WORK.with(|c| c.set(c.get() + accesses));
 }
 
 #[cfg(not(test))]
@@ -787,11 +792,11 @@ thread_local! {
     static WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Runs `f` and reports the element accesses charged while it ran.
+/// Runs `run` and reports the element accesses charged while it ran.
 #[cfg(test)]
-fn work_of<T>(f: impl FnOnce() -> T) -> (T, u64) {
+fn work_of<T>(run: impl FnOnce() -> T) -> (T, u64) {
     WORK.with(|c| c.set(0));
-    let out = f();
+    let out = run();
     (out, WORK.with(std::cell::Cell::get))
 }
 
@@ -835,8 +840,8 @@ fn flatten(root: &PlanExpr) -> Flat<'_> {
         // Pushed in reverse so the first child is popped first and the
         // flattened order is a genuine pre-order.
         let arity = kids.len();
-        for k in (0..arity).rev() {
-            if let Some(child) = kids.get(k).copied() {
+        for kid_index in (0..arity).rev() {
+            if let Some(child) = kids.get(kid_index).copied() {
                 stack.push((child, Some(i)));
             }
         }
@@ -859,8 +864,8 @@ fn flatten(root: &PlanExpr) -> Flat<'_> {
 /// `Info::info_selector` IS read, because the synthetic metadata selector
 /// is a selector-list entry that appears nowhere in the tree — which is
 /// why `info(m)` consumes two entries and is on no chain.
-fn direct_owner(e: &PlanExpr) -> Owner {
-    match e {
+fn direct_owner(expr: &PlanExpr) -> Owner {
+    match expr {
         PlanExpr::Selector(id) => Owner::One(*id),
         PlanExpr::RangeVector { source }
         | PlanExpr::RangeFn { source, .. }
@@ -905,8 +910,8 @@ fn direct_owner(e: &PlanExpr) -> Owner {
 /// `RangeSource` reach it through [`range_source_child`]. Skipping that
 /// one arm stops the entry set propagating and drops every link above a
 /// sub-query source off its chain.
-fn children<'a>(e: &'a PlanExpr, out: &mut Counted<Vec<&'a PlanExpr>>) {
-    match e {
+fn children<'a>(plan_expr: &'a PlanExpr, out: &mut Counted<Vec<&'a PlanExpr>>) {
+    match plan_expr {
         PlanExpr::Selector(_)
         | PlanExpr::Time
         | PlanExpr::Scalar(_)
@@ -977,8 +982,8 @@ fn range_source_child<'a>(source: &'a RangeSource, out: &mut Counted<Vec<&'a Pla
 
 /// The link a plan-tree node becomes, or `None` for the five variants
 /// that are on no chain. **No `_` arm.**
-fn node_kind(e: &PlanExpr) -> Option<NodeKind> {
-    Some(match e {
+fn node_kind(expr: &PlanExpr) -> Option<NodeKind> {
+    Some(match expr {
         PlanExpr::RangeVector { .. } => NodeKind::RangeVector,
         PlanExpr::RangeFn { func, .. } => NodeKind::RangeFn(*func),
         PlanExpr::OverTime { func, .. } => NodeKind::OverTime(*func),
@@ -1067,8 +1072,8 @@ fn stage_name(link: &PqlLink) -> String {
     }
 }
 
-fn range_fn_name(f: RangeFn) -> &'static str {
-    match f {
+fn range_fn_name(func: RangeFn) -> &'static str {
+    match func {
         RangeFn::Rate => "rate",
         RangeFn::Irate => "irate",
         RangeFn::Increase => "increase",
@@ -1076,8 +1081,8 @@ fn range_fn_name(f: RangeFn) -> &'static str {
     }
 }
 
-fn over_time_name(f: OverTimeFn) -> &'static str {
-    match f {
+fn over_time_name(func: OverTimeFn) -> &'static str {
+    match func {
         OverTimeFn::Avg => "avg",
         OverTimeFn::Min => "min",
         OverTimeFn::Max => "max",
@@ -1100,16 +1105,16 @@ fn over_time_name(f: OverTimeFn) -> &'static str {
     }
 }
 
-fn over_time_param_name(f: OverTimeParamFn) -> &'static str {
-    match f {
+fn over_time_param_name(func: OverTimeParamFn) -> &'static str {
+    match func {
         OverTimeParamFn::Quantile => "quantile",
         OverTimeParamFn::PredictLinear => "predict_linear",
         OverTimeParamFn::DoubleExpSmoothing => "double_exponential_smoothing",
     }
 }
 
-fn histogram_accessor_name(f: HistogramAccessorFn) -> &'static str {
-    match f {
+fn histogram_accessor_name(func: HistogramAccessorFn) -> &'static str {
+    match func {
         HistogramAccessorFn::Count => "count",
         HistogramAccessorFn::Sum => "sum",
         HistogramAccessorFn::Avg => "avg",
@@ -1164,8 +1169,8 @@ fn set_op_name(op: SetOp) -> &'static str {
     }
 }
 
-fn math_fn_name(f: MathFn) -> &'static str {
-    match f {
+fn math_fn_name(func: MathFn) -> &'static str {
+    match func {
         MathFn::Abs => "abs",
         MathFn::Ceil => "ceil",
         MathFn::Floor => "floor",
@@ -1196,16 +1201,16 @@ fn math_fn_name(f: MathFn) -> &'static str {
     }
 }
 
-fn scalar_fn_name(f: ScalarFn) -> &'static str {
-    match f {
+fn scalar_fn_name(func: ScalarFn) -> &'static str {
+    match func {
         ScalarFn::Pi => "pi",
         ScalarFn::MaxOf => "max_of",
         ScalarFn::MinOf => "min_of",
     }
 }
 
-fn date_fn_name(f: DateFn) -> &'static str {
-    match f {
+fn date_fn_name(func: DateFn) -> &'static str {
+    match func {
         DateFn::Year => "year",
         DateFn::Month => "month",
         DateFn::DayOfMonth => "day_of_month",
@@ -1336,8 +1341,8 @@ mod tests {
         }
     }
 
-    fn planned(q: &str) -> pulsus_promql::QueryPlan {
-        pulsus_promql::plan(&parse(q).expect("parse"), plan_params()).expect("plan")
+    fn planned(query: &str) -> pulsus_promql::QueryPlan {
+        pulsus_promql::plan(&parse(query).expect("parse"), plan_params()).expect("plan")
     }
 
     /// Every one of the 24 `NodeKind`s, each carrying a payload where it
@@ -1442,17 +1447,17 @@ mod tests {
     /// residual; and `capability` names no operator.
     #[test]
     fn t_p4a_12_only_the_pushed_node_lowers() {
-        let links = |q: &str| -> Vec<(String, String)> {
-            let shapes = rendered_plan(q);
-            let v = serde_json::to_value(&shapes[0]).expect("serialize");
-            v["links"]
+        let links = |query: &str| -> Vec<(String, String)> {
+            let shapes = rendered_plan(query);
+            let json = serde_json::to_value(&shapes[0]).expect("serialize");
+            json["links"]
                 .as_array()
                 .expect("links")
                 .iter()
-                .map(|l| {
+                .map(|link| {
                     (
-                        l["stage"].as_str().expect("stage").to_string(),
-                        l["how"].as_str().expect("how").to_string(),
+                        link["stage"].as_str().expect("stage").to_string(),
+                        link["how"].as_str().expect("how").to_string(),
                     )
                 })
                 .collect()
@@ -1475,7 +1480,7 @@ mod tests {
         );
         let src = include_str!("compile.rs");
         let at = src
-            .find("    fn capability(&self, s: &PqlLink")
+            .find("    fn capability(&self, link: &PqlLink")
             .expect("capability");
         let end = src[at..]
             .find("Capability::No(BlockReason::NotYetLowered)")
@@ -1570,16 +1575,16 @@ mod tests {
             -9_223_372_036_855,
         ];
         for ms in cases {
-            let b = request_bounds(&MetricQueryParams {
+            let bounds = request_bounds(&MetricQueryParams {
                 start_ms: ms,
                 end_ms: ms,
                 step_ms: ms,
                 peer_view: None,
             });
             let expected = ms.saturating_mul(1_000_000);
-            assert_eq!(b.start_ns, expected, "start_ns at {ms} ms");
-            assert_eq!(b.end_ns, expected, "end_ns at {ms} ms");
-            assert_eq!(b.step_ns, Some(expected), "step_ns at {ms} ms");
+            assert_eq!(bounds.start_ns, expected, "start_ns at {ms} ms");
+            assert_eq!(bounds.end_ns, expected, "end_ns at {ms} ms");
+            assert_eq!(bounds.step_ns, Some(expected), "step_ns at {ms} ms");
         }
         // The two readings, side by side at the boundary.
         assert_eq!(
@@ -1617,24 +1622,24 @@ mod tests {
     /// under-counts**, at the boundary rather than at a dramatic value.
     #[test]
     fn handoff_cost_bounds_the_rendered_fingerprint_list() {
-        for n in [0usize, 1, 2, 500] {
-            let fps = vec![pulsus_model::Fingerprint::from_raw(u128::MAX).sql_literal(); n];
+        for length in [0usize, 1, 2, 500] {
+            let fps = vec![pulsus_model::Fingerprint::from_raw(u128::MAX).sql_literal(); length];
             let rendered = super::super::render::sample::render_fingerprint_list(&fps);
             let frame = "fingerprint IN ()".len();
             assert_eq!(frame, 17, "the frame this constant counts");
-            let cost = Pql::handoff_cost(n as u64);
+            let cost = Pql::handoff_cost(length as u64);
             let actual = (rendered.len() + frame) as u64;
             assert!(
                 cost.text_bytes >= actual,
-                "n={n}: {} must not under-count {actual}",
+                "n={length}: {} must not under-count {actual}",
                 cost.text_bytes
             );
             assert!(
                 cost.text_bytes - actual <= 2,
-                "n={n}: over-count {} exceeds the one missing separator",
+                "n={length}: over-count {} exceeds the one missing separator",
                 cost.text_bytes - actual
             );
-            assert_eq!(cost.ast_elements, 4, "n={n}: ast elements");
+            assert_eq!(cost.ast_elements, 4, "n={length}: ast elements");
         }
     }
 
@@ -1885,8 +1890,8 @@ mod tests {
 
         let mut rows: Vec<(usize, usize, usize, u64)> = Vec::new();
         for terms in ROWS.map(|r| r.0) {
-            let q = wide_query(terms);
-            let plan = planned(&q);
+            let query = wide_query(terms);
+            let plan = planned(&query);
             assert_eq!(plan.selectors.len(), terms, "{terms}: entries");
             // One recorded read per entry, so every chain finds one and
             // the lookup is exercised once per chain — the path the
@@ -1923,7 +1928,7 @@ mod tests {
                 "{terms} entries, {nodes} nodes, {} query bytes: building the plans took {work} \
                  element accesses, over the bound of {bound}. A pass over every node inside the \
                  per-entry loop, or a search of the reads per chain, is what puts it there.",
-                q.len()
+                query.len()
             );
             // **What the per-chain callees are handed is linear too.**
             // `stage_names`, `lower_chain`, `plan_of` and `shape` are
@@ -1937,7 +1942,7 @@ mod tests {
                 links <= terms + nodes,
                 "{terms} entries, {nodes} nodes: the chains carry {links} links between them,                  more than one per entry plus one per node, so the callees are handed more than                  linear work"
             );
-            rows.push((terms, nodes, q.len(), work));
+            rows.push((terms, nodes, query.len(), work));
         }
         assert_eq!(
             rows,
@@ -2072,8 +2077,8 @@ mod tests {
         ];
         const ALLOWED: [&str; 2] = ["push", "extend"];
 
-        fn named(e: &syn::Expr, name: &str) -> bool {
-            matches!(e, syn::Expr::Path(p) if p.path.is_ident(name))
+        fn named(expr: &syn::Expr, name: &str) -> bool {
+            matches!(expr, syn::Expr::Path(p) if p.path.is_ident(name))
         }
 
         struct Uses<'a> {
@@ -2082,17 +2087,17 @@ mod tests {
         }
 
         impl<'ast> Visit<'ast> for Uses<'_> {
-            fn visit_expr(&mut self, e: &'ast syn::Expr) {
-                match e {
-                    syn::Expr::MethodCall(c) if named(&c.receiver, self.name) => {
-                        let m = c.method.to_string();
-                        if !ALLOWED.contains(&m.as_str()) {
-                            self.bad.push(format!("{}.{m}(…)", self.name));
+            fn visit_expr(&mut self, expr: &'ast syn::Expr) {
+                match expr {
+                    syn::Expr::MethodCall(call) if named(&call.receiver, self.name) => {
+                        let method = call.method.to_string();
+                        if !ALLOWED.contains(&method.as_str()) {
+                            self.bad.push(format!("{}.{method}(…)", self.name));
                         }
                         // The receiver is accounted for; only the
                         // arguments are still to visit.
-                        for a in &c.args {
-                            self.visit_expr(a);
+                        for argument in &call.args {
+                            self.visit_expr(argument);
                         }
                         return;
                     }
@@ -2107,7 +2112,7 @@ mod tests {
                     }
                     _ => {}
                 }
-                syn::visit::visit_expr(self, e);
+                syn::visit::visit_expr(self, expr);
             }
         }
 
@@ -2115,9 +2120,9 @@ mod tests {
         struct Locals(Vec<syn::Local>);
 
         impl<'ast> Visit<'ast> for Locals {
-            fn visit_local(&mut self, l: &'ast syn::Local) {
-                self.0.push(l.clone());
-                syn::visit::visit_local(self, l);
+            fn visit_local(&mut self, local: &'ast syn::Local) {
+                self.0.push(local.clone());
+                syn::visit::visit_local(self, local);
             }
         }
 
@@ -2126,8 +2131,8 @@ mod tests {
         fn plain_collection(local: &syn::Local) -> Option<String> {
             let (name, ty) = match &local.pat {
                 syn::Pat::Ident(i) => (i.ident.to_string(), None),
-                syn::Pat::Type(t) => match &*t.pat {
-                    syn::Pat::Ident(i) => (i.ident.to_string(), Some(&*t.ty)),
+                syn::Pat::Type(typed) => match &*typed.pat {
+                    syn::Pat::Ident(i) => (i.ident.to_string(), Some(&*typed.ty)),
                     _ => return None,
                 },
                 _ => return None,
@@ -2139,8 +2144,8 @@ mod tests {
                 .init
                 .as_ref()
                 .map(|i| {
-                    let e = &*i.expr;
-                    quote::quote!(#e).to_string()
+                    let init = &*i.expr;
+                    quote::quote!(#init).to_string()
                 })
                 .unwrap_or_default();
             let counted = ty_text.contains("Counted") || init_text.contains("Counted");
@@ -2155,8 +2160,10 @@ mod tests {
         let mut examined: Vec<String> = Vec::new();
         let mut problems: Vec<String> = Vec::new();
         for item in &file.items {
-            let syn::Item::Fn(f) = item else { continue };
-            let name = f.sig.ident.to_string();
+            let syn::Item::Fn(function) = item else {
+                continue;
+            };
+            let name = function.sig.ident.to_string();
             let Some(which) = WALK.iter().find(|w| **w == name) else {
                 continue;
             };
@@ -2166,7 +2173,7 @@ mod tests {
             // likeliest place for a scan, and a check that looked only
             // at the outermost statements would not see it.
             let mut locals = Locals(Vec::new());
-            locals.visit_block(&f.block);
+            locals.visit_block(&function.block);
             for local in locals.0 {
                 let Some(binding) = plain_collection(&local) else {
                     continue;
@@ -2176,7 +2183,7 @@ mod tests {
                     name: &binding,
                     bad: Vec::new(),
                 };
-                uses.visit_block(&f.block);
+                uses.visit_block(&function.block);
                 for bad in uses.bad {
                     problems.push(format!(
                         "{name}: `{binding}` is a plain collection and is READ as `{bad}`. A \

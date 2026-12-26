@@ -1157,8 +1157,8 @@ impl MetricsEngine {
     /// its client was bound.
     pub fn server_failure(&self) -> Option<pulsus_clickhouse::ServerFailure> {
         #[cfg(test)]
-        if let Some(f) = &self.injected_failure {
-            return Some(f.clone());
+        if let Some(failure) = &self.injected_failure {
+            return Some(failure.clone());
         }
         self.dispatch.server_failure()
     }
@@ -1948,8 +1948,8 @@ impl MetricsEngine {
                 Fired::Kept { again, built: at } => {
                     // P3-cut: a kept node's observed point, already in step
                     // time (a pushed selector has no offset and no `@`).
-                    if let Some(b) = at {
-                        lower_built(&mut built, b);
+                    if let Some(built_ms) = at {
+                        lower_built(&mut built, built_ms);
                     }
                     if let Some(trace) = explain.as_mut() {
                         trace.kept(cq, &node, at, again.is_some());
@@ -2058,8 +2058,8 @@ impl MetricsEngine {
                 }
             }
         }
-        if let Some((_, e)) = raised {
-            return Err(ReadError::Promql(e));
+        if let Some((_, error)) = raised {
+            return Err(ReadError::Promql(error));
         }
         // Step 6.4a: round 2's phase, checked before it is sent.
         self.check_phase(
@@ -2243,8 +2243,8 @@ impl MetricsEngine {
                 cq,
             ),
             Phase::Reread { plan, again } => {
-                for (selector, a) in again {
-                    let stmt = self.render_again(cq, &plan.selectors[*selector], a)?;
+                for (selector, reread) in again {
+                    let stmt = self.render_again(cq, &plan.selectors[*selector], reread)?;
                     check::phase(std::iter::once(&stmt), cq)?;
                 }
                 Ok(())
@@ -2981,9 +2981,9 @@ impl MetricsEngine {
         // Name and labels per resolved series ID (issue #623). The fetch
         // reads exactly these IDs, so every row it returns has an entry.
         let mut labels_by: HashMap<Fingerprint, (String, LabelSet)> = HashMap::new();
-        for g in groups {
-            for (fp, labels) in g.series {
-                labels_by.insert(fp, (g.metric_name.clone(), labels));
+        for group in groups {
+            for (fp, labels) in group.series {
+                labels_by.insert(fp, (group.metric_name.clone(), labels));
             }
         }
 
@@ -3159,9 +3159,9 @@ impl MetricsEngine {
                 let last = 63 - mask.leading_zeros() as usize;
                 let mut rest = mask & !(1u64 << last);
                 while rest != 0 {
-                    let k = rest.trailing_zeros() as usize;
+                    let read_index = rest.trailing_zeros() as usize;
                     rest &= rest - 1;
-                    push(k, paired.clone())?;
+                    push(read_index, paired.clone())?;
                 }
                 push(last, paired)
             },
@@ -3229,8 +3229,8 @@ impl MetricsEngine {
                         .await?
                     }
                 };
-                if let Some(p) = &self.split_probe {
-                    p(sel.id, &paired)
+                if let Some(probe) = &self.split_probe {
+                    probe(sel.id, &paired)
                 }
                 if read_was_merged {
                     let name = metric_name.to_string();
@@ -3603,7 +3603,7 @@ impl MetricsEngine {
         let hist_n = rows
             .iter()
             .find(|r| super::rollup::routed_is_hist_n(r))
-            .map_or(0, |r| r.t);
+            .map_or(0, |r| r.time_or_count);
         if hist_n > 0 {
             scope.saw_histograms();
             let labels = routed_labels(
@@ -3653,7 +3653,7 @@ impl MetricsEngine {
                 res_ms,
                 row: super::rollup::LevelRow {
                     fingerprint: row.fingerprint,
-                    t_end: row.t,
+                    t_end: row.time_or_count,
                     t_last: row.t_last,
                     last: row.last,
                     min: row.min,
@@ -3680,7 +3680,7 @@ impl MetricsEngine {
         let runs: Vec<(u32, i64)> = rows
             .iter()
             .filter(|r| super::rollup::routed_is_run(r))
-            .map(|r| (r.shard, r.t))
+            .map(|r| (r.shard, r.time_or_count))
             .collect();
         let built = super::rollup::built_point(&runs, plan.shards, lo);
         let reply = RoutedReply {
@@ -4490,8 +4490,8 @@ impl MetricsEngine {
         let mut names: std::collections::BTreeSet<String> = keys.into_iter().collect();
         names.insert("__name__".to_string());
         for (_, labels) in &series {
-            for (k, _) in labels.iter() {
-                names.insert(k.to_string());
+            for (label, _) in labels.iter() {
+                names.insert(label.to_string());
             }
         }
         Ok(names.into_iter().collect())
@@ -4597,8 +4597,8 @@ impl MetricsEngine {
             .await?;
         let mut values: std::collections::BTreeSet<String> = found.into_iter().collect();
         for (_, labels) in &series {
-            if let Some(v) = labels.get(name) {
-                values.insert(v.to_string());
+            if let Some(value) = labels.get(name) {
+                values.insert(value.to_string());
             }
         }
         Ok(values.into_iter().collect())
@@ -5221,15 +5221,15 @@ struct ProbeSpec {
 fn answered_through(result: QueryResult, built_ms: i64) -> QueryResult {
     match result {
         QueryResult::Matrix(mut matrix) => {
-            for s in &mut matrix {
-                s.points.retain(|(t, _)| *t <= built_ms);
+            for one_series in &mut matrix {
+                one_series.points.retain(|(t, _)| *t <= built_ms);
             }
             matrix.retain(|s| !s.points.is_empty());
             QueryResult::Matrix(matrix)
         }
         QueryResult::MatrixHist(mut matrix) => {
-            for s in &mut matrix {
-                s.points.retain(|(t, _)| *t <= built_ms);
+            for one_series in &mut matrix {
+                one_series.points.retain(|(t, _)| *t <= built_ms);
             }
             matrix.retain(|s| !s.points.is_empty());
             QueryResult::MatrixHist(matrix)
@@ -5448,14 +5448,14 @@ fn take_reply(
     explain: Option<&mut Trace>,
 ) {
     let sel = &cq.plan.selectors[id];
-    if let Some(a) = reply.again {
-        again.push((id, *a));
+    if let Some(records) = reply.again {
+        again.push((id, *records));
     }
     // In step time: a selector read with an offset reads its data that much
     // earlier; one pinned by `@` reads the same data at every step, and cuts
     // none.
-    if let Some(b) = reply.built.filter(|_| sel.at_ms.is_none()) {
-        lower_built(built, b.saturating_add(sel.offset_ms));
+    if let Some(built_at) = reply.built.filter(|_| sel.at_ms.is_none()) {
+        lower_built(built, built_at.saturating_add(sel.offset_ms));
     }
     if let Some(trace) = explain {
         trace.routed_reply(cq, id, reply.built);
@@ -6527,8 +6527,8 @@ impl<'e, 'q, 'n> Sided<'e, 'q, 'n> {
                 )
             })
             .collect::<Option<_>>()?;
-        for (s, f) in self.sides.as_mut_slice().iter_mut().zip(forms) {
-            s.form = f;
+        for (side, form) in self.sides.as_mut_slice().iter_mut().zip(forms) {
+            side.form = form;
         }
         let sides = self.sides.as_slice();
         let own_parts = super::render::routed::hist_parts(own_hist_inputs(sides));
@@ -7133,9 +7133,9 @@ fn routed_labels(
         // carriers' own sources hold theirs already.
         LabelSource::List | LabelSource::Groups | LabelSource::PerRead => given,
         LabelSource::Rows => {
-            for r in rows.iter().filter(|r| super::rollup::routed_is_labels(r)) {
-                given.entry(r.fingerprint).or_insert_with(|| {
-                    crate::canonical_labels::parse_canonical_label_set(&r.labels)
+            for row in rows.iter().filter(|r| super::rollup::routed_is_labels(r)) {
+                given.entry(row.fingerprint).or_insert_with(|| {
+                    crate::canonical_labels::parse_canonical_label_set(&row.labels)
                 });
             }
             given
@@ -7155,7 +7155,7 @@ fn raw_routed_series(
         .filter(|r| super::rollup::routed_is_raw_float(r))
         .map(|r| SampleRow {
             fingerprint: r.fingerprint,
-            unix_milli: r.t,
+            unix_milli: r.time_or_count,
             value: r.last,
         })
         .collect();
@@ -7163,9 +7163,9 @@ fn raw_routed_series(
         .iter()
         .filter(|r| super::rollup::routed_is_raw_hist(r))
         .filter_map(|row| {
-            row.h.first().map(|hist| HistSampleRow {
+            row.hists.first().map(|hist| HistSampleRow {
                 fingerprint: row.fingerprint,
-                unix_milli: row.t,
+                unix_milli: row.time_or_count,
                 schema: hist.schema,
                 zero_threshold: hist.zero_threshold,
                 zero_count: hist.zero_count,
@@ -7857,8 +7857,8 @@ where
 {
     let results: Vec<Result<Vec<R>, ReadError>> = join_all(sqls.into_iter().map(&fetch)).await;
     let mut rows = Vec::new();
-    for r in results {
-        rows.extend(r?);
+    for result in results {
+        rows.extend(result?);
     }
     Ok(rows)
 }
@@ -7946,26 +7946,26 @@ macro_rules! stored_histogram_identity {
         digest.update(&$hist.count.to_le_bytes());
         digest.update(&$hist.sum.to_bits().to_le_bytes());
         digest.update(&[$hist.counter_reset_hint]);
-        for v in &$hist.pos_span_offsets {
-            digest.update(&v.to_le_bytes());
+        for word in &$hist.pos_span_offsets {
+            digest.update(&word.to_le_bytes());
         }
-        for v in &$hist.pos_span_lengths {
-            digest.update(&v.to_le_bytes());
+        for word in &$hist.pos_span_lengths {
+            digest.update(&word.to_le_bytes());
         }
-        for v in &$hist.pos_bucket_deltas {
-            digest.update(&v.to_le_bytes());
+        for word in &$hist.pos_bucket_deltas {
+            digest.update(&word.to_le_bytes());
         }
-        for v in &$hist.neg_span_offsets {
-            digest.update(&v.to_le_bytes());
+        for word in &$hist.neg_span_offsets {
+            digest.update(&word.to_le_bytes());
         }
-        for v in &$hist.neg_span_lengths {
-            digest.update(&v.to_le_bytes());
+        for word in &$hist.neg_span_lengths {
+            digest.update(&word.to_le_bytes());
         }
-        for v in &$hist.neg_bucket_deltas {
-            digest.update(&v.to_le_bytes());
+        for word in &$hist.neg_bucket_deltas {
+            digest.update(&word.to_le_bytes());
         }
-        for v in &$hist.custom_values {
-            digest.update(&v.to_bits().to_le_bytes());
+        for word in &$hist.custom_values {
+            digest.update(&word.to_bits().to_le_bytes());
         }
         digest.digest128()
     }};
@@ -8069,8 +8069,8 @@ fn emit_timestamp_run<F: FloatPoint, H: HistPoint>(
         emit_histogram_run(out, t_ms, hists)?;
         return Ok(());
     }
-    for f in floats {
-        run.push_float(out, t_ms, f.value());
+    for float in floats {
+        run.push_float(out, t_ms, float.value());
     }
     Ok(())
 }
@@ -8489,11 +8489,11 @@ pub(super) fn group_merged_runs(
         hs.clear();
         fs.reserve_exact(float_spans.iter().map(|(a, b)| b - a).sum());
         hs.reserve_exact(hist_spans.iter().map(|(a, b)| b - a).sum());
-        for &(a, b) in &float_spans {
-            fs.extend_from_slice(&float[a..b]);
+        for &(from, to) in &float_spans {
+            fs.extend_from_slice(&float[from..to]);
         }
-        for &(a, b) in &hist_spans {
-            hs.extend(hist[a..b].iter().cloned());
+        for &(from, to) in &hist_spans {
+            hs.extend(hist[from..to].iter().cloned());
         }
         fs.sort_unstable_by_key(|r| (r.unix_milli, r.value.to_bits()));
         hs.sort_by_key(|r| r.unix_milli);
@@ -9106,16 +9106,16 @@ mod tests {
         );
         let rows = || {
             let mut rows = Vec::new();
-            for g in 0..11u128 {
-                rows.push(mem_row(5, g, 0, 1.0, ""));
+            for step_index in 0..11u128 {
+                rows.push(mem_row(5, step_index, 0, 1.0, ""));
             }
             rows.push(mem_row(6, 0, 11, 11.0, &keys));
             rows
         };
         let budget = SampleBudget::new(11);
         let mut charge = MemDrain::new(&budget);
-        for r in rows() {
-            charge.row(r).expect("within the budget");
+        for row in rows() {
+            charge.row(row).expect("within the budget");
         }
         assert_eq!(budget.used(), 11);
         let MemRead { runs, .. } = charge.finish(50_000).expect("the runs");
@@ -11341,8 +11341,8 @@ mod tests {
         let fp = Fingerprint::from_raw(1);
         let hist = single_histogram();
         let float = [float_row(fp, 1, 5.0), float_row(fp, 1, 7.0)];
-        let h = [hist_row(fp, 1, &hist)];
-        let merged = merge_series(&float, &h).unwrap();
+        let hist_rows = [hist_row(fp, 1, &hist)];
+        let merged = merge_series(&float, &hist_rows).unwrap();
         assert_eq!(merged.len(), 1, "no float survives the histogram");
         assert!(merged[0].h.as_deref().unwrap().bits_eq(&hist.to_float()));
     }
@@ -11351,8 +11351,8 @@ mod tests {
     fn two_bit_identical_histograms_at_one_millisecond_are_one_sample() {
         let fp = Fingerprint::from_raw(1);
         let hist = single_histogram();
-        let h = [hist_row(fp, 1, &hist), hist_row(fp, 1, &hist)];
-        let merged = merge_series::<SampleRow, _>(&[], &h).unwrap();
+        let hist_rows = [hist_row(fp, 1, &hist), hist_row(fp, 1, &hist)];
+        let merged = merge_series::<SampleRow, _>(&[], &hist_rows).unwrap();
         assert_eq!(merged.len(), 1);
     }
 
@@ -11362,8 +11362,8 @@ mod tests {
         let first = single_histogram();
         let mut second = single_histogram();
         second.count += 1;
-        let h = [hist_row(fp, 1, &first), hist_row(fp, 1, &second)];
-        let merged = merge_series::<SampleRow, _>(&[], &h).unwrap();
+        let hist_rows = [hist_row(fp, 1, &first), hist_row(fp, 1, &second)];
+        let merged = merge_series::<SampleRow, _>(&[], &hist_rows).unwrap();
         assert_eq!(merged.len(), 2, "different stored columns are two samples");
     }
 
@@ -11376,8 +11376,8 @@ mod tests {
         first.sum = f64::from_bits(0x7ff8_0000_0000_0001);
         let mut second = single_histogram();
         second.sum = f64::from_bits(0x7ff8_0000_0000_0002);
-        let h = [hist_row(fp, 1, &first), hist_row(fp, 1, &second)];
-        let merged = merge_series::<SampleRow, _>(&[], &h).unwrap();
+        let hist_rows = [hist_row(fp, 1, &first), hist_row(fp, 1, &second)];
+        let merged = merge_series::<SampleRow, _>(&[], &hist_rows).unwrap();
         assert_eq!(merged.len(), 2);
     }
 
@@ -12157,9 +12157,9 @@ mod timestamp_run_cost {
     /// `--nocapture` to see them.
     #[test]
     fn print_the_timestamp_run_cost() {
-        for n in [10_000usize, 20_000] {
-            let (examined, _) = examined_for(n, n / 2);
-            println!("issue #494 timestamp-run cost: n={n} samples_examined={examined}");
+        for sample_count in [10_000usize, 20_000] {
+            let (examined, _) = examined_for(sample_count, sample_count / 2);
+            println!("issue #494 timestamp-run cost: n={sample_count} samples_examined={examined}");
         }
     }
 
@@ -12934,7 +12934,7 @@ mod routed_form_tests {
         RoutedRow {
             arm: 2,
             fingerprint: Fingerprint::from_raw(fp),
-            t: 0,
+            time_or_count: 0,
             t_last: 0,
             last: 0.,
             min: 0.,
@@ -12943,7 +12943,7 @@ mod routed_form_tests {
             count: 0,
             inc: 0.,
             flags: 0,
-            h: Vec::new(),
+            hists: Vec::new(),
             labels: labels.to_canonical_json(),
             shard: 0,
         }
@@ -13060,9 +13060,9 @@ mod routed_form_tests {
             ("render/routed.rs", "fits_text(", 0),
             ("render/routed.rs", "fits_len(", 1),
         ] {
-            let n = file(name).matches(token).count();
-            if n != want {
-                failures.push(format!("{name}: `{token}` {n}, want {want}"));
+            let count = file(name).matches(token).count();
+            if count != want {
+                failures.push(format!("{name}: `{token}` {count}, want {want}"));
             }
         }
         if !body(routed, "choose").contains("fits_len(") {
@@ -14095,7 +14095,7 @@ pub(super) mod verdict_tests {
             ("=> &HISTOGRAMS", &["record"]),
             ("=> &MATCHING", &["record"]),
             // What a level's answer says, beside its rows.
-            ("lower_built(&mut built, b)", &["continue_reads"]),
+            ("lower_built(&mut built, built_ms)", &["continue_reads"]),
             ("trace.kept(", &["continue_reads"]),
             // The nodes a listed read is owed to.
             (
@@ -15454,10 +15454,10 @@ pub(crate) mod statement_tests {
     #[test]
     fn t_p3b_10_a_table_holds_its_sides_members() {
         use super::super::grouped::{Grid, PushedRangeFn, RangeAggOp, RangePush};
-        let labels = |i: &str| {
+        let labels = |label: &str| {
             LabelSet::from_verbatim([
                 ("__name__".to_string(), "m_total".to_string()),
-                ("i".to_string(), i.to_string()),
+                ("i".to_string(), label.to_string()),
                 ("job".to_string(), "x".to_string()),
             ])
         };
@@ -15581,7 +15581,7 @@ pub(crate) mod statement_tests {
         ));
         let mut index = LabelIndex::default();
         for (metric_index, metric) in ["m_total", "n_total"].into_iter().enumerate() {
-            for (series, i) in ["a", "b", "c", "d", "e", "f", "g"].into_iter().enumerate() {
+            for (series, label) in ["a", "b", "c", "d", "e", "f", "g"].into_iter().enumerate() {
                 index.apply(
                     Fingerprint::from_raw(
                         7_000_000 + (metric_index as u128) * 1_000 + series as u128,
@@ -15591,7 +15591,7 @@ pub(crate) mod statement_tests {
                     0,
                     || {
                         LabelSet::from_normalized(vec![
-                            ("i".to_string(), i.to_string()),
+                            ("i".to_string(), label.to_string()),
                             ("job".to_string(), "x".to_string()),
                         ])
                         .0
@@ -15843,8 +15843,9 @@ pub(crate) mod statement_tests {
                         let target = head.split_whitespace().nth(1).unwrap_or("").to_string();
                         let block = |b: &[u8]| clickhouse::_priv::lz4_compress(b).expect("lz4");
                         let reply = |sock: &mut std::net::TcpStream, parts: &[Vec<u8>]| {
-                            let n: usize = parts.iter().map(Vec::len).sum();
-                            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {n}\r\n\r\n");
+                            let written: usize = parts.iter().map(Vec::len).sum();
+                            let head =
+                                format!("HTTP/1.1 200 OK\r\nContent-Length: {written}\r\n\r\n");
                             sock.write_all(head.as_bytes()).is_ok()
                         };
                         if !body.windows(7).any(|w| w == b"ids_lhs") {
@@ -15958,9 +15959,9 @@ pub(crate) mod statement_tests {
         };
         let row = |gi: u32, value: f64| {
             let mut bytes = vec![1u8];
-            for s in [held_rows::KEY, "x"] {
-                bytes.push(s.len() as u8);
-                bytes.extend_from_slice(s.as_bytes());
+            for text in [held_rows::KEY, "x"] {
+                bytes.push(text.len() as u8);
+                bytes.extend_from_slice(text.as_bytes());
             }
             bytes.extend_from_slice(&gi.to_le_bytes());
             bytes.push(0);

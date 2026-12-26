@@ -759,8 +759,8 @@ mod tests {
             // which rows go with a node's statement.
             (exec, "route.filled()", &["query_inner_facts"]),
             (explain, "route.filled()", &["routed", "lattice_note"]),
-            (exec, "l.until_ms", &[]),
-            (explain, "l.until_ms", &[]),
+            (exec, "accepted.until_ms", &[]),
+            (explain, "accepted.until_ms", &[]),
             (exec, "table_lists(", &["node_tables"]),
             (explain, "table_lists(", &["tables_note"]),
             (explain, "sel.written_range_ms", &["rounded_from"]),

@@ -352,8 +352,8 @@ mod split_lookup {
     fn count_runs(rows: &[(u32, u32, u32, u32)]) -> Reply {
         let mut out = Vec::new();
         for (gid, lo, hi, agg) in rows {
-            for x in [gid, lo, hi, agg] {
-                out.extend_from_slice(&x.to_le_bytes());
+            for word in [gid, lo, hi, agg] {
+                out.extend_from_slice(&word.to_le_bytes());
             }
         }
         Reply::Rows(
@@ -853,8 +853,8 @@ mod split_lookup {
 
     /// The cache's tolerance for `cache_config()`: 3 × TTL.
     fn tolerance() -> i64 {
-        let c = cache_config();
-        c.ttl.as_millis() as i64 * i64::from(c.staleness_multiplier)
+        let config = cache_config();
+        config.ttl.as_millis() as i64 * i64::from(config.staleness_multiplier)
     }
 
     /// `[N − 30 min, N + tolerance + 1 h]` at 60 s: it ends in the future,
@@ -1148,8 +1148,8 @@ mod split_lookup {
                 },
             );
         };
-        for k in 0..256 {
-            add(&mut index, k);
+        for series_index in 0..256 {
+            add(&mut index, series_index);
         }
         let got = index
             .select_bounded("m", &[eq("job", "x")], &regex, 10_000, 256)
@@ -1507,9 +1507,9 @@ mod split_lookup {
     /// Issue #989 step P2: a RowBinary `Array(Tuple(String, String))`.
     fn rb_pairs(out: &mut Vec<u8>, pairs: &[(&str, &str)]) {
         out.push(u8::try_from(pairs.len()).expect("a short array"));
-        for (k, v) in pairs {
-            rb_str(out, k);
-            rb_str(out, v);
+        for (label, value) in pairs {
+            rb_str(out, label);
+            rb_str(out, value);
         }
     }
 
@@ -2152,8 +2152,8 @@ mod split_lookup {
                 out.extend_from_slice(&fp.to_le_bytes());
                 out.extend_from_slice(&at_ms.to_le_bytes());
                 out.extend_from_slice(&at_ms.to_le_bytes());
-                for v in [max, max, max, max] {
-                    out.extend_from_slice(&v.to_le_bytes());
+                for aggregate in [max, max, max, max] {
+                    out.extend_from_slice(&aggregate.to_le_bytes());
                 }
                 out.extend_from_slice(&count.to_le_bytes());
                 out.extend_from_slice(&0f64.to_le_bytes());
@@ -2166,8 +2166,8 @@ mod split_lookup {
         row(0, 0, ends[0], 0., 0, "", 1);
         for series in 0..series {
             let fp = FP + 60_000 + series as u128;
-            for &t in ends {
-                row(0, fp, t, series as f64, 1, "", 0);
+            for &end_ms in ends {
+                row(0, fp, end_ms, series as f64, 1, "", 0);
             }
         }
         for series in 0..series {
@@ -2532,9 +2532,11 @@ mod split_lookup {
             if got.peak > base.peak {
                 failures.push(format!("{case} peak {}, base {}", got.peak, base.peak));
             }
-            for (i, (g, b)) in got.phases.iter().zip(base.phases).enumerate() {
-                if *g > b {
-                    failures.push(format!("{case} phase {i} peak {g}, base {b}"));
+            for (i, (got_phase, base_phase)) in got.phases.iter().zip(base.phases).enumerate() {
+                if *got_phase > base_phase {
+                    failures.push(format!(
+                        "{case} phase {i} peak {got_phase}, base {base_phase}"
+                    ));
                 }
             }
             if got.after_loop > base.after_loop {
@@ -2760,9 +2762,11 @@ mod split_lookup {
             if got.peak > base.peak {
                 failures.push(format!("({case}) peak {}, base {}", got.peak, base.peak));
             }
-            for (i, (g, b)) in got.phases.iter().zip(base.phases).enumerate() {
-                if *g > b {
-                    failures.push(format!("({case}) phase {i} peak {g}, base {b}"));
+            for (i, (got_phase, base_phase)) in got.phases.iter().zip(base.phases).enumerate() {
+                if *got_phase > base_phase {
+                    failures.push(format!(
+                        "({case}) phase {i} peak {got_phase}, base {base_phase}"
+                    ));
                 }
             }
             if got.after_loop > base.after_loop {
@@ -3930,9 +3934,11 @@ mod split_lookup {
             if got.peak > base.peak {
                 failures.push(format!("({case}) peak {}, base {}", got.peak, base.peak));
             }
-            for (i, (g, b)) in got.phases.iter().zip(base.phases).enumerate() {
-                if *g > b {
-                    failures.push(format!("({case}) phase {i} peak {g}, base {b}"));
+            for (i, (got_phase, base_phase)) in got.phases.iter().zip(base.phases).enumerate() {
+                if *got_phase > base_phase {
+                    failures.push(format!(
+                        "({case}) phase {i} peak {got_phase}, base {base_phase}"
+                    ));
                 }
             }
             if got.after_loop > base.after_loop {
@@ -4295,18 +4301,18 @@ mod split_lookup {
         let server = StubServer::start(Mode::Code(60));
         let cache_server = StubServer::start(Mode::Code(60));
         let tenant = tenant(None);
-        let c = cache(&cache_server, Some(3), &tenant).await;
+        let label_cache = cache(&cache_server, Some(3), &tenant).await;
         super::super::compiled::plan_probe::CALLS.with(|c| c.set(0));
         let before = server.requests().len();
-        (server, cache_server, tenant, c, before)
+        (server, cache_server, tenant, label_cache, before)
     }
 
     /// **U2-1 (a)**: an instant query read from storage plans once.
     #[tokio::test]
     async fn u2_1a_a_storage_evaluation_plans_once() {
         let (server, _b, tenant, label_cache, before) = setup().await;
-        let e = engine_over(&server, label_cache, metrics_config()).await;
-        run(&e, &tenant, r#"m{job="x"}"#, &instant(NOW_MS)).await;
+        let metrics_engine = engine_over(&server, label_cache, metrics_config()).await;
+        run(&metrics_engine, &tenant, r#"m{job="x"}"#, &instant(NOW_MS)).await;
         assert_eq!(calls(), 1, "planner calls");
         assert!(!since(&server, before).is_empty(), "the storage path ran");
     }
@@ -4737,8 +4743,8 @@ mod split_lookup {
         };
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         let mut eat = |b: &[u8]| {
-            for x in b {
-                hash = (hash ^ u64::from(*x)).wrapping_mul(0x0100_0000_01b3);
+            for byte in b {
+                hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
             }
         };
         let mut points = 0;
@@ -4749,9 +4755,9 @@ mod split_lookup {
                 eat(text.as_bytes());
                 eat(&[0]);
             }
-            for (t, v) in &one_series.points {
-                eat(&t.to_le_bytes());
-                eat(&v.to_bits().to_le_bytes());
+            for (time_ms, value) in &one_series.points {
+                eat(&time_ms.to_le_bytes());
+                eat(&value.to_bits().to_le_bytes());
             }
             eat(&[1]);
             points += one_series.points.len();
@@ -5347,8 +5353,8 @@ mod split_lookup {
         out.extend_from_slice(&0u128.to_le_bytes());
         out.extend_from_slice(&now.to_le_bytes());
         out.extend_from_slice(&0i64.to_le_bytes());
-        for v in [0f64; 4] {
-            out.extend_from_slice(&v.to_le_bytes());
+        for aggregate in [0f64; 4] {
+            out.extend_from_slice(&aggregate.to_le_bytes());
         }
         out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&0f64.to_le_bytes());
@@ -5709,10 +5715,10 @@ mod split_lookup {
                 .chain((200..200 + series).map(|k| ("n", k)))
                 .chain([("h", 400)])
                 .collect();
-            let c = cache_labelled(cache_server, &residents, cap, &[("job", "x")]).await;
-            *c.tenant_cache(&tenant(Some("t2"))).write_index() =
+            let label_cache = cache_labelled(cache_server, &residents, cap, &[("job", "x")]).await;
+            *label_cache.tenant_cache(&tenant(Some("t2"))).write_index() =
                 labelled_index(&residents, &[("job", "x")]);
-            c
+            label_cache
         }
 
         /// `query` over [`grid`] in `org`, on an engine over `mode` with the
@@ -5746,8 +5752,8 @@ mod split_lookup {
                 metrics_config(),
             )
             .await;
-            if let Some(t) = text {
-                engine = engine.with_statement_cap(t);
+            if let Some(note) = text {
+                engine = engine.with_statement_cap(note);
             }
             if routed {
                 let slot = LevelSlot::new();
@@ -6541,8 +6547,8 @@ mod split_lookup {
                     out.extend_from_slice(&fp.to_le_bytes());
                     out.extend_from_slice(&at_ms.to_le_bytes());
                     out.extend_from_slice(&at_ms.to_le_bytes());
-                    for x in [value, value, value, value] {
-                        out.extend_from_slice(&x.to_le_bytes());
+                    for aggregate in [value, value, value, value] {
+                        out.extend_from_slice(&aggregate.to_le_bytes());
                     }
                     out.extend_from_slice(&count.to_le_bytes());
                     out.extend_from_slice(&value.to_le_bytes());
@@ -6552,14 +6558,22 @@ mod split_lookup {
                     out.extend_from_slice(&shard.to_le_bytes());
                 };
                 row(0, 0, built, 0., 0, "", 1);
-                for k in ks.clone() {
-                    for t in ENDS {
-                        row(0, FP + 60_000 + k as u128, t, k as f64 + 1., 12, "", 0);
+                for key in ks.clone() {
+                    for end_ms in ENDS {
+                        row(
+                            0,
+                            FP + 60_000 + key as u128,
+                            end_ms,
+                            key as f64 + 1.,
+                            12,
+                            "",
+                            0,
+                        );
                     }
                 }
-                for k in ks {
-                    let text = label_text(&[("i", &k.to_string()), ("job", "x")]);
-                    row(2, FP + 60_000 + k as u128, 0, 0., 0, &text, 0);
+                for key in ks {
+                    let text = label_text(&[("i", &key.to_string()), ("job", "x")]);
+                    row(2, FP + 60_000 + key as u128, 0, 0., 0, &text, 0);
                 }
                 Reply::Rows(routed_header(), out)
             }
@@ -6667,8 +6681,8 @@ mod split_lookup {
             /// The same instant's answer, pushed again raw.
             fn raw_run() -> Reply {
                 let mut out = Vec::new();
-                for x in [0u32, 2, 5] {
-                    out.extend_from_slice(&x.to_le_bytes());
+                for word in [0u32, 2, 5] {
+                    out.extend_from_slice(&word.to_le_bytes());
                 }
                 out.extend_from_slice(&8f64.to_le_bytes());
                 out.push(1);
@@ -7187,8 +7201,8 @@ mod split_lookup {
                 max_samples: Option<u64>,
             ) -> MetricsEngine {
                 let mut config = metrics_config();
-                if let Some(n) = max_samples {
-                    config.max_samples = n;
+                if let Some(cap) = max_samples {
+                    config.max_samples = cap;
                 }
                 let mut engine = MetricsEngine::new(
                     client,
@@ -7225,8 +7239,8 @@ mod split_lookup {
                     })
                     .collect();
                 let mut rest = out.as_mut_slice();
-                for n in rounds {
-                    let (round, after) = rest.split_at_mut((*n).min(rest.len()));
+                for round_len in rounds {
+                    let (round, after) = rest.split_at_mut((*round_len).min(rest.len()));
                     round.sort();
                     rest = after;
                 }
@@ -7358,10 +7372,17 @@ mod split_lookup {
                 // At the charge, and one below it: plain; explained.
                 for budget in charge.into_iter().flat_map(|n| [Some(n), n.checked_sub(1)]) {
                     let Some(budget) = budget else { continue };
-                    let e = engine_for(&server, &cache_server, case, Some(budget)).await;
-                    let got = e.query(&tenant, &expr, &params).await.map(|_| ());
-                    let x = e.query_explained(&tenant, &expr, &params).await.map(|_| ());
-                    out.push(format!("budget {budget}: {got:?}; {x:?}"));
+                    let explained_engine =
+                        engine_for(&server, &cache_server, case, Some(budget)).await;
+                    let got = explained_engine
+                        .query(&tenant, &expr, &params)
+                        .await
+                        .map(|_| ());
+                    let explained_run = explained_engine
+                        .query_explained(&tenant, &expr, &params)
+                        .await
+                        .map(|_| ());
+                    out.push(format!("budget {budget}: {got:?}; {explained_run:?}"));
                 }
                 let engine = engine_for(&server, &cache_server, case, None)
                     .await
@@ -7375,8 +7396,8 @@ mod split_lookup {
                         out.push("explain-only".to_string());
                         // In the order it lists them.
                         out.extend(got.statements.iter().map(|w| {
-                            let l = line(&w.sql, w.params.iter().cloned());
-                            format!("  listed {l}")
+                            let listed = line(&w.sql, w.params.iter().cloned());
+                            format!("  listed {listed}")
                         }));
                         out.extend(explained(&got.explain));
                     }
@@ -7544,10 +7565,17 @@ mod split_lookup {
                     ));
                     // At the charge, and one below it: plain; explained.
                     for budget in [charge, charge.saturating_sub(1)] {
-                        let e = engine_for(&server, &cache_server, &case, Some(budget)).await;
-                        let got = e.query(&tenant, &expr, &grid()).await.map(|_| ());
-                        let x = e.query_explained(&tenant, &expr, &grid()).await.map(|_| ());
-                        out.push(format!("  budget {budget}: {got:?}; {x:?}"));
+                        let explained_engine =
+                            engine_for(&server, &cache_server, &case, Some(budget)).await;
+                        let got = explained_engine
+                            .query(&tenant, &expr, &grid())
+                            .await
+                            .map(|_| ());
+                        let explained_run = explained_engine
+                            .query_explained(&tenant, &expr, &grid())
+                            .await
+                            .map(|_| ());
+                        out.push(format!("  budget {budget}: {got:?}; {explained_run:?}"));
                     }
                     out.push(format!("explain-only requests {after:?}"));
                     out.extend(listed.iter().map(|l| format!("  listed {l}")));
@@ -8327,8 +8355,8 @@ mod split_lookup {
                         }
                     }
                     let mut got = String::new();
-                    for r in runs {
-                        got.push_str(&r.await.expect("a run"));
+                    for run in runs {
+                        got.push_str(&run.await.expect("a run"));
                         got.push('\n');
                     }
                     compare(
@@ -8595,9 +8623,9 @@ mod split_lookup {
                         &[("i", duplicate), ("job", "x")],
                     ] {
                         leb(&mut out, pairs.len());
-                        for (k, v) in pairs {
-                            string(&mut out, k);
-                            string(&mut out, v);
+                        for (label, value) in pairs {
+                            string(&mut out, label);
+                            string(&mut out, value);
                         }
                     }
                     Reply::Rows(verdict_header(), out)
@@ -8856,9 +8884,11 @@ mod split_lookup {
                 }
 
                 async fn asked_of(case: &Case) -> (StubServer, StubServer, MetricsEngine) {
-                    let (a, b) = (stub(case), StubServer::start(Mode::Code(60)));
-                    let e = engine_for(&a, &b, case, None).await;
-                    (a, b, e)
+                    let (storage_server, cache_server) =
+                        (stub(case), StubServer::start(Mode::Code(60)));
+                    let metrics_engine =
+                        engine_for(&storage_server, &cache_server, case, None).await;
+                    (storage_server, cache_server, metrics_engine)
                 }
 
                 /// The breach that ends the request when each raw statement
@@ -9291,8 +9321,8 @@ mod split_lookup {
                 /// A grouped instant's rows, read raw: group 0 at `value`.
                 fn run_of(value: f64) -> Reply {
                     let mut out = Vec::new();
-                    for x in [0u32, 2, 5] {
-                        out.extend_from_slice(&x.to_le_bytes());
+                    for word in [0u32, 2, 5] {
+                        out.extend_from_slice(&word.to_le_bytes());
                     }
                     out.extend_from_slice(&value.to_le_bytes());
                     out.push(1);
@@ -10684,16 +10714,16 @@ mod split_lookup {
 
         /// `[[["i","s0"]],…]`: one group a series of [`n_series`].
         fn keys_of(series: usize) -> String {
-            let k: Vec<String> = (0..series).map(|k| format!(r#"[["i","s{k}"]]"#)).collect();
-            format!("[{}]", k.join(","))
+            let keys: Vec<String> = (0..series).map(|k| format!(r#"[["i","s{k}"]]"#)).collect();
+            format!("[{}]", keys.join(","))
         }
 
         /// The IDs text of [`n_series`]' first `series`, in gid order.
         fn ids_of(series: usize) -> String {
-            let k: Vec<String> = (0..series)
+            let ids: Vec<String> = (0..series)
                 .map(|k| format!(r#""{}""#, FP + k as u128))
                 .collect();
-            format!("[{}]", k.join(","))
+            format!("[{}]", ids.join(","))
         }
 
         /// A range answer: each series' labels and `(t, value bits)` points.
@@ -10917,8 +10947,11 @@ mod split_lookup {
                     "a first statement: {sql}"
                 );
             }
-            for s in &sent[4..6] {
-                assert!(s.contains("arraySort(groupArray((lo"), "a listed read: {s}");
+            for statement in &sent[4..6] {
+                assert!(
+                    statement.contains("arraySort(groupArray((lo"),
+                    "a listed read: {statement}"
+                );
             }
             let want: Series = ones(3, &params)
                 .into_iter()
@@ -11373,10 +11406,11 @@ mod series_ids {
             shards: 1,
             counter_buckets: 0,
         });
-        let e = MetricsEngine::new(stub_client(&[server]).await, cache, metrics_config())
-            .with_rollup_levels(Arc::clone(&slot))
-            .explain_only();
-        (e, slot)
+        let metrics_engine =
+            MetricsEngine::new(stub_client(&[server]).await, cache, metrics_config())
+                .with_rollup_levels(Arc::clone(&slot))
+                .explain_only();
+        (metrics_engine, slot)
     }
 
     /// The statements `query` over `[NOW_MS − 20 h, NOW_MS]` at 1440 s would send first.
@@ -11448,8 +11482,8 @@ mod series_ids {
             members_probe::CALLS.with(|c| c.set(0));
             let server = StubServer::start(Mode::Code(60));
             let cache_server = StubServer::start(Mode::Code(60));
-            let e = engine(&server, cache(&cache_server, 300).await).await;
-            let sent = listed(&e, query).await;
+            let metrics_engine = engine(&server, cache(&cache_server, 300).await).await;
+            let sent = listed(&metrics_engine, query).await;
             assert_eq!(sent.len(), 1, "{query}: {sent:#?}");
             assert_eq!(members_probe::CALLS.with(|c| c.get()), calls, "{query}");
         }
@@ -11892,8 +11926,8 @@ mod trailing_end {
     async fn e1_a_lookup_certain_to_be_spent_is_not_sent() {
         let now = now_unix_ms();
         let cache_server = StubServer::start(Mode::Code(60));
-        let c = cache(&cache_server, now, &[(300, hour_of(now - 2 * HOUR))], 1_000).await;
-        let (sent, notes) = listed(c, r#"m{job="x"}"#, &trailing(now)).await;
+        let label_cache = cache(&cache_server, now, &[(300, hour_of(now - 2 * HOUR))], 1_000).await;
+        let (sent, notes) = listed(label_cache, r#"m{job="x"}"#, &trailing(now)).await;
         assert_eq!(statement_one(&sent), 0, "{sent:#?}");
         assert!(notes.iter().any(|x| x.contains(NOTE)), "{notes:#?}");
     }
@@ -12058,10 +12092,10 @@ mod listed_push {
             ("instance".to_string(), format!("i{series}")),
             ("job".to_string(), "api".to_string()),
         ];
-        for (k, m) in [3, 5, 7, 11, 13, 17, 19, 23].into_iter().enumerate() {
-            let key = format!("k{}", k + 1);
-            let letter = (b'a' + k as u8) as char;
-            out.push((key, format!("{letter}{}", series % m)));
+        for (key_index, modulus) in [3, 5, 7, 11, 13, 17, 19, 23].into_iter().enumerate() {
+            let key = format!("k{}", key_index + 1);
+            let letter = (b'a' + key_index as u8) as char;
+            out.push((key, format!("{letter}{}", series % modulus)));
         }
         out
     }
@@ -12188,9 +12222,9 @@ mod listed_push {
     /// The 4,000-series cache of `metrics`, covered through 346 steps and
     /// their lookback.
     async fn four_thousand(cache_server: &StubServer, metrics: &[&str]) -> Arc<LabelCache> {
-        let w: Labels<'_> = &w904_labels;
+        let labels_of: Labels<'_> = &w904_labels;
         let specs: Vec<(&str, usize, Labels<'_>)> =
-            metrics.iter().map(|m| (*m, 4_000, w)).collect();
+            metrics.iter().map(|m| (*m, 4_000, labels_of)).collect();
         cache(cache_server, &specs, NOW_MS - 346 * MIN - 5 * MIN - HOUR).await
     }
 
@@ -12318,8 +12352,8 @@ mod listed_push {
     /// The text inside each `IN (` … `)` of `sql` that opens a sub-select,
     /// to its matching parenthesis.
     fn in_subselects(sql: &str) -> impl Iterator<Item = &str> {
-        sql.match_indices(" IN (").filter_map(move |(i, opening)| {
-            let start = i + opening.len();
+        sql.match_indices(" IN (").filter_map(move |(at, opening)| {
+            let start = at + opening.len();
             let rest = &sql[start..];
             if !rest.trim_start().starts_with("SELECT") {
                 return None;
@@ -12689,7 +12723,7 @@ mod shapes {
     }
 
     /// Fixture D: `m` 0–199 and `n` 200–399, each `{i="<k>", job="x"}`.
-    fn d() -> Vec<Resident> {
+    fn fixture_d() -> Vec<Resident> {
         (0..400)
             .map(|k| {
                 let name = if k < 200 { "m" } else { "n" };
@@ -12699,15 +12733,20 @@ mod shapes {
     }
 
     /// Fixture A: S3-7 (c)'s 200 `m` series sharing `job="x"`.
-    fn a() -> Vec<Resident> {
-        d().into_iter().take(200).collect()
+    fn fixture_a() -> Vec<Resident> {
+        fixture_d().into_iter().take(200).collect()
     }
 
     /// C1 case 7's `g` series: `{job="x", i="a".."d"}`.
-    fn g() -> Vec<Resident> {
+    fn g_series() -> Vec<Resident> {
         ["a", "b", "c", "d"]
             .iter()
-            .map(|i| ("g", vec![("job", "x".to_string()), ("i", i.to_string())]))
+            .map(|label| {
+                (
+                    "g",
+                    vec![("job", "x".to_string()), ("i", label.to_string())],
+                )
+            })
             .collect()
     }
 
@@ -12833,18 +12872,18 @@ mod shapes {
     fn t4_1_cases() -> Vec<(u32, &'static str, Fixture, MetricQueryParams, Expected)> {
         use ShapeKind::*;
         vec![
-            (1, "m", Fixture::Cached(d()), hour(), vec![Plain]),
+            (1, "m", Fixture::Cached(fixture_d()), hour(), vec![Plain]),
             (
                 2,
                 "sum(rate(m[5m]))",
-                Fixture::Cached(d()),
+                Fixture::Cached(fixture_d()),
                 hour(),
                 vec![RawRange],
             ),
             (
                 3,
                 r#"count by (job) (m{job="x"})"#,
-                Fixture::Cached(a()),
+                Fixture::Cached(fixture_a()),
                 at(NOW_MS),
                 vec![Instant],
             ),
@@ -12858,112 +12897,112 @@ mod shapes {
             (
                 5,
                 r#"max by (i) (g{job="x"})"#,
-                Fixture::Cached(g()),
+                Fixture::Cached(g_series()),
                 at(NOW_MS),
                 vec![Instant],
             ),
             (
                 6,
                 "rate(m[12m])",
-                Fixture::Level(d()),
+                Fixture::Level(fixture_d()),
                 four_hours(),
                 vec![Routed],
             ),
             (
                 7,
                 "sum by (i) (rate(m[12m]))",
-                Fixture::Level(d()),
+                Fixture::Level(fixture_d()),
                 four_hours(),
                 vec![LevelRange],
             ),
             (
                 8,
                 "sum(rate(m[5m]) / on(job) rate(n[5m]))",
-                Fixture::Cached(d()),
+                Fixture::Cached(fixture_d()),
                 hour(),
                 vec![RawJoinSide, RawJoinSide],
             ),
             (
                 9,
                 "sum(rate(m[12m]) / on(i) rate(n[12m]))",
-                Fixture::Level(d()),
+                Fixture::Level(fixture_d()),
                 four_hours(),
                 vec![LevelJoinSide, LevelJoinSide],
             ),
             (
                 10,
                 r#"{i="1"}"#,
-                Fixture::Cached(d()),
+                Fixture::Cached(fixture_d()),
                 hour(),
                 vec![IndexRead],
             ),
             (
                 11,
                 r#"count({i="1"})"#,
-                Fixture::Cached(d()),
+                Fixture::Cached(fixture_d()),
                 at(NOW_MS),
                 vec![IndexPush],
             ),
             (
                 12,
                 r#"sum(rate({i="1"}[5m]))"#,
-                Fixture::Cached(d()),
+                Fixture::Cached(fixture_d()),
                 hour(),
                 vec![IndexPush],
             ),
             (
                 13,
                 r#"{__name__=~"m|n"}"#,
-                Fixture::Cached(d()),
+                Fixture::Cached(fixture_d()),
                 hour(),
                 vec![FanOut],
             ),
             (
                 14,
                 r#"count({__name__=~"m|n"})"#,
-                Fixture::Cached(d()),
+                Fixture::Cached(fixture_d()),
                 at(NOW_MS),
                 vec![GroupsInstant],
             ),
             (
                 15,
                 r#"sum(rate({__name__=~"m|n"}[5m]))"#,
-                Fixture::Cached(d()),
+                Fixture::Cached(fixture_d()),
                 hour(),
                 vec![GroupsRange],
             ),
             (
                 16,
                 r#"{__name__=~"zz"}"#,
-                Fixture::Cached(d()),
+                Fixture::Cached(fixture_d()),
                 hour(),
                 vec![Empty],
             ),
             (
                 17,
                 r#"{__name__="m",__name__!="m"}"#,
-                Fixture::Cached(d()),
+                Fixture::Cached(fixture_d()),
                 hour(),
                 vec![Empty],
             ),
             (
                 18,
                 r#"sum(rate({i="1"}[5m]) / on(i) rate(m[5m]))"#,
-                Fixture::Cached(d()),
+                Fixture::Cached(fixture_d()),
                 hour(),
                 vec![IndexRead, Plain],
             ),
             (
                 19,
                 "count by (i) (m)",
-                Fixture::Level(d()),
+                Fixture::Level(fixture_d()),
                 at(ROUTED_END),
                 vec![Routed],
             ),
             (
                 20,
                 r#"count by (i) ({__name__=~"m|n"})"#,
-                Fixture::Cached(d()),
+                Fixture::Cached(fixture_d()),
                 at(NOW_MS),
                 vec![GroupsInstant],
             ),
@@ -13010,7 +13049,7 @@ mod shapes {
         use super::super::shape::ChoiceCount;
         use ShapeKind::*;
         let cases = [
-            ("m", Fixture::Cached(d()), hour(), (Plain, false, 0)),
+            ("m", Fixture::Cached(fixture_d()), hour(), (Plain, false, 0)),
             (
                 r#"m{job="x"}"#,
                 Fixture::Cold(lookup_n(257)),
@@ -13032,13 +13071,13 @@ mod shapes {
             // The level arm's push costs what the raw arm's costs.
             (
                 "max by (i) (m)",
-                Fixture::Cached(d()),
+                Fixture::Cached(fixture_d()),
                 four_hours(),
                 (Instant, false, 3219),
             ),
             (
                 "max by (i) (m)",
-                Fixture::Level(d()),
+                Fixture::Level(fixture_d()),
                 four_hours(),
                 (LevelInstant, false, 3219),
             ),
@@ -13081,13 +13120,13 @@ mod shapes {
         let cases = [
             (
                 "max by (i) (m)",
-                Fixture::Level(d()),
+                Fixture::Level(fixture_d()),
                 four_hours(),
                 LevelInstant,
             ),
             (
                 "max by (i) (m)",
-                Fixture::Cached(d()),
+                Fixture::Cached(fixture_d()),
                 four_hours(),
                 Instant,
             ),
@@ -13099,7 +13138,7 @@ mod shapes {
             ),
             (
                 "count by (i) (m)",
-                Fixture::Level(d()),
+                Fixture::Level(fixture_d()),
                 at(ROUTED_END),
                 Routed,
             ),
@@ -13154,7 +13193,7 @@ mod shapes {
                 config.cache_max_series = 1_000;
                 let cache = Arc::new(LabelCache::new(stub_client(&[&cache_server]).await, config));
                 let mut index = LabelIndex::default();
-                for (series, (name, labels)) in d().into_iter().enumerate() {
+                for (series, (name, labels)) in fixture_d().into_iter().enumerate() {
                     index.apply(
                         Fingerprint::from_raw(FP + 60_000 + series as u128),
                         name,
@@ -13263,8 +13302,8 @@ mod shapes {
         ];
         let row = |arm: u8, agg: f64, at_ms: i64| {
             let mut out = vec![arm];
-            for x in [0u32, 0, 0] {
-                out.extend_from_slice(&x.to_le_bytes());
+            for word in [0u32, 0, 0] {
+                out.extend_from_slice(&word.to_le_bytes());
             }
             out.extend_from_slice(&agg.to_le_bytes());
             out.push(0);
@@ -13334,7 +13373,7 @@ mod shapes {
             ]),
         });
         let cache_server = StubServer::start(Mode::Code(60));
-        let engine = engine(&server, &cache_server, &Fixture::Level(d())).await;
+        let engine = engine(&server, &cache_server, &Fixture::Level(fixture_d())).await;
         let expr = pulsus_promql::parse("max by (job) (m) or count(n)").expect("parses");
         let got = engine.query(&tenant(), &expr, &four_hours()).await;
         let sent: Vec<(String, Vec<String>)> = server
@@ -13404,7 +13443,7 @@ mod shapes {
         let server = StubServer::start(Mode::Code(60));
         let cache_server = StubServer::start(Mode::Code(60));
         let before = server.answered();
-        let engine = engine(&server, &cache_server, &Fixture::Cached(d())).await;
+        let engine = engine(&server, &cache_server, &Fixture::Cached(fixture_d())).await;
         let query = r#"sum(rate(m{i="none"}[5m]))"#;
         let expr = pulsus_promql::parse(query).expect("parses");
         let got = engine.query(&tenant(), &expr, &hour()).await;
@@ -13447,7 +13486,7 @@ mod shapes {
             rows,
         )]));
         let cache_server = StubServer::start(Mode::Code(60));
-        let engine = engine(&server, &cache_server, &Fixture::Cached(d())).await;
+        let engine = engine(&server, &cache_server, &Fixture::Cached(fixture_d())).await;
         let query = r#"sum(rate({i="1"}[5m]))"#;
         let expr = pulsus_promql::parse(query).expect("parses");
         let got = engine.query(&tenant(), &expr, &hour()).await;
@@ -13497,7 +13536,7 @@ mod shapes {
         assert_eq!(index.shape.kind(), ShapeKind::IndexRead);
         let server = StubServer::start(Mode::Code(60));
         let cache_server = StubServer::start(Mode::Code(60));
-        let engine = engine(&server, &cache_server, &Fixture::Cached(d())).await;
+        let engine = engine(&server, &cache_server, &Fixture::Cached(fixture_d())).await;
         let expr = pulsus_promql::parse(r#"{__name__=~"m|n"}"#).expect("parses");
         let (plan, mut series) = engine
             .series_for_plan(&tenant(), &expr, &hour())
@@ -13710,7 +13749,7 @@ mod shapes {
             (Some("t2"), Some(2382), fetch_t, LISTED_DECLINED),
             (Some("t2"), Some(2381), fetch_t, LISTED_DECLINED),
         ];
-        check(r#"max by (i) (g{job="x"})"#, g, &at(NOW_MS), want).await;
+        check(r#"max by (i) (g{job="x"})"#, g_series, &at(NOW_MS), want).await;
     }
 
     const GROUPS: &str = "series_resolution[label cache: 400 matching series across 2 metric names \
@@ -13753,7 +13792,7 @@ mod shapes {
             (Some("t2"), Some(7535), FAN_OUT.1, GROUPS_DECLINED),
             (Some("t2"), Some(7534), FAN_OUT.1, GROUPS_DECLINED),
         ];
-        check(r#"count({__name__=~"m|n"})"#, d, &at(NOW_MS), want).await;
+        check(r#"count({__name__=~"m|n"})"#, fixture_d, &at(NOW_MS), want).await;
     }
 
     /// **T9b1-3**: a listed grouped instant whose list holds no series is
@@ -13776,7 +13815,7 @@ mod shapes {
         ];
         check(
             query,
-            d,
+            fixture_d,
             &at(NOW_MS),
             &[(None, None, &[], only), (Some("t2"), None, &[], only)],
         )
@@ -13790,7 +13829,7 @@ mod shapes {
             let cache_server = StubServer::start(Mode::Code(60));
             let engine = MetricsEngine::new(
                 stub_client(&[&server]).await,
-                cache_in(&cache_server, d(), &tenant).await,
+                cache_in(&cache_server, fixture_d(), &tenant).await,
                 metrics_config(),
             );
             let before = (server.arrived(), cache_server.arrived());
@@ -13829,7 +13868,7 @@ mod shapes {
                     let expr = pulsus_promql::parse(query).expect("parses");
                     let engine = MetricsEngine::new(
                         stub_client(&[&quiet]).await,
-                        cache_in(&quiet, d(), &tenant).await,
+                        cache_in(&quiet, fixture_d(), &tenant).await,
                         metrics_config(),
                     )
                     .explain_only();
@@ -13870,8 +13909,8 @@ mod shapes {
     #[tokio::test(flavor = "multi_thread")]
     async fn t9b1_5_the_fan_out_after_a_decline_is_sent_and_answers() {
         let mut floats = Vec::new();
-        for k in [0u128, 200] {
-            floats.extend_from_slice(&(FP + 60_000 + k).to_le_bytes());
+        for series_offset in [0u128, 200] {
+            floats.extend_from_slice(&(FP + 60_000 + series_offset).to_le_bytes());
             floats.extend_from_slice(&(NOW_MS - 60_000).to_le_bytes());
             floats.extend_from_slice(&1.0f64.to_le_bytes());
         }
@@ -13936,7 +13975,7 @@ mod shapes {
             let quiet = StubServer::start(Mode::Code(60));
             let engine = MetricsEngine::new(
                 stub_client(&[&quiet]).await,
-                cache_in(&quiet, d(), &tenant).await,
+                cache_in(&quiet, fixture_d(), &tenant).await,
                 metrics_config(),
             )
             .explain_only()
@@ -13975,7 +14014,7 @@ mod shapes {
                 };
                 let engine = MetricsEngine::new(
                     stub_client(&[&server]).await,
-                    cache_in(&cache_server, d(), &tenant).await,
+                    cache_in(&cache_server, fixture_d(), &tenant).await,
                     config,
                 )
                 .with_statement_cap(cap);
@@ -14040,10 +14079,13 @@ mod shapes {
                 if charged.is_some_and(|c| c != 3) {
                     failures.push(format!("{head}: charged {charged:?}"));
                 }
-                if let Some(x) = explain
-                    && explain_lines(&x, &texts) != explained_want
+                if let Some(stages) = explain
+                    && explain_lines(&stages, &texts) != explained_want
                 {
-                    failures.push(format!("{head}: explain {:#?}", explain_lines(&x, &texts)));
+                    failures.push(format!(
+                        "{head}: explain {:#?}",
+                        explain_lines(&stages, &texts)
+                    ));
                 }
             }
         }
@@ -14080,7 +14122,7 @@ mod shapes {
             (Some("t2"), Some(9235), lookup_t, stages),
             (Some("t2"), Some(1), lookup_t, stages),
         ];
-        check("sum(rate(m[5m]))", d, &hour(), want).await;
+        check("sum(rate(m[5m]))", fixture_d, &hour(), want).await;
     }
 }
 

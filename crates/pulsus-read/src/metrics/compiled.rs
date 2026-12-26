@@ -202,24 +202,24 @@ fn levels_id(levels: Option<&Levels>) -> u64 {
     let Some(lv) = levels else {
         return 0;
     };
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    for l in &lv.levels {
-        (l.res_ms, l.from_ms, &l.table).hash(&mut h);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for level in &lv.levels {
+        (level.res_ms, level.from_ms, &level.table).hash(&mut hasher);
     }
-    (lv.counter_buckets, lv.shards).hash(&mut h);
-    h.finish().max(1)
+    (lv.counter_buckets, lv.shards).hash(&mut hasher);
+    hasher.finish().max(1)
 }
 
 /// The only planner call in the metrics read path.
 pub(super) fn plan_query(
     expr: &Expr,
-    p: &MetricQueryParams,
+    params: &MetricQueryParams,
     experimental: bool,
     lookback_ms: i64,
 ) -> Result<QueryPlan, PromqlError> {
     #[cfg(test)]
     plan_probe::CALLS.with(|c| c.set(c.get() + 1));
-    pulsus_promql::plan(expr, p.plan_params(experimental, lookback_ms))
+    pulsus_promql::plan(expr, params.plan_params(experimental, lookback_ms))
 }
 
 impl MetricsEngine {
@@ -233,20 +233,20 @@ impl MetricsEngine {
         )
     }
 
-    /// `expr` over `p`, compiled once: its plan and one read of the level
+    /// `expr` over `params`, compiled once: its plan and one read of the level
     /// slot. The only reader of the level slot in the metrics read path.
-    pub fn compile_whole(&self, expr: &Expr, p: &MetricQueryParams) -> WholeRequest {
+    pub fn compile_whole(&self, expr: &Expr, params: &MetricQueryParams) -> WholeRequest {
         let levels = self
             .rollup_levels
             .as_ref()
             .and_then(|slot| slot.get())
             .filter(|l| !l.levels.is_empty());
         let width = levels.as_ref().and_then(|lv| {
-            super::rollup::resolution_for_span(p.end_ms - p.start_ms, p.step_ms, lv)
+            super::rollup::resolution_for_span(params.end_ms - params.start_ms, params.step_ms, lv)
         });
         WholeRequest {
-            params: p.clone(),
-            plan: Mutex::new(Some(self.plan(expr, p))),
+            params: params.clone(),
+            plan: Mutex::new(Some(self.plan(expr, params))),
             facts: OnceLock::new(),
             levels_id: levels_id(levels.as_deref()),
             levels,
@@ -364,7 +364,7 @@ impl MetricsEngine {
     fn memory_gate(
         &self,
         tenant: &Tenant,
-        p: &MetricQueryParams,
+        params: &MetricQueryParams,
         kind: Kind,
         planned: &Result<Planned, ReadError>,
         mode: MemoryMode<'_>,
@@ -394,7 +394,7 @@ impl MetricsEngine {
         } else {
             self.access
         };
-        let pre = match self.recent_prechecks(route, tenant, &planned.plan, p, kind, access) {
+        let pre = match self.recent_prechecks(route, tenant, &planned.plan, params, kind, access) {
             Ok(pre) => pre,
             Err(Decline::Out(outcome)) => return MemoryGate::Declined(outcome),
             Err(Decline::Refused(e)) => return MemoryGate::Refused(e),
@@ -450,8 +450,8 @@ impl MetricsEngine {
     /// The clock a compile reads.
     fn now_ms(&self) -> i64 {
         #[cfg(any(test, feature = "test-support"))]
-        if let Some(n) = self.fixed_now_ms {
-            return n;
+        if let Some(now_ms) = self.fixed_now_ms {
+            return now_ms;
         }
         super::refresh::now_unix_ms()
     }
@@ -475,30 +475,30 @@ pub(crate) mod tests {
         let mut prev = "";
         let mut depth: Option<i64> = None;
         for line in src.lines() {
-            let t = line.trim_start();
-            if let Some(d) = depth.as_mut() {
-                *d += line.matches('{').count() as i64 - line.matches('}').count() as i64;
-                if *d <= 0 {
+            let trimmed = line.trim_start();
+            if let Some(open_braces) = depth.as_mut() {
+                *open_braces += line.matches('{').count() as i64 - line.matches('}').count() as i64;
+                if *open_braces <= 0 {
                     depth = None;
                 }
                 prev = line;
                 continue;
             }
-            let is_mod = t.starts_with("mod ")
-                || t.starts_with("pub mod ")
-                || t.starts_with("pub(crate) mod ")
-                || t.starts_with("pub(super) mod ");
+            let is_mod = trimmed.starts_with("mod ")
+                || trimmed.starts_with("pub mod ")
+                || trimmed.starts_with("pub(crate) mod ")
+                || trimmed.starts_with("pub(super) mod ");
             if prev.trim_start().starts_with("#[cfg(test)]") && is_mod {
                 out.pop();
-                let d = line.matches('{').count() as i64 - line.matches('}').count() as i64;
-                if d > 0 {
-                    depth = Some(d);
+                let opened = line.matches('{').count() as i64 - line.matches('}').count() as i64;
+                if opened > 0 {
+                    depth = Some(opened);
                 }
                 prev = line;
                 continue;
             }
             prev = line;
-            if t.starts_with("//") {
+            if trimmed.starts_with("//") {
                 continue;
             }
             out.push(line);
@@ -557,8 +557,8 @@ pub(crate) mod tests {
     #[test]
     fn t63c_4_a_compiled_query_is_send() {
         fn assert_send<T: Send>(_: T) {}
-        let t = super::Tenant::from_header(None, false).expect("the empty tenant");
-        let cq = compiled_for(&TEST_GRID, &t);
+        let tenant = super::Tenant::from_header(None, false).expect("the empty tenant");
+        let cq = compiled_for(&TEST_GRID, &tenant);
         assert_send(&cq);
     }
 
@@ -741,8 +741,8 @@ pub(crate) mod tests {
     /// out.
     fn crate_product() -> Vec<(String, Vec<String>)> {
         fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-            for e in std::fs::read_dir(dir).expect("read_dir") {
-                let path = e.expect("entry").path();
+            for entry in std::fs::read_dir(dir).expect("read_dir") {
+                let path = entry.expect("entry").path();
                 if path.is_dir() {
                     walk(&path, out);
                 } else if path.extension().is_some_and(|x| x == "rs") {
@@ -755,21 +755,28 @@ pub(crate) mod tests {
         walk(&src, &mut paths);
         let texts: Vec<(std::path::PathBuf, String)> = paths
             .into_iter()
-            .map(|p| {
-                let t = std::fs::read_to_string(&p).expect("read");
-                (p, t)
+            .map(|path| {
+                let text = std::fs::read_to_string(&path).expect("read");
+                (path, text)
             })
             .collect();
         let mut test_mods = std::collections::HashSet::new();
         for (_, text) in &texts {
             let mut prev = "";
             for line in text.lines() {
-                let t = line.trim();
-                if prev.starts_with("#[cfg(test)]") && t.ends_with(';') && t.contains("mod ") {
-                    let name = t.trim_end_matches(';').rsplit(' ').next().unwrap_or("");
+                let trimmed = line.trim();
+                if prev.starts_with("#[cfg(test)]")
+                    && trimmed.ends_with(';')
+                    && trimmed.contains("mod ")
+                {
+                    let name = trimmed
+                        .trim_end_matches(';')
+                        .rsplit(' ')
+                        .next()
+                        .unwrap_or("");
                     test_mods.insert(name.to_string());
                 }
-                prev = t;
+                prev = trimmed;
             }
         }
         let mut out = Vec::new();
@@ -805,8 +812,8 @@ pub(crate) mod tests {
     /// before it is not part of an identifier).
     fn hits(line: &str, needle: &str) -> usize {
         line.match_indices(needle)
-            .filter(|(i, _)| {
-                !line[..*i]
+            .filter(|(at, _)| {
+                !line[..*at]
                     .chars()
                     .next_back()
                     .is_some_and(|c| c.is_alphanumeric() || c == '_')
@@ -835,9 +842,9 @@ pub(crate) mod tests {
         // (a)
         let mut of = Vec::new();
         for (file, lines) in &files {
-            let n: usize = lines.iter().map(|l| hits(l, "Kind::of")).sum();
-            if n > 0 {
-                of.push(format!("{file} {n}"));
+            let times: usize = lines.iter().map(|l| hits(l, "Kind::of")).sum();
+            if times > 0 {
+                of.push(format!("{file} {times}"));
             }
             let alias: usize = lines
                 .iter()
@@ -865,17 +872,17 @@ pub(crate) mod tests {
         let mut steps = Vec::new();
         let mut points = Vec::new();
         for (file, lines) in &files {
-            for l in lines {
-                if hits(l, "Kind::Instant") + hits(l, "Kind::Range") > 0 {
-                    kinds.push(format!("{file}: {l}"));
+            for line in lines {
+                if hits(line, "Kind::Instant") + hits(line, "Kind::Range") > 0 {
+                    kinds.push(format!("{file}: {line}"));
                 }
-                if file.starts_with("metrics/") && l.contains("step_ms") {
-                    steps.push(format!("{file}: {l}"));
+                if file.starts_with("metrics/") && line.contains("step_ms") {
+                    steps.push(format!("{file}: {line}"));
                 }
                 if compile_path.contains(&file.as_str())
-                    && (l.contains("grid.points") || l.contains("grid().points"))
+                    && (line.contains("grid.points") || line.contains("grid().points"))
                 {
-                    points.push(format!("{file}: {l}"));
+                    points.push(format!("{file}: {line}"));
                 }
             }
         }
@@ -916,7 +923,7 @@ pub(crate) mod tests {
         "metrics/promql_recent.rs: Kind::Range => sel.memory_window(&plan.params).0,",
         "metrics/promql_recent.rs: Kind::Range => self.count_range(outcome),",
         "metrics/promql_recent.rs: Kind::Range => {",
-        "metrics/rollup.rs: if super::promql_recent::Kind::of(p.step_ms) != super::promql_recent::Kind::Range {",
+        "metrics/rollup.rs: if super::promql_recent::Kind::of(params.step_ms) != super::promql_recent::Kind::Range {",
         "metrics/route.rs: (Some(lv), Some(width), Some(routes)) if planned.kind == Kind::Range => {",
         "metrics/route.rs: Some((lv, res)) if planned.kind == Kind::Instant => rollup::build_age_ms(lv, *res),",
         "metrics/route.rs: if kind != Kind::Range",
@@ -926,7 +933,7 @@ pub(crate) mod tests {
     const STEP_LINES: &[&str] = &[
         "metrics/compile.rs: step_ns: Some(params.step_ms.saturating_mul(1_000_000)),",
         "metrics/compiled.rs: let kind = Kind::of(grid.step_ms);",
-        "metrics/compiled.rs: super::rollup::resolution_for_span(p.end_ms - p.start_ms, p.step_ms, lv)",
+        "metrics/compiled.rs: super::rollup::resolution_for_span(params.end_ms - params.start_ms, params.step_ms, lv)",
         "metrics/exec.rs: (self.start_ms, self.end_ms, self.step_ms) == (other.start_ms, other.end_ms, other.step_ms)",
         "metrics/exec.rs: let (width_ms, until_ms) = (route.read_grid.step_ms, route.read_grid.end_ms);",
         "metrics/exec.rs: let grid_end = grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms;",
@@ -982,16 +989,16 @@ pub(crate) mod tests {
         "metrics/read_cache.rs: step_ms: p.step_ms,",
         "metrics/read_cache.rs: step_ms: p.step_ms,",
         "metrics/read_cache.rs: step_ms: p.step_ms,",
-        "metrics/rollup.rs: && p.step_ms.rem_euclid(res) == 0",
-        "metrics/rollup.rs: i128::from(p.step_ms),",
+        "metrics/rollup.rs: && params.step_ms.rem_euclid(res) == 0",
+        "metrics/rollup.rs: i128::from(params.step_ms),",
         "metrics/rollup.rs: if step_ms <= 0 || span_ms < 0 {",
-        "metrics/rollup.rs: if super::promql_recent::Kind::of(p.step_ms) != super::promql_recent::Kind::Range {",
+        "metrics/rollup.rs: if super::promql_recent::Kind::of(params.step_ms) != super::promql_recent::Kind::Range {",
         "metrics/rollup.rs: pub fn resolution_for_span(span_ms: i64, step_ms: i64, levels: &Levels) -> Option<i64> {",
-        "metrics/rollup.rs: resolution_for_span(p.end_ms - p.start_ms, p.step_ms, levels)",
+        "metrics/rollup.rs: resolution_for_span(params.end_ms - params.start_ms, params.step_ms, levels)",
         "metrics/rollup.rs: step_ms: width,",
-        "metrics/rollup.rs: super::promql_recent::Kind::of(p.step_ms),",
-        "metrics/route.rs: p.step_ms,",
-        "metrics/route.rs: step_ms: l.width,",
+        "metrics/rollup.rs: super::promql_recent::Kind::of(params.step_ms),",
+        "metrics/route.rs: params.step_ms,",
+        "metrics/route.rs: step_ms: accepted.width,",
     ];
     /// U2-10 (d): the compile path's lines that read a point count on 0fbee739.
     /// Step 4.2: a node's statement reads the grid from its form. Issue

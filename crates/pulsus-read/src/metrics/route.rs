@@ -60,29 +60,29 @@ impl<'l> Routes<'l> {
         }
     }
 
-    /// The route of `sel` read with `p` at width `res`, asked once.
+    /// The route of `sel` read with `params` at width `res`, asked once.
     pub(crate) fn route_once(
         &mut self,
         sel: &SelectorSpec,
-        p: &PlanParams,
+        params: &PlanParams,
         res: i64,
     ) -> Option<rollup::Route> {
         let key = (
             sel.id,
             sel.range_ms,
             (
-                p.start_ms,
-                p.end_ms,
-                p.step_ms,
-                p.lookback_ms,
-                p.experimental_functions,
+                params.start_ms,
+                params.end_ms,
+                params.step_ms,
+                params.lookback_ms,
+                params.experimental_functions,
             ),
             res,
         );
         let levels = self.levels;
         self.asked
             .entry(key)
-            .or_insert_with(|| rollup::route(sel, p, levels, res))
+            .or_insert_with(|| rollup::route(sel, params, levels, res))
             .clone()
     }
 }
@@ -92,20 +92,22 @@ impl<'l> Routes<'l> {
 pub(super) fn select(
     routes: &mut Routes<'_>,
     sel: &mut SelectorSpec,
-    p: &PlanParams,
+    params: &PlanParams,
     kind: Kind,
     res: i64,
 ) -> Arm {
     if !rollup::eligible(sel) {
         return Arm::Raw;
     }
-    if let Some(r) = routes.route_once(sel, p, res) {
-        return Arm::Level(r);
+    if let Some(route) = routes.route_once(sel, params, res) {
+        return Arm::Level(route);
     }
-    if let Some(r2) = counter_rounding(routes, sel, p, kind, res) {
+    if let Some(r2) = counter_rounding(routes, sel, params, kind, res) {
         // Set whether or not it then routes, as before.
         sel.range_ms = Some(r2);
-        return routes.route_once(sel, p, res).map_or(Arm::Raw, Arm::Level);
+        return routes
+            .route_once(sel, params, res)
+            .map_or(Arm::Raw, Arm::Level);
     }
     Arm::Raw
 }
@@ -118,18 +120,18 @@ pub(super) fn select(
 pub(crate) fn counter_rounding(
     routes: &mut Routes<'_>,
     sel: &SelectorSpec,
-    p: &PlanParams,
+    params: &PlanParams,
     kind: Kind,
     res: i64,
 ) -> Option<i64> {
     if kind != Kind::Range
         || sel.rollup_use != Some(RollupUse::Counter)
         || !rollup::eligible(sel)
-        || routes.route_once(sel, p, res).is_some()
+        || routes.route_once(sel, params, res).is_some()
     {
         return None;
     }
-    rollup::rounded_counter_range(sel, p, routes.levels, res)
+    rollup::rounded_counter_range(sel, params, routes.levels, res)
 }
 
 /// Stage R: the routing of `plan`, the evaluated grid `grid`'s plan, which
@@ -153,30 +155,35 @@ pub(super) fn decide(
     };
     let mut arms = HashMap::with_capacity(plan.selectors.len());
     let (routing, read_grid, read_until, lattice) = match lattice {
-        Some((lv, l, g)) => {
-            for ((sel, range), r) in plan.selectors.iter_mut().zip(g.ranges).zip(g.routes) {
+        Some((lv, accepted, accepted_grid)) => {
+            for ((sel, range), selector_route) in plan
+                .selectors
+                .iter_mut()
+                .zip(accepted_grid.ranges)
+                .zip(accepted_grid.routes)
+            {
                 if let Some(range) = range {
                     sel.range_ms = Some(range);
                 }
-                arms.insert(sel.id, Arm::Level(r));
+                arms.insert(sel.id, Arm::Level(selector_route));
             }
-            let (read_grid, read_until) = match l.until_ms {
+            let (read_grid, read_until) = match accepted.until_ms {
                 None => (grid.clone(), None),
                 Some(gu) => (
                     MetricQueryParams {
-                        start_ms: g.start_ms,
+                        start_ms: accepted_grid.start_ms,
                         end_ms: gu,
-                        step_ms: l.width,
+                        step_ms: accepted.width,
                         peer_view: grid.peer_view.clone(),
                     },
-                    Some(g.t_last_ms),
+                    Some(accepted_grid.t_last_ms),
                 ),
             };
             (
-                Some((Arc::clone(&lv), l.width)),
+                Some((Arc::clone(&lv), accepted.width)),
                 read_grid,
                 read_until,
-                Some((lv, l)),
+                Some((lv, accepted)),
             )
         }
         None => {

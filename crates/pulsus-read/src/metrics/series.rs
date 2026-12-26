@@ -292,8 +292,8 @@ impl SelectorSeries<'_> {
 }
 
 /// A resolution's list, or `None` for a miss.
-fn listed(r: &LabelledResolution) -> Option<&[(Fingerprint, LabelSet)]> {
-    match r {
+fn listed(resolution: &LabelledResolution) -> Option<&[(Fingerprint, LabelSet)]> {
+    match resolution {
         LabelledResolution::Series { pairs, .. } => Some(pairs),
         LabelledResolution::SqlFallback { .. } => None,
     }
@@ -353,8 +353,10 @@ pub(super) enum MultiAnswer {
 
 /// The one mapping of a name-less cache walk's breach to its refusal (the
 /// query path and discovery).
-pub(super) fn multi_answer(r: MultiMetricResolution) -> Result<MultiAnswer, TooBroadReason> {
-    match r {
+pub(super) fn multi_answer(
+    resolution: MultiMetricResolution,
+) -> Result<MultiAnswer, TooBroadReason> {
+    match resolution {
         MultiMetricResolution::Groups(groups) => Ok(MultiAnswer::Groups(groups)),
         MultiMetricResolution::Unresolvable { reason } => Ok(MultiAnswer::Unresolvable(reason)),
         MultiMetricResolution::FanoutExceeded { matched, cap } => {
@@ -733,15 +735,15 @@ impl MetricsEngine {
 /// Tests only: stage S of one request, as its read runs it.
 #[cfg(test)]
 impl MetricsEngine {
-    /// `expr` over `p`, compiled, then stage S's two calls over the
+    /// `expr` over `params`, compiled, then stage S's two calls over the
     /// compiled plan and route.
     pub(super) async fn series_for(
         &self,
         tenant: &Tenant,
         expr: &pulsus_promql::parser::Expr,
-        p: &super::exec::MetricQueryParams,
+        params: &super::exec::MetricQueryParams,
     ) -> Result<SeriesPlans, ReadError> {
-        Ok(self.series_for_plan(tenant, expr, p).await?.1)
+        Ok(self.series_for_plan(tenant, expr, params).await?.1)
     }
 
     /// [`Self::series_for`], with the compiled plan its selectors are read
@@ -750,11 +752,17 @@ impl MetricsEngine {
         &self,
         tenant: &Tenant,
         expr: &pulsus_promql::parser::Expr,
-        p: &super::exec::MetricQueryParams,
+        params: &super::exec::MetricQueryParams,
     ) -> Result<(QueryPlan, SeriesPlans), ReadError> {
-        let whole = self.compile_whole(expr, p);
-        let front = self.compile_front(tenant, expr, &whole, p, super::compiled::MemoryMode::Off);
-        let compiled = self.compile(p, tenant, front.planned?);
+        let whole = self.compile_whole(expr, params);
+        let front = self.compile_front(
+            tenant,
+            expr,
+            &whole,
+            params,
+            super::compiled::MemoryMode::Off,
+        );
+        let compiled = self.compile(params, tenant, front.planned?);
         let (plan, route) = (&compiled.plan, &compiled.route);
         let candidates = Candidates::new(super::grouped::node_verdicts(
             plan,
@@ -784,12 +792,12 @@ pub(crate) mod tests {
         let mut out = String::new();
         let mut prev = "";
         for line in src.lines() {
-            let t = line.trim_start();
-            if prev.starts_with("#[cfg(test)]") && t.starts_with("mod ") {
+            let trimmed = line.trim_start();
+            if prev.starts_with("#[cfg(test)]") && trimmed.starts_with("mod ") {
                 break;
             }
-            prev = t;
-            if !t.starts_with("//") {
+            prev = trimmed;
+            if !trimmed.starts_with("//") {
                 out.push_str(line);
                 out.push('\n');
             }
@@ -808,7 +816,7 @@ pub(crate) mod tests {
         // and its parenthesis depth (a signature's parameters end in `,`).
         let (mut depth, mut opened, mut parens) = (0i64, false, 0i64);
         for line in src.lines() {
-            let t = line.trim();
+            let trimmed = line.trim();
             if skipping {
                 let count = |c: char| line.matches(c).count() as i64;
                 opened |= count('{') > 0;
@@ -817,17 +825,18 @@ pub(crate) mod tests {
                 let braced_end = opened && depth <= 0;
                 // A field, a struct literal's entry or a statement ends at
                 // its `,` or `;` when no brace opened.
-                let line_end = !opened && parens <= 0 && (t.ends_with(';') || t.ends_with(','));
+                let line_end =
+                    !opened && parens <= 0 && (trimmed.ends_with(';') || trimmed.ends_with(','));
                 if braced_end || line_end {
                     skipping = false;
                 }
                 continue;
             }
-            if t.starts_with("#[cfg(test)]") {
+            if trimmed.starts_with("#[cfg(test)]") {
                 (skipping, depth, opened, parens) = (true, 0, false, 0);
                 continue;
             }
-            if !t.starts_with("//") {
+            if !trimmed.starts_with("//") {
                 out.push(line.to_string());
             }
         }
@@ -871,12 +880,12 @@ mod tests {
     pub(crate) fn block(lines: &[String], at: usize) -> &[String] {
         let (mut depth, mut opened) = (0i64, false);
         for (i, line) in lines.iter().enumerate().skip(at) {
-            let (o, c) = (
+            let (opens, closes) = (
                 line.matches('{').count() as i64,
                 line.matches('}').count() as i64,
             );
-            opened |= o > 0;
-            depth += o - c;
+            opened |= opens > 0;
+            depth += opens - closes;
             if opened && depth <= 0 {
                 return &lines[at..=i];
             }
@@ -902,16 +911,16 @@ mod tests {
         let mut test_mods = Vec::new();
         let mut cfg_test = false;
         for line in modrs.lines() {
-            let t = line.trim();
-            if t.starts_with("#[cfg(test)]") {
+            let trimmed = line.trim();
+            if trimmed.starts_with("#[cfg(test)]") {
                 cfg_test = true;
-            } else if cfg_test && t.starts_with("#[") {
+            } else if cfg_test && trimmed.starts_with("#[") {
                 // another attribute on the same item
             } else {
                 if cfg_test
-                    && let Some(name) = t
+                    && let Some(name) = trimmed
                         .strip_prefix("mod ")
-                        .or_else(|| t.strip_prefix("pub(crate) mod "))
+                        .or_else(|| trimmed.strip_prefix("pub(crate) mod "))
                 {
                     test_mods.push(format!("{}.rs", name.trim_end_matches(';')));
                 }
@@ -966,9 +975,10 @@ mod tests {
             |name: &str| -> &Vec<String> { &files.iter().find(|(n, _)| n == name).expect(name).1 };
         let mut failures = Vec::new();
         for (name, lines) in &files {
-            let n = count(lines, "LabelledResolution::");
-            if n > 0 && !["series.rs", "labels.rs", "promql_recent.rs"].contains(&name.as_str()) {
-                failures.push(format!("{name}: `LabelledResolution::` {n}"));
+            let times = count(lines, "LabelledResolution::");
+            if times > 0 && !["series.rs", "labels.rs", "promql_recent.rs"].contains(&name.as_str())
+            {
+                failures.push(format!("{name}: `LabelledResolution::` {times}"));
             }
         }
         // series.rs: the two choices, each written once, and every accessor
@@ -1169,9 +1179,9 @@ mod tests {
             }
         }
         for (name, lines) in &files {
-            let n = count(lines, "MultiMetricResolution::");
-            if n > 0 && !["series.rs", "labels.rs"].contains(&name.as_str()) {
-                failures.push(format!("{name}: `MultiMetricResolution::` {n}"));
+            let times = count(lines, "MultiMetricResolution::");
+            if times > 0 && !["series.rs", "labels.rs"].contains(&name.as_str()) {
+                failures.push(format!("{name}: `MultiMetricResolution::` {times}"));
             }
         }
         assert!(failures.is_empty(), "S3-11:\n{}", failures.join("\n"));
@@ -1239,17 +1249,17 @@ mod tests {
             "resident_count_upto(",
             "resident_count_in_hours(",
         ] {
-            let (e, s) = (exec.matches(call).count(), series.matches(call).count());
-            if (e, s) != (0, 1) {
+            let (in_exec, in_series) = (exec.matches(call).count(), series.matches(call).count());
+            if (in_exec, in_series) != (0, 1) {
                 failures.push(format!(
-                    "`{call}`: exec.rs {e}, series.rs {s}; want 0 and 1"
+                    "`{call}`: exec.rs {in_exec}, series.rs {in_series}; want 0 and 1"
                 ));
             }
         }
         for token in ["fn split_lookups", "originals"] {
-            let e = exec.matches(token).count();
-            if e != 0 {
-                failures.push(format!("exec.rs: `{token}` {e}, want 0"));
+            let in_exec = exec.matches(token).count();
+            if in_exec != 0 {
+                failures.push(format!("exec.rs: `{token}` {in_exec}, want 0"));
             }
         }
         assert!(failures.is_empty(), "S3-2:\n{}", failures.join("\n"));

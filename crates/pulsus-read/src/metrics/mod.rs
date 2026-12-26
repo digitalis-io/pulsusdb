@@ -275,17 +275,17 @@ mod tests {
 
     /// The index just past the bracket that closes the one at `open`,
     /// skipping string literals (plain and raw) and character literals.
-    fn matching(text: &str, open: usize, o: char, c: char) -> Option<usize> {
-        let b = text.as_bytes();
+    fn matching(text: &str, open: usize, opener: char, closer: char) -> Option<usize> {
+        let bytes = text.as_bytes();
         let (mut i, mut depth) = (open, 0i64);
-        while i < b.len() {
-            match b[i] {
-                b'r' if b.get(i + 1) == Some(&b'#')
-                    || (b.get(i + 1) == Some(&b'"')
-                        && !b[i.saturating_sub(1)].is_ascii_alphanumeric()) =>
+        while i < bytes.len() {
+            match bytes[i] {
+                b'r' if bytes.get(i + 1) == Some(&b'#')
+                    || (bytes.get(i + 1) == Some(&b'"')
+                        && !bytes[i.saturating_sub(1)].is_ascii_alphanumeric()) =>
                 {
-                    let hashes = b[i + 1..].iter().take_while(|&&x| x == b'#').count();
-                    if b.get(i + 1 + hashes) == Some(&b'"') {
+                    let hashes = bytes[i + 1..].iter().take_while(|&&x| x == b'#').count();
+                    if bytes.get(i + 1 + hashes) == Some(&b'"') {
                         let close = format!("\"{}", "#".repeat(hashes));
                         let from = i + 2 + hashes;
                         i = from + text[from..].find(&close)? + close.len();
@@ -294,17 +294,19 @@ mod tests {
                 }
                 b'"' => {
                     i += 1;
-                    while i < b.len() && b[i] != b'"' {
-                        if b[i] == b'\\' {
+                    while i < bytes.len() && bytes[i] != b'"' {
+                        if bytes[i] == b'\\' {
                             i += 1;
                         }
                         i += 1;
                     }
                 }
-                b'\'' if b.get(i + 2) == Some(&b'\'') => i += 2,
-                b'\'' if b.get(i + 1) == Some(&b'\\') && b.get(i + 3) == Some(&b'\'') => i += 3,
-                x if x == o as u8 => depth += 1,
-                x if x == c as u8 => {
+                b'\'' if bytes.get(i + 2) == Some(&b'\'') => i += 2,
+                b'\'' if bytes.get(i + 1) == Some(&b'\\') && bytes.get(i + 3) == Some(&b'\'') => {
+                    i += 3
+                }
+                byte if byte == opener as u8 => depth += 1,
+                byte if byte == closer as u8 => {
                     depth -= 1;
                     if depth == 0 {
                         return Some(i + 1);
@@ -354,19 +356,19 @@ mod tests {
             .map(|(at, _)| (at, at + module[at..].find(';').unwrap_or(0)))
             .collect();
         // (a), (b), (c)
-        for (name, t) in &files {
-            for (at, _) in t.match_indices("org_id") {
+        for (name, source) in &files {
+            for (at, _) in source.match_indices("org_id") {
                 let allowed = name == "render/tenancy.rs"
                     && (inside(&org_fn, at) || inside(&atom_fn, at) || inside(&markers, at));
                 if !allowed {
-                    let line = t[..at].matches('\n').count() + 1;
+                    let line = source[..at].matches('\n').count() + 1;
                     failures.push(format!("(a) {name}:{line} writes `org_id`"));
                 }
             }
-            if name != "mod.rs" && name != "render/tenancy.rs" && t.contains("TenantSql") {
+            if name != "mod.rs" && name != "render/tenancy.rs" && source.contains("TenantSql") {
                 failures.push(format!("(b) {name} names `TenantSql`"));
             }
-            for (at, _) in t.match_indices("kind = 1") {
+            for (at, _) in source.match_indices("kind = 1") {
                 if !(name == "render/tenancy.rs" && inside(&markers, at)) {
                     failures.push(format!("(c) {name}: `kind = 1` outside `SHARED_MARKERS`"));
                 }
@@ -375,22 +377,22 @@ mod tests {
         // (d), (e)
         let display_impls: Vec<(String, Vec<(usize, usize)>)> = files
             .iter()
-            .map(|(n, t)| {
+            .map(|(name, source)| {
                 let mut spans = Vec::new();
                 for head in [
                     "impl TableRead<'_> {",
                     "impl std::fmt::Display for HistN<'_> {",
                 ] {
-                    for (at, _) in t.match_indices(head) {
-                        if let Some(end) = block_end(t, at) {
+                    for (at, _) in source.match_indices(head) {
+                        if let Some(end) = block_end(source, at) {
                             spans.push((at, end));
                         }
                     }
                 }
-                (n.clone(), spans)
+                (name.clone(), spans)
             })
             .collect();
-        for (name, t) in &files {
+        for (name, source) in &files {
             let exempt = &display_impls
                 .iter()
                 .find(|(n, _)| n == name)
@@ -399,50 +401,52 @@ mod tests {
             // Step 9b-2: `sql_text(`, or the `text(` `routed_statement` is
             // given, which writes or counts the same arguments; or a part
             // written straight into the statement's formatter.
-            let mut texts = call_spans(t, "text(format_args!(");
-            texts.extend(call_spans(t, "f.write_fmt(format_args!("));
-            let formats = call_spans(t, "format!(");
-            for (at, _) in t.match_indices("table_read(") {
-                if t[..at].ends_with("fn ") {
+            let mut texts = call_spans(source, "text(format_args!(");
+            texts.extend(call_spans(source, "f.write_fmt(format_args!("));
+            let formats = call_spans(source, "format!(");
+            for (at, _) in source.match_indices("table_read(") {
+                if source[..at].ends_with("fn ") {
                     continue;
                 }
-                let head = &t[t[..at].rfind('\n').map_or(0, |n| n + 1)..at];
+                let head = &source[source[..at].rfind('\n').map_or(0, |n| n + 1)..at];
                 let binding = head
                     .trim()
                     .strip_prefix("let ")
                     .and_then(|h| h.strip_suffix(" ="))
                     .map(str::trim);
-                let Some(n) = binding else {
+                let Some(read_name) = binding else {
                     failures.push(format!(
                         "(d) {name}: `table_read(` not bound by `let <n> =`: `{}`",
                         head.trim()
                     ));
                     continue;
                 };
-                let body = t[..at]
+                let body = source[..at]
                     .rfind("fn ")
-                    .and_then(|f| block_end(t, f).map(|e| &t[f..e]))
+                    .and_then(|f| block_end(source, f).map(|e| &source[f..e]))
                     .unwrap_or_default();
-                let both =
-                    body.contains(&format!("{n}.from()")) && body.contains(&format!("{n}.org()"));
-                let whole = body.contains(&format!("hist_n({n},"))
-                    || body.contains(&format!("hist_n({n})"));
+                let both = body.contains(&format!("{read_name}.from()"))
+                    && body.contains(&format!("{read_name}.org()"));
+                let whole = body.contains(&format!("hist_n({read_name},"))
+                    || body.contains(&format!("hist_n({read_name})"));
                 if !both && !whole {
                     failures.push(format!(
-                        "(d) {name}: `{n}` does not write both its `from()` and `org()`"
+                        "(d) {name}: `{read_name}` does not write both its `from()` and `org()`"
                     ));
                 }
             }
             for token in [".from()", ".org()", "hist_n("] {
-                for (at, _) in t.match_indices(token) {
-                    let before = t[..at].chars().next_back();
+                for (at, _) in source.match_indices(token) {
+                    let before = source[..at].chars().next_back();
                     if token == "hist_n("
-                        && (t[..at].ends_with("fn ")
+                        && (source[..at].ends_with("fn ")
                             || before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.'))
                     {
                         continue;
                     }
-                    if inside(exempt, at) || (token != "hist_n(" && t[..at].ends_with("String:")) {
+                    if inside(exempt, at)
+                        || (token != "hist_n(" && source[..at].ends_with("String:"))
+                    {
                         continue;
                     }
                     let in_text = texts
@@ -461,7 +465,7 @@ mod tests {
                         _ => false,
                     };
                     if !ok {
-                        let line = t[..at].matches('\n').count() + 1;
+                        let line = source[..at].matches('\n').count() + 1;
                         failures.push(format!(
                             "(e) {name}:{line}: `{token}` outside `text(format_args!(`"
                         ));
@@ -470,9 +474,9 @@ mod tests {
             }
         }
         // (f)
-        for (name, t) in &files {
+        for (name, source) in &files {
             for token in ["hist_where", "scope.tenant"] {
-                if t.contains(token) {
+                if source.contains(token) {
                     failures.push(format!("(f) {name}: `{token}`"));
                 }
             }
@@ -481,10 +485,10 @@ mod tests {
             ("render/series_where.rs", "struct SeriesWhere"),
             ("exec.rs", "struct HistScope"),
         ] {
-            let t = text(file);
-            let fields = t
+            let source = text(file);
+            let fields = source
                 .find(ty)
-                .and_then(|at| block_end(t, at).map(|e| &t[at..e]))
+                .and_then(|at| block_end(source, at).map(|e| &source[at..e]))
                 .unwrap_or_default();
             if fields.contains("tenant:") {
                 failures.push(format!("(f) {file}: `{ty}` has a `tenant` field"));
@@ -496,14 +500,14 @@ mod tests {
             .find(|(n, _)| n == "render/routed.rs")
             .expect("render/routed.rs")
             .1;
-        for (name, t) in &files {
-            for (at, _) in t.match_indices("AS hist_n") {
-                let line_start = t[..at].rfind('\n').map_or(0, |n| n + 1);
-                let line_end = at + t[at..].find('\n').unwrap_or(0);
-                if t[line_start..line_end].contains("count()")
+        for (name, source) in &files {
+            for (at, _) in source.match_indices("AS hist_n") {
+                let line_start = source[..at].rfind('\n').map_or(0, |n| n + 1);
+                let line_end = at + source[at..].find('\n').unwrap_or(0);
+                if source[line_start..line_end].contains("count()")
                     && !(name == "render/routed.rs" && inside(histn, at))
                 {
-                    let line = t[..at].matches('\n').count() + 1;
+                    let line = source[..at].matches('\n').count() + 1;
                     failures.push(format!(
                         "(g) {name}:{line}: a `count() … AS hist_n` outside `HistN`"
                     ));
@@ -512,17 +516,17 @@ mod tests {
             // No text that writes a tenant writes ` AND ({` straight after
             // a placeholder (the exemplar selection's ` AND ({` follows a
             // line's indent, and is no grouping).
-            for (a, b) in call_spans(t, "sql_text(format_args!(") {
-                let call = &t[a..b];
+            for (from, to) in call_spans(source, "sql_text(format_args!(") {
+                let call = &source[from..to];
                 if call.contains(".org()") && call.contains("} AND ({") {
-                    let line = t[..a].matches('\n').count() + 1;
+                    let line = source[..from].matches('\n').count() + 1;
                     failures.push(format!(
                         "(g) {name}:{line}: ` AND ({{` after a tenant outside `HistN`"
                     ));
                 }
             }
-            for (at, _) in t.match_indices("org_id = {} AND ({") {
-                let line = t[..at].matches('\n').count() + 1;
+            for (at, _) in source.match_indices("org_id = {} AND ({") {
+                let line = source[..at].matches('\n').count() + 1;
                 failures.push(format!(
                     "(g) {name}:{line}: ` AND ({{` after a tenant outside `HistN`"
                 ));
@@ -533,13 +537,13 @@ mod tests {
         // read that keeps its tenant (rollup.rs's `hist_part`, its raw arm)
         // is not counted.
         for name in ["render/sample.rs", "render/grouped.rs"] {
-            let t = text(name);
-            let window = fn_spans(t, "sample_window");
-            for (at, _) in t.match_indices("unix_milli > {") {
-                if t[..at].ends_with("hs.") || inside(&window, at) {
+            let source = text(name);
+            let window = fn_spans(source, "sample_window");
+            for (at, _) in source.match_indices("unix_milli > {") {
+                if source[..at].ends_with("hs.") || inside(&window, at) {
                     continue;
                 }
-                let line = t[..at].matches('\n').count() + 1;
+                let line = source[..at].matches('\n').count() + 1;
                 failures.push(format!(
                     "(h) {name}:{line}: a window's endpoints outside `sample_window`"
                 ));
@@ -558,16 +562,16 @@ mod tests {
                 joins.len()
             ));
         }
-        for f in fn_spans(grouped, "range_aggregate_text") {
-            if !grouped[f.0..f.1].contains("labels_join(") {
+        for span in fn_spans(grouped, "range_aggregate_text") {
+            if !grouped[span.0..span.1].contains("labels_join(") {
                 failures.push(
                     "(h) render/grouped.rs: the range statement does not call `labels_join`"
                         .to_string(),
                 );
             }
         }
-        for f in joins {
-            let body = &grouped[f.0..f.1];
+        for span in joins {
+            let body = &grouped[span.0..span.1];
             if !body.contains("scope(") {
                 failures.push(
                     "(h) render/grouped.rs: the member read does not call `names::scope`"
@@ -584,8 +588,8 @@ mod tests {
             }
         }
         let sides = fn_spans(grouped, "sides_histograms");
-        for (name, t) in &files {
-            for (at, _) in t.match_indices("(({}) OR ({}))") {
+        for (name, source) in &files {
+            for (at, _) in source.match_indices("(({}) OR ({}))") {
                 if !(name == "render/grouped.rs" && inside(&sides, at)) {
                     failures.push(format!(
                         "(h) {name}: `(({{}}) OR ({{}}))` outside `sides_histograms`"
@@ -600,7 +604,7 @@ mod tests {
             .into_iter()
             .chain(fn_spans(text("render/sample.rs"), "multi_statements"))
             .collect();
-        for (name, t) in &files {
+        for (name, source) in &files {
             if name != "exec.rs"
                 && name != "rollup.rs"
                 && name != "render/routed.rs"
@@ -609,12 +613,12 @@ mod tests {
             {
                 continue;
             }
-            for (at, _) in t.match_indices(".join(\" OR \")") {
+            for (at, _) in source.match_indices(".join(\" OR \")") {
                 if name == "render/sample.rs" && !inside(&moved, at) {
                     continue;
                 }
                 if !(name == "render/routed.rs" && inside(&alternatives, at)) {
-                    let line = t[..at].matches('\n').count() + 1;
+                    let line = source[..at].matches('\n').count() + 1;
                     failures.push(format!(
                         "(h) {name}:{line}: a ` OR ` join outside `hist_alternatives`"
                     ));
@@ -770,12 +774,12 @@ mod tests {
             let header = http::HeaderValue::from_str(v).expect("a header value");
             Tenant::from_header(Some(&header), false).expect("a valid tenant")
         };
-        for c in VALID.chars() {
-            let text = c.to_string();
+        for character in VALID.chars() {
+            let text = character.to_string();
             assert_eq!(
                 tenant(&text).sql_literal(),
                 crate::logql::escape::ch_string(&text),
-                "{c:?}"
+                "{character:?}"
             );
         }
         assert_eq!(
