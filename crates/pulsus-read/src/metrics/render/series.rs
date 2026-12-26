@@ -3,6 +3,7 @@
 
 use pulsus_model::{FpLiteral, Tenant};
 
+use super::super::exec::BareText;
 use super::super::matcher::{DataWindow, DiscoveryFilter, LabelMatcher};
 use super::names::{Col, Set, member};
 use super::series_where::{Lookup, SeriesTables, SeriesWhere};
@@ -193,8 +194,8 @@ pub(in crate::metrics) fn discovery_series_query(
     t: SeriesTables<'_>,
     filter: &DiscoveryFilter,
     window: DataWindow,
-) -> String {
-    discovery_read(tenant, filter, window).with_labels(t)
+) -> BareText {
+    discovery_read(tenant, filter, window).labelled(t)
 }
 
 /// Issue #635 part 3, statement R: the names and label sets of the series a
@@ -211,7 +212,7 @@ pub(in crate::metrics) fn nameless_resolution_query(
 ) -> String {
     format!(
         "{}\nLIMIT {}",
-        discovery_series_query(tenant, t, &nameless_filter(matchers), window),
+        discovery_read(tenant, &nameless_filter(matchers), window).with_labels(t),
         one_past(cap)
     )
 }

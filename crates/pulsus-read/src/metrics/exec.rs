@@ -45,7 +45,7 @@ use pulsus_promql::{
     Sample, SelectorId, SelectorSpec, SeriesData,
 };
 
-use super::charge::{ChargeRule, InFlight, LabelledClass, Meter, Metered};
+use super::charge::{ChargeRule, LabelledClass, Meter, Metered};
 use super::compile;
 use super::compiled::{CompiledQuery, Front, MemoryGate, MemoryMode};
 use super::labels::MetricSeriesGroup;
@@ -457,13 +457,13 @@ impl Drop for ProbeGuard<'_> {
 }
 
 /// TEST SEAM (issue #623) — never installed by `pulsus-server`. Entered by
-/// every sample statement, on all three fetch paths, at
-/// [`MetricsEngine::fetch_rows_with`] (the one point they all pass, with a
-/// sample budget). The first statement waits there until a second has
-/// entered, for at most [`StatementProbe::WAIT`]; [`Self::max_in_flight`]
-/// then says whether a selector's float and histogram reads were in flight
-/// together. A path that sent one only after the other finished parks its
-/// first for the whole wait and records one.
+/// every charged statement where the dispatcher sends it, the one point they
+/// all pass (`MetricsDispatch::fetch_each_charged`). The first statement
+/// waits there until a second has entered, for at most
+/// [`StatementProbe::WAIT`]; [`Self::max_in_flight`] then says whether a
+/// selector's float and histogram reads were in flight together. A path
+/// that sent one only after the other finished parks its first for the
+/// whole wait and records one.
 #[derive(Debug)]
 pub struct StatementProbe {
     in_flight: std::sync::atomic::AtomicUsize,
@@ -1397,7 +1397,7 @@ impl MetricsEngine {
         // blocking pool so a heavy range eval cannot stall a tokio worker
         // (the sole latency win here). `plan`/`data` are owned
         // (`QueryPlan`/`SeriesData` carry no lifetimes) and `Send + 'static`,
-        // and `fetch_rows` fully drained every `ChRowStream` into a `Vec`
+        // and the fetch fully drained every `ChRowStream` into a `Vec`
         // before `join_all` completed above, so NO pooled-connection lease
         // is held across this offload.
         //
@@ -3333,10 +3333,9 @@ impl MetricsEngine {
             labels: Vec::new(),
             ids_seen: None,
         };
-        let (sql, settings, mut meter) = self.charged(sql, budget)?;
+        let (sql, mut meter) = self.charged(sql, budget)?;
         self.fetch_each_charged::<LabelledPairedRow, _>(
             sql,
-            &settings,
             &mut meter,
             clickhouse::query::NoTables,
             |row, class| {
@@ -3415,7 +3414,7 @@ impl MetricsEngine {
         // Issue #989 step 5.1: each delivered copy is charged, by the one
         // charger made before the drain; step 6.3a: the statement's own
         // rule.
-        let (sql, settings, mut meter) = self.charged(sql, budget)?;
+        let (sql, mut meter) = self.charged(sql, budget)?;
         let copies = meter.copy_charger()?;
         let unnamed = || ReadError::NamelessSelectorUnresolvable {
             reason: "issue #904 part 4: a merged row names no read".into(),
@@ -3449,7 +3448,6 @@ impl MetricsEngine {
         // last and charged once per copy.
         self.fetch_each_charged::<PairedSampleRow, _>(
             sql,
-            &settings,
             &mut meter,
             clickhouse::query::NoTables,
             |paired, ()| {
@@ -3548,22 +3546,12 @@ impl MetricsEngine {
                 let paired = match read {
                     Some(rows) => rows,
                     None => {
-                        let (sqls, settings) = self.group_settings(sqls);
-                        match settings {
-                            None => Vec::new(),
-                            Some(settings) => {
-                                let settings = &settings;
-                                fetch_all_concurrently(sqls, |stmt| async move {
-                                    let (stmt, mut meter) =
-                                        Meter::of(stmt, budget, &self.limits())?;
-                                    self.fetch_charged::<PairedSampleRow>(
-                                        stmt, settings, &mut meter,
-                                    )
-                                    .await
-                                })
-                                .await?
-                            }
-                        }
+                        fetch_all_concurrently(sqls, |stmt| async move {
+                            let (stmt, mut meter) = self.charged(stmt, budget)?;
+                            self.fetch_charged::<PairedSampleRow>(stmt, &mut meter)
+                                .await
+                        })
+                        .await?
                     }
                 };
                 if let Some(p) = &self.split_probe {
@@ -3650,19 +3638,18 @@ impl MetricsEngine {
                 let (rows, hist_rows): (Vec<MultiSampleRow>, Vec<MultiHistSampleRow>) = match sql {
                     // #835 addendum: both parts in one statement.
                     MultiSql::One(sql) => {
-                        let (sql, settings, mut meter) = self.charged(sql, budget)?;
+                        let (sql, mut meter) = self.charged(sql, budget)?;
                         let paired: Vec<PairedSampleRow> =
-                            self.fetch_charged(sql, &settings, &mut meter).await?;
+                            self.fetch_charged(sql, &mut meter).await?;
                         split_paired_multi(paired)
                     }
                     // Past the text limit: today's two, concurrently.
                     MultiSql::Two { sql, hist_sql } => {
-                        // One value for the pair, as the base built one.
-                        let (sql, settings, mut floats) = self.charged(sql, budget)?;
-                        let (hist_sql, mut hists) = Meter::of(hist_sql, budget, &self.limits())?;
+                        let (sql, mut floats) = self.charged(sql, budget)?;
+                        let (hist_sql, mut hists) = self.charged(hist_sql, budget)?;
                         fetch_dual_concurrently(
-                            self.fetch_charged(sql, &settings, &mut floats),
-                            self.fetch_charged(hist_sql, &settings, &mut hists),
+                            self.fetch_charged(sql, &mut floats),
+                            self.fetch_charged(hist_sql, &mut hists),
                         )
                         .await?
                     }
@@ -3924,8 +3911,8 @@ impl MetricsEngine {
         let stmt = self.render_again(cq, sel, &again)?;
         // The trace keeps the text; the send takes the one copy the base
         // made to send.
-        let (sent, settings, mut meter) = self.charged(stmt.clone(), budget)?;
-        let rows: Vec<RoutedRow> = self.fetch_charged(sent, &settings, &mut meter).await?;
+        let (sent, mut meter) = self.charged(stmt.clone(), budget)?;
+        let rows: Vec<RoutedRow> = self.fetch_charged(sent, &mut meter).await?;
         let sql = stmt.into_sql();
         let labels = routed_labels(&rows, again.named.as_ref().labels_from(), again.labels);
         let series = raw_routed_series(&rows, &labels, metric_name)?;
@@ -3961,8 +3948,8 @@ impl MetricsEngine {
         let reread = plan.sql.then().has(Continuation::Reread);
         // The trace keeps the text; the send takes the one copy the base
         // made to send.
-        let (sent, settings, mut meter) = self.charged(plan.sql.clone(), budget)?;
-        let rows: Vec<RoutedRow> = self.fetch_charged(sent, &settings, &mut meter).await?;
+        let (sent, mut meter) = self.charged(plan.sql.clone(), budget)?;
+        let rows: Vec<RoutedRow> = self.fetch_charged(sent, &mut meter).await?;
         let hist_n = rows
             .iter()
             .find(|r| super::rollup::routed_is_hist_n(r))
@@ -4137,11 +4124,10 @@ impl MetricsEngine {
                 let sql = sql.expect("a node that reads statement R has a statement");
                 // Issue #904 part 6: each row charged as it arrives; the
                 // cap and the route judged after the stream.
-                let (sql, settings, mut meter) = self.charged(sql, budget)?;
+                let (sql, mut meter) = self.charged(sql, budget)?;
                 let mut read = MemRunsRead::default();
                 self.fetch_each_charged::<LabelledPairedRow, _>(
                     sql,
-                    &settings,
                     &mut meter,
                     clickhouse::query::NoTables,
                     |row, class| read.row(row, class),
@@ -4297,7 +4283,7 @@ impl MetricsEngine {
         budget: &SampleBudget,
         tables: C,
     ) -> Result<super::grouped::RangeRows, ReadError> {
-        let (sql, settings, mut meter) = self.charged(sql, budget)?;
+        let (sql, mut meter) = self.charged(sql, budget)?;
         let mut read = super::grouped::RangeRows::default();
         Ok(match meter.rule() {
             // Issue #904 part 6: statement R inside it; the cap
@@ -4305,7 +4291,6 @@ impl MetricsEngine {
             ChargeRule::RangeSentinels => {
                 self.fetch_each_charged::<super::grouped_rows::RangeAggRow, _>(
                     sql,
-                    &settings,
                     &mut meter,
                     tables,
                     |row, class| {
@@ -4320,7 +4305,6 @@ impl MetricsEngine {
             ChargeRule::KeyedValues => {
                 self.fetch_each_charged::<super::grouped_rows::KeyedAggRow, _>(
                     sql,
-                    &settings,
                     &mut meter,
                     tables,
                     |row, class| {
@@ -4335,7 +4319,6 @@ impl MetricsEngine {
             _ => {
                 self.fetch_each_charged::<super::grouped_rows::RangeAggRow, _>(
                     sql,
-                    &settings,
                     &mut meter,
                     tables,
                     |row, class| {
@@ -4363,8 +4346,8 @@ impl MetricsEngine {
     ) -> Result<(Vec<super::grouped::Run>, i64, Option<i64>), ReadError> {
         use super::charge::{LevelClass, level_class};
         use super::grouped_rows::LevelRunRow;
-        let (sql, settings, mut meter) = self.charged(sql, budget)?;
-        let rows: Vec<LevelRunRow> = self.fetch_charged(sql, &settings, &mut meter).await?;
+        let (sql, mut meter) = self.charged(sql, budget)?;
+        let rows: Vec<LevelRunRow> = self.fetch_charged(sql, &mut meter).await?;
         let flagged = push.op.carries_flags();
         let (mut hist_n, mut built) = (0, None);
         let mut runs = Vec::with_capacity(rows.len());
@@ -4400,15 +4383,15 @@ impl MetricsEngine {
             return Ok(Vec::new());
         };
         // Issue #989 step 6.3a: the rule `render::grouped` bound.
-        let (sql, settings, mut meter) = self.charged(sql, budget)?;
+        let (sql, mut meter) = self.charged(sql, budget)?;
         Ok(if push.op.carries_flags() {
-            self.fetch_charged::<GroupedRunRow>(sql, &settings, &mut meter)
+            self.fetch_charged::<GroupedRunRow>(sql, &mut meter)
                 .await?
                 .into_iter()
                 .map(GroupedRunRow::into_run)
                 .collect()
         } else {
-            self.fetch_charged::<GroupedCountRow>(sql, &settings, &mut meter)
+            self.fetch_charged::<GroupedCountRow>(sql, &mut meter)
                 .await?
                 .into_iter()
                 .map(GroupedCountRow::into_run)
@@ -4416,57 +4399,36 @@ impl MetricsEngine {
         })
     }
 
-    /// [`Self::fetch_rows_with`] under the standard [`metrics_read_settings`]
-    /// — every dispatch except the `SqlFallback` sample fetch (issue #136)
-    /// and the series reads that nest the label table
-    /// ([`Self::fetch_series_rows`]), which carry [`series_read_settings`]. Never
-    /// charges the sample budget (issue #138): this is the probe/
-    /// hydration/discovery dispatch — sample fetches go through
-    /// [`Self::fetch_charged`] and [`Self::fetch_each_charged`].
-    async fn fetch_rows<R: ChRow>(&self, sql: String) -> Result<Vec<R>, ReadError> {
-        self.fetch_rows_with(sql, &self.read_settings(ReadShape::Samples))
-            .await
-    }
-
-    /// Issue #989 step 5.1: the in-flight statement probe's token (issue
-    /// #623 TEST SEAM), held by a charged statement until its drain ends.
-    /// `None` in production: one `Option` branch.
-    async fn in_flight(&self) -> InFlight<'_> {
-        InFlight::enter(self.statement_probe.as_deref()).await
-    }
-
-    /// Issue #989 step 6.3a: `stmt`, sent with `settings` and charged by
-    /// `meter`, whose rule must be the statement's; its rows collected. Its
-    /// text moves to the transport, which drops it when the stream opens,
-    /// as the base dropped its `String`.
+    /// Issue #989 step 6.3a: `stmt`, charged by `meter`, its rows collected.
     async fn fetch_charged<R: ChRow + Metered>(
         &self,
         stmt: Statement,
-        settings: &QuerySettings,
         meter: &mut Meter<'_>,
     ) -> Result<Vec<R>, ReadError> {
-        let sql = meter.sendable(stmt)?;
-        let in_flight = self.in_flight().await;
-        self.dispatch
-            .fetch_rows_charged(sql, settings, in_flight, meter)
-            .await
+        let mut out = Vec::new();
+        self.fetch_each_charged(stmt, meter, clickhouse::query::NoTables, |row, _| {
+            out.push(row);
+            Ok(())
+        })
+        .await?;
+        Ok(out)
     }
 
-    /// Issue #989 step 6.3a: [`Self::fetch_charged`], each row handed to
-    /// `each` with its class as it arrives.
-    async fn fetch_each_charged<R: ChRow + Metered, C: clickhouse::query::Tables>(
+    /// Issue #989 step 6.3a: the one charged send: `stmt`, sent with its
+    /// recorded settings (step 9c) and charged by `meter`, whose rule must be
+    /// the statement's; each row handed to `each` with its class as it
+    /// arrives. Its text moves to the transport, which drops it when the
+    /// stream opens, as the base dropped its `String`.
+    fn fetch_each_charged<R: ChRow + Metered, C: clickhouse::query::Tables>(
         &self,
         stmt: Statement,
-        settings: &QuerySettings,
         meter: &mut Meter<'_>,
         tables: C,
         each: impl FnMut(R, R::Class) -> Result<(), ReadError>,
-    ) -> Result<(), ReadError> {
-        let sql = meter.sendable(stmt)?;
-        let in_flight = self.in_flight().await;
+    ) -> impl Future<Output = Result<(), ReadError>> {
+        let probe = self.statement_probe.as_deref();
         self.dispatch
-            .fetch_each_charged(sql, settings, in_flight, meter, tables, each)
-            .await
+            .fetch_each_charged(self.outgoing(stmt), probe, meter, tables, each)
     }
 
     /// Issue #989 step 6.3a: a lookup statement, sent uncharged. The queue
@@ -4488,33 +4450,18 @@ impl MetricsEngine {
                 detail: "a charged statement sent as a lookup",
             }));
         }
-        self.fetch_rows_with(stmt.sql().to_string(), &self.read_settings(stmt.shape()))
+        self.dispatch
+            .fetch_rows_with(self.outgoing(stmt.clone()))
             .await
     }
 
-    /// [`Self::fetch_rows`] for a series read that nests the label table
-    /// (issue #623): the discovery reads and the `info()` cardinality probe
-    /// carry [`series_read_settings`]. Never charges the sample budget.
-    pub(super) async fn fetch_series_rows<R: ChRow>(
-        &self,
-        sql: String,
-    ) -> Result<Vec<R>, ReadError> {
-        self.fetch_rows_with(sql, &self.read_settings(ReadShape::Series))
-            .await
-    }
-
-    /// Delegates to the sealed [`MetricsDispatch::fetch_rows_with`] —
-    /// the metrics path's only ClickHouse dispatch, and (issue #280) the
-    /// only place a metrics `ChError` is classified. See that module's
-    /// header for why the handle is sealed rather than held here. Never
-    /// charges the sample budget: a charged statement goes through
-    /// [`Self::fetch_charged`] or [`Self::fetch_each_charged`].
-    async fn fetch_rows_with<R: ChRow>(
-        &self,
-        sql: String,
-        settings: &QuerySettings,
-    ) -> Result<Vec<R>, ReadError> {
-        self.dispatch.fetch_rows_with(sql, settings).await
+    /// Issue #989 step 9c: a read outside a compiled query: a discovery or
+    /// metadata read, the name probe, the exemplars' count. Sent with the
+    /// settings its writer gave it, by the sealed
+    /// [`MetricsDispatch::fetch_rows_with`], and never charged to the sample
+    /// budget (issue #138).
+    async fn fetch_text<R: ChRow>(&self, text: BareText) -> Result<Vec<R>, ReadError> {
+        self.dispatch.fetch_rows_with(self.outgoing(text)).await
     }
 
     /// Discovery resolution shared by [`MetricsEngine::label_names`],
@@ -4552,7 +4499,7 @@ impl MetricsEngine {
         // contributes no query at all. A regex/negated-`__name__` filter
         // against a degraded/cold cache yields a [`DiscoveryQuery::Probe`]
         // (issue #96) rather than a named error.
-        let mut fetch_sqls: Vec<String> = Vec::with_capacity(effective.len());
+        let mut fetch_sqls: Vec<BareText> = Vec::with_capacity(effective.len());
         let mut probe_specs: Vec<ProbeSpec> = Vec::new();
         for filter in &effective {
             match self.discovery_query_for(
@@ -4574,6 +4521,12 @@ impl MetricsEngine {
                 None => {}
             }
         }
+        let read = |sqls: Vec<BareText>| {
+            join_all(
+                sqls.into_iter()
+                    .map(|sql| self.fetch_text::<super::rows::SeriesRow>(sql)),
+            )
+        };
         // Wave 1 (issue #96): run every degraded-cache name probe
         // concurrently; each non-empty probe result feeds the SAME flat
         // `metric_name IN (…)` fetch shape (with label matchers in SQL),
@@ -4589,10 +4542,8 @@ impl MetricsEngine {
             });
             let probe_results: Vec<Result<Vec<String>, ReadError>> = if self.dispatch.withholding()
             {
-                let fetches = std::mem::take(&mut fetch_sqls)
-                    .into_iter()
-                    .map(|sql| self.fetch_series_rows::<super::rows::SeriesRow>(sql));
-                let (probes, fetched) = join(join_all(probe_futs), join_all(fetches)).await;
+                let fetches = read(std::mem::take(&mut fetch_sqls));
+                let (probes, fetched) = join(join_all(probe_futs), fetches).await;
                 direct = fetched;
                 probes
             } else {
@@ -4613,10 +4564,7 @@ impl MetricsEngine {
             }
         }
         // Wave 2: fetch every (direct + probe-derived) query concurrently.
-        let fetches = fetch_sqls
-            .into_iter()
-            .map(|sql| self.fetch_series_rows::<super::rows::SeriesRow>(sql));
-        let results: Vec<Result<Vec<super::rows::SeriesRow>, ReadError>> = join_all(fetches).await;
+        let results: Vec<Result<Vec<super::rows::SeriesRow>, ReadError>> = read(fetch_sqls).await;
         let mut seen: std::collections::HashSet<(String, Fingerprint)> =
             std::collections::HashSet::new();
         let mut out = Vec::new();
@@ -4689,7 +4637,7 @@ impl MetricsEngine {
         filters: &[DiscoveryFilter],
         window: DataWindow,
     ) -> Result<(Vec<String>, Vec<(String, LabelSet)>), ReadError> {
-        let mut sqls: Vec<String> = Vec::new();
+        let mut sqls: Vec<BareText> = Vec::new();
         let mut rest: Vec<DiscoveryFilter> = Vec::new();
         for filter in effective_filters(filters) {
             if matches!(
@@ -4719,7 +4667,7 @@ impl MetricsEngine {
             match key {
                 None => {
                     join_all(sqls.into_iter().map(|sql| async move {
-                        self.fetch_series_rows::<super::rows::LabelKeyRow>(sql)
+                        self.fetch_text::<super::rows::LabelKeyRow>(sql)
                             .await
                             .map(|rows| rows.into_iter().map(|r| r.key).collect::<Vec<_>>())
                     }))
@@ -4727,7 +4675,7 @@ impl MetricsEngine {
                 }
                 Some(_) => {
                     join_all(sqls.into_iter().map(|sql| async move {
-                        self.fetch_series_rows::<super::rows::LabelValueRow>(sql)
+                        self.fetch_text::<super::rows::LabelValueRow>(sql)
                             .await
                             .map(|rows| rows.into_iter().map(|r| r.value).collect::<Vec<_>>())
                     }))
@@ -4892,9 +4840,9 @@ impl MetricsEngine {
         );
         // Issue #914: the probe's names decide the fetch, and its note
         // says why the label cache could not answer.
-        self.note(&sql, || format!("label cache cannot list: {reason:?}"));
+        self.note(sql.sql(), || format!("label cache cannot list: {reason:?}"));
         self.lead();
-        let rows: Vec<super::rows::MetricNameRow> = self.fetch_rows(sql).await?;
+        let rows: Vec<super::rows::MetricNameRow> = self.fetch_text(sql).await?;
         if let Some(reason) = probe_fanout_bound(rows.len(), cap) {
             return Err(ReadError::QueryTooBroad(reason));
         }
@@ -4953,7 +4901,7 @@ impl MetricsEngine {
         window: DataWindow,
     ) -> Result<Vec<String>, ReadError> {
         let effective = effective_filters(filters);
-        let mut narrow_sqls: Vec<String> = Vec::with_capacity(effective.len());
+        let mut narrow_sqls: Vec<BareText> = Vec::with_capacity(effective.len());
         let mut wide: Vec<DiscoveryFilter> = Vec::new();
         for filter in &effective {
             if route(filter.metric_name.as_deref(), &filter.name_matchers) == Route::Cache {
@@ -4982,7 +4930,7 @@ impl MetricsEngine {
         let narrow = async {
             let fetches = narrow_sqls
                 .into_iter()
-                .map(|sql| self.fetch_series_rows::<super::rows::MetricNameRow>(sql));
+                .map(|sql| self.fetch_text::<super::rows::MetricNameRow>(sql));
             join_all(fetches).await
         };
         let wide_series = async {
@@ -5090,14 +5038,10 @@ impl MetricsEngine {
             exemplar_thinned_query,
         };
         let t = self.exemplar_tables();
-        let settings = |statement| self.read_settings(ReadShape::Exemplar(statement));
         // Issue #914: C's count decides whether A, T and H are sent.
         self.lead();
         let counts: Vec<super::rows::ExemplarCountRow> = self
-            .fetch_rows_with(
-                exemplar_count_query(tenant, t, filters, window),
-                &settings(ExemplarStatement::Count),
-            )
+            .fetch_text(exemplar_count_query(tenant, t, filters, window))
             .await?;
         let Some(count) = counts.into_iter().next().filter(|c| c.n > 0) else {
             return Ok(Vec::new());
@@ -5107,11 +5051,11 @@ impl MetricsEngine {
         // A's outcome decides the branch (r8 §3.3): at most the cap is the
         // answer; its sentinel row, or a node's own code 158, sends the
         // request to T. The drain has released A's charge either way.
+        let read = exemplar_rows_query(tenant, t, filters, window, count.lo, count.hi);
         let a = self
             .dispatch
             .fetch_rows_charged_bytes(
-                exemplar_rows_query(tenant, t, filters, window, count.lo, count.hi),
-                &settings(ExemplarStatement::Rows),
+                self.outgoing(read),
                 &mut budget,
                 exemplar_row_charge,
                 keep_exemplar,
@@ -5126,11 +5070,12 @@ impl MetricsEngine {
                 ..
             })) => {
                 let w = slice_width(window, count.lo, count.hi);
+                let read =
+                    exemplar_thinned_query(tenant, t, filters, window, count.lo, count.hi, w);
                 match self
                     .dispatch
                     .fetch_rows_charged_bytes(
-                        exemplar_thinned_query(tenant, t, filters, window, count.lo, count.hi, w),
-                        &settings(ExemplarStatement::Thinned),
+                        self.outgoing(read),
                         &mut budget,
                         exemplar_row_charge,
                         keep_exemplar,
@@ -5147,11 +5092,11 @@ impl MetricsEngine {
         let fps: Vec<Fingerprint> = rows.iter().map(|(fp, _)| *fp).collect();
         let mut series = Vec::new();
         for chunk in hydration_chunks(&fps) {
+            let read = exemplar_series_query(tenant, t, &chunk);
             match self
                 .dispatch
                 .fetch_rows_charged_bytes(
-                    exemplar_series_query(tenant, t, &chunk),
-                    &settings(ExemplarStatement::Series),
+                    self.outgoing(read),
                     &mut budget,
                     series_row_charge,
                     keep_series,
@@ -5200,7 +5145,7 @@ impl MetricsEngine {
             limit,
             limit_per_metric,
         );
-        let rows: Vec<MetricMetaRow> = self.fetch_rows(sql).await?;
+        let rows: Vec<MetricMetaRow> = self.fetch_text(sql).await?;
         Ok(rows
             .into_iter()
             .map(|r| MetricMeta {
@@ -5234,14 +5179,14 @@ impl MetricsEngine {
 
 /// The metrics read-path settings (issue #35): `max_query_size` plus
 /// (issue #398) the per-query memory ceiling. Closes a live gap:
-/// `fetch_rows` previously sent `QuerySettings::new()` (no settings at
+/// the fetch previously sent `QuerySettings::new()` (no settings at
 /// all), so a broad selector's rendered `metric_name IN (...)`/
 /// `fingerprint IN (...)` lists could trip ClickHouse's 262,144-byte
 /// `max_query_size` default with an opaque parse error instead of the
 /// engine's own `422 query_too_broad`.
 ///
 /// **Issue #398 narrows, but does not reverse, the standing scope
-/// decision** recorded on [`MetricsEngine::fetch_rows`]: BYTE budgets
+/// decision** recorded on [`MetricsEngine::fetch_text`]: BYTE budgets
 /// (`max_bytes_to_read`) remain out of scope for the metrics path, so this
 /// stays narrower than `logql::exec::read_query_settings`. What comes in
 /// is the MEMORY ceiling — `max_memory_usage` from
@@ -5280,29 +5225,31 @@ impl MetricsEngine {
 fn metrics_read_settings(
     read_max_memory_bytes: u64,
     skip_unavailable_shards: bool,
-    max_replica_delay_secs: u64,
+    lag_guard_secs: Option<u64>,
 ) -> QuerySettings {
-    lag_guard(
-        QuerySettings::new()
-            .answer_pins(false, skip_unavailable_shards)
-            .set("max_query_size", crate::querytext::MAX_QUERY_TEXT_BYTES)
-            .set("max_memory_usage", read_max_memory_bytes)
-            .set("max_bytes_before_external_group_by", 0u64)
-            .set("max_block_size", CH_DEFAULT_MAX_BLOCK_SIZE)
-            .set("empty_result_for_aggregation_by_empty_set", 0u64)
-            .set("optimize_empty_string_comparisons", 0u64),
-        max_replica_delay_secs,
-    )
+    let settings = QuerySettings::new()
+        .answer_pins(false, skip_unavailable_shards)
+        .set("max_query_size", crate::querytext::MAX_QUERY_TEXT_BYTES)
+        .set("max_memory_usage", read_max_memory_bytes)
+        .set("max_bytes_before_external_group_by", 0u64)
+        .set("max_block_size", CH_DEFAULT_MAX_BLOCK_SIZE)
+        .set("empty_result_for_aggregation_by_empty_set", 0u64)
+        .set("optimize_empty_string_comparisons", 0u64);
+    match lag_guard_secs {
+        Some(secs) => lag_guard(settings, secs),
+        None => settings,
+    }
 }
 
-/// Issue #18 part 2c: ClickHouse's own lag guard on every PromQL read. A
-/// Distributed-table access skips the replicas whose copy lags by
-/// `max_replica_delay_secs` or more, the local one included while another
-/// is within it; when every copy of a shard lags that much the read still
-/// answers (`fallback_to_stale_replicas_for_distributed_queries = 1`),
-/// from the local copy when the host holds one. `prefer_localhost_replica`
-/// is pinned at the engine's default so a server profile cannot change
-/// which copy is preferred. On one node it changes nothing.
+/// Issue #18 part 2c: ClickHouse's own lag guard, on every PromQL read whose
+/// text keeps it ([`ReadSettings`]). A Distributed-table access skips the
+/// replicas whose copy lags by `max_replica_delay_secs` or more, the local
+/// one included while another is within it; when every copy of a shard lags
+/// that much the read still answers
+/// (`fallback_to_stale_replicas_for_distributed_queries = 1`), from the
+/// local copy when the host holds one. `prefer_localhost_replica` is pinned
+/// at the engine's default so a server profile cannot change which copy is
+/// preferred. On one node it changes nothing.
 pub(crate) fn lag_guard(settings: QuerySettings, max_replica_delay_secs: u64) -> QuerySettings {
     settings
         .set(
@@ -5342,7 +5289,7 @@ fn series_read_settings(
     read_max_memory_bytes: u64,
     distributed: bool,
     skip_unavailable_shards: bool,
-    max_replica_delay_secs: u64,
+    lag_guard_secs: Option<u64>,
 ) -> QuerySettings {
     // The label joins' build side is the scoped metrics' label rows; the
     // plain hash join, for `refresh::sweep_settings`' reason. The unnamed
@@ -5350,7 +5297,7 @@ fn series_read_settings(
     let base = metrics_read_settings(
         read_max_memory_bytes,
         skip_unavailable_shards,
-        max_replica_delay_secs,
+        lag_guard_secs,
     )
     .set("join_algorithm", "hash");
     if distributed {
@@ -5372,60 +5319,124 @@ pub(super) enum ReadShape {
     Exemplar(ExemplarStatement),
 }
 
+/// Issue #989 step 9c: what a read is sent with, all but what is the same for
+/// every read of the request: a statement records it ([`Statement::settings`])
+/// and `MetricsEngine::sent_settings` gives the list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ReadSettings {
+    pub(super) shape: ReadShape,
+    /// Whether the lag guard's three are among them ([`lag_guard`]).
+    pub(super) lag_guard: bool,
+}
+
+impl ReadSettings {
+    /// What `sql` is sent with, beside the tables `supplied`: its shape's,
+    /// and the lag guard when it reads one table per access. The one place
+    /// that is judged.
+    pub(super) fn of(shape: ReadShape, sql: &str, supplied: &[Option<&str>]) -> Self {
+        ReadSettings {
+            shape,
+            lag_guard: super::dispatch::one_table_per_access(sql, supplied),
+        }
+    }
+}
+
+/// Issue #989 step 9c: a read the transport sends, which says what it is sent
+/// with.
+pub(super) trait Sendable {
+    fn settings(&self) -> ReadSettings;
+    fn into_sql(self) -> String;
+}
+
+impl Sendable for Statement {
+    fn settings(&self) -> ReadSettings {
+        Statement::settings(self)
+    }
+
+    fn into_sql(self) -> String {
+        Statement::into_sql(self)
+    }
+}
+
+/// Issue #989 step 9c: the text of a read outside a compiled query, and its
+/// shape, given together by the function that writes the text. The engine
+/// makes none, so whoever sends one chooses nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BareText {
+    shape: ReadShape,
+    sql: String,
+}
+
+impl BareText {
+    pub(super) fn new(shape: ReadShape, sql: String) -> Self {
+        BareText { shape, sql }
+    }
+
+    pub fn sql(&self) -> &str {
+        &self.sql
+    }
+}
+
+impl Sendable for BareText {
+    /// Judged as a statement's is when it is checked; no table is sent with
+    /// it.
+    fn settings(&self) -> ReadSettings {
+        ReadSettings::of(self.shape, &self.sql, &[])
+    }
+
+    fn into_sql(self) -> String {
+        self.sql
+    }
+}
+
 impl MetricsEngine {
-    /// Issue #989 step 6.3a: the settings `stmt` is sent with: its shape's.
-    /// By value in and out, so no caller's future borrows the statement.
-    pub(super) fn settings_of(&self, stmt: Statement) -> (Statement, QuerySettings) {
-        let settings = self.read_settings(stmt.shape());
-        (stmt, settings)
-    }
-
-    /// Issue #989 step 6.3a: one group of a constructor's statements (a
-    /// listed read's chunks) shares one value, as the base built one per
-    /// read; `None` for no statement.
-    pub(super) fn group_settings(
-        &self,
-        stmts: Vec<Statement>,
-    ) -> (Vec<Statement>, Option<QuerySettings>) {
-        let settings = stmts.first().map(|s| self.read_settings(s.shape()));
-        (stmts, settings)
-    }
-
-    /// Issue #989 step 6.3a: one charged send's parts: the statement, its
-    /// settings and its meter, each read from the statement alone.
+    /// Issue #989 step 6.3a: one charged send's parts: the statement and its
+    /// meter, read from the statement alone. By value in and out, so no
+    /// caller's future borrows the statement.
     pub(super) fn charged<'b>(
         &self,
         stmt: Statement,
         budget: &'b SampleBudget,
-    ) -> Result<(Statement, QuerySettings, Meter<'b>), ReadError> {
-        let (stmt, settings) = self.settings_of(stmt);
-        let (stmt, meter) = Meter::of(stmt, budget, &self.limits())?;
-        Ok((stmt, settings, meter))
+    ) -> Result<(Statement, Meter<'b>), ReadError> {
+        Meter::of(stmt, budget, &self.limits())
     }
 
-    /// The one place a statement's settings are built from the config,
-    /// by its shape.
-    pub(super) fn read_settings(&self, shape: ReadShape) -> QuerySettings {
-        let c = &self.config;
-        match shape {
+    /// Issue #989 step 9c: `read` as it is sent, with its own settings: the
+    /// one place a read and its list are put together.
+    fn outgoing<T: Sendable>(&self, read: T) -> super::dispatch::Outgoing<T> {
+        super::dispatch::Outgoing::of(read, |of| self.sent_settings(of))
+    }
+
+    /// Issue #989 step 9c: the settings a read is sent with, the client's own
+    /// additions apart: `of`'s, from the config, and the request's
+    /// `log_comment`. The one place they are made, for every send and for
+    /// whatever says what is sent.
+    pub(super) fn sent_settings(&self, of: ReadSettings) -> QuerySettings {
+        let config = &self.config;
+        let lag_guard_secs = of.lag_guard.then_some(config.max_replica_delay_secs);
+        let settings = match of.shape {
             ReadShape::Samples => metrics_read_settings(
-                c.read_max_memory_bytes,
-                c.skip_unavailable_shards,
-                c.max_replica_delay_secs,
+                config.read_max_memory_bytes,
+                config.skip_unavailable_shards,
+                lag_guard_secs,
             ),
             ReadShape::Series => series_read_settings(
-                c.read_max_memory_bytes,
-                c.distributed,
-                c.skip_unavailable_shards,
-                c.max_replica_delay_secs,
+                config.read_max_memory_bytes,
+                config.distributed,
+                config.skip_unavailable_shards,
+                lag_guard_secs,
             ),
             ReadShape::Exemplar(statement) => exemplar_settings(
                 statement,
-                c.read_max_memory_bytes,
-                c.distributed,
-                c.skip_unavailable_shards,
-                c.max_replica_delay_secs,
+                config.read_max_memory_bytes,
+                config.distributed,
+                config.skip_unavailable_shards,
+                lag_guard_secs,
             ),
+        };
+        match self.dispatch.log_comment() {
+            Some(comment) => settings.set("log_comment", comment),
+            None => settings,
         }
     }
 }
@@ -5461,14 +5472,14 @@ fn exemplar_settings(
     read_max_memory_bytes: u64,
     distributed: bool,
     skip_unavailable_shards: bool,
-    max_replica_delay_secs: u64,
+    lag_guard_secs: Option<u64>,
 ) -> QuerySettings {
     use super::exemplars::{EXEMPLAR_ANSWER_BYTES, EXEMPLAR_ANSWER_CAP, EXEMPLAR_MAX_BLOCK_ROWS};
     let mut settings = series_read_settings(
         read_max_memory_bytes,
         distributed,
         skip_unavailable_shards,
-        max_replica_delay_secs,
+        lag_guard_secs,
     );
     if statement == ExemplarStatement::Rows {
         settings = settings
@@ -5563,7 +5574,7 @@ enum DiscoveryQuery {
     /// A ready-to-run `metric_series` fetch SQL (concrete-name, matcher-
     /// only, or the warm name-matcher [`super::sql::discovery_fetch_multi`]
     /// path).
-    Sql(String),
+    Sql(BareText),
     /// Issue #96: the degraded-cache name-matcher route — the name matchers
     /// bound a probe; the label matchers apply in the probe-derived fetch.
     Probe {
@@ -10473,14 +10484,17 @@ mod tests {
     /// comes in — so the byte-budget keys must still be absent.
     #[test]
     fn metrics_read_settings_carry_the_memory_ceiling() {
-        let s = metrics_read_settings(TEST_READ_MEM, false, 5);
+        let settings = metrics_read_settings(TEST_READ_MEM, false, Some(5));
         assert_eq!(
-            s.get("max_memory_usage"),
+            settings.get("max_memory_usage"),
             Some(TEST_READ_MEM.to_string().as_str())
         );
-        assert_eq!(s.get("max_bytes_before_external_group_by"), Some("0"));
         assert_eq!(
-            s.get("max_bytes_to_read"),
+            settings.get("max_bytes_before_external_group_by"),
+            Some("0")
+        );
+        assert_eq!(
+            settings.get("max_bytes_to_read"),
             None,
             "byte budgets remain out of scope for the metrics path (issue #398 narrows that \
              decision, it does not reverse it)"
@@ -10488,20 +10502,20 @@ mod tests {
         // Issue #913 (D8): a lookup that matches nothing stays one empty
         // row, whatever a profile says.
         assert_eq!(
-            s.get("empty_result_for_aggregation_by_empty_set"),
+            settings.get("empty_result_for_aggregation_by_empty_set"),
             Some("0")
         );
         // The `SqlFallback` variant layers on top and must keep both.
         for distributed in [false, true] {
-            let f = series_read_settings(TEST_READ_MEM, distributed, false, 5);
+            let series = series_read_settings(TEST_READ_MEM, distributed, false, Some(5));
             assert_eq!(
-                f.get("max_memory_usage"),
+                series.get("max_memory_usage"),
                 Some(TEST_READ_MEM.to_string().as_str()),
                 "series_read_settings(distributed={distributed}) must carry the ceiling"
             );
-            assert_eq!(f.get("max_bytes_before_external_group_by"), Some("0"));
+            assert_eq!(series.get("max_bytes_before_external_group_by"), Some("0"));
             assert_eq!(
-                f.get("empty_result_for_aggregation_by_empty_set"),
+                series.get("empty_result_for_aggregation_by_empty_set"),
                 Some("0"),
                 "series_read_settings(distributed={distributed}) must pin the empty set"
             );
@@ -10544,9 +10558,9 @@ mod tests {
 
     #[test]
     fn metrics_read_settings_sets_the_raised_query_text_cap() {
-        let s = metrics_read_settings(TEST_READ_MEM, false, 5);
+        let settings = metrics_read_settings(TEST_READ_MEM, false, Some(5));
         assert_eq!(
-            s.get("max_query_size"),
+            settings.get("max_query_size"),
             Some(crate::querytext::MAX_QUERY_TEXT_BYTES.to_string().as_str())
         );
     }
@@ -10554,7 +10568,7 @@ mod tests {
     /// Acceptance criterion 3: the metrics path's own default-scale
     /// envelope (50,000 fingerprints) fits under the raised cap while exceeding ClickHouse's
     /// 262,144-byte default — proving the newly-sent setting is
-    /// load-bearing here too (`fetch_rows` previously sent NO settings at
+    /// load-bearing here too (the fetch previously sent NO settings at
     /// all).
     #[test]
     fn metrics_default_envelope_fits_the_query_text_cap_and_exceeds_the_ch_default() {
@@ -10597,7 +10611,10 @@ mod tests {
 
     #[test]
     fn series_read_settings_carries_the_read_settings_and_omits_local_product_mode_unclustered() {
-        let unclustered = format!("{:?}", series_read_settings(TEST_READ_MEM, false, false, 5));
+        let unclustered = format!(
+            "{:?}",
+            series_read_settings(TEST_READ_MEM, false, false, Some(5))
+        );
         assert!(
             unclustered.contains("max_query_size"),
             "missing max_query_size in {unclustered}"
@@ -10610,7 +10627,10 @@ mod tests {
 
     #[test]
     fn series_read_settings_adds_the_local_product_mode_when_clustered() {
-        let clustered = format!("{:?}", series_read_settings(TEST_READ_MEM, true, false, 5));
+        let clustered = format!(
+            "{:?}",
+            series_read_settings(TEST_READ_MEM, true, false, Some(5))
+        );
         assert!(clustered.contains("max_query_size"));
         assert!(clustered.contains("distributed_product_mode"));
         assert!(clustered.contains("local"));
@@ -10622,7 +10642,7 @@ mod tests {
     fn the_exemplar_statements_carry_their_settings() {
         use ExemplarStatement::{Count, Rows, Series, Thinned};
         let get = |st, distributed, key: &str| {
-            exemplar_settings(st, TEST_READ_MEM, distributed, false, 5)
+            exemplar_settings(st, TEST_READ_MEM, distributed, false, Some(5))
                 .get(key)
                 .map(str::to_string)
         };
@@ -10689,7 +10709,7 @@ mod tests {
     /// the lag guard.** `metrics_read_settings`, `series_read_settings` and
     /// each `exemplar_settings`, clustered or not, set the configured delay,
     /// stale replicas as the last resort, and the local copy preferred.
-    /// Which statements keep the guard when sent is the dispatcher's choice
+    /// Which statements keep the guard when sent is `ReadSettings::of`'s
     /// (U8). The label cache's own guard is in
     /// `label_cache_sweep_carries_the_memory_ceiling` (issue #880).
     #[test]
@@ -10699,17 +10719,17 @@ mod tests {
             let mut builders: Vec<(String, QuerySettings)> = vec![
                 (
                     "metrics_read_settings".to_string(),
-                    metrics_read_settings(TEST_READ_MEM, false, 7),
+                    metrics_read_settings(TEST_READ_MEM, false, Some(7)),
                 ),
                 (
                     "series_read_settings".to_string(),
-                    series_read_settings(TEST_READ_MEM, distributed, false, 7),
+                    series_read_settings(TEST_READ_MEM, distributed, false, Some(7)),
                 ),
             ];
             for st in [Count, Rows, Thinned, Series] {
                 builders.push((
                     format!("exemplar_settings({st:?})"),
-                    exemplar_settings(st, TEST_READ_MEM, distributed, false, 7),
+                    exemplar_settings(st, TEST_READ_MEM, distributed, false, Some(7)),
                 ));
             }
             for (builder, s) in &builders {
@@ -10740,17 +10760,17 @@ mod tests {
                 let mut builders: Vec<(String, QuerySettings)> = vec![
                     (
                         "metrics_read_settings".to_string(),
-                        metrics_read_settings(TEST_READ_MEM, skip, 5),
+                        metrics_read_settings(TEST_READ_MEM, skip, Some(5)),
                     ),
                     (
                         "series_read_settings".to_string(),
-                        series_read_settings(TEST_READ_MEM, distributed, skip, 5),
+                        series_read_settings(TEST_READ_MEM, distributed, skip, Some(5)),
                     ),
                 ];
                 for st in [Count, Rows, Thinned, Series] {
                     builders.push((
                         format!("exemplar_settings({st:?})"),
-                        exemplar_settings(st, TEST_READ_MEM, distributed, skip, 5),
+                        exemplar_settings(st, TEST_READ_MEM, distributed, skip, Some(5)),
                     ));
                 }
                 for (builder, s) in &builders {
@@ -10776,17 +10796,17 @@ mod tests {
             let mut builders: Vec<(String, QuerySettings)> = vec![
                 (
                     "metrics_read_settings".to_string(),
-                    metrics_read_settings(TEST_READ_MEM, false, 5),
+                    metrics_read_settings(TEST_READ_MEM, false, Some(5)),
                 ),
                 (
                     "series_read_settings".to_string(),
-                    series_read_settings(TEST_READ_MEM, distributed, false, 5),
+                    series_read_settings(TEST_READ_MEM, distributed, false, Some(5)),
                 ),
             ];
             for st in [Count, Rows, Thinned, Series] {
                 builders.push((
                     format!("exemplar_settings({st:?})"),
-                    exemplar_settings(st, TEST_READ_MEM, distributed, false, 5),
+                    exemplar_settings(st, TEST_READ_MEM, distributed, false, Some(5)),
                 ));
             }
             for (builder, s) in &builders {
@@ -13307,12 +13327,12 @@ mod limits_tests {
 
 /// Issue #989 step 5.3: the settings each statement's shape resolves to.
 #[cfg(test)]
-mod read_settings_tests {
+pub(in crate::metrics) mod read_settings_tests {
     use super::super::series::tests::{block, count, metrics_product};
     use super::*;
 
     /// An engine over a config with the plan's values.
-    async fn engine(distributed: bool) -> MetricsEngine {
+    pub(in crate::metrics) async fn engine(distributed: bool) -> MetricsEngine {
         use super::super::pass_failure_tests::{cache_config, stub_client};
         use crate::metrics::stub_server::{Mode, StubServer};
         let a = StubServer::start(Mode::Code(60));
@@ -13340,6 +13360,12 @@ mod read_settings_tests {
         let mut failures = Vec::new();
         for distributed in [false, true] {
             let e = engine(distributed).await;
+            let sent = |shape| {
+                e.sent_settings(ReadSettings {
+                    shape,
+                    lag_guard: true,
+                })
+            };
             let mut check = |name: String,
                              got: QuerySettings,
                              want: QuerySettings,
@@ -13374,14 +13400,14 @@ mod read_settings_tests {
             };
             check(
                 format!("Samples ({distributed})"),
-                e.read_settings(ReadShape::Samples),
-                metrics_read_settings(1_000, true, 30),
+                sent(ReadShape::Samples),
+                metrics_read_settings(1_000, true, Some(30)),
                 &common(&[("join_algorithm", None), ("distributed_product_mode", None)]),
             );
             check(
                 format!("Series ({distributed})"),
-                e.read_settings(ReadShape::Series),
-                series_read_settings(1_000, distributed, true, 30),
+                sent(ReadShape::Series),
+                series_read_settings(1_000, distributed, true, Some(30)),
                 &[
                     common(&[("join_algorithm", Some("hash"))]).as_slice(),
                     &[("distributed_product_mode", product)],
@@ -13394,8 +13420,8 @@ mod read_settings_tests {
                 let sharding = (distributed && matches!(st, Rows | Series)).then_some("0");
                 check(
                     format!("Exemplar({st:?}) ({distributed})"),
-                    e.read_settings(ReadShape::Exemplar(st)),
-                    exemplar_settings(st, 1_000, distributed, true, 30),
+                    sent(ReadShape::Exemplar(st)),
+                    exemplar_settings(st, 1_000, distributed, true, Some(30)),
                     &common(&[
                         ("join_algorithm", Some("hash")),
                         ("distributed_product_mode", product),
@@ -13405,6 +13431,36 @@ mod read_settings_tests {
                         ("optimize_distributed_group_by_sharding_key", sharding),
                     ]),
                 );
+            }
+            // Step 9c: a text that does not keep the guard is sent the same
+            // but its three.
+            for shape in [
+                ReadShape::Samples,
+                ReadShape::Series,
+                ReadShape::Exemplar(Count),
+                ReadShape::Exemplar(Rows),
+                ReadShape::Exemplar(Thinned),
+                ReadShape::Exemplar(Series),
+            ] {
+                let guarded = sent(shape);
+                let want: Vec<(&str, &str)> = guarded
+                    .entries()
+                    .filter(|(k, _)| {
+                        ![
+                            "max_replica_delay_for_distributed_queries",
+                            "fallback_to_stale_replicas_for_distributed_queries",
+                            "prefer_localhost_replica",
+                        ]
+                        .contains(k)
+                    })
+                    .collect();
+                let got = e.sent_settings(ReadSettings {
+                    shape,
+                    lag_guard: false,
+                });
+                if got.entries().collect::<Vec<_>>() != want {
+                    failures.push(format!("{shape:?} with no guard: {}", shown(&got)));
+                }
             }
         }
         assert!(failures.is_empty(), "T5-10:\n{}", failures.join("\n"));
@@ -13444,8 +13500,8 @@ mod read_settings_tests {
     }
 
     /// **T5-11**: each settings builder is called only by the one function
-    /// that resolves a shape (and the builders that build on each other);
-    /// the dispatcher computes the sent settings in one function.
+    /// that makes the sent settings (and the builders that build on each
+    /// other), and there is one.
     #[test]
     fn t5_11_settings_are_chosen_by_shape_in_one_place() {
         let files = metrics_product();
@@ -13468,13 +13524,13 @@ mod read_settings_tests {
         for (call, allowed) in [
             (
                 "metrics_read_settings(",
-                &["read_settings", "series_read_settings"][..],
+                &["sent_settings", "series_read_settings"][..],
             ),
             (
                 "series_read_settings(",
-                &["read_settings", "exemplar_settings"][..],
+                &["sent_settings", "exemplar_settings"][..],
             ),
-            ("exemplar_settings(", &["read_settings"][..]),
+            ("exemplar_settings(", &["sent_settings"][..]),
         ] {
             let spans = owners(allowed);
             for (i, l) in exec.iter().enumerate() {
@@ -13512,19 +13568,16 @@ mod read_settings_tests {
                 count(exec, "series_settings(")
             ));
         }
-        let dispatch = file("dispatch.rs");
-        if count(dispatch, "charged_bytes_settings") != 0
-            || count(dispatch, "rows_with_settings") != 0
-            || dispatch
+        // Step 9c: one function makes the list; the dispatcher sends it.
+        let makers = |n: &str| {
+            file(n)
                 .iter()
                 .filter(|l| l.contains("fn sent_settings("))
                 .count()
-                != 1
-        {
-            failures.push(
-                "dispatch.rs: the sent settings are not computed by one `fn sent_settings`"
-                    .to_string(),
-            );
+        };
+        if makers("exec.rs") != 1 || makers("dispatch.rs") != 0 {
+            failures
+                .push("the sent settings are not computed by one `fn sent_settings`".to_string());
         }
         assert!(failures.is_empty(), "T5-11:\n{}", failures.join("\n"));
     }
@@ -13844,6 +13897,8 @@ mod verdict_tests {
                     .into_iter()
                     .chain(head.rfind("\n    async fn "))
                     .chain(head.rfind("\n    pub fn "))
+                    .chain(head.rfind("\n    pub async fn "))
+                    .chain(head.rfind("\n    pub(super) async fn "))
                     .chain(head.rfind("\n    pub(super) fn "))
                     .chain(head.rfind("\nfn "))
                     .chain(head.rfind("\nasync fn "))
@@ -13851,6 +13906,7 @@ mod verdict_tests {
                     .chain(head.rfind("\npub(crate) fn "))
                     .chain(head.rfind("\npub(super) fn "))
                     .chain(head.rfind("\n    pub(in crate::metrics) fn "))
+                    .chain(head.rfind("\n        pub(in crate::metrics) fn "))
                     .chain(head.rfind("\npub(in crate::metrics) fn "))
                     .max()
                     .expect("a function");
@@ -14307,6 +14363,135 @@ mod verdict_tests {
             failures.push(format!("the stagers: {stagers:?}"));
         }
         assert!(failures.is_empty(), "U9b3-1:\n{}", failures.join("\n"));
+    }
+
+    /// **U9c-1** (issue #989 step 9c): what a statement is sent with is
+    /// judged once, recorded where the statement is checked, and made into
+    /// the list in one place, for every send; no caller passes settings
+    /// beside a statement.
+    #[test]
+    fn u9c_1_a_statements_settings_have_one_place() {
+        let cut = |text: &'static str| match text.find("\nmod tests {") {
+            Some(at) => &text[..at],
+            None => text,
+        };
+        let exec = cut(include_str!("exec.rs"));
+        let dispatch = cut(include_str!("dispatch.rs"));
+        let render = cut(include_str!("render/mod.rs"));
+        let check = cut(include_str!("render/check.rs"));
+        let sql = cut(include_str!("sql.rs"));
+        let series = cut(include_str!("render/series.rs"));
+        let series_where = cut(include_str!("render/series_where.rs"));
+        let mut failures = Vec::new();
+        for (file, hay, needle, want) in [
+            // Whether the text keeps the lag guard.
+            ("exec", exec, "one_table_per_access(", &["of"][..]),
+            ("dispatch", dispatch, "one_table_per_access(", &[]),
+            ("render", render, "one_table_per_access(", &[]),
+            // Recorded with the mark, and judged at the send only for a text
+            // no statement holds.
+            ("render", render, "ReadSettings::of(", &["mark_checked"]),
+            ("check", check, ".mark_checked()", &["at_build"]),
+            ("exec", exec, "ReadSettings::of(", &["settings"]),
+            // The tables sent with it, named once for the two readers.
+            ("render", render, ".external_names()", &["mark_checked"]),
+            ("check", check, ".external_names()", &["for_statement"]),
+            ("check", check, ".table_sides()", &[]),
+            // A read and its list are put together once: by the read itself.
+            ("dispatch", dispatch, "read.settings()", &["of"]),
+            ("exec", exec, "stmt.settings()", &[]),
+            ("exec", exec, "Outgoing::of(", &["outgoing"]),
+            (
+                "exec",
+                exec,
+                "self.outgoing(",
+                &[
+                    "fetch_each_charged",
+                    "fetch_lookup",
+                    "fetch_text",
+                    "exemplars",
+                    "exemplars",
+                    "exemplars",
+                ],
+            ),
+            // A bare text's shape is its writer's: the engine gives none,
+            // and sends every one by one entry.
+            ("exec", exec, "BareText::new(", &[]),
+            ("exec", exec, "BareText { shape", &["new"]),
+            ("exec", exec, "fetch_rows(", &[]),
+            ("exec", exec, "fetch_series_rows", &[]),
+            ("series", series, "BareText::new(", &[]),
+            // The labelled series read, whichever way its series are named.
+            (
+                "series_where",
+                series_where,
+                "BareText::new(",
+                &["labelled"],
+            ),
+            ("series", series, ".labelled(", &["discovery_series_query"]),
+            // A statement's shape, told once from its other facts.
+            ("render", render, "ReadShape::Samples", &["given", "shape"]),
+            (
+                "render",
+                render,
+                "ReadShape::Series",
+                &["new", "given", "shape"],
+            ),
+            (
+                "render",
+                render,
+                "Facts::new(",
+                &["given", "unchecked_for_test"],
+            ),
+            (
+                "sql",
+                sql,
+                ".labelled(",
+                &["discovery_fetch_multi", "discovery_fetch_by_names"],
+            ),
+            (
+                "sql",
+                sql,
+                "BareText::new(",
+                &[
+                    "discovery_names_query",
+                    "discovery_label_names_query",
+                    "discovery_label_values_query",
+                    "distinct_metric_names_probe",
+                    "metadata_query",
+                    "exemplar_count_query",
+                    "exemplar_rows_query",
+                    "exemplar_thinned_query",
+                    "exemplar_series_query",
+                ],
+            ),
+            // The list, made in one place, the comment in it.
+            ("exec", exec, ".sent_settings(", &["outgoing"]),
+            ("dispatch", dispatch, "sent_settings(", &[]),
+            (
+                "exec",
+                exec,
+                "lag_guard(settings",
+                &["metrics_read_settings"],
+            ),
+            ("exec", exec, ".log_comment()", &["sent_settings"]),
+            ("exec", exec, "\"log_comment\"", &["sent_settings"]),
+            ("dispatch", dispatch, "\"log_comment\"", &[]),
+            // The dispatcher changes none, and sends them once.
+            ("dispatch", dispatch, ".set(", &[]),
+            ("dispatch", dispatch, ".without(", &[]),
+            ("dispatch", dispatch, "settings.clone()", &[]),
+            // None beside a statement.
+            ("exec", exec, "&settings", &[]),
+            ("exec", exec, ": &QuerySettings", &[]),
+            ("dispatch", dispatch, ": &QuerySettings", &[]),
+        ] {
+            let got = homes(hay, needle);
+            if got != want {
+                failures.push(format!("{file}: `{needle}`: {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "U9c-1:\n{}", failures.join("\n"));
     }
 
     /// **U9b4-1** (issue #989 step 9b-4): a staged node is an owned record,
@@ -15398,9 +15583,9 @@ pub(crate) mod statement_tests {
         // A statement sent with another rule's meter: refused, nothing sent.
         let merged = charged("SELECT 3", ChargeRule::PerCopy);
         let (merged, mut meter) = Meter::of(merged, &budget, &e.limits()).expect("a meter");
-        let (listed_s, settings) = e.settings_of(charged("SELECT 4", ChargeRule::Every));
+        let listed_s = charged("SELECT 4", ChargeRule::Every);
         let other = e
-            .fetch_charged::<PairedSampleRow>(listed_s, &settings, &mut meter)
+            .fetch_charged::<PairedSampleRow>(listed_s, &mut meter)
             .await;
         if !matches!(
             other,
@@ -15415,9 +15600,7 @@ pub(crate) mod statement_tests {
                 a.answered() - from
             ));
         }
-        let own = e
-            .fetch_charged::<PairedSampleRow>(merged, &settings, &mut meter)
-            .await;
+        let own = e.fetch_charged::<PairedSampleRow>(merged, &mut meter).await;
         if a.answered() != from + 1 {
             failures.push(format!(
                 "its own meter: {own:?}, {} sent",
@@ -15457,9 +15640,8 @@ pub(crate) mod statement_tests {
             &e.limits(),
         )
         .expect("a meter");
-        let (stmt, settings) = e.settings_of(stmt);
         let got = e
-            .fetch_charged::<PairedSampleRow>(stmt, &settings, &mut meter)
+            .fetch_charged::<PairedSampleRow>(stmt, &mut meter)
             .await
             .map(|_| ());
         if !refused(&got) {
@@ -15471,11 +15653,9 @@ pub(crate) mod statement_tests {
             &e.limits(),
         )
         .expect("a meter");
-        let (stmt, settings) = e.settings_of(stmt);
         let got = e
             .fetch_each_charged::<PairedSampleRow, _>(
                 stmt,
-                &settings,
                 &mut meter,
                 clickhouse::query::NoTables,
                 |_, _| Ok(()),
@@ -15501,51 +15681,6 @@ pub(crate) mod statement_tests {
         assert!(failures.is_empty(), "T64-4:\n{}", failures.join("\n"));
     }
 
-    /// **T63a-8**: a statement's settings are its shape's; a read's chunks
-    /// share one value, and no chunk has none.
-    #[tokio::test]
-    async fn t63a_8_settings_follow_the_statement() {
-        let a = StubServer::start(Mode::Code(60));
-        let e = engine(&a).await;
-        let series = || {
-            Statement::for_test(
-                "S",
-                ReadShape::Series,
-                Some(ChargeRule::Every),
-                Forms::One(Form::Lookup),
-                LabelSource::Rows,
-            )
-        };
-        let fmt = |s: &QuerySettings| format!("{s:?}");
-        let mut failures = Vec::new();
-        let (_, got) = e.settings_of(charged("S", ChargeRule::Every));
-        if fmt(&got) != fmt(&e.read_settings(ReadShape::Samples)) {
-            failures.push("a samples statement".to_string());
-        }
-        let (_, got) = e.settings_of(series());
-        if fmt(&got) != fmt(&e.read_settings(ReadShape::Series)) {
-            failures.push("a series statement".to_string());
-        }
-        let (back, got) = e.group_settings(vec![
-            charged("A", ChargeRule::Every),
-            charged("B", ChargeRule::Every),
-        ]);
-        if back.len() != 2
-            || got.as_ref().map(fmt) != Some(fmt(&e.read_settings(ReadShape::Samples)))
-        {
-            failures.push(format!(
-                "two chunks: {} back, {:?}",
-                back.len(),
-                got.as_ref().map(fmt)
-            ));
-        }
-        let (_, got) = e.group_settings(Vec::new());
-        if got.is_some() {
-            failures.push("no chunk has settings".to_string());
-        }
-        assert!(failures.is_empty(), "T63a-8:\n{}", failures.join("\n"));
-    }
-
     /// **T63a-7**: a charged statement's text is freed when its stream
     /// opens, before its rows drain, as the base freed its `String`; the
     /// lookup's sent copy likewise.
@@ -15568,14 +15703,13 @@ pub(crate) mod statement_tests {
         let mut failures = Vec::new();
         // (a) each row as it arrives: the bytes held at each row.
         alloc_meter::watch();
-        let (stmt, settings, mut meter) = e
+        let (stmt, mut meter) = e
             .charged(charged(&text(), ChargeRule::Every), &budget)
             .expect("parts");
         let mut held = 0i64;
         let got = e
             .fetch_each_charged::<PairedSampleRow, _>(
                 stmt,
-                &settings,
                 &mut meter,
                 clickhouse::query::NoTables,
                 |_, _| {
@@ -15614,11 +15748,9 @@ pub(crate) mod statement_tests {
                         budget,
                     )
                     .expect("parts");
-                let (stmt, settings, mut meter) = parts;
+                let (stmt, mut meter) = parts;
                 alloc_meter::watch();
-                let got = e
-                    .fetch_charged::<PairedSampleRow>(stmt, &settings, &mut meter)
-                    .await;
+                let got = e.fetch_charged::<PairedSampleRow>(stmt, &mut meter).await;
                 assert!(got.is_ok(), "{got:?}");
                 drop(got);
                 alloc_meter::stop()
@@ -15697,18 +15829,17 @@ pub(crate) mod statement_tests {
         let a = StubServer::start(Mode::Code(60));
         let e = engine(&a).await;
         let budget = SampleBudget::new(10);
-        let (stmt, settings, mut meter) = e
+        let (stmt, mut meter) = e
             .charged(charged("S", ChargeRule::Every), &budget)
             .expect("parts");
-        let f = e.fetch_charged::<PairedSampleRow>(stmt, &settings, &mut meter);
-        let charged_n = size_of_val(&f);
-        drop(f);
-        let (stmt, settings, mut meter) = e
+        let collected = e.fetch_charged::<PairedSampleRow>(stmt, &mut meter);
+        let charged_n = size_of_val(&collected);
+        drop(collected);
+        let (stmt, mut meter) = e
             .charged(charged("S", ChargeRule::Every), &budget)
             .expect("parts");
         let f = e.fetch_each_charged::<PairedSampleRow, _>(
             stmt,
-            &settings,
             &mut meter,
             clickhouse::query::NoTables,
             |_, _| Ok(()),
@@ -15772,11 +15903,10 @@ pub(crate) mod statement_tests {
         let e = engine(&a).await;
         async fn merged(e: &MetricsEngine, budget: &SampleBudget) -> Result<(), ReadError> {
             let stmt = charged("SELECT merged", ChargeRule::PerCopy);
-            let (stmt, settings, mut meter) = e.charged(stmt, budget)?;
+            let (stmt, mut meter) = e.charged(stmt, budget)?;
             let copies = meter.copy_charger()?;
             e.fetch_each_charged::<PairedSampleRow, _>(
                 stmt,
-                &settings,
                 &mut meter,
                 clickhouse::query::NoTables,
                 |_, _| {
@@ -15788,8 +15918,8 @@ pub(crate) mod statement_tests {
         }
         async fn listed(e: &MetricsEngine, budget: &SampleBudget) -> Result<(), ReadError> {
             let stmt = charged("SELECT listed", ChargeRule::Every);
-            let (stmt, settings, mut meter) = e.charged(stmt, budget)?;
-            e.fetch_charged::<PairedSampleRow>(stmt, &settings, &mut meter)
+            let (stmt, mut meter) = e.charged(stmt, budget)?;
+            e.fetch_charged::<PairedSampleRow>(stmt, &mut meter)
                 .await
                 .map(|_| ())
         }

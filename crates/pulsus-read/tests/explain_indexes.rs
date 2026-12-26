@@ -2747,7 +2747,7 @@ async fn discovery_multi_metric_fanout_prunes_on_both_metric_name_and_fingerprin
     )
     .expect("fits");
 
-    let usage = explain(&client, &sql).await;
+    let usage = explain(&client, sql.sql()).await;
     assert_eq!(
         usage,
         v(&[
@@ -2889,7 +2889,7 @@ async fn discovery_fetch_by_names_prunes_on_the_metric_name_primary_key_componen
         window,
     );
 
-    let usage = explain(&client, &sql).await;
+    let usage = explain(&client, sql.sql()).await;
     assert_eq!(
         usage,
         v(&[

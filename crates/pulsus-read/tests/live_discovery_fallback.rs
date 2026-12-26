@@ -327,7 +327,7 @@ async fn degraded_regex_name_discovery_matches_the_warm_path_byte_for_byte() {
     // a degraded name-matcher filter produces, under a query_id, then read
     // `system.query_log`.
     // The builder emits un-doubled SQL (the snapshot-testable contract);
-    // the engine's `fetch_rows` doubles the literal `?` of the `^(?:…)$`
+    // the dispatcher doubles the literal `?` of the `^(?:…)$`
     // regex template at the execution boundary before it reaches the
     // `clickhouse` crate's `SqlBuilder`. Reproduce that here for the raw
     // recording query.
@@ -339,6 +339,7 @@ async fn degraded_regex_name_discovery_matches_the_warm_path_byte_for_byte() {
         window,
         1_000,
     )
+    .sql()
     .replace('?', "??");
     // Unique to this run: the log keeps earlier runs' rows.
     let query_id = &pulsus_testkit::test_ident(&format!(

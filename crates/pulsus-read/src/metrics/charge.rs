@@ -766,12 +766,13 @@ mod tests {
         // engine function.
         let exec = file("exec.rs");
         for (call, owner) in [
-            ("self.dispatch.fetch_rows_charged(", "fetch_charged"),
             ("self.dispatch.fetch_each_charged(", "fetch_each_charged"),
+            // Step 9c: a read whose rows are collected goes through it.
+            ("Vec::new();self.fetch_each_charged(", "fetch_charged"),
         ] {
             let owners = blocks(exec, &|l: &str| {
-                l.starts_with(&format!("async fn {owner}<"))
-                    || l.starts_with(&format!("async fn {owner}("))
+                l.starts_with(&format!("fn {owner}<"))
+                    || l.starts_with(&format!("async fn {owner}<"))
             });
             // Counted over the text with its whitespace removed, so a call
             // rustfmt breaks across lines is still one call.
@@ -792,14 +793,26 @@ mod tests {
                 ));
             }
         }
-        let probe_owners = blocks(exec, &fn_named(&["in_flight", "with_statement_probe"]));
+        let probe_owners = blocks(
+            exec,
+            &fn_named(&["fetch_each_charged", "with_statement_probe"]),
+        );
         let probes: Vec<usize> = (0..exec.len())
             .filter(|&i| exec[i].contains("self.statement_probe") && !within(&probe_owners, i))
             .collect();
-        if !probes.is_empty() || !exec.iter().any(|l| l.contains("fn in_flight(")) {
+        if !probes.is_empty() {
             failures.push(format!(
-                "(c) `self.statement_probe` outside `fn in_flight` at {probes:?}"
+                "(c) `self.statement_probe` outside the charged entry at {probes:?}"
             ));
+        }
+        // Step 9c: it is entered in one place, where the stream is drained.
+        let entered: Vec<(&str, usize)> = files
+            .iter()
+            .map(|(name, lines)| (name.as_str(), count(lines, "InFlight::enter(")))
+            .filter(|(_, n)| *n != 0)
+            .collect();
+        if entered != [("dispatch.rs", 1)] {
+            failures.push(format!("(c) `InFlight::enter(` in {entered:?}"));
         }
         // (d) no closure-era state.
         for token in ["mem_cap", "fetch_rows_charging"] {

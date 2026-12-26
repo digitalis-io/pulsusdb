@@ -20,8 +20,8 @@ use pulsus_promql::Grouping;
 use self::names::{Form, LabelSource, Named, SideForm};
 use super::charge::ChargeRule;
 use super::compiled::CompiledQuery;
-use super::exec::ReadShape;
 use super::exec::SideSpec;
+use super::exec::{ReadSettings, ReadShape};
 use super::grouped::{Grid, GroupedOp, PushedRangeFn, RangeAggOp};
 use super::shape::SidedForm;
 
@@ -43,7 +43,8 @@ pub(in crate::metrics) enum Forms {
 /// The five facts in one word: the shape (bit 0), the charge rule's tag
 /// (bits 1–4, 0 for none), the forms (bit 40 for two, three bits a form at
 /// 41–43 and 44–46), the label source (bits 47–48), and what its rows may
-/// decide (bits 50–57, [`Then`]'s own), none as built.
+/// decide (bits 50–57, [`Then`]'s own), none as built. Issue #989 step 9c:
+/// with the shape, bit 58 says what it is sent with ([`ReadSettings`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Facts(u64);
 
@@ -52,6 +53,9 @@ impl Facts {
     const CHECKED: u64 = 1 << 49;
     /// Issue #989 step 9b-6: where [`Then`]'s eight bits are.
     const THEN: u32 = 50;
+    /// Issue #989 step 9c: its settings keep the lag guard; recorded with
+    /// the mark ([`Statement::mark_checked`]).
+    const LAG_GUARD: u64 = 1 << 58;
 
     fn new(
         shape: ReadShape,
@@ -94,6 +98,21 @@ impl Facts {
             LabelSource::PerRead => 3,
         };
         Facts(shape | (tag << 1) | (forms << 40) | (labels << 47))
+    }
+
+    /// Issue #989 step 9c: a built statement's facts, its shape told from the
+    /// others. It reads the series tables beside the samples when its labels
+    /// are its rows', when a lookup names its series, and when it is a routed
+    /// read, listed or not. A join's are always its rows'.
+    fn given(charge: Option<ChargeRule>, forms: Forms, labels: LabelSource) -> Self {
+        let lookup = forms == Forms::One(Form::Lookup);
+        let routed = matches!(charge, Some(ChargeRule::Routed | ChargeRule::RoutedRaw));
+        let shape = if labels == LabelSource::Rows || lookup || routed {
+            ReadShape::Series
+        } else {
+            ReadShape::Samples
+        };
+        Facts::new(shape, charge, forms, labels)
     }
 
     fn shape(self) -> ReadShape {
@@ -176,6 +195,16 @@ impl Statement {
         self.facts.shape()
     }
 
+    /// Issue #989 step 9c (design part 1 §4.4): what it is sent with, as its
+    /// text was judged when it was checked. `MetricsEngine::sent_settings`
+    /// gives the list.
+    pub(in crate::metrics) fn settings(&self) -> ReadSettings {
+        ReadSettings {
+            shape: self.shape(),
+            lag_guard: self.facts.0 & Facts::LAG_GUARD != 0,
+        }
+    }
+
     /// The charge rule; `None` for a lookup, which charges nothing.
     pub(in crate::metrics) fn charge(&self) -> Option<ChargeRule> {
         self.facts.charge()
@@ -214,6 +243,16 @@ impl Statement {
             Some(Form::Table { once }) => Some((i, names::TableName::of_side(i), once)),
             _ => None,
         })
+    }
+
+    /// Issue #989 step 9c: the names of the tables sent with the statement,
+    /// by side, for whatever reads its text: none is a stored table.
+    pub(in crate::metrics) fn external_names(&self) -> [Option<&'static str>; 2] {
+        let mut names = [None; 2];
+        for (i, name, _) in self.table_sides() {
+            names[i] = Some(name.as_str());
+        }
+        names
     }
 
     /// Plan §2.1 declares it with the other facts; no product code reads
@@ -261,8 +300,14 @@ impl Statement {
     }
 
     /// Issue #989 step 6.4a: set by `check::at_build` when every rule passes.
+    /// Step 9c: what the statement is sent with is recorded with the mark, so
+    /// none that may be sent is without it.
     pub(in crate::metrics) fn mark_checked(&mut self) {
+        let sent = ReadSettings::of(self.shape(), &self.sql, &self.external_names());
         self.facts.0 |= Facts::CHECKED;
+        if sent.lag_guard {
+            self.facts.0 |= Facts::LAG_GUARD;
+        }
     }
 
     /// Issue #989 step 6.4a: whether `check::at_build` passed this statement.
@@ -315,8 +360,8 @@ pub(in crate::metrics) mod alteration {
 }
 
 /// The facts of a statement charged by `rule`, naming one set in `form`.
-fn one(shape: ReadShape, rule: ChargeRule, form: Form, labels: LabelSource) -> Facts {
-    Facts::new(shape, Some(rule), Forms::One(form), labels)
+fn one(rule: ChargeRule, form: Form, labels: LabelSource) -> Facts {
+    Facts::given(Some(rule), Forms::One(form), labels)
 }
 
 /// A listed read: the cache's list in one paired statement.
@@ -338,15 +383,7 @@ pub(in crate::metrics) fn paired(
     );
     built(
         cq,
-        Statement::new(
-            sql,
-            one(
-                ReadShape::Samples,
-                ChargeRule::Every,
-                Form::Inline,
-                LabelSource::List,
-            ),
-        ),
+        Statement::new(sql, one(ChargeRule::Every, Form::Inline, LabelSource::List)),
     )
 }
 
@@ -370,18 +407,10 @@ pub(in crate::metrics) fn paired_multi(
         lower_excl_ms,
         upper_incl_ms,
     );
-    // Nested by statement 1, the read reads the series tables.
-    let (shape, form) = if nested {
-        (ReadShape::Series, Form::Lookup)
-    } else {
-        (ReadShape::Samples, Form::Inline)
-    };
+    let form = if nested { Form::Lookup } else { Form::Inline };
     built(
         cq,
-        Statement::new(
-            sql,
-            one(shape, ChargeRule::Every, form, LabelSource::Groups),
-        ),
+        Statement::new(sql, one(ChargeRule::Every, form, LabelSource::Groups)),
     )
 }
 
@@ -398,12 +427,7 @@ pub(in crate::metrics) fn multi_floats(
         cq,
         Statement::new(
             sql,
-            one(
-                ReadShape::Samples,
-                ChargeRule::Every,
-                Form::Inline,
-                LabelSource::Groups,
-            ),
+            one(ChargeRule::Every, Form::Inline, LabelSource::Groups),
         ),
     )
 }
@@ -421,12 +445,7 @@ pub(in crate::metrics) fn multi_hists(
         cq,
         Statement::new(
             sql,
-            one(
-                ReadShape::Samples,
-                ChargeRule::Every,
-                Form::Inline,
-                LabelSource::Groups,
-            ),
+            one(ChargeRule::Every, Form::Inline, LabelSource::Groups),
         ),
     )
 }
@@ -443,12 +462,7 @@ pub(in crate::metrics) fn paired_merged(
         cq,
         Statement::new(
             sql,
-            one(
-                ReadShape::Samples,
-                ChargeRule::PerCopy,
-                Form::Array,
-                LabelSource::PerRead,
-            ),
+            one(ChargeRule::PerCopy, Form::Array, LabelSource::PerRead),
         ),
     )
 }
@@ -481,12 +495,7 @@ pub(in crate::metrics) fn labelled(
         cq,
         Statement::new(
             sql,
-            one(
-                ReadShape::Series,
-                ChargeRule::SampleArms,
-                Form::Lookup,
-                LabelSource::Rows,
-            ),
+            one(ChargeRule::SampleArms, Form::Lookup, LabelSource::Rows),
         ),
     )
 }
@@ -519,15 +528,7 @@ pub(in crate::metrics) fn grouped(
     );
     built(
         cq,
-        Statement::new(
-            sql,
-            one(
-                ReadShape::Samples,
-                ChargeRule::Every,
-                Form::Array,
-                LabelSource::List,
-            ),
-        ),
+        Statement::new(sql, one(ChargeRule::Every, Form::Array, LabelSource::List)),
     )
 }
 
@@ -563,12 +564,7 @@ pub(in crate::metrics) fn level_grouped(
         cq,
         Statement::new(
             sql,
-            one(
-                ReadShape::Samples,
-                ChargeRule::LevelRuns,
-                Form::Array,
-                LabelSource::List,
-            ),
+            one(ChargeRule::LevelRuns, Form::Array, LabelSource::List),
         ),
     )
 }
@@ -689,12 +685,7 @@ pub(in crate::metrics) fn grouped_by_mem(
         cq,
         Statement::new(
             sql,
-            one(
-                ReadShape::Series,
-                ChargeRule::MemRuns,
-                Form::Tuple,
-                LabelSource::Rows,
-            ),
+            one(ChargeRule::MemRuns, Form::Tuple, LabelSource::Rows),
         ),
     )
 }
@@ -733,15 +724,7 @@ pub(in crate::metrics) fn range(
     );
     built(
         cq,
-        Statement::new(
-            sql,
-            one(
-                ReadShape::Series,
-                ChargeRule::Every,
-                form.form(),
-                LabelSource::Rows,
-            ),
-        ),
+        Statement::new(sql, one(ChargeRule::Every, form.form(), LabelSource::Rows)),
     )
 }
 
@@ -775,12 +758,7 @@ pub(in crate::metrics) fn range_by_mem(
         cq,
         Statement::new(
             sql,
-            one(
-                ReadShape::Series,
-                ChargeRule::RangeSentinels,
-                Form::Tuple,
-                LabelSource::Rows,
-            ),
+            one(ChargeRule::RangeSentinels, Form::Tuple, LabelSource::Rows),
         ),
     )
 }
@@ -914,7 +892,7 @@ pub(in crate::metrics) fn node(
         cq,
         Statement::new(
             rendered.sql,
-            Facts::new(ReadShape::Series, Some(rule), forms, LabelSource::Rows),
+            Facts::given(Some(rule), forms, LabelSource::Rows),
         ),
     )
 }
@@ -935,8 +913,7 @@ pub(in crate::metrics) fn match_verdict(
         cq,
         Statement::new(
             sql,
-            Facts::new(
-                ReadShape::Series,
+            Facts::given(
                 None,
                 Forms::Two(sides[0].form.form(), sides[1].form.form()),
                 LabelSource::Rows,
@@ -986,7 +963,6 @@ pub(in crate::metrics) fn routed_as(
 /// A gated routed read's facts: its form is `named`'s.
 fn routed_built(cq: &CompiledQuery<'_>, sql: String, named: &Named) -> Statement {
     let facts = one(
-        ReadShape::Series,
         ChargeRule::Routed,
         named.form(),
         named.as_ref().labels_from(),
@@ -1004,7 +980,6 @@ pub(in crate::metrics) fn routed_again(
 ) -> Statement {
     let sql = routed::routed_again(cq.tenant(), tables, name, raw_window, named);
     let facts = one(
-        ReadShape::Series,
         ChargeRule::RoutedRaw,
         named.form(),
         named.as_ref().labels_from(),
@@ -1036,12 +1011,7 @@ pub(in crate::metrics) fn split_lookup(
         cq,
         Statement::new(
             sql,
-            Facts::new(
-                ReadShape::Series,
-                None,
-                Forms::One(Form::Lookup),
-                LabelSource::Rows,
-            ),
+            Facts::given(None, Forms::One(Form::Lookup), LabelSource::Rows),
         ),
     )
 }
@@ -1624,6 +1594,37 @@ mod tests {
             (Series, Some(ChargeRule::RoutedRaw), one(Inline), List),
             routed::routed_again(&t, &tables, "m", (900, 2_000), &named),
         );
+        let per_point = crate::metrics::grouped::RunForm::PerPoint;
+        row(
+            "level_grouped",
+            level_grouped(
+                &cq,
+                &tables,
+                1,
+                "",
+                &lits,
+                &[1, 2],
+                grid(),
+                (1, 2),
+                GroupedOp::Max,
+                per_point,
+            ),
+            (Samples, Some(ChargeRule::LevelRuns), one(Array), List),
+            grouped::level_runs_fetch(
+                &t,
+                tables.level,
+                tables.hist,
+                tables.shard,
+                1,
+                "",
+                &lits,
+                &[1, 2],
+                grid(),
+                (1, 2),
+                GroupedOp::Max,
+                per_point,
+            ),
+        );
         let w = crate::metrics::matcher::DataWindow {
             start_ms: 0,
             end_ms: 3_600_000,
@@ -1688,71 +1689,43 @@ mod tests {
             }
         }
         let exec = file("exec.rs");
+        // Step 9c: none takes settings beside the statement that holds them.
         for (entry, takes) in [
-            (
-                "fetch_charged",
-                [
-                    "stmt: Statement",
-                    "settings: &QuerySettings",
-                    "meter: &mut Meter",
-                ],
-            ),
+            ("fetch_charged", ["stmt: Statement", "meter: &mut Meter"]),
             (
                 "fetch_each_charged",
-                [
-                    "stmt: Statement",
-                    "settings: &QuerySettings",
-                    "meter: &mut Meter",
-                ],
+                ["stmt: Statement", "meter: &mut Meter"],
             ),
-            ("fetch_lookup", ["stmt: &Statement", "", ""]),
+            ("fetch_lookup", ["stmt: &Statement", ""]),
         ] {
             let sigs = signature(exec, entry);
-            if sigs.len() != 1 || takes.iter().any(|t| !sigs[0].contains(t)) {
+            if sigs.len() != 1
+                || takes.iter().any(|t| !sigs[0].contains(t))
+                || sigs[0].contains("settings")
+            {
                 failures.push(format!(
                     "exec.rs: `{entry}` does not take {takes:?}: {sigs:?}"
                 ));
             }
         }
         // The transport and the uncharged entries own their text, as on
-        // the base: an owned text is dropped where its stream opens.
-        for (name, entry) in [
-            ("dispatch.rs", "fetch_rows_with"),
-            ("dispatch.rs", "fetch_rows_charged"),
-            ("dispatch.rs", "fetch_each_charged"),
-            ("dispatch.rs", "fetch_rows_charged_bytes"),
-            ("dispatch.rs", "stream"),
-            ("exec.rs", "fetch_rows"),
-            ("exec.rs", "fetch_series_rows"),
-            ("exec.rs", "fetch_rows_with"),
+        // the base: an owned text is dropped where its stream opens. Step
+        // 9c: a read reaches the transport with its own settings.
+        for (name, entry, takes) in [
+            ("dispatch.rs", "fetch_rows_with", "sent: Outgoing<"),
+            ("dispatch.rs", "fetch_rows_charged_bytes", "sent: Outgoing<"),
+            (
+                "dispatch.rs",
+                "fetch_each_charged",
+                "sent: Outgoing<Statement>",
+            ),
+            ("dispatch.rs", "stream", "sql: String"),
+            ("exec.rs", "fetch_text", "text: BareText"),
         ] {
             let sigs = signature(file(name), entry);
-            if sigs.is_empty() || sigs.iter().any(|s| !s.contains("sql: String")) {
-                failures.push(format!("{name}: `{entry}` does not own its text: {sigs:?}"));
-            }
-        }
-        // A charged statement's settings are its shape's, read in
-        // `settings_of` or, for one read's chunks, `group_settings`.
-        let owners = [
-            "fn settings_of",
-            "fn group_settings",
-            "fn fetch_lookup",
-            "fn fetch_rows<",
-            "fn fetch_series_rows",
-            "fn read_settings",
-            "fn exemplars",
-        ];
-        let mut owner = "";
-        for line in exec.lines() {
-            if let Some(o) = owners.iter().find(|o| line.contains(**o)) {
-                owner = o;
-            } else if line.trim_start().starts_with("fn ") || line.contains(" fn ") {
-                owner = "";
-            }
-            if line.contains(".read_settings(") && owner.is_empty() {
+            if sigs.is_empty() || sigs.iter().any(|s| !s.contains(takes)) {
                 failures.push(format!(
-                    "exec.rs: settings read outside their owner: `{}`",
-                    line.trim()
+                    "{name}: `{entry}` does not take `{takes}`: {sigs:?}"
                 ));
             }
         }
@@ -1765,6 +1738,8 @@ mod tests {
             ("enum SelectorFetchPlan {", "sqls: Vec<String>"),
             ("enum SelectorFetchPlan {", "sql: String"),
             ("struct RollupFetch {", "sql: String"),
+            // Step 9c: a discovery read waits with its settings.
+            ("enum DiscoveryQuery {", "String"),
         ] {
             if block(exec, head).contains(field) {
                 failures.push(format!("exec.rs: `{head}` holds `{field}`"));
@@ -2756,6 +2731,61 @@ mod tests {
         }
     }
 
+    /// **U9c-2** (issue #989 step 9c): a statement holds what it is sent
+    /// with once it is checked: its shape, and the lag guard when its text
+    /// reads one table per access, a table sent with it none; beside its
+    /// other facts, whichever they are, and kept by a copy.
+    #[test]
+    fn u9c_2_a_checked_statement_holds_its_settings() {
+        const ONE: &str = "SELECT a FROM t WHERE f IN ('1', '?')";
+        const NESTED: &str = "SELECT a FROM t WHERE f IN (SELECT f FROM u)";
+        const LHS: &str = "SELECT a FROM t WHERE f IN (SELECT fp FROM ids_lhs)";
+        const RHS: &str = "SELECT a FROM t WHERE f IN (SELECT fp FROM ids_rhs)";
+        // No name is an empty one.
+        const NO_NAME: &str = "SELECT a FROM t WHERE f IN (SELECT a FROM (SELECT 1))";
+        let table = Form::Table { once: false };
+        let (inline, lookup) = (Form::Inline, Form::Lookup);
+        for (sql, forms, lag_guard) in [
+            (ONE, Forms::One(inline), true),
+            (NESTED, Forms::One(lookup), false),
+            (LHS, Forms::One(table), true),
+            (LHS, Forms::Two(table, inline), true),
+            (LHS, Forms::Two(inline, table), false),
+            (LHS, Forms::One(inline), false),
+            (RHS, Forms::Two(inline, table), true),
+            (RHS, Forms::Two(table, table), true),
+            (RHS, Forms::One(table), false),
+            (NO_NAME, Forms::One(table), false),
+            (NO_NAME, Forms::Two(inline, inline), false),
+        ] {
+            for shape in [ReadShape::Samples, ReadShape::Series] {
+                for charge in [None, Some(ChargeRule::Every), Some(ChargeRule::LevelRuns)] {
+                    for labels in [LabelSource::List, LabelSource::PerRead] {
+                        let case = format!("U9c-2: {sql} {forms:?} {shape:?} {charge:?}");
+                        let mut stmt =
+                            Statement::unchecked_for_test(sql, shape, charge, forms, labels);
+                        stmt.mark_checked();
+                        let want = ReadSettings { shape, lag_guard };
+                        assert_eq!(stmt.settings(), want, "{case}");
+                        assert_eq!(
+                            (stmt.shape(), stmt.charge(), stmt.form(), stmt.labels_from()),
+                            (shape, charge, forms, labels),
+                            "{case}"
+                        );
+                        assert_eq!((stmt.checked(), stmt.then()), (true, Then::NONE), "{case}");
+                        let all = Then::of(&[
+                            Continuation::Histograms,
+                            Continuation::Reread,
+                            Continuation::Follow,
+                        ]);
+                        let copy = stmt.clone().deciding(all);
+                        assert_eq!((copy.settings(), copy.then()), (want, all), "{case}");
+                    }
+                }
+            }
+        }
+    }
+
     /// **U9a-1**: the continuations table and the explain-only entries it
     /// writes, by text.
     #[test]
@@ -3529,6 +3559,9 @@ mod tests {
             // Step 9b-2: `historical_series_subquery`'s text, as `labels.rs`'
             // `sql_fallback_sql`.
             ("exec.rs", "id_statement"),
+            // Step 9c: a read hands over the text it holds, or lends it.
+            ("exec.rs", "into_sql"),
+            ("exec.rs", "sql"),
             // Step 9b-2: a selector's name, borrowed.
             ("exec.rs", "read_name"),
             ("exemplars.rs", "hydration_chunks"),
