@@ -1490,7 +1490,7 @@ mod tests {
             crate::metrics::render::grouped::RunShape::PerPoint,
         );
         assert!(grouped.contains("fingerprint IN fps"), "{grouped}");
-        let cases: [(&str, &str, bool); 8] = [
+        let cases: [(&str, &str, bool); 11] = [
             (
                 "a",
                 "SELECT fingerprint, unix_milli, value FROM metric_samples_dist \
@@ -1530,6 +1530,25 @@ mod tests {
             (
                 "h",
                 "SELECT fingerprint FROM metric_samples_dist WHERE fingerprint IN metric_series_dist",
+                false,
+            ),
+            // Issue #989 step 9c: an `IN` inside another ends before the
+            // outer one does; a `FROM` after both have ended is in neither;
+            // a `)` that closes nothing.
+            (
+                "i",
+                "SELECT value FROM metric_samples_dist \
+                 WHERE fingerprint IN (SELECT if(type IN ('1'), fingerprint, 0) FROM metric_series_dist)",
+                false,
+            ),
+            (
+                "j",
+                "SELECT fingerprint IN ('1', '2') FROM metric_samples_dist",
+                true,
+            ),
+            (
+                "k",
+                "SELECT value) FROM metric_samples_dist WHERE fingerprint IN ('1', '2')",
                 false,
             ),
         ];

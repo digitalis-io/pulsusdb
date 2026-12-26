@@ -13844,6 +13844,8 @@ mod verdict_tests {
                     .into_iter()
                     .chain(head.rfind("\n    async fn "))
                     .chain(head.rfind("\n    pub fn "))
+                    .chain(head.rfind("\n    pub async fn "))
+                    .chain(head.rfind("\n    pub(super) async fn "))
                     .chain(head.rfind("\n    pub(super) fn "))
                     .chain(head.rfind("\nfn "))
                     .chain(head.rfind("\nasync fn "))
@@ -13851,6 +13853,7 @@ mod verdict_tests {
                     .chain(head.rfind("\npub(crate) fn "))
                     .chain(head.rfind("\npub(super) fn "))
                     .chain(head.rfind("\n    pub(in crate::metrics) fn "))
+                    .chain(head.rfind("\n        pub(in crate::metrics) fn "))
                     .chain(head.rfind("\npub(in crate::metrics) fn "))
                     .max()
                     .expect("a function");
@@ -14307,6 +14310,135 @@ mod verdict_tests {
             failures.push(format!("the stagers: {stagers:?}"));
         }
         assert!(failures.is_empty(), "U9b3-1:\n{}", failures.join("\n"));
+    }
+
+    /// **U9c-1** (issue #989 step 9c): what a statement is sent with is
+    /// judged once, recorded where the statement is checked, and made into
+    /// the list in one place, for every send; no caller passes settings
+    /// beside a statement.
+    #[test]
+    fn u9c_1_a_statements_settings_have_one_place() {
+        let cut = |text: &'static str| match text.find("\nmod tests {") {
+            Some(at) => &text[..at],
+            None => text,
+        };
+        let exec = cut(include_str!("exec.rs"));
+        let dispatch = cut(include_str!("dispatch.rs"));
+        let render = cut(include_str!("render/mod.rs"));
+        let check = cut(include_str!("render/check.rs"));
+        let sql = cut(include_str!("sql.rs"));
+        let series = cut(include_str!("render/series.rs"));
+        let series_where = cut(include_str!("render/series_where.rs"));
+        let mut failures = Vec::new();
+        for (file, hay, needle, want) in [
+            // Whether the text keeps the lag guard.
+            ("exec", exec, "one_table_per_access(", &["of"][..]),
+            ("dispatch", dispatch, "one_table_per_access(", &[]),
+            ("render", render, "one_table_per_access(", &[]),
+            // Recorded with the mark, and judged at the send only for a text
+            // no statement holds.
+            ("render", render, "ReadSettings::of(", &["mark_checked"]),
+            ("check", check, ".mark_checked()", &["at_build"]),
+            ("exec", exec, "ReadSettings::of(", &["settings"]),
+            // The tables sent with it, named once for the two readers.
+            ("render", render, ".external_names()", &["mark_checked"]),
+            ("check", check, ".external_names()", &["for_statement"]),
+            ("check", check, ".table_sides()", &[]),
+            // A read and its list are put together once: by the read itself.
+            ("dispatch", dispatch, "read.settings()", &["of"]),
+            ("exec", exec, "stmt.settings()", &[]),
+            ("exec", exec, "Outgoing::of(", &["outgoing"]),
+            (
+                "exec",
+                exec,
+                "self.outgoing(",
+                &[
+                    "fetch_each_charged",
+                    "fetch_lookup",
+                    "fetch_text",
+                    "exemplars",
+                    "exemplars",
+                    "exemplars",
+                ],
+            ),
+            // A bare text's shape is its writer's: the engine gives none,
+            // and sends every one by one entry.
+            ("exec", exec, "BareText::new(", &[]),
+            ("exec", exec, "BareText { shape", &["new"]),
+            ("exec", exec, "fetch_rows(", &[]),
+            ("exec", exec, "fetch_series_rows", &[]),
+            ("series", series, "BareText::new(", &[]),
+            // The labelled series read, whichever way its series are named.
+            (
+                "series_where",
+                series_where,
+                "BareText::new(",
+                &["labelled"],
+            ),
+            ("series", series, ".labelled(", &["discovery_series_query"]),
+            // A statement's shape, told once from its other facts.
+            ("render", render, "ReadShape::Samples", &["given", "shape"]),
+            (
+                "render",
+                render,
+                "ReadShape::Series",
+                &["new", "given", "shape"],
+            ),
+            (
+                "render",
+                render,
+                "Facts::new(",
+                &["given", "unchecked_for_test"],
+            ),
+            (
+                "sql",
+                sql,
+                ".labelled(",
+                &["discovery_fetch_multi", "discovery_fetch_by_names"],
+            ),
+            (
+                "sql",
+                sql,
+                "BareText::new(",
+                &[
+                    "discovery_names_query",
+                    "discovery_label_names_query",
+                    "discovery_label_values_query",
+                    "distinct_metric_names_probe",
+                    "metadata_query",
+                    "exemplar_count_query",
+                    "exemplar_rows_query",
+                    "exemplar_thinned_query",
+                    "exemplar_series_query",
+                ],
+            ),
+            // The list, made in one place, the comment in it.
+            ("exec", exec, ".sent_settings(", &["outgoing"]),
+            ("dispatch", dispatch, "sent_settings(", &[]),
+            (
+                "exec",
+                exec,
+                "lag_guard(settings",
+                &["metrics_read_settings"],
+            ),
+            ("exec", exec, ".log_comment()", &["sent_settings"]),
+            ("exec", exec, "\"log_comment\"", &["sent_settings"]),
+            ("dispatch", dispatch, "\"log_comment\"", &[]),
+            // The dispatcher changes none, and sends them once.
+            ("dispatch", dispatch, ".set(", &[]),
+            ("dispatch", dispatch, ".without(", &[]),
+            ("dispatch", dispatch, "settings.clone()", &[]),
+            // None beside a statement.
+            ("exec", exec, "&settings", &[]),
+            ("exec", exec, ": &QuerySettings", &[]),
+            ("dispatch", dispatch, ": &QuerySettings", &[]),
+        ] {
+            let got = homes(hay, needle);
+            if got != want {
+                failures.push(format!("{file}: `{needle}`: {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "U9c-1:\n{}", failures.join("\n"));
     }
 
     /// **U9b4-1** (issue #989 step 9b-4): a staged node is an owned record,

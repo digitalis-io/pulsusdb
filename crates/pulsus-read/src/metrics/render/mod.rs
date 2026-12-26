@@ -1624,6 +1624,37 @@ mod tests {
             (Series, Some(ChargeRule::RoutedRaw), one(Inline), List),
             routed::routed_again(&t, &tables, "m", (900, 2_000), &named),
         );
+        let per_point = crate::metrics::grouped::RunForm::PerPoint;
+        row(
+            "level_grouped",
+            level_grouped(
+                &cq,
+                &tables,
+                1,
+                "",
+                &lits,
+                &[1, 2],
+                grid(),
+                (1, 2),
+                GroupedOp::Max,
+                per_point,
+            ),
+            (Samples, Some(ChargeRule::LevelRuns), one(Array), List),
+            grouped::level_runs_fetch(
+                &t,
+                tables.level,
+                tables.hist,
+                tables.shard,
+                1,
+                "",
+                &lits,
+                &[1, 2],
+                grid(),
+                (1, 2),
+                GroupedOp::Max,
+                per_point,
+            ),
+        );
         let w = crate::metrics::matcher::DataWindow {
             start_ms: 0,
             end_ms: 3_600_000,
@@ -1765,6 +1796,8 @@ mod tests {
             ("enum SelectorFetchPlan {", "sqls: Vec<String>"),
             ("enum SelectorFetchPlan {", "sql: String"),
             ("struct RollupFetch {", "sql: String"),
+            // Step 9c: a discovery read waits with its settings.
+            ("enum DiscoveryQuery {", "String"),
         ] {
             if block(exec, head).contains(field) {
                 failures.push(format!("exec.rs: `{head}` holds `{field}`"));

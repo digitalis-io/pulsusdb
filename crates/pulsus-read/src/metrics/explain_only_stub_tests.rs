@@ -7659,7 +7659,7 @@ mod split_lookup {
 
                 /// Every form with every outcome its staging has, by each
                 /// caller, but for those [`super::cases`] holds.
-                fn cases() -> Vec<Case> {
+                pub(super) fn cases() -> Vec<Case> {
                     let e = ROUTED_END;
                     let run = || vec![(" AS grid_start", raw_run())];
                     let kept = || vec![(" AS grid_start", kept_row())];
@@ -8875,7 +8875,7 @@ mod split_lookup {
                     ]
                 }
 
-                fn cases() -> Vec<Case> {
+                pub(super) fn cases() -> Vec<Case> {
                     let e = ROUTED_END;
                     let sides = move || {
                         vec![
@@ -9161,6 +9161,453 @@ mod split_lookup {
                         }
                     }
                     assert!(failures.is_empty(), "T9b7-2:\n{}", failures.join("\n"));
+                }
+            }
+
+            /// Issue #989 step 9c: a statement holds what it is sent with.
+            mod s9c {
+                use super::super::super::super::super::exec::LEVEL_INSTANT_SET;
+                use super::super::super::super::super::render::{Continuation, Then};
+                use super::*;
+
+                /// Reads no case of the earlier steps makes: a selector's
+                /// listed read split at the cap; a fan-out in one statement,
+                /// and in two at the cap; a name-less read; a lookup past its
+                /// cap and the nested read that follows; pushed nodes
+                /// over 600 IDs, listed, nested and declined.
+                fn more() -> Vec<Case> {
+                    let plain = |name, query, series, cap| Case {
+                        levels: false,
+                        n: series,
+                        cap,
+                        rounds: &[],
+                        ..case(name, query, vec![])
+                    };
+                    vec![
+                        plain("a listed read", "m", 2, None),
+                        plain("a listed read in parts", "m", 600, Some(10_000)),
+                        plain("two listed reads merged", "m + n", 2, None),
+                        plain("a fan-out", r#"{__name__=~"m|n"}"#, 2, None),
+                        plain("a fan-out in two", r#"{__name__=~"m|n"}"#, 20, Some(1_500)),
+                        plain("a name-less read", r#"{i="1"}"#, 2, None),
+                        Case {
+                            cache: 1,
+                            routes: vec![("SELECT fingerprint, any(name)", lookup_rows(0..257, 0))],
+                            ..plain("a lookup past its cap", r#"m{job="x"}"#, 2, None)
+                        },
+                        plain("a range over 600", "sum(rate(m[5m]))", 600, None),
+                        plain("a range nested", "sum(rate(m[5m]))", 600, Some(11_000)),
+                        plain(
+                            "a join over 600",
+                            "sum(rate(m[5m]) / rate(n[5m]))",
+                            600,
+                            None,
+                        ),
+                        plain(
+                            "a join too large",
+                            "sum(rate(m[5m]) / rate(n[5m]))",
+                            600,
+                            Some(12_000),
+                        ),
+                        plain("an instant over 600", "max by (job) (m)", 600, None),
+                    ]
+                }
+
+                /// Each request's tenant, and whether its engine is clustered:
+                /// unclustered with no comment, and clustered with one.
+                const ENGINES: [(Option<&str>, bool); 2] = [(None, false), (Some("t2"), true)];
+
+                /// The distinct lists of settings sent, in the order first
+                /// seen; a statement is written with its list's number.
+                #[derive(Default)]
+                struct Lists(Vec<String>);
+
+                impl Lists {
+                    /// `params`, sorted: the client sends them in the order of
+                    /// a hash map. `query_id` and the text are left out.
+                    fn of(&mut self, params: &[(String, String)]) -> usize {
+                        let mut list: Vec<String> = params
+                            .iter()
+                            .filter(|(k, _)| k != "query_id" && k != "query")
+                            .map(|(k, v)| format!("{k}={v}"))
+                            .collect();
+                        list.sort();
+                        let list = list.join("&");
+                        match self.0.iter().position(|l| *l == list) {
+                            Some(at) => at,
+                            None => {
+                                self.0.push(list);
+                                self.0.len() - 1
+                            }
+                        }
+                    }
+
+                    fn line(&mut self, sql: &str, params: &[(String, String)]) -> String {
+                        let head: String = sql.chars().take(28).collect();
+                        let len = sql.replace('?', "??").len();
+                        format!("S{} {len} {} {head:?}", self.of(params), digest(sql))
+                    }
+
+                    /// What `server` received since `from`, sorted: a round's
+                    /// statements are sent together.
+                    fn sent(&mut self, server: &StubServer, from: usize) -> Vec<String> {
+                        let mut out: Vec<String> = server.recorded()[from..]
+                            .iter()
+                            .map(|r| self.line(&r.text(), &r.url_pairs()))
+                            .collect();
+                        out.sort();
+                        out
+                    }
+                }
+
+                /// The engine of [`engine_for`], clustered and with the
+                /// request's comment when `clustered`.
+                async fn engine_as(
+                    server: &StubServer,
+                    cache_server: &StubServer,
+                    case: &Case,
+                    clustered: bool,
+                ) -> MetricsEngine {
+                    let mut config = metrics_config();
+                    config.distributed = clustered;
+                    let client = stub_client(&[server]).await;
+                    let mut engine = MetricsEngine::new(
+                        client,
+                        cache(cache_server, case.cache, case.n).await,
+                        config,
+                    );
+                    if let Some(cap) = case.cap {
+                        engine = engine.with_statement_cap(cap);
+                    }
+                    if case.levels {
+                        let slot = LevelSlot::new();
+                        slot.set(levels());
+                        engine = engine.with_rollup_levels(Arc::new(slot));
+                    }
+                    if clustered {
+                        engine = engine.with_query_log_comment("request 7");
+                    }
+                    engine
+                }
+
+                /// A range and a join at a level over 600 IDs, at a cap of
+                /// their own length, each engine's own: the join's sides are
+                /// sent as tables.
+                async fn at_own_length(org: Option<&'static str>, clustered: bool) -> Vec<Case> {
+                    let mut out = Vec::new();
+                    for (name, query) in [
+                        ("a range at its own length", "sum(rate(m[12m]))"),
+                        ("a join over tables", "sum(rate(m[12m]) / rate(n[12m]))"),
+                    ] {
+                        let mut case = Case {
+                            n: 600,
+                            rounds: &[],
+                            ..case(name, query, vec![])
+                        };
+                        let (server, cache_server) =
+                            (stub(&case), StubServer::start(Mode::Code(60)));
+                        let only = engine_as(&server, &cache_server, &case, clustered)
+                            .await
+                            .explain_only();
+                        let expr = pulsus_promql::parse(query).expect("parses");
+                        let got = only
+                            .query_explain_only(&tenant(org), &expr, &grid(), None, false)
+                            .await
+                            .expect("explained");
+                        case.cap = Some(got.statements[0].sql.len() as u64);
+                        out.push(case);
+                    }
+                    out
+                }
+
+                /// One case: what plain sends, whether explained sends the
+                /// same, and what explain-only lists.
+                async fn one(
+                    lists: &mut Lists,
+                    case: &Case,
+                    org: Option<&'static str>,
+                    clustered: bool,
+                ) -> String {
+                    let set = case
+                        .declines
+                        .then(|| Then::of(&[Continuation::Histograms, Continuation::Reread]));
+                    LEVEL_INSTANT_SET.with(|s| s.set(set));
+                    let (server, cache_server) = (stub(case), StubServer::start(Mode::Code(60)));
+                    let tenant = tenant(org);
+                    let expr = pulsus_promql::parse(case.q).expect("parses");
+                    let grid = grid_past(case.past);
+                    let mut out = vec![format!(
+                        "=== {} | {org:?} | clustered {clustered} | {}",
+                        case.name, case.q
+                    )];
+                    let engine = engine_as(&server, &cache_server, case, clustered).await;
+                    let from = server.recorded().len();
+                    let _ = engine.query(&tenant, &expr, &grid).await;
+                    let plain = lists.sent(&server, from);
+                    out.extend(plain.iter().map(|l| format!("  sent {l}")));
+                    let from = server.recorded().len();
+                    let _ = engine.query_explained(&tenant, &expr, &grid).await;
+                    let same = lists.sent(&server, from) == plain;
+                    out.push(format!("  explained sends the same: {same}"));
+                    let engine = engine_as(&server, &cache_server, case, clustered)
+                        .await
+                        .explain_only();
+                    let from = server.arrived();
+                    match engine
+                        .query_explain_only(&tenant, &expr, &grid, None, false)
+                        .await
+                    {
+                        Ok(got) => out.extend(got.statements.iter().map(|w| {
+                            let params: Vec<_> = w.params.to_vec();
+                            format!("  listed {}", lists.line(&w.sql, &params))
+                        })),
+                        Err(err) => out.push(format!("  explain-only {err:?}")),
+                    }
+                    assert_eq!(
+                        server.arrived(),
+                        from,
+                        "{}: explain-only sends nothing",
+                        case.name
+                    );
+                    LEVEL_INSTANT_SET.with(|s| s.set(None));
+                    out.join("\n") + "\n"
+                }
+
+                /// The reads outside a compiled query: discovery with and
+                /// without a selector, by name and by a regular expression,
+                /// its names listed by the label cache, asked and refused, and
+                /// asked and answered, alone and beside a selector that names
+                /// its metric; metadata; and the exemplar statements, their
+                /// rows read, and thinned when a node refuses to read them.
+                async fn text_reads(
+                    lists: &mut Lists,
+                    org: Option<&'static str>,
+                    clustered: bool,
+                ) -> String {
+                    let tenant = tenant(org);
+                    let window = DataWindow {
+                        start_ms: T - HOUR,
+                        end_ms: T,
+                    };
+                    let count = |stored: u64| {
+                        let mut rows = stored.to_le_bytes().to_vec();
+                        rows.extend_from_slice(&(T - 1_000).to_le_bytes());
+                        rows.extend_from_slice(&(T - 500).to_le_bytes());
+                        Reply::Rows(
+                            vec![("n", "UInt64"), ("lo", "Int64"), ("hi", "Int64")],
+                            rows,
+                        )
+                    };
+                    let row = || {
+                        let mut row = 9_000_001u128.to_le_bytes().to_vec();
+                        row.extend_from_slice(&(T - 1_000).to_le_bytes());
+                        row.extend_from_slice(&1.0f64.to_le_bytes());
+                        row.extend_from_slice(&[1u8; 16]);
+                        row.extend_from_slice(&[2u8; 8]);
+                        leb(&mut row, 2);
+                        row.extend_from_slice(b"{}");
+                        Reply::Rows(
+                            vec![
+                                ("fingerprint", "UInt128"),
+                                ("unix_milli", "Int64"),
+                                ("value", "Float64"),
+                                ("trace_id", "FixedString(16)"),
+                                ("span_id", "FixedString(8)"),
+                                ("labels", "String"),
+                            ],
+                            row,
+                        )
+                    };
+                    let names = || {
+                        let mut row = Vec::new();
+                        leb(&mut row, 1);
+                        row.extend_from_slice(b"m");
+                        Reply::Rows(vec![("metric_name", "String")], row)
+                    };
+                    let mut out = String::new();
+                    let refused = || vec![Reply::Code(60)];
+                    for (name, query, replies) in [
+                        ("label_names", "", refused()),
+                        ("label_values job", "", refused()),
+                        ("label_values __name__", "", refused()),
+                        ("label_values __name__", r#"m{job="x"}"#, refused()),
+                        ("label_names", r#"m{job="x"}"#, refused()),
+                        ("series", r#"m{job="x"}"#, refused()),
+                        ("series", r#"{__name__=~"m|n"}"#, refused()),
+                        ("series", r#"{__name__=~"what?|n"}"#, refused()),
+                        ("series, names asked", r#"{__name__=~"m|n"}"#, refused()),
+                        (
+                            "series, names answered",
+                            r#"{__name__=~"m|n"}"#,
+                            vec![names(), Reply::Code(60)],
+                        ),
+                        (
+                            "series, one named and names answered",
+                            r#"m{job="x"} or {__name__=~"m|n"}"#,
+                            vec![names(), Reply::Code(60)],
+                        ),
+                        ("metadata", "", refused()),
+                        ("exemplars", "m", vec![count(2), row(), Reply::Code(60)]),
+                        (
+                            "exemplars",
+                            "m",
+                            vec![count(2), Reply::Code(158), row(), Reply::Code(60)],
+                        ),
+                    ] {
+                        let of = if query.is_empty() {
+                            Vec::new()
+                        } else {
+                            super::super::super::super::filters(query)
+                        };
+                        // Past the label cache's cap, the names are asked of
+                        // the database.
+                        let case = Case {
+                            cache: if name.starts_with("series, ") {
+                                1
+                            } else {
+                                1_000
+                            },
+                            ..case("", "", vec![])
+                        };
+                        let server = StubServer::start(Mode::Script(replies));
+                        let cache_server = StubServer::start(Mode::Code(60));
+                        out.push_str(&format!(
+                            "=== {name} | {org:?} | clustered {clustered} | {query}\n"
+                        ));
+                        let engine = engine_as(&server, &cache_server, &case, clustered).await;
+                        let from = server.recorded().len();
+                        let run = async |engine: &MetricsEngine| match name {
+                            "label_names" => {
+                                engine.label_names(&tenant, &of, window).await.map(|_| ())
+                            }
+                            "label_values job" => engine
+                                .label_values(&tenant, "job", &of, window)
+                                .await
+                                .map(|_| ()),
+                            "label_values __name__" => engine
+                                .label_values(&tenant, "__name__", &of, window)
+                                .await
+                                .map(|_| ()),
+                            name if name.starts_with("series") => {
+                                engine.series(&tenant, &of, window).await.map(|_| ())
+                            }
+                            "metadata" => {
+                                engine.metadata(&tenant, None, None, None).await.map(|_| ())
+                            }
+                            _ => engine.exemplars(&tenant, &of, window).await.map(|_| ()),
+                        };
+                        let _ = run(&engine).await;
+                        for line in lists.sent(&server, from) {
+                            out.push_str(&format!("  sent {line}\n"));
+                        }
+                        let only = engine_as(&server, &cache_server, &case, clustered)
+                            .await
+                            .explain_only();
+                        let from = server.arrived();
+                        let _ = run(&only).await;
+                        assert_eq!(server.arrived(), from, "{name}: explain-only sends nothing");
+                        for listed in only.take_explain_only().statements {
+                            let line = lists.line(&listed.sql, &listed.params);
+                            out.push_str(&format!("  listed {line}\n"));
+                        }
+                    }
+                    out
+                }
+
+                /// **T9c-1**: every parameter sent with every statement, as
+                /// step 9b-7 sends them: each earlier
+                /// step's cases, [`more`], [`at_own_length`] and [`text_reads`],
+                /// plain, explained and explain-only, by each of [`ENGINES`].
+                #[tokio::test(flavor = "multi_thread")]
+                async fn t9c_1_each_statement_is_sent_its_settings() {
+                    let mut lists = Lists::default();
+                    let mut got = String::new();
+                    let all = super::cases()
+                        .into_iter()
+                        .chain(super::s9b3::cases())
+                        .chain(super::s9b7::cases())
+                        .chain(more());
+                    for case in all {
+                        for (org, clustered) in ENGINES {
+                            got.push_str(&one(&mut lists, &case, org, clustered).await);
+                        }
+                    }
+                    for (org, clustered) in ENGINES {
+                        for case in at_own_length(org, clustered).await {
+                            got.push_str(&one(&mut lists, &case, org, clustered).await);
+                        }
+                    }
+                    for (org, clustered) in ENGINES {
+                        got.push_str(&text_reads(&mut lists, org, clustered).await);
+                    }
+                    for (number, list) in lists.0.iter().enumerate() {
+                        got.push_str(&format!("S{number} {list}\n"));
+                    }
+                    compare(
+                        "p9c_settings.txt",
+                        &got,
+                        include_str!("../../tests/golden/promql_compiler/p9c_settings.txt"),
+                    );
+                }
+
+                /// **T9c-2**: each read that builds its own settings, over
+                /// `series` series, holds no more than step 9b-7's, to the byte
+                /// ([`held`]).
+                #[test]
+                fn t9c_2_no_read_holds_more() {
+                    let empty = || vec![("SELECT", Reply::Empty(paired_header()))];
+                    let hists = || {
+                        vec![
+                            ("FROM metric_hist_samples", Reply::Empty(hist_header())),
+                            (
+                                "SELECT fingerprint, unix_milli, value",
+                                multi_rows(0..2, ROUTED_END),
+                            ),
+                        ]
+                    };
+                    let mut failures = Vec::new();
+                    for (name, series, cap, routes, statements, peak) in [
+                        ("a listed read", 200, None, empty(), 1, 71353),
+                        (
+                            "a listed read in parts",
+                            6_000,
+                            Some(100_000),
+                            empty(),
+                            12,
+                            1948854,
+                        ),
+                        (
+                            "a listed read in parts",
+                            20_000,
+                            Some(330_000),
+                            empty(),
+                            40,
+                            6785078,
+                        ),
+                        ("two listed reads merged", 200, None, empty(), 1, 125539),
+                        ("a fan-out", 200, None, empty(), 1, 123760),
+                        ("a fan-out in two", 200, Some(1_500), hists(), 2, 115035),
+                        ("a name-less read", 200, None, empty(), 1, 31229),
+                    ] {
+                        let case = more().into_iter().find(|c| c.name == name);
+                        let case = Case {
+                            n: series,
+                            // The label cache lists every series.
+                            cache: 100_000,
+                            cap,
+                            routes,
+                            ..case.expect("a case")
+                        };
+                        let got = held(&case, &grid());
+                        println!("T9c-2 {name} {series}: {} {}", got.statements, got.peak);
+                        if got.statements != statements || got.peak > peak {
+                            failures.push(format!(
+                                "{name} {series}: {} statements, {} bytes, want {statements}, {peak}",
+                                got.statements, got.peak
+                            ));
+                        }
+                    }
+                    assert!(failures.is_empty(), "T9c-2:\n{}", failures.join("\n"));
                 }
             }
         }
