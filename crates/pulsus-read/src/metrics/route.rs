@@ -21,9 +21,6 @@ pub(super) struct Route {
     pub width: Option<i64>,
     /// The lattice the request is read at, when one is.
     pub lattice: Option<(Arc<Levels>, Lattice)>,
-    /// The levels and the width the reads are routed at.
-    #[allow(dead_code)] // the arms, `route_res` and `instant_lead` are read from it
-    pub routing: Option<(Arc<Levels>, i64)>,
     /// The grid the reads are made on: a filled lattice's bucket ends, else
     /// the evaluated grid.
     pub read_grid: MetricQueryParams,
@@ -35,6 +32,8 @@ pub(super) struct Route {
     pub arms: HashMap<SelectorId, Arm>,
     /// How the reads are routed.
     pub reads: ReadMix,
+    /// How many selectors are read at a level.
+    pub routed: usize,
     /// The width the reads are routed at.
     pub route_res: Option<i64>,
     /// Issue #836: how much earlier an instant level read starts its window.
@@ -200,14 +199,15 @@ pub(super) fn decide(
         Some((lv, res)) if planned.kind == Kind::Instant => rollup::build_age_ms(lv, *res),
         _ => 0,
     };
+    let (reads, routed) = read_mix(&arms);
     Route {
         has_levels: levels.is_some(),
         width: planned.width,
-        reads: read_mix(&arms),
         route_res: routing.as_ref().map(|(_, r)| *r),
         shards: levels.map_or(1, |l| l.shards.max(1)),
         lattice,
-        routing,
+        reads,
+        routed,
         read_grid,
         read_params,
         read_until,
@@ -216,13 +216,32 @@ pub(super) fn decide(
     }
 }
 
+impl Route {
+    /// Issue #18 (D9): whether the query is read at its lattice's bucket
+    /// ends and each step filled from the bucket that holds it.
+    pub(super) fn filled(&self) -> bool {
+        self.read_until.is_some()
+    }
+}
+
+/// The routes of the selectors read at a level.
+pub(super) fn level_routes(
+    arms: &HashMap<SelectorId, Arm>,
+) -> impl Iterator<Item = &rollup::Route> {
+    arms.values().filter_map(|a| match a {
+        Arm::Level(route) => Some(route),
+        Arm::Raw => None,
+    })
+}
+
 /// Issue #810 (D14): how a query's reads are routed, from each selector's
-/// arm.
-pub(super) fn read_mix(arms: &HashMap<SelectorId, Arm>) -> ReadMix {
-    let routed = arms.values().filter(|a| matches!(a, Arm::Level(_))).count();
-    match routed {
+/// arm, and how many are read at a level.
+fn read_mix(arms: &HashMap<SelectorId, Arm>) -> (ReadMix, usize) {
+    let routed = level_routes(arms).count();
+    let mix = match routed {
         0 => ReadMix::Unrouted,
         n if n == arms.len() => ReadMix::AllRouted,
         _ => ReadMix::Mixed,
-    }
+    };
+    (mix, routed)
 }

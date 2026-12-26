@@ -1196,17 +1196,6 @@ pub fn promql_duration_text(ms: i64) -> String {
 }
 
 /// The column a use reads, as explain names it.
-/// The note a level read's explain stage takes once its rows are in: the
-/// level column it served, its window and the built point its rows
-/// observed. The one text, for the routed read and the P4b level node.
-pub(super) fn served_note(route: &Route, (lo, hi): (i64, i64), built: i64) -> String {
-    format!(
-        "{}.{} served ({lo}, {hi}], built to {built}",
-        route.table,
-        column_of(route.use_)
-    )
-}
-
 pub fn column_of(use_: RollupUse) -> &'static str {
     match use_ {
         RollupUse::Last => "last",

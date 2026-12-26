@@ -2356,16 +2356,17 @@ mod split_lookup {
     /// S3-5 (a) and (b): the base's exact peaks (6bbab1a5), 20 runs agreeing.
     /// Step 6.1 re-recorded both falls, 20 runs agreeing: (a) 26,449 →
     /// 25,161; (b) 27,212 → 25,957. Step 9c (a statement's settings built
-    /// once, not copied to be sent): → 23,151; → 23,947.
-    const S3_5_HIT_PEAK: i64 = 23_151;
-    const S3_5_MIXED_PEAK: i64 = 23_947;
+    /// once, not copied to be sent): → 23,151; → 23,947. Step 10 (no list of
+    /// explained stages on a plain request): → 23,119; → 23,915.
+    const S3_5_HIT_PEAK: i64 = 23_119;
+    const S3_5_MIXED_PEAK: i64 = 23_915;
     /// S3-5 (c): the peak with the histogram scope built before the split,
     /// as the base builds it, 20 runs agreeing; built after the split, the
     /// peak is 1,710,209. Step 5.1 re-recorded it, 20 runs agreeing:
     /// 1,714,885 → 1,709,982; step 6.1, 20 runs agreeing: → 1,709,980;
     /// step 6.2a, 20 runs agreeing: → 1,707,830; step 6.3a, 20 runs
-    /// agreeing: → 1,706,911; step 9c: → 1,704,531.
-    const S3_5_ROUTED_PEAK: i64 = 1_704_531;
+    /// agreeing: → 1,706,911; step 9c: → 1,704,531; step 10: → 1,704,467.
+    const S3_5_ROUTED_PEAK: i64 = 1_704_467;
 
     /// What one S3-7 run saw: its allocations, its peak, each phase's peak
     /// (first answers, the split, the loop and the reads), and the live
@@ -4975,19 +4976,19 @@ mod split_lookup {
     const WHOLE_SB: [WholeWant; 2] = [
         want(
             None,
-            47_487,
-            48_527_511,
-            13_828_706,
-            [216_630, 208_746, 13_828_706],
+            47_486,
+            48_527_479,
+            13_828_690,
+            [216_630, 208_746, 13_828_690],
             358_712,
             "series=2000 points=28963 digest=0df9e3d13dfe2b84",
         ),
         want(
             Some("t2"),
-            47_487,
-            48_527_525,
-            13_828_706,
-            [216_630, 208_746, 13_828_706],
+            47_486,
+            48_527_493,
+            13_828_690,
+            [216_630, 208_746, 13_828_690],
             358_716,
             "series=2000 points=28963 digest=0f21e3071f7d40c4",
         ),
@@ -5044,8 +5045,8 @@ mod split_lookup {
     const WHOLE_A: [WholeWant; 2] = [
         want(
             None,
-            242_828,
-            30_737_438,
+            242_827,
+            30_737_390,
             7_182_122,
             [321_062, 313_178, 7_182_122],
             376_360,
@@ -5053,8 +5054,8 @@ mod split_lookup {
         ),
         want(
             Some("t2"),
-            242_828,
-            30_737_470,
+            242_827,
+            30_737_422,
             7_182_122,
             [321_062, 313_178, 7_182_122],
             376_364,
@@ -5064,8 +5065,8 @@ mod split_lookup {
     const WHOLE_AS: [WholeWant; 2] = [
         want(
             None,
-            118_662,
-            13_967_264,
+            118_661,
+            13_967_216,
             3_557_146,
             [218_162, 210_278, 3_557_146],
             275_450,
@@ -5073,8 +5074,8 @@ mod split_lookup {
         ),
         want(
             Some("t2"),
-            118_662,
-            13_967_296,
+            118_661,
+            13_967_248,
             3_557_146,
             [218_162, 210_278, 3_557_146],
             275_454,
@@ -5084,19 +5085,19 @@ mod split_lookup {
     const WHOLE_SF: [WholeWant; 2] = [
         want(
             None,
-            11_886,
-            214_379_212,
-            61_637_924,
-            [35_240, 34_156, 61_637_924],
+            11_885,
+            214_379_180,
+            61_637_908,
+            [35_240, 34_156, 61_637_908],
             52_706,
             "series=300 points=108300 digest=51ff48849a7e36c0",
         ),
         want(
             Some("t2"),
-            11_886,
-            214_379_226,
-            61_637_924,
-            [35_240, 34_156, 61_637_924],
+            11_885,
+            214_379_194,
+            61_637_908,
+            [35_240, 34_156, 61_637_908],
             52_710,
             "series=300 points=108300 digest=6729fcd5ea42fc60",
         ),
@@ -5104,8 +5105,8 @@ mod split_lookup {
     const WHOLE_SFS: [WholeWant; 2] = [
         want(
             None,
-            49_201,
-            67_471_643,
+            49_200,
+            67_471_611,
             23_585_408,
             [216_630, 208_746, 23_585_408],
             358_712,
@@ -5113,8 +5114,8 @@ mod split_lookup {
         ),
         want(
             Some("t2"),
-            49_201,
-            67_471_657,
+            49_200,
+            67_471_625,
             23_585_408,
             [216_630, 208_746, 23_585_408],
             358_716,
@@ -5629,8 +5630,9 @@ mod split_lookup {
                         failures.push(format!("{head}: a statement no piece holds"));
                     }
                 }
-                let want: Vec<String> =
-                    (0..sides).map(super::super::exec::selector_entry).collect();
+                let want: Vec<String> = (0..sides)
+                    .map(super::super::explain::selector_entry)
+                    .collect();
                 let got = &answer.explain.undetermined;
                 if want.iter().any(|w| !got.contains(w))
                     || got.iter().any(|u| u.starts_with("node "))
@@ -9495,7 +9497,8 @@ mod split_lookup {
                 /// **T9b7-2**: requests of many nodes, over 20 series, hold no
                 /// more than recorded ([`held`]), to the byte, whatever their
                 /// rows decide: kept at a level; pushed again raw; followed by
-                /// a listed read; declined; in doubt.
+                /// a listed read; declined; in doubt. Step 10: its level
+                /// instants no more than step 9c's.
                 #[test]
                 fn t9b7_2_no_outcome_holds_more() {
                     let instant = |k: usize| format!("max by (job) (m) * {}", k + 1);
@@ -9539,7 +9542,7 @@ mod split_lookup {
                             true,
                             answered(),
                             1,
-                            [36172, 40985],
+                            [34066, 38879],
                         ),
                         (
                             "twelve level instants",
@@ -9547,7 +9550,7 @@ mod split_lookup {
                             true,
                             answered(),
                             12,
-                            [288496, 384722],
+                            [283696, 379922],
                         ),
                         (
                             "forty level instants",
@@ -9555,7 +9558,7 @@ mod split_lookup {
                             true,
                             answered(),
                             40,
-                            [1328936, 1984558],
+                            [1312536, 1968158],
                         ),
                         (
                             "forty level ranges",
@@ -9579,7 +9582,7 @@ mod split_lookup {
                             true,
                             again(),
                             81,
-                            [1355989, 2030676],
+                            [1339285, 2013972],
                         ),
                         (
                             "one that a read follows",
@@ -10381,7 +10384,7 @@ mod split_lookup {
                 }
 
                 /// **T10-2**: requests over many series and many reads hold
-                /// no more than step 9c's, plain and explained, to the byte
+                /// no more than recorded here, plain and explained, to the byte
                 /// ([`held_as`]).
                 #[test]
                 fn t10_2_no_request_holds_more() {
@@ -10452,7 +10455,7 @@ mod split_lookup {
                             None,
                             empty(),
                             1,
-                            [68_959, 80_710],
+                            [68_943, 75_802],
                         ),
                         (
                             "in parts",
@@ -10482,7 +10485,7 @@ mod split_lookup {
                             None,
                             empty(),
                             1,
-                            [123_529, 152_217],
+                            [123_497, 142_657],
                         ),
                         (
                             "fan-out",
@@ -10492,7 +10495,7 @@ mod split_lookup {
                             None,
                             empty(),
                             1,
-                            [121_446, 145_146],
+                            [121_430, 132_801],
                         ),
                         (
                             "fan-out",
@@ -10502,7 +10505,7 @@ mod split_lookup {
                             None,
                             empty(),
                             1,
-                            [1_851_227, 2_151_746],
+                            [1_851_227, 1_851_669],
                         ),
                         (
                             "fan-out in two",
@@ -10512,7 +10515,7 @@ mod split_lookup {
                             Some(1_500),
                             hists(),
                             2,
-                            [112_721, 144_152],
+                            [112_705, 123_579],
                         ),
                         (
                             "name-less",
@@ -10522,7 +10525,7 @@ mod split_lookup {
                             None,
                             empty(),
                             1,
-                            [28_849, 34_795],
+                            [28_833, 33_345],
                         ),
                         (
                             "routed",
@@ -10532,7 +10535,7 @@ mod split_lookup {
                             None,
                             level(20),
                             1,
-                            [53_735, 58_202],
+                            [50_050, 54_709],
                         ),
                         (
                             "routed",
@@ -10542,7 +10545,7 @@ mod split_lookup {
                             None,
                             level(200),
                             1,
-                            [346_585, 358_972],
+                            [334_980, 347_559],
                         ),
                         (
                             "routed",
@@ -10552,7 +10555,7 @@ mod split_lookup {
                             None,
                             level(2),
                             1,
-                            [2_132_806, 2_400_393],
+                            [1_866_001, 2_133_780],
                         ),
                         (
                             "forty routed",
@@ -10562,7 +10565,7 @@ mod split_lookup {
                             None,
                             level(20),
                             40,
-                            [1_859_154, 2_500_936],
+                            [1_237_306, 1_882_160],
                         ),
                         (
                             "one routed again raw",
@@ -10572,7 +10575,7 @@ mod split_lookup {
                             None,
                             raw(),
                             3,
-                            [113_416, 131_543],
+                            [99_463, 117_782],
                         ),
                         (
                             "one read again raw, answered",
@@ -10582,7 +10585,7 @@ mod split_lookup {
                             None,
                             raw_answered(),
                             3,
-                            [3_383_824, 3_402_111],
+                            [3_377_889, 3_402_111],
                         ),
                         (
                             "forty routed again raw",
@@ -10592,7 +10595,7 @@ mod split_lookup {
                             None,
                             raw(),
                             81,
-                            [1_907_107, 2_567_954],
+                            [1_266_450, 1_930_369],
                         ),
                     ] {
                         let request = Case {

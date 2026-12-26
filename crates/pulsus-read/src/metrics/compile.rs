@@ -166,6 +166,32 @@ pub enum PqlShape {
 
 impl Shape for PqlShape {}
 
+/// The tables a selector's statements read, as its plan names them.
+struct Tables {
+    /// Those that each name a part of the plan; the first is the seed's source.
+    parts: &'static [SourceRef],
+    /// Those the one part's statement reads beside them ([`Pql::also_reads`]).
+    beside: &'static [SourceRef],
+}
+
+impl PqlShape {
+    /// Where each table of the read appears in its plan. A sample fetch's
+    /// float and histogram reads are a part each; a grouped push reads both
+    /// tables in one statement, which is one part.
+    fn tables(&self) -> Tables {
+        match self {
+            PqlShape::GroupedRuns { .. } => Tables {
+                parts: &[METRIC_SAMPLES],
+                beside: &[METRIC_HIST_SAMPLES],
+            },
+            PqlShape::Samples => Tables {
+                parts: &[METRIC_SAMPLES, METRIC_HIST_SAMPLES],
+                beside: &[],
+            },
+        }
+    }
+}
+
 /// What WOULD cross between two PromQL parts: the fingerprint set.
 /// Always empty today — no link hands off, so no part is ever seeded.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -305,10 +331,7 @@ impl Lang for Pql {
     /// predicate of one source leaf a part, and this returns nothing for
     /// it, which keeps the wire field absent from every plan but that one.
     fn also_reads(rel: &Relation<Pql>) -> Vec<SourceRef> {
-        match rel.shape {
-            PqlShape::GroupedRuns { .. } => vec![METRIC_HIST_SAMPLES],
-            PqlShape::Samples => Vec::new(),
-        }
+        rel.shape.tables().beside.to_vec()
     }
 }
 
@@ -392,47 +415,31 @@ impl Lower<Pql> for NodeLower {
 // The seed
 // ---------------------------------------------------------------------
 
-/// One selector's read, as one predicate: the float read **or** the
-/// histogram read, one leaf each, tagged with the table it reads.
+/// One selector's read, as one predicate over the tables its statements
+/// read: one leaf a table, which names the table and holds no text, since a
+/// plan's shape carries none (issue #989 step 10).
 ///
-/// A disjunction because that is what the two reads mean: they are
-/// issued together, neither consumes the other, and their rows are merged
-/// in our process — the core's own description of `Cut::DisjointSources`.
-/// `Pred::disjoint_or_branches` then partitions them into two parts.
-///
-/// The fragments come from [`super::render::sample`]'s own producers, so the
-/// leaf text and the statement text cannot disagree. `names` is the
-/// fan-out's metric names, stated beside the sample predicates; a read of
-/// one metric states its IDs and window alone, as its statement does
-/// (issue #623).
-pub fn selector_pred(names: Option<&str>, window: &str, fps: &str) -> Pred {
-    let text = read_text(names, window, fps);
-    Pred::leaf(text.clone(), METRIC_SAMPLES).or(Pred::leaf(text, METRIC_HIST_SAMPLES))
+/// A sample fetch is a disjunction, the float read **or** the histogram
+/// read, because that is what the two mean: neither consumes the other, and
+/// their rows are merged in our process: the core's own description of
+/// `Cut::DisjointSources`. `Pred::disjoint_or_branches` partitions them into
+/// two parts.
+fn seed_pred(parts: &[SourceRef]) -> Pred {
+    parts
+        .iter()
+        .map(|table| Pred::leaf("", *table))
+        .reduce(Pred::or)
+        .expect("a read names a table")
 }
 
-/// One read's leaf text: the optional names, the window, the IDs.
-fn read_text(names: Option<&str>, window: &str, fps: &str) -> String {
-    match names {
-        Some(names) => format!("{names} AND {window} AND {fps}"),
-        None => format!("{window} AND {fps}"),
-    }
-}
-
-/// One pushed selector's read, as one predicate: the grouped statement
-/// reads `metric_samples` and `metric_hist_samples` in ONE statement, so
-/// it is one leaf naming the table the part is named for, with the other
-/// carried additively by [`Pql::also_reads`] rather than by a second
-/// branch (a disjunction here would split it into two parts, which is a
-/// plan describing two source leaves where the statement has one).
-pub fn grouped_selector_pred(window: &str, fps: &str) -> Pred {
-    Pred::leaf(read_text(None, window, fps), METRIC_SAMPLES)
-}
-
-/// The seed relation a PromQL chain folds from.
-pub fn seed_relation(predicate: Pred, shape: PqlShape) -> Relation<Pql> {
+/// The seed relation a PromQL chain folds from: its source, which names a
+/// part that is alone, and its leaves are the read's tables
+/// ([`PqlShape::tables`]).
+pub fn seed_relation(shape: PqlShape) -> Relation<Pql> {
+    let parts = shape.tables().parts;
     Relation {
-        source: SourceTerm::Base(PqlSource(METRIC_SAMPLES)),
-        predicate,
+        source: SourceTerm::Base(PqlSource(parts[0])),
+        predicate: seed_pred(parts),
         projection: vec![
             (Name::from("fingerprint"), "fingerprint".to_string()),
             (Name::from("unix_milli"), "unix_milli".to_string()),
@@ -1214,11 +1221,10 @@ fn date_fn_name(f: DateFn) -> &'static str {
 // The entry point `exec` calls
 // ---------------------------------------------------------------------
 
-/// What `exec` records per selector while it builds the statements.
+/// What a selector's statements return, for the plan explained.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectorRead {
     pub selector: SelectorId,
-    pub pred: Pred,
     /// The rows this selector's statements return. [`PqlShape::Samples`]
     /// for the sample fetch; [`PqlShape::GroupedRuns`] when the grouped
     /// push was taken for this selector (issue #549) — which is the ONE
@@ -1291,11 +1297,8 @@ pub(crate) fn plan_shapes(
             continue;
         };
         let names = stage_names(&chain);
-        let lowering = lower_chain::<Pql>(
-            &chain.links,
-            seed_relation(read.pred.clone(), read.shape.clone()),
-            &lower_cx,
-        )?;
+        let lowering =
+            lower_chain::<Pql>(&chain.links, seed_relation(read.shape.clone()), &lower_cx)?;
         let query_plan = core_plan_of::<Pql>(&chain.links, lowering, &cx)?;
         out.push(query_plan.shape(&names));
     }
@@ -1335,14 +1338,6 @@ mod tests {
 
     fn planned(q: &str) -> pulsus_promql::QueryPlan {
         pulsus_promql::plan(&parse(q).expect("parse"), plan_params()).expect("plan")
-    }
-
-    fn pred(tag: &str) -> Pred {
-        selector_pred(
-            Some(&format!("metric_name = '{tag}'")),
-            "unix_milli > 1 AND unix_milli <= 2",
-            "fingerprint IN ('7')",
-        )
     }
 
     /// Every one of the 24 `NodeKind`s, each carrying a payload where it
@@ -1505,17 +1500,8 @@ mod tests {
         let mut reads = SelectorReads::empty();
         for (i, _) in plan.selectors.iter().enumerate() {
             let node = runs.iter().find(|(s, _)| *s == i).map(|(_, n)| *n);
-            let pushed = node.is_some();
             reads.push(SelectorRead {
                 selector: i,
-                pred: if pushed {
-                    grouped_selector_pred(
-                        "unix_milli > 1 AND unix_milli <= 2",
-                        "fingerprint IN ('7')",
-                    )
-                } else {
-                    pred("http_requests_total")
-                },
                 shape: if let Some(node) = node {
                     PqlShape::GroupedRuns { node }
                 } else {
@@ -1535,8 +1521,9 @@ mod tests {
     /// where the row says it preserves one.
     #[test]
     fn every_promql_link_states_its_residual_state_effect() {
-        let mut s1 = seed_relation(pred("a"), PqlShape::Samples);
-        let mut s2 = seed_relation(pred("b"), PqlShape::Samples);
+        let mut s1 = seed_relation(PqlShape::Samples);
+        let mut s2 = seed_relation(PqlShape::Samples);
+        s2.predicate = Pred::leaf("b", METRIC_SAMPLES);
         // The two seeds differ in more than the predicate, so a row that
         // claims the identity is checked against two genuinely different
         // relations.
@@ -1659,7 +1646,6 @@ mod tests {
         let mut reads = SelectorReads::empty();
         reads.push(SelectorRead {
             selector: 0,
-            pred: pred("http_requests_total"),
             shape: PqlShape::Samples,
         });
         let shapes = plan_shapes(&plan, &reads, &params()).expect("plan shapes");
@@ -1692,7 +1678,6 @@ mod tests {
         let mut reads = SelectorReads::empty();
         reads.push(SelectorRead {
             selector: 0,
-            pred: pred("http_requests_total"),
             shape: PqlShape::Samples,
         });
         let bounds = request_bounds(&params());
@@ -1704,10 +1689,7 @@ mod tests {
         let chain = chain_of(&plan).remove(0);
         let lowering = lower_chain::<Pql>(
             &chain.links,
-            seed_relation(
-                reads.get(0).expect("one read").pred.clone(),
-                PqlShape::Samples,
-            ),
+            seed_relation(reads.get(0).expect("one read").shape.clone()),
             &LowerCx::<Pql>::new(&bounds),
         )
         .expect("fold");
@@ -1741,7 +1723,6 @@ mod tests {
         let mut reads = SelectorReads::empty();
         reads.push(SelectorRead {
             selector: 1,
-            pred: pred("http_errors_total"),
             shape: PqlShape::Samples,
         });
         let shapes = plan_shapes(&plan, &reads, &params()).expect("plan shapes");
@@ -1750,12 +1731,10 @@ mod tests {
         let mut both = SelectorReads::empty();
         both.push(SelectorRead {
             selector: 0,
-            pred: pred("http_requests_total"),
             shape: PqlShape::Samples,
         });
         both.push(SelectorRead {
             selector: 1,
-            pred: pred("http_errors_total"),
             shape: PqlShape::Samples,
         });
         let shapes = plan_shapes(&plan, &both, &params()).expect("plan shapes");
@@ -1916,7 +1895,6 @@ mod tests {
             for selector in 0..terms {
                 reads.push(SelectorRead {
                     selector,
-                    pred: pred("http_requests_total"),
                     shape: PqlShape::Samples,
                 });
             }

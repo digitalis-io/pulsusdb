@@ -15,7 +15,6 @@ use super::grouped::{
 use super::labels::MetricGroups;
 use super::render::{Statement, Then};
 use super::series::{ByIndex, Naming, NamingRef, SelectorSeries, Taken};
-use crate::logql::explain::PlanExplain;
 
 /// The candidate nodes (design part 1 §4.3): `node_verdicts`' output,
 /// wrapped once, before stage S. It owns the vector the verdicts are built
@@ -59,19 +58,14 @@ impl Candidates {
         })
     }
 
-    /// Each declined node's explain stage, in verdict order; then the
-    /// declined entries are dropped, so only accepted nodes are held
-    /// through the read loop.
-    pub(super) fn push_declined(&mut self, explain: Option<&mut PlanExplain>) {
-        if let Some(e) = explain {
-            for reason in self.verdicts.iter().filter_map(|(_, v)| v.as_ref().err()) {
-                e.push(
-                    super::exec::NODE_STAGE,
-                    format!("declined: {reason:?}"),
-                    Some("issue #579: this node is evaluated over the sample fetch".to_string()),
-                );
-            }
-        }
+    /// Why each declined node is not offered, in verdict order.
+    pub(super) fn declined(&self) -> impl Iterator<Item = impl std::fmt::Debug> {
+        self.verdicts.iter().filter_map(|(_, v)| v.as_ref().err())
+    }
+
+    /// The declined entries dropped, so only accepted nodes are held through
+    /// the read loop.
+    pub(super) fn keep_accepted(&mut self) {
         self.verdicts.retain(|(_, v)| v.is_ok());
         // With no accepted node left, the allocation is released, as the
         // base released the verdicts it consumed.
@@ -352,10 +346,11 @@ impl StagedNodes {
 
 /// What a staged node's rows are read by, by the rows' kind.
 pub(super) enum StagedKind {
-    /// Shape B, its runs. P4b: over a level-routed selector, its level part.
+    /// Shape B, its runs. P4b: over a level-routed selector, its routed
+    /// read, which its level answer is kept or read again by.
     Instant {
         push: GroupedPush,
-        level: Option<Box<LevelPart>>,
+        level: Option<Box<RoutedRead>>,
     },
     /// Issue #904 part 6: a shape-B node whose statement reads statement R,
     /// so always has one: its members' count row, then its runs.
@@ -382,17 +377,6 @@ pub(super) enum StagedKind {
         /// start of those sides; `None` otherwise.
         level_lo: Option<i64>,
     },
-}
-
-/// P4b: a level node's selector, its routed read (its re-read's record,
-/// should the request turn raw) and its window's start (the point its scan observes
-/// when it sees no run row).
-pub(super) struct LevelPart {
-    pub selector: SelectorId,
-    pub fallback: Box<RoutedRead>,
-    pub lo: i64,
-    /// Under explain, the node's `grouped_fetch` stage.
-    pub stage: Option<usize>,
 }
 
 /// What `range_node` reads a range node's rows by, and the output's delayed
@@ -531,6 +515,20 @@ pub(super) enum Shape<'s, 'n> {
     },
     /// A concrete name, a raw side of a pushed join.
     RawJoinSide { series: SelectorSeries<'s> },
+}
+
+impl<'n> Shape<'_, 'n> {
+    /// The selector read at a level, alone or as a node's side, and the
+    /// level.
+    pub(super) fn route(&self) -> Option<(SelectorId, &'n super::rollup::Route)> {
+        match self {
+            Shape::Routed { series, route, .. }
+            | Shape::LevelInstant { series, route, .. }
+            | Shape::LevelRange { series, route, .. }
+            | Shape::LevelJoinSide { series, route, .. } => Some((series.id(), *route)),
+            _ => None,
+        }
+    }
 }
 
 /// The kind of node an index push renders.
@@ -786,26 +784,17 @@ impl super::exec::MetricsEngine {
             &route.arms,
         ));
         let window_of = |sel: &pulsus_promql::SelectorSpec| {
-            let (lo, hi) = super::exec::routed_window(route, sel, &plan.params, route.read_until);
+            let (lo, hi) = super::exec::routed_window(route, sel, &plan.params);
             DataWindow {
                 start_ms: lo,
                 end_ms: hi,
             }
         };
         let mut series = self.first_answers(tenant, plan, &window_of).await;
-        self.split(
-            &compiled,
-            plan,
-            &mut series,
-            &candidates,
-            &route.arms,
-            &window_of,
-            None,
-            compiled.now_ms,
-        )
-        .await?;
+        self.split(&compiled, &mut series, &candidates, &window_of, None)
+            .await?;
         let mut candidates = candidates;
-        candidates.push_declined(None);
+        candidates.keep_accepted();
         let mut out = Vec::new();
         for (id, sel) in plan.selectors.iter().enumerate() {
             let taken = self.take_series(&compiled, &mut series, id, sel, window_of(sel))?;

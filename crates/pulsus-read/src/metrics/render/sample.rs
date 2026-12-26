@@ -12,8 +12,7 @@
 //! **No metric name reaches a sample statement** (issue #623): the sample
 //! tables are keyed `(org_id, fingerprint, unix_milli)`, no name in it,
 //! so every read is an exact ID list (or the fallback's ID sub-query) and
-//! a time range. The one string literal here is [`names_predicate`]'s, for
-//! the explained read. Fingerprints enter as [`FpLiteral`]s and render as
+//! a time range. Fingerprints enter as [`FpLiteral`]s and render as
 //! `'<decimal>'` set elements (issue #399; no escaping surface — they come from
 //! [`super::super::labels::Resolution::Fingerprints`] or a resolved
 //! `SqlFallback`, never from unescaped user text). No function in this
@@ -34,34 +33,18 @@ use super::super::compiled::CompiledQuery;
 use super::Statement;
 use super::names::{Col, Set, has, has_decl, member};
 use super::tenancy::{TenantLit, sql_text, table_read};
-use crate::logql::escape::ch_string;
 
 // ---------------------------------------------------------------------
 // The predicate fragments (issue #548)
 // ---------------------------------------------------------------------
 //
-// One producer per fragment, used by the statement builders below AND by
-// `super::super::compile::selector_pred`, which expresses the same read in the
-// compile core's predicate lattice. Two producers for one predicate is
-// how a plan comes to describe a statement the engine does not send.
+// One producer per fragment, used by the statement builders below.
 //
 // **No fragment carries statement layout.** Each renders one clause's
 // text and nothing else: the newlines, the `WHERE` keyword
 // and the two-space continuation are the builders' business, which is
 // what keeps the rendered statements byte-identical to the ones this
 // module rendered before the fragments existed (issue #548 criterion 1).
-
-/// `metric_name IN ('a', 'b')` — the fan-out's metric names, which its
-/// explained read states beside the sample predicates (issue #548); no
-/// sample statement carries it (issue #623).
-pub fn names_predicate(metric_names: &[String]) -> String {
-    let name_list = metric_names
-        .iter()
-        .map(|n| ch_string(n))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("metric_name IN ({name_list})")
-}
 
 /// `unix_milli > A AND unix_milli <= B` — left-open right-closed, always.
 /// At its exact length.
@@ -669,13 +652,16 @@ pub(in crate::metrics) fn listed_statements(
         .collect()
 }
 
-/// #835 addendum: the multi-name read's statements.
+/// #835 addendum: the multi-name read's statements, each held by what it is
+/// for: given here, once, and read by name where they are checked, told and
+/// sent.
 #[derive(Debug, PartialEq, Eq)]
-pub(in crate::metrics) enum MultiSql {
-    /// One paired statement.
-    One(Statement),
-    /// Today's two, past the text limit.
-    Two { sql: Statement, hist_sql: Statement },
+pub(in crate::metrics) struct MultiSql {
+    /// The samples; the native histograms too, in one paired statement,
+    /// unless they have their own.
+    pub samples: Statement,
+    /// The native histograms' own, past the text limit.
+    pub histograms: Option<Statement>,
 }
 
 /// #835 addendum: the multi-name read's statements: one paired statement
@@ -698,11 +684,20 @@ pub(in crate::metrics) fn multi_statements(
         upper_incl_ms,
     );
     if super::super::exec::fits_text(one.sql(), text_cap) {
-        return MultiSql::One(one);
+        return MultiSql {
+            samples: one,
+            histograms: None,
+        };
     }
-    MultiSql::Two {
-        sql: super::multi_floats(cq, samples_table, fps, lower_excl_ms, upper_incl_ms),
-        hist_sql: super::multi_hists(cq, hist_samples_table, fps, lower_excl_ms, upper_incl_ms),
+    MultiSql {
+        samples: super::multi_floats(cq, samples_table, fps, lower_excl_ms, upper_incl_ms),
+        histograms: Some(super::multi_hists(
+            cq,
+            hist_samples_table,
+            fps,
+            lower_excl_ms,
+            upper_incl_ms,
+        )),
     }
 }
 

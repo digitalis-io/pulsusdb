@@ -1766,8 +1766,8 @@ mod tests {
         if block(file("shape.rs"), "struct StagedNode {").contains("sql: Option<String>") {
             failures.push("shape.rs: `struct StagedNode {` holds a `String`".to_string());
         }
-        if block(file("render/sample.rs"), "enum MultiSql {").contains("String") {
-            failures.push("render/sample.rs: `enum MultiSql {` holds `String`".to_string());
+        if block(file("render/sample.rs"), "struct MultiSql {").contains("String") {
+            failures.push("render/sample.rs: `struct MultiSql {` holds `String`".to_string());
         }
         if !file("series.rs").contains("fetch_lookup") {
             failures.push("series.rs: the lookups are not sent by `fetch_lookup`".to_string());
@@ -2969,7 +2969,6 @@ mod tests {
         (
             "render/sample.rs",
             &[
-                "names_predicate",
                 "window_predicate",
                 "sample_window",
                 "intervals_predicate",
@@ -3600,7 +3599,6 @@ mod tests {
     fn t63b_4_text_functions_outside_render_are_not_writers() {
         const NO: &[(&str, &str)] = &[
             ("charge.rs", "sendable"),
-            ("compile.rs", "read_text"),
             ("compile.rs", "stage_names"),
             ("compile.rs", "stage_name"),
             ("compile.rs", "range_fn_name"),
@@ -3615,12 +3613,16 @@ mod tests {
             ("compile.rs", "date_fn_name"),
             ("dispatch.rs", "re2_reject_detail"),
             ("dispatch.rs", "regex_rejection_detail"),
-            ("exec.rs", "selector_entry"),
             ("exec.rs", "routed_tables"),
-            ("exec.rs", "lattice_note"),
             // Step 9b-2: `historical_series_subquery`'s text, as `labels.rs`'
             // `sql_fallback_sql`.
             ("exec.rs", "id_statement"),
+            // Step 10: what explain says beside a statement.
+            ("explain.rs", "selector_entry"),
+            ("explain.rs", "served_note"),
+            ("explain.rs", "tables_note"),
+            ("explain.rs", "lattice_note"),
+            ("explain.rs", "route_note"),
             // Step 9c: a read hands over the text it holds, or lends it.
             ("exec.rs", "into_sql"),
             ("exec.rs", "sql"),
@@ -3649,8 +3651,6 @@ mod tests {
             ("rollup.rs", "duration_text"),
             ("rollup.rs", "promql_duration_text"),
             ("rollup.rs", "column_of"),
-            // P4b: an explain note, as `lattice_note`.
-            ("rollup.rs", "served_note"),
             ("series.rs", "into_inside"),
             ("sql.rs", "label_index_build_query"),
             ("sql.rs", "label_index_feed_query"),
@@ -3713,7 +3713,6 @@ mod tests {
             "hist_part",
             "routed_again",
             "routed_statement",
-            "names_predicate",
             "window_predicate",
             "sample_window",
             "intervals_predicate",

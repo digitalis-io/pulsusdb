@@ -273,7 +273,7 @@ impl MetricsEngine {
             reads: ReadMix::Unrouted,
             raw: false,
         };
-        let front = self.compile_front(tenant, expr, whole, grid, self.memory_mode(None));
+        let front = self.compile_front(tenant, expr, whole, grid, self.memory_mode(false));
         let (result, annotations) = self
             .query_inner_facts(front, None, Some(&mut facts))
             .await?;
@@ -932,7 +932,7 @@ pub(crate) mod tests {
         "metrics/exec.rs: let grid_end = grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms;",
         "metrics/exec.rs: pub step_ms: i64,",
         "metrics/exec.rs: step_ms: self.step_ms,",
-        "metrics/exec.rs: super::rollup::duration_text(params.step_ms)",
+        "metrics/explain.rs: super::rollup::duration_text(params.step_ms)",
         "metrics/grouped.rs: .checked_add(step_ms)?",
         "metrics/grouped.rs: if params.step_ms < 0 || end_ms < params.start_ms {",
         "metrics/grouped.rs: instant: params.step_ms == 0,",

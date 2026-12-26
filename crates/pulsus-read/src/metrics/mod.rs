@@ -90,6 +90,7 @@ mod compiled;
 mod dispatch;
 pub mod exec;
 pub mod exemplars;
+mod explain;
 pub mod grouped;
 pub mod grouped_rows;
 pub mod labels;

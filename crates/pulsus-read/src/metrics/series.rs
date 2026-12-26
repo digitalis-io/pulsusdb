@@ -11,12 +11,10 @@ use pulsus_promql::{QueryPlan, SelectorId, SelectorSpec};
 
 use super::compiled::CompiledQuery;
 use super::exec::MetricsEngine;
-use super::grouped::Arm;
 use super::labels::{FallbackReason, LabelledResolution, MetricGroups, MultiMetricResolution};
 use super::matcher::{DataWindow, LabelMatcher};
 use super::shape::Candidates;
 use crate::logql::error::{ReadError, TooBroadReason};
-use crate::logql::explain::PlanExplain;
 
 /// The concrete-name selectors' series for one read pass (design part 1
 /// §4.1), by selector.
@@ -152,6 +150,40 @@ pub(super) enum NamingRef<'a> {
     Lookup,
 }
 
+/// What statement 1 found of a selector's series (issue #980 part 2): judged
+/// once, for the read and for its explain note.
+pub(super) enum Found {
+    /// It failed, or listed nothing or more than the most it may: the
+    /// selector keeps its miss.
+    Failed(ReadError),
+    Nothing,
+    Over(u64),
+    /// Its series, read as a cache hit's are.
+    Listed(Vec<(Fingerprint, LabelSet)>),
+}
+
+impl Found {
+    fn of(rows: Result<Vec<super::rows::SeriesRow>, ReadError>) -> Self {
+        match rows {
+            Err(e) => Found::Failed(e),
+            Ok(rows) if rows.is_empty() => Found::Nothing,
+            Ok(rows) if rows.len() as u64 > SPLIT_LOOKUP_MAX_SERIES => {
+                Found::Over(SPLIT_LOOKUP_MAX_SERIES)
+            }
+            Ok(rows) => Found::Listed(
+                rows.into_iter()
+                    .map(|row| {
+                        (
+                            row.fingerprint,
+                            crate::canonical_labels::parse_canonical_label_set(&row.labels),
+                        )
+                    })
+                    .collect(),
+            ),
+        }
+    }
+}
+
 /// What a selector's explain stage says (issue #980 part 2).
 #[derive(Debug, PartialEq)]
 pub(super) enum Note<'a> {
@@ -196,6 +228,11 @@ impl SeriesPlans {
 }
 
 impl SelectorSeries<'_> {
+    /// Whose series they are.
+    pub(super) fn id(&self) -> SelectorId {
+        self.id
+    }
+
     /// Issue #989 steps P4a and P4a2: what the naming names, borrowed: a
     /// shape B push's members, or that a statement looks them up.
     pub(super) fn naming_ref(&self) -> NamingRef<'_> {
@@ -541,20 +578,16 @@ impl MetricsEngine {
     /// [`SPLIT_LOOKUP_MAX_HELD`] series for. The statements go out
     /// together. Each miss replaced is kept in `series.replaced`, and why each
     /// other miss keeps the lookup inside its read in `series.inside`.
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn split(
         &self,
         cq: &CompiledQuery<'_>,
-        plan: &QueryPlan,
         series: &mut SeriesPlans,
         candidates: &Candidates,
-        arms: &HashMap<SelectorId, Arm>,
         window_of: impl Fn(&SelectorSpec) -> DataWindow,
-        mut explain: Option<&mut PlanExplain>,
-        now_ms: i64,
+        mut explain: Option<&mut super::explain::Trace>,
     ) -> Result<(), ReadError> {
-        // (selector, statement 1, its stage)
-        let mut lookups: Vec<(SelectorId, super::render::Statement, Option<usize>)> = Vec::new();
+        let (plan, arms, now_ms) = (&cq.plan, &cq.route.arms, cq.now_ms);
+        let mut lookups: Vec<(SelectorId, super::render::Statement)> = Vec::new();
         for (id, sel) in plan.selectors.iter().enumerate() {
             let Some(LabelledResolution::SqlFallback { .. }) = series.concrete(id) else {
                 continue;
@@ -599,15 +632,8 @@ impl MetricsEngine {
                     .unwrap_or(usize::MAX),
                 )
             {
-                if let Some(e) = explain.as_mut() {
-                    e.push(
-                        "series_resolution",
-                        format!(
-                            "label cache: {} matching series (end after now)",
-                            pairs.len()
-                        ),
-                        None,
-                    );
+                if let Some(trace) = explain.as_mut() {
+                    trace.listed_as_of_now(pairs.len());
                 }
                 series.list_in_place(id, pairs);
                 continue;
@@ -655,70 +681,49 @@ impl MetricsEngine {
             );
             // Issue #914 (D8): the stage, with its statement, before the
             // statement is sent; its note, which the rows decide, after.
-            let stage = explain.as_mut().map(|e| {
-                e.push("series_resolution", stmt.sql().to_string(), None);
-                e.stages.len() - 1
-            });
-            lookups.push((id, stmt, stage));
+            if let Some(trace) = explain.as_mut() {
+                trace.lookup(id, &stmt);
+            }
+            lookups.push((id, stmt));
         }
         if lookups.is_empty() {
             return Ok(());
         }
         // Issue #989 step 6.4a: the lookup phase, checked before any of it
         // is sent.
-        super::render::check::phase(lookups.iter().map(|(_, stmt, _)| stmt), cq)?;
+        super::render::check::phase(lookups.iter().map(|(_, stmt)| stmt), cq)?;
         // Issue #914: statement 1's rows decide what each selector sends.
         self.lead();
         let answers = join_all(
             lookups
                 .iter()
-                .map(|(_, stmt, _)| self.fetch_lookup::<super::rows::SeriesRow>(stmt)),
+                .map(|(_, stmt)| self.fetch_lookup::<super::rows::SeriesRow>(stmt)),
         )
         .await;
         // An explain-only run stops at the lookups. A lookup that fails, or
         // finds no series, keeps the miss: the read then fails, charges and
         // refuses as before the lookup, in selector order.
         let mut listed = Vec::with_capacity(lookups.len());
-        for ((id, _, stage), rows) in lookups.into_iter().zip(answers) {
+        for ((id, _), rows) in lookups.into_iter().zip(answers) {
             match rows {
                 Err(ReadError::Clickhouse(ChError::NotSent)) => {
                     return Err(ReadError::Clickhouse(ChError::NotSent));
                 }
-                rows => listed.push((id, stage, rows)),
+                rows => listed.push((id, rows)),
             }
         }
-        for (id, stage, rows) in listed {
-            // The note, under explain only, leads with why the cache could
-            // not list it.
-            let why = match (&explain, series.concrete(id)) {
-                (Some(_), Some(LabelledResolution::SqlFallback { reason, .. })) => {
-                    format!("{reason:?}; ")
-                }
-                _ => String::new(),
-            };
-            let note = match rows {
-                Err(e) => format!("lookup failed: read with the lookup inside ({e})"),
-                Ok(rows) if rows.is_empty() => "no series: read with the lookup inside".to_string(),
-                Ok(rows) if rows.len() as u64 > SPLIT_LOOKUP_MAX_SERIES => {
-                    format!("over {SPLIT_LOOKUP_MAX_SERIES} series: read with the lookup inside")
-                }
-                Ok(rows) => {
-                    let n = rows.len();
-                    let pairs: Vec<(Fingerprint, LabelSet)> = rows
-                        .into_iter()
-                        .map(|row| {
-                            (
-                                row.fingerprint,
-                                crate::canonical_labels::parse_canonical_label_set(&row.labels),
-                            )
-                        })
-                        .collect();
-                    series.list_in_place(id, pairs);
-                    format!("label lookup: {n} series")
-                }
-            };
-            if let (Some(e), Some(i)) = (explain.as_mut(), stage) {
-                e.stages[i].note = Some(format!("{why}{note}"));
+        // What each found is judged once every lookup's statement is dropped.
+        for (id, rows) in listed {
+            let found = Found::of(rows);
+            if let Some(trace) = explain.as_mut() {
+                let Some(LabelledResolution::SqlFallback { reason, .. }) = series.concrete(id)
+                else {
+                    unreachable!("a selector is looked up in place of a miss");
+                };
+                trace.looked_up(id, reason, &found);
+            }
+            if let Found::Listed(pairs) = found {
+                series.list_in_place(id, pairs);
             }
         }
         Ok(())
@@ -758,24 +763,15 @@ impl MetricsEngine {
             &route.arms,
         ));
         let window_of = |sel: &SelectorSpec| {
-            let (lo, hi) = super::exec::routed_window(route, sel, &plan.params, route.read_until);
+            let (lo, hi) = super::exec::routed_window(route, sel, &plan.params);
             DataWindow {
                 start_ms: lo,
                 end_ms: hi,
             }
         };
         let mut series = self.first_answers(tenant, plan, &window_of).await;
-        self.split(
-            &compiled,
-            plan,
-            &mut series,
-            &candidates,
-            &route.arms,
-            &window_of,
-            None,
-            compiled.now_ms,
-        )
-        .await?;
+        self.split(&compiled, &mut series, &candidates, &window_of, None)
+            .await?;
         Ok((compiled.plan, series))
     }
 }
@@ -1040,11 +1036,12 @@ mod tests {
             }
         }
         // Each consumer's block calls its own accessor once and no other
-        // (step 4.1: the consumers sit in `series_note`, `choose`,
+        // (step 4.1: the consumers sit in `Trace::series`, `choose`,
         // `level_side` and the read loop's `Shape` arms; step 4.2: the raw
         // range and join arms read through `concrete_raw_side`, and call no
         // accessor themselves).
         let shape = file("shape.rs");
+        let explain = file("explain.rs");
         let start =
             find(exec, 0, |l| l.starts_with("async fn read_selectors(")).expect("read_selectors");
         let in_exec =
@@ -1059,7 +1056,8 @@ mod tests {
             ),
             (
                 "explain",
-                find(exec, 0, |l| l.starts_with("fn series_note(")).map(|at| (exec, at)),
+                find(explain, 0, |l| l.starts_with("pub(super) fn series("))
+                    .map(|at| (explain, at)),
                 &[".note("],
             ),
             (
