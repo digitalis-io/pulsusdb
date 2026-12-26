@@ -40,15 +40,18 @@ pub(in crate::metrics) enum Forms {
     Two(Form, Form),
 }
 
-/// The four facts in one word: the shape (bit 0), the charge rule's tag
+/// The five facts in one word: the shape (bit 0), the charge rule's tag
 /// (bits 1–4, 0 for none), the forms (bit 40 for two, three bits a form at
-/// 41–43 and 44–46), and the label source (bits 47–48).
+/// 41–43 and 44–46), the label source (bits 47–48), and what its rows may
+/// decide (bits 50–57, [`Then`]'s own), none as built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Facts(u64);
 
 impl Facts {
     /// Issue #989 step 6.4a: bit 49, set by `check::at_build` alone.
     const CHECKED: u64 = 1 << 49;
+    /// Issue #989 step 9b-6: where [`Then`]'s eight bits are.
+    const THEN: u32 = 50;
 
     fn new(
         shape: ReadShape,
@@ -142,6 +145,15 @@ impl Facts {
             _ => LabelSource::PerRead,
         }
     }
+
+    fn then(self) -> Then {
+        Then((self.0 >> Self::THEN) as u8)
+    }
+
+    fn deciding(self, then: Then) -> Self {
+        let rest = self.0 & !(0xff << Self::THEN);
+        Facts(rest | (u64::from(then.0) << Self::THEN))
+    }
 }
 
 impl Statement {
@@ -171,6 +183,21 @@ impl Statement {
 
     pub(in crate::metrics) fn form(&self) -> Forms {
         self.facts.forms()
+    }
+
+    /// Issue #989 step 9b-6 (design part 1 §4.3): what its rows may decide is
+    /// sent next. A statement is built deciding nothing; the owner of its
+    /// read records the set, once ([`Self::deciding`]).
+    pub(in crate::metrics) fn then(&self) -> Then {
+        self.facts.then()
+    }
+
+    /// This statement, its rows deciding `then`.
+    pub(in crate::metrics) fn deciding(self, then: Then) -> Self {
+        Statement {
+            facts: self.facts.deciding(then),
+            ..self
+        }
     }
 
     /// P3b: the one ordered enumeration of the statement's table sides:
@@ -592,6 +619,12 @@ impl Then {
         self.0 & (1 << c as u8) != 0
     }
 
+    /// Issue #989 step 9b-6: whether it holds any: the one test of whether a
+    /// statement leaves something open, for a node's and a selector's entry.
+    pub(in crate::metrics) fn decides(self) -> bool {
+        self != Then::NONE
+    }
+
     /// The one table of a pushed node's continuations: every node counts its
     /// own histograms; a node with a level side is read again raw.
     pub(in crate::metrics) fn for_node(level: bool) -> Then {
@@ -611,7 +644,7 @@ pub(in crate::metrics) fn continuation_entry(p: usize, then: Then) -> Option<Str
         Some(format!(
             "node {p}: a second statement follows if this statement's rows show one series a group"
         ))
-    } else if then == Then::NONE {
+    } else if !then.decides() {
         None
     } else {
         Some(format!(
@@ -2664,6 +2697,63 @@ mod tests {
         }
         assert!(failures.is_empty(), "T63a-4:\n{}", failures.join("\n"));
         assert_eq!(size_of::<Statement>(), 24, "T-P3b-5: a statement's size");
+    }
+
+    /// **U9b6-2** (issue #989 step 9b-6): a statement is built deciding
+    /// nothing; the set recorded on it is the set it holds, over any other
+    /// fact and either mark, and leaves its text, its facts and its mark as
+    /// they were.
+    #[test]
+    fn u9b6_2_a_statement_holds_its_continuations_beside_its_facts() {
+        use Continuation::{Follow, Histograms, Reread};
+        let sets = [
+            Then::NONE,
+            Then::ROUTED,
+            Then::FOLLOW,
+            Then::for_node(false),
+            Then::for_node(true),
+            Then::of(&[Histograms, Reread, Follow]),
+        ];
+        let facts = |s: &Statement| {
+            (
+                s.sql().to_string(),
+                s.shape(),
+                s.charge(),
+                s.form(),
+                s.labels_from(),
+                s.checked(),
+            )
+        };
+        let once = Form::Table { once: true };
+        for (shape, charge, forms, labels) in [
+            (
+                ReadShape::Samples,
+                None,
+                Forms::One(Form::Inline),
+                LabelSource::List,
+            ),
+            (
+                ReadShape::Series,
+                Some(ChargeRule::LevelRuns),
+                Forms::Two(once, once),
+                LabelSource::PerRead,
+            ),
+        ] {
+            for checked in [false, true] {
+                let mut built = Statement::unchecked_for_test("S", shape, charge, forms, labels);
+                if checked {
+                    built.mark_checked();
+                }
+                assert_eq!(built.then(), Then::NONE, "U9b6-2: as built");
+                for then in sets {
+                    let got = built.clone().deciding(then);
+                    assert_eq!(got.then(), then, "U9b6-2: {shape:?}");
+                    assert_eq!(facts(&got), facts(&built), "U9b6-2: {then:?}");
+                    // The set recorded last is the set held.
+                    assert_eq!(got.deciding(Then::NONE), built, "U9b6-2: {then:?}");
+                }
+            }
+        }
     }
 
     /// **U9a-1**: the continuations table and the explain-only entries it

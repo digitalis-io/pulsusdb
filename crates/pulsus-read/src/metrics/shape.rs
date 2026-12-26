@@ -276,18 +276,45 @@ impl<'n> NodePlan<'n> {
 pub(super) struct StagedNode {
     /// Its place in the plan, its candidate's.
     pub self_pos: usize,
-    /// The node's one statement; none for a listed node with no series.
-    pub sql: Option<Statement>,
-    /// Issue #989 step 9a: what the node's rows may decide.
-    pub then: Then,
+    pub sql: NodeStatement,
     pub kind: StagedKind,
+}
+
+/// Issue #989 step 9b-6: a staged node's one statement, which holds what its
+/// rows may decide. A listed node with no series has none, and holds the set
+/// itself: kept, it is a node read at a level or raw like any other.
+pub(super) enum NodeStatement {
+    One(Statement),
+    NoSeries(Then),
+}
+
+impl NodeStatement {
+    /// A node's statement, if it has one, and its set: the one place a
+    /// node's set is recorded.
+    pub(super) fn of(sql: Option<Statement>, then: Then) -> Self {
+        match sql {
+            Some(sql) => NodeStatement::One(sql.deciding(then)),
+            None => NodeStatement::NoSeries(then),
+        }
+    }
+
+    /// What the node's rows may decide, and the statement to be sent.
+    pub(super) fn into_parts(self) -> (Then, Option<Statement>) {
+        match self {
+            NodeStatement::One(sql) => (sql.then(), Some(sql)),
+            NodeStatement::NoSeries(then) => (then, None),
+        }
+    }
 }
 
 impl StagedNode {
     /// Issue #989 step 6.4a: its own statement. Its fallbacks are written,
     /// and checked, when they are sent (steps 7 and 9b-2).
     pub(super) fn statement(&self) -> Option<&Statement> {
-        self.sql.as_ref()
+        match &self.sql {
+            NodeStatement::One(sql) => Some(sql),
+            NodeStatement::NoSeries(_) => None,
+        }
     }
 }
 

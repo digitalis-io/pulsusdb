@@ -4702,23 +4702,25 @@ mod split_lookup {
     /// Issue #989 step 9b-4: a staged push holds no match join, 8 bytes
     /// smaller, and its dispatch 32: A and AS bytes −64, live after the loop
     /// −32, in both tenants.
+    /// Issue #989 step 9b-6: a staged push's statement holds its set, 8 bytes
+    /// smaller: A and AS bytes −32, live after the loop −32, in both tenants.
     const WHOLE_A: [WholeWant; 2] = [
         want(
             None,
             242_885,
-            30_740_050,
+            30_740_018,
             7_182_122,
             [321_062, 313_178, 7_182_122],
-            376_392,
+            376_360,
             "series=200 points=72200 digest=c650259d1e065f02",
         ),
         want(
             Some("t2"),
             242_885,
-            30_740_082,
+            30_740_050,
             7_182_122,
             [321_062, 313_178, 7_182_122],
-            376_396,
+            376_364,
             "series=200 points=72200 digest=7bdb0f8dbbab9988",
         ),
     ];
@@ -4726,19 +4728,19 @@ mod split_lookup {
         want(
             None,
             118_719,
-            13_969_876,
+            13_969_844,
             3_557_146,
             [218_162, 210_278, 3_557_146],
-            275_482,
+            275_450,
             "series=1999 points=28443 digest=b1e99c826a630e31",
         ),
         want(
             Some("t2"),
             118_719,
-            13_969_908,
+            13_969_876,
             3_557_146,
             [218_162, 210_278, 3_557_146],
-            275_486,
+            275_454,
             "series=1999 points=28443 digest=88bef2e16714bddd",
         ),
     ];
@@ -6218,9 +6220,14 @@ mod split_lookup {
             /// A pushed range node's rows: value 7 at grid index 3, and the
             /// level built to the grid's end.
             fn kept_row() -> Reply {
+                kept_row_at(3)
+            }
+
+            /// [`kept_row`], at grid index `gi`.
+            fn kept_row_at(gi: u32) -> Reply {
                 let mut out = sentinel("", "built", ROUTED_END as f64);
                 leb(&mut out, 0);
-                out.extend_from_slice(&3u32.to_le_bytes());
+                out.extend_from_slice(&gi.to_le_bytes());
                 out.push(0);
                 out.extend_from_slice(&7f64.to_le_bytes());
                 Reply::Rows(range_header(), out)
@@ -7922,11 +7929,11 @@ mod split_lookup {
                         ("level join kept", 1, 200549),
                         ("a join before an instant", 2, 203923),
                         ("a join before an instant, both too large", 3, 203923),
-                        ("two joins and a range", 3, 240728),
-                        ("four joins", 4, 377953),
-                        ("five joins", 5, 476506),
-                        ("nine joins", 9, 858944),
-                        ("a join, two ranges, four joins", 7, 576950),
+                        ("two joins and a range", 3, 240696),
+                        ("four joins", 4, 377921),
+                        ("five joins", 5, 476442),
+                        ("nine joins", 9, 858816),
+                        ("a join, two ranges, four joins", 7, 576886),
                     ] {
                         let mut c = cases()
                             .into_iter()
@@ -8266,19 +8273,19 @@ mod split_lookup {
                     };
                     let mut failures = Vec::new();
                     for (name, q, statements, peak) in [
-                        ("twelve instants", of(12, &instant), 12, 193504),
-                        ("forty instants", of(40, &instant), 40, 671560),
+                        ("twelve instants", of(12, &instant), 12, 193376),
+                        ("forty instants", of(40, &instant), 40, 671048),
                         (
                             "twelve looked up in their statement",
                             of(12, &looked),
                             12,
-                            211852,
+                            211724,
                         ),
-                        ("twelve ranges", of(12, &range), 12, 240964),
-                        ("forty ranges", of(40, &range), 40, 829788),
-                        ("twelve joins", of(12, &join), 12, 467232),
-                        ("forty joins", of(40, &join), 40, 1595936),
-                        ("thirty of three kinds", of(30, &any), 30, 762136),
+                        ("twelve ranges", of(12, &range), 12, 240836),
+                        ("forty ranges", of(40, &range), 40, 829276),
+                        ("twelve joins", of(12, &join), 12, 467104),
+                        ("forty joins", of(40, &join), 40, 1595424),
+                        ("thirty of three kinds", of(30, &any), 30, 761880),
                     ] {
                         let c = Case {
                             n: 20,
@@ -8544,12 +8551,12 @@ mod split_lookup {
                     for (name, q, past, statements, peak) in [
                         ("one range", range(0), 0, 1, 41544),
                         ("one range, filled", range(0), 80_000, 1, 41544),
-                        ("forty ranges", of(40, &range), 0, 40, 1416288),
-                        ("forty ranges, filled", of(40, &range), 80_000, 40, 1416288),
-                        ("twelve joins", of(12, &join), 0, 12, 590956),
+                        ("forty ranges", of(40, &range), 0, 40, 1415776),
+                        ("forty ranges, filled", of(40, &range), 80_000, 40, 1415776),
+                        ("twelve joins", of(12, &join), 0, 12, 590828),
                         ("no node, filled", of(12, &read), 80_000, 12, 405675),
                         ("twelve again raw", of(12, &any) + raw, 0, 25, 538202),
-                        ("thirty-two again raw", of(32, &any) + raw, 0, 65, 1535709),
+                        ("thirty-two again raw", of(32, &any) + raw, 0, 65, 1535453),
                     ] {
                         let c = Case {
                             n: 20,
@@ -8579,6 +8586,205 @@ mod split_lookup {
                         }
                     }
                     assert!(failures.is_empty(), "T9b5-2:\n{}", failures.join("\n"));
+                }
+            }
+
+            mod s9b6 {
+                use super::*;
+
+                /// `q` at one time, over a level, `h`'s read, when `q` has
+                /// it, finding a histogram: explained, what is left open,
+                /// whether a level answered, how many nodes were pushed again
+                /// raw and how many statements were sent; explain-only, what
+                /// is left open and how many it lists.
+                async fn asked(q: &str, org: Option<&'static str>) -> [String; 2] {
+                    // No pushed statement finds a series that does not exist.
+                    let rows = if q.contains(r#"i="none""#) {
+                        Reply::Empty(range_header())
+                    } else {
+                        kept_row_at(0)
+                    };
+                    let c = case(
+                        "at one time",
+                        "",
+                        vec![(ROUTED, rr_hist_reply(1)), (" AS grid_start", rows)],
+                    );
+                    let (a, b) = (stub(&c), StubServer::start(Mode::Code(60)));
+                    let e = engine_for(&a, &b, &c, None).await;
+                    let expr = pulsus_promql::parse(q).expect("parses");
+                    let p = MetricQueryParams {
+                        start_ms: ROUTED_END,
+                        end_ms: ROUTED_END,
+                        step_ms: 0,
+                        peer_view: None,
+                    };
+                    let from = a.recorded().len();
+                    let (r, _, x) = e
+                        .query_explained(&tenant(org), &expr, &p)
+                        .await
+                        .unwrap_or_else(|e| panic!("{q}: {e:?}"));
+                    let crate::QueryResult::Vector(r) = r else {
+                        panic!("{q}: {r:?}");
+                    };
+                    let again = x
+                        .stages
+                        .iter()
+                        .filter(|s| {
+                            s.note
+                                .as_deref()
+                                .is_some_and(|n| n.contains("pushed again raw"))
+                        })
+                        .count();
+                    let sent = a.recorded().len() - from;
+                    let e = engine_for(&a, &b, &c, None).await.explain_only();
+                    let only = e
+                        .query_explain_only(&tenant(org), &expr, &p, None, false)
+                        .await
+                        .unwrap_or_else(|e| panic!("{q}: {e:?}"));
+                    [
+                        format!(
+                            "{:?} level {} again {again} sent {sent} series {}",
+                            x.undetermined,
+                            x.rollup,
+                            r.len()
+                        ),
+                        format!(
+                            "{:?} listed {}",
+                            only.explain.undetermined,
+                            only.statements.len()
+                        ),
+                    ]
+                }
+
+                /// **T9b6-1**: a listed node with no series has no statement
+                /// and keeps what its rows would have decided. It leaves
+                /// nothing open. Read at a level, its answer is still a
+                /// level's; and when `h` turns the query raw it is pushed
+                /// again raw, which sends a statement for the join whose raw
+                /// side is looked up, and none for the others, whose lists
+                /// are empty. Each beside the same node over series that
+                /// exist; both tenants.
+                #[tokio::test]
+                async fn t9b6_1_a_node_with_no_statement_keeps_its_continuations() {
+                    const NODE: &str = "\"node 0: its selectors are read again if this statement's rows decline it\"";
+                    let mut failures = Vec::new();
+                    // Whether the node reads a level, and how many statements
+                    // its raw push sends with no series: for each the
+                    // request alone, then with `h`.
+                    for (q, sels, level, bare) in [
+                        ("sum(rate(m{@}[12m]))", 1, true, 0),
+                        ("sum(rate(m{@}[12m]) / on(job) rate(n{@}[12m]))", 2, true, 0),
+                        (
+                            "sum(rate(m{@}[12m]) / on(job) irate(n{@}[12m]))",
+                            2,
+                            true,
+                            1,
+                        ),
+                        ("sum(irate(m{@}[12m]))", 1, false, 0),
+                    ] {
+                        let h = format!(
+                            "\"selector {sels}: what it sends after this statement depends on its rows\""
+                        );
+                        let raw = usize::from(level);
+                        for (which, want) in [
+                            (
+                                r#"i="none""#,
+                                [
+                                    format!("[] level {level} again 0 sent 0 series 0"),
+                                    "[] listed 0".to_string(),
+                                    format!(
+                                        "[{h}] level false again {bare} sent {} series 0",
+                                        1 + bare
+                                    ),
+                                    format!("[{h}] listed 1"),
+                                ],
+                            ),
+                            (
+                                r#"job="x""#,
+                                [
+                                    format!("[{NODE}] level {level} again 0 sent 1 series 1"),
+                                    format!("[{NODE}] listed 1"),
+                                    format!(
+                                        "[{h}, {NODE}] level false again {raw} sent {} series 1",
+                                        2 + raw
+                                    ),
+                                    format!("[{h}, {NODE}] listed 2"),
+                                ],
+                            ),
+                        ] {
+                            let q = q.replace('@', which);
+                            for org in [None, Some("t2")] {
+                                let [a, b] = asked(&q, org).await;
+                                let [c, d] =
+                                    asked(&format!("{q} or max_over_time(h[12m])"), org).await;
+                                let got = [a, b, c, d];
+                                if got != want {
+                                    failures.push(format!("{q} {org:?}: {got:#?}, want {want:#?}"));
+                                }
+                            }
+                        }
+                    }
+                    assert!(failures.is_empty(), "T9b6-1:\n{}", failures.join("\n"));
+                }
+
+                /// **T9b6-2**: requests of plain reads at a level, over 20
+                /// series, hold no more than recorded ([`held`]), to the byte:
+                /// their level answers kept, and read again raw.
+                #[test]
+                fn t9b6_2_many_level_reads_hold_no_more() {
+                    let of = |n: usize| {
+                        (0..n)
+                            .map(|k| format!("max_over_time(m[12m]) * {}", k + 1))
+                            .collect::<Vec<_>>()
+                            .join(" or ")
+                    };
+                    let raw = " or max_over_time(h[12m])";
+                    let mut failures = Vec::new();
+                    for (name, q, series, statements, peak) in [
+                        ("one read", of(1), 20, 1, 56931),
+                        ("forty reads", of(40), 20, 40, 1952278),
+                        ("one, again raw", of(1) + raw, 0, 3, 75872),
+                        ("forty, again raw", of(40) + raw, 0, 81, 2002611),
+                    ] {
+                        let c = Case {
+                            n: 20,
+                            ..case(
+                                name,
+                                Box::leak(q.into_boxed_str()),
+                                vec![
+                                    // `h`'s, which counts its own list first.
+                                    ("((fingerprint IN ('9060401')", rr_hist_reply(1)),
+                                    (ROUTED, level_rows(0..20)),
+                                    // A read again raw, over no samples.
+                                    ("SELECT arm", Reply::Empty(routed_header())),
+                                ],
+                            )
+                        };
+                        // Kept, the level's rows are the answer.
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .expect("a runtime");
+                        let answered = rt.block_on(async {
+                            let (a, b) = (stub(&c), StubServer::start(Mode::Code(60)));
+                            let e = engine_for(&a, &b, &c, None).await;
+                            let expr = pulsus_promql::parse(c.q).expect("parses");
+                            match e.query(&tenant(None), &expr, &grid()).await {
+                                Ok((crate::QueryResult::Matrix(got), _)) => got.len(),
+                                got => panic!("{name}: {got:?}"),
+                            }
+                        });
+                        assert_eq!(answered, series, "{name}: series");
+                        let got = held(&c, &grid());
+                        println!("T9b6-2 {name}: {} {}", got.statements, got.peak);
+                        if got.statements != statements || got.peak > peak {
+                            failures.push(format!(
+                                "{name}: {} statements, {} bytes, want {statements}, {peak}",
+                                got.statements, got.peak
+                            ));
+                        }
+                    }
+                    assert!(failures.is_empty(), "T9b6-2:\n{}", failures.join("\n"));
                 }
             }
         }
