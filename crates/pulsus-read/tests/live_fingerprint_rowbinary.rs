@@ -896,9 +896,10 @@ async fn a_list_at_the_stream_cap_is_admitted() {
         },
     );
     assert!(sql.is_ok(), "discovery_fetch_multi builds: {sql:?}");
-    let r = try_read_all::<metrics_rows::SeriesRow>(&client, &sql.unwrap(), &settings).await;
-    assert!(r.is_ok(), "discovery_fetch_multi: {r:?}");
-    assert!(r.unwrap().is_empty(), "discovery_fetch_multi: zero rows");
+    let read =
+        try_read_all::<metrics_rows::SeriesRow>(&client, sql.unwrap().sql(), &settings).await;
+    assert!(read.is_ok(), "discovery_fetch_multi: {read:?}");
+    assert!(read.unwrap().is_empty(), "discovery_fetch_multi: zero rows");
 
     drop_database(&bootstrap, &db).await;
 }

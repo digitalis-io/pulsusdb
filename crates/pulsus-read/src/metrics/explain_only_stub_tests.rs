@@ -2192,16 +2192,17 @@ mod split_lookup {
 
     /// S3-5 (a) and (b): the base's exact peaks (6bbab1a5), 20 runs agreeing.
     /// Step 6.1 re-recorded both falls, 20 runs agreeing: (a) 26,449 →
-    /// 25,161; (b) 27,212 → 25,957.
-    const S3_5_HIT_PEAK: i64 = 25_161;
-    const S3_5_MIXED_PEAK: i64 = 25_957;
+    /// 25,161; (b) 27,212 → 25,957. Step 9c (a statement's settings built
+    /// once, not copied to be sent): → 23,151; → 23,947.
+    const S3_5_HIT_PEAK: i64 = 23_151;
+    const S3_5_MIXED_PEAK: i64 = 23_947;
     /// S3-5 (c): the peak with the histogram scope built before the split,
     /// as the base builds it, 20 runs agreeing; built after the split, the
     /// peak is 1,710,209. Step 5.1 re-recorded it, 20 runs agreeing:
     /// 1,714,885 → 1,709,982; step 6.1, 20 runs agreeing: → 1,709,980;
     /// step 6.2a, 20 runs agreeing: → 1,707,830; step 6.3a, 20 runs
-    /// agreeing: → 1,706,911.
-    const S3_5_ROUTED_PEAK: i64 = 1_706_911;
+    /// agreeing: → 1,706,911; step 9c: → 1,704,531.
+    const S3_5_ROUTED_PEAK: i64 = 1_704_531;
 
     /// What one S3-7 run saw: its allocations, its peak, each phase's peak
     /// (first answers, the split, the loop and the reads), and the live
@@ -2399,15 +2400,16 @@ mod split_lookup {
     /// Step 6.2b, 20 runs agreeing (its count the most frequent, 5,369 to
     /// 5,373): count 5,375 → 5,373, phase 3 1,025,543 → 1,024,433, live
     /// 939,967 → 938,857. Step 9b-2 (its series list and raw arms no longer
-    /// grown as texts of their own): count 5,373 → 5,337.
+    /// grown as texts of their own): count 5,373 → 5,337. Step 9c: counts
+    /// 5,337 → 5,171 and 4,779 → 4,722.
     const S3_7_ROUTED: Phased = Phased {
-        count: 5_337,
+        count: 5_171,
         peak: 1_707_830,
         phases: [24_656, 1_707_830, 1_024_433],
         after_loop: 938_857,
     };
     const S3_7_PUSHED: Phased = Phased {
-        count: 4_779,
+        count: 4_722,
         peak: 74_228,
         phases: [34_482, 33_798, 74_228],
         after_loop: 18_201,
@@ -2619,27 +2621,30 @@ mod split_lookup {
     /// 2,335; (c) 469 → 464; (e) 2,184 → 2,154; (f) 2,848 → 2,821. Step
     /// 6.3a, 20 runs agreeing: (b) 2,335 → 2,223 (its fan-outs' settings
     /// are built only for a statement sent; the merged read answers them).
+    /// Step 9c re-recorded the counts: (a) 2,021 → 1,964; (b) 2,223 →
+    /// 2,157; (c) 464 → 400; (d) 527 → 464; (e) 1,709 → 1,646; (f) 2,821 →
+    /// 2,764.
     const S3_10: [Phased; 6] = [
         Phased {
-            count: 2_021,
+            count: 1_964,
             peak: 102_960,
             phases: [1_754, 1_870, 102_960],
             after_loop: 66_278,
         },
         Phased {
-            count: 2_223,
+            count: 2_157,
             peak: 113_979,
             phases: [2_976, 3_092, 113_979],
             after_loop: 68_738,
         },
         Phased {
-            count: 464,
+            count: 400,
             peak: 31_229,
             phases: [1_512, 1_628, 31_229],
             after_loop: 5_852,
         },
         Phased {
-            count: 527,
+            count: 464,
             peak: 30_229,
             phases: [3_304, 3_420, 30_229],
             after_loop: 8_324,
@@ -2649,7 +2654,7 @@ mod split_lookup {
         // statement is not written: 2,154 allocations, peak 116,528, 75,945
         // held after the loop on 2a3333f1.
         Phased {
-            count: 1_709,
+            count: 1_646,
             peak: 91_861,
             phases: [3_546, 3_662, 91_861],
             after_loop: 58_053,
@@ -2657,7 +2662,7 @@ mod split_lookup {
         // (f), added for code review r1's note 1: recorded on 5395d7e3,
         // whose S3-10 values (a) to (e) are the base's, 20 runs agreeing.
         Phased {
-            count: 2_821,
+            count: 2_764,
             peak: 1_761_760,
             phases: [1_754, 1_870, 1_761_760],
             after_loop: 1_725_078,
@@ -4641,19 +4646,19 @@ mod split_lookup {
     const WHOLE_SB: [WholeWant; 2] = [
         want(
             None,
-            47_541,
-            48_529_913,
-            13_831_308,
-            [216_630, 208_746, 13_831_308],
+            47_487,
+            48_527_511,
+            13_828_706,
+            [216_630, 208_746, 13_828_706],
             358_712,
             "series=2000 points=28963 digest=0df9e3d13dfe2b84",
         ),
         want(
             Some("t2"),
-            47_541,
-            48_529_927,
-            13_831_308,
-            [216_630, 208_746, 13_831_308],
+            47_487,
+            48_527_525,
+            13_828_706,
+            [216_630, 208_746, 13_828_706],
             358_716,
             "series=2000 points=28963 digest=0f21e3071f7d40c4",
         ),
@@ -4704,11 +4709,14 @@ mod split_lookup {
     /// −32, in both tenants.
     /// Issue #989 step 9b-6: a staged push's statement holds its set, 8 bytes
     /// smaller: A and AS bytes −32, live after the loop −32, in both tenants.
+    /// Issue #989 step 9c: a statement's settings are built once, not copied
+    /// to be sent: A and AS count −57, bytes −2,500; SF, SFS and SB count
+    /// −54, bytes −2,402; SF's and SB's peak −2,602.
     const WHOLE_A: [WholeWant; 2] = [
         want(
             None,
-            242_885,
-            30_739_938,
+            242_828,
+            30_737_438,
             7_182_122,
             [321_062, 313_178, 7_182_122],
             376_360,
@@ -4716,8 +4724,8 @@ mod split_lookup {
         ),
         want(
             Some("t2"),
-            242_885,
-            30_739_970,
+            242_828,
+            30_737_470,
             7_182_122,
             [321_062, 313_178, 7_182_122],
             376_364,
@@ -4727,8 +4735,8 @@ mod split_lookup {
     const WHOLE_AS: [WholeWant; 2] = [
         want(
             None,
-            118_719,
-            13_969_764,
+            118_662,
+            13_967_264,
             3_557_146,
             [218_162, 210_278, 3_557_146],
             275_450,
@@ -4736,8 +4744,8 @@ mod split_lookup {
         ),
         want(
             Some("t2"),
-            118_719,
-            13_969_796,
+            118_662,
+            13_967_296,
             3_557_146,
             [218_162, 210_278, 3_557_146],
             275_454,
@@ -4747,19 +4755,19 @@ mod split_lookup {
     const WHOLE_SF: [WholeWant; 2] = [
         want(
             None,
-            11_940,
-            214_381_614,
-            61_640_526,
-            [35_240, 34_156, 61_640_526],
+            11_886,
+            214_379_212,
+            61_637_924,
+            [35_240, 34_156, 61_637_924],
             52_706,
             "series=300 points=108300 digest=51ff48849a7e36c0",
         ),
         want(
             Some("t2"),
-            11_940,
-            214_381_628,
-            61_640_526,
-            [35_240, 34_156, 61_640_526],
+            11_886,
+            214_379_226,
+            61_637_924,
+            [35_240, 34_156, 61_637_924],
             52_710,
             "series=300 points=108300 digest=6729fcd5ea42fc60",
         ),
@@ -4767,8 +4775,8 @@ mod split_lookup {
     const WHOLE_SFS: [WholeWant; 2] = [
         want(
             None,
-            49_255,
-            67_474_045,
+            49_201,
+            67_471_643,
             23_585_408,
             [216_630, 208_746, 23_585_408],
             358_712,
@@ -4776,8 +4784,8 @@ mod split_lookup {
         ),
         want(
             Some("t2"),
-            49_255,
-            67_474_059,
+            49_201,
+            67_471_657,
             23_585_408,
             [216_630, 208_746, 23_585_408],
             358_716,

@@ -263,13 +263,6 @@ impl QuerySettings {
         self
     }
 
-    /// Issue #18 part 2c: the set without `key`, whether it was set or
-    /// not.
-    pub fn without(mut self, key: &str) -> Self {
-        self.0.retain(|(k, _)| k != key);
-        self
-    }
-
     /// `connect_timeout_with_failover_ms` and
     /// `connect_timeout_with_failover_secure_ms` at
     /// [`REPLICA_CONNECT_TIMEOUT_MS`].

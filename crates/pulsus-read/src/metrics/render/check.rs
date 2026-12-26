@@ -79,12 +79,8 @@ impl<'a> ContractTables<'a> {
     /// say it is sent with: a read of one carries no stored data, so it
     /// needs no tenant and no window.
     pub(in crate::metrics) fn for_statement(cq: &'a CompiledQuery<'_>, stmt: &Statement) -> Self {
-        let mut external = [None, None];
-        for (i, name, _) in stmt.table_sides() {
-            external[i] = Some(name.as_str());
-        }
         ContractTables {
-            external,
+            external: stmt.external_names(),
             ..ContractTables::of(cq)
         }
     }

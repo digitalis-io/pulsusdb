@@ -66,6 +66,8 @@
 //!   computed once per statement (issue #913).
 //! * [`SeriesWhere::with_labels`] — statement 2, whole. The probe is in
 //!   the activity read of both, so it cannot be dropped from a regex.
+//! * [`SeriesWhere::labelled`] — statement 2 as it is sent alone, with the
+//!   shape that gives its settings (issue #989).
 //! * [`SeriesWhere::label_keys`] — `/labels` over the label index, whole
 //!   (issue #635).
 //! * [`SeriesWhere::label_values`] — `/label/{name}/values` over the label
@@ -142,6 +144,7 @@
 use crate::logql::escape::{ch_regex_anchored_promql_re2, ch_string};
 use pulsus_model::LabelMatcher as Matcher;
 
+use super::super::exec::{BareText, ReadShape};
 use super::super::matcher::{DataWindow, LabelMatcher, MatchOp, matches_empty};
 use super::tenancy::{TenantLit, sql_text, table_read};
 use pulsus_model::Tenant;
@@ -397,6 +400,12 @@ impl SeriesWhere {
             r.org(),
             self.activity_read(t, "      ")
         ))
+    }
+
+    /// [`Self::with_labels`] as a read of its own: every caller that sends it
+    /// has its shape from here.
+    pub(in crate::metrics) fn labelled(&self, tables: SeriesTables<'_>) -> BareText {
+        BareText::new(ReadShape::Series, self.with_labels(tables))
     }
 
     /// Issue #635: the distinct label keys of the series this read selects,

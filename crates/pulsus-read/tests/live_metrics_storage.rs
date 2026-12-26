@@ -1107,14 +1107,15 @@ async fn matchers_answer_from_the_lookup() {
             assert_eq!(
                 triples_of(
                     &client,
-                    &sql::discovery_fetch_by_names(
+                    sql::discovery_fetch_by_names(
                         &no_tenant(),
                         "metric_series",
                         "metric_labels",
                         &two,
                         &matchers,
                         window,
-                    ),
+                    )
+                    .sql(),
                     &what,
                 )
                 .await,
@@ -1138,7 +1139,7 @@ async fn matchers_answer_from_the_lookup() {
         assert_eq!(
             triples_of(
                 &client,
-                &sql::discovery_fetch_multi(
+                sql::discovery_fetch_multi(
                     &no_tenant(),
                     "metric_series",
                     "metric_labels",
@@ -1146,7 +1147,8 @@ async fn matchers_answer_from_the_lookup() {
                     &ids,
                     window
                 )
-                .expect("fits"),
+                .expect("fits")
+                .sql(),
                 wname,
             )
             .await,

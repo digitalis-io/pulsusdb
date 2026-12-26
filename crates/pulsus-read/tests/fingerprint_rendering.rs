@@ -278,7 +278,7 @@ fn site_6_discovery_fetch_multi_renders_the_set_form() {
         },
     )
     .expect("fits");
-    assert_every_boundary_value_is_in_the_set_form("discovery_fetch_multi", &sql);
+    assert_every_boundary_value_is_in_the_set_form("discovery_fetch_multi", sql.sql());
     let _ = DiscoveryFilter::default();
 }
 
