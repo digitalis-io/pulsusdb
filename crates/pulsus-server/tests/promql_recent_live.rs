@@ -15,8 +15,13 @@
 //! Gated by `PULSUS_TEST_CLICKHOUSE=1`:
 //!
 //! ```text
-//! PULSUS_TEST_CLICKHOUSE=1 cargo test -p pulsus-server --test promql_recent_live
+//! PULSUS_TEST_CLICKHOUSE=1 cargo test -p pulsus-server --test promql_recent_live \
+//!     -- --test-threads 16
 //! ```
+//!
+//! Nearly all of the run is the cases waiting for their stores to age. Each
+//! has its own database, servers and ports, so with a thread for each they
+//! wait together: about 6 minutes, the longest case, against 29 in turn.
 
 #[path = "support/explain_only.rs"]
 mod explain_only;
@@ -509,7 +514,9 @@ fn rig(
     z_env: &[(&str, &str)],
     wait_ms: i64,
 ) -> Rig {
-    let own = self_only(a_port + 10_000);
+    // Below 32768, where the ports the kernel lends to outgoing connections
+    // start.
+    let own = self_only(a_port - 10_000);
     let mut env: Vec<(&str, &str)> = own.iter().map(|(k, v)| (*k, v.as_str())).collect();
     env.extend_from_slice(a_env);
     let a = Server::spawn(a_port, &db, &env);
