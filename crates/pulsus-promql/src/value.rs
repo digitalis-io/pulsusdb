@@ -38,18 +38,22 @@ pub struct Sample {
 
 impl Sample {
     /// A float sample (`h: None`).
-    pub fn float(t_ms: i64, v: f64) -> Self {
-        Self { t_ms, v, h: None }
+    pub fn float(t_ms: i64, value: f64) -> Self {
+        Self {
+            t_ms,
+            v: value,
+            h: None,
+        }
     }
 
     /// A native-histogram sample. `v` is unused for a histogram value and
     /// set to `0.0` so the hand-written `PartialEq` float arm (`v == v`)
     /// holds and `h` disambiguates.
-    pub fn hist(t_ms: i64, h: FloatHistogram) -> Self {
+    pub fn hist(t_ms: i64, histogram: FloatHistogram) -> Self {
         Self {
             t_ms,
             v: 0.0,
-            h: Some(Box::new(h)),
+            h: Some(Box::new(histogram)),
         }
     }
 
@@ -60,7 +64,7 @@ impl Sample {
     /// this exact bit pattern is (`value.IsStaleNaN`).
     pub fn is_stale(&self) -> bool {
         match &self.h {
-            Some(h) => h.sum.to_bits() == STALE_NAN_BITS,
+            Some(histogram) => histogram.sum.to_bits() == STALE_NAN_BITS,
             None => self.v.to_bits() == STALE_NAN_BITS,
         }
     }
@@ -72,8 +76,8 @@ impl Sample {
 /// histogram channel compares by [`FloatHistogram::bits_eq`]. A float
 /// sample (`h: None`) and a histogram sample (`h: Some`) are never equal.
 impl PartialEq for Sample {
-    fn eq(&self, o: &Self) -> bool {
-        self.t_ms == o.t_ms && self.v == o.v && hist_opt_eq(&self.h, &o.h)
+    fn eq(&self, other: &Self) -> bool {
+        self.t_ms == other.t_ms && self.v == other.v && hist_opt_eq(&self.h, &other.h)
     }
 }
 
@@ -90,23 +94,27 @@ pub struct Point {
 
 impl Point {
     /// A float point (`h: None`).
-    pub fn float(t_ms: i64, v: f64) -> Self {
-        Self { t_ms, v, h: None }
+    pub fn float(t_ms: i64, value: f64) -> Self {
+        Self {
+            t_ms,
+            v: value,
+            h: None,
+        }
     }
 
     /// A native-histogram point (`v` set to `0.0`, see [`Sample::hist`]).
-    pub fn hist(t_ms: i64, h: FloatHistogram) -> Self {
+    pub fn hist(t_ms: i64, histogram: FloatHistogram) -> Self {
         Self {
             t_ms,
             v: 0.0,
-            h: Some(Box::new(h)),
+            h: Some(Box::new(histogram)),
         }
     }
 }
 
 impl PartialEq for Point {
-    fn eq(&self, o: &Self) -> bool {
-        self.t_ms == o.t_ms && self.v == o.v && hist_opt_eq(&self.h, &o.h)
+    fn eq(&self, other: &Self) -> bool {
+        self.t_ms == other.t_ms && self.v == other.v && hist_opt_eq(&self.h, &other.h)
     }
 }
 
@@ -118,16 +126,16 @@ impl PartialEq for Point {
 /// equal to a bare float tuple — the tuple carries no histogram — so this
 /// can never mask a histogram-valued point as a float.
 impl PartialEq<(i64, f64)> for Point {
-    fn eq(&self, o: &(i64, f64)) -> bool {
-        self.h.is_none() && self.t_ms == o.0 && self.v == o.1
+    fn eq(&self, other: &(i64, f64)) -> bool {
+        self.h.is_none() && self.t_ms == other.0 && self.v == other.1
     }
 }
 
 /// Shared histogram-channel equality for the hand-written `PartialEq`s
 /// ([`Sample`], [`Point`], [`InstantSample`], [`RangeSeries`]): both absent
 /// is equal, both present compares by bits, presence-mismatch is unequal.
-fn hist_opt_eq(a: &Option<Box<FloatHistogram>>, b: &Option<Box<FloatHistogram>>) -> bool {
-    match (a, b) {
+fn hist_opt_eq(left: &Option<Box<FloatHistogram>>, right: &Option<Box<FloatHistogram>>) -> bool {
+    match (left, right) {
         (None, None) => true,
         (Some(x), Some(y)) => x.bits_eq(y),
         _ => false,
@@ -152,15 +160,15 @@ impl Labels {
     /// Builds a [`Labels`] from `pairs`, sorting by key and dropping any
     /// `__name__` entry (Prometheus's output-label rule).
     pub fn new(pairs: impl IntoIterator<Item = (String, String)>) -> Self {
-        let mut v: Vec<(String, String)> =
+        let mut pairs: Vec<(String, String)> =
             pairs.into_iter().filter(|(k, _)| k != "__name__").collect();
-        v.sort();
-        Labels(Arc::new(v))
+        pairs.sort();
+        Labels(Arc::new(pairs))
     }
 
     /// Wraps pairs already sorted and without `__name__`.
-    pub fn from_vec(v: Vec<(String, String)>) -> Self {
-        Labels(Arc::new(v))
+    pub fn from_vec(pairs: Vec<(String, String)>) -> Self {
+        Labels(Arc::new(pairs))
     }
 
     /// The pairs to write to, copied first when another clone shares them.
@@ -231,14 +239,14 @@ impl Labels {
             key != "__name__",
             "__name__ is carried outside Labels — write metric_name instead"
         );
-        let v = self.make_mut();
-        match v.iter().position(|(k, _)| *k == key) {
-            Some(i) => v[i].1 = val,
+        let pairs = self.make_mut();
+        match pairs.iter().position(|(k, _)| *k == key) {
+            Some(i) => pairs[i].1 = val,
             None => {
                 // Keys are unique, so key-sorted insertion preserves the
                 // full `(key, value)` sort invariant.
-                let pos = v.partition_point(|(k, _)| *k < key);
-                v.insert(pos, (key, val));
+                let pos = pairs.partition_point(|(k, _)| *k < key);
+                pairs.insert(pos, (key, val));
             }
         }
     }
@@ -413,7 +421,7 @@ impl Default for NodeAnswer {
 pub struct Span {
     pub start: u32,
     pub end: u32,
-    pub v: f64,
+    pub value: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -444,12 +452,12 @@ impl SpanSeries {
 
     /// The open series' value at grid index `i`, in ascending `i`. Extends
     /// the last span when `i` follows it with the same bits.
-    pub fn point(&mut self, i: u32, v: f64) {
+    pub fn point(&mut self, i: u32, value: f64) {
         let first = self.open.as_ref().map_or(0, |o| o.3) as usize;
         if self.spans.len() > first
             && let Some(last) = self.spans.last_mut()
             && last.end + 1 == i
-            && last.v.to_bits() == v.to_bits()
+            && last.value.to_bits() == value.to_bits()
         {
             last.end = i;
             return;
@@ -457,7 +465,7 @@ impl SpanSeries {
         self.spans.push(Span {
             start: i,
             end: i,
-            v,
+            value,
         });
     }
 
@@ -500,20 +508,23 @@ impl SpanSeries {
         cursor.last = Some(i);
         let mut out = Vec::new();
         for (key, next) in self.series.iter().zip(cursor.next.iter_mut()) {
-            let mut k = *next as usize;
-            while k < key.end as usize && self.spans[k].end < i {
-                k += 1;
+            let mut span_index = *next as usize;
+            while span_index < key.end as usize && self.spans[span_index].end < i {
+                span_index += 1;
             }
-            *next = k as u32;
-            if let Some(s) = self.spans.get(k).filter(|_| k < key.end as usize)
-                && s.start <= i
+            *next = span_index as u32;
+            if let Some(span) = self
+                .spans
+                .get(span_index)
+                .filter(|_| span_index < key.end as usize)
+                && span.start <= i
             {
                 out.push(InstantSample {
                     labels: key.labels.clone(),
                     metric_name: key.metric_name.clone(),
                     drop_name: key.drop_name,
                     t_ms,
-                    v: s.v,
+                    v: span.value,
                     h: None,
                 });
             }
@@ -564,9 +575,9 @@ const _: () = assert!(size_of::<NodeAnswer>() == size_of::<Vec<Vec<InstantSample
 impl PushedNode {
     /// Every step's vector (a5 scratch: the tests' reader).
     pub fn vectors(&self) -> Vec<Vec<InstantSample>> {
-        let mut c = NodeCursors::default();
+        let mut cursors = NodeCursors::default();
         (0..)
-            .map(|i| self.vector_at(self.start_ms + i * self.step_ms, &mut c))
+            .map(|i| self.vector_at(self.start_ms + i * self.step_ms, &mut cursors))
             .take_while(Option::is_some)
             .flatten()
             .collect()
@@ -582,10 +593,10 @@ impl PushedNode {
         let i = usize::try_from(offset / self.step_ms).ok()?;
         match &self.answer {
             NodeAnswer::Steps(steps) => steps.get(i).map(|v| v.to_vec()),
-            NodeAnswer::Spans(s) => {
+            NodeAnswer::Spans(spans) => {
                 let i = u32::try_from(i).ok()?;
                 let cursor = cursors.0.entry(self as *const _).or_default();
-                (i < s.points).then(|| s.at(i, t_ms, cursor))
+                (i < spans.points).then(|| spans.at(i, t_ms, cursor))
             }
         }
     }
@@ -649,13 +660,13 @@ pub struct InstantSample {
 /// (`v` via native `f64::eq`); the histogram channel compares by
 /// [`FloatHistogram::bits_eq`]. See [`Sample`]'s `PartialEq`.
 impl PartialEq for InstantSample {
-    fn eq(&self, o: &Self) -> bool {
-        self.labels == o.labels
-            && self.metric_name == o.metric_name
-            && self.drop_name == o.drop_name
-            && self.t_ms == o.t_ms
-            && self.v == o.v
-            && hist_opt_eq(&self.h, &o.h)
+    fn eq(&self, other: &Self) -> bool {
+        self.labels == other.labels
+            && self.metric_name == other.metric_name
+            && self.drop_name == other.drop_name
+            && self.t_ms == other.t_ms
+            && self.v == other.v
+            && hist_opt_eq(&self.h, &other.h)
     }
 }
 
@@ -684,11 +695,11 @@ pub struct RangeSeries {
 /// hand-written `PartialEq` (bit-exact float arm + `bits_eq` histogram
 /// arm), preserving the pre-M7 derived verdict for float-only series.
 impl PartialEq for RangeSeries {
-    fn eq(&self, o: &Self) -> bool {
-        self.labels == o.labels
-            && self.metric_name == o.metric_name
-            && self.drop_name == o.drop_name
-            && self.points == o.points
+    fn eq(&self, other: &Self) -> bool {
+        self.labels == other.labels
+            && self.metric_name == other.metric_name
+            && self.drop_name == other.drop_name
+            && self.points == other.points
     }
 }
 
@@ -772,11 +783,11 @@ mod tests {
 
     #[test]
     fn stale_nan_sum_histogram_samples_are_eq_by_bits() {
-        let mut a = single_histogram();
-        a.sum = f64::from_bits(STALE_NAN_BITS);
-        let mut b = single_histogram();
-        b.sum = f64::from_bits(STALE_NAN_BITS);
-        assert_eq!(Sample::hist(1000, a), Sample::hist(1000, b));
+        let mut first = single_histogram();
+        first.sum = f64::from_bits(STALE_NAN_BITS);
+        let mut second = single_histogram();
+        second.sum = f64::from_bits(STALE_NAN_BITS);
+        assert_eq!(Sample::hist(1000, first), Sample::hist(1000, second));
     }
 
     #[test]
@@ -806,7 +817,7 @@ mod tests {
 
     #[test]
     fn instant_and_range_equality_thread_the_histogram_channel() {
-        let a = InstantSample {
+        let original = InstantSample {
             labels: Labels::default(),
             metric_name: None,
             drop_name: false,
@@ -814,11 +825,11 @@ mod tests {
             v: 0.0,
             h: Some(Box::new(single_histogram())),
         };
-        let b = a.clone();
-        assert_eq!(a, b);
-        let mut c = a.clone();
-        c.h = None;
-        assert_ne!(a, c); // presence mismatch
+        let copy = original.clone();
+        assert_eq!(original, copy);
+        let mut without_histogram = original.clone();
+        without_histogram.h = None;
+        assert_ne!(original, without_histogram); // presence mismatch
         let r1 = RangeSeries {
             labels: Labels::default(),
             metric_name: None,
@@ -898,13 +909,13 @@ mod tests {
 mod t_p4a_11 {
     use super::*;
 
-    fn sample(i: usize, t_ms: i64, v: f64) -> InstantSample {
+    fn sample(i: usize, t_ms: i64, value: f64) -> InstantSample {
         InstantSample {
             labels: Labels::new([("s".to_string(), i.to_string())]),
             metric_name: None,
             drop_name: false,
             t_ms,
-            v,
+            v: value,
             h: None,
         }
     }
@@ -915,13 +926,13 @@ mod t_p4a_11 {
         let v0 = [1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 3.0, 3.0];
         (0..10usize)
             .map(|i| {
-                let t = 100 + 10 * i as i64;
-                let mut out = vec![sample(0, t, v0[i])];
+                let t_ms = 100 + 10 * i as i64;
+                let mut out = vec![sample(0, t_ms, v0[i])];
                 if i <= 2 || i >= 6 {
-                    out.push(sample(1, t, 5.0));
+                    out.push(sample(1, t_ms, 5.0));
                 }
                 if i >= 4 {
-                    out.push(sample(2, t, if i % 2 == 0 { f64::NAN } else { -0.0 }));
+                    out.push(sample(2, t_ms, if i % 2 == 0 { f64::NAN } else { -0.0 }));
                 }
                 out
             })
@@ -929,19 +940,23 @@ mod t_p4a_11 {
     }
 
     fn spans_of(steps: &[Vec<InstantSample>]) -> SpanSeries {
-        let mut s = SpanSeries::default();
-        for k in 0..3 {
-            s.series(Labels::new([("s".to_string(), k.to_string())]), None, false);
+        let mut spans = SpanSeries::default();
+        for series in 0..3 {
+            spans.series(
+                Labels::new([("s".to_string(), series.to_string())]),
+                None,
+                false,
+            );
             for (i, step) in steps.iter().enumerate() {
-                if let Some(x) = step
+                if let Some(sample) = step
                     .iter()
-                    .find(|x| x.labels.get("s") == Some(&k.to_string()))
+                    .find(|x| x.labels.get("s") == Some(&series.to_string()))
                 {
-                    s.point(i as u32, x.v);
+                    spans.point(i as u32, sample.v);
                 }
             }
         }
-        s.finish(10)
+        spans.finish(10)
     }
 
     fn node(answer: NodeAnswer) -> PushedNode {
@@ -953,14 +968,15 @@ mod t_p4a_11 {
         }
     }
 
-    fn bits(v: Option<Vec<InstantSample>>) -> Option<Vec<(String, i64, u64)>> {
-        v.map(|v| {
-            v.into_iter()
-                .map(|x| {
+    fn bits(vector: Option<Vec<InstantSample>>) -> Option<Vec<(String, i64, u64)>> {
+        vector.map(|samples| {
+            samples
+                .into_iter()
+                .map(|sample| {
                     (
-                        x.labels.get("s").unwrap_or("").to_string(),
-                        x.t_ms,
-                        x.v.to_bits(),
+                        sample.labels.get("s").unwrap_or("").to_string(),
+                        sample.t_ms,
+                        sample.v.to_bits(),
                     )
                 })
                 .collect()
@@ -979,20 +995,20 @@ mod t_p4a_11 {
             3 + 2 + 6,
             "series 2's NaN and -0 never merge"
         );
-        let a = node(NodeAnswer::Steps(st));
-        let b = node(NodeAnswer::Spans(Box::new(spans)));
+        let by_steps = node(NodeAnswer::Steps(st));
+        let by_spans = node(NodeAnswer::Spans(Box::new(spans)));
         let (mut ca, mut cb) = (NodeCursors::default(), NodeCursors::default());
         let order: Vec<usize> = (0..10).chain((0..10).rev()).chain([0, 5, 2, 9]).collect();
         for i in order {
-            let t = 100 + 10 * i as i64;
+            let t_ms = 100 + 10 * i as i64;
             assert_eq!(
-                bits(b.vector_at(t, &mut cb)),
-                bits(a.vector_at(t, &mut ca)),
+                bits(by_spans.vector_at(t_ms, &mut cb)),
+                bits(by_steps.vector_at(t_ms, &mut ca)),
                 "index {i}"
             );
         }
-        for t in [95, 105, 200, 1_000] {
-            assert!(b.vector_at(t, &mut cb).is_none(), "t {t}");
+        for t_ms in [95, 105, 200, 1_000] {
+            assert!(by_spans.vector_at(t_ms, &mut cb).is_none(), "t {t_ms}");
         }
         assert_eq!((ca.len(), cb.len()), (0, 1));
     }
