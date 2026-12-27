@@ -3845,7 +3845,7 @@ async fn a_level_rate_aggregate_answers_as_in_process() {
         range(end - HOUR, end - HOUR, 0),
     ];
     let mut failures = Vec::new();
-    for agg in ["sum", "avg", "count", "min", "max"] {
+    for agg in ["sum", "avg", "count", "min", "max", "group"] {
         for function in ["rate", "increase"] {
             for grouping in ["by (instance) ", "without (device) ", ""] {
                 for range_text in ["2m15s", "5m"] {
@@ -3939,7 +3939,7 @@ async fn a_vector_match_under_an_aggregate_answers_as_in_process() {
     for comparison in ["==", "!=", ">", "<", ">=", "<="] {
         ops.push(format!("{comparison} bool"));
     }
-    for agg in ["sum", "avg", "count", "min", "max"] {
+    for agg in ["sum", "avg", "count", "min", "max", "group"] {
         for grouping in ["by (instance) ", "without (device) "] {
             for op in &ops {
                 let query =
@@ -4189,7 +4189,7 @@ async fn a_coarse_level_aggregate_answers_as_in_process() {
             ));
         }
     };
-    for agg in ["sum", "avg", "count", "min", "max"] {
+    for agg in ["sum", "avg", "count", "min", "max", "group"] {
         for function in ["rate", "increase"] {
             for grouping in ["by (instance) ", "without (device) ", ""] {
                 for (range_text, params, is24) in &cases {
@@ -5673,7 +5673,7 @@ async fn a_matched_binary_under_an_aggregate_answers_as_in_process() {
     let six_hours = range(end - 6 * HOUR, end, MIN);
     let fifteen_hours = range(end - 15 * HOUR, end, 2 * MIN);
     let instant = range(end - HOUR, end - HOUR, 0);
-    let five = ["sum", "avg", "count", "min", "max"];
+    let every = ["sum", "avg", "count", "min", "max", "group"];
     let mut cases: Vec<(String, MetricQueryParams)> = Vec::new();
     let mut add =
         |aggs: &[&str], groupings: &[&str], binary: &str, windows: &[&MetricQueryParams]| {
@@ -5689,7 +5689,7 @@ async fn a_matched_binary_under_an_aggregate_answers_as_in_process() {
     // b1, b1c
     for op in ["+", "/", ">", "> bool"] {
         let inner = format!("rate(p_rx_total[5m]) {op} on (instance, device) rate(p_tx_total[5m])");
-        add(&five, &three, &inner, &[&fifteen_hours, &instant]);
+        add(&every, &three, &inner, &[&fifteen_hours, &instant]);
     }
     for op in [
         "==", "!=", "<", ">=", "<=", "== bool", "!= bool", "> bool", "< bool", ">= bool", "<= bool",
@@ -5716,7 +5716,7 @@ async fn a_matched_binary_under_an_aggregate_answers_as_in_process() {
             "rate(q_many_total[5m]) {op} on (instance) group_left (role) rate(q_one_total[5m])"
         );
         add(
-            &five,
+            &every,
             &["by (instance) ", "without (device) ", "by (role) ", ""],
             &inner,
             &[&six_hours, &instant],
@@ -5731,7 +5731,7 @@ async fn a_matched_binary_under_an_aggregate_answers_as_in_process() {
     for op in ["/", ">"] {
         let inner =
             format!("rate(q_one_total[5m]) {op} on (instance) group_right rate(q_many_total[5m])");
-        add(&five, &three, &inner, &[&six_hours, &instant]);
+        add(&every, &three, &inner, &[&six_hours, &instant]);
     }
     // b7, b8, b10
     for inner in [
@@ -6490,7 +6490,8 @@ static DB_E3: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_
 /// `T - 8 h - 2 min`, the first level built to `W = T - 4 min`; instant
 /// `max_over_time(g[8h])` at `T`. The spike is inside the window ending at
 /// `W` and outside the one ending at `T`: the answer is the routing-off
-/// value at `W`, 100, with the request's time; one statement.
+/// value at `W`, 100, with the request's time; one statement. Beside a
+/// pushed aggregate, whose answer is at `T`, the query is answered at `T`.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_instant_query_reads_the_level_as_of_its_built_bucket() {
     skip_unless_live!();
@@ -6535,8 +6536,49 @@ async fn an_instant_query_reads_the_level_as_of_its_built_bucket() {
         .await
         .points();
     let at_t = ask(&off, &tenant, query, &instant(at)).await.points();
-    built.finish().await;
     let mut failures = Vec::new();
+    // Beside an aggregate the database answers at `T`, the other selector is
+    // read as of `T` too: the spike is outside.
+    let pushed = built.pushed_engine(None).await;
+    for (query, value) in [
+        ("sum(rate(g[8h])) + scalar(max_over_time(g[8h]))", 1.0),
+        ("max(increase(g[8h])) + scalar(max_over_time(g[8h]))", 1.0),
+        ("count(rate(g[8h])) / avg(avg_over_time(g[8h]))", 1.0),
+        ("group(rate(g[8h])) + scalar(max_over_time(g[8h]))", 2.0),
+        ("count(rate(g[3h])) / avg(avg_over_time(g[3h]))", 1.0),
+        (
+            "count(rate(g[8h]) == rate(g[8h])) + scalar(max_over_time(g[8h]))",
+            2.0,
+        ),
+    ] {
+        let got = pushed
+            .query(&tenant, &parse(query).expect("parse"), &instant(at))
+            .await;
+        let answered = matches!(&got, Ok((QueryResult::Vector(samples), notes))
+            if notes.is_empty() && samples.len() == 1 && samples[0].value == value);
+        if !answered {
+            failures.push(format!("{query}: {got:?}, want {value}"));
+        }
+    }
+    // A range request whose one step is after the built bucket: the database
+    // answers it from what is built. Read in, it has no point.
+    let one_step = MetricQueryParams {
+        start_ms: at,
+        end_ms: at + 9 * HOUR,
+        step_ms: 12 * HOUR,
+        peer_view: None,
+    };
+    for query in ["group(rate(g[8h]))", "count(rate(g[8h]))"] {
+        let got = pushed
+            .query(&tenant, &parse(query).expect("parse"), &one_step)
+            .await;
+        let answered = matches!(&got, Ok((QueryResult::Matrix(series), notes))
+            if notes.is_empty() && series.len() == 1 && series[0].points == [(at, 1.0)]);
+        if !answered {
+            failures.push(format!("one step, {query}: {got:?}, want 1 at {at}"));
+        }
+    }
+    built.finish().await;
     if !matches!(on_answer.result, QueryResult::Vector(_)) {
         failures.push(format!(
             "not an instant vector, answered at the request's time: {:?}",

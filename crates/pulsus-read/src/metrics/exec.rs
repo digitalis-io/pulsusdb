@@ -1350,12 +1350,14 @@ impl MetricsEngine {
         };
         // Issue #836: no step after the newest bucket every shard has built
         // is answered; an instant query read at a level is evaluated as of
-        // that bucket, keeping the request's time.
+        // that bucket, keeping the request's time. A pushed node's answer is
+        // at the request's time, so a query with one is evaluated there.
         let built = built.filter(|_| !raw);
         if let (Some(built_ms), Some(res)) = (built, route_res)
             && kind == Kind::Instant
             && reads == ReadMix::AllRouted
             && built_ms < grid.end_ms
+            && !data.has_pushed()
         {
             let at = built_ms.div_euclid(res.max(1)) * res.max(1);
             plan.params.start_ms = at;
