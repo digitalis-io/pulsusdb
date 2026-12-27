@@ -101,6 +101,11 @@
 //! moved is a marker's offset or length. 43,049 bytes became 42,635, and
 //! the digest moved from `38731f06…` to `52be4aca…`.
 //!
+//! Issue #989 step P5a writes the grouped reads' array in parentheses,
+//! `fingerprint IN (fps)`: the two reads of each of the four grouped
+//! statements moved, and the markers after them. 42,635 bytes became 42,651,
+//! and the digest moved from `52be4aca…` to `c1971232…`.
+//!
 //! # Every boundary in this golden is writer-emitted
 //!
 //! The writer emits `-- statement[i]` before each statement, and the live
@@ -169,7 +174,7 @@ const PINNED: &str = include_str!("golden/promql_statements.sha256");
 /// whose statement 1 holds its lookup in one scalar set.
 const ENTRIES: usize = 30;
 const LINES: usize = 801;
-const BYTES: usize = 42_635;
+const BYTES: usize = 42_651;
 /// The statements the writer's markers declare. Sixty before issue #549;
 /// four entries now send ONE statement where they sent two, and issue #579
 /// made it five.

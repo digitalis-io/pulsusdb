@@ -2,19 +2,19 @@
 plain ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
 charge 1
   requests (1, 0)
-  sent 2727 6edaa49e179d4014 "WITH 1764984960000 AS grid_s"
+  sent 2731 b1c9040d32193428 "WITH 1764984960000 AS grid_s"
 explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [b4948c1c562137af] None
+  stage grouped_fetch [58494d7c0cc14fb4] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   requests (1, 0)
   sent as plain: true
 budget 1: Ok(()); Ok(())
 budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
 explain-only
-  listed 2727 6edaa49e179d4014 "WITH 1764984960000 AS grid_s"
+  listed 2731 b1c9040d32193428 "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [b4948c1c562137af] None
+  stage grouped_fetch [58494d7c0cc14fb4] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   requests (0, 0)
 
@@ -22,19 +22,19 @@ explain-only
 plain ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
 charge 1
   requests (1, 0)
-  sent 2731 58aec00a8c95cda7 "WITH 1764984960000 AS grid_s"
+  sent 2735 c12466ac98bb42d4 "WITH 1764984960000 AS grid_s"
 explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [879c380f4edf8b65] None
+  stage grouped_fetch [bc984b116a95ae29] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   requests (1, 0)
   sent as plain: true
 budget 1: Ok(()); Ok(())
 budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
 explain-only
-  listed 2731 58aec00a8c95cda7 "WITH 1764984960000 AS grid_s"
+  listed 2735 c12466ac98bb42d4 "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [879c380f4edf8b65] None
+  stage grouped_fetch [bc984b116a95ae29] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   requests (0, 0)
 
@@ -116,19 +116,19 @@ explain-only
 plain ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
 charge 1
   requests (1, 0)
-  sent 2755 09457416d3d17a6d "WITH 1764984960000 AS grid_s"
+  sent 2759 8f8a39de27abe43f "WITH 1764984960000 AS grid_s"
 explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label cache: 4 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-  stage grouped_fetch [09f6cbd88d9b3c81] None
+  stage grouped_fetch [87b8301a687a23f1] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   requests (1, 0)
   sent as plain: true
 budget 1: Ok(()); Ok(())
 budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
 explain-only
-  listed 2755 09457416d3d17a6d "WITH 1764984960000 AS grid_s"
+  listed 2759 8f8a39de27abe43f "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 4 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-  stage grouped_fetch [09f6cbd88d9b3c81] None
+  stage grouped_fetch [87b8301a687a23f1] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   requests (0, 0)
 
@@ -136,19 +136,19 @@ explain-only
 plain ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
 charge 1
   requests (1, 0)
-  sent 2759 08f433295b3f4d10 "WITH 1764984960000 AS grid_s"
+  sent 2763 fc7e7f84db14bf0c "WITH 1764984960000 AS grid_s"
 explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label cache: 4 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-  stage grouped_fetch [19f81360a3b4bcad] None
+  stage grouped_fetch [d83bb886bd38ccba] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   requests (1, 0)
   sent as plain: true
 budget 1: Ok(()); Ok(())
 budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
 explain-only
-  listed 2759 08f433295b3f4d10 "WITH 1764984960000 AS grid_s"
+  listed 2763 fc7e7f84db14bf0c "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 4 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-  stage grouped_fetch [19f81360a3b4bcad] None
+  stage grouped_fetch [d83bb886bd38ccba] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   requests (0, 0)
 
@@ -208,10 +208,10 @@ explain-only
 plain ["[(\"job\", \"x\")] [(19af1632d00, 4022000000000000), (19af16e2980, 4022000000000000), (19af1792600, 4022000000000000), (19af1842280, 4022000000000000)]"] Annotations { index: {}, items: [] }
 charge 1
   requests (1, 0)
-  sent 5129 ff7db3f824fa82a9 "WITH 1764984960000 AS grid_s"
+  sent 5133 1d75368143c3d157 "WITH 1764984960000 AS grid_s"
 explained ["[(\"job\", \"x\")] [(19af1632d00, 4022000000000000), (19af16e2980, 4022000000000000), (19af1792600, 4022000000000000), (19af1842280, 4022000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [06f1656e689611f3] None
+  stage grouped_fetch [78feeca7adbf5d37] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   undetermined node 0: a second statement follows if this statement's rows show one series a group
   requests (1, 0)
@@ -219,9 +219,9 @@ explained ["[(\"job\", \"x\")] [(19af1632d00, 4022000000000000), (19af16e2980, 4
 budget 1: Ok(()); Ok(())
 budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
 explain-only
-  listed 5129 ff7db3f824fa82a9 "WITH 1764984960000 AS grid_s"
+  listed 5133 1d75368143c3d157 "WITH 1764984960000 AS grid_s"
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [06f1656e689611f3] None
+  stage grouped_fetch [78feeca7adbf5d37] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   undetermined node 0: a second statement follows if this statement's rows show one series a group
   requests (0, 0)
@@ -230,10 +230,10 @@ explain-only
 plain ["[(\"job\", \"x\")] [(19af1632d00, 4022000000000000), (19af16e2980, 4022000000000000), (19af1792600, 4022000000000000), (19af1842280, 4022000000000000)]"] Annotations { index: {}, items: [] }
 charge 1
   requests (1, 0)
-  sent 5139 f47e7b505f53f711 "WITH 1764984960000 AS grid_s"
+  sent 5143 cc03250459c8efd0 "WITH 1764984960000 AS grid_s"
 explained ["[(\"job\", \"x\")] [(19af1632d00, 4022000000000000), (19af16e2980, 4022000000000000), (19af1792600, 4022000000000000), (19af1842280, 4022000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [ded3e53fac07e158] None
+  stage grouped_fetch [32a6c0b858684b26] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   undetermined node 0: a second statement follows if this statement's rows show one series a group
   requests (1, 0)
@@ -241,9 +241,9 @@ explained ["[(\"job\", \"x\")] [(19af1632d00, 4022000000000000), (19af16e2980, 4
 budget 1: Ok(()); Ok(())
 budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
 explain-only
-  listed 5139 f47e7b505f53f711 "WITH 1764984960000 AS grid_s"
+  listed 5143 cc03250459c8efd0 "WITH 1764984960000 AS grid_s"
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [ded3e53fac07e158] None
+  stage grouped_fetch [32a6c0b858684b26] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   undetermined node 0: a second statement follows if this statement's rows show one series a group
   requests (0, 0)
@@ -252,10 +252,10 @@ explain-only
 plain ["[(\"job\", \"x\")] [(19af1632d00, 4022000000000000), (19af16e2980, 4022000000000000), (19af1792600, 4022000000000000), (19af1842280, 4022000000000000)]"] Annotations { index: {}, items: [] }
 charge 1
   requests (1, 0)
-  sent 5129 ff7db3f824fa82a9 "WITH 1764984960000 AS grid_s"
+  sent 5133 1d75368143c3d157 "WITH 1764984960000 AS grid_s"
 explained ["[(\"job\", \"x\")] [(19af1632d00, 4022000000000000), (19af16e2980, 4022000000000000), (19af1792600, 4022000000000000), (19af1842280, 4022000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [06f1656e689611f3] None
+  stage grouped_fetch [78feeca7adbf5d37] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   undetermined node 0: a second statement follows if this statement's rows show one series a group
   requests (1, 0)
@@ -263,9 +263,9 @@ explained ["[(\"job\", \"x\")] [(19af1632d00, 4022000000000000), (19af16e2980, 4
 budget 1: Ok(()); Ok(())
 budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
 explain-only
-  listed 5129 ff7db3f824fa82a9 "WITH 1764984960000 AS grid_s"
+  listed 5133 1d75368143c3d157 "WITH 1764984960000 AS grid_s"
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [06f1656e689611f3] None
+  stage grouped_fetch [78feeca7adbf5d37] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   undetermined node 0: a second statement follows if this statement's rows show one series a group
   requests (0, 0)
@@ -274,10 +274,10 @@ explain-only
 plain ["[(\"job\", \"x\")] [(19af1632d00, 4022000000000000), (19af16e2980, 4022000000000000), (19af1792600, 4022000000000000), (19af1842280, 4022000000000000)]"] Annotations { index: {}, items: [] }
 charge 1
   requests (1, 0)
-  sent 5139 f47e7b505f53f711 "WITH 1764984960000 AS grid_s"
+  sent 5143 cc03250459c8efd0 "WITH 1764984960000 AS grid_s"
 explained ["[(\"job\", \"x\")] [(19af1632d00, 4022000000000000), (19af16e2980, 4022000000000000), (19af1792600, 4022000000000000), (19af1842280, 4022000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [ded3e53fac07e158] None
+  stage grouped_fetch [32a6c0b858684b26] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   undetermined node 0: a second statement follows if this statement's rows show one series a group
   requests (1, 0)
@@ -285,9 +285,9 @@ explained ["[(\"job\", \"x\")] [(19af1632d00, 4022000000000000), (19af16e2980, 4
 budget 1: Ok(()); Ok(())
 budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
 explain-only
-  listed 5139 f47e7b505f53f711 "WITH 1764984960000 AS grid_s"
+  listed 5143 cc03250459c8efd0 "WITH 1764984960000 AS grid_s"
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [ded3e53fac07e158] None
+  stage grouped_fetch [32a6c0b858684b26] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   undetermined node 0: a second statement follows if this statement's rows show one series a group
   requests (0, 0)
@@ -296,12 +296,12 @@ explain-only
 plain ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
 charge 1
   requests (2, 0)
-  sent 5129 ff7db3f824fa82a9 "WITH 1764984960000 AS grid_s"
-  sent 2525 7cda87eac5e2f797 "WITH 1764984960000 AS grid_s"
+  sent 5133 1d75368143c3d157 "WITH 1764984960000 AS grid_s"
+  sent 2529 7773c4712cdbc02b "WITH 1764984960000 AS grid_s"
 explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [06f1656e689611f3] None
-  stage grouped_fetch [c2811c3ad4641721] Some("sent: every group has one member")
+  stage grouped_fetch [78feeca7adbf5d37] None
+  stage grouped_fetch [1ee03b0e0a2b242a] Some("sent: every group has one member")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   undetermined node 0: a second statement follows if this statement's rows show one series a group
   requests (2, 0)
@@ -309,9 +309,9 @@ explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4
 budget 1: Ok(()); Ok(())
 budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
 explain-only
-  listed 5129 ff7db3f824fa82a9 "WITH 1764984960000 AS grid_s"
+  listed 5133 1d75368143c3d157 "WITH 1764984960000 AS grid_s"
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [06f1656e689611f3] None
+  stage grouped_fetch [78feeca7adbf5d37] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   undetermined node 0: a second statement follows if this statement's rows show one series a group
   requests (0, 0)
@@ -320,12 +320,12 @@ explain-only
 plain ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
 charge 1
   requests (2, 0)
-  sent 5139 f47e7b505f53f711 "WITH 1764984960000 AS grid_s"
-  sent 2529 1eb3440a1cd9f0a9 "WITH 1764984960000 AS grid_s"
+  sent 5143 cc03250459c8efd0 "WITH 1764984960000 AS grid_s"
+  sent 2533 8b8be3cf8bcbacb9 "WITH 1764984960000 AS grid_s"
 explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [ded3e53fac07e158] None
-  stage grouped_fetch [436422056d40a4f4] Some("sent: every group has one member")
+  stage grouped_fetch [32a6c0b858684b26] None
+  stage grouped_fetch [693880d23660e5c4] Some("sent: every group has one member")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   undetermined node 0: a second statement follows if this statement's rows show one series a group
   requests (2, 0)
@@ -333,9 +333,9 @@ explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4
 budget 1: Ok(()); Ok(())
 budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
 explain-only
-  listed 5139 f47e7b505f53f711 "WITH 1764984960000 AS grid_s"
+  listed 5143 cc03250459c8efd0 "WITH 1764984960000 AS grid_s"
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [ded3e53fac07e158] None
+  stage grouped_fetch [32a6c0b858684b26] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   undetermined node 0: a second statement follows if this statement's rows show one series a group
   requests (0, 0)
@@ -345,11 +345,11 @@ plain ["[(\"job\", \"x\")] [(19af1632d00, 4022000000000000), (19af16e2980, 40220
 charge 1
   requests (2, 0)
   sent 777 59c22cb10f6e4589 "SELECT fingerprint, any(name"
-  sent 5148 018b0092eae36f25 "WITH 1764984960000 AS grid_s"
+  sent 5152 a46c8c4a6da2710b "WITH 1764984960000 AS grid_s"
 explained ["[(\"job\", \"x\")] [(19af1632d00, 4022000000000000), (19af16e2980, 4022000000000000), (19af1792600, 4022000000000000), (19af1842280, 4022000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [3c077e0859bdc6b7] Some("OverCardinality { matched: 2, cap: 1 }; lookup failed: read with the lookup inside (clickhouse: server [60]: Code: 60. DB::Exception: stub)")
   stage series_resolution [c08b11fc30e12b85] Some("OverCardinality { matched: 2, cap: 1 }")
-  stage grouped_fetch [9b9a3dcbf1f337a0] None
+  stage grouped_fetch [d58cc934d8e204d9] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   undetermined node 0: a second statement follows if this statement's rows show one series a group
   requests (2, 0)
@@ -368,11 +368,11 @@ plain ["[(\"job\", \"x\")] [(19af1632d00, 4022000000000000), (19af16e2980, 40220
 charge 1
   requests (2, 0)
   sent 783 9914c36f07767f47 "SELECT fingerprint, any(name"
-  sent 5158 4b03ec9315cdbf50 "WITH 1764984960000 AS grid_s"
+  sent 5162 8d73a1c8ab5ecfb6 "WITH 1764984960000 AS grid_s"
 explained ["[(\"job\", \"x\")] [(19af1632d00, 4022000000000000), (19af16e2980, 4022000000000000), (19af1792600, 4022000000000000), (19af1842280, 4022000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [7739192bca6a4b36] Some("OverCardinality { matched: 2, cap: 1 }; lookup failed: read with the lookup inside (clickhouse: server [60]: Code: 60. DB::Exception: stub)")
   stage series_resolution [1110b591aaef8520] Some("OverCardinality { matched: 2, cap: 1 }")
-  stage grouped_fetch [8a1bbf28af78d1c0] None
+  stage grouped_fetch [4baf04e64d23bd91] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   undetermined node 0: a second statement follows if this statement's rows show one series a group
   requests (2, 0)
@@ -875,12 +875,12 @@ plain ["[] [(19af16e2980, 401c000000000000)]", "[(\"i\", \"200\")] [(19af1632d00
 charge 2
   requests (2, 0)
   sent 10966 71bb028aa350ca4c "WITH 1764984960000 AS grid_s"
-  sent 2539 bd620832e61998ea "WITH 1764984960000 AS grid_s"
+  sent 2543 385481b28dd97fc3 "WITH 1764984960000 AS grid_s"
 explained ["[] [(19af16e2980, 401c000000000000)]", "[(\"i\", \"200\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [733500e826cf7516] None
+  stage grouped_fetch [3f0bf2a08270f1a6] None
   stage pushed_aggregate [4ad2976f8eabc8c1] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -890,11 +890,11 @@ budget 2: Ok(()); Ok(())
 budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))
 explain-only
   listed 10966 71bb028aa350ca4c "WITH 1764984960000 AS grid_s"
-  listed 2539 bd620832e61998ea "WITH 1764984960000 AS grid_s"
+  listed 2543 385481b28dd97fc3 "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [733500e826cf7516] None
+  stage grouped_fetch [3f0bf2a08270f1a6] None
   stage pushed_aggregate [4ad2976f8eabc8c1] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -905,12 +905,12 @@ plain ["[] [(19af16e2980, 401c000000000000)]", "[(\"i\", \"200\")] [(19af1632d00
 charge 2
   requests (2, 0)
   sent 10976 2e09b6590a13e078 "WITH 1764984960000 AS grid_s"
-  sent 2543 2938159848f3dcb5 "WITH 1764984960000 AS grid_s"
+  sent 2547 c6e7365d9c6ee048 "WITH 1764984960000 AS grid_s"
 explained ["[] [(19af16e2980, 401c000000000000)]", "[(\"i\", \"200\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [e98a064a3c6e43f6] None
+  stage grouped_fetch [d470e7c6ad5d140c] None
   stage pushed_aggregate [c0a749b2d1a7620f] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -920,11 +920,11 @@ budget 2: Ok(()); Ok(())
 budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))
 explain-only
   listed 10976 2e09b6590a13e078 "WITH 1764984960000 AS grid_s"
-  listed 2543 2938159848f3dcb5 "WITH 1764984960000 AS grid_s"
+  listed 2547 c6e7365d9c6ee048 "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [e98a064a3c6e43f6] None
+  stage grouped_fetch [d470e7c6ad5d140c] None
   stage pushed_aggregate [c0a749b2d1a7620f] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -998,17 +998,17 @@ explain-only
 plain Clickhouse(Server { code: 62, message: "Code: 62. DB::Exception: stub" })
   requests (2, 0)
   sent 10966 71bb028aa350ca4c "WITH 1764984960000 AS grid_s"
-  sent 2539 bd620832e61998ea "WITH 1764984960000 AS grid_s"
+  sent 2543 385481b28dd97fc3 "WITH 1764984960000 AS grid_s"
 explained Clickhouse(Server { code: 62, message: "Code: 62. DB::Exception: stub" })
   requests (2, 0)
   sent as plain: true
 explain-only
   listed 10966 71bb028aa350ca4c "WITH 1764984960000 AS grid_s"
-  listed 2539 bd620832e61998ea "WITH 1764984960000 AS grid_s"
+  listed 2543 385481b28dd97fc3 "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [733500e826cf7516] None
+  stage grouped_fetch [3f0bf2a08270f1a6] None
   stage pushed_aggregate [4ad2976f8eabc8c1] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -1018,17 +1018,17 @@ explain-only
 plain Clickhouse(Server { code: 62, message: "Code: 62. DB::Exception: stub" })
   requests (2, 0)
   sent 10976 2e09b6590a13e078 "WITH 1764984960000 AS grid_s"
-  sent 2543 2938159848f3dcb5 "WITH 1764984960000 AS grid_s"
+  sent 2547 c6e7365d9c6ee048 "WITH 1764984960000 AS grid_s"
 explained Clickhouse(Server { code: 62, message: "Code: 62. DB::Exception: stub" })
   requests (2, 0)
   sent as plain: true
 explain-only
   listed 10976 2e09b6590a13e078 "WITH 1764984960000 AS grid_s"
-  listed 2543 2938159848f3dcb5 "WITH 1764984960000 AS grid_s"
+  listed 2547 c6e7365d9c6ee048 "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [e98a064a3c6e43f6] None
+  stage grouped_fetch [d470e7c6ad5d140c] None
   stage pushed_aggregate [c0a749b2d1a7620f] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
   undetermined node 0: its selectors are read again if this statement's rows decline it

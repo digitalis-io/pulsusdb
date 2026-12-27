@@ -387,12 +387,12 @@ FROM (
             SELECT fingerprint, unix_milli AS ts, value AS v, CAST(0, 'UInt8') AS is_hist,
                    reinterpretAsUInt64(value) = 9218868437227405314 AS stale
             FROM metric_samples
-            WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782910800000 AND fingerprint IN fps
+            WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782910800000 AND fingerprint IN (fps)
             UNION ALL
             SELECT fingerprint, unix_milli AS ts, CAST(0, 'Float64') AS v, CAST(1, 'UInt8') AS is_hist,
                    reinterpretAsUInt64(sum) = 9218868437227405314 AS stale
             FROM metric_hist_samples
-            WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782910800000 AND fingerprint IN fps
+            WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782910800000 AND fingerprint IN (fps)
           )
         )
         WHERE NOT stale

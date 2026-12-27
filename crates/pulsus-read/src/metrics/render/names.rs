@@ -49,7 +49,10 @@ impl Col {
 /// A series set, as a read names it.
 #[derive(Debug, Clone, Copy)]
 pub enum Set<'a> {
-    /// A list already rendered (`FpSet`'s text): `{col} IN ({list})`.
+    /// A list already rendered (`FpSet`'s text), or the name of an array the
+    /// statement binds (`fps`): `{col} IN ({list})`. An array is never named
+    /// without the parentheses: `one_table_per_access` cannot tell a bare name
+    /// from a table's, and the statement would lose the replica-lag settings.
     List(&'a str),
     /// The same, streamed through `FpSet`, never built as a string.
     Literals(&'a [FpLiteral]),
@@ -57,8 +60,6 @@ pub enum Set<'a> {
     Lookup(&'a str),
     /// The statement's `series_ids` array: `{col} IN (SELECT arrayJoin(series_ids))`.
     SeriesIds,
-    /// The statement's `fps` expression: `{col} IN {expr}`.
-    Tuple(&'a str),
     /// P3b: an external table sent beside the statement:
     /// `{col} IN (SELECT fp FROM {table})`.
     Table(TableName),
@@ -204,7 +205,6 @@ impl Member<'_> {
             Set::Literals(fps) => ("(", Body::Ids(fps), [")", "", ""]),
             Set::Lookup(q) => ("(\n", Body::Text(q), ["\n", self.close, ")"]),
             Set::SeriesIds => ("(", Body::Text(SERIES_IDS_SELECT), [")", "", ""]),
-            Set::Tuple(e) => ("", Body::Text(e), ["", "", ""]),
             Set::Table(t) => ("(SELECT fp FROM ", Body::Text(t.as_str()), [")", "", ""]),
         };
         ([self.col.name(), op, open], body, after)
@@ -727,14 +727,14 @@ mod tests {
                 "fingerprint IN (SELECT arrayJoin(series_ids))",
             ),
             (
-                "tuple",
-                member(Col::Fp, Set::Tuple("fps")).to_string(),
-                "fingerprint IN fps",
+                "array",
+                member(Col::Fp, Set::List("fps")).to_string(),
+                "fingerprint IN (fps)",
             ),
             (
-                "s tuple",
-                member(Col::S, Set::Tuple("fps")).to_string(),
-                "s.fingerprint IN fps",
+                "s array",
+                member(Col::S, Set::List("fps")).to_string(),
+                "s.fingerprint IN (fps)",
             ),
             (
                 "scope lines",
@@ -795,7 +795,7 @@ mod tests {
             member(Col::Fp, Set::Lookup("SELECT 1")).close("  "),
             member(Col::Hs, Set::List("'1'")),
             member(Col::Fp, Set::SeriesIds),
-            member(Col::S, Set::Tuple("fps")).global(),
+            member(Col::S, Set::List("fps")).global(),
             // P3b: the table set, both names, `global()` ignored, another column.
             member(Col::Fp, Set::Table(TableName::Lhs)),
             member(Col::Fp, Set::Table(TableName::Rhs)).global(),

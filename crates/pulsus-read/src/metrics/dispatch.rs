@@ -1468,7 +1468,7 @@ mod tests {
             GroupedOp::Max,
             crate::metrics::render::grouped::RunShape::PerPoint,
         );
-        assert!(grouped.contains("fingerprint IN fps"), "{grouped}");
+        assert!(grouped.contains("fingerprint IN (fps)"), "{grouped}");
         let cases: [(&str, &str, bool); 11] = [
             (
                 "a",
@@ -1500,7 +1500,7 @@ mod tests {
                  WHERE fingerprint IN (SELECT toUInt128(arrayJoin(splitByChar(',', '1,2'))))",
                 true,
             ),
-            ("f", grouped.as_str(), false),
+            ("f", grouped.as_str(), true),
             (
                 "g",
                 "SELECT fingerprint FROM metric_samples_dist WHERE fingerprint IN (SELECT fingerprint",

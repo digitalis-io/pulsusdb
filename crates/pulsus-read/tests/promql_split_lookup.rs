@@ -368,7 +368,7 @@ async fn count_over_a_split_selector_is_charged_by_its_runs() {
     assert!(
         sent[1].contains("'Array(UInt128)') AS fps")
             && sent[1].contains("AS gids")
-            && sent[1].contains("fingerprint IN fps")
+            && sent[1].contains("fingerprint IN (fps)")
             && !sent[1].contains("toUInt8(3) AS arm"),
         "at 5, the grouped read second: {sent:#?}"
     );

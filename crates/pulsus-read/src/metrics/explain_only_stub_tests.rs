@@ -794,7 +794,7 @@ mod split_lookup {
         assert_eq!(sent.len(), 2, "{sent:#?}");
         assert!((0..3).all(|k| sent[1].contains(&lit(k))), "{}", sent[1]);
         assert!(
-            sent[1].contains("AS gids") && sent[1].contains("fingerprint IN fps"),
+            sent[1].contains("AS gids") && sent[1].contains("fingerprint IN (fps)"),
             "the grouped statement: {}",
             sent[1]
         );
@@ -2572,7 +2572,8 @@ mod split_lookup {
     /// 5,373): count 5,375 → 5,373, phase 3 1,025,543 → 1,024,433, live
     /// 939,967 → 938,857. Step 9b-2 (its series list and raw arms no longer
     /// grown as texts of their own): count 5,373 → 5,337. Step 9c: counts
-    /// 5,337 → 5,171 and 4,779 → 4,722.
+    /// 5,337 → 5,171 and 4,779 → 4,722. Step P5a: the pushed count 4,722 →
+    /// 4,739, the three replica settings it is now sent with.
     const S3_7_ROUTED: Phased = Phased {
         count: 5_171,
         peak: 1_707_830,
@@ -2580,7 +2581,7 @@ mod split_lookup {
         after_loop: 938_857,
     };
     const S3_7_PUSHED: Phased = Phased {
-        count: 4_722,
+        count: 4_739,
         peak: 74_228,
         phases: [34_482, 33_798, 74_228],
         after_loop: 18_201,
@@ -10832,7 +10833,7 @@ mod split_lookup {
                     );
                     assert!(sent[0].ends_with("\nLIMIT 257"), "{head}: {}", sent[0]);
                     let gate =
-                        format!("fingerprint IN if(NOT {ONE}, fps, CAST([], 'Array(UInt128)'))");
+                        format!("fingerprint IN (if(NOT {ONE}, fps, CAST([], 'Array(UInt128)')))");
                     assert_eq!(sent[1].matches(&gate).count(), 2, "{head}: {}", sent[1]);
                     assert!(sent[1].contains("AS mem"), "{head}: {}", sent[1]);
                     assert!(
@@ -13425,11 +13426,9 @@ mod shapes {
         if kinds.len() != 4 || kinds[..2] != ["node", "node"] || tail != ["raw push", "raw push"] {
             failures.push(format!("sent {kinds:?}"));
         }
-        // The nodes keep the three; a raw push, as the routing-off request's
-        // raw statements, none.
+        // Each keeps the three: every one names its series as a literal set.
         for (query, set) in &sent {
-            let want: &[&str] = if kind(query) == "raw push" { &[] } else { &lag };
-            if set != want {
+            if set != &lag {
                 failures.push(format!("{}: {set:?}", kind(query)));
             }
         }
@@ -13729,25 +13728,25 @@ mod shapes {
     ];
 
     /// **T9b1-1**: a listed grouped instant (C1 case 7's query) whose run
-    /// statement is `L` bytes escaped (2,378 in the empty tenant, 2,382 in
+    /// statement is `L` bytes escaped (2,382 in the empty tenant, 2,386 in
     /// `t2`): at a cap of `L + 1` its statement is listed; at `L` and `L -
     /// 1` it is declined with the instant's record, its stage, reason and
     /// note, and the selector takes its sample fetch.
     #[tokio::test(flavor = "multi_thread")]
     async fn t9b1_1_a_listed_instant_past_the_cap_takes_its_sample_fetch() {
         let (run_e, fetch_e): (Listed, Listed) =
-            (&[(2378, "96d6a3f545640632")], &[(1190, "c1188ccb588058b6")]);
+            (&[(2382, "4256afa4796df701")], &[(1190, "c1188ccb588058b6")]);
         let (run_t, fetch_t): (Listed, Listed) =
-            (&[(2382, "6268779fc69c060e")], &[(1194, "6e322946ce81b4f1")]);
+            (&[(2386, "eb9e3fea5bc02b03")], &[(1194, "6e322946ce81b4f1")]);
         let want: &Want = &[
             (None, None, run_e, LISTED_SENT),
-            (None, Some(2379), run_e, LISTED_SENT),
-            (None, Some(2378), fetch_e, LISTED_DECLINED),
-            (None, Some(2377), fetch_e, LISTED_DECLINED),
+            (None, Some(2383), run_e, LISTED_SENT),
+            (None, Some(2382), fetch_e, LISTED_DECLINED),
+            (None, Some(2381), fetch_e, LISTED_DECLINED),
             (Some("t2"), None, run_t, LISTED_SENT),
-            (Some("t2"), Some(2383), run_t, LISTED_SENT),
-            (Some("t2"), Some(2382), fetch_t, LISTED_DECLINED),
-            (Some("t2"), Some(2381), fetch_t, LISTED_DECLINED),
+            (Some("t2"), Some(2387), run_t, LISTED_SENT),
+            (Some("t2"), Some(2386), fetch_t, LISTED_DECLINED),
+            (Some("t2"), Some(2385), fetch_t, LISTED_DECLINED),
         ];
         check(r#"max by (i) (g{job="x"})"#, g_series, &at(NOW_MS), want).await;
     }
@@ -13775,22 +13774,22 @@ mod shapes {
     );
 
     /// **T9b1-2**: a name-less grouped instant (T4-1 case 14's query),
-    /// its run statement `L` bytes (7,531; 7,535 in `t2`): at `L + 1`
+    /// its run statement `L` bytes (7,535; 7,539 in `t2`): at `L + 1`
     /// listed; at `L` and `L - 1` declined with the instant's record, and
     /// the selector takes the fan-out, its two statements.
     #[tokio::test(flavor = "multi_thread")]
     async fn t9b1_2_a_groups_instant_past_the_cap_takes_the_fan_out() {
-        let run_e: Listed = &[(7531, "b95537038f383a7f")];
-        let run_t: Listed = &[(7535, "6bf7aa9b8111d79b")];
+        let run_e: Listed = &[(7535, "b12ec127602c8326")];
+        let run_t: Listed = &[(7539, "50e5a7d7434d7930")];
         let want: &Want = &[
             (None, None, run_e, GROUPS_SENT),
-            (None, Some(7532), run_e, GROUPS_SENT),
-            (None, Some(7531), FAN_OUT.0, GROUPS_DECLINED),
-            (None, Some(7530), FAN_OUT.0, GROUPS_DECLINED),
+            (None, Some(7536), run_e, GROUPS_SENT),
+            (None, Some(7535), FAN_OUT.0, GROUPS_DECLINED),
+            (None, Some(7534), FAN_OUT.0, GROUPS_DECLINED),
             (Some("t2"), None, run_t, GROUPS_SENT),
-            (Some("t2"), Some(7536), run_t, GROUPS_SENT),
-            (Some("t2"), Some(7535), FAN_OUT.1, GROUPS_DECLINED),
-            (Some("t2"), Some(7534), FAN_OUT.1, GROUPS_DECLINED),
+            (Some("t2"), Some(7540), run_t, GROUPS_SENT),
+            (Some("t2"), Some(7539), FAN_OUT.1, GROUPS_DECLINED),
+            (Some("t2"), Some(7538), FAN_OUT.1, GROUPS_DECLINED),
         ];
         check(r#"count({__name__=~"m|n"})"#, fixture_d, &at(NOW_MS), want).await;
     }

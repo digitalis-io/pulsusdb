@@ -4348,7 +4348,8 @@ async fn regenerate_p3cut_lines() {
 // (`len`: the node does not fit, its fallbacks do) and at the caps its test
 // names, both tenants. The expected lines are the base's (b3a34008), in
 // `golden/promql_compiler/p3b_answers.tsv`, written by
-// `regenerate_p3b_lines` on that build and never from the run under test.
+// `regenerate_p3b_lines` on that build and never from the run under test,
+// but for 7b's text and settings, which step P5a's parentheses change.
 
 /// The database a P3b case reads.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -10755,20 +10756,17 @@ const P4B_LAG_SET: [&str; 3] = [
 ];
 
 /// Whether a statement of `kind` keeps the lag settings (plan-P4b §6,
-/// settings by kind): a routed list, a node, a listed re-read and the
-/// sample reads do; a routed lookup, a lookup re-read and a label lookup
+/// settings by kind): a routed list, a node, a listed raw push, a listed re-read
+/// and the sample reads do; a routed lookup, a lookup re-read and a label lookup
 /// carry none.
-fn p4b_keeps_lag(kind: &str) -> Option<bool> {
+fn p4b_keeps_lag(kind: &str, sql: &str) -> Option<bool> {
     match kind {
         "node" | "routed list" | "re-read list" | "float" | "histogram" | "paired" => Some(true),
         "routed lookup" | "re-read lookup" | "label lookup" => Some(false),
-        // Main's raw pushes, unchanged: the range node keeps them, the
-        // instant push is sent without them (docs/configuration.md).
-        "raw range push" => Some(true),
-        "raw instant push" => Some(false),
-        // Issue #989 step P9: sample settings, `max_memory_usage` alone
-        // (render/mod.rs:499).
-        "raw grouped push" => Some(false),
+        "raw range push" | "raw instant push" => Some(true),
+        // Listed, its series are a literal set; looked up inside, they come
+        // from a nested read of the series table (docs/configuration.md).
+        "raw grouped push" => Some(!sql.contains("metric_series")),
         _ => None,
     }
 }
@@ -10794,14 +10792,14 @@ async fn t_p4b_4_each_statement_kind_keeps_its_settings() {
             let delay = set
                 .split(',')
                 .any(|s| s == "max_replica_delay_for_distributed_queries=5");
-            match p4b_keeps_lag(kind) {
+            match p4b_keeps_lag(kind, q) {
                 Some(keep) if keep == delay => {}
                 _ => failures.push(format!("{k}: sent {kind}:{} with {set:?}", q.len())),
             }
         }
         for (q, set) in &o.eo_statements {
             let kind = p4b_kind(q);
-            let want: Vec<String> = match p4b_keeps_lag(kind) {
+            let want: Vec<String> = match p4b_keeps_lag(kind, q) {
                 Some(true) => P4B_LAG_SET.iter().map(|s| s.to_string()).collect(),
                 Some(false) => Vec::new(),
                 None => vec!["a known kind".to_string()],
@@ -11036,49 +11034,49 @@ const P4B_BANDS: &[(&str, &str, u64, u64, &str)] = &[
         "",
         3378,
         4740,
-        "label lookup:792 label lookup:794 node:3377 raw grouped push:2492 re-read lookup:3714 routed lookup:5955",
+        "label lookup:792 label lookup:794 node:3377 raw grouped push:2496 re-read lookup:3714 routed lookup:5955",
     ),
     (
         "b10s",
         "",
         3441,
         4740,
-        "label lookup:792 label lookup:794 node:3377 raw grouped push:2492 re-read lookup:3714 routed lookup:5955",
+        "label lookup:792 label lookup:794 node:3377 raw grouped push:2496 re-read lookup:3714 routed lookup:5955",
     ),
     (
         "b10s",
         "",
         3505,
         4740,
-        "label lookup:792 label lookup:794 node:3377 raw grouped push:2492 re-read lookup:3714 routed lookup:5955",
+        "label lookup:792 label lookup:794 node:3377 raw grouped push:2496 re-read lookup:3714 routed lookup:5955",
     ),
     (
         "b10s",
         "",
         3506,
         4740,
-        "label lookup:792 label lookup:794 node:3377 raw grouped push:2492 re-read list:1889 routed list:3505",
+        "label lookup:792 label lookup:794 node:3377 raw grouped push:2496 re-read list:1889 routed list:3505",
     ),
     (
         "b10s",
         "",
         3691,
         4740,
-        "label lookup:792 label lookup:794 node:3377 raw grouped push:2492 re-read list:1889 routed list:3505",
+        "label lookup:792 label lookup:794 node:3377 raw grouped push:2496 re-read list:1889 routed list:3505",
     ),
     (
         "b10s",
         "",
         3877,
         4740,
-        "label lookup:792 label lookup:794 node:3377 raw grouped push:2492 re-read list:1889 routed list:3505",
+        "label lookup:792 label lookup:794 node:3377 raw grouped push:2496 re-read list:1889 routed list:3505",
     ),
     (
         "b10s",
         "",
         3878,
         467,
-        "label lookup:792 label lookup:794 node:3377 node:3877 raw grouped push:2492 raw grouped push:2893",
+        "label lookup:792 label lookup:794 node:3377 node:3877 raw grouped push:2496 raw grouped push:2897",
     ),
     (
         "b10s",
@@ -11169,49 +11167,49 @@ const P4B_BANDS: &[(&str, &str, u64, u64, &str)] = &[
         "t2",
         3382,
         4740,
-        "label lookup:798 label lookup:800 node:3381 raw grouped push:2496 re-read lookup:3732 routed lookup:5985",
+        "label lookup:798 label lookup:800 node:3381 raw grouped push:2500 re-read lookup:3732 routed lookup:5985",
     ),
     (
         "b10s",
         "t2",
         3447,
         4740,
-        "label lookup:798 label lookup:800 node:3381 raw grouped push:2496 re-read lookup:3732 routed lookup:5985",
+        "label lookup:798 label lookup:800 node:3381 raw grouped push:2500 re-read lookup:3732 routed lookup:5985",
     ),
     (
         "b10s",
         "t2",
         3513,
         4740,
-        "label lookup:798 label lookup:800 node:3381 raw grouped push:2496 re-read lookup:3732 routed lookup:5985",
+        "label lookup:798 label lookup:800 node:3381 raw grouped push:2500 re-read lookup:3732 routed lookup:5985",
     ),
     (
         "b10s",
         "t2",
         3514,
         4740,
-        "label lookup:798 label lookup:800 node:3381 raw grouped push:2496 re-read list:1893 routed list:3513",
+        "label lookup:798 label lookup:800 node:3381 raw grouped push:2500 re-read list:1893 routed list:3513",
     ),
     (
         "b10s",
         "t2",
         3697,
         4740,
-        "label lookup:798 label lookup:800 node:3381 raw grouped push:2496 re-read list:1893 routed list:3513",
+        "label lookup:798 label lookup:800 node:3381 raw grouped push:2500 re-read list:1893 routed list:3513",
     ),
     (
         "b10s",
         "t2",
         3881,
         4740,
-        "label lookup:798 label lookup:800 node:3381 raw grouped push:2496 re-read list:1893 routed list:3513",
+        "label lookup:798 label lookup:800 node:3381 raw grouped push:2500 re-read list:1893 routed list:3513",
     ),
     (
         "b10s",
         "t2",
         3882,
         479,
-        "label lookup:798 label lookup:800 node:3381 node:3881 raw grouped push:2496 raw grouped push:2897",
+        "label lookup:798 label lookup:800 node:3381 node:3881 raw grouped push:2500 raw grouped push:2901",
     ),
     (
         "b10s",
@@ -11302,49 +11300,49 @@ const P4B_BANDS: &[(&str, &str, u64, u64, &str)] = &[
         "",
         3378,
         4728,
-        "label lookup:792 label lookup:794 node:3377 raw grouped push:2492 re-read lookup:3714 routed lookup:5955",
+        "label lookup:792 label lookup:794 node:3377 raw grouped push:2496 re-read lookup:3714 routed lookup:5955",
     ),
     (
         "b10s2",
         "",
         3441,
         4728,
-        "label lookup:792 label lookup:794 node:3377 raw grouped push:2492 re-read lookup:3714 routed lookup:5955",
+        "label lookup:792 label lookup:794 node:3377 raw grouped push:2496 re-read lookup:3714 routed lookup:5955",
     ),
     (
         "b10s2",
         "",
         3505,
         4728,
-        "label lookup:792 label lookup:794 node:3377 raw grouped push:2492 re-read lookup:3714 routed lookup:5955",
+        "label lookup:792 label lookup:794 node:3377 raw grouped push:2496 re-read lookup:3714 routed lookup:5955",
     ),
     (
         "b10s2",
         "",
         3506,
         4728,
-        "label lookup:792 label lookup:794 node:3377 raw grouped push:2492 re-read list:1889 routed list:3505",
+        "label lookup:792 label lookup:794 node:3377 raw grouped push:2496 re-read list:1889 routed list:3505",
     ),
     (
         "b10s2",
         "",
         3691,
         4728,
-        "label lookup:792 label lookup:794 node:3377 raw grouped push:2492 re-read list:1889 routed list:3505",
+        "label lookup:792 label lookup:794 node:3377 raw grouped push:2496 re-read list:1889 routed list:3505",
     ),
     (
         "b10s2",
         "",
         3877,
         4728,
-        "label lookup:792 label lookup:794 node:3377 raw grouped push:2492 re-read list:1889 routed list:3505",
+        "label lookup:792 label lookup:794 node:3377 raw grouped push:2496 re-read list:1889 routed list:3505",
     ),
     (
         "b10s2",
         "",
         3878,
         712,
-        "label lookup:792 label lookup:794 node:3377 node:3877 raw grouped push:2492 raw grouped push:2893",
+        "label lookup:792 label lookup:794 node:3377 node:3877 raw grouped push:2496 raw grouped push:2897",
     ),
     (
         "b10s2",
@@ -11435,49 +11433,49 @@ const P4B_BANDS: &[(&str, &str, u64, u64, &str)] = &[
         "t2",
         3382,
         4728,
-        "label lookup:798 label lookup:800 node:3381 raw grouped push:2496 re-read lookup:3732 routed lookup:5985",
+        "label lookup:798 label lookup:800 node:3381 raw grouped push:2500 re-read lookup:3732 routed lookup:5985",
     ),
     (
         "b10s2",
         "t2",
         3447,
         4728,
-        "label lookup:798 label lookup:800 node:3381 raw grouped push:2496 re-read lookup:3732 routed lookup:5985",
+        "label lookup:798 label lookup:800 node:3381 raw grouped push:2500 re-read lookup:3732 routed lookup:5985",
     ),
     (
         "b10s2",
         "t2",
         3513,
         4728,
-        "label lookup:798 label lookup:800 node:3381 raw grouped push:2496 re-read lookup:3732 routed lookup:5985",
+        "label lookup:798 label lookup:800 node:3381 raw grouped push:2500 re-read lookup:3732 routed lookup:5985",
     ),
     (
         "b10s2",
         "t2",
         3514,
         4728,
-        "label lookup:798 label lookup:800 node:3381 raw grouped push:2496 re-read list:1893 routed list:3513",
+        "label lookup:798 label lookup:800 node:3381 raw grouped push:2500 re-read list:1893 routed list:3513",
     ),
     (
         "b10s2",
         "t2",
         3697,
         4728,
-        "label lookup:798 label lookup:800 node:3381 raw grouped push:2496 re-read list:1893 routed list:3513",
+        "label lookup:798 label lookup:800 node:3381 raw grouped push:2500 re-read list:1893 routed list:3513",
     ),
     (
         "b10s2",
         "t2",
         3881,
         4728,
-        "label lookup:798 label lookup:800 node:3381 raw grouped push:2496 re-read list:1893 routed list:3513",
+        "label lookup:798 label lookup:800 node:3381 raw grouped push:2500 re-read list:1893 routed list:3513",
     ),
     (
         "b10s2",
         "t2",
         3882,
         715,
-        "label lookup:798 label lookup:800 node:3381 node:3881 raw grouped push:2496 raw grouped push:2897",
+        "label lookup:798 label lookup:800 node:3381 node:3881 raw grouped push:2500 raw grouped push:2901",
     ),
     (
         "b10s2",
@@ -11612,28 +11610,28 @@ const P4B_BANDS: &[(&str, &str, u64, u64, &str)] = &[
         "",
         3378,
         4740,
-        "label lookup:792 label lookup:794 node:3377 raw grouped push:2492 re-read lookup:3714 routed lookup:5955",
+        "label lookup:792 label lookup:794 node:3377 raw grouped push:2496 re-read lookup:3714 routed lookup:5955",
     ),
     (
         "b29",
         "",
         3441,
         4740,
-        "label lookup:792 label lookup:794 node:3377 raw grouped push:2492 re-read lookup:3714 routed lookup:5955",
+        "label lookup:792 label lookup:794 node:3377 raw grouped push:2496 re-read lookup:3714 routed lookup:5955",
     ),
     (
         "b29",
         "",
         3505,
         4740,
-        "label lookup:792 label lookup:794 node:3377 raw grouped push:2492 re-read lookup:3714 routed lookup:5955",
+        "label lookup:792 label lookup:794 node:3377 raw grouped push:2496 re-read lookup:3714 routed lookup:5955",
     ),
     (
         "b29",
         "",
         3506,
         4740,
-        "label lookup:792 label lookup:794 node:3377 raw grouped push:2492 re-read list:1889 routed list:3505",
+        "label lookup:792 label lookup:794 node:3377 raw grouped push:2496 re-read list:1889 routed list:3505",
     ),
     (
         "b29",
@@ -11724,28 +11722,28 @@ const P4B_BANDS: &[(&str, &str, u64, u64, &str)] = &[
         "t2",
         3382,
         4740,
-        "label lookup:798 label lookup:800 node:3381 raw grouped push:2496 re-read lookup:3732 routed lookup:5985",
+        "label lookup:798 label lookup:800 node:3381 raw grouped push:2500 re-read lookup:3732 routed lookup:5985",
     ),
     (
         "b29",
         "t2",
         3447,
         4740,
-        "label lookup:798 label lookup:800 node:3381 raw grouped push:2496 re-read lookup:3732 routed lookup:5985",
+        "label lookup:798 label lookup:800 node:3381 raw grouped push:2500 re-read lookup:3732 routed lookup:5985",
     ),
     (
         "b29",
         "t2",
         3513,
         4740,
-        "label lookup:798 label lookup:800 node:3381 raw grouped push:2496 re-read lookup:3732 routed lookup:5985",
+        "label lookup:798 label lookup:800 node:3381 raw grouped push:2500 re-read lookup:3732 routed lookup:5985",
     ),
     (
         "b29",
         "t2",
         3514,
         4740,
-        "label lookup:798 label lookup:800 node:3381 raw grouped push:2496 re-read list:1893 routed list:3513",
+        "label lookup:798 label lookup:800 node:3381 raw grouped push:2500 re-read list:1893 routed list:3513",
     ),
     (
         "b29",
@@ -11822,12 +11820,12 @@ const P4B_BANDS: &[(&str, &str, u64, u64, &str)] = &[
     ("b9", "", 2989, 980, "routed lookup:5949"),
     ("b9", "", 2990, 980, "routed list:2989"),
     ("b9", "", 3377, 980, "routed list:2989"),
-    ("b9", "", 3378, 1, "node:3377 raw grouped push:2492"),
+    ("b9", "", 3378, 1, "node:3377 raw grouped push:2496"),
     ("b9", "t2", 2500, 980, "routed lookup:5979"),
     ("b9", "t2", 2997, 980, "routed lookup:5979"),
     ("b9", "t2", 2998, 980, "routed list:2997"),
     ("b9", "t2", 3381, 980, "routed list:2997"),
-    ("b9", "t2", 3382, 1, "node:3381 raw grouped push:2496"),
+    ("b9", "t2", 3382, 1, "node:3381 raw grouped push:2500"),
     ("wb", "", 29500, 9000, "routed lookup:5981"),
     ("wb", "", 40000, 30, "node:29989"),
     ("wb", "t2", 29500, 9000, "routed lookup:6011"),
@@ -11893,28 +11891,28 @@ const P4B_BANDS: &[(&str, &str, u64, u64, &str)] = &[
         "",
         10000,
         432001,
-        "node:3379 raw grouped push:2493 routed lookup:6108",
+        "node:3379 raw grouped push:2497 routed lookup:6108",
     ),
     (
         "wbig",
         "",
         16000,
         432001,
-        "node:3379 raw grouped push:2493 routed lookup:6108",
+        "node:3379 raw grouped push:2497 routed lookup:6108",
     ),
     (
         "wbig",
         "",
         16246,
         432001,
-        "node:3379 raw grouped push:2493 routed lookup:6108",
+        "node:3379 raw grouped push:2497 routed lookup:6108",
     ),
     (
         "wbig",
         "",
         16247,
         432001,
-        "node:16246 raw grouped push:2493 routed lookup:6108",
+        "node:16246 raw grouped push:2497 routed lookup:6108",
     ),
     (
         "wbig",
@@ -11935,28 +11933,28 @@ const P4B_BANDS: &[(&str, &str, u64, u64, &str)] = &[
         "",
         30000,
         432001,
-        "node:16246 raw grouped push:2493 routed lookup:6108",
+        "node:16246 raw grouped push:2497 routed lookup:6108",
     ),
     (
         "wbig",
         "",
         30350,
         30601,
-        "node:16246 node:30300 raw grouped push:16695 raw grouped push:2493 raw grouped push:5183",
+        "node:16246 node:30300 raw grouped push:16699 raw grouped push:2497 raw grouped push:5187",
     ),
     (
         "wbig",
         "",
         30427,
         30601,
-        "node:16246 node:30300 raw grouped push:16695 raw grouped push:2493 raw grouped push:5183",
+        "node:16246 node:30300 raw grouped push:16699 raw grouped push:2497 raw grouped push:5187",
     ),
     (
         "wbig",
         "",
         30428,
         21601,
-        "node:16246 node:30427 raw grouped push:16695 raw grouped push:2493 raw grouped push:5183",
+        "node:16246 node:30427 raw grouped push:16699 raw grouped push:2497 raw grouped push:5187",
     ),
     (
         "wbig",
@@ -11970,49 +11968,49 @@ const P4B_BANDS: &[(&str, &str, u64, u64, &str)] = &[
         "",
         3380,
         441001,
-        "node:3379 raw grouped push:2493 re-read lookup:3731 routed lookup:5981",
+        "node:3379 raw grouped push:2497 re-read lookup:3731 routed lookup:5981",
     ),
     (
         "wbig",
         "",
         54000,
         21601,
-        "node:16246 node:30427 raw grouped push:16695 raw grouped push:2493",
+        "node:16246 node:30427 raw grouped push:16699 raw grouped push:2497",
     ),
     (
         "wbig",
         "",
         6000,
         441001,
-        "node:3379 raw grouped push:2493 re-read lookup:3731 routed lookup:5981",
+        "node:3379 raw grouped push:2497 re-read lookup:3731 routed lookup:5981",
     ),
     (
         "wbig",
         "t2",
         10000,
         432001,
-        "node:3383 raw grouped push:2497 routed lookup:6138",
+        "node:3383 raw grouped push:2501 routed lookup:6138",
     ),
     (
         "wbig",
         "t2",
         16000,
         432001,
-        "node:3383 raw grouped push:2497 routed lookup:6138",
+        "node:3383 raw grouped push:2501 routed lookup:6138",
     ),
     (
         "wbig",
         "t2",
         16250,
         432001,
-        "node:3383 raw grouped push:2497 routed lookup:6138",
+        "node:3383 raw grouped push:2501 routed lookup:6138",
     ),
     (
         "wbig",
         "t2",
         16251,
         432001,
-        "node:16250 raw grouped push:2497 routed lookup:6138",
+        "node:16250 raw grouped push:2501 routed lookup:6138",
     ),
     (
         "wbig",
@@ -12033,28 +12031,28 @@ const P4B_BANDS: &[(&str, &str, u64, u64, &str)] = &[
         "t2",
         30000,
         432001,
-        "node:16250 raw grouped push:2497 routed lookup:6138",
+        "node:16250 raw grouped push:2501 routed lookup:6138",
     ),
     (
         "wbig",
         "t2",
         30350,
         30601,
-        "node:16250 node:30304 raw grouped push:16699 raw grouped push:2497 raw grouped push:5193",
+        "node:16250 node:30304 raw grouped push:16703 raw grouped push:2501 raw grouped push:5197",
     ),
     (
         "wbig",
         "t2",
         30431,
         30601,
-        "node:16250 node:30304 raw grouped push:16699 raw grouped push:2497 raw grouped push:5193",
+        "node:16250 node:30304 raw grouped push:16703 raw grouped push:2501 raw grouped push:5197",
     ),
     (
         "wbig",
         "t2",
         30432,
         21601,
-        "node:16250 node:30431 raw grouped push:16699 raw grouped push:2497 raw grouped push:5193",
+        "node:16250 node:30431 raw grouped push:16703 raw grouped push:2501 raw grouped push:5197",
     ),
     (
         "wbig",
@@ -12068,21 +12066,21 @@ const P4B_BANDS: &[(&str, &str, u64, u64, &str)] = &[
         "t2",
         3384,
         441001,
-        "node:3383 raw grouped push:2497 re-read lookup:3749 routed lookup:6011",
+        "node:3383 raw grouped push:2501 re-read lookup:3749 routed lookup:6011",
     ),
     (
         "wbig",
         "t2",
         54000,
         21601,
-        "node:16250 node:30431 raw grouped push:16699 raw grouped push:2497",
+        "node:16250 node:30431 raw grouped push:16703 raw grouped push:2501",
     ),
     (
         "wbig",
         "t2",
         6000,
         441001,
-        "node:3383 raw grouped push:2497 re-read lookup:3749 routed lookup:6011",
+        "node:3383 raw grouped push:2501 re-read lookup:3749 routed lookup:6011",
     ),
 ];
 
@@ -12498,9 +12496,9 @@ fn p9_declared(id: &str, org: &str) -> ((u64, usize, &'static str), (u64, usize,
             (if t2 { 21_304 } else { 18_464 }, 5, "5,5,5,5,5"),
             (if t2 { 4_194 } else { 3_848 }, 5, "5,5,5,5,5"),
         ),
-        "k14b" => ((7_020, 3, "5,5,5"), (2_804, 3, "-,5,5")),
-        "k15" => ((1_400, 2, "5,5"), (1, 2, "-,5")),
-        "k16" => ((7_000, 4, "5,5,5,5"), (1_385, 4, "-,-,5,5")),
+        "k14b" => ((7_020, 3, "5,5,5"), (2_804, 3, "5,5,5")),
+        "k15" => ((1_400, 2, "5,5"), (1, 2, "5,5")),
+        "k16" => ((7_000, 4, "5,5,5,5"), (1_385, 4, "5,5,5,5")),
         other => panic!("{other}: not a P9 case"),
     }
 }

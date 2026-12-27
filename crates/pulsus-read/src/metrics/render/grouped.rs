@@ -241,7 +241,7 @@ fn run_samples(
          \x20                  reinterpretAsUInt64(sum) = {STALE_NAN_DECIMAL} AS stale\n\
          \x20           FROM {hist_from}\n\
          \x20           WHERE {hist_org} AND {window} AND {set}",
-        set = member(Col::Fp, Set::Tuple(in_set)),
+        set = member(Col::Fp, Set::List(in_set)),
         samples_from = samples.from(),
         samples_org = samples.org(),
         hist_from = hist.from(),
@@ -869,7 +869,7 @@ pub fn level_runs_fetch(
 /// Addendum 1: always the runs route. `decide`'s threshold is a cost rule,
 /// not a correctness one, and inside one statement the raw route cost more
 /// than it saved: its branches were planned even when switched off. The
-/// ID scalar is a tuple element, so `IN fps` reads through a set and the
+/// ID scalar is a tuple element, so `IN (fps)` reads through a set and the
 /// primary key, never a row-by-row `has()`.
 #[allow(clippy::too_many_arguments)]
 pub fn grouped_fetch_by_mem(
@@ -1312,13 +1312,13 @@ fn range_aggregate_text(
   )) AS mem, mem.1 AS fps, arrayDistinct(mem.2) AS keys,
   arrayEnumerateDense(mem.2) AS gids, length(fps) AS series_n"
             ),
-            (member(Col::Fp, Set::Tuple("fps")), Some(cap)),
+            (member(Col::Fp, Set::List("fps")), Some(cap)),
             "keys[transform(s.fingerprint, fps, gids, toUInt32(0))] AS gid, \
              transform(s.fingerprint, fps, arrayEnumerate(fps), toUInt32(0)) AS rank"
                 .to_string(),
             sql_text(format_args!(
                 "\n      WHERE {}",
-                member(Col::S, Set::Tuple("fps"))
+                member(Col::S, Set::List("fps"))
             )),
             format!(
                 "UNION ALL\nSELECT {SERIES_SENTINEL_KEY} AS gid, toUInt32(0) AS gi, \
@@ -1933,7 +1933,7 @@ impl<'a> SideSeries<'a> {
             Set::List(list) => IdsFrom::List(list),
             Set::Lookup(ids) => IdsFrom::Lookup(ids),
             Set::Table(name) => IdsFrom::Table(name),
-            Set::Literals(_) | Set::SeriesIds | Set::Tuple(_) => {
+            Set::Literals(_) | Set::SeriesIds => {
                 unreachable!("a side's set is its list, its ID statement or its table")
             }
         }
@@ -3521,10 +3521,10 @@ mod tests {
     /// The base's figures (881f2e7d; 313b5279's are the same): allocations,
     /// peak bytes, length.
     const BASE_P4B_13: [(&str, u64, i64, usize); 4] = [
-        ("max per-point", 40, 10209, 2729),
-        ("count per-point", 35, 8645, 2338),
-        ("max per-series", 36, 9331, 2541),
-        ("count per-series", 30, 9181, 2466),
+        ("max per-point", 40, 10225, 2733),
+        ("count per-point", 35, 8661, 2342),
+        ("max per-series", 36, 9331, 2545),
+        ("count per-series", 30, 9181, 2470),
     ];
 
     /// **T-P4b-13**: the raw grouped statements allocate as the base's:
@@ -3716,14 +3716,14 @@ mod tests {
              \x20                  reinterpretAsUInt64(value) = 9218868437227405314 AS stale\n\
              \x20           FROM metric_samples\n\
              \x20           WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782910800000 \
-             AND fingerprint IN fps\n\
+             AND fingerprint IN (fps)\n\
              \x20           UNION ALL\n\
              \x20           SELECT fingerprint, unix_milli AS ts, CAST(0, 'Float64') AS v, \
              CAST(1, 'UInt8') AS is_hist,\n\
              \x20                  reinterpretAsUInt64(sum) = 9218868437227405314 AS stale\n\
              \x20           FROM metric_hist_samples\n\
              \x20           WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782910800000 \
-             AND fingerprint IN fps\n\
+             AND fingerprint IN (fps)\n\
              \x20         )\n\
              \x20       )\n\
              \x20       WHERE NOT stale\n\
@@ -3837,7 +3837,7 @@ mod tests {
             let s = sql(op);
             assert!(!s.contains("metric_name"), "{op:?}");
             assert!(!s.contains("PREWHERE"), "{op:?}");
-            assert!(s.contains("AND fingerprint IN fps"), "{op:?}");
+            assert!(s.contains("AND fingerprint IN (fps)"), "{op:?}");
         }
     }
 
@@ -4446,7 +4446,7 @@ mod tests {
     const T6_4_GROUPED_SQL: &[(&str, &str)] = &[
         (
             "S19",
-            "SELECT fingerprint, unix_milli AS ts, value AS v, CAST(0, 'UInt8') AS is_hist,\n                   reinterpretAsUInt64(value) = 9218868437227405314 AS stale\n            FROM metric_samples\n            WHERE org_id = 't2' AND unix_milli > 1 AND unix_milli <= 2 AND fingerprint IN fps\n            UNION ALL\n            SELECT fingerprint, unix_milli AS ts, CAST(0, 'Float64') AS v, CAST(1, 'UInt8') AS is_hist,\n                   reinterpretAsUInt64(sum) = 9218868437227405314 AS stale\n            FROM metric_hist_samples\n            WHERE org_id = 't2' AND unix_milli > 1 AND unix_milli <= 2 AND fingerprint IN fps",
+            "SELECT fingerprint, unix_milli AS ts, value AS v, CAST(0, 'UInt8') AS is_hist,\n                   reinterpretAsUInt64(value) = 9218868437227405314 AS stale\n            FROM metric_samples\n            WHERE org_id = 't2' AND unix_milli > 1 AND unix_milli <= 2 AND fingerprint IN (fps)\n            UNION ALL\n            SELECT fingerprint, unix_milli AS ts, CAST(0, 'Float64') AS v, CAST(1, 'UInt8') AS is_hist,\n                   reinterpretAsUInt64(sum) = 9218868437227405314 AS stale\n            FROM metric_hist_samples\n            WHERE org_id = 't2' AND unix_milli > 1 AND unix_milli <= 2 AND fingerprint IN (fps)",
         ),
         (
             "S20",
@@ -5278,11 +5278,15 @@ mod tests {
                 (true, true) => Some(format!("NOT {one}")),
             };
             let in_set =
-                |g: &str| format!("fingerprint IN if({g}, fps, CAST([], 'Array(UInt128)'))");
+                |g: &str| format!("fingerprint IN (if({g}, fps, CAST([], 'Array(UInt128)')))");
             match &set {
                 Some(g) => assert_eq!(b.matches(&in_set(g)).count(), 2, "the guard: {b}"),
                 None => {
-                    assert_eq!(b.matches("fingerprint IN fps").count(), 2, "no guard: {b}");
+                    assert_eq!(
+                        b.matches("fingerprint IN (fps)").count(),
+                        2,
+                        "no guard: {b}"
+                    );
                     assert!(!b.contains("LIMIT"), "no cap: {b}");
                 }
             }
@@ -5377,8 +5381,8 @@ mod tests {
                 let today = &today[today.find("SELECT gid, min(gi)").expect("the run body")
                     ..today.rfind("\nORDER BY gid, gi_start").expect("its order")];
                 let body = today.replace(
-                    "AND fingerprint IN fps",
-                    &format!("AND fingerprint IN if({guard}, fps, CAST([], 'Array(UInt128)'))"),
+                    "AND fingerprint IN (fps)",
+                    &format!("AND fingerprint IN (if({guard}, fps, CAST([], 'Array(UInt128)')))"),
                 );
                 let Grid {
                     start_ms,
@@ -5457,7 +5461,7 @@ UNION ALL
                     assert_eq!(sql.matches(guard).count(), 2, "{what}: the cap guard");
                     assert_eq!(
                         sql.matches(&format!(
-                            "fingerprint IN if({guard}, fps, CAST([], 'Array(UInt128)'))"
+                            "fingerprint IN (if({guard}, fps, CAST([], 'Array(UInt128)')))"
                         ))
                         .count(),
                         2,
@@ -5468,7 +5472,7 @@ UNION ALL
                         "series_n < 2 * groups_n",
                         "'raw'",
                         "gi = grid_n",
-                        "IN fps AND series_n",
+                        "IN (fps) AND series_n",
                         "series_n >= 2 * groups_n",
                         "toUInt8(3)",
                         "toUInt8(1), hs.",
@@ -5607,7 +5611,7 @@ UNION ALL
             );
             for line in sql.lines().filter(|l| l.contains(own.as_str())) {
                 assert!(
-                    line.contains("fingerprint IN fps AND series_n <= 100"),
+                    line.contains("fingerprint IN (fps) AND series_n <= 100"),
                     "{name}: {line}"
                 );
             }

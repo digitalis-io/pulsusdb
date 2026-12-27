@@ -491,14 +491,14 @@ impl Harness {
              \x20                  reinterpretAsUInt64(value) = 9218868437227405314 AS stale\n\
              \x20           FROM metric_samples\n\
              \x20           WHERE org_id = '' AND unix_milli > {lower} AND unix_milli <= {upper} \
-             AND fingerprint IN fps\n\
+             AND fingerprint IN (fps)\n\
              \x20           UNION ALL\n\
              \x20           SELECT fingerprint, unix_milli AS ts, CAST(0, 'Float64') AS v, \
              CAST(1, 'UInt8') AS is_hist,\n\
              \x20                  reinterpretAsUInt64(sum) = 9218868437227405314 AS stale\n\
              \x20           FROM metric_hist_samples\n\
              \x20           WHERE org_id = '' AND unix_milli > {lower} AND unix_milli <= {upper} \
-             AND fingerprint IN fps\n\
+             AND fingerprint IN (fps)\n\
              \x20         )\n\
              \x20       )\n\
              \x20       WHERE NOT stale\n\

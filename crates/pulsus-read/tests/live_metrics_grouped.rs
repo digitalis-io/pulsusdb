@@ -2013,7 +2013,7 @@ async fn the_grouped_fps_array_types_as_uint128_and_maps_each_boundary_value() {
         "WITH {rendered} AS fps, \
          CAST([101, 102], 'Array(UInt32)') AS gids \
          SELECT fingerprint, transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid \
-         FROM fp128_transform WHERE fingerprint IN fps ORDER BY fingerprint"
+         FROM fp128_transform WHERE fingerprint IN (fps) ORDER BY fingerprint"
     );
     let mut stream = client
         .query_stream::<GidRow>(&sql, &QuerySettings::new())
