@@ -196,7 +196,7 @@ charge 44
   requests (7, 0)
   sent 10052 a3e50ffe61e3ce2e "WITH 1764984960000 AS grid_s"
   sent 10966 2061640e53c9092e "WITH 1764984960000 AS grid_s"
-  sent 2539 bd620832e61998ea "WITH 1764984960000 AS grid_s"
+  sent 2543 385481b28dd97fc3 "WITH 1764984960000 AS grid_s"
   sent 4877 31178b90698707e5 "WITH 1764984960000 AS grid_s"
   sent 9897 1627c0b5f8fb2266 "WITH 1764984960000 AS grid_s"
   sent 1146 e97d102a2b261632 "(SELECT toUInt8(3) AS arm, f"
@@ -209,7 +209,7 @@ explained ["[] [(19af16e2980, 401c000000000000), (19af21df180, 3f9c03d2abc24975)
   stage series_resolution [label cache: 2 matching series] None
   stage pushed_aggregate [bfdba0ce301a3b85] None
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [733500e826cf7516] None
+  stage grouped_fetch [3f0bf2a08270f1a6] None
   stage pushed_aggregate [8e570256af17dabb] None
   stage pushed_aggregate [a40a1eb863f5fd02] None
   stage pushed_aggregate [declined: MatchCardinality] Some("issue #579 part 5: a step of the vector match raises today's matching error; the node's selectors take today's route")
@@ -227,7 +227,7 @@ budget 43: Err(QueryTooBroad(MetricSamples { cap: 43 })); Err(QueryTooBroad(Metr
 explain-only
   listed 10966 2061640e53c9092e "WITH 1764984960000 AS grid_s"
   listed 10052 a3e50ffe61e3ce2e "WITH 1764984960000 AS grid_s"
-  listed 2539 bd620832e61998ea "WITH 1764984960000 AS grid_s"
+  listed 2543 385481b28dd97fc3 "WITH 1764984960000 AS grid_s"
   listed 4877 31178b90698707e5 "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
@@ -236,7 +236,7 @@ explain-only
   stage series_resolution [label cache: 2 matching series] None
   stage pushed_aggregate [bfdba0ce301a3b85] None
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [733500e826cf7516] None
+  stage grouped_fetch [3f0bf2a08270f1a6] None
   stage pushed_aggregate [8e570256af17dabb] None
   stage pushed_aggregate [a40a1eb863f5fd02] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 77708e4af4a4da70
@@ -251,7 +251,7 @@ charge 44
   requests (7, 0)
   sent 10062 d3f0987e7d92e7e9 "WITH 1764984960000 AS grid_s"
   sent 10976 2029298b6c2fa9c8 "WITH 1764984960000 AS grid_s"
-  sent 2543 2938159848f3dcb5 "WITH 1764984960000 AS grid_s"
+  sent 2547 c6e7365d9c6ee048 "WITH 1764984960000 AS grid_s"
   sent 4881 72644acc265162a2 "WITH 1764984960000 AS grid_s"
   sent 9905 2931eb0d15b219b4 "WITH 1764984960000 AS grid_s"
   sent 1150 384cf85cb7aae884 "(SELECT toUInt8(3) AS arm, f"
@@ -264,7 +264,7 @@ explained ["[] [(19af16e2980, 401c000000000000), (19af21df180, 3f9c03d2abc24975)
   stage series_resolution [label cache: 2 matching series] None
   stage pushed_aggregate [121bc8a1bc3ae03f] None
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [e98a064a3c6e43f6] None
+  stage grouped_fetch [d470e7c6ad5d140c] None
   stage pushed_aggregate [58100dcbb37424a7] None
   stage pushed_aggregate [2be2315caec1ccdc] None
   stage pushed_aggregate [declined: MatchCardinality] Some("issue #579 part 5: a step of the vector match raises today's matching error; the node's selectors take today's route")
@@ -282,7 +282,7 @@ budget 43: Err(QueryTooBroad(MetricSamples { cap: 43 })); Err(QueryTooBroad(Metr
 explain-only
   listed 10976 2029298b6c2fa9c8 "WITH 1764984960000 AS grid_s"
   listed 10062 d3f0987e7d92e7e9 "WITH 1764984960000 AS grid_s"
-  listed 2543 2938159848f3dcb5 "WITH 1764984960000 AS grid_s"
+  listed 2547 c6e7365d9c6ee048 "WITH 1764984960000 AS grid_s"
   listed 4881 72644acc265162a2 "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
@@ -291,7 +291,7 @@ explain-only
   stage series_resolution [label cache: 2 matching series] None
   stage pushed_aggregate [121bc8a1bc3ae03f] None
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [e98a064a3c6e43f6] None
+  stage grouped_fetch [d470e7c6ad5d140c] None
   stage pushed_aggregate [58100dcbb37424a7] None
   stage pushed_aggregate [2be2315caec1ccdc] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 77708e4af4a4da70

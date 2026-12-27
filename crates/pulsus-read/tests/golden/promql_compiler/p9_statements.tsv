@@ -3231,11 +3231,11 @@ eo_statement	other:7135	d35273d9e0c02dcb	fallback_to_stale_replicas_for_distribu
 eo_statement	routed list:3763	148ffb0b5088943e	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === p9	wide	k14b	''	-	ok	2804	4	e0700b5cac6c01fa
 phase	0	node:3821:b47d760c21ff7f69:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3243:e478cb96238d11f7:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	raw grouped push:2703:abb7838278b757a4:max_memory_usage=8589934592
+phase	1	raw grouped push:2707:b2b5fbb320dd53f0:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_phase	0	node:3821:b47d760c21ff7f69:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3243:e478cb96238d11f7:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	raw grouped push:2703:abb7838278b757a4:max_memory_usage=8589934592
+explain_phase	1	raw grouped push:2707:b2b5fbb320dd53f0:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_status	ok
-lag	-,5,5
+lag	5,5,5
 explain	e0700b5cac6c01fa	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
 stage	pushed_aggregate	declined: RangeFunction	issue #579: this node is evaluated over the sample fetch
@@ -3245,7 +3245,7 @@ stage	grouped_fetch	node:3821	b47d760c21ff7f69	metric_samples_60s_dist.last serv
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
 stage	rollup_piece	routed list:3243	e478cb96238d11f7	native histograms: read raw ({A-21300000}, {A+0}]
-stage	grouped_fetch	raw grouped push:2703	abb7838278b757a4	native histograms in the query: pushed again raw
+stage	grouped_fetch	raw grouped push:2707	b2b5fbb320dd53f0	native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	pushed_aggregate	declined: RangeFunction
@@ -3259,11 +3259,11 @@ eo_statement	node:3821	b47d760c21ff7f69	fallback_to_stale_replicas_for_distribut
 eo_statement	routed list:3243	e478cb96238d11f7	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === p9	wide	k14b	''	at charge	ok	2804	4	e0700b5cac6c01fa
 phase	0	node:3821:b47d760c21ff7f69:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3243:e478cb96238d11f7:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	raw grouped push:2703:abb7838278b757a4:max_memory_usage=8589934592
+phase	1	raw grouped push:2707:b2b5fbb320dd53f0:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_phase	0	node:3821:b47d760c21ff7f69:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3243:e478cb96238d11f7:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	raw grouped push:2703:abb7838278b757a4:max_memory_usage=8589934592
+explain_phase	1	raw grouped push:2707:b2b5fbb320dd53f0:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_status	ok
-lag	-,5,5
+lag	5,5,5
 explain	e0700b5cac6c01fa	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
 stage	pushed_aggregate	declined: RangeFunction	issue #579: this node is evaluated over the sample fetch
@@ -3273,7 +3273,7 @@ stage	grouped_fetch	node:3821	b47d760c21ff7f69	metric_samples_60s_dist.last serv
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
 stage	rollup_piece	routed list:3243	e478cb96238d11f7	native histograms: read raw ({A-21300000}, {A+0}]
-stage	grouped_fetch	raw grouped push:2703	abb7838278b757a4	native histograms in the query: pushed again raw
+stage	grouped_fetch	raw grouped push:2707	b2b5fbb320dd53f0	native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	pushed_aggregate	declined: RangeFunction
@@ -3287,11 +3287,11 @@ eo_statement	node:3821	b47d760c21ff7f69	fallback_to_stale_replicas_for_distribut
 eo_statement	routed list:3243	e478cb96238d11f7	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === p9	wide	k14b	''	below charge	MetricSamples { cap: 2803 }	0	0	e3b0c44298fc1c14
 phase	0	node:3821:b47d760c21ff7f69:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3243:e478cb96238d11f7:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	raw grouped push:2703:abb7838278b757a4:max_memory_usage=8589934592
+phase	1	raw grouped push:2707:b2b5fbb320dd53f0:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_phase	0	node:3821:b47d760c21ff7f69:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3243:e478cb96238d11f7:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	raw grouped push:2703:abb7838278b757a4:max_memory_usage=8589934592
+explain_phase	1	raw grouped push:2707:b2b5fbb320dd53f0:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_status	MetricSamples { cap: 2803 }
-lag	-,5,5
+lag	5,5,5
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	pushed_aggregate	declined: RangeFunction
@@ -3305,11 +3305,11 @@ eo_statement	node:3821	b47d760c21ff7f69	fallback_to_stale_replicas_for_distribut
 eo_statement	routed list:3243	e478cb96238d11f7	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === p9	wide	k14b	't2'	-	ok	2804	4	ef37430326293cd0
 phase	0	node:3825:bf656f5ae3792516:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3251:b0ad6c56dde3520b:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	raw grouped push:2707:fc1fa141f5bb73c2:max_memory_usage=8589934592
+phase	1	raw grouped push:2711:e39f2c8e367fd44e:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_phase	0	node:3825:bf656f5ae3792516:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3251:b0ad6c56dde3520b:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	raw grouped push:2707:fc1fa141f5bb73c2:max_memory_usage=8589934592
+explain_phase	1	raw grouped push:2711:e39f2c8e367fd44e:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_status	ok
-lag	-,5,5
+lag	5,5,5
 explain	ef37430326293cd0	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
 stage	pushed_aggregate	declined: RangeFunction	issue #579: this node is evaluated over the sample fetch
@@ -3319,7 +3319,7 @@ stage	grouped_fetch	node:3825	bf656f5ae3792516	metric_samples_60s_dist.last serv
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
 stage	rollup_piece	routed list:3251	b0ad6c56dde3520b	native histograms: read raw ({A-21300000}, {A+0}]
-stage	grouped_fetch	raw grouped push:2707	fc1fa141f5bb73c2	native histograms in the query: pushed again raw
+stage	grouped_fetch	raw grouped push:2711	e39f2c8e367fd44e	native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	pushed_aggregate	declined: RangeFunction
@@ -3333,11 +3333,11 @@ eo_statement	node:3825	bf656f5ae3792516	fallback_to_stale_replicas_for_distribut
 eo_statement	routed list:3251	b0ad6c56dde3520b	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === p9	wide	k14b	't2'	at charge	ok	2804	4	ef37430326293cd0
 phase	0	node:3825:bf656f5ae3792516:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3251:b0ad6c56dde3520b:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	raw grouped push:2707:fc1fa141f5bb73c2:max_memory_usage=8589934592
+phase	1	raw grouped push:2711:e39f2c8e367fd44e:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_phase	0	node:3825:bf656f5ae3792516:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3251:b0ad6c56dde3520b:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	raw grouped push:2707:fc1fa141f5bb73c2:max_memory_usage=8589934592
+explain_phase	1	raw grouped push:2711:e39f2c8e367fd44e:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_status	ok
-lag	-,5,5
+lag	5,5,5
 explain	ef37430326293cd0	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
 stage	pushed_aggregate	declined: RangeFunction	issue #579: this node is evaluated over the sample fetch
@@ -3347,7 +3347,7 @@ stage	grouped_fetch	node:3825	bf656f5ae3792516	metric_samples_60s_dist.last serv
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
 stage	rollup_piece	routed list:3251	b0ad6c56dde3520b	native histograms: read raw ({A-21300000}, {A+0}]
-stage	grouped_fetch	raw grouped push:2707	fc1fa141f5bb73c2	native histograms in the query: pushed again raw
+stage	grouped_fetch	raw grouped push:2711	e39f2c8e367fd44e	native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	pushed_aggregate	declined: RangeFunction
@@ -3361,11 +3361,11 @@ eo_statement	node:3825	bf656f5ae3792516	fallback_to_stale_replicas_for_distribut
 eo_statement	routed list:3251	b0ad6c56dde3520b	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === p9	wide	k14b	't2'	below charge	MetricSamples { cap: 2803 }	0	0	e3b0c44298fc1c14
 phase	0	node:3825:bf656f5ae3792516:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3251:b0ad6c56dde3520b:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	raw grouped push:2707:fc1fa141f5bb73c2:max_memory_usage=8589934592
+phase	1	raw grouped push:2711:e39f2c8e367fd44e:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_phase	0	node:3825:bf656f5ae3792516:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3251:b0ad6c56dde3520b:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	raw grouped push:2707:fc1fa141f5bb73c2:max_memory_usage=8589934592
+explain_phase	1	raw grouped push:2711:e39f2c8e367fd44e:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_status	MetricSamples { cap: 2803 }
-lag	-,5,5
+lag	5,5,5
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	pushed_aggregate	declined: RangeFunction
@@ -3379,17 +3379,17 @@ eo_statement	node:3825	bf656f5ae3792516	fallback_to_stale_replicas_for_distribut
 eo_statement	routed list:3251	b0ad6c56dde3520b	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === p9	wide	k15	''	-	ok	1	1	6e13284cdc32ab78
 phase	0	node:3377:0ced8ac5099f1193:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	raw grouped push:2492:2f2e99c097ab816f:max_memory_usage=8589934592
+phase	1	raw grouped push:2496:bc8a9b49a9e995b7:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_phase	0	node:3377:0ced8ac5099f1193:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	raw grouped push:2492:2f2e99c097ab816f:max_memory_usage=8589934592
+explain_phase	1	raw grouped push:2496:bc8a9b49a9e995b7:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_status	ok
-lag	-,5
+lag	5,5
 explain	6e13284cdc32ab78	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range none
 stage	grouped_fetch	node:3377	0ced8ac5099f1193	metric_samples_60s_dist.last served ({A-21000000}, {A+0}], built to {A-21000000}
-stage	grouped_fetch	raw grouped push:2492	2f2e99c097ab816f	native histograms in the query: pushed again raw
+stage	grouped_fetch	raw grouped push:2496	bc8a9b49a9e995b7	native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	series_resolution	label cache: 1 matching series
@@ -3398,17 +3398,17 @@ eo_stage	grouped_fetch	node:3377	0ced8ac5099f1193
 eo_statement	node:3377	0ced8ac5099f1193	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === p9	wide	k15	''	at charge	ok	1	1	6e13284cdc32ab78
 phase	0	node:3377:0ced8ac5099f1193:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	raw grouped push:2492:2f2e99c097ab816f:max_memory_usage=8589934592
+phase	1	raw grouped push:2496:bc8a9b49a9e995b7:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_phase	0	node:3377:0ced8ac5099f1193:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	raw grouped push:2492:2f2e99c097ab816f:max_memory_usage=8589934592
+explain_phase	1	raw grouped push:2496:bc8a9b49a9e995b7:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_status	ok
-lag	-,5
+lag	5,5
 explain	6e13284cdc32ab78	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range none
 stage	grouped_fetch	node:3377	0ced8ac5099f1193	metric_samples_60s_dist.last served ({A-21000000}, {A+0}], built to {A-21000000}
-stage	grouped_fetch	raw grouped push:2492	2f2e99c097ab816f	native histograms in the query: pushed again raw
+stage	grouped_fetch	raw grouped push:2496	bc8a9b49a9e995b7	native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	series_resolution	label cache: 1 matching series
@@ -3417,11 +3417,11 @@ eo_stage	grouped_fetch	node:3377	0ced8ac5099f1193
 eo_statement	node:3377	0ced8ac5099f1193	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === p9	wide	k15	''	below charge	MetricSamples { cap: 0 }	0	0	e3b0c44298fc1c14
 phase	0	node:3377:0ced8ac5099f1193:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	raw grouped push:2492:2f2e99c097ab816f:max_memory_usage=8589934592
+phase	1	raw grouped push:2496:bc8a9b49a9e995b7:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_phase	0	node:3377:0ced8ac5099f1193:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	raw grouped push:2492:2f2e99c097ab816f:max_memory_usage=8589934592
+explain_phase	1	raw grouped push:2496:bc8a9b49a9e995b7:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_status	MetricSamples { cap: 0 }
-lag	-,5
+lag	5,5
 explain_only	ok	undetermined ["node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	series_resolution	label cache: 1 matching series
@@ -3430,17 +3430,17 @@ eo_stage	grouped_fetch	node:3377	0ced8ac5099f1193
 eo_statement	node:3377	0ced8ac5099f1193	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === p9	wide	k15	't2'	-	ok	1	1	6e13284cdc32ab78
 phase	0	node:3381:6b688385c46ece4c:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	raw grouped push:2496:519443435875723f:max_memory_usage=8589934592
+phase	1	raw grouped push:2500:b1264dac793e9133:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_phase	0	node:3381:6b688385c46ece4c:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	raw grouped push:2496:519443435875723f:max_memory_usage=8589934592
+explain_phase	1	raw grouped push:2500:b1264dac793e9133:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_status	ok
-lag	-,5
+lag	5,5
 explain	6e13284cdc32ab78	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range none
 stage	grouped_fetch	node:3381	6b688385c46ece4c	metric_samples_60s_dist.last served ({A-21000000}, {A+0}], built to {A-21000000}
-stage	grouped_fetch	raw grouped push:2496	519443435875723f	native histograms in the query: pushed again raw
+stage	grouped_fetch	raw grouped push:2500	b1264dac793e9133	native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	series_resolution	label cache: 1 matching series
@@ -3449,17 +3449,17 @@ eo_stage	grouped_fetch	node:3381	6b688385c46ece4c
 eo_statement	node:3381	6b688385c46ece4c	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === p9	wide	k15	't2'	at charge	ok	1	1	6e13284cdc32ab78
 phase	0	node:3381:6b688385c46ece4c:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	raw grouped push:2496:519443435875723f:max_memory_usage=8589934592
+phase	1	raw grouped push:2500:b1264dac793e9133:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_phase	0	node:3381:6b688385c46ece4c:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	raw grouped push:2496:519443435875723f:max_memory_usage=8589934592
+explain_phase	1	raw grouped push:2500:b1264dac793e9133:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_status	ok
-lag	-,5
+lag	5,5
 explain	6e13284cdc32ab78	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range none
 stage	grouped_fetch	node:3381	6b688385c46ece4c	metric_samples_60s_dist.last served ({A-21000000}, {A+0}], built to {A-21000000}
-stage	grouped_fetch	raw grouped push:2496	519443435875723f	native histograms in the query: pushed again raw
+stage	grouped_fetch	raw grouped push:2500	b1264dac793e9133	native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	series_resolution	label cache: 1 matching series
@@ -3468,11 +3468,11 @@ eo_stage	grouped_fetch	node:3381	6b688385c46ece4c
 eo_statement	node:3381	6b688385c46ece4c	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === p9	wide	k15	't2'	below charge	MetricSamples { cap: 0 }	0	0	e3b0c44298fc1c14
 phase	0	node:3381:6b688385c46ece4c:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	raw grouped push:2496:519443435875723f:max_memory_usage=8589934592
+phase	1	raw grouped push:2500:b1264dac793e9133:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_phase	0	node:3381:6b688385c46ece4c:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	raw grouped push:2496:519443435875723f:max_memory_usage=8589934592
+explain_phase	1	raw grouped push:2500:b1264dac793e9133:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_status	MetricSamples { cap: 0 }
-lag	-,5
+lag	5,5
 explain_only	ok	undetermined ["node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	series_resolution	label cache: 1 matching series
@@ -3481,11 +3481,11 @@ eo_stage	grouped_fetch	node:3381	6b688385c46ece4c
 eo_statement	node:3381	6b688385c46ece4c	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === p9	wide	k16	''	-	ok	1385	5	67ec43e837bc2ab9
 phase	0	node:3631:357c53dac168c93d:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; node:3821:c93dff463637cf1c:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	raw grouped push:2492:2f2e99c097ab816f:max_memory_usage=8589934592; raw grouped push:2703:abb7838278b757a4:max_memory_usage=8589934592
+phase	1	raw grouped push:2496:bc8a9b49a9e995b7:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; raw grouped push:2707:b2b5fbb320dd53f0:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_phase	0	node:3631:357c53dac168c93d:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; node:3821:c93dff463637cf1c:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	raw grouped push:2492:2f2e99c097ab816f:max_memory_usage=8589934592; raw grouped push:2703:abb7838278b757a4:max_memory_usage=8589934592
+explain_phase	1	raw grouped push:2496:bc8a9b49a9e995b7:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; raw grouped push:2707:b2b5fbb320dd53f0:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_status	ok
-lag	-,-,5,5
+lag	5,5,5,5
 explain	67ec43e837bc2ab9	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
 stage	series_resolution	label cache: 4 matching series	
@@ -3494,8 +3494,8 @@ stage	grouped_fetch	node:3821	c93dff463637cf1c	metric_samples_60s_dist.last serv
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range none
 stage	grouped_fetch	node:3631	357c53dac168c93d	metric_samples_60s_dist.last served ({A-21000000}, {A+0}], built to {A-21000000}
-stage	grouped_fetch	raw grouped push:2703	abb7838278b757a4	native histograms in the query: pushed again raw
-stage	grouped_fetch	raw grouped push:2492	2f2e99c097ab816f	native histograms in the query: pushed again raw
+stage	grouped_fetch	raw grouped push:2707	b2b5fbb320dd53f0	native histograms in the query: pushed again raw
+stage	grouped_fetch	raw grouped push:2496	bc8a9b49a9e995b7	native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["node 0: its selectors are read again if this statement's rows decline it", "node 27: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	series_resolution	label cache: 4 matching series
@@ -3508,11 +3508,11 @@ eo_statement	node:3631	357c53dac168c93d	fallback_to_stale_replicas_for_distribut
 eo_statement	node:3821	c93dff463637cf1c	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === p9	wide	k16	''	at charge	ok	1385	5	67ec43e837bc2ab9
 phase	0	node:3631:357c53dac168c93d:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; node:3821:c93dff463637cf1c:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	raw grouped push:2492:2f2e99c097ab816f:max_memory_usage=8589934592; raw grouped push:2703:abb7838278b757a4:max_memory_usage=8589934592
+phase	1	raw grouped push:2496:bc8a9b49a9e995b7:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; raw grouped push:2707:b2b5fbb320dd53f0:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_phase	0	node:3631:357c53dac168c93d:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; node:3821:c93dff463637cf1c:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	raw grouped push:2492:2f2e99c097ab816f:max_memory_usage=8589934592; raw grouped push:2703:abb7838278b757a4:max_memory_usage=8589934592
+explain_phase	1	raw grouped push:2496:bc8a9b49a9e995b7:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; raw grouped push:2707:b2b5fbb320dd53f0:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_status	ok
-lag	-,-,5,5
+lag	5,5,5,5
 explain	67ec43e837bc2ab9	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
 stage	series_resolution	label cache: 4 matching series	
@@ -3521,8 +3521,8 @@ stage	grouped_fetch	node:3821	c93dff463637cf1c	metric_samples_60s_dist.last serv
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range none
 stage	grouped_fetch	node:3631	357c53dac168c93d	metric_samples_60s_dist.last served ({A-21000000}, {A+0}], built to {A-21000000}
-stage	grouped_fetch	raw grouped push:2703	abb7838278b757a4	native histograms in the query: pushed again raw
-stage	grouped_fetch	raw grouped push:2492	2f2e99c097ab816f	native histograms in the query: pushed again raw
+stage	grouped_fetch	raw grouped push:2707	b2b5fbb320dd53f0	native histograms in the query: pushed again raw
+stage	grouped_fetch	raw grouped push:2496	bc8a9b49a9e995b7	native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["node 0: its selectors are read again if this statement's rows decline it", "node 27: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	series_resolution	label cache: 4 matching series
@@ -3535,11 +3535,11 @@ eo_statement	node:3631	357c53dac168c93d	fallback_to_stale_replicas_for_distribut
 eo_statement	node:3821	c93dff463637cf1c	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === p9	wide	k16	''	below charge	MetricSamples { cap: 1384 }	0	0	e3b0c44298fc1c14
 phase	0	node:3631:357c53dac168c93d:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; node:3821:c93dff463637cf1c:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	raw grouped push:2492:2f2e99c097ab816f:max_memory_usage=8589934592; raw grouped push:2703:abb7838278b757a4:max_memory_usage=8589934592
+phase	1	raw grouped push:2496:bc8a9b49a9e995b7:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; raw grouped push:2707:b2b5fbb320dd53f0:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_phase	0	node:3631:357c53dac168c93d:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; node:3821:c93dff463637cf1c:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	raw grouped push:2492:2f2e99c097ab816f:max_memory_usage=8589934592; raw grouped push:2703:abb7838278b757a4:max_memory_usage=8589934592
+explain_phase	1	raw grouped push:2496:bc8a9b49a9e995b7:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; raw grouped push:2707:b2b5fbb320dd53f0:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_status	MetricSamples { cap: 1384 }
-lag	-,-,5,5
+lag	5,5,5,5
 explain_only	ok	undetermined ["node 0: its selectors are read again if this statement's rows decline it", "node 27: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	series_resolution	label cache: 4 matching series
@@ -3552,11 +3552,11 @@ eo_statement	node:3631	357c53dac168c93d	fallback_to_stale_replicas_for_distribut
 eo_statement	node:3821	c93dff463637cf1c	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === p9	wide	k16	't2'	-	ok	1385	5	7625a35191c66e2b
 phase	0	node:3635:6f6773a96886456e:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; node:3825:52e141fea10c9890:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	raw grouped push:2496:519443435875723f:max_memory_usage=8589934592; raw grouped push:2707:fc1fa141f5bb73c2:max_memory_usage=8589934592
+phase	1	raw grouped push:2500:b1264dac793e9133:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; raw grouped push:2711:e39f2c8e367fd44e:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_phase	0	node:3635:6f6773a96886456e:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; node:3825:52e141fea10c9890:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	raw grouped push:2496:519443435875723f:max_memory_usage=8589934592; raw grouped push:2707:fc1fa141f5bb73c2:max_memory_usage=8589934592
+explain_phase	1	raw grouped push:2500:b1264dac793e9133:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; raw grouped push:2711:e39f2c8e367fd44e:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_status	ok
-lag	-,-,5,5
+lag	5,5,5,5
 explain	7625a35191c66e2b	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
 stage	series_resolution	label cache: 4 matching series	
@@ -3565,8 +3565,8 @@ stage	grouped_fetch	node:3825	52e141fea10c9890	metric_samples_60s_dist.last serv
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range none
 stage	grouped_fetch	node:3635	6f6773a96886456e	metric_samples_60s_dist.last served ({A-21000000}, {A+0}], built to {A-21000000}
-stage	grouped_fetch	raw grouped push:2707	fc1fa141f5bb73c2	native histograms in the query: pushed again raw
-stage	grouped_fetch	raw grouped push:2496	519443435875723f	native histograms in the query: pushed again raw
+stage	grouped_fetch	raw grouped push:2711	e39f2c8e367fd44e	native histograms in the query: pushed again raw
+stage	grouped_fetch	raw grouped push:2500	b1264dac793e9133	native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["node 0: its selectors are read again if this statement's rows decline it", "node 27: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	series_resolution	label cache: 4 matching series
@@ -3579,11 +3579,11 @@ eo_statement	node:3635	6f6773a96886456e	fallback_to_stale_replicas_for_distribut
 eo_statement	node:3825	52e141fea10c9890	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === p9	wide	k16	't2'	at charge	ok	1385	5	7625a35191c66e2b
 phase	0	node:3635:6f6773a96886456e:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; node:3825:52e141fea10c9890:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	raw grouped push:2496:519443435875723f:max_memory_usage=8589934592; raw grouped push:2707:fc1fa141f5bb73c2:max_memory_usage=8589934592
+phase	1	raw grouped push:2500:b1264dac793e9133:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; raw grouped push:2711:e39f2c8e367fd44e:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_phase	0	node:3635:6f6773a96886456e:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; node:3825:52e141fea10c9890:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	raw grouped push:2496:519443435875723f:max_memory_usage=8589934592; raw grouped push:2707:fc1fa141f5bb73c2:max_memory_usage=8589934592
+explain_phase	1	raw grouped push:2500:b1264dac793e9133:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; raw grouped push:2711:e39f2c8e367fd44e:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_status	ok
-lag	-,-,5,5
+lag	5,5,5,5
 explain	7625a35191c66e2b	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
 stage	series_resolution	label cache: 4 matching series	
@@ -3592,8 +3592,8 @@ stage	grouped_fetch	node:3825	52e141fea10c9890	metric_samples_60s_dist.last serv
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range none
 stage	grouped_fetch	node:3635	6f6773a96886456e	metric_samples_60s_dist.last served ({A-21000000}, {A+0}], built to {A-21000000}
-stage	grouped_fetch	raw grouped push:2707	fc1fa141f5bb73c2	native histograms in the query: pushed again raw
-stage	grouped_fetch	raw grouped push:2496	519443435875723f	native histograms in the query: pushed again raw
+stage	grouped_fetch	raw grouped push:2711	e39f2c8e367fd44e	native histograms in the query: pushed again raw
+stage	grouped_fetch	raw grouped push:2500	b1264dac793e9133	native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["node 0: its selectors are read again if this statement's rows decline it", "node 27: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	series_resolution	label cache: 4 matching series
@@ -3606,11 +3606,11 @@ eo_statement	node:3635	6f6773a96886456e	fallback_to_stale_replicas_for_distribut
 eo_statement	node:3825	52e141fea10c9890	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === p9	wide	k16	't2'	below charge	MetricSamples { cap: 1384 }	0	0	e3b0c44298fc1c14
 phase	0	node:3635:6f6773a96886456e:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; node:3825:52e141fea10c9890:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	raw grouped push:2496:519443435875723f:max_memory_usage=8589934592; raw grouped push:2707:fc1fa141f5bb73c2:max_memory_usage=8589934592
+phase	1	raw grouped push:2500:b1264dac793e9133:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; raw grouped push:2711:e39f2c8e367fd44e:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_phase	0	node:3635:6f6773a96886456e:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; node:3825:52e141fea10c9890:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	raw grouped push:2496:519443435875723f:max_memory_usage=8589934592; raw grouped push:2707:fc1fa141f5bb73c2:max_memory_usage=8589934592
+explain_phase	1	raw grouped push:2500:b1264dac793e9133:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; raw grouped push:2711:e39f2c8e367fd44e:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_status	MetricSamples { cap: 1384 }
-lag	-,-,5,5
+lag	5,5,5,5
 explain_only	ok	undetermined ["node 0: its selectors are read again if this statement's rows decline it", "node 27: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	series_resolution	label cache: 4 matching series

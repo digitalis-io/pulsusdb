@@ -31,12 +31,12 @@ explain-only, 1 listed
 === no name kept | None | sum(rate({job="x"}[5m]))
 explained
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage pushed_aggregate [b18a2a68eec729e7] None
+  stage pushed_aggregate [13a49c52ca352fef] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no selector reads a level" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
 explain-only, 1 listed
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage pushed_aggregate [b18a2a68eec729e7] None
+  stage pushed_aggregate [13a49c52ca352fef] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no selector reads a level" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
 === names by regex kept | None | sum(rate({__name__=~"m|n"}[5m]))
@@ -157,14 +157,14 @@ explain-only, 1 listed
 === no name F6 | None | sum(rate({job="x"}[5m]))
 explained
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage pushed_aggregate [b18a2a68eec729e7] None
+  stage pushed_aggregate [13a49c52ca352fef] None
   stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
   stage sample_fetch [2556b28189f9957a] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
 explain-only, 1 listed
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage pushed_aggregate [b18a2a68eec729e7] None
+  stage pushed_aggregate [13a49c52ca352fef] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
 === names by regex F6 | None | sum(rate({__name__=~"m|n"}[5m]))
@@ -319,7 +319,7 @@ explained
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
   stage rollup_piece [f4bb7d6d318ae597] Some("native histograms: read raw (1764984020000, 1764999440000]")
-  stage grouped_fetch [dc62f426957dc8f7] Some("native histograms in the query: pushed again raw")
+  stage grouped_fetch [61c55edbb98561d8] Some("native histograms in the query: pushed again raw")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
   undetermined selector 1: what it sends after this statement depends on its rows
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -358,7 +358,7 @@ explained
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
   stage rollup_piece [2811c9bbc96dde02] Some("native histograms: read raw (1764983940000, 1764999360000]")
-  stage grouped_fetch [b4948c1c562137af] Some("native histograms in the query: pushed again raw")
+  stage grouped_fetch [58494d7c0cc14fb4] Some("native histograms in the query: pushed again raw")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
   undetermined selector 1: what it sends after this statement depends on its rows
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -382,7 +382,7 @@ explained
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
   stage rollup_piece [f533007e80e548d5] Some("native histograms: read raw (1764983940000, 1764999360000]")
-  stage grouped_fetch [b4948c1c562137af] Some("native histograms in the query: pushed again raw")
+  stage grouped_fetch [58494d7c0cc14fb4] Some("native histograms in the query: pushed again raw")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
   undetermined selector 1: what it sends after this statement depends on its rows
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -400,7 +400,7 @@ explained
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
   stage rollup_piece [3f2b9df289035610] Some("native histograms: read raw (1764983940000, 1764999360000]")
-  stage grouped_fetch [9b9a3dcbf1f337a0] Some("native histograms in the query: pushed again raw")
+  stage grouped_fetch [d58cc934d8e204d9] Some("native histograms in the query: pushed again raw")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
   undetermined selector 1: what it sends after this statement depends on its rows
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -519,11 +519,11 @@ explain-only, 1 listed
 === listed instant | None | max by (job) (m)
 explained
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [b4948c1c562137af] None
+  stage grouped_fetch [58494d7c0cc14fb4] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
 explain-only, 1 listed
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [b4948c1c562137af] None
+  stage grouped_fetch [58494d7c0cc14fb4] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
 === listed instant too large | None | max by (job) (m)
 explained
@@ -546,11 +546,11 @@ explain-only, 0 listed
 === groups instant | None | max by (job) ({__name__=~"m|n"})
 explained
   stage series_resolution [label cache: 4 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-  stage grouped_fetch [09f6cbd88d9b3c81] None
+  stage grouped_fetch [87b8301a687a23f1] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
 explain-only, 1 listed
   stage series_resolution [label cache: 4 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-  stage grouped_fetch [09f6cbd88d9b3c81] None
+  stage grouped_fetch [87b8301a687a23f1] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
 === groups instant too large | None | max by (job) ({__name__=~"m|n"})
 explained
@@ -568,42 +568,42 @@ explain-only, 2 listed
 === no-name instant | None | max by (job) ({job="x"})
 explained
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [06f1656e689611f3] None
+  stage grouped_fetch [78feeca7adbf5d37] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   undetermined node 0: a second statement follows if this statement's rows show one series a group
 explain-only, 1 listed
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [06f1656e689611f3] None
+  stage grouped_fetch [78feeca7adbf5d37] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   undetermined node 0: a second statement follows if this statement's rows show one series a group
 === no-name instant, any length | None | max by (job) ({job="x"})
 explained
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [06f1656e689611f3] None
+  stage grouped_fetch [78feeca7adbf5d37] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   undetermined node 0: a second statement follows if this statement's rows show one series a group
 explain-only, 1 listed
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [06f1656e689611f3] None
+  stage grouped_fetch [78feeca7adbf5d37] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   undetermined node 0: a second statement follows if this statement's rows show one series a group
 === no-name instant, one member a group | None | max by (job) ({job="x"})
 explained
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [06f1656e689611f3] None
-  stage grouped_fetch [c2811c3ad4641721] Some("sent: every group has one member")
+  stage grouped_fetch [78feeca7adbf5d37] None
+  stage grouped_fetch [1ee03b0e0a2b242a] Some("sent: every group has one member")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   undetermined node 0: a second statement follows if this statement's rows show one series a group
 explain-only, 1 listed
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [06f1656e689611f3] None
+  stage grouped_fetch [78feeca7adbf5d37] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   undetermined node 0: a second statement follows if this statement's rows show one series a group
 === looked-up instant | None | max by (job) (m)
 explained
   stage series_resolution [3c077e0859bdc6b7] Some("OverCardinality { matched: 2, cap: 1 }; lookup failed: read with the lookup inside (clickhouse: server [60]: Code: 60. DB::Exception: stub)")
   stage series_resolution [label lookup: made inside a statement below] Some("OverCardinality { matched: 2, cap: 1 }")
-  stage grouped_fetch [9b9a3dcbf1f337a0] None
+  stage grouped_fetch [d58cc934d8e204d9] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   undetermined node 0: a second statement follows if this statement's rows show one series a group
 explain-only, 1 listed
@@ -753,7 +753,7 @@ explained
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [733500e826cf7516] None
+  stage grouped_fetch [3f0bf2a08270f1a6] None
   stage pushed_aggregate [4ad2976f8eabc8c1] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -761,7 +761,7 @@ explain-only, 2 listed
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [733500e826cf7516] None
+  stage grouped_fetch [3f0bf2a08270f1a6] None
   stage pushed_aggregate [4ad2976f8eabc8c1] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -792,7 +792,7 @@ explain-only, 2 listed
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [733500e826cf7516] None
+  stage grouped_fetch [3f0bf2a08270f1a6] None
   stage pushed_aggregate [4ad2976f8eabc8c1] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -885,7 +885,7 @@ explained
   stage series_resolution [label cache: 2 matching series] None
   stage pushed_aggregate [bfdba0ce301a3b85] None
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [733500e826cf7516] None
+  stage grouped_fetch [3f0bf2a08270f1a6] None
   stage pushed_aggregate [8e570256af17dabb] None
   stage pushed_aggregate [a40a1eb863f5fd02] None
   stage pushed_aggregate [declined: MatchCardinality] Some("issue #579 part 5: a step of the vector match raises today's matching error; the node's selectors take today's route")
@@ -904,7 +904,7 @@ explain-only, 4 listed
   stage series_resolution [label cache: 2 matching series] None
   stage pushed_aggregate [bfdba0ce301a3b85] None
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [733500e826cf7516] None
+  stage grouped_fetch [3f0bf2a08270f1a6] None
   stage pushed_aggregate [8e570256af17dabb] None
   stage pushed_aggregate [a40a1eb863f5fd02] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 77708e4af4a4da70
@@ -1035,7 +1035,7 @@ explained
   stage pushed_aggregate [6760d311a571efe5] None
   stage rollup_piece [933c54c19bf76f2b] Some("native histograms: read raw (1764983940000, 1764999360000]")
   stage pushed_aggregate [21c92a2e3aee205c] Some("native histograms in the query: pushed again raw")
-  stage grouped_fetch [c2811c3ad4641721] Some("native histograms in the query: pushed again raw")
+  stage grouped_fetch [1ee03b0e0a2b242a] Some("native histograms in the query: pushed again raw")
   stage pushed_aggregate [ebb4762731f4dd04] Some("native histograms in the query: pushed again raw")
   stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
   stage sample_fetch [e3a49a8c2b280624] None
@@ -1069,23 +1069,23 @@ explain-only, 4 listed
 === two listed reads that follow | None | max by (job) ({job="x"}) or max by (i) (m) or min by (i) ({i="1"})
 explained
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [06f1656e689611f3] None
+  stage grouped_fetch [78feeca7adbf5d37] None
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [1bb948ca758fd3c8] None
+  stage grouped_fetch [afae09100a907878] None
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [b3feb73fa03338c4] None
-  stage grouped_fetch [c2811c3ad4641721] Some("sent: every group has one member")
-  stage grouped_fetch [811c828553fe61d3] Some("sent: every group has one member")
+  stage grouped_fetch [d0076bcff2e2785b] None
+  stage grouped_fetch [1ee03b0e0a2b242a] Some("sent: every group has one member")
+  stage grouped_fetch [ad67fd7f9ee1228e] Some("sent: every group has one member")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5976a72474f28508
   undetermined node 0: a second statement follows if this statement's rows show one series a group
   undetermined node 46: a second statement follows if this statement's rows show one series a group
 explain-only, 3 listed
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [06f1656e689611f3] None
+  stage grouped_fetch [78feeca7adbf5d37] None
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [1bb948ca758fd3c8] None
+  stage grouped_fetch [afae09100a907878] None
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [b3feb73fa03338c4] None
+  stage grouped_fetch [d0076bcff2e2785b] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5976a72474f28508
   undetermined node 0: a second statement follows if this statement's rows show one series a group
   undetermined node 46: a second statement follows if this statement's rows show one series a group
@@ -1093,11 +1093,11 @@ explain-only, 3 listed
 explained Clickhouse(Server { code: 62, message: "Code: 62. DB::Exception: stub" })
 explain-only, 3 listed
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [06f1656e689611f3] None
+  stage grouped_fetch [78feeca7adbf5d37] None
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [1bb948ca758fd3c8] None
+  stage grouped_fetch [afae09100a907878] None
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [b3feb73fa03338c4] None
+  stage grouped_fetch [d0076bcff2e2785b] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5976a72474f28508
   undetermined node 0: a second statement follows if this statement's rows show one series a group
   undetermined node 46: a second statement follows if this statement's rows show one series a group
@@ -1105,33 +1105,33 @@ explain-only, 3 listed
 explained Clickhouse(Server { code: 47, message: "Code: 47. DB::Exception: stub" })
 explain-only, 3 listed
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [06f1656e689611f3] None
+  stage grouped_fetch [78feeca7adbf5d37] None
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [1bb948ca758fd3c8] None
+  stage grouped_fetch [afae09100a907878] None
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [b3feb73fa03338c4] None
+  stage grouped_fetch [d0076bcff2e2785b] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5976a72474f28508
   undetermined node 0: a second statement follows if this statement's rows show one series a group
   undetermined node 46: a second statement follows if this statement's rows show one series a group
 === a listed read that follows, over no member, beside one over one | None | max by (job) ({job="x"}) or max by (i) (m) or min by (i) ({i="1"})
 explained
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [06f1656e689611f3] None
+  stage grouped_fetch [78feeca7adbf5d37] None
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [1bb948ca758fd3c8] None
+  stage grouped_fetch [afae09100a907878] None
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [b3feb73fa03338c4] None
-  stage grouped_fetch [811c828553fe61d3] Some("sent: every group has one member")
+  stage grouped_fetch [d0076bcff2e2785b] None
+  stage grouped_fetch [ad67fd7f9ee1228e] Some("sent: every group has one member")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5976a72474f28508
   undetermined node 0: a second statement follows if this statement's rows show one series a group
   undetermined node 46: a second statement follows if this statement's rows show one series a group
 explain-only, 3 listed
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [06f1656e689611f3] None
+  stage grouped_fetch [78feeca7adbf5d37] None
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [1bb948ca758fd3c8] None
+  stage grouped_fetch [afae09100a907878] None
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [b3feb73fa03338c4] None
+  stage grouped_fetch [d0076bcff2e2785b] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5976a72474f28508
   undetermined node 0: a second statement follows if this statement's rows show one series a group
   undetermined node 46: a second statement follows if this statement's rows show one series a group
@@ -1147,10 +1147,10 @@ explained
   stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")
   stage grouped_fetch [9efef078201d4fae] Some("metric_samples_720s.last served (1764984660000, 1764999360000], built to 1764999360000")
   stage rollup_piece [10ac683d218dc60d] Some("native histograms: read raw (1764983940000, 1764999360000]")
-  stage grouped_fetch [9b9a3dcbf1f337a0] Some("native histograms in the query: pushed again raw")
-  stage grouped_fetch [9d6d24653acb7cc6] Some("native histograms in the query: pushed again raw")
-  stage grouped_fetch [c2811c3ad4641721] Some("sent: every group has one member")
-  stage grouped_fetch [811c828553fe61d3] Some("sent: every group has one member")
+  stage grouped_fetch [d58cc934d8e204d9] Some("native histograms in the query: pushed again raw")
+  stage grouped_fetch [7535f0490a3aa461] Some("native histograms in the query: pushed again raw")
+  stage grouped_fetch [1ee03b0e0a2b242a] Some("sent: every group has one member")
+  stage grouped_fetch [ad67fd7f9ee1228e] Some("sent: every group has one member")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
   undetermined selector 1: what it sends after this statement depends on its rows
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -1287,11 +1287,11 @@ explain-only, 3 listed
 === an instant over 600 | None | max by (job) (m)
 explained
   stage series_resolution [label cache: 600 matching series] None
-  stage grouped_fetch [148c4715af7829f6] None
+  stage grouped_fetch [8eaf00f81afe65f8] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
 explain-only, 1 listed
   stage series_resolution [label cache: 600 matching series] None
-  stage grouped_fetch [148c4715af7829f6] None
+  stage grouped_fetch [8eaf00f81afe65f8] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
 === an excluded name | None | {__name__="m",__name__=~"n"}
 explained
@@ -1425,12 +1425,12 @@ explain-only, 0 listed
 === a name-less range | None | sum(rate({job="x"}[5m]))
 explained
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage pushed_aggregate [b18a2a68eec729e7] None
+  stage pushed_aggregate [13a49c52ca352fef] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
 explain-only, 1 listed
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage pushed_aggregate [b18a2a68eec729e7] None
+  stage pushed_aggregate [13a49c52ca352fef] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
 === a pattern that does not compile | None | {__name__="m",__name__=~"[a--b]"}
@@ -1559,12 +1559,12 @@ explain-only, 1 listed
 === no name kept | Some("t2") | sum(rate({job="x"}[5m]))
 explained
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage pushed_aggregate [935601e0e8fa09b0] None
+  stage pushed_aggregate [4fa6a553a86534d0] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no selector reads a level" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
 explain-only, 1 listed
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage pushed_aggregate [935601e0e8fa09b0] None
+  stage pushed_aggregate [4fa6a553a86534d0] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no selector reads a level" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
 === names by regex kept | Some("t2") | sum(rate({__name__=~"m|n"}[5m]))
@@ -1685,14 +1685,14 @@ explain-only, 1 listed
 === no name F6 | Some("t2") | sum(rate({job="x"}[5m]))
 explained
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage pushed_aggregate [935601e0e8fa09b0] None
+  stage pushed_aggregate [4fa6a553a86534d0] None
   stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
   stage sample_fetch [5e2e7334e85a53a1] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
 explain-only, 1 listed
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage pushed_aggregate [935601e0e8fa09b0] None
+  stage pushed_aggregate [4fa6a553a86534d0] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
 === names by regex F6 | Some("t2") | sum(rate({__name__=~"m|n"}[5m]))
@@ -1847,7 +1847,7 @@ explained
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
   stage rollup_piece [14167e63aa82a46f] Some("native histograms: read raw (1764984020000, 1764999440000]")
-  stage grouped_fetch [1fdbaf42a8b5a087] Some("native histograms in the query: pushed again raw")
+  stage grouped_fetch [41dcf23f90381e43] Some("native histograms in the query: pushed again raw")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
   undetermined selector 1: what it sends after this statement depends on its rows
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -1886,7 +1886,7 @@ explained
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
   stage rollup_piece [53a5ce8851aeb946] Some("native histograms: read raw (1764983940000, 1764999360000]")
-  stage grouped_fetch [879c380f4edf8b65] Some("native histograms in the query: pushed again raw")
+  stage grouped_fetch [bc984b116a95ae29] Some("native histograms in the query: pushed again raw")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
   undetermined selector 1: what it sends after this statement depends on its rows
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -1910,7 +1910,7 @@ explained
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
   stage rollup_piece [b56c554e7420a31d] Some("native histograms: read raw (1764983940000, 1764999360000]")
-  stage grouped_fetch [879c380f4edf8b65] Some("native histograms in the query: pushed again raw")
+  stage grouped_fetch [bc984b116a95ae29] Some("native histograms in the query: pushed again raw")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
   undetermined selector 1: what it sends after this statement depends on its rows
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -1928,7 +1928,7 @@ explained
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
   stage rollup_piece [33992f8df78a6e2d] Some("native histograms: read raw (1764983940000, 1764999360000]")
-  stage grouped_fetch [8a1bbf28af78d1c0] Some("native histograms in the query: pushed again raw")
+  stage grouped_fetch [4baf04e64d23bd91] Some("native histograms in the query: pushed again raw")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
   undetermined selector 1: what it sends after this statement depends on its rows
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -2047,11 +2047,11 @@ explain-only, 1 listed
 === listed instant | Some("t2") | max by (job) (m)
 explained
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [879c380f4edf8b65] None
+  stage grouped_fetch [bc984b116a95ae29] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
 explain-only, 1 listed
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [879c380f4edf8b65] None
+  stage grouped_fetch [bc984b116a95ae29] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
 === listed instant too large | Some("t2") | max by (job) (m)
 explained
@@ -2074,11 +2074,11 @@ explain-only, 0 listed
 === groups instant | Some("t2") | max by (job) ({__name__=~"m|n"})
 explained
   stage series_resolution [label cache: 4 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-  stage grouped_fetch [19f81360a3b4bcad] None
+  stage grouped_fetch [d83bb886bd38ccba] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
 explain-only, 1 listed
   stage series_resolution [label cache: 4 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-  stage grouped_fetch [19f81360a3b4bcad] None
+  stage grouped_fetch [d83bb886bd38ccba] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
 === groups instant too large | Some("t2") | max by (job) ({__name__=~"m|n"})
 explained
@@ -2096,42 +2096,42 @@ explain-only, 2 listed
 === no-name instant | Some("t2") | max by (job) ({job="x"})
 explained
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [ded3e53fac07e158] None
+  stage grouped_fetch [32a6c0b858684b26] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   undetermined node 0: a second statement follows if this statement's rows show one series a group
 explain-only, 1 listed
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [ded3e53fac07e158] None
+  stage grouped_fetch [32a6c0b858684b26] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   undetermined node 0: a second statement follows if this statement's rows show one series a group
 === no-name instant, any length | Some("t2") | max by (job) ({job="x"})
 explained
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [ded3e53fac07e158] None
+  stage grouped_fetch [32a6c0b858684b26] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   undetermined node 0: a second statement follows if this statement's rows show one series a group
 explain-only, 1 listed
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [ded3e53fac07e158] None
+  stage grouped_fetch [32a6c0b858684b26] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   undetermined node 0: a second statement follows if this statement's rows show one series a group
 === no-name instant, one member a group | Some("t2") | max by (job) ({job="x"})
 explained
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [ded3e53fac07e158] None
-  stage grouped_fetch [436422056d40a4f4] Some("sent: every group has one member")
+  stage grouped_fetch [32a6c0b858684b26] None
+  stage grouped_fetch [693880d23660e5c4] Some("sent: every group has one member")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   undetermined node 0: a second statement follows if this statement's rows show one series a group
 explain-only, 1 listed
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [ded3e53fac07e158] None
+  stage grouped_fetch [32a6c0b858684b26] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   undetermined node 0: a second statement follows if this statement's rows show one series a group
 === looked-up instant | Some("t2") | max by (job) (m)
 explained
   stage series_resolution [7739192bca6a4b36] Some("OverCardinality { matched: 2, cap: 1 }; lookup failed: read with the lookup inside (clickhouse: server [60]: Code: 60. DB::Exception: stub)")
   stage series_resolution [label lookup: made inside a statement below] Some("OverCardinality { matched: 2, cap: 1 }")
-  stage grouped_fetch [8a1bbf28af78d1c0] None
+  stage grouped_fetch [4baf04e64d23bd91] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   undetermined node 0: a second statement follows if this statement's rows show one series a group
 explain-only, 1 listed
@@ -2281,7 +2281,7 @@ explained
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [e98a064a3c6e43f6] None
+  stage grouped_fetch [d470e7c6ad5d140c] None
   stage pushed_aggregate [c0a749b2d1a7620f] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -2289,7 +2289,7 @@ explain-only, 2 listed
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [e98a064a3c6e43f6] None
+  stage grouped_fetch [d470e7c6ad5d140c] None
   stage pushed_aggregate [c0a749b2d1a7620f] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -2320,7 +2320,7 @@ explain-only, 2 listed
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [e98a064a3c6e43f6] None
+  stage grouped_fetch [d470e7c6ad5d140c] None
   stage pushed_aggregate [c0a749b2d1a7620f] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -2413,7 +2413,7 @@ explained
   stage series_resolution [label cache: 2 matching series] None
   stage pushed_aggregate [121bc8a1bc3ae03f] None
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [e98a064a3c6e43f6] None
+  stage grouped_fetch [d470e7c6ad5d140c] None
   stage pushed_aggregate [58100dcbb37424a7] None
   stage pushed_aggregate [2be2315caec1ccdc] None
   stage pushed_aggregate [declined: MatchCardinality] Some("issue #579 part 5: a step of the vector match raises today's matching error; the node's selectors take today's route")
@@ -2432,7 +2432,7 @@ explain-only, 4 listed
   stage series_resolution [label cache: 2 matching series] None
   stage pushed_aggregate [121bc8a1bc3ae03f] None
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [e98a064a3c6e43f6] None
+  stage grouped_fetch [d470e7c6ad5d140c] None
   stage pushed_aggregate [58100dcbb37424a7] None
   stage pushed_aggregate [2be2315caec1ccdc] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 77708e4af4a4da70
@@ -2563,7 +2563,7 @@ explained
   stage pushed_aggregate [9af6107133710cd4] None
   stage rollup_piece [8ecbf43c8064a0ce] Some("native histograms: read raw (1764983940000, 1764999360000]")
   stage pushed_aggregate [7f0febdfd0552439] Some("native histograms in the query: pushed again raw")
-  stage grouped_fetch [436422056d40a4f4] Some("native histograms in the query: pushed again raw")
+  stage grouped_fetch [693880d23660e5c4] Some("native histograms in the query: pushed again raw")
   stage pushed_aggregate [bf88f53b63b15408] Some("native histograms in the query: pushed again raw")
   stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
   stage sample_fetch [3530093a483c70df] None
@@ -2597,23 +2597,23 @@ explain-only, 4 listed
 === two listed reads that follow | Some("t2") | max by (job) ({job="x"}) or max by (i) (m) or min by (i) ({i="1"})
 explained
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [ded3e53fac07e158] None
+  stage grouped_fetch [32a6c0b858684b26] None
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [e1b60d7ad6e162aa] None
+  stage grouped_fetch [aee8daaca6cebf21] None
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [17204586f82e2327] None
-  stage grouped_fetch [436422056d40a4f4] Some("sent: every group has one member")
-  stage grouped_fetch [b1a8226368d0758b] Some("sent: every group has one member")
+  stage grouped_fetch [c9b50443d7d9a55b] None
+  stage grouped_fetch [693880d23660e5c4] Some("sent: every group has one member")
+  stage grouped_fetch [34d6dd605b33169e] Some("sent: every group has one member")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5976a72474f28508
   undetermined node 0: a second statement follows if this statement's rows show one series a group
   undetermined node 46: a second statement follows if this statement's rows show one series a group
 explain-only, 3 listed
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [ded3e53fac07e158] None
+  stage grouped_fetch [32a6c0b858684b26] None
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [e1b60d7ad6e162aa] None
+  stage grouped_fetch [aee8daaca6cebf21] None
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [17204586f82e2327] None
+  stage grouped_fetch [c9b50443d7d9a55b] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5976a72474f28508
   undetermined node 0: a second statement follows if this statement's rows show one series a group
   undetermined node 46: a second statement follows if this statement's rows show one series a group
@@ -2621,11 +2621,11 @@ explain-only, 3 listed
 explained Clickhouse(Server { code: 62, message: "Code: 62. DB::Exception: stub" })
 explain-only, 3 listed
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [ded3e53fac07e158] None
+  stage grouped_fetch [32a6c0b858684b26] None
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [e1b60d7ad6e162aa] None
+  stage grouped_fetch [aee8daaca6cebf21] None
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [17204586f82e2327] None
+  stage grouped_fetch [c9b50443d7d9a55b] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5976a72474f28508
   undetermined node 0: a second statement follows if this statement's rows show one series a group
   undetermined node 46: a second statement follows if this statement's rows show one series a group
@@ -2633,33 +2633,33 @@ explain-only, 3 listed
 explained Clickhouse(Server { code: 47, message: "Code: 47. DB::Exception: stub" })
 explain-only, 3 listed
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [ded3e53fac07e158] None
+  stage grouped_fetch [32a6c0b858684b26] None
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [e1b60d7ad6e162aa] None
+  stage grouped_fetch [aee8daaca6cebf21] None
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [17204586f82e2327] None
+  stage grouped_fetch [c9b50443d7d9a55b] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5976a72474f28508
   undetermined node 0: a second statement follows if this statement's rows show one series a group
   undetermined node 46: a second statement follows if this statement's rows show one series a group
 === a listed read that follows, over no member, beside one over one | Some("t2") | max by (job) ({job="x"}) or max by (i) (m) or min by (i) ({i="1"})
 explained
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [ded3e53fac07e158] None
+  stage grouped_fetch [32a6c0b858684b26] None
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [e1b60d7ad6e162aa] None
+  stage grouped_fetch [aee8daaca6cebf21] None
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [17204586f82e2327] None
-  stage grouped_fetch [b1a8226368d0758b] Some("sent: every group has one member")
+  stage grouped_fetch [c9b50443d7d9a55b] None
+  stage grouped_fetch [34d6dd605b33169e] Some("sent: every group has one member")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5976a72474f28508
   undetermined node 0: a second statement follows if this statement's rows show one series a group
   undetermined node 46: a second statement follows if this statement's rows show one series a group
 explain-only, 3 listed
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [ded3e53fac07e158] None
+  stage grouped_fetch [32a6c0b858684b26] None
   stage series_resolution [label cache: 2 matching series] None
-  stage grouped_fetch [e1b60d7ad6e162aa] None
+  stage grouped_fetch [aee8daaca6cebf21] None
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage grouped_fetch [17204586f82e2327] None
+  stage grouped_fetch [c9b50443d7d9a55b] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5976a72474f28508
   undetermined node 0: a second statement follows if this statement's rows show one series a group
   undetermined node 46: a second statement follows if this statement's rows show one series a group
@@ -2675,10 +2675,10 @@ explained
   stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")
   stage grouped_fetch [cf4600192fe9e15b] Some("metric_samples_720s.last served (1764984660000, 1764999360000], built to 1764999360000")
   stage rollup_piece [91718dc30aa8e3c1] Some("native histograms: read raw (1764983940000, 1764999360000]")
-  stage grouped_fetch [8a1bbf28af78d1c0] Some("native histograms in the query: pushed again raw")
-  stage grouped_fetch [23aa505b743a3ae0] Some("native histograms in the query: pushed again raw")
-  stage grouped_fetch [436422056d40a4f4] Some("sent: every group has one member")
-  stage grouped_fetch [b1a8226368d0758b] Some("sent: every group has one member")
+  stage grouped_fetch [4baf04e64d23bd91] Some("native histograms in the query: pushed again raw")
+  stage grouped_fetch [e6768c7194884041] Some("native histograms in the query: pushed again raw")
+  stage grouped_fetch [693880d23660e5c4] Some("sent: every group has one member")
+  stage grouped_fetch [34d6dd605b33169e] Some("sent: every group has one member")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
   undetermined selector 1: what it sends after this statement depends on its rows
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -2815,11 +2815,11 @@ explain-only, 3 listed
 === an instant over 600 | Some("t2") | max by (job) (m)
 explained
   stage series_resolution [label cache: 600 matching series] None
-  stage grouped_fetch [51c5d263561fcca4] None
+  stage grouped_fetch [a359fa256b14e0f3] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
 explain-only, 1 listed
   stage series_resolution [label cache: 600 matching series] None
-  stage grouped_fetch [51c5d263561fcca4] None
+  stage grouped_fetch [a359fa256b14e0f3] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
 === an excluded name | Some("t2") | {__name__="m",__name__=~"n"}
 explained
@@ -2953,12 +2953,12 @@ explain-only, 0 listed
 === a name-less range | Some("t2") | sum(rate({job="x"}[5m]))
 explained
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage pushed_aggregate [935601e0e8fa09b0] None
+  stage pushed_aggregate [4fa6a553a86534d0] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
 explain-only, 1 listed
   stage series_resolution [label index: read in the pushed statement (name-less selector, cap 50000)] None
-  stage pushed_aggregate [935601e0e8fa09b0] None
+  stage pushed_aggregate [4fa6a553a86534d0] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
 === a pattern that does not compile | Some("t2") | {__name__="m",__name__=~"[a--b]"}

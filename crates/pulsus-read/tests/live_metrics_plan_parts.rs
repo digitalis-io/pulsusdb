@@ -187,7 +187,8 @@ struct SeedHistRow {
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct CountRow {
-    n: u64,
+    #[serde(rename = "n")]
+    count: u64,
 }
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
@@ -247,7 +248,7 @@ fn engine_config(db: &str) -> MetricsConfig {
     }
 }
 
-async fn seed(client: &ChClient, t: i64, bucket: i64) {
+async fn seed(client: &ChClient, end_ms: i64, bucket: i64) {
     let mut series = Vec::new();
     let mut samples = Vec::new();
     for (i, fp) in FPS.iter().enumerate() {
@@ -262,7 +263,7 @@ async fn seed(client: &ChClient, t: i64, bucket: i64) {
         samples.push(SeedSampleRow {
             org_id: String::new(),
             fingerprint: u128::from(*fp),
-            unix_milli: t,
+            unix_milli: end_ms,
             value: i as f64,
         });
     }
@@ -278,7 +279,7 @@ async fn seed(client: &ChClient, t: i64, bucket: i64) {
         samples.push(SeedSampleRow {
             org_id: String::new(),
             fingerprint: u128::from(*fp),
-            unix_milli: t,
+            unix_milli: end_ms,
             value: i as f64,
         });
     }
@@ -293,7 +294,7 @@ async fn seed(client: &ChClient, t: i64, bucket: i64) {
     let hist = vec![SeedHistRow {
         org_id: String::new(),
         fingerprint: u128::from(FPS[1]),
-        unix_milli: t,
+        unix_milli: end_ms,
         schema: 0,
         zero_threshold: 0.0,
         zero_count: 0,
@@ -334,7 +335,7 @@ async fn now_micros(admin: &ChClient) -> i64 {
         )
         .await
         .expect("now64");
-    i64::try_from(stream.next().await.expect("a row").expect("decode").n).expect("fits i64")
+    i64::try_from(stream.next().await.expect("a row").expect("decode").count).expect("fits i64")
 }
 
 /// Every `Select` this database executed since `since_us`, with the
@@ -400,15 +401,15 @@ struct Harness {
     admin: ChClient,
     db: String,
     engine: MetricsEngine,
-    t: i64,
+    end_ms: i64,
 }
 
 impl Harness {
     /// The range this suite's queries run over: one hour, step 60 s.
     fn range(&self) -> MetricQueryParams {
         MetricQueryParams {
-            start_ms: self.t - 3_600_000,
-            end_ms: self.t,
+            start_ms: self.end_ms - 3_600_000,
+            end_ms: self.end_ms,
             step_ms: 60_000,
             peer_view: None,
         }
@@ -440,10 +441,10 @@ impl Harness {
     /// reason at the top of this file: an expectation produced by the
     /// code under test agrees with whatever that code chose.
     fn grouped_read(&self, fps: &str, gids: &str, back: i64) -> String {
-        let p = self.range();
-        let lower = p.start_ms - back;
-        let upper = p.end_ms;
-        let points = (p.end_ms - p.start_ms) / p.step_ms + 1;
+        let params = self.range();
+        let lower = params.start_ms - back;
+        let upper = params.end_ms;
+        let points = (params.end_ms - params.start_ms) / params.step_ms + 1;
         format!(
             "WITH {} AS grid_start, {} AS grid_step, {points} AS grid_n, {back} AS lookback,\n\
              \x20    CAST([{fps}], 'Array(UInt128)') AS fps,\n\
@@ -491,14 +492,14 @@ impl Harness {
              \x20                  reinterpretAsUInt64(value) = 9218868437227405314 AS stale\n\
              \x20           FROM metric_samples\n\
              \x20           WHERE org_id = '' AND unix_milli > {lower} AND unix_milli <= {upper} \
-             AND fingerprint IN fps\n\
+             AND fingerprint IN (fps)\n\
              \x20           UNION ALL\n\
              \x20           SELECT fingerprint, unix_milli AS ts, CAST(0, 'Float64') AS v, \
              CAST(1, 'UInt8') AS is_hist,\n\
              \x20                  reinterpretAsUInt64(sum) = 9218868437227405314 AS stale\n\
              \x20           FROM metric_hist_samples\n\
              \x20           WHERE org_id = '' AND unix_milli > {lower} AND unix_milli <= {upper} \
-             AND fingerprint IN fps\n\
+             AND fingerprint IN (fps)\n\
              \x20         )\n\
              \x20       )\n\
              \x20       WHERE NOT stale\n\
@@ -511,7 +512,7 @@ impl Harness {
              )\n\
              GROUP BY gid, run\n\
              ORDER BY gid, gi_start",
-            p.start_ms, p.step_ms
+            params.start_ms, params.step_ms
         )
     }
 
@@ -519,8 +520,8 @@ impl Harness {
     /// out by hand: the two selectors' sets over one window, as `ids0`, and
     /// the paired columns.
     fn merged_read(&self, back: i64) -> String {
-        let p = self.range();
-        let (lo, hi) = (p.start_ms - back, p.end_ms);
+        let params = self.range();
+        let (lo, hi) = (params.start_ms - back, params.end_ms);
         let tuple = "Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), \
                      Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8)";
         let hs: Vec<String> = HIST_COLUMNS
@@ -554,9 +555,9 @@ async fn harness(db: &str) -> Harness {
     init_db(&admin, &db).await;
     let client = ChClient::new(test_config(&db)).await.expect("connect");
     let now = now_ms();
-    let t = (now / 60_000) * 60_000;
+    let end_ms = (now / 60_000) * 60_000;
     let bucket = (now / ACTIVITY_BUCKET_MS) * ACTIVITY_BUCKET_MS;
-    seed(&client, t, bucket).await;
+    seed(&client, end_ms, bucket).await;
 
     let cache = Arc::new(LabelCache::new(
         ChClient::new(test_config(&db)).await.expect("connect"),
@@ -573,7 +574,7 @@ async fn harness(db: &str) -> Harness {
         admin,
         db,
         engine,
-        t,
+        end_ms,
     }
 }
 
@@ -602,9 +603,9 @@ fn plan_part_names(explain: &PlanExplain) -> Vec<String> {
         .collect()
 }
 
-fn sorted(mut v: Vec<String>) -> Vec<String> {
-    v.sort();
-    v
+fn sorted(mut texts: Vec<String>) -> Vec<String> {
+    texts.sort();
+    texts
 }
 
 // --------------------------------------------------------------- the tests
@@ -622,13 +623,14 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
 #[tokio::test]
 async fn every_statement_the_database_received_is_the_one_the_test_wrote_out() {
     skip_unless_live!();
-    let h = harness(&pulsus_testkit::test_db("pulsus_read_it_plan_parts_stmts")).await;
+    let harness = harness(&pulsus_testkit::test_db("pulsus_read_it_plan_parts_stmts")).await;
 
     // 1 — the aggregation, with the header.
-    let mark = now_micros(&h.admin).await;
-    h.explained(&format!("max by (status) ({METRIC}{{status=\"500\"}})"))
+    let mark = now_micros(&harness.admin).await;
+    harness
+        .explained(&format!("max by (status) ({METRIC}{{status=\"500\"}})"))
         .await;
-    let rows = settled_statements(&h.admin, &h.db, mark).await;
+    let rows = settled_statements(&harness.admin, &harness.db, mark).await;
     let got: Vec<String> = sorted(
         rows.iter()
             .map(|r| without_format_clause(&r.query).to_string())
@@ -639,16 +641,21 @@ async fn every_statement_the_database_received_is_the_one_the_test_wrote_out() {
     // one statement. The gid array is the group each fingerprint was
     // assigned in THIS process; the selector narrows to `status="500"`,
     // so the four matched series are one group and every gid is 0.
-    let want = sorted(vec![h.grouped_read(FPS_SQL, "0, 0, 0, 0", LOOKBACK_MS)]);
+    let want = sorted(vec![harness.grouped_read(
+        FPS_SQL,
+        "0, 0, 0, 0",
+        LOOKBACK_MS,
+    )]);
     assert_eq!(got, want, "the aggregation's one grouped statement");
 
     // 2 — the same query WITHOUT the header sends exactly the same two
     // statements. The chain is built only under the header, and it must
     // not move a byte of what is sent.
-    let mark = now_micros(&h.admin).await;
-    h.unexplained(&format!("max by (status) ({METRIC}{{status=\"500\"}})"))
+    let mark = now_micros(&harness.admin).await;
+    harness
+        .unexplained(&format!("max by (status) ({METRIC}{{status=\"500\"}})"))
         .await;
-    let rows = settled_statements(&h.admin, &h.db, mark).await;
+    let rows = settled_statements(&harness.admin, &harness.db, mark).await;
     let unexplained: Vec<String> = sorted(
         rows.iter()
             .map(|r| without_format_clause(&r.query).to_string())
@@ -659,12 +666,12 @@ async fn every_statement_the_database_received_is_the_one_the_test_wrote_out() {
     // 3 — two chains: one statement (issue #904 part 4), the two
     // selectors' listed reads in it, and the window carries the range as
     // well as the lookback.
-    let mark = now_micros(&h.admin).await;
-    h.explained(&format!(
+    let mark = now_micros(&harness.admin).await;
+    harness.explained(&format!(
         "rate({METRIC}{{status=\"500\"}}[5m]) / on (instance) rate({ERRORS}{{status=\"500\"}}[5m])"
     ))
     .await;
-    let rows = settled_statements(&h.admin, &h.db, mark).await;
+    let rows = settled_statements(&harness.admin, &harness.db, mark).await;
     let got: Vec<String> = sorted(
         rows.iter()
             .map(|r| without_format_clause(&r.query).to_string())
@@ -672,15 +679,15 @@ async fn every_statement_the_database_received_is_the_one_the_test_wrote_out() {
     );
     assert_eq!(
         got,
-        vec![h.merged_read(LOOKBACK_MS + RANGE_MS)],
+        vec![harness.merged_read(LOOKBACK_MS + RANGE_MS)],
         "the two chains' one statement"
     );
 
     // 4 — a query that sends nothing. The poll stops on stability without
     // ever seeing a row.
-    let mark = now_micros(&h.admin).await;
-    let explain = h.explained("time()").await;
-    let rows = settled_statements(&h.admin, &h.db, mark).await;
+    let mark = now_micros(&harness.admin).await;
+    let explain = harness.explained("time()").await;
+    let rows = settled_statements(&harness.admin, &harness.db, mark).await;
     assert!(
         rows.is_empty(),
         "time() sends no statement; the log holds {rows:?}"
@@ -696,9 +703,9 @@ async fn every_statement_the_database_received_is_the_one_the_test_wrote_out() {
     // duplicate `__name__` matcher of issue #85: this plans with the
     // concrete name `up` and one name matcher that excludes it, so the
     // selector resolves to no read at all.
-    let mark = now_micros(&h.admin).await;
-    let explain = h.explained(EXCLUDED_NAME).await;
-    let rows = settled_statements(&h.admin, &h.db, mark).await;
+    let mark = now_micros(&harness.admin).await;
+    let explain = harness.explained(EXCLUDED_NAME).await;
+    let rows = settled_statements(&harness.admin, &harness.db, mark).await;
     assert!(
         rows.is_empty(),
         "an excluded concrete name sends no statement; the log holds {rows:?}"
@@ -710,9 +717,9 @@ async fn every_statement_the_database_received_is_the_one_the_test_wrote_out() {
     // then yields no chunk and the engine sends nothing. An explain
     // object naming two reads here would describe a read the
     // database never performed (code review round 2).
-    let mark = now_micros(&h.admin).await;
-    let explain = h.explained(MISSING_METRIC).await;
-    let rows = settled_statements(&h.admin, &h.db, mark).await;
+    let mark = now_micros(&harness.admin).await;
+    let explain = harness.explained(MISSING_METRIC).await;
+    let rows = settled_statements(&harness.admin, &harness.db, mark).await;
     assert!(
         rows.is_empty(),
         "a metric the cache does not know sends no statement; the log holds {rows:?}"
@@ -733,7 +740,7 @@ async fn every_statement_the_database_received_is_the_one_the_test_wrote_out() {
 #[tokio::test]
 async fn the_plans_sql_parts_are_the_statements_the_database_received() {
     skip_unless_live!();
-    let h = harness(&pulsus_testkit::test_db("pulsus_read_it_plan_parts_names")).await;
+    let harness = harness(&pulsus_testkit::test_db("pulsus_read_it_plan_parts_names")).await;
 
     let cases: [(String, usize); 6] = [
         (format!("max by (status) ({METRIC}{{status=\"500\"}})"), 1),
@@ -753,9 +760,9 @@ async fn the_plans_sql_parts_are_the_statements_the_database_received() {
     ];
 
     for (query, plans) in cases {
-        let mark = now_micros(&h.admin).await;
-        let explain = h.explained(&query).await;
-        let rows = settled_statements(&h.admin, &h.db, mark).await;
+        let mark = now_micros(&harness.admin).await;
+        let explain = harness.explained(&query).await;
+        let rows = settled_statements(&harness.admin, &harness.db, mark).await;
 
         assert_eq!(
             explain.plans.len(),
@@ -782,7 +789,7 @@ async fn the_plans_sql_parts_are_the_statements_the_database_received() {
             rows.iter()
                 .flat_map(|r| r.tables.iter())
                 .map(|t| {
-                    t.strip_prefix(&format!("{}.", h.db))
+                    t.strip_prefix(&format!("{}.", harness.db))
                         .unwrap_or(t)
                         .to_string()
                 })
@@ -883,23 +890,23 @@ struct SeedLabelRow {
 async fn seed_series_rows(client: &ChClient, rows: &[SeedSeriesRow]) {
     let activity: Vec<SeedActivityRow> = rows
         .iter()
-        .map(|r| SeedActivityRow {
+        .map(|row| SeedActivityRow {
             org_id: String::new(),
-            day: r.unix_milli.div_euclid(86_400_000) as u16,
-            fingerprint: r.fingerprint,
-            metric_name: r.metric_name.clone(),
-            hours: 1u32 << (r.unix_milli.rem_euclid(86_400_000) / 3_600_000),
+            day: row.unix_milli.div_euclid(86_400_000) as u16,
+            fingerprint: row.fingerprint,
+            metric_name: row.metric_name.clone(),
+            hours: 1u32 << (row.unix_milli.rem_euclid(86_400_000) / 3_600_000),
         })
         .collect();
     let labels: Vec<SeedLabelRow> = rows
         .iter()
-        .map(|r| SeedLabelRow {
+        .map(|row| SeedLabelRow {
             org_id: String::new(),
-            metric_name: r.metric_name.clone(),
-            fingerprint: r.fingerprint,
-            labels: r.labels.clone(),
-            first_seen: r.unix_milli,
-            last_seen: r.unix_milli,
+            metric_name: row.metric_name.clone(),
+            fingerprint: row.fingerprint,
+            labels: row.labels.clone(),
+            first_seen: row.unix_milli,
+            last_seen: row.unix_milli,
         })
         .collect();
     client

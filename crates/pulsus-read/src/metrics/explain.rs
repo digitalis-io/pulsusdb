@@ -344,7 +344,9 @@ impl Trace {
             };
             match &node.kind {
                 StagedKind::Instant { level: Some(_), .. } => {}
-                StagedKind::Instant { push, level: None } => read(push.selector, runs),
+                StagedKind::Instant {
+                    push, level: None, ..
+                } => read(push.selector, runs),
                 StagedKind::Mem { shape, .. } => read(shape.selector, runs),
                 StagedKind::Range { fallbacks, .. } => {
                     for (id, side) in fallbacks {
