@@ -1750,7 +1750,8 @@ pub fn range_agg_expression(op: RangeAggOp) -> String {
             mean_fold()
         ),
         RangeAggOp::Count => "  toFloat64(length(vs)) AS agg".to_string(),
-        RangeAggOp::Group => String::new(),
+        // A group is here only with a member at the step.
+        RangeAggOp::Group => "  toFloat64(1) AS agg".to_string(),
         // The reference's replacement rule: replace when the comparison
         // says to or the accumulator is NaN, so the answer is the first
         // member holding the extremum of the non-NaN members, or the last

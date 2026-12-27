@@ -6,7 +6,7 @@
 //!
 //! - **shape B** (#549, #989): `sum`/`avg`/`min`/`max`/`count`/`group` over a
 //!   plain instant selector, one run statement;
-//! - **shape A** (#579): `sum`/`avg`/`count`/`min`/`max` over
+//! - **shape A** (#579): `sum`/`avg`/`count`/`min`/`max`/`group` over
 //!   `rate`/`irate`/`increase` of a plain range selector, one statement
 //!   per node, returning one row per group per step.
 //!
@@ -1532,6 +1532,7 @@ impl RangeAggOp {
             AggOp::Count => Some(RangeAggOp::Count),
             AggOp::Min => Some(RangeAggOp::Min),
             AggOp::Max => Some(RangeAggOp::Max),
+            AggOp::Group => Some(RangeAggOp::Group),
             _ => None,
         }
     }
