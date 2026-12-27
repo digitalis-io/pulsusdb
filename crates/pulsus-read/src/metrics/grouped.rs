@@ -144,9 +144,10 @@ impl MemberCounts for usize {
 ///
 /// `min`, `max`, `count` and `group` of the readings themselves are
 /// answered whatever the members hold. `sum` and `avg` (issue #989 step
-/// P5a), and every op over readings a number was applied to (step P5c), are
-/// the evaluator's own fold over float members; a node whose rows show a
-/// histogram member is discarded and its selector read in.
+/// P5a), `stddev`, `stdvar` and `quantile` (step P6a), and every op over
+/// readings a number was applied to (step P5c), are the evaluator's own fold
+/// over float members; a node whose rows show a histogram member is
+/// discarded and its selector read in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupedOp {
     Min,
@@ -1699,12 +1700,12 @@ impl RangeAggOp {
             AggOp::Min => Some(RangeAggOp::Min),
             AggOp::Max => Some(RangeAggOp::Max),
             AggOp::Group => Some(RangeAggOp::Group),
-            AggOp::Stddev | AggOp::Stdvar => None,
+            AggOp::Stddev => Some(RangeAggOp::Stddev),
+            AggOp::Stdvar => Some(RangeAggOp::Stdvar),
             AggOp::Quantile => param
                 .and_then(constant_of)
                 .and_then(Phi::of)
-                .map(RangeAggOp::Quantile)
-                .filter(|_| false),
+                .map(RangeAggOp::Quantile),
             _ => None,
         }
     }
@@ -1828,7 +1829,7 @@ pub fn decide(shape: &GroupedShape, members: &[Member], grid: Grid) -> GroupedPu
 /// name, so for them it is ascending fingerprint (issue #579 part 2). The
 /// statements fold by a member's position in this list, never by its
 /// fingerprint: the run statement's NaN payload rule, and the
-/// shape-A statement's compensated `sum` and `avg`.
+/// folds of [`RangeAggOp`], whose answer depends on the order.
 #[allow(clippy::type_complexity)]
 fn assign_groups(
     members: &[Member],

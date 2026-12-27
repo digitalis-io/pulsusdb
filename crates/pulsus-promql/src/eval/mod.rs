@@ -4215,7 +4215,7 @@ fn eval_step<N: Nodes>(
                 });
             };
 
-            if phi.is_nan() || !(0.0..=1.0).contains(&phi) {
+            if !functions::valid_quantile(phi) {
                 // Issue #128: `validateQuantile(q, args[0])`
                 // (functions.go:2084).
                 caches.annotations.borrow_mut().warning_at(
@@ -4340,7 +4340,7 @@ fn eval_step<N: Nodes>(
                 // `validateQuantile` per argument (`functions.go:2158`) —
                 // issue #128: each warning carries ITS argument's
                 // position (`args[i]`, `functions.go:2164`).
-                if phi.is_nan() || !(0.0..=1.0).contains(&phi) {
+                if !functions::valid_quantile(phi) {
                     caches.annotations.borrow_mut().warning_at(
                         q_pos.get(i).copied().unwrap_or(0),
                         crate::annotations::messages::invalid_quantile_warning(phi),
@@ -6994,8 +6994,7 @@ mod tests {
     /// Issue #129: a trim operator (`</`/`>/`) between two scalars —
     /// upstream `scalarBinop` panics `operator %q not allowed for Scalar
     /// operations` (`engine.go:3434`), surfaced as a query error;
-    /// `binop::scalar_scalar` has no fallible signature, so this must be
-    /// intercepted before it is ever called.
+    /// `binop::scalar_scalar` has no answer for it.
     #[test]
     fn trim_operator_between_two_scalars_is_a_scalar_op_error() {
         for (query, want_op) in [("1 </ 2", "</"), ("1 >/ 2", ">/")] {

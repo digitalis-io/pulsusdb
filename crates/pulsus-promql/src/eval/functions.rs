@@ -530,14 +530,11 @@ pub fn valid_quantile(phi: f64) -> bool {
 /// operator — upstream's own `quantile()` is likewise the single shared
 /// implementation for all three.
 pub(crate) fn quantile_of(phi: f64, values: &mut [f64]) -> f64 {
-    if values.is_empty() || phi.is_nan() {
+    if values.is_empty() {
         return f64::NAN;
     }
-    if phi < 0.0 {
-        return f64::NEG_INFINITY;
-    }
-    if phi > 1.0 {
-        return f64::INFINITY;
+    if let Some(answer) = answer_outside_quantiles(phi) {
+        return answer;
     }
     values.sort_by(|a, b| match (a.is_nan(), b.is_nan()) {
         (true, true) => std::cmp::Ordering::Equal,
@@ -858,14 +855,8 @@ pub fn histogram_quantile_with_monotonicity_report(
     quantile: f64,
     mut buckets: Vec<Bucket>,
 ) -> Result<(f64, MonotonicityReport), PromqlError> {
-    if quantile.is_nan() {
-        return Ok((f64::NAN, MonotonicityReport::NONE));
-    }
-    if quantile < 0.0 {
-        return Ok((f64::NEG_INFINITY, MonotonicityReport::NONE));
-    }
-    if quantile > 1.0 {
-        return Ok((f64::INFINITY, MonotonicityReport::NONE));
+    if let Some(answer) = answer_outside_quantiles(quantile) {
+        return Ok((answer, MonotonicityReport::NONE));
     }
     if buckets.is_empty() {
         return Err(PromqlError::HistogramBucket {

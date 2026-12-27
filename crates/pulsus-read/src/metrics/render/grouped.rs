@@ -256,7 +256,7 @@ fn run_samples(
 }
 
 /// P4r review: the one policy of how an op's runs compare and which flags
-/// they carry, read by both run forms. `min`, `max`, `sum` and `avg`
+/// they carry, read by both run forms. `min`, `max` and every fold
 /// compare a value by its bits (a NaN payload that does not change stays
 /// one run, and `-0.` and `0.` differ) and carry the float and histogram
 /// flags; `count` and `group` compare by value and carry none.
@@ -617,9 +617,9 @@ impl PerSeriesRuns {
 fn one_member_value(fold: RangeAggOp) -> &'static str {
     match fold {
         RangeAggOp::Sum | RangeAggOp::Avg => "if(is_hist, 0., v + 0.)",
-        RangeAggOp::Stdvar => "0.",
-        RangeAggOp::Stddev => "0.",
-        RangeAggOp::Quantile(_) => "0.",
+        RangeAggOp::Stdvar => "if(is_hist, 0., 0. + v * (v - v))",
+        RangeAggOp::Stddev => "if(is_hist, 0., sqrt(0. + v * (v - v)))",
+        RangeAggOp::Quantile(_) => "if(is_hist, 0., v * 1. + v * 0.)",
         // Reached by a node with numbers inside it (step P5c).
         RangeAggOp::Min | RangeAggOp::Max => "if(is_hist, 0., v)",
         RangeAggOp::Count | RangeAggOp::Group => "1.",
@@ -1927,7 +1927,20 @@ pub fn range_agg_expression(op: RangeAggOp) -> String {
         RangeAggOp::Count => "  toFloat64(length(vs)) AS agg".to_string(),
         RangeAggOp::Stdvar => deviation("m.3 / m.1"),
         RangeAggOp::Stddev => deviation("sqrt(m.3 / m.1)"),
-        RangeAggOp::Quantile(phi) => format!("  {} AS agg", number_text(phi.number())),
+        // `quantile_of`: the members sorted, NaN first, and the two beside
+        // the place `phi` names, each by its weight. Members that compare
+        // equal keep their order, which shows only between `0.` and `-0.`:
+        // the zeros are taken as they stand between the two sorted parts, a
+        // seventh of the time of a sort that also compares places.
+        RangeAggOp::Quantile(phi) => format!(
+            "  arrayConcat(arrayFilter(x -> isNaN(x), vs), arraySort(arrayFilter(x -> x < 0., vs)),\n\
+             \x20             arrayFilter(x -> x = 0., vs), arraySort(arrayFilter(x -> x > 0., vs))) AS sorted,\n\
+             \x20 {} * (toFloat64(length(vs)) - 1.) AS place,\n\
+             \x20 toUInt32(floor(place)) AS below,\n\
+             \x20 place - floor(place) AS weight,\n\
+             \x20 sorted[below + 1] * (1. - weight) + sorted[least(below + 2, length(vs))] * weight AS agg",
+            number_text(phi.number())
+        ),
         // A group is here only with a member at the step.
         RangeAggOp::Group => "  toFloat64(1) AS agg".to_string(),
         // The reference's replacement rule: replace when the comparison
@@ -1952,7 +1965,11 @@ pub fn range_agg_expression(op: RangeAggOp) -> String {
 /// The evaluator's Welford fold: `m` is the count, the mean and the sum of
 /// the squared differences; `value` reads `agg` from it.
 fn deviation(value: &str) -> String {
-    format!("  length('{value}') AS agg")
+    format!(
+        "  arrayFold((acc, x) -> (acc.1 + 1., acc.2 + (x - acc.2) / (acc.1 + 1.),\n\
+         \x20                        acc.3 + (x - acc.2) * (x - (acc.2 + (x - acc.2) / (acc.1 + 1.)))), vs, (0., 0., 0.)) AS m,\n\
+         \x20 {value} AS agg"
+    )
 }
 
 /// The evaluator's incremental mean from member `inf_at` on: the state is

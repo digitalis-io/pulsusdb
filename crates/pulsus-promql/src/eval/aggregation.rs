@@ -23,7 +23,7 @@ use xxhash_rust::xxh64::xxh64;
 
 use crate::annotations::{Annotations, go_float, messages};
 use crate::error::PromqlError;
-use crate::eval::functions::quantile_of;
+use crate::eval::functions::{quantile_of, valid_quantile};
 use crate::eval::labels::full_labels;
 use crate::math::KahanSum;
 use crate::plan::{AggOp, Grouping};
@@ -915,7 +915,7 @@ fn aggregate_quantile(
     // data)` + `expect warn`).
     // NaN is outside the range too (`contains` is false for NaN) — the
     // pin's three checks collapse into one.
-    if !(0.0..=1.0).contains(&phi) {
+    if !valid_quantile(phi) {
         annos.warning_at(param_pos, messages::invalid_quantile_warning(phi));
     }
 

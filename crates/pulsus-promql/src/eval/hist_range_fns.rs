@@ -979,7 +979,7 @@ pub fn eval_quantile_over_time_hist(
     }
     // NaN is outside the range too (`contains` is false for NaN) — the
     // pin's `IsNaN(q) || q < 0 || q > 1` collapses into one check.
-    if !(0.0..=1.0).contains(&phi) {
+    if !super::functions::valid_quantile(phi) {
         annos.warning_at(pos, messages::invalid_quantile_warning(phi));
     }
     let hist_present = floats.len() != samples.len();

@@ -26,13 +26,10 @@ pub fn histogram_quantile(
     pos: usize,
     annos: &mut Annotations,
 ) -> f64 {
-    if q < 0.0 {
-        return f64::NEG_INFINITY;
+    if let Some(answer) = super::functions::answer_outside_quantiles(q) {
+        return answer;
     }
-    if q > 1.0 {
-        return f64::INFINITY;
-    }
-    if h.count == 0.0 || q.is_nan() {
+    if h.count == 0.0 {
         return f64::NAN;
     }
 
