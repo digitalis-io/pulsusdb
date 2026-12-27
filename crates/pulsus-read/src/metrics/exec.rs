@@ -47,7 +47,7 @@ use pulsus_promql::{
 
 use super::charge::{ChargeRule, LabelledClass, Meter, Metered};
 use super::compiled::{CompiledQuery, Front, MemoryGate, MemoryMode};
-use super::explain::{Instead, Round, Trace};
+use super::explain::{Round, Trace};
 use super::labels::MetricSeriesGroup;
 use super::matcher::{DataWindow, DiscoveryFilter};
 use super::promql_recent::{Kind, Recent};
@@ -1767,7 +1767,7 @@ impl MetricsEngine {
             match own {
                 Planned::Read(read) => {
                     if let Some(trace) = explain.as_mut() {
-                        trace.own_read(&read);
+                        trace.raw_read(&read);
                     }
                     fetch_plans.push(read);
                 }
@@ -2534,9 +2534,9 @@ impl MetricsEngine {
                 if let Some(trace) = explain.as_mut() {
                     trace.declined(why);
                 }
-                self.read_declined(at, declined, |id, how, read| {
+                self.read_declined(at, declined, |id, read| {
                     if let Some(trace) = explain.as_mut() {
-                        trace.read_instead(round, id, how, &read);
+                        trace.raw_read(&read);
                     }
                     take(id, read);
                 })
@@ -2611,20 +2611,19 @@ impl MetricsEngine {
     }
 
     /// Issue #989 step 9b-3: a node declined while it is staged: its
-    /// selectors' reads, written and given to `take`, the one place, each
-    /// with how it reads its selector.
+    /// selectors' reads, written and given to `take`, the one place.
     fn read_declined(
         &self,
         at: At<'_, '_>,
         declined: Declined,
-        mut take: impl FnMut(SelectorId, Instead, SelectorFetchPlan),
+        mut take: impl FnMut(SelectorId, SelectorFetchPlan),
     ) -> Result<(), ReadError> {
         let At {
             cq, plan, scope, ..
         } = at;
         let mut fallback = |back: (SelectorId, Fallback)| {
             for (id, read) in self.write_fallbacks(cq, plan, [back], scope) {
-                take(id, Instead::Fallback, read);
+                take(id, read);
             }
         };
         match declined {
@@ -2639,7 +2638,7 @@ impl MetricsEngine {
                     ),
                     OwnRead::Groups(groups) => self.fan_out_plan(cq, groups, window)?,
                 };
-                take(id, Instead::Own, read);
+                take(id, read);
             }
             Declined::Routed(id, read) => fallback((id, Fallback::Routed(read))),
             Declined::Sides(sides) => sides
@@ -3836,7 +3835,7 @@ impl MetricsEngine {
         if let Some(trace) = explain {
             trace.declined(reason.record());
             for (_, fallback) in &written {
-                trace.fallback(fallback);
+                trace.raw_read(fallback);
             }
         }
         written
@@ -13569,7 +13568,11 @@ pub(super) mod verdict_tests {
             // A staged node, held and explained; or its selectors' reads.
             (product, "staged.push(", &["stage_round"]),
             (product, "trace.node(round, &node)", &["stage_round"]),
-            (product, "trace.read_instead(", &["stage_round"]),
+            (
+                product,
+                "trace.raw_read(",
+                &["read_selectors", "stage_round", "decline_node"],
+            ),
             (product, "form.declined(", &["stage_form"]),
             (product, "self.read_declined(", &["stage_round"]),
             // One statement, accepted at any length: the trait's default.

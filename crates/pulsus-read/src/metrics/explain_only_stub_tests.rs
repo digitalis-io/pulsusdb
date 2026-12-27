@@ -1400,12 +1400,7 @@ mod split_lookup {
         match note {
             Note::LookupStaged => "staged".to_string(),
             Note::Listed(n) => format!("listed {n}"),
-            Note::Fallback {
-                sql,
-                reason,
-                inside,
-            } => {
-                assert!(!sql.is_empty(), "a fallback names its statement");
+            Note::Fallback { reason, inside } => {
                 format!("fallback {reason:?} inside {inside:?}")
             }
         }
@@ -10296,7 +10291,9 @@ mod split_lookup {
 
                 /// How the explain and what was sent differ: each statement
                 /// sent with no stage of its own, and each stage whose
-                /// statement was not sent. A stage answers for one statement.
+                /// statement was not sent. A stage answers for one statement,
+                /// and for as many more as its note counts, alike but for the
+                /// series they name.
                 fn apart(explain: &crate::logql::PlanExplain, sent: &[String]) -> Vec<String> {
                     let is_sql = |s: &str| {
                         ["SELECT", "WITH", "("]
@@ -10309,15 +10306,50 @@ mod split_lookup {
                     };
                     let mut stages: Vec<_> =
                         explain.stages.iter().filter(|s| is_sql(&s.sql)).collect();
+                    let series = regex::Regex::new(r"'\d+'(?:, '\d+')*").expect("a pattern");
+                    let unnamed = |text: &str| series.replace_all(text, "#").into_owned();
                     let mut out = Vec::new();
+                    // The further statements each found stage's note counts.
+                    let mut more: Vec<(String, usize)> = Vec::new();
+                    let mut left = Vec::new();
                     for text in sent {
                         match stages.iter().position(|stage| same(text, &stage.sql)) {
-                            Some(at) => drop(stages.remove(at)),
+                            Some(at) => {
+                                let stage = stages.remove(at);
+                                let counted = stage.note.as_deref().and_then(|note| {
+                                    note.strip_prefix("(+")?.split(' ').next()?.parse().ok()
+                                });
+                                more.extend(counted.map(|count| (unnamed(&stage.sql), count)));
+                            }
+                            None => left.push(text),
+                        }
+                    }
+                    for text in left {
+                        let alike = unnamed(text);
+                        match more
+                            .iter_mut()
+                            .find(|(stage, count)| *count > 0 && *stage == alike)
+                        {
+                            Some((_, count)) => *count -= 1,
                             None => out.push(format!(
                                 "  sent, no stage {} {:?}",
                                 digest(text),
                                 text.chars().take(28).collect::<String>()
                             )),
+                        }
+                    }
+                    for (stage, count) in more.iter().filter(|(_, count)| *count > 0) {
+                        out.push(format!("  counted, not sent {count} {}", digest(stage)));
+                    }
+                    // A lookup said to be inside a statement below is in one.
+                    for (at, stage) in explain.stages.iter().enumerate() {
+                        let below = &explain.stages[at + 1..];
+                        if stage.sql == "label lookup: made inside a statement below"
+                            && !below
+                                .iter()
+                                .any(|next| next.sql.contains("FROM metric_series"))
+                        {
+                            out.push("  a lookup in no statement, not sent below".to_string());
                         }
                     }
                     out.sort();
@@ -10383,9 +10415,10 @@ mod split_lookup {
 
                 /// **T10-1**: the explain of every case of the earlier steps
                 /// and of [`cases`], whole and in order, explained and
-                /// explain-only, by each of [`ENGINES`], as step 9c writes it;
-                /// and each place where its stages and the statements sent
-                /// are not the same set.
+                /// explain-only, by each of [`ENGINES`].
+                /// **T10b-1**: in each its stages and the statements sent are
+                /// the same set, and a lookup said to be inside a statement
+                /// below is in one ([`apart`]).
                 #[tokio::test(flavor = "multi_thread")]
                 async fn t10_1_the_explain_is_what_the_base_writes() {
                     let mut got = String::new();
@@ -10406,6 +10439,21 @@ mod split_lookup {
                             got.push_str(&one(case, org, clustered).await);
                         }
                     }
+                    let mut case = "";
+                    let mut apart = Vec::new();
+                    for line in got.lines() {
+                        if line.starts_with("=== ") {
+                            case = line;
+                        }
+                        if ["  sent, no stage", "  counted, not sent"]
+                            .iter()
+                            .any(|start| line.starts_with(start))
+                            || line.contains(", not sent ")
+                        {
+                            apart.push(format!("{case}:{line}"));
+                        }
+                    }
+                    assert!(apart.is_empty(), "T10b-1:\n{}", apart.join("\n"));
                     compare(
                         "p10_explain.txt",
                         &got,
@@ -10516,6 +10564,26 @@ mod split_lookup {
                             empty(),
                             1,
                             [123_497, 142_657],
+                        ),
+                        (
+                            "declined, its reads merged",
+                            "sum(rate(m[5m]) / on(job) rate(n[5m]))",
+                            false,
+                            200,
+                            Some(12_000),
+                            empty(),
+                            1,
+                            [125_868, 138_055],
+                        ),
+                        (
+                            "declined, its reads apart",
+                            "sum(rate(m[5m]) / on(job) rate(n[5m]))",
+                            false,
+                            600,
+                            Some(12_000),
+                            empty(),
+                            3,
+                            [239_911, 240_665],
                         ),
                         (
                             "fan-out",
@@ -11169,6 +11237,13 @@ mod split_lookup {
                 ],
                 "{stages:?}"
             );
+            // T10b-2: the statement that reads the samples makes no lookup.
+            assert_eq!(
+                explain.stages[1].sql,
+                "label lookup: made inside a statement below"
+            );
+            assert!(sent[1].contains("FROM metric_series"), "{}", sent[1]);
+            assert!(!sent[2].contains("FROM metric_series"), "{}", sent[2]);
             assert_eq!(stages[3].1, Some("sent: every group has one member"));
             assert_eq!(explain.stages[3].sql, sent[2]);
             assert_eq!(explain.stages[2].sql, sent[1]);
