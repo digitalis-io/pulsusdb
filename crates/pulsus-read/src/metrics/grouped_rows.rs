@@ -26,10 +26,11 @@ pub struct GroupedRunRow {
     pub gi_end: u32,
     pub agg: f64,
     /// Bit 0: the group had a float member at this grid index. Bit 1: it
-    /// had a histogram member. `min`/`max` ignore histogram members, so
-    /// bit 0 clear is the reference's not-seen rule and the reader drops
-    /// the group there. A `sum` or `avg` with bit 1 set in any run is read
-    /// again from its samples.
+    /// had a histogram member. A plain `min`/`max` ignores histogram
+    /// members, so bit 0 clear is the reference's not-seen rule and the
+    /// reader drops the group there. Every other op with flags, `min`/`max`
+    /// with a number applied first among them, is read again from its
+    /// samples when bit 1 is set in any run.
     pub flags: u8,
 }
 

@@ -1415,10 +1415,12 @@ enum Members<'a> {
 ///              markers dropped
 /// dedup        the same without an exact repeat of the sample before
 /// samples      pts: (time, index, value[, previous time, previous value])
-///              rs: (index, previous value) of every reset
 /// buckets      c / d: each sample's count of step ends and of window
 ///              starts before it; lasts / firsts: each sample over the
 ///              steps it is the last / first of
+///              ks: (step, sample index, value) as one key and its value:
+///              every step's last value less its first, and the value
+///              before each reset once for each step that holds it
 /// windows      sts: (first, last, result, step) for each step with two
 ///              or more samples in its window
 /// series-step  part 1's arithmetic over first, last and result
@@ -1710,6 +1712,14 @@ fn labels_join(
 ///
 /// Issue #913 part 5: each step's first and last sample by where the
 /// sample falls on the regular grid, with no sort.
+///
+/// A step's `result` is its last value less its first, and the value before
+/// each reset in its window. The sample `j` that resets counts in the steps
+/// `[c[j], d[j - 1])`: those whose window holds it and the sample before it.
+/// `ks` holds each step's base at the key `step * 2^32` and each reset, for
+/// each such step, at `step * 2^32 + j`; sorted and cut at the bases, each
+/// step adds its own in the samples' order. With no reset in any window `ks`
+/// is the bases alone, and nothing is sorted.
 fn series_windows(gather: &str, carry: &str, range: &str, func: PushedRangeFn) -> String {
     // `irate` reads the last sample and the one before it, so each sample
     // carries its predecessor's time and value (`0`, `0.` for the first);
@@ -1729,26 +1739,25 @@ fn series_windows(gather: &str, carry: &str, range: &str, func: PushedRangeFn) -
     format!(
         "        SELECT fingerprint,{carry}
           arrayFilter(x -> x.1.2 > 0 AND x.2.2 > x.1.2, arrayZip(firsts, lasts,
-            if(empty(rs),
-               arrayMap((f, l) -> if(f.3 < 0., (l.3 - f.3) + 0., l.3 - f.3), firsts, lasts),
-               arrayMap((f, l) -> arrayCumSum(arrayPushFront(arrayMap(x -> x.2, arrayFilter(x -> x.1 > f.2 AND x.1 <= l.2, rs)),
-                                                            if(f.3 < 0., (l.3 - f.3) + 0., l.3 - f.3)))[-1], firsts, lasts)),
+            if(length(ks) = grid_n, ks.2,
+               arrayMap(x -> arrayCumSum(x)[-1], arraySplit((x, k) -> k % 4294967296 = 0, arraySort((x, k) -> k, ks.2, ks.1), arraySort(ks.1)))),
             range(grid_n))) AS sts
         FROM (
-          SELECT fingerprint,{carry} rs,
+          SELECT fingerprint,{carry}
             arrayConcat(arrayMap(g -> (grid_start + toInt64(g) * grid_step{marker_tail}, range(c[1])),
                         arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, c, arrayPushBack(arrayPopFront(c), toUInt32(grid_n))))) AS lasts,
             arrayConcat(arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, arrayPushFront(arrayPopBack(d), toUInt32(0)), d)),
-                        arrayMap(g -> (grid_start + toInt64(g) * grid_step - {range}{marker_tail}, range(d[-1], grid_n))) AS firsts
+                        arrayMap(g -> (grid_start + toInt64(g) * grid_step - {range}{marker_tail}, range(d[-1], grid_n))) AS firsts,
+            arrayConcat(arrayMap((f, l, g) -> (g * 4294967296, if(f.3 < 0., (l.3 - f.3) + 0., l.3 - f.3)), firsts, lasts, range(grid_n)),
+                        arrayFlatten(arrayMap((x, p, a, z) -> arrayMap(g -> (g * 4294967296 + x.2, p.3), range(a, if(x.3 < p.3, z, a))),
+                                              pts, arrayPushFront(arrayPopBack(pts), pts[1]), c, arrayPushFront(arrayPopBack(d), d[1])))) AS ks
           FROM (
-            SELECT fingerprint,{carry} pts, rs,
+            SELECT fingerprint,{carry} pts,
               arrayMap(x -> toUInt32(if(x.1 <= grid_start, 0, least(intDiv(x.1 - grid_start + grid_step - 1, grid_step), grid_n))), pts) AS c,
               arrayMap(x -> toUInt32(if(x.1 <= grid_start - {range}, 0, least(intDiv(x.1 - (grid_start - {range}) + grid_step - 1, grid_step), grid_n))), pts) AS d
             FROM (
               SELECT fingerprint,{carry}
-                {pts} AS pts,
-                arrayFilter(x -> x.1 > 0, arrayMap((y, yp, j) -> if(j > 1 AND y < yp, (toUInt32(j), yp), (toUInt32(0), 0.)),
-                                                    ys, arrayPushFront(arrayPopBack(ys), 0.), arrayEnumerate(ys))) AS rs
+                {pts} AS pts
               FROM (
                 SELECT fingerprint,{carry}
                   arrayFilter((t, k) -> k, arrayMap(x -> x.1, raw), keep) AS ts,
