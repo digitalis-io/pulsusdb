@@ -91,7 +91,9 @@ use pulsus_promql::Grouping;
 
 use crate::logql::escape::ch_string;
 
-use super::super::grouped::{Grid, GroupedOp, JoinOp, PushedRangeFn, RangeAggOp, RunForm};
+use super::super::grouped::{
+    FLOAT_FLAG, Grid, GroupedOp, HIST_FLAG, JoinOp, PushedRangeFn, RangeAggOp, RunForm,
+};
 use super::names::{self, Col, IdsFrom, Set, SideForm, member, scope, series_ids_decl};
 use super::routed::hist_n;
 use super::sample;
@@ -260,15 +262,11 @@ struct RunPolicy {
     bitwise: bool,
 }
 
-/// The run flags' two bits: a float member, a histogram member.
-const FLOAT_FLAG: u8 = 1;
-const HIST_FLAG: u8 = 2;
-
 impl RunPolicy {
     fn of(op: GroupedOp) -> Self {
         let bitwise = match op {
             GroupedOp::Min | GroupedOp::Max => true,
-            GroupedOp::Count | GroupedOp::Group => false,
+            GroupedOp::Count | GroupedOp::Group | GroupedOp::Sum | GroupedOp::Avg => false,
         };
         RunPolicy {
             flags: op.carries_flags(),
@@ -599,7 +597,7 @@ fn per_series_runs(op: GroupedOp) -> PerSeriesRuns {
     // One member a group: the group's value at a point is its reading.
     let val = match op {
         GroupedOp::Min | GroupedOp::Max => "if(is_hist, 0., v)",
-        GroupedOp::Count | GroupedOp::Group => "toUInt32(1)",
+        GroupedOp::Count | GroupedOp::Group | GroupedOp::Sum | GroupedOp::Avg => "toUInt32(1)",
     };
     let policy = RunPolicy::of(op);
     let (kind, out) = if policy.flags {
@@ -685,6 +683,10 @@ fn run_assembly(
 /// histogram one included; `group` 1. `sep` is the text between the
 /// all-NaN result and the extremum (the caller's layout); `typed` writes
 /// `count` and `group` as `UInt32`, as the raw rows decode them.
+/// Stub: step P5a.
+#[cfg(test)]
+const VALUES_IN_ORDER: &str = "";
+
 fn point_agg(op: GroupedOp, sep: &str, typed: bool) -> String {
     match op {
         GroupedOp::Min | GroupedOp::Max => {
@@ -703,6 +705,8 @@ fn point_agg(op: GroupedOp, sep: &str, typed: bool) -> String {
         GroupedOp::Count => "count()".to_string(),
         GroupedOp::Group if typed => "toUInt32(1)".to_string(),
         GroupedOp::Group => "1".to_string(),
+        // Stub: step P5a.
+        GroupedOp::Sum | GroupedOp::Avg => "1".to_string(),
     }
 }
 
@@ -5166,6 +5170,119 @@ mod tests {
                 per_point.contains("arrayJoin(range("),
                 "{op:?}: {per_point}"
             );
+        }
+    }
+
+    /// The run statements of `sum` and `avg`, for both tenants, headed `--
+    /// <op> <form> '<tenant>'`: listed raw at an instant, one row a point
+    /// and one series a group, by the member statement, and at a level in
+    /// both forms: what `p5a_folds.txt` holds (T-P5a-7).
+    fn p5a_folds_text() -> String {
+        let (range, lo, hi) = p4r_range();
+        let instant = Grid { points: 1, ..range };
+        let fps: Vec<FpLiteral> = [11u128, 205, 9_000_000]
+            .map(|value| Fingerprint::from_raw(value).sql_literal())
+            .to_vec();
+        let by_i = Grouping {
+            without: false,
+            labels: vec!["i".to_string()],
+        };
+        // What sends each form: two of the series in one group, or none.
+        let groups = |form: RunForm| match form {
+            RunForm::PerPoint => [0, 1, 0],
+            RunForm::PerSeries => [0, 1, 2],
+        };
+        let mut out = String::new();
+        let mut block = |head: String, sql: String| out.push_str(&format!("-- {head}\n{sql}\n"));
+        for (org, tenant) in [
+            (
+                "",
+                Tenant::from_header(None, false).expect("the empty tenant"),
+            ),
+            ("t2", tenant_named("t2")),
+        ] {
+            for op in [GroupedOp::Sum, GroupedOp::Avg] {
+                for (name, grid, until, form) in [
+                    ("instant", instant, range.start_ms, RunForm::PerPoint),
+                    ("range", range, hi, RunForm::PerPoint),
+                    ("range, one a group", range, hi, RunForm::PerSeries),
+                ] {
+                    let sql = grouped_fetch(
+                        &tenant,
+                        "metric_samples",
+                        "metric_hist_samples",
+                        &fps,
+                        &groups(form),
+                        grid,
+                        lo,
+                        until,
+                        op,
+                        RunShape::of(grid, lo, until, form),
+                    );
+                    block(format!("{op:?} {name} '{org}'"), sql);
+                }
+                let sql = grouped_fetch_by_mem(
+                    &tenant,
+                    "metric_samples",
+                    "metric_hist_samples",
+                    "SELECT 2",
+                    "SELECT 1",
+                    Some(&by_i),
+                    false,
+                    range,
+                    lo,
+                    hi,
+                    op,
+                    Some(100),
+                    is_instant(range, lo, hi),
+                );
+                block(format!("{op:?} by member '{org}'"), sql);
+                for form in [RunForm::PerPoint, RunForm::PerSeries] {
+                    let sql = level_runs_fetch(
+                        &tenant,
+                        "metric_samples_60s",
+                        "metric_hist_samples",
+                        "shardNum()",
+                        2,
+                        "HIST_PARTS",
+                        &fps,
+                        &groups(form),
+                        range,
+                        (lo, hi),
+                        op,
+                        form,
+                    );
+                    block(format!("{op:?} level {form:?} '{org}'"), sql);
+                }
+            }
+        }
+        out
+    }
+
+    /// **T-P5a-7**: the run statements of `sum` and `avg` are the committed
+    /// ones; each folds the members' values in member order, by the same
+    /// stage a pushed `sum(rate(…))` runs, and carries its flags; one series
+    /// a group has nothing to fold.
+    #[test]
+    fn t_p5a_7_the_folds_statements_are_the_committed_ones() {
+        let got = p5a_folds_text();
+        if let Ok(path) = std::env::var("P5A_WRITE") {
+            std::fs::write(path, &got).expect("write the folds' texts");
+        }
+        let want = include_str!("../../../tests/golden/promql_compiler/p5a_folds.txt");
+        assert_eq!(got, want, "T-P5a-7: the folds' texts");
+        let blocks: Vec<&str> = got.split("\n-- ").collect();
+        assert_eq!(blocks.len(), 24);
+        for block in blocks {
+            let head = block.lines().next().unwrap_or("");
+            let op = match head.contains("Sum") {
+                true => RangeAggOp::Sum,
+                false => RangeAggOp::Avg,
+            };
+            let folds = !head.contains("one a group") && !head.contains("PerSeries");
+            assert_eq!(block.contains(&range_agg_expression(op)), folds, "{head}");
+            assert_eq!(block.contains(VALUES_IN_ORDER), folds, "{head}");
+            assert!(block.contains("AS flags"), "{head}");
         }
     }
 

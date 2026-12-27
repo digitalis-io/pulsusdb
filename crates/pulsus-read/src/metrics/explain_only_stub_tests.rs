@@ -3658,7 +3658,7 @@ mod split_lookup {
                 "f",
                 push_case(
                     empty_reads(),
-                    "sum by (job) (m)",
+                    "stddev by (job) (m)",
                     range(NOW_MS - HOUR, NOW_MS),
                     None,
                 ),
@@ -5049,11 +5049,13 @@ mod split_lookup {
     /// Issue #989 step 9c: a statement's settings are built once, not copied
     /// to be sent: A and AS count −57, bytes −2,500; SF, SFS and SB count
     /// −54, bytes −2,402; SF's and SB's peak −2,602.
+    /// Issue #989 step P5a: a staged node has room for its selector's unsent
+    /// read: A and AS bytes +16, in both tenants; count and peak unchanged.
     const WHOLE_A: [WholeWant; 2] = [
         want(
             None,
             242_827,
-            30_737_390,
+            30_737_406,
             7_182_122,
             [321_062, 313_178, 7_182_122],
             376_360,
@@ -5062,7 +5064,7 @@ mod split_lookup {
         want(
             Some("t2"),
             242_827,
-            30_737_422,
+            30_737_438,
             7_182_122,
             [321_062, 313_178, 7_182_122],
             376_364,
@@ -5073,7 +5075,7 @@ mod split_lookup {
         want(
             None,
             118_661,
-            13_967_216,
+            13_967_232,
             3_557_146,
             [218_162, 210_278, 3_557_146],
             275_450,
@@ -5082,7 +5084,7 @@ mod split_lookup {
         want(
             Some("t2"),
             118_661,
-            13_967_248,
+            13_967_264,
             3_557_146,
             [218_162, 210_278, 3_557_146],
             275_454,
@@ -6382,6 +6384,95 @@ mod split_lookup {
             }
             super::super::super::exec::LEVEL_INSTANT_SET.with(|s| s.set(None));
             assert!(failures.is_empty(), "T-P9-15:\n{}", failures.join("\n"));
+        }
+
+        /// A raw instant's one run, value 7 over grid indexes 2 to 5.
+        fn raw_instant_run(flags: u8) -> Reply {
+            let mut row = Vec::new();
+            for cell in [0u32, 2, 5] {
+                row.extend_from_slice(&cell.to_le_bytes());
+            }
+            row.extend_from_slice(&7f64.to_le_bytes());
+            row.push(flags);
+            Reply::Rows(level_runs_header()[1..6].to_vec(), row)
+        }
+
+        /// **T-P5a-3**: a `sum` or `avg` read raw whose rows show a
+        /// histogram member is declined and its selector read in, one more
+        /// statement; one whose rows show none is one statement, as `max` is
+        /// either way. At a level, its own count seeing one pushes it again
+        /// raw first: three statements.
+        #[tokio::test]
+        async fn t_p5a_3_a_fold_over_histograms_reads_its_selector_in() {
+            let paired = "(SELECT toUInt8(3) AS arm";
+            let mut failures = Vec::new();
+            for (case, op, routed, flags, want) in [
+                ("float", "sum", false, 1u8, 1usize),
+                ("float", "avg", false, 1, 1),
+                ("float", "max", false, 1, 1),
+                ("histogram", "sum", false, 2, 2),
+                ("histogram", "avg", false, 2, 2),
+                ("histogram", "max", false, 2, 1),
+                ("mixed", "sum", false, 3, 2),
+                ("mixed", "avg", false, 3, 2),
+                ("mixed", "max", false, 3, 1),
+                ("level", "sum", true, 2, 3),
+                ("level", "avg", true, 2, 3),
+                ("level", "max", true, 2, 2),
+            ] {
+                let mode = Mode::Needles {
+                    routes: vec![
+                        ("metric_samples_720s", level_hist_n(1)),
+                        (paired, Reply::Empty(paired_header())),
+                    ],
+                    otherwise: raw_instant_run(flags),
+                };
+                for org in [None, Some("t2")] {
+                    let query = format!("{op} by (job) (m)");
+                    let (got, sent) = run(mode.clone(), &query, org, routed, 1_000).await;
+                    let read_in = sent.iter().filter(|sql| sql.contains(paired)).count();
+                    let pushes = sent.iter().filter(|sql| is_mem_push(sql)).count();
+                    let falls_back = usize::from(op != "max" && flags != 1);
+                    if got.is_err() || (sent.len(), read_in, pushes) != (want, falls_back, 1) {
+                        failures.push(format!(
+                            "{case} {op} {org:?}: {got:?}, {} sent, {read_in} read in, {pushes} pushed",
+                            sent.len()
+                        ));
+                    }
+                }
+            }
+            assert!(failures.is_empty(), "T-P5a-3:\n{}", failures.join("\n"));
+        }
+
+        /// **T-P5a-4**: what an explain-only run says may follow a node of
+        /// each op, raw: the selector's read for a fold, nothing for `max`.
+        #[tokio::test]
+        async fn t_p5a_4_explain_only_says_a_fold_may_read_in() {
+            for (op, want) in [("sum", 1), ("avg", 1), ("max", 0), ("count", 0)] {
+                let answering = StubServer::start(Mode::Code(60));
+                let labels = StubServer::start(Mode::Code(60));
+                let engine = engine_over(
+                    &answering,
+                    cache(&labels, 1_000, 200).await,
+                    metrics_config(),
+                )
+                .await
+                .explain_only();
+                let expr = pulsus_promql::parse(&format!("{op} by (job) (m)")).expect("parses");
+                let answer = engine
+                    .query_explain_only(&tenant(None), &expr, &grid(), None, false)
+                    .await
+                    .expect("explains");
+                let of_node = answer
+                    .explain
+                    .undetermined
+                    .iter()
+                    .filter(|entry| entry.starts_with("node "))
+                    .count();
+                assert_eq!(of_node, want, "{op}: {:?}", answer.explain.undetermined);
+                assert_eq!(answer.statements.len(), 1, "{op}");
+                assert_eq!(answering.answered(), 0, "{op}: a statement was sent");
+            }
         }
 
         /// **T-P9-10**: an instant whose level node lists no series (kept with
@@ -9529,7 +9620,10 @@ mod split_lookup {
                 /// more than recorded ([`held`]), to the byte, whatever their
                 /// rows decide: kept at a level; pushed again raw; followed by
                 /// a listed read; declined; in doubt. Step 10: its level
-                /// instants no more than step 9c's.
+                /// instants no more than step 9c's. Step P5a: explained, its
+                /// twelve and forty level instants +96 and +8 bytes, and forty
+                /// again raw +184: a staged node's room for its selector's
+                /// unsent read.
                 #[test]
                 fn t9b7_2_no_outcome_holds_more() {
                     let instant = |k: usize| format!("max by (job) (m) * {}", k + 1);
@@ -9581,7 +9675,7 @@ mod split_lookup {
                             true,
                             answered(),
                             12,
-                            [283696, 379922],
+                            [283696, 380018],
                         ),
                         (
                             "forty level instants",
@@ -9589,7 +9683,7 @@ mod split_lookup {
                             true,
                             answered(),
                             40,
-                            [1312536, 1968158],
+                            [1312536, 1968166],
                         ),
                         (
                             "forty level ranges",
@@ -9613,7 +9707,7 @@ mod split_lookup {
                             true,
                             again(),
                             81,
-                            [1339285, 2013972],
+                            [1339285, 2014156],
                         ),
                         (
                             "one that a read follows",

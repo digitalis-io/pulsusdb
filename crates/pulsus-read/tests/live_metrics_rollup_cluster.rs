@@ -1014,6 +1014,124 @@ async fn a_two_table_statement_keeps_the_local_replica() {
     .await;
 }
 
+/// **T-P5a-10** (issue #989 step P5a): a pushed instant selector skips a
+/// lagging replica. Shard 1's first replica stops fetching `metric_samples`
+/// while ten more minutes of every series land through its second. An engine
+/// on the first, its label cache warm, answers each of the six ops, one
+/// series a group and an instant query as the samples read in do, to the
+/// newest step, reads shard 1's part on the second replica alone, and reads
+/// nothing on the first.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p5a_10_a_pushed_instant_selector_skips_a_lagging_replica() {
+    if skipping() {
+        return;
+    }
+    let f = fixture(
+        pulsus_testkit::test_db("pulsus_read_it_rollup_cluster_p5a10"),
+        &[("m", 0)],
+        true,
+    )
+    .await;
+    let cache = cold_cache(&f).await;
+    cache.refresh().await.expect("refresh");
+    let table = format!("{}.metric_samples", f.db);
+    exec(&f.shard1, &format!("SYSTEM STOP FETCHES {table}")).await;
+    exec(
+        &f.shard1b,
+        &format!(
+            "INSERT INTO {}.metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
+             SETTINGS insert_distributed_sync = 1 \
+             SELECT '', toInt64(toUnixTimestamp64Milli(now64(3))), 0, 'm', {}, \
+                    toInt64({}) + toInt64(i) * 15000 + 2000, toFloat64(1000 + s) \
+             FROM (SELECT toUInt32(a.number) AS s, b.number AS i FROM numbers(40) AS a, numbers(40) AS b)",
+            f.db,
+            fp_of(0),
+            f.hi
+        ),
+    )
+    .await;
+    let delay_sql = format!(
+        "SELECT toString(absolute_delay) AS t FROM system.replicas \
+         WHERE database = '{}' AND table = 'metric_samples'",
+        f.db
+    );
+    let mut lag = 0u64;
+    for _ in 0..60 {
+        lag = text_on(&f.shard1, &delay_sql).await.parse().unwrap_or(0);
+        if lag >= 5 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(lag >= 5, "shard1 lags {lag} s after a minute");
+    let (lagging, current) = (
+        text_on(&f.shard1, "SELECT hostName() AS t").await,
+        text_on(&f.shard1b, "SELECT hostName() AS t").await,
+    );
+    let tenant = Tenant::from_header(None, false).expect("the empty tenant");
+    let range = MetricQueryParams {
+        start_ms: f.hi - 10 * MIN,
+        end_ms: f.hi + 9 * MIN,
+        step_ms: MIN,
+        peer_view: None,
+    };
+    let instant = MetricQueryParams {
+        start_ms: range.end_ms,
+        step_ms: 0,
+        ..range.clone()
+    };
+    let mut failures = Vec::new();
+    for (query, params) in [
+        ("sum(m)", &range),
+        ("avg(m)", &range),
+        ("max(m)", &range),
+        ("min(m)", &range),
+        ("count(m)", &range),
+        ("group(m)", &range),
+        ("sum by (s) (m)", &range),
+        ("max by (s) (m)", &range),
+        ("sum(m)", &instant),
+        ("max(m)", &instant),
+    ] {
+        let expr = parse(query).expect("parse");
+        let comment = format!("{}_p5a10_{}", f.db, uuid::Uuid::new_v4().simple());
+        let mut answers = Vec::new();
+        for push in [true, false] {
+            let engine = MetricsEngine::new(
+                ChClient::new(shard1_config(&f.db)).await.expect("connect"),
+                Arc::clone(&cache),
+                MetricsConfig {
+                    max_replica_delay_secs: 5,
+                    ..engine_config(&f.db)
+                },
+            );
+            let engine = if push {
+                engine.with_query_log_comment(&comment)
+            } else {
+                engine.without_push()
+            };
+            let (answer, _) = engine.query(&tenant, &expr, params).await.expect("query");
+            answers.push(format!("{answer:?}"));
+        }
+        if answers[0] != answers[1] {
+            failures.push(format!("{query}: the pushed answer is another"));
+        }
+        let hosts = hosts_reading_local(&f, &comment, &table).await;
+        if hosts.contains(&lagging) || !hosts.contains(&current) {
+            failures.push(format!(
+                "{query}: {hosts:?} read it; {lagging} lags, {current} does not"
+            ));
+        }
+        let pushed = statements(&f.shard1, &comment).await;
+        if !matches!(&pushed[..], [one] if one.contains(" AS grid_start")) {
+            failures.push(format!("{query}: sent {pushed:#?}"));
+        }
+    }
+    exec(&f.shard1, &format!("SYSTEM START FETCHES {table}")).await;
+    drop_database(&f.bootstrap, &f.db).await;
+    assert!(failures.is_empty(), "T-P5a-10:\n{}", failures.join("\n"));
+}
+
 // ------------------------------------------------ issue #579 part 5, T17
 
 /// Every top-level statement shard 1 ran under `comment`, finished or
@@ -10589,6 +10707,286 @@ async fn t_p4b_1_a_level_node_answers_as_main() {
         failures.push(format!("{seen} uncapped runs, want 108"));
     }
     assert!(failures.is_empty(), "T-P4b-1:\n{}", failures.join("\n"));
+}
+
+/// T-P5a-6's requests: a name, the query, its grid, whether the short cache
+/// is used, and the statements the pushed request sends.
+fn p5a_cases(anchor: i64) -> Vec<(&'static str, &'static str, MetricQueryParams, bool, usize)> {
+    let raw = || cc_range(anchor, 2 * HOUR, 15_000);
+    let level = || cc_range(anchor, 4 * HOUR, MIN);
+    let level_off = || MetricQueryParams {
+        start_ms: anchor - 4 * HOUR + 20_000,
+        end_ms: anchor,
+        step_ms: 30_000,
+        peer_view: None,
+    };
+    let long = || cc_range(anchor, 48 * HOUR, 5 * MIN);
+    let named = r#"avg by (job) ({job="x",i=~".+"})"#;
+    vec![
+        ("raw sum", "sum by (job) (gs)", raw(), false, 1),
+        ("raw avg", "avg(gs)", raw(), false, 1),
+        ("raw one a group", "avg by (i) (gs)", raw(), false, 1),
+        ("instant", "sum(gs)", cc_instant(anchor), false, 1),
+        ("level sum", "sum by (job) (gs)", level(), false, 1),
+        ("level avg", "avg by (job) (gs)", level(), false, 1),
+        (
+            "level off the grid",
+            "avg by (job) (gs)",
+            level_off(),
+            false,
+            1,
+        ),
+        ("level one a group", "sum by (i) (gs)", level(), false, 1),
+        ("long level", "avg(gs)", long(), false, 1),
+        ("looked up raw", "avg(w_total)", raw(), true, 1),
+        ("looked up level", "sum(w_total)", level(), true, 1),
+        ("no name", named, raw(), false, 1),
+        (
+            "no name, histogram",
+            r#"sum by (__name__) ({job="x"})"#,
+            raw(),
+            false,
+            2,
+        ),
+        ("two nodes", "sum(gs) / sum(w_total)", level(), false, 2),
+        // The second node reads the first one's series again.
+        ("overlap", r#"sum(gs{i="a"}) / sum(gs)"#, raw(), false, 2),
+        // The selector itself beside its sum: its read and the node name the
+        // same series.
+        (
+            "beside its own",
+            "gs / on (job) group_left sum by (job) (gs)",
+            raw(),
+            false,
+            2,
+        ),
+        // Two reads beside a node, not merged for it: the same series in both.
+        (
+            "overlap beside",
+            r#"gs{i="a"} / gs * scalar(sum(w_total))"#,
+            raw(),
+            false,
+            3,
+        ),
+        (
+            "inside",
+            "abs(sum by (job) (gs)) * 2 or avg(w_total)",
+            level(),
+            false,
+            2,
+        ),
+        ("histogram raw", "sum(h)", raw(), false, 2),
+        ("histogram avg raw", "avg(h)", raw(), false, 2),
+        ("histogram level", "sum(h)", level(), false, 3),
+        // At most 256 series: a lookup, the listed node, the read in.
+        ("histogram looked up", "sum by (i) (h)", raw(), true, 3),
+        // A lookup of more than 256 series, thrown away; the members looked up
+        // inside, one a group; the listed statement; the read in.
+        (
+            "looked up inside, histogram",
+            "sum by (i) (wide)",
+            raw(),
+            true,
+            4,
+        ),
+        // The same with no name and no lookup: the listed statement
+        // that follows, the read in.
+        (
+            "no name, one a group, histogram",
+            r#"sum by (__name__, i, instance) ({job="x"})"#,
+            raw(),
+            false,
+            3,
+        ),
+        (
+            "mixed names",
+            r#"sum by (__name__) ({__name__=~"gs|h"})"#,
+            raw(),
+            false,
+            2,
+        ),
+        // One group of both kinds: no point, and a warning.
+        ("mixed group", r#"avg({__name__=~"gs|h"})"#, raw(), false, 2),
+    ]
+}
+
+/// `wide`, 300 series the caches do not hold, in both tenants with other
+/// values: 299 of floats every 15 s and one of histograms, over the last
+/// three hours.
+async fn p5a_land_wide(fixture: &Fixture) {
+    let fingerprint = cc_fp("wide", 0).replace(", 0)", ", s)");
+    let (hour, hours) = cc_hours(fixture.hi - 3 * HOUR, fixture.hi);
+    let scrapes = 3 * HOUR / CC_SCRAPE;
+    for (index, org) in CC_TENANTS.iter().enumerate() {
+        let factor = index + 2;
+        for sql in [
+            format!(
+                "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
+                 {CC_DIST}SELECT '{org}', toInt64(toUnixTimestamp64Milli(now64(3))), 2, 'wide', {fingerprint}, \
+                        toInt64({hour}) + toInt64(h.number) * {HOUR} + 1000, \
+                        concat('{{\"i\":\"', toString(s), '\",\"job\":\"wide\"}}'), s = 0 \
+                 FROM (SELECT toUInt32(number) AS s FROM numbers(300)) AS w, numbers({hours}) AS h"
+            ),
+            format!(
+                "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
+                 {CC_DIST}SELECT '{org}', toInt64(toUnixTimestamp64Milli(now64(3))), 0, 'wide', {fingerprint}, \
+                        toInt64({hi}) - toInt64(n.number) * {CC_SCRAPE}, toFloat64((n.number + s) % 50) * {factor} \
+                 FROM (SELECT toUInt32(number + 1) AS s FROM numbers(299)) AS w, numbers({scrapes}) AS n",
+                hi = fixture.hi
+            ),
+            format!(
+                "INSERT INTO metric_hist_samples_dist (org_id, fingerprint, unix_milli, schema, zero_threshold, zero_count, \
+                                                       count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, \
+                                                       neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values) \
+                 {CC_DIST}SELECT '{org}', {fingerprint}, toInt64({hi}) - toInt64(number) * {CC_SCRAPE}, 0, 0., 0, 4 * {factor}, \
+                        5. * {factor}, [0], [3], [1, 1, -1], [], [], [], [] \
+                 FROM (SELECT number, toUInt32(0) AS s FROM numbers({scrapes}))",
+                hi = fixture.hi
+            ),
+        ] {
+            exec(&fixture.shard1, &sql).await;
+        }
+    }
+}
+
+/// **T-P5a-6**: `sum` and `avg` over a plain selector on the cluster, both
+/// tenants (other values), raw and at a level, listed, looked up and with
+/// no name, over floats, histograms and both: the pushed request answers
+/// what the evaluator answers over the samples read in, to the last digit,
+/// in the series' order and with its annotations, and sends the statements
+/// its case names, one of them a pushed node but where the series are
+/// looked up at a level, which is read in; its explain shows the node's
+/// statement where there is one, and a node declined where it
+/// held a histogram.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p5a_6_a_pushed_fold_answers_the_evaluator_on_the_cluster() {
+    if skipping() {
+        return;
+    }
+    let anchor = cc_text_anchor().await;
+    let landed = p4b_database(&pulsus_testkit::test_db("pulsus_read_it_p5a"), anchor, 0).await;
+    p5a_land_wide(&landed.f).await;
+    let stamp = format!("{}_p5a_{}", landed.f.db, std::process::id());
+    let mut failures = Vec::new();
+    let mut runs = Vec::new();
+    for (number, (name, query, params, short, statements)) in
+        p5a_cases(anchor).into_iter().enumerate()
+    {
+        let expr = parse(query).expect("parses");
+        for org in CC_TENANTS {
+            let comment = format!("{stamp}_{number}_{org}");
+            let mut answers = Vec::new();
+            for push in [true, false] {
+                let cache = if short { &landed.short } else { &landed.warm };
+                let engine = MetricsEngine::new(
+                    ChClient::new(shard1_config(&landed.f.db))
+                        .await
+                        .expect("connect"),
+                    Arc::clone(cache),
+                    engine_config(&landed.f.db),
+                )
+                .with_rollup_levels(Arc::clone(&landed.slot))
+                .with_now_ms(anchor + MIN);
+                let engine = if push {
+                    engine.with_query_log_comment(&comment)
+                } else {
+                    engine.without_push()
+                };
+                let (result, notes, explain) = engine
+                    .query_explained(&cc_tenant(org), &expr, &params)
+                    .await
+                    .unwrap_or_else(|error| panic!("{name} '{org}' {push}: {error:?}"));
+                let stages = |stage_name: &str| {
+                    let named = explain
+                        .stages
+                        .iter()
+                        .filter(|stage| stage.name == stage_name);
+                    named.count()
+                };
+                let holds = name.contains("histogram") || name.contains("mixed");
+                let want = (push && name != "looked up level", push && holds);
+                if (stages("grouped_fetch") > 0, stages("pushed_aggregate") > 0) != want {
+                    failures.push(format!("{name} '{org}' {push}: {:?}", explain.stages));
+                }
+                answers.push(format!("{:?}\n{result:?}", notes.as_strings(query, 10, 10)));
+            }
+            if answers[0] != answers[1] {
+                failures.push(format!("{name} '{org}': the answers differ"));
+            }
+            if answers[1].contains("labels") == (name == "mixed group") {
+                failures.push(format!("{name} '{org}': {}", answers[1]));
+            }
+            runs.push((name, org, comment, statements, answers.swap_remove(1)));
+        }
+    }
+    // The tenants' values differ, so an answer from the other's rows shows.
+    for pair in runs.chunks(2) {
+        if pair[0].0 != "mixed group" && pair[0].4 == pair[1].4 {
+            failures.push(format!("{}: both tenants answer alike", pair[0].0));
+        }
+    }
+    let logged = p4b_logged(&landed.f, &stamp).await;
+    for (name, org, comment, statements, _) in &runs {
+        let sent = logged.get(comment).cloned().unwrap_or_default();
+        let node = sent
+            .iter()
+            .find(|(sql, _)| sql.contains(" AS grid_start"))
+            .map(|(_, settings)| settings.as_str());
+        // Looked up at a level, no plain selector is a node: `max` neither.
+        let pushed = *name != "looked up level";
+        if sent.len() != *statements || node.is_some() != pushed {
+            failures.push(format!(
+                "{name} '{org}': {} statements, want {statements}; a node {node:?}, want {pushed}",
+                sent.len()
+            ));
+        }
+        // Listed, a node has the replica settings (the two at the server's
+        // defaults are not logged), and no join's.
+        let listed = [
+            "raw sum",
+            "raw avg",
+            "raw one a group",
+            "instant",
+            "level sum",
+            "level avg",
+            "overlap",
+            "histogram raw",
+        ];
+        let want = "max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5";
+        if listed.contains(name) && node != Some(want) {
+            failures.push(format!("{name} '{org}': sent with {node:?}"));
+        }
+        // The two statements that share series: two nodes, two reads, or a
+        // read (sorted first) and a node.
+        let (node_list, read_list) = ("CAST(['", "fingerprint IN ('");
+        let openings = match *name {
+            "overlap" => [node_list; 2],
+            "overlap beside" => [read_list; 2],
+            "beside its own" => [read_list, node_list],
+            _ => continue,
+        };
+        let members = |opening: &str| {
+            let mut lists: Vec<Vec<&str>> = sent
+                .iter()
+                .filter_map(|(sql, _)| sql.split_once(opening)?.1.split_once([']', ')']))
+                .map(|(list, _)| list.split(", ").map(|id| id.trim_matches('\'')).collect())
+                .collect();
+            lists.sort_by_key(Vec::len);
+            lists
+        };
+        let mut lists = members(openings[0]);
+        if openings[0] != openings[1] {
+            lists.extend(members(openings[1]));
+        }
+        let fewer = if *name == "beside its own" { 4 } else { 1 };
+        let shared = matches!(&lists[..], [some, all] if some.len() == fewer
+            && all.len() == 4 && some.iter().all(|id| all.contains(id)));
+        if !shared {
+            failures.push(format!("{name} '{org}': the members {lists:?}"));
+        }
+    }
+    drop_database(&landed.f.bootstrap, &landed.f.db).await;
+    assert!(failures.is_empty(), "T-P5a-6:\n{}", failures.join("\n"));
 }
 
 /// **T-P4b-2**: every uncapped run and every §6 pin with a positive charge

@@ -886,6 +886,160 @@ async fn the_nan_cases_answer_the_members_own_payloads() {
     h.finish().await;
 }
 
+/// T-P5a-5's members: `fold_a` and `fold_b`, twelve kinds of value in four
+/// groups, each group holding both names, so that a fold in any order but
+/// the evaluator's (name, then fingerprint) answers other bits. Every value
+/// moves with the reading, and each series' readings are off the grid by a
+/// different part of a second.
+fn fold_corpus(end: i64) -> Vec<Series> {
+    let start = end - 3_900_000;
+    let mut out = Vec::new();
+    for member in 0..48u64 {
+        let metric = if member % 2 == 0 { "fold_b" } else { "fold_a" };
+        let kind = member % 12;
+        let value = |reading: i64| -> f64 {
+            let moving = reading as f64;
+            match kind {
+                0 => 1e16 + moving,
+                1 => 1.0 + moving * 0.1,
+                2 => -1e16 + moving * 3.0,
+                3 => 0.1 * (member as f64 + moving),
+                4 if reading % 40 < 10 => 1.7e308,
+                5 if reading % 40 < 12 => 1.7e308,
+                6 if reading % 60 < 5 => f64::INFINITY,
+                7 if reading % 90 < 5 => f64::NEG_INFINITY,
+                8 if reading % 50 < 4 => f64::NAN,
+                9 => -0.0,
+                _ => moving / 3.0 - member as f64,
+            }
+        };
+        out.push(Series {
+            fp: 90_000 + (member * 31) % 97,
+            metric: metric.to_string(),
+            labels: lbl(&[
+                ("g", ["a", "b", "c", "d"][(member / 12) as usize]),
+                ("z", if kind == 9 { "zero" } else { "other" }),
+                ("i", &format!("i{member}")),
+            ]),
+            samples: (0..=260i64)
+                // Kind 10 is silent for ten minutes, past the lookback.
+                .filter(|reading| kind != 10 || !(100..140).contains(reading))
+                .map(|reading| {
+                    let bits = match (kind, reading) {
+                        // Kind 11 ends, and starts again.
+                        (11, 60..=70) => STALE_NAN_BITS,
+                        _ => value(reading).to_bits(),
+                    };
+                    (start + reading * 15_000 + (member as i64 % 7) * 137, bits)
+                })
+                .collect(),
+            hist_samples: Vec::new(),
+        });
+    }
+    out
+}
+
+/// **T-P5a-5**: `sum` and `avg` over a plain selector, pushed, answer what
+/// the evaluator answers over the samples read in: every group, point and
+/// float digit, the series' order and the annotations; and one pushed
+/// statement was sent for each. The ops, the groupings (some leave one
+/// series a group), one name, two names and none, at an instant and over
+/// four grids.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t_p5a_5_a_pushed_fold_answers_the_evaluators_digits() {
+    skip_unless_live!();
+    let end = (now_ms() / 60_000) * 60_000;
+    let db = pulsus_testkit::test_db("pulsus_read_it_grouped_fold");
+    let reading = harness(&db, &fold_corpus(end)).await;
+    let comment = format!("{db}_fold_{}", now_ms());
+    let pushing = MetricsEngine::new(
+        ChClient::new(test_config(&db)).await.expect("connect"),
+        Arc::clone(&reading.cache),
+        engine_config(&db),
+    )
+    .with_query_log_comment(&comment);
+    let grid = |start_ms: i64, step_ms: i64| MetricQueryParams {
+        start_ms,
+        end_ms: end,
+        step_ms,
+        peer_view: None,
+    };
+    let grids = [
+        reading.instant(),
+        grid(end - 3_600_000, 15_000),
+        grid(end - 3_600_000 + 3_001, 7_000),
+        grid(end - 1_800_000, 60_000),
+        grid(end - 300_000, 1_000),
+    ];
+    let mut failures = Vec::new();
+    let mut asked = 0u64;
+    let mut points = 0usize;
+    for op in ["sum", "avg"] {
+        for aggregate in [
+            "OP(fold_a)",
+            "OP by (g) (fold_a)",
+            "OP without (i, z) (fold_a)",
+            "OP by (z) (fold_a)",
+            "OP by (i) (fold_a)",
+            r#"OP by (g) ({__name__=~"fold_a|fold_b"})"#,
+            r#"OP by (__name__, g) ({g=~"a|b"})"#,
+            r#"OP(fold_a{z="zero"})"#,
+            r#"OP(fold_a{g="none"})"#,
+        ] {
+            let query = aggregate.replace("OP", op);
+            let expr = parse(&query).expect("parse");
+            for params in &grids {
+                let (pushed, pushed_notes) = pushing
+                    .query(&no_tenant(), &expr, params)
+                    .await
+                    .unwrap_or_else(|error| panic!("{query} (pushed): {error:?}"));
+                let (read_in, read_in_notes) = reading
+                    .unpushed
+                    .query(&no_tenant(), &expr, params)
+                    .await
+                    .unwrap_or_else(|error| panic!("{query} (read in): {error:?}"));
+                // `Debug` writes a float's shortest digits that read back
+                // to it, `-0.0` as itself and every NaN as `NaN`.
+                let answers = [format!("{pushed:?}"), format!("{read_in:?}")];
+                let notes = [
+                    format!("{:?}", pushed_notes.base_messages()),
+                    format!("{:?}", read_in_notes.base_messages()),
+                ];
+                if answers[0] != answers[1] || notes[0] != notes[1] {
+                    failures.push(format!("{query} step {}", params.step_ms));
+                }
+                points += answer_of(read_in)
+                    .iter()
+                    .map(|(_, at)| at.len())
+                    .sum::<usize>();
+                // The selector that matches nothing sends nothing.
+                asked += u64::from(!query.contains("none"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "T-P5a-5:\n{}", failures.join("\n"));
+    assert!(points > 10_000, "only {points} points compared");
+    let logged = |filter: &str| {
+        format!(
+            "SELECT toUInt64(count()) AS n FROM system.query_log \
+             WHERE type = 'QueryFinish' AND log_comment = '{comment}'{filter}"
+        )
+    };
+    assert_eq!(
+        reading.settled_count(&logged("")).await,
+        asked,
+        "one statement a request"
+    );
+    assert_eq!(
+        reading
+            .count(&logged(" AND query LIKE '%AS grid_start%'"))
+            .await,
+        asked,
+        "each a pushed node"
+    );
+    reading.finish().await;
+}
+
 /// Criterion 2's gap, as runs: a series silent for longer than the
 /// lookback leaves its group with no member, and the group's series is
 /// absent for exactly those grid points on both routes.
@@ -1262,6 +1416,8 @@ async fn pushed_rows_never_exceed_twice_the_raw_rows() {
             GroupedOp::Min,
             GroupedOp::Count,
             GroupedOp::Group,
+            GroupedOp::Sum,
+            GroupedOp::Avg,
         ] {
             let sql = grouped::grouped_fetch(
                 &no_tenant(),
@@ -1543,6 +1699,51 @@ async fn the_charge_is_the_runs_this_query_materialised() {
     assert_eq!(charge_a, 964, "corpus A's charge under max");
     assert_eq!(charge_b, 5, "corpus B's charge under count");
     h.finish().await;
+}
+
+/// **T-P5a-9**: `sum` and `avg` over a plain selector are charged the runs
+/// returned, as `max` is, not the 96,400 samples read: corpus A's four
+/// groups change at every one of 241 points. Each answers at its charge and
+/// is refused one below. A node read in for a histogram is charged both
+/// reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t_p5a_9_a_pushed_fold_is_charged_its_runs() {
+    skip_unless_live!();
+    let end = (now_ms() / 60_000) * 60_000;
+    let db = pulsus_testkit::test_db("pulsus_read_it_grouped_charge_fold");
+    let reading = harness(&db, &corpus_a(end, "charge_a", 1..401)).await;
+    for op in ["sum", "avg"] {
+        let case = ChargeCase {
+            query: format!("{op} by (status) (charge_a)"),
+            params: corpus_a_params(end),
+        };
+        assert_pair(&reading, &db, &case, 4 * 241, op).await;
+    }
+    reading.finish().await;
+    // Read in for a histogram: the run it threw away and the sample.
+    let db = pulsus_testkit::test_db("pulsus_read_it_grouped_charge_hist");
+    let one = Series {
+        fp: 1,
+        metric: "charge_h".to_string(),
+        labels: lbl(&[("status", "200")]),
+        samples: Vec::new(),
+        hist_samples: vec![end],
+    };
+    let reading = harness(&db, &[one]).await;
+    for op in ["sum", "avg"] {
+        let case = ChargeCase {
+            query: format!("{op}(charge_h)"),
+            params: MetricQueryParams {
+                start_ms: end,
+                end_ms: end,
+                step_ms: 0,
+                peer_view: None,
+            },
+        };
+        let charge = measured_charge(&reading, &db, &case).await;
+        assert_eq!(charge, 2, "{op} over a histogram");
+    }
+    reading.finish().await;
 }
 
 /// Criterion 10, corpus C: corpus B with the lowest fingerprint's sample
@@ -2433,6 +2634,8 @@ async fn t_p4r_4_one_member_a_group_returns_todays_rows() {
                 GroupedOp::Min,
                 GroupedOp::Count,
                 GroupedOp::Group,
+                GroupedOp::Sum,
+                GroupedOp::Avg,
             ] {
                 let form = RunForm::of(fps.len(), gids.len());
                 let render = |form| {
@@ -2461,7 +2664,7 @@ async fn t_p4r_4_one_member_a_group_returns_todays_rows() {
                 // `group`, which return none.
                 let mut rows = Vec::new();
                 for sql in [&per_series, &per_point] {
-                    let got: Vec<P4rRun> = if matches!(op, GroupedOp::Max | GroupedOp::Min) {
+                    let got: Vec<P4rRun> = if op.carries_flags() {
                         let mut stream = client
                             .query_stream::<P4rFlagged>(sql, &QuerySettings::new())
                             .await
@@ -2513,6 +2716,6 @@ async fn t_p4r_4_one_member_a_group_returns_todays_rows() {
         }
     }
     drop_database(&bootstrap, &db).await;
-    assert_eq!(compared, 32, "T-P4r-4: the comparisons");
+    assert_eq!(compared, 48, "T-P4r-4: the comparisons");
     assert!(failures.is_empty(), "T-P4r-4:\n{}", failures.join("\n"));
 }

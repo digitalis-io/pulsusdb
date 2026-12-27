@@ -3728,6 +3728,7 @@ impl MetricsEngine {
                 StagedKind::Instant {
                     push,
                     level: Some(level),
+                    ..
                 },
                 Some(sql),
             ) => {
@@ -3747,7 +3748,9 @@ impl MetricsEngine {
             }
             (StagedKind::Instant { push, .. }, sql) => {
                 let runs = self.fetch_grouped_runs(&push, sql, budget).await?;
-                Ok(Sent::Reply(NodeReply::instant(self_pos, then, push, runs)))
+                Ok(Sent::Reply(NodeReply::instant(
+                    self_pos, then, push, runs, None,
+                )))
             }
             (StagedKind::Mem { shape, cap, window }, sql) => {
                 let sql = sql.expect("a node that reads statement R has a statement");
@@ -6112,6 +6115,7 @@ impl StagedForm for ListedInstant<'_, '_> {
         let kind = StagedKind::Instant {
             push: self.push,
             level: None,
+            own: None,
         };
         (Then::NONE, kind)
     }
@@ -6197,6 +6201,7 @@ impl StagedForm for LevelInstant<'_, '_> {
         let kind = StagedKind::Instant {
             level: Some(self.read),
             push: self.push,
+            own: None,
         };
         (then, kind)
     }
@@ -6671,6 +6676,7 @@ impl NodeReply<'_> {
         then: Then,
         push: super::grouped::GroupedPush,
         runs: Vec<super::grouped::Run>,
+        _own: Option<Box<Fallback>>,
     ) -> Self {
         NodeReply::of_instant(self_pos, then, push, runs, false, None, None)
     }
@@ -6715,6 +6721,9 @@ struct FollowUp {
     /// Step 9a: its form, established by [`mem_result`] from the first
     /// statement's counts.
     shape: super::render::grouped::RunShape,
+    /// Stub: step P5a.
+    #[allow(dead_code)]
+    own: Option<Box<Fallback>>,
 }
 
 /// The nodes a listed read is still to be sent for, in their order.
@@ -7502,7 +7511,7 @@ fn follow_results<'c>(
             Sent::Reply(reply) => Ok(reply),
             Sent::Follow(f) => {
                 let runs = runs.next().expect("a follow-up's runs")?;
-                Ok(NodeReply::instant(f.self_pos, f.then, f.push, runs))
+                Ok(NodeReply::instant(f.self_pos, f.then, f.push, runs, None))
             }
         })
         .collect()
@@ -7542,12 +7551,15 @@ fn mem_result(
                 push,
                 window,
                 shape: super::render::grouped::RunShape::range(form),
+                own: None,
             }))
         }
         _ => {
             let (push, runs) = super::grouped::push_from_mem(shape, &keys_json, None, runs)
                 .map_err(ReadError::Promql)?;
-            Ok(Sent::Reply(NodeReply::instant(self_pos, then, push, runs)))
+            Ok(Sent::Reply(NodeReply::instant(
+                self_pos, then, push, runs, None,
+            )))
         }
     }
 }
@@ -9300,8 +9312,9 @@ mod tests {
                 push: push(),
                 window: (0, 120_000),
                 shape: super::super::render::grouped::RunShape::PerSeries,
+                own: None,
             };
-            let direct = Sent::Reply(NodeReply::instant(0, then, push(), Vec::new()));
+            let direct = Sent::Reply(NodeReply::instant(0, then, push(), Vec::new(), None));
             follow_results(
                 vec![Ok(direct), Ok(Sent::Follow(follow))],
                 vec![Ok(Vec::new())],
@@ -9448,6 +9461,7 @@ mod tests {
                 push: push(id),
                 window: (0, 120_000),
                 shape: super::super::render::grouped::RunShape::PerSeries,
+                own: None,
             }))
         };
         let direct = Ok(Sent::Reply(NodeReply::instant(
@@ -9455,6 +9469,7 @@ mod tests {
             Then::NONE,
             push(11),
             vec![run(5.0)],
+            None,
         )));
         let got = follow_results(
             vec![follow(0, 10), direct, follow(2, 12)],
@@ -11717,6 +11732,7 @@ mod tests {
                     instant: true,
                 },
                 level: None,
+                own: None,
             },
         };
         let merge = |plans: &[SelectorFetchPlan], pushed: bool, cap: u64| {
@@ -14316,11 +14332,7 @@ pub(super) mod verdict_tests {
             (product, "nameless_series_labels(", vec!["index_read"]),
             // The 8 MiB refusal is made with the set, at staging.
             (product, "FittedSet::of(", vec!["of"]),
-            (
-                product,
-                "FanOut::of(",
-                vec!["read_selectors", "fan_out_plan"],
-            ),
+            (product, "FanOut::of(", vec!["read_selectors", "unsent"]),
             (sample, "ensure_fingerprint_set_fits(", vec!["of"]),
             // A kept node's re-reads are made only in the raw round.
             (product, ".into_again(", vec!["continue_reads"]),

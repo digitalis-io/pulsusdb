@@ -351,6 +351,9 @@ pub(super) enum StagedKind {
     Instant {
         push: GroupedPush,
         level: Option<Box<RoutedRead>>,
+        /// Stub: step P5a.
+        #[allow(dead_code)]
+        own: Option<Box<Fallback>>,
     },
     /// Issue #904 part 6: a shape-B node whose statement reads statement R,
     /// so always has one: its members' count row, then its runs.

@@ -7980,12 +7980,12 @@ async fn listed_reads_of_one_request_are_one_statement() {
     // The merged cases' one statement each, checked after the answers.
     let mut one: Vec<(&str, String)> = Vec::new();
 
-    // (a) no series shared.
+    // (a) no series shared. `abs`: a plain selector's sum is a pushed node.
     let c_a = comment("a");
     let a = ask(
         &built.pushed_engine(Some(&c_a)).await,
         &t,
-        "sum(o904_a) / sum(o904_b)",
+        "sum(abs(o904_a)) / sum(abs(o904_b))",
         &instant,
     )
     .await;
@@ -8101,7 +8101,7 @@ async fn listed_reads_of_one_request_are_one_statement() {
     let d = ask(
         &built.pushed_engine(Some(&c_d)).await,
         &t,
-        "sum(histogram_count(o904_h)) + sum(o904_a)",
+        "sum(histogram_count(o904_h)) + sum(abs(o904_a))",
         &instant,
     )
     .await;
@@ -8118,7 +8118,7 @@ async fn listed_reads_of_one_request_are_one_statement() {
     let e = ask(
         &built.pushed_engine(Some(&c_e)).await,
         &t,
-        "sum(o904_c) / sum(o904_b)",
+        "sum(abs(o904_c)) / sum(abs(o904_b))",
         &hour,
     )
     .await;
@@ -8188,7 +8188,7 @@ async fn listed_reads_of_one_request_are_one_statement() {
     let j = ask(
         &built.pushed_engine(Some(&c_j)).await,
         &t,
-        "sum(o904_a) + sum(o904_e)",
+        "sum(abs(o904_a)) + sum(abs(o904_e))",
         &instant,
     )
     .await;
@@ -8238,7 +8238,7 @@ async fn listed_reads_of_one_request_are_one_statement() {
     let i = ask(
         &built.pushed_engine(Some(&c_i)).await,
         &t,
-        "sum(o904_a) / sum(o904_b) + 0 * sum(o904_c) + 0 * sum(o904_q)",
+        "sum(abs(o904_a)) / sum(abs(o904_b)) + 0 * sum(abs(o904_c)) + 0 * sum(abs(o904_q))",
         &long,
     )
     .await;
