@@ -46,6 +46,34 @@ pub async fn run_init(client: &ChClient, params: &SchemaParams) -> Result<(), Sc
     Ok(())
 }
 
+/// [`run_init`] on a cluster without its distributed DDL queue, which runs
+/// one statement at a time for the whole cluster: each of `nodes`, which must
+/// be every node of `params.cluster`, runs every statement itself, the nodes
+/// side by side. The objects are the same, as `ON CLUSTER` runs the same
+/// statement on every node; a suite that builds many databases builds them
+/// several at once.
+pub async fn run_init_on_nodes(
+    nodes: &[&ChClient],
+    params: &SchemaParams,
+) -> Result<(), SchemaError> {
+    let cluster = params.cluster.as_deref().unwrap_or_default();
+    let on_cluster = format!(" ON CLUSTER '{cluster}'");
+    let statements: Vec<String> = rendered_statements(params)
+        .iter()
+        .map(|statement| statement.replacen(&on_cluster, "", 1).replace('?', "??"))
+        .collect();
+    futures::future::try_join_all(nodes.iter().map(|node| async {
+        let version = pulsus_schema::server_version(node).await?;
+        pulsus_schema::check_version(&version)?;
+        for statement in &statements {
+            apply(node, None, statement).await?;
+        }
+        Ok::<(), SchemaError>(())
+    }))
+    .await?;
+    Ok(())
+}
+
 /// Sends one schema statement, and sends it again when its answer was lost
 /// (a timeout, a dropped connection).
 ///

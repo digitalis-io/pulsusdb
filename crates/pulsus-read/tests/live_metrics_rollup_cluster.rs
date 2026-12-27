@@ -25,7 +25,7 @@ use pulsus_read::{
     LabelCache, LabelCacheConfig, MetricQueryParams, MetricsConfig, MetricsEngine, QueryResult,
 };
 use pulsus_schema::RenderCtx;
-use pulsus_schema_testkit::run_init;
+use pulsus_schema_testkit::run_init_on_nodes;
 use query_log_wait::settle_query_log;
 
 const CLUSTER_NAME: &str = "pulsus_test_cluster";
@@ -174,6 +174,57 @@ fn fp_of(offset: u32) -> String {
     )
 }
 
+/// `ctx`'s database, fresh on the three nodes, every level view stopped and
+/// every level and stage emptied; returns a client on it for shard 1, shard
+/// 2 and shard 1's second replica.
+async fn empty_database(bootstrap: &ChClient, ctx: &RenderCtx) -> [Arc<ChClient>; 3] {
+    let db = &ctx.db;
+    exec(
+        bootstrap,
+        &format!("DROP DATABASE IF EXISTS {db} ON CLUSTER '{CLUSTER_NAME}' SYNC"),
+    )
+    .await;
+    let connect = |config: ChConnConfig| async { ChClient::new(config).await.expect("connect") };
+    let (shard1, shard2, shard1b) = tokio::join!(
+        connect(shard1_config("default")),
+        connect(shard2_config("default")),
+        connect(shard1b_config("default")),
+    );
+    run_init_on_nodes(&[&shard1, &shard2, &shard1b], ctx)
+        .await
+        .expect("the schema on every node");
+    let (shard1, shard2, shard1b) = tokio::join!(
+        connect(shard1_config(db)),
+        connect(shard2_config(db)),
+        connect(shard1b_config(db)),
+    );
+    let nodes = [&shard1, &shard2, &shard1b];
+    futures::future::join_all(nodes.map(|node| async move {
+        for r in &ctx.rollup_levels {
+            let view = format!("{db}.metric_samples_{r}s_mv");
+            exec(node, &format!("SYSTEM WAIT VIEW {view}")).await;
+            exec(node, &format!("SYSTEM STOP VIEW {view}")).await;
+        }
+    }))
+    .await;
+    for node in [&shard1, &shard2] {
+        for r in &ctx.rollup_levels {
+            exec(node, &format!("TRUNCATE TABLE {db}.metric_samples_{r}s")).await;
+        }
+    }
+    // Issue #800: a stage is local to its node, so each node's is emptied.
+    for node in nodes {
+        for r in &ctx.rollup_levels {
+            exec(
+                node,
+                &format!("TRUNCATE TABLE IF EXISTS {db}.metric_samples_{r}s_stage"),
+            )
+            .await;
+        }
+    }
+    [shard1, shard2, shard1b].map(Arc::new)
+}
+
 /// `db`, fresh on the 2-shard fixture, every level view stopped and
 /// every level emptied, and each metric of `metrics`, `(name, ID offset)`:
 /// forty series, half in each shard's slice of the ID space, scraped every
@@ -194,39 +245,7 @@ async fn fixture(db: String, metrics: &[(&str, u32)], sharded: bool) -> Fixture 
     let bootstrap = ChClient::new(shard1_config("default"))
         .await
         .expect("bootstrap");
-    exec(
-        &bootstrap,
-        &format!("DROP DATABASE IF EXISTS {db} ON CLUSTER '{CLUSTER_NAME}' SYNC"),
-    )
-    .await;
-    run_init(&bootstrap, &ctx)
-        .await
-        .expect("run_init (clustered)");
-    let shard1 = Arc::new(ChClient::new(shard1_config(&db)).await.expect("shard1"));
-    let shard2 = Arc::new(ChClient::new(shard2_config(&db)).await.expect("shard2"));
-    let shard1b = Arc::new(ChClient::new(shard1b_config(&db)).await.expect("shard1b"));
-    for node in [&shard1, &shard2, &shard1b] {
-        for r in &ctx.rollup_levels {
-            let view = format!("{db}.metric_samples_{r}s_mv");
-            exec(node, &format!("SYSTEM WAIT VIEW {view}")).await;
-            exec(node, &format!("SYSTEM STOP VIEW {view}")).await;
-        }
-    }
-    for node in [&shard1, &shard2] {
-        for r in &ctx.rollup_levels {
-            exec(node, &format!("TRUNCATE TABLE {db}.metric_samples_{r}s")).await;
-        }
-    }
-    // Issue #800: a stage is local to its node, so each node's is emptied.
-    for node in [&shard1, &shard2, &shard1b] {
-        for r in &ctx.rollup_levels {
-            exec(
-                node,
-                &format!("TRUNCATE TABLE IF EXISTS {db}.metric_samples_{r}s_stage"),
-            )
-            .await;
-        }
-    }
+    let [shard1, shard2, shard1b] = empty_database(&bootstrap, &ctx).await;
 
     let mid = (chrono::Utc::now().timestamp_millis() / HOUR) * HOUR - HOUR;
     let lo = mid - 2 * HOUR;
@@ -301,9 +320,8 @@ async fn build_level_to(f: &Fixture, until: i64) {
     let mut a = f.lo;
     while a < until {
         let b = (a + HOUR).min(until);
-        for node in [&f.shard1, &f.shard2] {
-            exec(node, &first_level_insert(&f.ctx, a, b)).await;
-        }
+        let insert = first_level_insert(&f.ctx, a, b);
+        tokio::join!(exec(&f.shard1, &insert), exec(&f.shard2, &insert));
         a = b;
     }
     exec(
@@ -506,9 +524,10 @@ async fn a_coarse_node_answers_on_two_shards() {
     )
     .await;
     build_level_to(&f, f.hi - 20 * MIN).await;
-    for node in [&f.shard1, &f.shard2] {
-        until_idle_on(node, &f.db, 720).await;
-    }
+    tokio::join!(
+        until_idle_on(&f.shard1, &f.db, 720),
+        until_idle_on(&f.shard2, &f.db, 720)
+    );
     for r in [60, 720] {
         exec(
             &f.shard1b,
@@ -2283,38 +2302,7 @@ async fn cc_database(db: &str, end: i64) -> Fixture {
     let bootstrap = ChClient::new(shard1_config("default"))
         .await
         .expect("bootstrap");
-    exec(
-        &bootstrap,
-        &format!("DROP DATABASE IF EXISTS {db} ON CLUSTER '{CLUSTER_NAME}' SYNC"),
-    )
-    .await;
-    run_init(&bootstrap, &ctx)
-        .await
-        .expect("run_init (clustered)");
-    let shard1 = Arc::new(ChClient::new(shard1_config(db)).await.expect("shard1"));
-    let shard2 = Arc::new(ChClient::new(shard2_config(db)).await.expect("shard2"));
-    let shard1b = Arc::new(ChClient::new(shard1b_config(db)).await.expect("shard1b"));
-    for node in [&shard1, &shard2, &shard1b] {
-        for r in &ctx.rollup_levels {
-            let view = format!("{db}.metric_samples_{r}s_mv");
-            exec(node, &format!("SYSTEM WAIT VIEW {view}")).await;
-            exec(node, &format!("SYSTEM STOP VIEW {view}")).await;
-        }
-    }
-    for node in [&shard1, &shard2] {
-        for r in &ctx.rollup_levels {
-            exec(node, &format!("TRUNCATE TABLE {db}.metric_samples_{r}s")).await;
-        }
-    }
-    for node in [&shard1, &shard2, &shard1b] {
-        for r in &ctx.rollup_levels {
-            exec(
-                node,
-                &format!("TRUNCATE TABLE IF EXISTS {db}.metric_samples_{r}s_stage"),
-            )
-            .await;
-        }
-    }
+    let [shard1, shard2, shard1b] = empty_database(&bootstrap, &ctx).await;
     Fixture {
         db: db.to_string(),
         ctx,
@@ -2331,9 +2319,10 @@ async fn cc_database(db: &str, end: i64) -> Fixture {
 /// The 60 s level over the data, then the 720 s level, on both shards.
 async fn cc_levels(f: &Fixture) {
     build_level_to(f, f.hi).await;
-    for node in [&f.shard1, &f.shard2] {
-        until_idle_on(node, &f.db, 720).await;
-    }
+    tokio::join!(
+        until_idle_on(&f.shard1, &f.db, 720),
+        until_idle_on(&f.shard2, &f.db, 720)
+    );
     for r in [60, 720] {
         exec(
             &f.shard1b,
@@ -3184,52 +3173,163 @@ fn cc_epochs(text: &str, end: i64) -> String {
     out
 }
 
-/// The terminal record of every initial statement sent under `comment`, on
-/// shard 1, after every node's logs are flushed: its query and the kept
-/// settings. Zero is a count.
-async fn cc_sent(f: &Fixture, comment: &str) -> Vec<(String, String)> {
-    #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize)]
-    struct Logged {
-        query: String,
-        settings: String,
+/// The terminal record of one initial statement, from shard 1's query log.
+#[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize, Clone)]
+struct CcSent {
+    comment: String,
+    query: String,
+    /// Its settings of `CC_SETTINGS`, `name=value`, joined by commas.
+    settings: String,
+    /// Its start and end, in microseconds.
+    start: u64,
+    finish: u64,
+    /// What it read, zero unless it finished.
+    read_rows: u64,
+    read_bytes: u64,
+}
+
+/// The statements sent under each comment, in start order.
+struct CcLog(std::collections::HashMap<String, Vec<CcSent>>);
+
+impl CcLog {
+    /// The statements sent under `comment`. Zero is a count.
+    fn sent(&self, comment: &str) -> &[CcSent] {
+        self.0.get(comment).map_or(&[], Vec::as_slice)
     }
+
+    /// Each statement sent under `comment`, with its kept settings.
+    fn pairs(&self, comment: &str) -> Vec<(String, String)> {
+        self.sent(comment)
+            .iter()
+            .map(|sent| (sent.query.clone(), sent.settings.clone()))
+            .collect()
+    }
+
+    /// The statements sent under `comment`, each `query\tsettings`, sorted.
+    fn lines(&self, comment: &str) -> Vec<String> {
+        let mut lines: Vec<String> = self
+            .sent(comment)
+            .iter()
+            .map(|sent| format!("{}\t{}", sent.query, sent.settings))
+            .collect();
+        lines.sort();
+        lines
+    }
+}
+
+/// Every initial statement sent under a comment starting `prefix`, read once
+/// after every node's logs are flushed.
+async fn cc_log(f: &Fixture, prefix: &str) -> CcLog {
     for node in [&f.shard1, &f.shard2, &f.shard1b] {
         exec(node, "SYSTEM FLUSH LOGS").await;
     }
-    settle_query_log(
-        &[&f.shard1],
-        &format!("is_initial_query AND log_comment = '{comment}'"),
-        0,
-    )
-    .await;
+    let filter = format!("is_initial_query AND startsWith(log_comment, '{prefix}')");
+    settle_query_log(&[&f.shard1], &filter, 0).await;
     let keys = CC_SETTINGS
         .iter()
-        .map(|k| format!("'{k}'"))
+        .map(|key| format!("'{key}'"))
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
-        "SELECT query, arrayStringConcat(arrayMap(k -> concat(k, '=', Settings[k]), \
-                arraySort(arrayFilter(k -> k IN ({keys}), mapKeys(Settings)))), ',') AS settings \
+        "SELECT log_comment AS comment, query, \
+                arrayStringConcat(arrayMap(k -> concat(k, '=', Settings[k]), \
+                arraySort(arrayFilter(k -> k IN ({keys}), mapKeys(Settings)))), ',') AS settings, \
+                toUInt64(toUnixTimestamp64Micro(query_start_time_microseconds)) AS start, \
+                toUInt64(toUnixTimestamp64Micro(event_time_microseconds)) AS finish, \
+                toUInt64(if(type = 'QueryFinish', query_log.read_rows, 0)) AS read_rows, \
+                toUInt64(if(type = 'QueryFinish', query_log.read_bytes, 0)) AS read_bytes \
          FROM system.query_log \
          WHERE type IN ('QueryFinish', 'ExceptionWhileProcessing', 'ExceptionBeforeStart') \
-           AND is_initial_query AND log_comment = '{comment}' \
-         ORDER BY query_start_time_microseconds"
+           AND {filter} \
+         ORDER BY log_comment, query_start_time_microseconds"
     );
     let mut stream = f
         .shard1
-        .query_stream::<Logged>(&sql, &QuerySettings::new())
+        .query_stream::<CcSent>(&sql, &QuerySettings::new())
         .await
         .expect("query_log");
-    let mut out = Vec::new();
+    let mut out: std::collections::HashMap<String, Vec<CcSent>> = std::collections::HashMap::new();
     while let Some(row) = stream.next().await {
-        let row = row.expect("decode");
-        out.push((row.query, row.settings));
+        let sent = row.expect("decode");
+        out.entry(sent.comment.clone()).or_default().push(sent);
     }
-    out
+    CcLog(out)
 }
 
-/// One case's records in one tenant: its answer block and its statement
-/// block. Returns the unexplained run's charge.
+/// How many of a record's requests run at once.
+const CC_AT_ONCE: usize = 4;
+
+/// Held shared by every record that runs requests side by side, and alone by
+/// the one that reads the times of its requests' statements ([`p9_record`]).
+static CC_LOAD: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+/// `run` on each of `items`, [`CC_AT_ONCE`] at a time and each on a thread of
+/// its own, since a request's client side is as slow as its statements; the
+/// results in the items' order.
+async fn side_by_side<Item: Sync, Out: Send>(
+    items: &[Item],
+    run: impl AsyncFn(&Item) -> Out + Sync,
+) -> Vec<Out> {
+    let _shared = CC_LOAD.read().await;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let runtime = tokio::runtime::Handle::current();
+    let work = || {
+        runtime.block_on(async {
+            let mut done = Vec::new();
+            loop {
+                let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(item) = items.get(at) else {
+                    return done;
+                };
+                done.push((at, run(item).await));
+            }
+        })
+    };
+    let mut done: Vec<(usize, Out)> = tokio::task::block_in_place(|| {
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..CC_AT_ONCE.min(items.len()))
+                .map(|_| scope.spawn(work))
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|worker| {
+                    worker
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect()
+        })
+    });
+    done.sort_by_key(|(at, _)| *at);
+    done.into_iter().map(|(_, out)| out).collect()
+}
+
+/// Each of `cases` in each tenant, in order.
+fn cc_requests<Case>(cases: &[Case]) -> Vec<(&Case, &'static str)> {
+    cases
+        .iter()
+        .flat_map(|case| CC_TENANTS.map(|org| (case, org)))
+        .collect()
+}
+
+/// What this process's comments on `f` start with.
+fn cc_prefix(f: &Fixture) -> String {
+    format!("{}_run{}_", f.db, std::process::id())
+}
+
+/// One run of a baseline case: its answer block, the head of its statement
+/// block, and the comments its two requests' statements are read by.
+struct CcRan {
+    head: String,
+    /// The unexplained run's charge.
+    charge: Option<u64>,
+    answers: String,
+    statements: String,
+    plain: String,
+    explained: String,
+}
+
+/// One case's runs in one tenant, plain and explained.
 #[allow(clippy::too_many_arguments)]
 async fn cc_run(
     f: &Fixture,
@@ -3240,17 +3340,16 @@ async fn cc_run(
     org: &str,
     end: i64,
     cfg: MetricsConfig,
-    answers: &mut String,
-    statements: &mut String,
-) -> Option<u64> {
-    let stamp = std::process::id();
+) -> CcRan {
     let what = format!(
         "{}_{}",
         id.replace('-', "_"),
         if org.is_empty() { "d" } else { "t2" }
     );
-    let c_plain = format!("{}_cc_{what}_plain_{stamp}", f.db);
-    let c_explained = format!("{}_cc_{what}_explained_{stamp}", f.db);
+    let c_plain = format!("{}{what}_plain", cc_prefix(f));
+    let c_explained = format!("{}{what}_explained", cc_prefix(f));
+    let mut answers = String::new();
+    let mut statements = String::new();
     let cap = case.cap;
     let engine = |comment: String, cfg: MetricsConfig| {
         let cache = Arc::clone(cache);
@@ -3355,29 +3454,47 @@ async fn cc_run(
             cc_epochs(&format!("{shaped:#?}"), end)
         ));
     }
-    let sent = cc_sent(f, &c_plain).await;
+    CcRan {
+        head,
+        charge,
+        answers,
+        statements,
+        plain: c_plain,
+        explained: c_explained,
+    }
+}
+
+/// `ran`'s statement block, its statements from `log`.
+fn cc_statements(ran: &CcRan, log: &CcLog) -> String {
+    let head = &ran.head;
+    let sent = log.sent(&ran.plain);
     // Issue #989 step P2: the explained request sends the plain request's
     // statements, text and settings.
-    let mut a = sent.clone();
-    let mut b = cc_sent(f, &c_explained).await;
-    a.sort();
-    b.sort();
     assert_eq!(
-        a, b,
+        log.lines(&ran.plain),
+        log.lines(&ran.explained),
         "{head}: the explained request sends the plain one's statements"
     );
+    let mut statements = ran.statements.clone();
     statements.push_str(&format!("-- statements {}\n", sent.len()));
     // Order-independent: concurrent sends have no fixed start order.
     let mut lines: Vec<String> = sent
         .iter()
-        .map(|(q, settings)| format!("{}\t{:?}\t{settings}", cc_shape(q), cc_tenants_in(q)))
+        .map(|sent| {
+            format!(
+                "{}\t{:?}\t{}",
+                cc_shape(&sent.query),
+                cc_tenants_in(&sent.query),
+                sent.settings
+            )
+        })
         .collect();
     lines.sort();
-    for l in lines {
-        statements.push_str(&l);
+    for line in lines {
+        statements.push_str(&line);
         statements.push('\n');
     }
-    charge
+    statements
 }
 
 /// The baseline: both files' text, from both databases.
@@ -3391,14 +3508,22 @@ async fn cc_baseline() -> (String, String) {
             .expect("connect"),
     )
     .await;
-    let f = cc_database(&db, end).await;
-    let rows = cc_land(&f).await;
-    cc_check_rows(&f, rows).await;
-    cc_levels(&f).await;
-    let wide = cc_database(&wide_db, end).await;
-    let wide_rows = cc_land_wide(&wide).await;
-    cc_check_rows(&wide, wide_rows).await;
-    cc_levels(&wide).await;
+    let (f, wide) = tokio::join!(
+        async {
+            let f = cc_database(&db, end).await;
+            let rows = cc_land(&f).await;
+            cc_check_rows(&f, rows).await;
+            cc_levels(&f).await;
+            f
+        },
+        async {
+            let wide = cc_database(&wide_db, end).await;
+            let wide_rows = cc_land_wide(&wide).await;
+            cc_check_rows(&wide, wide_rows).await;
+            cc_levels(&wide).await;
+            wide
+        }
+    );
     let (slot, wide_slot) = (cc_slot(&f).await, cc_slot(&wide).await);
     let warm = cc_cache(&f, 16 * 24 * HOUR).await;
     // The short cache's one pass as if it ran a minute after the anchor:
@@ -3407,67 +3532,58 @@ async fn cc_baseline() -> (String, String) {
     // test runs (code review r3).
     let short = cc_cache_at(&f, HOUR, end + MIN).await;
     let wide_cache = cc_cache(&wide, 16 * 24 * HOUR).await;
+    let cases = cc_cases(end);
+    let ran = side_by_side(&cc_requests(&cases), async |(case, org)| {
+        let (fx, cache, slot) = if case.wide {
+            (&wide, &wide_cache, &wide_slot)
+        } else {
+            match case.cache {
+                CcCache::Warm => (&f, &warm, &slot),
+                CcCache::Short => (&f, &short, &slot),
+            }
+        };
+        if case.id == "26" {
+            // The retry judges the cache at now: a pass just before.
+            cache
+                .refresh_tenant(&cc_tenant(org))
+                .await
+                .expect("refresh");
+        }
+        let mut cfg = engine_config(&fx.db);
+        (case.cfg)(&mut cfg);
+        let ran = cc_run(fx, cache, slot, case, case.id, org, end, cfg).await;
+        let mut capped = Vec::new();
+        if case.id == "8" {
+            // Case 20: case 8 at its own charge, and one below.
+            let charge = ran.charge.expect("case 8 answers");
+            for (id, cap) in [("20-at", charge), ("20-below", charge.saturating_sub(1))] {
+                let mut cfg = engine_config(&f.db);
+                cfg.max_samples = cap;
+                let at_cap = cc_run(fx, cache, slot, case, id, org, end, cfg).await;
+                capped.push((id, *org, at_cap));
+            }
+        }
+        (ran, capped)
+    })
+    .await;
+    let log = cc_log(&f, &cc_prefix(&f)).await;
+    let wide_log = cc_log(&wide, &cc_prefix(&wide)).await;
     let mut answers = String::new();
     let mut statements = String::new();
-    let base = || engine_config(&f.db);
-    for case in cc_cases(end) {
-        for org in CC_TENANTS {
-            let (fx, cache, slot) = if case.wide {
-                (&wide, &wide_cache, &wide_slot)
+    for ((case, _), (ran, capped)) in cc_requests(&cases).iter().zip(&ran) {
+        let log = if case.wide { &wide_log } else { &log };
+        answers.push_str(&ran.answers);
+        statements.push_str(&cc_statements(ran, log));
+        for (id, org, at_cap) in capped {
+            cc_statements(at_cap, log);
+            let mut fields = at_cap.answers.lines().next().unwrap_or("").split('\t');
+            let status = fields.nth(2).unwrap_or("");
+            let err = if status == "err" {
+                fields.next().unwrap_or("")
             } else {
-                match case.cache {
-                    CcCache::Warm => (&f, &warm, &slot),
-                    CcCache::Short => (&f, &short, &slot),
-                }
+                "-"
             };
-            if case.id == "26" {
-                // The retry judges the cache at now: a pass just before.
-                cache
-                    .refresh_tenant(&cc_tenant(org))
-                    .await
-                    .expect("refresh");
-            }
-            let mut cfg = engine_config(&fx.db);
-            (case.cfg)(&mut cfg);
-            let charge = cc_run(
-                fx,
-                cache,
-                slot,
-                &case,
-                case.id,
-                org,
-                end,
-                cfg,
-                &mut answers,
-                &mut statements,
-            )
-            .await;
-            if case.id == "8" {
-                // Case 20: case 8 at its own charge, and one below.
-                let charge = charge.expect("case 8 answers");
-                for (id, cap) in [("20-at", charge), ("20-below", charge.saturating_sub(1))] {
-                    let mut cfg = base();
-                    cfg.max_samples = cap;
-                    let mut a = String::new();
-                    let mut s = String::new();
-                    cc_run(fx, cache, slot, &case, id, org, end, cfg, &mut a, &mut s).await;
-                    let status = a
-                        .lines()
-                        .next()
-                        .and_then(|l| l.split('\t').nth(2))
-                        .unwrap_or("");
-                    let err = if status == "err" {
-                        a.lines()
-                            .next()
-                            .and_then(|l| l.split('\t').nth(3))
-                            .unwrap_or("")
-                            .to_string()
-                    } else {
-                        "-".to_string()
-                    };
-                    answers.push_str(&format!("case {id}\ttenant '{org}'\t{status}\t{err}\n"));
-                }
-            }
+            answers.push_str(&format!("case {id}\ttenant '{org}'\t{status}\t{err}\n"));
         }
     }
     drop_database(&f.bootstrap, &f.db).await;
@@ -3727,6 +3843,8 @@ struct PcOut {
     series: usize,
     digest: String,
     stages: String,
+    /// What its statements were sent under.
+    comment: String,
 }
 
 /// The two databases, built once per run of the binary.
@@ -3920,22 +4038,32 @@ async fn pc_databases() -> PcDbs {
             .expect("connect"),
     )
     .await;
-    let full = cc_database(&pulsus_testkit::test_db("pulsus_read_it_p3cut_full"), end).await;
-    let rows = cc_land(&full).await;
-    cc_check_rows(&full, rows).await;
-    cc_levels(&full).await;
-    let cut = cc_database(&pulsus_testkit::test_db("pulsus_read_it_p3cut_cut"), end).await;
-    let rows = cc_land(&cut).await;
-    cc_check_rows(&cut, rows).await;
-    build_level_to(&cut, end - 40 * MIN).await;
-    for node in [&cut.shard1, &cut.shard2] {
-        until_idle_on(node, &cut.db, 720).await;
-    }
-    exec(
-        &cut.shard1b,
-        &format!("SYSTEM SYNC REPLICA {}.metric_samples_720s", cut.db),
-    )
-    .await;
+    let (full, cut) = tokio::join!(
+        async {
+            let full =
+                cc_database(&pulsus_testkit::test_db("pulsus_read_it_p3cut_full"), end).await;
+            let rows = cc_land(&full).await;
+            cc_check_rows(&full, rows).await;
+            cc_levels(&full).await;
+            full
+        },
+        async {
+            let cut = cc_database(&pulsus_testkit::test_db("pulsus_read_it_p3cut_cut"), end).await;
+            let rows = cc_land(&cut).await;
+            cc_check_rows(&cut, rows).await;
+            build_level_to(&cut, end - 40 * MIN).await;
+            tokio::join!(
+                until_idle_on(&cut.shard1, &cut.db, 720),
+                until_idle_on(&cut.shard2, &cut.db, 720)
+            );
+            exec(
+                &cut.shard1b,
+                &format!("SYSTEM SYNC REPLICA {}.metric_samples_720s", cut.db),
+            )
+            .await;
+            cut
+        }
+    );
     // The anchor is on the 1,440 s lattice, so the 720 s level built from
     // the 60 s level's end − 40 min ends 48 minutes before the end.
     assert_eq!(pc_newest_run(&full, 60).await, [end; 2], "full 60 s");
@@ -3970,10 +4098,9 @@ async fn pc_run(
 ) -> PcOut {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let comment = format!(
-        "{}_pc_{}_{}_{}",
-        f.db,
+        "{}{}_{}",
+        cc_prefix(f),
         case.id,
-        std::process::id(),
         SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
     );
     let mut cfg = engine_config(&f.db);
@@ -4051,7 +4178,6 @@ async fn pc_run(
             (status, 0, 0, "-".to_string())
         }
     };
-    let statements = cc_sent(f, &comment).await.len();
     let mut stages = String::new();
     if explain && !case.tail {
         let (_, _, e) = engine(format!("{comment}_e"))
@@ -4075,11 +4201,46 @@ async fn pc_run(
     PcOut {
         status,
         charge,
-        statements,
+        statements: 0,
         series,
         digest,
         stages,
+        comment,
     }
+}
+
+/// One run of a P3-cut case, and the sample cap it ran at when it is
+/// recorded by its status alone.
+struct PcRan {
+    id: &'static str,
+    org: &'static str,
+    cap: Option<u64>,
+    out: PcOut,
+}
+
+/// The lines of `ran` on `db`, in order, each uncapped run's with its count
+/// of statements in `log`, and with its stages when `stages`.
+fn pc_lines(db: &str, ran: Vec<Vec<PcRan>>, log: &CcLog, stages: bool) -> String {
+    let mut lines = String::new();
+    for PcRan { id, org, cap, out } in ran.into_iter().flatten() {
+        if let Some(cap) = cap {
+            lines.push_str(&format!(
+                "{db}\t{id}\t'{org}'\tmax_samples {cap}\t{}\n",
+                out.status
+            ));
+            continue;
+        }
+        let out = PcOut {
+            statements: log.sent(&out.comment).len(),
+            ..out
+        };
+        lines.push_str(&pc_line(db, id, org, &out));
+        if stages {
+            lines.push_str(&format!("\t{}", out.stages));
+        }
+        lines.push('\n');
+    }
+    lines
 }
 
 /// One record line.
@@ -4109,68 +4270,86 @@ async fn pc_record(mode: PcMode) -> (String, String, String) {
     for (name, f) in [("full", &dbs.full), ("cut", &dbs.cut)] {
         let slot = cc_slot(f).await;
         let cache = cc_cache(f, 16 * 24 * HOUR).await;
+        let run = async |case: &PcCase, org, push, scap, cap, explain| {
+            pc_run(f, &cache, &slot, case, org, push, scap, cap, explain).await
+        };
         // T-Pcut-1.
-        for case in pc_cut_cases(end) {
-            for org in CC_TENANTS {
-                let mut o = pc_run(f, &cache, &slot, &case, org, true, None, None, false).await;
-                // r6: a one-point tail is main's statement, so its reference
-                // is main pushed; a range grid's is main in process.
-                if mode == PcMode::Reference && !case.tail {
-                    let r = pc_run(f, &cache, &slot, &case, org, false, None, None, false).await;
-                    (o.series, o.digest) = (r.series, r.digest);
-                }
-                cut.push_str(&pc_line(name, case.id, org, &o));
-                cut.push('\n');
-                if case.id == "c12p5tail" {
-                    for c in [2, 1] {
-                        let o =
-                            pc_run(f, &cache, &slot, &case, org, true, None, Some(c), false).await;
-                        cut.push_str(&format!(
-                            "{name}\t{}\t'{org}'\tmax_samples {c}\t{}\n",
-                            case.id, o.status
-                        ));
-                    }
+        let cut_ran = side_by_side(&cc_requests(&pc_cut_cases(end)), async |(case, org)| {
+            let ran = |cap, out| PcRan {
+                id: case.id,
+                org,
+                cap,
+                out,
+            };
+            let mut out = run(case, org, true, None, None, false).await;
+            // r6: a one-point tail is main's statement, so its reference
+            // is main pushed; a range grid's is main in process.
+            if mode == PcMode::Reference && !case.tail {
+                let reference = run(case, org, false, None, None, false).await;
+                (out.series, out.digest) = (reference.series, reference.digest);
+            }
+            let mut all = vec![ran(None, out)];
+            if case.id == "c12p5tail" {
+                for cap in [2, 1] {
+                    let out = run(case, org, true, None, Some(cap), false).await;
+                    all.push(ran(Some(cap), out));
                 }
             }
-        }
+            all
+        })
+        .await;
         // T-Pcut-6.
-        for (id, q, scaps) in PC_BAND {
+        let band_cases = PC_BAND.map(|(id, q, scaps)| {
             let case = PcCase {
                 id,
                 q,
                 p: pc_two_days(end),
                 tail: false,
             };
-            for (t, org) in CC_TENANTS.iter().enumerate() {
-                let scap = Some(scaps[t]);
-                let mut o = pc_run(f, &cache, &slot, &case, org, true, scap, None, true).await;
-                if mode == PcMode::Reference {
-                    let r = pc_run(f, &cache, &slot, &case, org, false, scap, None, false).await;
-                    (o.series, o.digest) = (r.series, r.digest);
-                }
-                band.push_str(&format!("{}\t{}\n", pc_line(name, id, org, &o), o.stages));
-                for c in [o.charge, o.charge.saturating_sub(1)] {
-                    let at = pc_run(f, &cache, &slot, &case, org, true, scap, Some(c), false).await;
-                    band.push_str(&format!(
-                        "{name}\t{id}\t'{org}'\tmax_samples {c}\t{}\n",
-                        at.status
-                    ));
-                }
-            }
-        }
-        // T-Pcut-11: main pushed is the reference, so one run each.
-        for (id, q) in PC_INSTANTS {
-            let case = PcCase {
-                id,
-                q,
-                p: cc_instant(end),
-                tail: false,
+            (case, scaps)
+        });
+        let band_ran = side_by_side(&cc_requests(&band_cases), async |((case, scaps), org)| {
+            let ran = |cap, out| PcRan {
+                id: case.id,
+                org,
+                cap,
+                out,
             };
-            for org in CC_TENANTS {
-                let o = pc_run(f, &cache, &slot, &case, org, true, None, None, true).await;
-                instant.push_str(&format!("{}\t{}\n", pc_line(name, id, org, &o), o.stages));
+            let scap = Some(scaps[usize::from(!org.is_empty())]);
+            let mut out = run(case, org, true, scap, None, true).await;
+            if mode == PcMode::Reference {
+                let reference = run(case, org, false, scap, None, false).await;
+                (out.series, out.digest) = (reference.series, reference.digest);
             }
-        }
+            let caps = [out.charge, out.charge.saturating_sub(1)];
+            let mut all = vec![ran(None, out)];
+            for cap in caps {
+                let out = run(case, org, true, scap, Some(cap), false).await;
+                all.push(ran(Some(cap), out));
+            }
+            all
+        })
+        .await;
+        // T-Pcut-11: main pushed is the reference, so one run each.
+        let instant_cases = PC_INSTANTS.map(|(id, q)| PcCase {
+            id,
+            q,
+            p: cc_instant(end),
+            tail: false,
+        });
+        let instant_ran = side_by_side(&cc_requests(&instant_cases), async |(case, org)| {
+            vec![PcRan {
+                id: case.id,
+                org,
+                cap: None,
+                out: run(case, org, true, None, None, true).await,
+            }]
+        })
+        .await;
+        let log = cc_log(f, &cc_prefix(f)).await;
+        cut.push_str(&pc_lines(name, cut_ran, &log, false));
+        band.push_str(&pc_lines(name, band_ran, &log, true));
+        instant.push_str(&pc_lines(name, instant_ran, &log, true));
     }
     drop_database(&dbs.full.bootstrap, &dbs.full.db).await;
     drop_database(&dbs.cut.bootstrap, &dbs.cut.db).await;
@@ -4519,6 +4698,31 @@ struct P3Out {
     explained: Vec<(String, String, String)>,
     /// An explain-only run's `undetermined` entries and statements.
     explain_only: Option<(Vec<String>, Vec<String>)>,
+    /// What its statements were sent under.
+    comment: String,
+}
+
+impl P3Out {
+    /// Fills in the statements this run sent, from `log`.
+    fn read_sent(&mut self, log: &CcLog) {
+        let sent = log.sent(&self.comment);
+        self.statements = sent.len();
+        self.sent = sent
+            .iter()
+            .map(|sent| {
+                let kind = if sent.query.contains("FROM ids_") {
+                    'T'
+                } else if sent.query.contains("t_end > ") {
+                    'L'
+                } else {
+                    'R'
+                };
+                let shape = cc_shape(&sent.query);
+                format!("{kind}{}/{}", &shape[..12], p3_hash(&sent.settings))
+            })
+            .collect();
+        self.sent.sort();
+    }
 }
 
 /// One record: the run's key and what it gave.
@@ -4977,18 +5181,22 @@ async fn p3_databases(need: [bool; 3]) -> (i64, [Option<P3Fx>; 3]) {
         }
     };
     // Main: C2's data and `wl_total`.
-    let main = if need[0] {
+    let main = async {
+        if !need[0] {
+            return None;
+        }
         let main = cc_database(&pulsus_testkit::test_db("pulsus_read_it_p3b_main"), end).await;
         let rows = cc_land(&main).await;
         let wl = p3_land_wl(&main).await;
         cc_check_rows(&main, [rows[0] + wl[0], rows[1] + wl[1]]).await;
         cc_levels(&main).await;
         Some(readers(main, None, None).await)
-    } else {
-        None
     };
     // Late: `z` lands after the warm cache's pass, before the levels.
-    let late = if need[1] {
+    let late = async {
+        if !need[1] {
+            return None;
+        }
         let late = cc_database(&pulsus_testkit::test_db("pulsus_read_it_p3b_late"), end).await;
         let rows = cc_land(&late).await;
         cc_check_rows(&late, rows).await;
@@ -4997,26 +5205,17 @@ async fn p3_databases(need: [bool; 3]) -> (i64, [Option<P3Fx>; 3]) {
         cc_levels(&late).await;
         let late_short = cc_cache_at(&late, HOUR, end + MIN).await;
         Some(readers(late, Some(late_warm), Some(late_short)).await)
-    } else {
-        None
     };
     // Lag: the 60 s level, and the 720 s level built from it, stop 48
     // minutes before the end.
-    let lag = if need[2] {
+    let lag = async {
+        if !need[2] {
+            return None;
+        }
         let lag = cc_database(&pulsus_testkit::test_db("pulsus_read_it_p3b_lag"), end).await;
         let rows = cc_land(&lag).await;
         cc_check_rows(&lag, rows).await;
-        build_level_to(&lag, end - 48 * MIN).await;
-        for node in [&lag.shard1, &lag.shard2] {
-            until_idle_on(node, &lag.db, 720).await;
-        }
-        for r in [60, 720] {
-            exec(
-                &lag.shard1b,
-                &format!("SYSTEM SYNC REPLICA {}.metric_samples_{r}s", lag.db),
-            )
-            .await;
-        }
+        p4b_levels_to(&lag, end - 48 * MIN).await;
         assert_eq!(
             pc_newest_run(&lag, 60).await,
             [end - 48 * MIN; 2],
@@ -5028,9 +5227,8 @@ async fn p3_databases(need: [bool; 3]) -> (i64, [Option<P3Fx>; 3]) {
             "lag 720 s"
         );
         Some(readers(lag, None, None).await)
-    } else {
-        None
     };
+    let (main, late, lag) = tokio::join!(main, late, lag);
     (end, [main, late, lag])
 }
 
@@ -5062,9 +5260,8 @@ async fn p3_run(
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let f = &fx.f;
     let comment = format!(
-        "{}_p3b_{}_{}",
-        f.db,
-        std::process::id(),
+        "{}{}",
+        cc_prefix(f),
         SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
     );
     let mut cfg = engine_config(&f.db);
@@ -5121,23 +5318,7 @@ async fn p3_run(
             out.digest = "-".to_string();
         }
     }
-    let sent = cc_sent(f, &comment).await;
-    out.statements = sent.len();
-    out.sent = sent
-        .iter()
-        .map(|(sql, settings)| {
-            let kind = if sql.contains("FROM ids_") {
-                'T'
-            } else if sql.contains("t_end > ") {
-                'L'
-            } else {
-                'R'
-            };
-            let shape = cc_shape(sql);
-            format!("{kind}{}/{}", &shape[..12], p3_hash(settings))
-        })
-        .collect();
-    out.sent.sort();
+    out.comment = comment.clone();
     out.stages = "-".to_string();
     if explain {
         let got = match engine(format!("{comment}_e"))
@@ -5319,9 +5500,13 @@ async fn p3_record(mode: PcMode) -> (Vec<P3Line>, Vec<String>) {
         .map(|db| p3_cases(0).iter().any(|c| c.db == db && chosen(c)));
     let (end, dbs) = p3_databases(need).await;
     let golden = (mode == PcMode::Subject).then(p3_golden);
-    let mut lines = Vec::new();
+    let mut lines: Vec<P3Line> = Vec::new();
     let mut caps = Vec::new();
-    for case in p3_cases(end).into_iter().filter(|c| chosen(c)) {
+    let mut cases = p3_cases(end);
+    cases.retain(|case| chosen(case));
+    let ran = side_by_side(&cc_requests(&cases), async |(case, org)| {
+        let (mut lines, mut caps) = (Vec::new(), Vec::new());
+        let t = usize::from(!org.is_empty());
         let fx = match case.db {
             P3Db::Main => &dbs[0],
             P3Db::Late => &dbs[1],
@@ -5334,55 +5519,74 @@ async fn p3_record(mode: PcMode) -> (Vec<P3Line>, Vec<String>) {
             P3Cache::Short => &fx.short,
         };
         let db = case.db.name();
-        for (t, org) in CC_TENANTS.iter().enumerate() {
-            let run = |scap, budget, explain| {
-                p3_run(fx, cache, case.q, &case.p, org, scap, budget, explain, end)
-            };
-            let default = run(None, None, true).await;
-            let mut len_run: Option<P3Out> = None;
-            let mut at: Vec<(P3Cap, u64, P3Out)> = Vec::new();
-            for (cap, _) in &case.caps {
-                let n = p3_cap_of(&case, *cap, t, &default, len_run.as_ref());
-                // `Under` and `Over` are measured on the run, so their
-                // lengths are no base figure.
-                if matches!(cap, P3Cap::Len | P3Cap::NoOthers | P3Cap::HistDrop) {
-                    caps.push(format!(
-                        "{db}\t{}\t{}\t'{org}'\tbytes {n}",
-                        case.id,
-                        cap.label()
-                    ));
-                }
-                let mut o = run(Some(n), None, true).await;
-                if case.id == "12j" && *cap == P3Cap::Len {
-                    o.explain_only = Some(p3_explain_only(fx, cache, &case, org, n).await);
-                }
-                if *cap == P3Cap::Len {
-                    len_run = Some(o.clone());
-                }
-                at.push((*cap, n, o));
+        let run = |scap, budget, explain| {
+            p3_run(fx, cache, case.q, &case.p, org, scap, budget, explain, end)
+        };
+        let default = run(None, None, true).await;
+        let mut len_run: Option<P3Out> = None;
+        let mut at: Vec<(P3Cap, u64, P3Out)> = Vec::new();
+        for (cap, _) in &case.caps {
+            let n = p3_cap_of(case, *cap, t, &default, len_run.as_ref());
+            // `Under` and `Over` are measured on the run, so their
+            // lengths are no base figure.
+            if matches!(cap, P3Cap::Len | P3Cap::NoOthers | P3Cap::HistDrop) {
+                caps.push(format!(
+                    "{db}\t{}\t{}\t'{org}'\tbytes {n}",
+                    case.id,
+                    cap.label()
+                ));
             }
-            let budgets: Vec<u64> = match case.budgets {
-                P3Budgets::None => Vec::new(),
-                P3Budgets::Listed(b) => b[t].to_vec(),
-                P3Budgets::Rule => match &golden {
-                    Some(g) => {
-                        let (d, m) = p3_base_charges(g, &case, org);
-                        p3_rule(d, m)
-                    }
-                    None => p3_rule(
-                        default.charge,
-                        at.iter()
-                            .find(|(c, _, _)| *c == P3Cap::Len)
-                            .map(|(_, _, o)| o.charge),
-                    ),
-                },
-            };
+            let mut o = run(Some(n), None, true).await;
+            if case.id == "12j" && *cap == P3Cap::Len {
+                o.explain_only = Some(p3_explain_only(fx, cache, case, org, n).await);
+            }
+            if *cap == P3Cap::Len {
+                len_run = Some(o.clone());
+            }
+            at.push((*cap, n, o));
+        }
+        let budgets: Vec<u64> = match case.budgets {
+            P3Budgets::None => Vec::new(),
+            P3Budgets::Listed(b) => b[t].to_vec(),
+            P3Budgets::Rule => match &golden {
+                Some(g) => {
+                    let (d, m) = p3_base_charges(g, case, org);
+                    p3_rule(d, m)
+                }
+                None => p3_rule(
+                    default.charge,
+                    at.iter()
+                        .find(|(c, _, _)| *c == P3Cap::Len)
+                        .map(|(_, _, o)| o.charge),
+                ),
+            },
+        };
+        for b in &budgets {
+            let o = run(None, Some(*b), false).await;
+            lines.push(P3Line {
+                db,
+                id: case.id,
+                cap: "default",
+                org,
+                budget: Some(*b),
+                out: o,
+            });
+        }
+        lines.push(P3Line {
+            db,
+            id: case.id,
+            cap: "default",
+            org,
+            budget: None,
+            out: default,
+        });
+        for (cap, n, o) in at {
             for b in &budgets {
-                let o = run(None, Some(*b), false).await;
+                let o = run(Some(n), Some(*b), false).await;
                 lines.push(P3Line {
                     db,
                     id: case.id,
-                    cap: "default",
+                    cap: cap.label(),
                     org,
                     budget: Some(*b),
                     out: o,
@@ -5391,32 +5595,24 @@ async fn p3_record(mode: PcMode) -> (Vec<P3Line>, Vec<String>) {
             lines.push(P3Line {
                 db,
                 id: case.id,
-                cap: "default",
+                cap: cap.label(),
                 org,
                 budget: None,
-                out: default,
+                out: o,
             });
-            for (cap, n, o) in at {
-                for b in &budgets {
-                    let o = run(Some(n), Some(*b), false).await;
-                    lines.push(P3Line {
-                        db,
-                        id: case.id,
-                        cap: cap.label(),
-                        org,
-                        budget: Some(*b),
-                        out: o,
-                    });
-                }
-                lines.push(P3Line {
-                    db,
-                    id: case.id,
-                    cap: cap.label(),
-                    org,
-                    budget: None,
-                    out: o,
-                });
-            }
+        }
+        (lines, caps)
+    })
+    .await;
+    for (ran_lines, ran_caps) in ran {
+        lines.extend(ran_lines);
+        caps.extend(ran_caps);
+    }
+    for (db, fx) in [P3Db::Main, P3Db::Late, P3Db::Lag].iter().zip(&dbs) {
+        let Some(fx) = fx else { continue };
+        let log = cc_log(&fx.f, &cc_prefix(&fx.f)).await;
+        for line in lines.iter_mut().filter(|line| line.db == db.name()) {
+            line.out.read_sent(&log);
         }
     }
     for fx in dbs.iter().flatten() {
@@ -6218,8 +6414,35 @@ struct P4Out {
     /// the label cache answered with N series and `lookup` for one that
     /// names a lookup statement.
     resolution: Vec<String>,
+    /// The request's `read_rows` and `read_bytes`, summed over its
+    /// statements.
     rows: u64,
     bytes: u64,
+    /// What its statements were sent under.
+    comment: String,
+}
+
+impl P4Out {
+    /// Fills in the statements this run sent, from `log`.
+    fn read_sent(&mut self, log: &CcLog) {
+        let sent = log.sent(&self.comment);
+        self.statements = sent.len();
+        self.settings = sent.iter().map(|sent| sent.settings.clone()).collect();
+        self.lag = self
+            .settings
+            .iter()
+            .map(|settings| {
+                settings
+                    .split(',')
+                    .find_map(|kv| kv.strip_prefix("max_replica_delay_for_distributed_queries="))
+                    .unwrap_or("-")
+                    .to_string()
+            })
+            .collect();
+        self.lag.sort();
+        self.rows = sent.iter().map(|sent| sent.read_rows).sum();
+        self.bytes = sent.iter().map(|sent| sent.read_bytes).sum();
+    }
 }
 
 const P4_RANGE_MIN: i64 = 345;
@@ -6390,20 +6613,20 @@ async fn p4_databases() -> P4Dbs {
         )
         .await,
     );
-    let wide = p4_land(&pulsus_testkit::test_db("pulsus_read_it_p4c_wide"), end).await;
-    cc_levels(&wide).await;
-    p4_merge_levels(&wide).await;
-    let lag = p4_land(&pulsus_testkit::test_db("pulsus_read_it_p4c_lag"), end).await;
-    build_level_to(&lag, end - 48 * MIN).await;
-    for node in [&lag.shard1, &lag.shard2] {
-        until_idle_on(node, &lag.db, 720).await;
-    }
-    exec(
-        &lag.shard1b,
-        &format!("SYSTEM SYNC REPLICA {}.metric_samples_720s", lag.db),
-    )
-    .await;
-    p4_merge_levels(&lag).await;
+    let (wide, lag) = tokio::join!(
+        async {
+            let wide = p4_land(&pulsus_testkit::test_db("pulsus_read_it_p4c_wide"), end).await;
+            cc_levels(&wide).await;
+            p4_merge_levels(&wide).await;
+            wide
+        },
+        async {
+            let lag = p4_land(&pulsus_testkit::test_db("pulsus_read_it_p4c_lag"), end).await;
+            p4b_levels_to(&lag, end - 48 * MIN).await;
+            p4_merge_levels(&lag).await;
+            lag
+        }
+    );
     assert_eq!(pc_newest_run(&wide, 60).await, [end; 2], "wide 60 s");
     assert_eq!(
         pc_newest_run(&lag, 60).await,
@@ -6411,27 +6634,6 @@ async fn p4_databases() -> P4Dbs {
         "lag 60 s built to 48 minutes before the end"
     );
     P4Dbs { end, wide, lag }
-}
-
-/// The request's `read_rows` and `read_bytes`, summed over its statements.
-async fn p4_reads(f: &Fixture, comment: &str) -> (u64, u64) {
-    #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize)]
-    struct Reads {
-        rows: u64,
-        bytes: u64,
-    }
-    let sql = format!(
-        "SELECT toUInt64(sum(read_rows)) AS rows, toUInt64(sum(read_bytes)) AS bytes \
-         FROM system.query_log \
-         WHERE type = 'QueryFinish' AND is_initial_query AND log_comment = '{comment}'"
-    );
-    let mut stream = f
-        .shard1
-        .query_stream::<Reads>(&sql, &QuerySettings::new())
-        .await
-        .expect("query_log");
-    let r = stream.next().await.expect("one row").expect("decode");
-    (r.rows, r.bytes)
 }
 
 /// One run of `case` in `org` under the sample cap `budget` when given;
@@ -6456,10 +6658,9 @@ async fn p4_run(
         },
     )];
     let comment = format!(
-        "{}_p4c_{}_{}_{}",
-        f.db,
+        "{}{}_{}",
+        cc_prefix(f),
         case.id,
-        std::process::id(),
         SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
     );
     let mut cfg = engine_config(&f.db);
@@ -6492,7 +6693,10 @@ async fn p4_run(
         .await
         .query_with_facts(&t, &expr, &p)
         .await;
-    let mut out = P4Out::default();
+    let mut out = P4Out {
+        comment: comment.clone(),
+        ..P4Out::default()
+    };
     match &answered {
         Ok((r, ann, facts)) => {
             use sha2::Digest;
@@ -6520,21 +6724,6 @@ async fn p4_run(
             out.digest = "-".to_string();
         }
     }
-    let sent = cc_sent(f, &comment).await;
-    out.statements = sent.len();
-    out.settings = sent.iter().map(|(_, s)| s.clone()).collect();
-    out.lag = out
-        .settings
-        .iter()
-        .map(|s| {
-            s.split(',')
-                .find_map(|kv| kv.strip_prefix("max_replica_delay_for_distributed_queries="))
-                .unwrap_or("-")
-                .to_string()
-        })
-        .collect();
-    out.lag.sort();
-    (out.rows, out.bytes) = p4_reads(f, &comment).await;
     if budget.is_none() {
         let (_, _, e) = engine(format!("{comment}_e"))
             .await
@@ -6615,16 +6804,25 @@ async fn p4_record() -> std::collections::BTreeMap<String, P4Out> {
             });
         }
     }
-    let mut out = std::collections::BTreeMap::new();
-    for case in p4_cases() {
-        for org in CC_TENANTS {
-            let o = p4_run(&dbs, &caches, &slots, &case, org, None).await;
-            out.insert(p4_key(case.db, case.id, org, None), o);
-            for b in case.budgets {
-                let o = p4_run(&dbs, &caches, &slots, &case, org, Some(*b)).await;
-                out.insert(p4_key(case.db, case.id, org, Some(*b)), o);
-            }
+    let cases = p4_cases();
+    let ran = side_by_side(&cc_requests(&cases), async |(case, org)| {
+        let mut runs = Vec::new();
+        for budget in std::iter::once(None).chain(case.budgets.iter().copied().map(Some)) {
+            let out = p4_run(&dbs, &caches, &slots, case, org, budget).await;
+            runs.push((case.db, p4_key(case.db, case.id, org, budget), out));
         }
+        runs
+    })
+    .await;
+    let wide_log = cc_log(&dbs.wide, &cc_prefix(&dbs.wide)).await;
+    let lag_log = cc_log(&dbs.lag, &cc_prefix(&dbs.lag)).await;
+    let mut out = std::collections::BTreeMap::new();
+    for (db, key, mut run) in ran.into_iter().flatten() {
+        run.read_sent(match db {
+            P4Db::Wide => &wide_log,
+            P4Db::Lag => &lag_log,
+        });
+        out.insert(key, run);
     }
     drop_database(&dbs.wide.bootstrap, &dbs.wide.db).await;
     drop_database(&dbs.lag.bootstrap, &dbs.lag.db).await;
@@ -7174,6 +7372,8 @@ struct P4aOut {
     explain_sent: Vec<String>,
     /// The explained run's first stage.
     first_stage: String,
+    /// What its statements were sent under; the explained run's, with `_e`.
+    comment: String,
 }
 
 /// One run of `case` in `org` on `f`, under the sample cap `budget` when
@@ -7191,10 +7391,9 @@ async fn p4a_run(
 ) -> P4aOut {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let comment = format!(
-        "{}_p4a_{}_{}_{}",
-        f.db,
+        "{}{}_{}",
+        cc_prefix(f),
         case.id,
-        std::process::id(),
         SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
     );
     let cache = if case.short { short } else { warm };
@@ -7223,7 +7422,10 @@ async fn p4a_run(
     };
     let expr = parse(case.q).expect("parses");
     let t = cc_tenant(org);
-    let mut out = P4aOut::default();
+    let mut out = P4aOut {
+        comment: comment.clone(),
+        ..P4aOut::default()
+    };
     match engine(comment.clone())
         .await
         .query_with_facts(&t, &expr, &case.p)
@@ -7247,13 +7449,6 @@ async fn p4a_run(
             };
         }
     }
-    // Every run's statements, capped or not, with their settings.
-    out.sent = cc_sent(f, &comment)
-        .await
-        .into_iter()
-        .map(|(q, s)| format!("{q}\t{s}"))
-        .collect();
-    out.sent.sort();
     if budget.is_none() {
         // An explained run's error is recorded, so the case's line differs
         // rather than the record stopping.
@@ -7279,13 +7474,6 @@ async fn p4a_run(
             }
             Err(e) => out.explain = format!("the explained run: {e:?}"),
         }
-        // The explained run sends statements too.
-        out.explain_sent = cc_sent(f, &format!("{comment}_e"))
-            .await
-            .into_iter()
-            .map(|(q, s)| format!("{q}\t{s}"))
-            .collect();
-        out.explain_sent.sort();
     }
     out
 }
@@ -7293,6 +7481,37 @@ async fn p4a_run(
 fn p4a_key(id: &str, org: &str, budget: Option<u64>) -> String {
     let b = budget.map_or("-".to_string(), |b| format!("max_samples {b}"));
     format!("case {id}\ttenant '{org}'\t{b}")
+}
+
+/// The runs of `cases` in each tenant, uncapped and at each case's sample
+/// caps, keyed by [`p4a_key`], with every run's statements, capped or not.
+async fn p4a_runs(
+    f: &Fixture,
+    a: i64,
+    cases: &[P4aCase],
+    warm: &Arc<LabelCache>,
+    short: &Arc<LabelCache>,
+    slot: &Arc<LevelSlot>,
+) -> std::collections::BTreeMap<String, P4aOut> {
+    let ran = side_by_side(&cc_requests(cases), async |(case, org)| {
+        let mut runs = Vec::new();
+        for budget in std::iter::once(None).chain(case.budgets.iter().copied().map(Some)) {
+            let out = p4a_run(f, a, warm, short, slot, case, org, budget).await;
+            runs.push((p4a_key(case.id, org, budget), out));
+        }
+        runs
+    })
+    .await;
+    let log = cc_log(f, &cc_prefix(f)).await;
+    ran.into_iter()
+        .flatten()
+        .map(|(key, mut out)| {
+            out.sent = log.lines(&out.comment);
+            // The explained run sends statements too.
+            out.explain_sent = log.lines(&format!("{}_e", out.comment));
+            (key, out)
+        })
+        .collect()
 }
 
 /// Every case's runs, keyed by [`p4a_key`], and the anchor.
@@ -7305,17 +7524,7 @@ async fn p4a_record() -> (i64, std::collections::BTreeMap<String, P4aOut>) {
     let slot = cc_slot(&f).await;
     let warm = cc_cache_at(&f, 16 * 24 * HOUR, a + MIN).await;
     let short = cc_cache_at(&f, HOUR, a + MIN).await;
-    let mut out = std::collections::BTreeMap::new();
-    for case in p4a_cases(a) {
-        for org in CC_TENANTS {
-            let o = p4a_run(&f, a, &warm, &short, &slot, &case, org, None).await;
-            out.insert(p4a_key(case.id, org, None), o);
-            for b in case.budgets {
-                let o = p4a_run(&f, a, &warm, &short, &slot, &case, org, Some(*b)).await;
-                out.insert(p4a_key(case.id, org, Some(*b)), o);
-            }
-        }
-    }
+    let out = p4a_runs(&f, a, &p4a_cases(a), &warm, &short, &slot).await;
     if std::env::var("P4A_KEEP").is_err() {
         drop_database(&f.bootstrap, &f.db).await;
     } else {
@@ -7668,17 +7877,7 @@ async fn p4a2_record() -> (i64, std::collections::BTreeMap<String, P4aOut>) {
     let slot = cc_slot(&f).await;
     let warm = cc_cache_at(&f, 16 * 24 * HOUR, a + MIN).await;
     let short = cc_cache_at(&f, HOUR, a + MIN).await;
-    let mut out = std::collections::BTreeMap::new();
-    for case in p4a2_cases(a) {
-        for org in CC_TENANTS {
-            let o = p4a_run(&f, a, &warm, &short, &slot, &case, org, None).await;
-            out.insert(p4a_key(case.id, org, None), o);
-            for b in case.budgets {
-                let o = p4a_run(&f, a, &warm, &short, &slot, &case, org, Some(*b)).await;
-                out.insert(p4a_key(case.id, org, Some(*b)), o);
-            }
-        }
-    }
+    let out = p4a_runs(&f, a, &p4a2_cases(a), &warm, &short, &slot).await;
     if std::env::var("P4A_KEEP").is_err() {
         drop_database(&f.bootstrap, &f.db).await;
     }
@@ -8748,54 +8947,6 @@ fn p2_outcome(r: &Result<(u64,), String>) -> String {
     }
 }
 
-/// Every initial statement sent under a comment starting `prefix`, after
-/// every node's logs are flushed: `comment -> [(query, settings)]`, each in
-/// start order.
-async fn p2_sent_all(
-    f: &Fixture,
-    prefix: &str,
-) -> std::collections::BTreeMap<String, Vec<(String, String)>> {
-    #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize)]
-    struct Logged {
-        comment: String,
-        query: String,
-        settings: String,
-    }
-    for node in [&f.shard1, &f.shard2, &f.shard1b] {
-        exec(node, "SYSTEM FLUSH LOGS").await;
-    }
-    let filter = format!("is_initial_query AND startsWith(log_comment, '{prefix}')");
-    settle_query_log(&[&f.shard1], &filter, 0).await;
-    let keys = CC_SETTINGS
-        .iter()
-        .map(|k| format!("'{k}'"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let sql = format!(
-        "SELECT log_comment AS comment, query, \
-                arrayStringConcat(arrayMap(k -> concat(k, '=', Settings[k]), \
-                arraySort(arrayFilter(k -> k IN ({keys}), mapKeys(Settings)))), ',') AS settings \
-         FROM system.query_log \
-         WHERE type IN ('QueryFinish', 'ExceptionWhileProcessing', 'ExceptionBeforeStart') \
-           AND {filter} \
-         ORDER BY query_start_time_microseconds"
-    );
-    let mut stream = f
-        .shard1
-        .query_stream::<Logged>(&sql, &QuerySettings::new())
-        .await
-        .expect("query_log");
-    let mut out: std::collections::BTreeMap<String, Vec<(String, String)>> =
-        std::collections::BTreeMap::new();
-    while let Some(row) = stream.next().await {
-        let row = row.expect("decode");
-        out.entry(row.comment)
-            .or_default()
-            .push((row.query, row.settings));
-    }
-    out
-}
-
 /// One run of `case` in `org`, under the sample cap `budget` when given,
 /// and without one also its explained run; the statements are read after
 /// every run, by `comment`.
@@ -8942,42 +9093,38 @@ async fn p2_record() -> (i64, std::collections::BTreeMap<String, P2Out>) {
         cache
     };
     p2_late(&f).await;
-    let prefix = format!("{}_p2_{}_", f.db, std::process::id());
-    let mut runs: Vec<(String, String, P2Out)> = Vec::new();
-    for case in p2_cases(a) {
+    let prefix = cc_prefix(&f);
+    let cases = p2_cases(a);
+    let requests: Vec<(&P2Case, &str, Option<u64>)> = cc_requests(&cases)
+        .into_iter()
+        .flat_map(|(case, org)| {
+            let budgets = P2_CAPS
+                .iter()
+                .find(|(id, _)| *id == case.id)
+                .map_or(&[][..], |(_, b)| *b);
+            std::iter::once(None)
+                .chain(budgets.iter().copied().map(Some))
+                .map(move |budget| (case, org, budget))
+        })
+        .collect();
+    let ran = side_by_side(&requests, async |(case, org, budget)| {
         let cache = match case.cache {
             P2Cache::Warm => &warm,
             P2Cache::Short => &short,
             P2Cache::Capped => &capped,
         };
-        let budgets = P2_CAPS
-            .iter()
-            .find(|(id, _)| *id == case.id)
-            .map_or(&[][..], |(_, b)| *b);
-        for org in CC_TENANTS {
-            for budget in std::iter::once(None).chain(budgets.iter().copied().map(Some)) {
-                let comment = format!("{prefix}{}", runs.len());
-                let o = p2_run(&f, a, cache, &slot, &case, org, budget, &comment).await;
-                runs.push((p2_key(case.id, org, budget), comment, o));
-            }
-        }
-    }
-    let mut sent = p2_sent_all(&f, &prefix).await;
-    let mut take = |comment: &str| -> Vec<String> {
-        let mut s: Vec<String> = sent
-            .remove(comment)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(q, s)| format!("{q}\t{s}"))
-            .collect();
-        s.sort();
-        s
-    };
+        let key = p2_key(case.id, org, *budget);
+        let comment = format!("{prefix}{}", p2_digest(&key, 0));
+        let out = p2_run(&f, a, cache, &slot, case, org, *budget, &comment).await;
+        (key, comment, out)
+    })
+    .await;
+    let log = cc_log(&f, &prefix).await;
     let mut out = std::collections::BTreeMap::new();
-    for (key, comment, mut o) in runs {
-        o.sent = take(&comment);
-        o.explain_sent = take(&format!("{comment}_e"));
-        out.insert(key, o);
+    for (key, comment, mut run) in ran {
+        run.sent = log.lines(&comment);
+        run.explain_sent = log.lines(&format!("{comment}_e"));
+        out.insert(key, run);
     }
     if std::env::var("P2_KEEP").is_err() {
         drop_database(&f.bootstrap, &f.db).await;
@@ -9225,9 +9372,10 @@ async fn p4b_land(f: &Fixture) {
 /// The 60 s level built to `until`, then the 720 s level, on both shards.
 async fn p4b_levels_to(f: &Fixture, until: i64) {
     build_level_to(f, until).await;
-    for node in [&f.shard1, &f.shard2] {
-        until_idle_on(node, &f.db, 720).await;
-    }
+    tokio::join!(
+        until_idle_on(&f.shard1, &f.db, 720),
+        until_idle_on(&f.shard2, &f.db, 720)
+    );
     for r in [60, 720] {
         exec(
             &f.shard1b,
@@ -9576,10 +9724,9 @@ async fn p4b_run(
 ) -> P4bComments {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let comment = format!(
-        "{}_p4b_{}_{}_{}",
-        d.f.db,
+        "{}{}_{}",
+        cc_prefix(&d.f),
         case.id,
-        std::process::id(),
         SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
     );
     let cache = if case.short { &d.short } else { &d.warm };
@@ -9728,52 +9875,6 @@ async fn p4b_run(
     comments
 }
 
-/// Every statement each comment under `prefix` sent, in send order, with
-/// its kept settings: one settled read of the query log for the record.
-async fn p4b_logged(
-    f: &Fixture,
-    prefix: &str,
-) -> std::collections::HashMap<String, Vec<(String, String)>> {
-    #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize)]
-    struct Logged {
-        log_comment: String,
-        query: String,
-        settings: String,
-    }
-    for node in [&f.shard1, &f.shard2, &f.shard1b] {
-        exec(node, "SYSTEM FLUSH LOGS").await;
-    }
-    let filter = format!("is_initial_query AND startsWith(log_comment, '{prefix}')");
-    settle_query_log(&[&f.shard1], &filter, 0).await;
-    let keys = CC_SETTINGS
-        .iter()
-        .map(|k| format!("'{k}'"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let sql = format!(
-        "SELECT log_comment, query, arrayStringConcat(arrayMap(k -> concat(k, '=', Settings[k]), \
-                arraySort(arrayFilter(k -> k IN ({keys}), mapKeys(Settings)))), ',') AS settings \
-         FROM system.query_log \
-         WHERE type IN ('QueryFinish', 'ExceptionWhileProcessing', 'ExceptionBeforeStart') \
-           AND {filter} \
-         ORDER BY log_comment, query_start_time_microseconds"
-    );
-    let mut stream = f
-        .shard1
-        .query_stream::<Logged>(&sql, &QuerySettings::new())
-        .await
-        .expect("query_log");
-    let mut out: std::collections::HashMap<String, Vec<(String, String)>> =
-        std::collections::HashMap::new();
-    while let Some(row) = stream.next().await {
-        let row = row.expect("decode");
-        out.entry(row.log_comment)
-            .or_default()
-            .push((row.query, row.settings));
-    }
-    out
-}
-
 /// One P4b database: created, landed (C2's fixture and `gs`), levels built
 /// to `until_off` before the anchor's end, slot and caches read.
 async fn p4b_database(db: &str, a: i64, until_off: i64) -> P4bDb {
@@ -9801,62 +9902,58 @@ async fn p4b_database(db: &str, a: i64, until_off: i64) -> P4bDb {
 async fn p4b_record() -> (i64, std::collections::BTreeMap<String, P4bOut>) {
     let a = cc_text_anchor().await;
     let mut out = std::collections::BTreeMap::new();
-    for db in P4B_DBS {
-        let until_off = if db == "cut" { 40 * MIN } else { 0 };
-        let name = if db == "cut" {
-            pulsus_testkit::test_db("pulsus_read_it_p4b_cut")
-        } else {
-            pulsus_testkit::test_db("pulsus_read_it_p4b_full")
-        };
-        let d = p4b_database(&name, a, until_off).await;
-        let mut runs: Vec<(String, P4bOut, P4bComments)> = Vec::new();
-        for case in p4b_cases(a) {
-            if !(if db == "cut" { case.cut } else { case.full }) {
-                continue;
-            }
-            if p4b_only().is_some_and(|only| !only.iter().any(|o| o == case.id)) {
-                continue;
-            }
-            for org in CC_TENANTS {
-                let pinned = if db == "full" {
-                    p4b_pins(case.id, org)
-                } else {
-                    &[]
-                };
-                let pins: Vec<Option<u64>> = std::iter::once(None)
-                    .chain(pinned.iter().map(|c| Some(*c)))
-                    .collect();
-                for scap in pins {
+    let names = [
+        pulsus_testkit::test_db("pulsus_read_it_p4b_full"),
+        pulsus_testkit::test_db("pulsus_read_it_p4b_cut"),
+    ];
+    let (full, cut) = tokio::join!(
+        p4b_database(&names[0], a, 0),
+        p4b_database(&names[1], a, 40 * MIN)
+    );
+    for (db, d) in P4B_DBS.into_iter().zip([&full, &cut]) {
+        let mut cases = p4b_cases(a);
+        cases.retain(|case| {
+            (if db == "cut" { case.cut } else { case.full })
+                && p4b_only().is_none_or(|only| only.iter().any(|id| id == case.id))
+        });
+        let ran = side_by_side(&cc_requests(&cases), async |(case, org)| {
+            let mut runs: Vec<(String, P4bOut, P4bComments)> = Vec::new();
+            let pinned = if db == "full" {
+                p4b_pins(case.id, org)
+            } else {
+                &[]
+            };
+            for scap in std::iter::once(None).chain(pinned.iter().copied().map(Some)) {
+                let mut o = P4bOut::default();
+                let c = p4b_run(d, a, case, org, scap, None, true, &mut o).await;
+                let charge = (o.status == "ok").then_some(o.charge);
+                runs.push((p4b_key(db, case.id, org, scap, None), o, c));
+                let mut caps: Vec<u64> = charge
+                    .filter(|c| *c > 0)
+                    .map(|c| vec![c, c - 1])
+                    .unwrap_or_default();
+                if scap.is_none() {
+                    caps.extend(p4b_sample_caps(case.id));
+                }
+                caps.sort_unstable();
+                caps.dedup();
+                for cap in caps {
                     let mut o = P4bOut::default();
-                    let c = p4b_run(&d, a, &case, org, scap, None, true, &mut o).await;
-                    let charge = (o.status == "ok").then_some(o.charge);
-                    runs.push((p4b_key(db, case.id, org, scap, None), o, c));
-                    let mut caps: Vec<u64> = charge
-                        .filter(|c| *c > 0)
-                        .map(|c| vec![c, c - 1])
-                        .unwrap_or_default();
-                    if scap.is_none() {
-                        caps.extend(p4b_sample_caps(case.id));
-                    }
-                    caps.sort_unstable();
-                    caps.dedup();
-                    for cap in caps {
-                        let mut o = P4bOut::default();
-                        let c = p4b_run(&d, a, &case, org, scap, Some(cap), false, &mut o).await;
-                        runs.push((p4b_key(db, case.id, org, scap, Some(cap)), o, c));
-                    }
+                    let c = p4b_run(d, a, case, org, scap, Some(cap), false, &mut o).await;
+                    runs.push((p4b_key(db, case.id, org, scap, Some(cap)), o, c));
                 }
             }
-        }
-        let logged = p4b_logged(&d.f, &format!("{}_p4b_", d.f.db)).await;
-        let get = |c: &str| logged.get(c).cloned().unwrap_or_default();
-        for (k, mut o, c) in runs {
-            o.sent = get(&c.plain);
+            runs
+        })
+        .await;
+        let log = cc_log(&d.f, &cc_prefix(&d.f)).await;
+        for (k, mut o, c) in ran.into_iter().flatten() {
+            o.sent = log.pairs(&c.plain);
             if let Some(e) = &c.explained {
-                o.explained_sent = get(e);
+                o.explained_sent = log.pairs(e);
             }
             if let Some(e) = &c.only {
-                o.eo_sent = get(e).len();
+                o.eo_sent = log.sent(e).len();
             }
             let (_, id, org) = p4b_fields(&k);
             if k.ends_with("\t-\t-")
@@ -12485,9 +12582,10 @@ async fn p9_database(name: &str, a: i64, lag: bool, user: &str) -> P4bDb {
     let f = p4_land(name, a).await;
     if lag {
         build_level_to(&f, a - 48 * MIN).await;
-        for node in [&f.shard1, &f.shard2] {
-            until_idle_on(node, &f.db, 720).await;
-        }
+        tokio::join!(
+            until_idle_on(&f.shard1, &f.db, 720),
+            until_idle_on(&f.shard2, &f.db, 720)
+        );
         exec(
             &f.shard1b,
             &format!("SYSTEM SYNC REPLICA {}.metric_samples_720s", f.db),
@@ -12518,76 +12616,24 @@ async fn p9_database(name: &str, a: i64, lag: bool, user: &str) -> P4bDb {
     }
 }
 
-/// Every statement each comment under `prefix` sent, in start order, with
-/// its kept settings, start and finish (microseconds).
-async fn p9_logged(
-    f: &Fixture,
-    prefix: &str,
-) -> std::collections::HashMap<String, Vec<(String, String, u64, u64)>> {
-    #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize)]
-    struct Logged {
-        log_comment: String,
-        query: String,
-        settings: String,
-        start: u64,
-        finish: u64,
-    }
-    for node in [&f.shard1, &f.shard2, &f.shard1b] {
-        exec(node, "SYSTEM FLUSH LOGS").await;
-    }
-    let filter = format!("is_initial_query AND startsWith(log_comment, '{prefix}')");
-    settle_query_log(&[&f.shard1], &filter, 0).await;
-    let keys = CC_SETTINGS
-        .iter()
-        .map(|k| format!("'{k}'"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let sql = format!(
-        "SELECT log_comment, query, arrayStringConcat(arrayMap(k -> concat(k, '=', Settings[k]), \
-                arraySort(arrayFilter(k -> k IN ({keys}), mapKeys(Settings)))), ',') AS settings, \
-                toUInt64(toUnixTimestamp64Micro(query_start_time_microseconds)) AS start, \
-                toUInt64(toUnixTimestamp64Micro(event_time_microseconds)) AS finish \
-         FROM system.query_log \
-         WHERE type IN ('QueryFinish', 'ExceptionWhileProcessing', 'ExceptionBeforeStart') \
-           AND {filter} \
-         ORDER BY log_comment, query_start_time_microseconds"
-    );
-    let mut stream = f
-        .shard1
-        .query_stream::<Logged>(&sql, &QuerySettings::new())
-        .await
-        .expect("query_log");
-    let mut out: std::collections::HashMap<String, Vec<(String, String, u64, u64)>> =
-        std::collections::HashMap::new();
-    while let Some(row) = stream.next().await {
-        let row = row.expect("decode");
-        out.entry(row.log_comment).or_default().push((
-            row.query,
-            row.settings,
-            row.start,
-            row.finish,
-        ));
-    }
-    out
-}
-
 /// A request's statements by phase: a statement opens a new phase when it
 /// starts after every earlier statement finished and more than 2 ms after
 /// its phase's first start (the executor sends a phase's statements
 /// together and the next phase only after they all return).
-fn p9_phases(sent: &[(String, String, u64, u64)]) -> Vec<Vec<(String, String)>> {
+fn p9_phases(sent: &[CcSent]) -> Vec<Vec<(String, String)>> {
     let mut phases: Vec<Vec<(String, String)>> = Vec::new();
     let (mut first, mut last_end) = (0u64, 0u64);
-    for (q, set, start, finish) in sent {
-        if phases.is_empty() || (*start >= last_end && start.saturating_sub(first) > 2_000) {
+    for sent in sent {
+        if phases.is_empty() || (sent.start >= last_end && sent.start.saturating_sub(first) > 2_000)
+        {
             phases.push(Vec::new());
-            first = *start;
+            first = sent.start;
         }
-        last_end = last_end.max(*finish);
+        last_end = last_end.max(sent.finish);
         phases
             .last_mut()
             .expect("a phase")
-            .push((q.clone(), set.clone()));
+            .push((sent.query.clone(), sent.settings.clone()));
     }
     phases
 }
@@ -12607,10 +12653,19 @@ struct P9Run {
 async fn p9_record() -> (i64, std::collections::BTreeMap<String, P9Run>) {
     let a = p9_anchor().await;
     let mut out = std::collections::BTreeMap::new();
-    for (db, lag) in [("wide", false), ("lag", true)] {
-        let name = pulsus_testkit::test_db(&format!("pulsus_read_it_p9_{db}"));
-        let user = format!("{name}_log");
-        let d = p9_database(&name, a, lag, &user).await;
+    let names =
+        ["wide", "lag"].map(|db| pulsus_testkit::test_db(&format!("pulsus_read_it_p9_{db}")));
+    let users = names.each_ref().map(|name| format!("{name}_log"));
+    let (wide, lagging) = tokio::join!(
+        p9_database(&names[0], a, false, &users[0]),
+        p9_database(&names[1], a, true, &users[1])
+    );
+    // The phases are read from the statements' times.
+    let _alone = CC_LOAD.write().await;
+    for (db, lag, d, user) in [
+        ("wide", false, &wide, &users[0]),
+        ("lag", true, &lagging, &users[1]),
+    ] {
         let mut runs: Vec<(String, P4bOut, P4bComments)> = Vec::new();
         for (id, q, instant, which) in P9_CASES {
             if (which == P4Db::Lag) != lag {
@@ -12634,12 +12689,12 @@ async fn p9_record() -> (i64, std::collections::BTreeMap<String, P9Run>) {
             for org in CC_TENANTS {
                 let key = |cap: &str| format!("{db}\t{id}\t'{org}'\t{cap}");
                 let mut o = P4bOut::default();
-                let c = p4b_run(&d, a, &case, org, None, None, true, &mut o).await;
+                let c = p4b_run(d, a, &case, org, None, None, true, &mut o).await;
                 let charge = (o.status == "ok").then_some(o.charge);
                 runs.push((key("-"), o, c));
                 for scap in p9_caps(id, org) {
                     let mut o = P4bOut::default();
-                    let c = p4b_run(&d, a, &case, org, Some(*scap), None, true, &mut o).await;
+                    let c = p4b_run(d, a, &case, org, Some(*scap), None, true, &mut o).await;
                     runs.push((key(&format!("text {scap}")), o, c));
                 }
                 for (tag, cap) in charge
@@ -12649,29 +12704,21 @@ async fn p9_record() -> (i64, std::collections::BTreeMap<String, P9Run>) {
                     .flatten()
                 {
                     let mut o = P4bOut::default();
-                    let c = p4b_run(&d, a, &case, org, None, Some(cap), true, &mut o).await;
+                    let c = p4b_run(d, a, &case, org, None, Some(cap), true, &mut o).await;
                     runs.push((key(tag), o, c));
                 }
             }
         }
-        let logged = p9_logged(&d.f, &format!("{}_p4b_", d.f.db)).await;
-        let get = |c: &str| logged.get(c).cloned().unwrap_or_default();
+        let log = cc_log(&d.f, &cc_prefix(&d.f)).await;
         for (k, mut o, c) in runs {
-            let plain = get(&c.plain);
-            o.sent = plain
-                .iter()
-                .map(|(q, s, ..)| (q.clone(), s.clone()))
-                .collect();
-            let explained = c.explained.as_deref().map(get).unwrap_or_default();
-            o.explained_sent = explained
-                .iter()
-                .map(|(q, s, ..)| (q.clone(), s.clone()))
-                .collect();
+            o.sent = log.pairs(&c.plain);
+            let explained = c.explained.as_deref().unwrap_or_default();
+            o.explained_sent = log.pairs(explained);
             if let Some(e) = &c.only {
-                o.eo_sent = get(e).len();
+                o.eo_sent = log.sent(e).len();
             }
-            let phases = p9_phases(&plain);
-            let explained_phases = p9_phases(&explained);
+            let phases = p9_phases(log.sent(&c.plain));
+            let explained_phases = p9_phases(log.sent(explained));
             out.insert(
                 k,
                 P9Run {
@@ -13273,9 +13320,10 @@ async fn t_p9_13_a_series_before_the_routed_window_is_counted() {
     }
     build_level_to(&f, last).await;
     for r in [720, 7200] {
-        for node in [&f.shard1, &f.shard2] {
-            until_idle_on(node, &f.db, r).await;
-        }
+        tokio::join!(
+            until_idle_on(&f.shard1, &f.db, r),
+            until_idle_on(&f.shard2, &f.db, r)
+        );
         exec(
             &f.shard1b,
             &format!("SYSTEM SYNC REPLICA {}.metric_samples_{r}s", f.db),
