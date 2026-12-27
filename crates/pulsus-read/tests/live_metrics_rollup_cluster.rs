@@ -11175,38 +11175,35 @@ fn p5a_cases(anchor: i64) -> Vec<(&'static str, &'static str, MetricQueryParams,
 /// values: 299 of floats every 15 s and one of histograms, over the last
 /// three hours.
 async fn p5a_land_wide(fixture: &Fixture) {
-    let fingerprint = cc_fp("wide", 0).replace(", 0)", ", s)");
-    let (hour, hours) = cc_hours(fixture.hi - 3 * HOUR, fixture.hi);
     let scrapes = 3 * HOUR / CC_SCRAPE;
-    for (index, org) in CC_TENANTS.iter().enumerate() {
-        let factor = index + 2;
-        for sql in [
-            format!(
-                "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
-                 {CC_DIST}SELECT '{org}', toInt64(toUnixTimestamp64Milli(now64(3))), 2, 'wide', {fingerprint}, \
-                        toInt64({hour}) + toInt64(h.number) * {HOUR} + 1000, \
-                        concat('{{\"i\":\"', toString(s), '\",\"job\":\"wide\"}}'), s = 0 \
-                 FROM (SELECT toUInt32(number) AS s FROM numbers(300)) AS w, numbers({hours}) AS h"
-            ),
-            format!(
-                "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
-                 {CC_DIST}SELECT '{org}', toInt64(toUnixTimestamp64Milli(now64(3))), 0, 'wide', {fingerprint}, \
-                        toInt64({hi}) - toInt64(n.number) * {CC_SCRAPE}, toFloat64((n.number + s) % 50) * {factor} \
-                 FROM (SELECT toUInt32(number + 1) AS s FROM numbers(299)) AS w, numbers({scrapes}) AS n",
-                hi = fixture.hi
-            ),
-            format!(
+    let series: Vec<CcSeries> = (0..300)
+        .map(|index| CcSeries {
+            metric: "wide",
+            index,
+            labels: format!(r#"{{"i":"{index}","job":"wide"}}"#),
+            value_type: u8::from(index == 0),
+            first: fixture.hi - (scrapes - 1) * CC_SCRAPE,
+            last: fixture.hi,
+        })
+        .collect();
+    for (org, factor) in CC_TENANTS.iter().zip([2, 3]) {
+        cc_register(fixture, org, &series).await;
+        let value = format!("toFloat64((n + s) % 50) * {factor}");
+        cc_land_samples(fixture, org, &series[1..], &value, "1").await;
+        exec(
+            &fixture.shard1,
+            &format!(
                 "INSERT INTO metric_hist_samples_dist (org_id, fingerprint, unix_milli, schema, zero_threshold, zero_count, \
                                                        count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, \
                                                        neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values) \
-                 {CC_DIST}SELECT '{org}', {fingerprint}, toInt64({hi}) - toInt64(number) * {CC_SCRAPE}, 0, 0., 0, 4 * {factor}, \
+                 {CC_DIST}SELECT '{org}', {}, toInt64({}) + toInt64(number) * {CC_SCRAPE}, 0, 0., 0, 4 * {factor}, \
                         5. * {factor}, [0], [3], [1, 1, -1], [], [], [], [] \
-                 FROM (SELECT number, toUInt32(0) AS s FROM numbers({scrapes}))",
-                hi = fixture.hi
+                 FROM numbers({scrapes})",
+                cc_fp("wide", 0),
+                series[0].first
             ),
-        ] {
-            exec(&fixture.shard1, &sql).await;
-        }
+        )
+        .await;
     }
 }
 
