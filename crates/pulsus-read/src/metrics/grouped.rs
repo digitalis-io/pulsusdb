@@ -80,6 +80,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use pulsus_promql::eval::binop;
 use pulsus_promql::{
     AggOp, Annotations, CancelToken, Grouping, InstantSample, Labels, PlanExpr, PlanParams,
     PromqlError, PushedNode, QueryPlan, SelectorId, group_key_of,
@@ -138,12 +139,13 @@ impl MemberCounts for usize {
     }
 }
 
-/// The aggregations a run statement answers over a plain selector.
+/// How a run statement answers an aggregation over a plain selector.
 ///
-/// `min`, `max`, `count` and `group` are answered whatever the members
-/// hold. `sum` and `avg` (issue #989 step P5a) are the evaluator's
-/// compensated folds ([`GroupedOp::fold`]) over float members; a node whose
-/// rows show a histogram member is discarded and its selector read in.
+/// `min`, `max`, `count` and `group` of the readings themselves are
+/// answered whatever the members hold. `sum` and `avg` (issue #989 step
+/// P5a), and every op over readings a number was applied to (step P5c), are
+/// the evaluator's own fold over float members; a node whose rows show a
+/// histogram member is discarded and its selector read in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupedOp {
     Min,
@@ -172,24 +174,27 @@ impl GroupedOp {
         }
     }
 
-    fn of(op: AggOp) -> Option<Self> {
-        match op {
-            AggOp::Min => Some(GroupedOp::Min),
-            AggOp::Max => Some(GroupedOp::Max),
-            AggOp::Count => Some(GroupedOp::Count),
-            AggOp::Group => Some(GroupedOp::Group),
-            AggOp::Sum => Some(GroupedOp::Fold(RangeAggOp::Sum)),
-            AggOp::Avg => Some(GroupedOp::Fold(RangeAggOp::Avg)),
-            _ => None,
-        }
+    /// The one place that says which aggregations a run statement answers,
+    /// and how. `stepped`: numbers are applied to the readings first (step
+    /// P5c). A number may drop a histogram, scale it or raise an
+    /// annotation, so such a node answers over float members alone: by the
+    /// fold, whatever the op.
+    fn of(op: AggOp, stepped: bool) -> Option<Self> {
+        Some(match RangeAggOp::of(op)? {
+            RangeAggOp::Min if !stepped => GroupedOp::Min,
+            RangeAggOp::Max if !stepped => GroupedOp::Max,
+            RangeAggOp::Count if !stepped => GroupedOp::Count,
+            RangeAggOp::Group if !stepped => GroupedOp::Group,
+            fold => GroupedOp::Fold(fold),
+        })
     }
 
     /// The name the ignored-histogram info annotation carries — the
     /// `Min`/`Max` arms of `pulsus-promql`'s own
     /// `ignored_in_aggregation_name`. `Count`/`Group` raise no
     /// annotation at all: they count a histogram member rather than
-    /// ignoring it, so they have nothing to report. A `Sum` or `Avg` node
-    /// with a histogram member never answers from its runs.
+    /// ignoring it, so they have nothing to report. A fold's node with a
+    /// histogram member never answers from its runs.
     fn ignored_in_aggregation_name(self) -> Option<&'static str> {
         match self {
             GroupedOp::Min => Some("min"),
@@ -501,15 +506,17 @@ pub enum NodeDecline {
     NameGrouping,
     /// F8: the grid arithmetic would overflow in the database.
     GridOverflow,
-    /// Part 4, D6: shape C's operator is not `+ - * /` or a comparison.
+    /// Part 4, D6: the operator of shape C, or of a number inside the
+    /// aggregate, is not `+ - * /` or a comparison.
     Operator,
     /// Part 4, D7: shape C names `on`, `ignoring (…)`, `group_*` or `fill`.
     Matching,
 }
 
-/// The operator of a pushed join (shape C). [`JoinOp::of`] is the one owner
-/// of which PromQL operators are pushed, and [`JoinOp::sql`] of the SQL
-/// each is written as.
+/// The operator of a pushed join (shape C) or of a number inside an
+/// aggregate ([`ScalarStep`]). [`JoinOp::of`] is the one owner of which
+/// PromQL operators are pushed, and [`JoinOp::sql`] of the SQL each is
+/// written as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JoinOp {
     Add,
@@ -611,6 +618,77 @@ impl ScalarSteps {
     /// Whether the evaluator drops the series' name for them.
     pub fn drops_name(&self) -> bool {
         self.iter().any(|step| step.drops_name)
+    }
+}
+
+/// Issue #989 step P5c: what an aggregate is over: `leaf`, and the numbers
+/// applied to its value, or the decline for an operator no statement
+/// computes.
+struct Operand<'e> {
+    leaf: &'e PlanExpr,
+    steps: Result<ScalarSteps, NodeDecline>,
+}
+
+impl<'e> Operand<'e> {
+    /// The one reader of an aggregate's child. A binary expression with a
+    /// number on one side is a step over the other; one with a number on
+    /// neither side, or on both, is a leaf.
+    fn of(expr: &'e PlanExpr) -> Self {
+        let mut leaf = expr;
+        let mut steps = Vec::new();
+        let mut declined = None;
+        while let PlanExpr::Binary {
+            op: bin,
+            lhs,
+            rhs,
+            bool_modifier,
+            ..
+        } = leaf
+        {
+            let (number, number_on_left, inner) = match (constant_of(lhs), constant_of(rhs)) {
+                (None, Some(number)) => (number, false, lhs),
+                (Some(number), None) => (number, true, rhs),
+                (None, None) | (Some(_), Some(_)) => break,
+            };
+            match JoinOp::of(*bin) {
+                Ok(op) => steps.push(ScalarStep {
+                    op,
+                    number,
+                    number_on_left,
+                    bool_modifier: *bool_modifier,
+                    drops_name: binop::vector_scalar_drops_name(*bin, *bool_modifier),
+                }),
+                Err(decline) => declined = Some(decline),
+            }
+            leaf = inner;
+        }
+        // Read from the outside in; applied from the inside out.
+        steps.reverse();
+        Operand {
+            leaf,
+            steps: match declined {
+                Some(decline) => Err(decline),
+                None => Ok(ScalarSteps::of(steps)),
+            },
+        }
+    }
+
+    /// Whether a number is applied to the leaf's value.
+    fn stepped(&self) -> bool {
+        !matches!(&self.steps, Ok(steps) if steps.is_empty())
+    }
+}
+
+/// Issue #989 step P5c: the number `expr` is at every step: a literal, or
+/// arithmetic between such numbers, worked out by the evaluator's own
+/// function. `time()`, `scalar(…)` and `pi()` are not read as one.
+fn constant_of(expr: &PlanExpr) -> Option<f64> {
+    match expr {
+        PlanExpr::Scalar(number) => Some(*number),
+        PlanExpr::Binary { op, lhs, rhs, .. } => {
+            binop::scalar_scalar(*op, constant_of(lhs)?, constant_of(rhs)?)
+        }
+        _ => None,
     }
 }
 
@@ -770,10 +848,12 @@ fn verdict_of(
     params: &PlanParams,
     arms: &HashMap<SelectorId, Arm>,
 ) -> Option<Result<PushKind, NodeDecline>> {
-    match expr {
+    let operand = Operand::of(expr);
+    let stepped = operand.stepped();
+    match operand.leaf {
         // Shape B: issue #549's checks, at any node.
         PlanExpr::Selector(id) => {
-            let Some(op) = GroupedOp::of(op).filter(|_| !has_param) else {
+            let Some(op) = GroupedOp::of(op, stepped).filter(|_| !has_param) else {
                 return Some(Err(NodeDecline::Aggregation));
             };
             let sel = plan.selectors.iter().find(|s| s.id == *id)?;
@@ -781,12 +861,16 @@ fn verdict_of(
             else {
                 return Some(Err(NodeDecline::Selector));
             };
+            let steps = match operand.steps {
+                Ok(steps) => steps,
+                Err(decline) => return Some(Err(decline)),
+            };
             let Some(grid) = grid_of(params) else {
                 return Some(Err(NodeDecline::GridOverflow));
             };
             Some(Ok(PushKind::Instant(GroupedShape {
                 op,
-                steps: ScalarSteps::NONE,
+                steps,
                 selector: *id,
                 metric_name,
                 grouping: grouping.cloned(),
@@ -815,13 +899,17 @@ fn verdict_of(
             if by_name(grouping) {
                 return Some(Err(NodeDecline::NameGrouping));
             }
+            let steps = match operand.steps {
+                Ok(steps) => steps,
+                Err(decline) => return Some(Err(decline)),
+            };
             let arm = arm_of(arms, *id);
             let Some(grid) = range_grid_of(params, range_ms) else {
                 return Some(Err(NodeDecline::GridOverflow));
             };
             Some(Ok(PushKind::Range(RangeShape {
                 op,
-                steps: ScalarSteps::NONE,
+                steps,
                 func,
                 selector: *id,
                 metric_name,
@@ -833,8 +921,9 @@ fn verdict_of(
             })))
         }
         // Shape C (part 4): conditions D1 to D8 of plan section 4, in
-        // that order. A child other than two range functions is not a
-        // candidate.
+        // that order. A child other than two range functions, or a number
+        // applied to their result, is not a candidate.
+        PlanExpr::Binary { .. } if stepped => None,
         PlanExpr::Binary {
             op: bin,
             lhs,
@@ -1523,6 +1612,8 @@ pub fn instant_node(
         let (lb, nb) = &push.groups[b];
         (la, na).cmp(&(lb, nb))
     });
+    // The group's verdict is its members', all alike.
+    let drop_name = push.steps.drops_name();
     let mut row: Vec<Cell> = Vec::new();
     let mut out = pulsus_promql::SpanSeries::default();
     for group in order {
@@ -1552,7 +1643,7 @@ pub fn instant_node(
             }
         }
         let (labels, name) = &push.groups[group];
-        out.series(labels.clone(), name.clone(), false);
+        out.series(labels.clone(), name.clone(), drop_name);
         for (offset, cell) in row.iter().enumerate() {
             if emits(push.op, cell) {
                 out.point((lo + offset) as u32, cell.value);

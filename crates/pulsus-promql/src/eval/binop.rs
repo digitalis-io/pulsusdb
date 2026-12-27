@@ -85,12 +85,15 @@ fn apply_compare(op: BinOp, l: f64, r: f64) -> bool {
 }
 
 /// Scalar–scalar: comparisons always produce `1.0`/`0.0` (there is no
-/// vector to filter), regardless of `bool`.
-pub fn scalar_scalar(op: BinOp, l: f64, r: f64) -> f64 {
-    if op.is_comparison() {
-        f64::from(apply_compare(op, l, r))
+/// vector to filter), regardless of `bool`. `None` for a histogram trim,
+/// which no two numbers have (issue #129: upstream `scalarBinop` panics).
+pub fn scalar_scalar(op: BinOp, l: f64, r: f64) -> Option<f64> {
+    if op.is_trim() {
+        None
+    } else if op.is_comparison() {
+        Some(f64::from(apply_compare(op, l, r)))
     } else {
-        apply_arith(op, l, r)
+        Some(apply_arith(op, l, r))
     }
 }
 
@@ -352,6 +355,14 @@ pub(super) fn vector_elem_binop_hist(
     }
 }
 
+/// Whether [`vector_scalar`] drops the elements' names, terminally: it does
+/// where it computes a value, arithmetic or `bool`, and not where it passes
+/// an element through. The read crate asks it for a number the database
+/// applies (issue #989 step P5c).
+pub fn vector_scalar_drops_name(op: BinOp, bool_modifier: bool) -> bool {
+    bool_modifier || op.changes_metric_schema()
+}
+
 /// Vector–scalar (or scalar–vector, via `scalar_on_left`). The result
 /// keeps each surviving element's original, full label set (no matching
 /// reduction — that only applies to vector–vector, where a `resultMetric`
@@ -400,11 +411,12 @@ pub fn vector_scalar(
             // both drop `__name__` — under the delayed model (issue #86)
             // that is a RETAINED name + `DropName = true` (engine.go:3410
             // `changesMetricSchema(op) || returnBool`), nulled terminally.
-            let (v, h, metric_name, drop_name) = if op.is_comparison() {
+            let drop_name = s.drop_name || vector_scalar_drops_name(op, bool_modifier);
+            let (v, h) = if op.is_comparison() {
                 if bool_modifier {
-                    (f64::from(result.keep), None, s.metric_name.clone(), true)
+                    (f64::from(result.keep), None)
                 } else if result.keep {
-                    (s.v, s.h.clone(), s.metric_name.clone(), s.drop_name)
+                    (s.v, s.h.clone())
                 } else {
                     return None;
                 }
@@ -416,16 +428,11 @@ pub fn vector_scalar(
                 // does NOT change the metric schema (`engine.go:4407-4414`
                 // excludes TRIM) — its output stays "the same metric",
                 // subject only to the input's own already-marked verdict.
-                (
-                    result.v,
-                    result.h.map(Box::new),
-                    s.metric_name.clone(),
-                    op.changes_metric_schema() || s.drop_name,
-                )
+                (result.v, result.h.map(Box::new))
             };
             Some(InstantSample {
                 labels: s.labels.clone(),
-                metric_name,
+                metric_name: s.metric_name.clone(),
                 drop_name,
                 t_ms: s.t_ms,
                 v,
@@ -1112,14 +1119,14 @@ mod tests {
 
     #[test]
     fn scalar_scalar_arithmetic() {
-        assert_eq!(scalar_scalar(BinOp::Add, 2.0, 3.0), 5.0);
-        assert_eq!(scalar_scalar(BinOp::Mul, 2.0, 3.0), 6.0);
+        assert_eq!(scalar_scalar(BinOp::Add, 2.0, 3.0), Some(5.0));
+        assert_eq!(scalar_scalar(BinOp::Mul, 2.0, 3.0), Some(6.0));
     }
 
     #[test]
     fn scalar_scalar_comparison_is_always_zero_or_one() {
-        assert_eq!(scalar_scalar(BinOp::Gt, 5.0, 3.0), 1.0);
-        assert_eq!(scalar_scalar(BinOp::Gt, 1.0, 3.0), 0.0);
+        assert_eq!(scalar_scalar(BinOp::Gt, 5.0, 3.0), Some(1.0));
+        assert_eq!(scalar_scalar(BinOp::Gt, 1.0, 3.0), Some(0.0));
     }
 
     #[test]
@@ -1558,19 +1565,19 @@ mod tests {
         // `!=`/`<`/`<=`/`>`/`>=` all evaluate `true` for NaN (IEEE: NaN
         // compares unordered/unequal to everything, including itself);
         // only `==` evaluates `false`.
-        assert_eq!(scalar_scalar(BinOp::Eq, NAN, 5.0), 0.0);
-        assert_eq!(scalar_scalar(BinOp::Ne, NAN, 5.0), 1.0);
-        assert_eq!(scalar_scalar(BinOp::Lt, NAN, 5.0), 0.0);
-        assert_eq!(scalar_scalar(BinOp::Le, NAN, 5.0), 0.0);
-        assert_eq!(scalar_scalar(BinOp::Gt, NAN, 5.0), 0.0);
-        assert_eq!(scalar_scalar(BinOp::Ge, NAN, 5.0), 0.0);
+        assert_eq!(scalar_scalar(BinOp::Eq, NAN, 5.0), Some(0.0));
+        assert_eq!(scalar_scalar(BinOp::Ne, NAN, 5.0), Some(1.0));
+        assert_eq!(scalar_scalar(BinOp::Lt, NAN, 5.0), Some(0.0));
+        assert_eq!(scalar_scalar(BinOp::Le, NAN, 5.0), Some(0.0));
+        assert_eq!(scalar_scalar(BinOp::Gt, NAN, 5.0), Some(0.0));
+        assert_eq!(scalar_scalar(BinOp::Ge, NAN, 5.0), Some(0.0));
     }
 
     #[test]
     fn nan_vs_scalar_scalar_nan_vs_nan() {
         // NaN never compares equal to anything, including another NaN.
-        assert_eq!(scalar_scalar(BinOp::Eq, NAN, NAN), 0.0);
-        assert_eq!(scalar_scalar(BinOp::Ne, NAN, NAN), 1.0);
+        assert_eq!(scalar_scalar(BinOp::Eq, NAN, NAN), Some(0.0));
+        assert_eq!(scalar_scalar(BinOp::Ne, NAN, NAN), Some(1.0));
     }
 
     #[test]

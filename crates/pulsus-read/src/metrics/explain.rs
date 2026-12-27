@@ -340,7 +340,7 @@ impl Trace {
         }
         for node in nodes.iter().filter(|node| node.statement().is_some()) {
             let runs = PqlShape::GroupedRuns {
-                node: node.self_pos,
+                node: Some(node.self_pos),
             };
             match &node.kind {
                 StagedKind::Instant { level: Some(_), .. } => {}

@@ -417,14 +417,15 @@ fn run_body(
     // P4r: a range statement of one member a group answers each group from
     // its readings.
     if shape == RunShape::PerSeries {
-        return (per_series_body(&samples, op, upper_incl_ms), flags);
+        return (per_series_body(&samples, op, steps, upper_incl_ms), flags);
     }
     let coverage = if instant {
+        let last = stepped(steps, "last.1");
         format!(
             "\x20     FROM (\n\
              \x20       SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, \
              {rank_made}fingerprint,\n\
-             \x20         last.1 AS v, last.2 AS is_hist, toUInt32(0) AS gi\n\
+             \x20         {value} AS v, last.2 AS is_hist, toUInt32(0) AS gi\n\
              \x20       FROM (\n\
              \x20         SELECT fingerprint,\n\
              \x20           argMax((v, is_hist, stale), bitShiftLeft(toUInt128(ts), 65) + \
@@ -435,11 +436,14 @@ fn run_body(
              \x20         )\n\
              \x20         GROUP BY fingerprint\n\
              \x20       )\n\
-             \x20       WHERE NOT last.3\n\
-             \x20     )"
+             \x20       WHERE NOT {stale}\n\
+             \x20     )",
+            value = last.value,
+            stale = stale_or_dropped("last.3", "last.2", last.kept.as_deref()),
         )
     } else {
         let sep = "\n\x20             ";
+        let reading = Reading::of(steps, "is_hist");
         let range = format!(
             "range(\n\
              \x20           {},\n\
@@ -450,12 +454,12 @@ fn run_body(
         );
         format!(
             "\x20     FROM (\n\
-             \x20       SELECT gid, {rank_passed}fingerprint, v, is_hist,\n\
+             \x20       SELECT gid, {rank_passed}fingerprint, {value}, is_hist,\n\
              \x20         arrayJoin({range}) AS gi\n\
              \x20       FROM (\n\
              \x20         SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, \
              {rank_made}fingerprint,\n\
-             \x20           ts, v, is_hist, stale,\n\
+             \x20           ts, v, is_hist, {stale},\n\
              \x20           {cover_end}\n\
              \x20         FROM (\n\
              \x20           {samples}\n\
@@ -463,6 +467,8 @@ fn run_body(
              \x20       )\n\
              \x20       WHERE NOT stale\n\
              \x20     )",
+            value = reading.value,
+            stale = reading.stale,
             cover_end = cover_end(upper_incl_ms),
         )
     };
@@ -487,7 +493,13 @@ fn run_body(
 /// the two chart-point indexes of today's coverage arithmetic, equal
 /// neighbours merged per group by today's `is_new` test; the same columns
 /// as [`run_body`]'s other forms. `samples` is [`run_samples`]' text.
-fn per_series_body(samples: &str, op: GroupedOp, upper_incl_ms: i64) -> String {
+fn per_series_body(
+    samples: &str,
+    op: GroupedOp,
+    steps: &ScalarSteps,
+    upper_incl_ms: i64,
+) -> String {
+    let reading = Reading::of(steps, "is_hist");
     let runs = per_series_runs(op);
     let out = runs.out;
     let zip = runs.zip;
@@ -505,8 +517,8 @@ fn per_series_body(samples: &str, op: GroupedOp, upper_incl_ms: i64) -> String {
             head: &head,
             key: "",
             run: &run,
-            cols: "gid, is_hist, v",
-            extra: "ts, v, is_hist, stale",
+            cols: format_args!("gid, is_hist, {}", reading.value),
+            extra: format_args!("ts, v, is_hist, {}", reading.stale),
             source: &source,
             keep: "",
         },
@@ -521,8 +533,8 @@ struct PerSeriesShape<'a> {
     head: &'a dyn std::fmt::Display,
     key: &'a str,
     run: &'a dyn std::fmt::Display,
-    cols: &'a str,
-    extra: &'a str,
+    cols: std::fmt::Arguments<'a>,
+    extra: std::fmt::Arguments<'a>,
     source: &'a dyn std::fmt::Display,
     keep: &'a str,
 }
@@ -604,8 +616,12 @@ fn per_series_runs(op: GroupedOp) -> PerSeriesRuns {
     let val = match op {
         GroupedOp::Min | GroupedOp::Max => "if(is_hist, 0., v)",
         GroupedOp::Count | GroupedOp::Group => "toUInt32(1)",
-        // The fold of one value: `0. + v`, so `-0.` answers `0.`.
-        GroupedOp::Fold(_) => "if(is_hist, 0., v + 0.)",
+        GroupedOp::Fold(fold) => match fold {
+            // The fold of one value: `0. + v`, so `-0.` answers `0.`.
+            RangeAggOp::Sum | RangeAggOp::Avg => "if(is_hist, 0., v + 0.)",
+            RangeAggOp::Min | RangeAggOp::Max => "if(is_hist, 0., v)",
+            RangeAggOp::Count | RangeAggOp::Group => "1.",
+        },
     };
     let policy = RunPolicy::of(op);
     let (kind, out) = if policy.flags {
@@ -702,6 +718,24 @@ fn values_in_order(value: &str) -> impl std::fmt::Display {
     })
 }
 
+/// Step P5c: the group stage's two parts over a range node's rows `gid,
+/// rank, gi, v`: a member's value after the aggregate's numbers, for
+/// [`values_in_order`], and the `WHERE` line that keeps the rows a filter
+/// passes. With a carrier its row passes as it is.
+fn grouped_value(steps: &ScalarSteps, carrier: bool) -> (Cow<'static, str>, String) {
+    let Stepped { value, kept } = stepped(steps, "v");
+    let (value, spared) = if carrier && !steps.is_empty() {
+        (
+            Cow::Owned(format!("if({CARRIER_GI}, v, {value})")),
+            format!("{CARRIER_GI} OR "),
+        )
+    } else {
+        (value, String::new())
+    };
+    let kept = kept.map_or_else(String::new, |kept| format!("\n  WHERE {spared}{kept}"));
+    (value, kept)
+}
+
 /// Step P5c: a value after an aggregate's numbers, and the test a filter
 /// among them keeps it by.
 struct Stepped {
@@ -710,11 +744,97 @@ struct Stepped {
 }
 
 /// Step P5c: the one writer of the numbers inside an aggregate, over the SQL
-/// text `value`. A stub: it writes none.
-fn stepped(_steps: &ScalarSteps, value: &'static str) -> Stepped {
-    Stepped {
-        value: Cow::Borrowed(value),
-        kept: None,
+/// text `value`. Each step is written over the last one's result, in the
+/// order they are applied: `x / 1024 / 1024` divides twice, for one division
+/// by the product can differ in the last bit.
+fn stepped(steps: &ScalarSteps, value: &'static str) -> Stepped {
+    let mut value = Cow::Borrowed(value);
+    let mut kept: Option<String> = None;
+    for step in steps.iter() {
+        let number = number_text(step.number).to_string();
+        let (left, right) = if step.number_on_left {
+            (number.as_str(), &*value)
+        } else {
+            (&*value, number.as_str())
+        };
+        let (result, test) = binary_value(step.op, step.bool_modifier, left, right, &value);
+        value = Cow::Owned(if step.op.is_cmp() {
+            result
+        } else {
+            format!("({result})")
+        });
+        if let Some(test) = test {
+            // Not `AND`: the server makes three `!=` of one value a `NOT IN`,
+            // which compares bits, and so keeps `-0.` through `!= 0`.
+            kept = Some(match kept {
+                None => format!("({test})"),
+                Some(kept) => format!("bitAnd({kept}, {test})"),
+            });
+        }
+    }
+    Stepped { value, kept }
+}
+
+/// A number as the statement writes it: the shortest digits that read back
+/// to the same `Float64`.
+fn number_text(number: f64) -> impl std::fmt::Display {
+    std::fmt::from_fn(move |f| {
+        if number.is_sign_negative() {
+            write!(f, "({number:?})")
+        } else {
+            write!(f, "{number:?}")
+        }
+    })
+}
+
+/// `left op right` for a join's pair and for a number inside an aggregate:
+/// the value, and for a comparison without `bool`, which passes `passed` on,
+/// the test it is kept by.
+fn binary_value(
+    op: JoinOp,
+    bool_modifier: bool,
+    left: &str,
+    right: &str,
+    passed: &str,
+) -> (String, Option<String>) {
+    let result = format_args!("{left} {} {right}", op.sql());
+    match (op.is_cmp(), bool_modifier) {
+        (false, _) => (result.to_string(), None),
+        (true, true) => (format!("toFloat64({result})"), None),
+        (true, false) => (passed.to_string(), Some(result.to_string())),
+    }
+}
+
+/// Step P5c: whether a run statement drops a reading: a stale marker, or one
+/// a filter does not keep. Such a reading still ends the one before it, so
+/// it is dropped where a stale marker is: after its coverage is known.
+/// `spared` names the rows no number is applied to.
+fn stale_or_dropped(stale: &'static str, spared: &str, kept: Option<&str>) -> Cow<'static, str> {
+    match kept {
+        None => Cow::Borrowed(stale),
+        Some(kept) => Cow::Owned(format!("({stale} OR NOT ({spared} OR {kept}))")),
+    }
+}
+
+/// Step P5c: the two columns the numbers change in a range run statement:
+/// `stale`, made where a reading's coverage is, and `value`, passed on from
+/// there. The coverage orders readings of one time by the value as stored.
+struct Reading {
+    value: Cow<'static, str>,
+    stale: Cow<'static, str>,
+}
+
+impl Reading {
+    fn of(steps: &ScalarSteps, spared: &str) -> Self {
+        let Stepped { value, kept } = stepped(steps, "v");
+        let column = |text: Cow<'static, str>, name: &str| match text {
+            Cow::Borrowed(own) => Cow::Borrowed(own),
+            Cow::Owned(text) => Cow::Owned(format!("{text} AS {name}")),
+        };
+        Reading {
+            value: column(value, "v"),
+            stale: column(stale_or_dropped("stale", spared, kept.as_deref()), "stale"),
+        }
     }
 }
 
@@ -767,7 +887,6 @@ fn write_folded_points(
 ) -> std::fmt::Result {
     let stage = range_agg_expression(fold);
     let flags = RunPolicy::group_flags();
-    let values = values_in_order("v");
     let (agg, carried) = match built {
         Some(_) => ("if(gi = grid_n, built, agg) AS agg", "built, "),
         None => ("agg", ""),
@@ -791,7 +910,8 @@ fn write_folded_points(
          {coverage}\n\
          \x20           GROUP BY gi, gid\n\
          \x20         )\n\
-         \x20       )"
+         \x20       )",
+        values = values_in_order("v"),
     )
 }
 
@@ -899,6 +1019,8 @@ pub fn level_runs_fetch(
     let policy = RunPolicy::of(op);
     let cover_end = cover_end(hi);
     let gid = "transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid";
+    // The run rows, fingerprint 0, carry the built point, never a reading.
+    let Reading { value, stale } = Reading::of(steps, "is_hist OR fingerprint = 0");
     let body = if form == RunForm::PerSeries {
         let runs = per_series_runs(op);
         let flags = if policy.flags { "run.4" } else { "toUInt8(0)" };
@@ -928,8 +1050,10 @@ pub fn level_runs_fetch(
                 head: &head,
                 key: ", c",
                 run: &run,
-                cols: "gid, fingerprint, fingerprint = 0 AS c, is_hist, v, shard, ts",
-                extra: "fingerprint, ts, v, is_hist, stale, shard",
+                cols: format_args!(
+                    "gid, fingerprint, fingerprint = 0 AS c, is_hist, {value}, shard, ts"
+                ),
+                extra: format_args!("fingerprint, ts, v, is_hist, {stale}, shard"),
                 source: &source,
                 keep: "c OR ",
             },
@@ -958,10 +1082,10 @@ pub fn level_runs_fetch(
             write!(
                 formatter,
                 "\x20       FROM (\n\
-                 \x20         SELECT gid, {rank_passed}fingerprint, v, is_hist, shard, ts,\n\
+                 \x20         SELECT gid, {rank_passed}fingerprint, {value}, is_hist, shard, ts,\n\
                  \x20           arrayJoin(if(fingerprint = 0, [toUInt32(grid_n)], {range})) AS gi\n\
                  \x20         FROM (\n\
-                 \x20           SELECT {gid}, {rank_made}fingerprint, ts, v, is_hist, stale, shard,\n\
+                 \x20           SELECT {gid}, {rank_made}fingerprint, ts, v, is_hist, {stale}, shard,\n\
                  \x20             {cover_end}\n\
                  \x20           FROM (\n\
                  \x20     {source}\n\
@@ -1401,7 +1525,8 @@ fn range_aggregate_text(
         ""
     };
     let agg = range_agg_expression(op);
-    let values = values_in_order("v");
+    let (member_value, kept) = grouped_value(steps, false);
+    let values = values_in_order(&member_value);
     let gkey = group_key_expression(grouping);
     // The four places the two forms differ: the `WITH` list, the series
     // predicate of both reads, the members, and the series count row.
@@ -1522,7 +1647,7 @@ FROM (
 {windows}
       ) AS s{member_join}
     ){keep}
-  )
+  ){kept}
   GROUP BY gid, gi
 )
 )
@@ -1668,10 +1793,8 @@ fn value_parts(func: PushedRangeFn, range: &str, scale: Option<f64>) -> [Vec<Str
             ];
         }
     };
-    // Rust's shortest round-trip text of the factor, which the
-    // statement reads back as the same `Float64`.
     let scaled = match scale {
-        Some(f) => format!("result * factor * {f:?} AS v"),
+        Some(scale) => format!("result * factor * {} AS v", number_text(scale)),
         None => "result * factor AS v".to_string(),
     };
     [
@@ -2461,7 +2584,8 @@ fn aggregate_over_with(
         ..
     } = grid;
     let agg = agg_with_carrier(op, carrier);
-    let values = values_in_order("v");
+    let (member_value, kept) = grouped_value(steps, carrier);
+    let values = values_in_order(&member_value);
     let mut with = format!("{start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n");
     if let Some(ids) = ids {
         with.push_str(&format!(",\n     {ids}"));
@@ -2491,7 +2615,7 @@ FROM (
   SELECT gid, gi, {values}
   FROM (
 {inner}
-  )
+  ){kept}
   GROUP BY gid, gi
 )
 )
@@ -2760,7 +2884,8 @@ fn keyed_level_fetch(
         members_join(&members, carrier, "    ")
     ));
     let agg = agg_with_carrier(op, carrier);
-    let values = values_in_order("v");
+    let (member_value, kept) = grouped_value(steps, carrier);
+    let values = values_in_order(&member_value);
     // P3-cut: the carrier's group is read as a sentinel, arm 1, its key
     // the carrier's.
     let cells = std::fmt::from_fn(|formatter| {
@@ -2803,7 +2928,7 @@ FROM (
   SELECT gx, gi, {values}
   FROM (
 {inner}
-  )
+  ){kept}
   GROUP BY gx, gi
 )
 )
@@ -2940,20 +3065,8 @@ fn match_texts(
     } else {
         ("x.2", "one[1].2")
     };
-    let sym = bin.sql();
-    let (val, keep) = if !bin.is_cmp() {
-        (format!("{left_value} {sym} {right_value}"), "1".to_string())
-    } else if bool_modifier {
-        (
-            format!("toFloat64({left_value} {sym} {right_value})"),
-            "1".to_string(),
-        )
-    } else {
-        (
-            left_value.to_string(),
-            format!("{left_value} {sym} {right_value}"),
-        )
-    };
+    let (val, keep) = binary_value(bin, bool_modifier, left_value, right_value, left_value);
+    let keep = keep.unwrap_or_else(|| "1".to_string());
     let arith = !bin.is_cmp();
     // Each label list is built as a vector and joined, so a list never
     // renders empty or with a leading comma. An include list holding only
@@ -3165,21 +3278,14 @@ pub fn join_aggregate_fetch(
     bool_modifier: bool,
     counts: &Counts<'_>,
 ) -> String {
-    let sym = bin.sql();
-    let (val, outkv) = match bin.is_cmp() {
-        false => (
-            format!("l.v {sym} r.v"),
-            "arrayFilter(k -> k.2 != '', arrayFilter(kv -> kv.1 NOT IN ('__type__', '__unit__'), lm.kv))",
-        ),
-        true if bool_modifier => (
-            format!("toFloat64(l.v {sym} r.v)"),
-            "arrayFilter(k -> k.2 != '', lm.kv)",
-        ),
-        true => ("l.v".to_string(), "arrayFilter(k -> k.2 != '', lm.kv)"),
+    let outkv = if bin.is_cmp() {
+        "arrayFilter(k -> k.2 != '', lm.kv)"
+    } else {
+        "arrayFilter(k -> k.2 != '', arrayFilter(kv -> kv.1 NOT IN ('__type__', '__unit__'), lm.kv))"
     };
-    // A comparison without `bool` keeps the pairs it holds for: the one
-    // owner of that filter, for both join forms below.
-    let keep = (bin.is_cmp() && !bool_modifier).then(|| format!("l.v {sym} r.v"));
+    // A comparison without `bool` keeps the pairs it holds for, in both join
+    // forms below.
+    let (val, keep) = binary_value(bin, bool_modifier, "l.v", "r.v", "l.v");
     // P3-cut r6: with a level side's carrier, both joins are left joins,
     // so no join returns a row its built input left unmatched. The
     // statement reads from a carrying side (the left side when it carries,

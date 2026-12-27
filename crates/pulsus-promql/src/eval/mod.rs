@@ -5040,15 +5040,12 @@ fn eval_step<N: Nodes>(
                     );
                     // Issue #129: upstream `scalarBinop` panics for TRIM
                     // (`engine.go:3434`, surfaced as a query error via
-                    // `ev.recover`) — `binop::scalar_scalar` has no
-                    // fallible signature, so trim is intercepted here,
-                    // before it is ever called.
-                    if op.is_trim() {
-                        return Err(PromqlError::ScalarOp {
+                    // `ev.recover`).
+                    binop::scalar_scalar(*op, left, right)
+                        .map(StepValue::Scalar)
+                        .ok_or(PromqlError::ScalarOp {
                             op: op.item_type_str(),
-                        });
-                    }
-                    Ok(StepValue::Scalar(binop::scalar_scalar(*op, left, right)))
+                        })
                 }
                 (StepValue::Vector(vector), StepValue::Scalar(scalar)) => {
                     debug_assert!(
