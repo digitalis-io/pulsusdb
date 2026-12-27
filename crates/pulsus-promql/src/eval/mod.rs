@@ -2811,14 +2811,10 @@ enum RangeMode {
 /// end is already a bucket end, read from the first read over `range_ms`;
 /// a later one from the second, over `tail_range_ms`.
 fn window_end(sel: &SelectorSpec, t_ms: i64) -> (i64, Option<i64>, bool) {
+    let end_ms = sel.data_time(t_ms) as i64;
     match sel.fill {
-        None => (
-            sel.at_ms.unwrap_or(t_ms) - sel.offset_ms,
-            sel.range_ms,
-            false,
-        ),
-        Some(f) if t_ms <= f.until_ms => (t_ms - sel.offset_ms, sel.range_ms, false),
-        Some(f) => (t_ms - sel.offset_ms, f.tail_range_ms, true),
+        Some(fill) if t_ms > fill.until_ms => (end_ms, fill.tail_range_ms, true),
+        _ => (end_ms, sel.range_ms, false),
     }
 }
 
@@ -3099,7 +3095,7 @@ fn eval_range_vector_root(
         });
     };
     let sel = &selectors[*id];
-    let eff_t = sel.at_ms.unwrap_or(t_ms) - sel.offset_ms;
+    let eff_t = sel.data_time(t_ms) as i64;
     let range_ms = sel
         .range_ms
         .expect("plan() only ever builds a range source over a matrix selector");
@@ -4916,7 +4912,7 @@ fn eval_step<N: Nodes>(
                 // Issue #83: an own `@` fixes the lookup time, so the
                 // returned sample timestamp is constant across steps
                 // (at_modifier.test:168/:207/:279 — `timestamp(m @ T)`).
-                let eff_t = sel.at_ms.unwrap_or(t_ms) - sel.offset_ms;
+                let eff_t = sel.data_time(t_ms) as i64;
                 let mut out = Vec::new();
                 for series in data.get(*id) {
                     if let Some(sample) =
@@ -5210,7 +5206,7 @@ fn eval_step<N: Nodes>(
             // upstream's interleaved loop.
 
             let sel = &selectors[*info_selector];
-            let eff_t = sel.at_ms.unwrap_or(t_ms) - sel.offset_ms;
+            let eff_t = sel.data_time(t_ms) as i64;
             let mut info_v = Vec::new();
             for series in &prepared.eligible_info {
                 if let Some(sample) = staleness::instant_value(&series.samples, eff_t, lookback_ms)

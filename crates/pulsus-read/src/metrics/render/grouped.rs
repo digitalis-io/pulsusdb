@@ -1872,10 +1872,7 @@ pub fn group_key_expression(grouping: Option<&Grouping>) -> String {
 /// end]` — the oldest sample any of its windows holds, and the last grid
 /// point.
 pub fn range_window(grid: Grid, range_ms: i64) -> (i64, i64) {
-    (
-        grid.start_ms - range_ms,
-        grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms,
-    )
+    (grid.start_ms - range_ms, grid.end_ms())
 }
 
 /// `kahan_inc(inc, s, c)` (`pulsus_promql::math::kahan_inc`) inline: the
@@ -2048,6 +2045,7 @@ fn pick<'a>(
 /// `present`) or, where that side's scan saw no run row, its window start:
 /// [`super::super::grouped::observed`]'s rule, a side at a time.
 fn carrier_point<'a>(
+    grid: Grid,
     sides: [(&'a SideSql<'a>, &'a str, &'a str); 2],
 ) -> impl std::fmt::Display + 'a {
     std::fmt::from_fn(move |formatter| {
@@ -2056,7 +2054,9 @@ fn carrier_point<'a>(
                 .iter()
                 .filter(|(side, ..)| carries(side))
                 .filter_map(|(side, present, value)| {
-                    side.level.as_ref().map(|l| (l.served.0, *present, *value))
+                    let level = side.level.as_ref()?;
+                    let lo = grid.told(side.grid, level.served.0);
+                    Some((lo, *present, *value))
                 });
         let term = |f: &mut std::fmt::Formatter<'_>, (lo, present, value): (i64, &str, &str)| {
             write!(f, "if({present}, {value}, toFloat64({lo}))")
@@ -2346,8 +2346,9 @@ HAVING notEmpty(e)",
 /// by the rows' step indexes `e.5`/`e.6` (issue #913 part 5's scatter), its
 /// resets summed after the `arrayJoin`, and the rate or increase
 /// arithmetic split over two SELECTs. With a built point, no step after
-/// it. A level side is `rate` or `increase`.
-fn level_steps(side: &SideSql<'_>, level: &LevelRead<'_>) -> String {
+/// it. A level side is `rate` or `increase`. `ahead_ms` takes the point to
+/// the node's data time ([`Grid::ahead_of`]).
+fn level_steps(side: &SideSql<'_>, level: &LevelRead<'_>, ahead_ms: i64) -> String {
     let range = side.range_ms.to_string();
     let res = level.res_ms;
     let scan = level_scan(side.tenant, &side.series, level, &range);
@@ -2395,10 +2396,11 @@ fn level_steps(side: &SideSql<'_>, level: &LevelRead<'_>) -> String {
     if carry {
         let last = second.pop().expect("a value line");
         let value_text = last.strip_suffix(" AS v").expect("the value line names v");
-        second.push(format!(
-            "{} AS v",
-            pick(value_text, "toFloat64(built)", CARRIER_GI)
-        ));
+        let point = match ahead_ms {
+            0 => "toFloat64(built)".to_string(),
+            _ => format!("toFloat64(built + {ahead_ms})"),
+        };
+        second.push(format!("{} AS v", pick(value_text, point, CARRIER_GI)));
     }
     let (first, second) = (indent(first), indent(second));
     let zip = "arrayFilter(x -> x.1.1 > 0 AND x.2.1 > x.1.1, arrayZip(
@@ -2473,11 +2475,47 @@ pub fn raw_gather_within(
 /// Issue #579 part 4: `SERIES_STEPS` — one row per series and grid index,
 /// `fingerprint, gi, v`: a level side's from its level's rows
 /// ([`level_steps`], issue #967), a raw side's from its raw samples over the
-/// grid's windows.
-pub fn series_steps(side: &SideSql<'_>, grid: Grid) -> String {
+/// grid's windows. Issue #989 step P7b: a side whose grid is not the node's
+/// is the same text under its own grid's names, `gi` counting the same
+/// steps; one pinned by `@` in a node that is not answers at each of them.
+pub fn series_steps(side: &SideSql<'_>, grid: Grid) -> impl std::fmt::Display {
+    let steps = side_steps(side, side.grid, grid.ahead_of(side.grid));
+    // The text around `steps` is written where the statement is, not copied.
+    let repeated = side.grid.is_pinned() && !grid.is_pinned();
+    let own = (side.grid != grid).then_some(side.grid);
+    std::fmt::from_fn(move |formatter| {
+        if repeated {
+            let points = grid.points;
+            writeln!(
+                formatter,
+                "SELECT fingerprint, toUInt32(arrayJoin(range({points}))) AS gi, v FROM ("
+            )?;
+        }
+        if let Some(Grid {
+            start_ms,
+            step_ms,
+            points,
+            ..
+        }) = own
+        {
+            writeln!(
+                formatter,
+                "WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n"
+            )?;
+        }
+        formatter.write_str(&steps)?;
+        if repeated {
+            formatter.write_str("\n)")?;
+        }
+        Ok(())
+    })
+}
+
+/// [`series_steps`] on the side's own `grid`.
+fn side_steps(side: &SideSql<'_>, grid: Grid, ahead_ms: i64) -> String {
     // Issue #967: a level side works on its level's rows.
     if let Some(level) = &side.level {
-        return level_steps(side, level);
+        return level_steps(side, level, ahead_ms);
     }
     let range = side.range_ms.to_string();
     // Issue #810 (D1): a raw side reads its raw samples over the grid's
@@ -3016,10 +3054,13 @@ pub fn match_aggregate_fetch(
     let texts = match_texts(many, one, grouping, bin, bool_modifier, spec);
     let out = &texts.out;
     let carrier = carries(many) || carries(one);
-    let point = carrier_point([
-        (many, "notEmpty(many)", "many[1].2"),
-        (one, "notEmpty(one)", "one[1].2"),
-    ]);
+    let point = carrier_point(
+        grid,
+        [
+            (many, "notEmpty(many)", "many[1].2"),
+            (one, "notEmpty(one)", "one[1].2"),
+        ],
+    );
     let pairs = std::fmt::from_fn(|formatter| {
         if carrier {
             write!(
@@ -3395,7 +3436,10 @@ pub fn join_aggregate_fetch(
             }
         });
         // The carrier's value: each carrying side's point, the least of them.
-        let point = carrier_point([(lhs, "l.gi = grid_n", "l.v"), (rhs, "r.gi = grid_n", "r.v")]);
+        let point = carrier_point(
+            grid,
+            [(lhs, "l.gi = grid_n", "l.v"), (rhs, "r.gi = grid_n", "r.v")],
+        );
         let carried = carrier.then(|| pick(&val, point, JOIN_CARRIER));
         let head = std::fmt::from_fn(|formatter| match &carried {
             Some(v) => write!(

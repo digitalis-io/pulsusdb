@@ -1,6 +1,7 @@
 //! Issues #549 and #579: the aggregate nodes the database answers —
 //! eligibility, group assignment, and the reading of the
-//! statements' rows back into each node's answer.
+//! statements' rows back into each node's answer. A selector's `offset` or
+//! `@` is its grid's ([`Grid`], step P7b).
 //!
 //! Two shapes, at any node of the query:
 //!
@@ -212,6 +213,12 @@ impl GroupedOp {
 /// becomes a one-point grid with a step of 1, which the coverage
 /// arithmetic divides by and the single `least(grid_n, …)` clamp makes
 /// irrelevant.
+///
+/// Issue #989 step P7b: the grid is in data time, the time a selector's
+/// windows end at: `x offset 1h` at 10:00 is a point at 09:00. A shift is
+/// this one struct's: every statement renders `start_ms`, `step_ms` and
+/// `points` as they are, and only [`Grid::step_time`] and
+/// [`Grid::answered`] turn a data time into the request's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Grid {
     pub start_ms: i64,
@@ -225,8 +232,12 @@ pub struct Grid {
 }
 
 impl Grid {
-    /// Issue #989 step P2: the one-point grid at index `index`.
+    /// Issue #989 step P2: the one-point grid at index `index`; a pinned
+    /// grid's one point is every index's.
     pub fn point(self, index: u32) -> Grid {
+        if self.is_pinned() {
+            return self;
+        }
         Grid {
             start_ms: self.start_ms + i64::from(index) * self.step_ms,
             points: 1,
@@ -234,9 +245,41 @@ impl Grid {
         }
     }
 
+    /// Issue #989 step P7b: whether the one window answers every step of a
+    /// range query.
+    pub fn is_pinned(self) -> bool {
+        self.later_ms.is_none()
+    }
+
     /// The data time of the last point.
     pub fn end_ms(self) -> i64 {
         self.start_ms + (i64::from(self.points) - 1) * self.step_ms
+    }
+
+    /// The request's time for the data time `data_ms`; `None` when pinned:
+    /// a data time is then no step's.
+    pub fn step_time(self, data_ms: i64) -> Option<i64> {
+        self.later_ms.map(|later| data_ms.saturating_add(later))
+    }
+
+    /// The start and step the evaluator reads this grid's answer at
+    /// ([`PushedNode`]): a pinned grid's answer holds at every step.
+    fn answered(self) -> (i64, i64) {
+        match self.step_time(self.start_ms) {
+            Some(start_ms) => (start_ms, self.step_ms),
+            None => (self.start_ms, 0),
+        }
+    }
+
+    /// How much later this grid's points are than those of `side`, a grid
+    /// of the same node: what takes `side`'s data time to this one's.
+    pub fn ahead_of(self, side: Grid) -> i64 {
+        self.start_ms.saturating_sub(side.start_ms)
+    }
+
+    /// A data time of `side`, a grid of the same node, in this grid's.
+    pub fn told(self, side: Grid, data_ms: i64) -> i64 {
+        data_ms.saturating_add(self.ahead_of(side))
     }
 }
 
@@ -391,7 +434,7 @@ pub struct RangeShape {
     pub selector: SelectorId,
     pub metric_name: Option<String>,
     pub grouping: Option<Grouping>,
-    /// The request's grid. `lookback_ms` is carried but unused: a range
+    /// The selector's grid. `lookback_ms` is carried but unused: a range
     /// function's window is `range_ms`.
     pub grid: Grid,
     pub range_ms: i64,
@@ -436,9 +479,15 @@ impl JoinShape {
         [&self.lhs, &self.rhs]
     }
 
-    /// The node's grid.
+    /// Issue #989 step P7b: the node's grid: that of its first side that is
+    /// not pinned, or, when both are, of its first.
     pub fn grid(&self) -> Grid {
-        self.lhs.grid
+        let (lhs, rhs) = (self.lhs.grid, self.rhs.grid);
+        if lhs.is_pinned() && !rhs.is_pinned() {
+            rhs
+        } else {
+            lhs
+        }
     }
 }
 
@@ -538,7 +587,7 @@ pub enum NodeDecline {
     Aggregation,
     /// F2: a range function other than `rate`, `irate` or `increase`.
     RangeFunction,
-    /// F3: the selector is not plain — `offset`, `@`, a subquery source,
+    /// F3: the selector is not plain — a subquery source,
     /// `anchored`/`smoothed`, the `info()` family, histogram statistics,
     /// or no single concrete metric name.
     Selector,
@@ -905,7 +954,7 @@ fn verdict_of(
                 Ok(steps) => steps,
                 Err(decline) => return Some(Err(decline)),
             };
-            let Some(grid) = data_grid(params) else {
+            let Some(grid) = grid_of(sel, params) else {
                 return Some(Err(NodeDecline::GridOverflow));
             };
             Some(Ok(PushKind::Instant(GroupedShape {
@@ -944,7 +993,7 @@ fn verdict_of(
                 Err(decline) => return Some(Err(decline)),
             };
             let arm = arm_of(arms, *id);
-            let Some(grid) = range_grid_of(params, range_ms) else {
+            let Some(grid) = range_grid_of(sel, params, range_ms) else {
                 return Some(Err(NodeDecline::GridOverflow));
             };
             Some(Ok(PushKind::Range(RangeShape {
@@ -1007,7 +1056,7 @@ fn verdict_of(
                 else {
                     return Some(Err(NodeDecline::Selector));
                 };
-                let grid = range_grid_of(params, range_ms);
+                let grid = range_grid_of(sel, params, range_ms);
                 fits &= grid.is_some();
                 sides.extend(grid.map(|grid| JoinSide {
                     func,
@@ -1088,19 +1137,17 @@ pub fn increase_scale(func: PushedRangeFn, sel: &pulsus_promql::SelectorSpec) ->
     }
 }
 
-/// `None` when the selector is not PLAIN: an offset, an `@`, an enclosing
-/// subquery context, the `info()` family, a histogram-stats reduction,
-/// either extended-range modifier, or a concrete name that also carries
-/// `__name__` matchers. Otherwise its concrete name, or `Some(None)` for a
-/// selector with no concrete name — a `__name__` regex or label matchers
-/// only, which the multi-name fan-out resolves (issue #579 part 2). The
-/// range is the caller's to check.
+/// `None` when the selector is not PLAIN: an enclosing subquery, the
+/// `info()` family, a histogram-stats reduction, either extended-range
+/// modifier, or a concrete name that also carries `__name__` matchers. An
+/// `offset` or an `@` is its grid's ([`grid_of`]). Otherwise its concrete
+/// name, or `Some(None)` for a selector with no concrete name — a `__name__`
+/// regex or label matchers only, which the multi-name fan-out resolves (issue
+/// #579 part 2). The range is the caller's to check.
 fn plain_metric_name(sel: &pulsus_promql::SelectorSpec) -> Option<Option<String>> {
     let name = sel.metric_name.clone();
     if (name.is_some() && !sel.name_matchers.is_empty())
-        || sel.offset_ms != 0
-        || sel.at_ms.is_some()
-        || sel.fetch != pulsus_promql::plan::FetchExtent::default()
+        || sel.in_subquery
         || sel.info_family
         || sel.histogram_stats
         || sel.anchored
@@ -1529,6 +1576,7 @@ pub fn range_rows_node(
         return Ok(RangeOutcome::Histograms(rows.histograms as u64));
     }
     let RangeRows { keys, cells, .. } = rows;
+    let (start_ms, step_ms) = push.grid.answered();
     let points = push.grid.points as usize;
     // `aggregate_reduce`'s output order: by labels. The name is never part
     // of a shape-A key (F4).
@@ -1562,7 +1610,7 @@ pub fn range_rows_node(
             return Err(PromqlError::Cancelled);
         }
         cell.sort_by_key(|(pos, _, _)| *pos);
-        let t_ms = push.grid.start_ms + gi as i64 * push.grid.step_ms;
+        let t_ms = start_ms + gi as i64 * step_ms;
         steps.push(
             cell.into_iter()
                 .map(|(_, group, value)| InstantSample {
@@ -1580,8 +1628,8 @@ pub fn range_rows_node(
         );
     }
     Ok(RangeOutcome::Node(PushedNode {
-        start_ms: push.grid.start_ms,
-        step_ms: push.grid.step_ms,
+        start_ms,
+        step_ms,
         answer: pulsus_promql::NodeAnswer::Steps(steps),
         annotations: Annotations::new(),
     }))
@@ -1695,9 +1743,10 @@ pub fn instant_node(
             pulsus_promql::annotations::messages::histogram_ignored_in_aggregation_info(name),
         );
     }
+    let (start_ms, step_ms) = push.grid.answered();
     Ok(PushedNode {
-        start_ms: push.grid.start_ms,
-        step_ms: push.grid.step_ms,
+        start_ms,
+        step_ms,
         answer: pulsus_promql::NodeAnswer::Spans(Box::new(out.finish(points as u32))),
         annotations,
     })
@@ -1737,8 +1786,39 @@ impl PushedRangeFn {
     }
 }
 
-/// The request's grid, or `None` when the arithmetic the DATABASE
-/// evaluates would overflow.
+/// Issue #989 step P7b: how much later than its window's end an answer over
+/// `sel` stands; `None` under an `@`, whose window no step moves.
+pub(super) fn later_ms(sel: &pulsus_promql::SelectorSpec) -> Option<i64> {
+    sel.at_ms.is_none().then_some(sel.offset_ms)
+}
+
+/// Issue #989 step P7b: the request as `sel` reads it, in data time, and
+/// how much later its answers stand ([`Grid::later_ms`]): its window's end
+/// at a step is the step, or its `@` time, less its offset, as the
+/// evaluator's. The one place a shift is read. `None` when a time overflows.
+fn shifted(
+    sel: &pulsus_promql::SelectorSpec,
+    params: &PlanParams,
+) -> Option<(PlanParams, Option<i64>)> {
+    let start_ms = i64::try_from(sel.data_time(params.start_ms)).ok()?;
+    let end_ms = i64::try_from(sel.data_time(params.end_ms)).ok()?;
+    let pinned = sel.at_ms.is_some();
+    let request = PlanParams {
+        start_ms,
+        end_ms,
+        step_ms: if pinned { 0 } else { params.step_ms },
+        ..*params
+    };
+    // An instant query has the one step.
+    let later = match params.step_ms {
+        0 => Some(params.start_ms.checked_sub(start_ms)?),
+        _ => later_ms(sel),
+    };
+    Some((request, later))
+}
+
+/// The grid of a selector's windows, or `None` when the arithmetic the
+/// DATABASE evaluates would overflow.
 ///
 /// **The guard is the database's own expression, not a proxy for it.**
 /// Measured on 26.3: `toInt64(i64::MAX) + 300000` wraps to
@@ -1756,6 +1836,13 @@ impl PushedRangeFn {
 ///
 /// So the check below is the numerator the statement evaluates, in the
 /// same association order, plus the `leadInFrame` default.
+fn grid_of(sel: &pulsus_promql::SelectorSpec, params: &PlanParams) -> Option<Grid> {
+    let (request, later_ms) = shifted(sel, params)?;
+    let grid = data_grid(&request)?;
+    Some(Grid { later_ms, ..grid })
+}
+
+/// The grid of `params`' own times ([`grid_of`]'s guard).
 fn data_grid(params: &PlanParams) -> Option<Grid> {
     // `step_ms == 0` stays the request's instant test.
     let (end_ms, eval_step) = (params.end_ms, params.step_ms);
@@ -1779,6 +1866,8 @@ fn data_grid(params: &PlanParams) -> Option<Grid> {
         .checked_sub(1)?;
     // `leadInFrame(ts, 1, toInt64(<upper>) + lookback + 1)`.
     end_ms.checked_add(params.lookback_ms)?.checked_add(1)?;
+    // The window's lower bound.
+    params.start_ms.checked_sub(params.lookback_ms)?;
     Some(Grid {
         start_ms: params.start_ms,
         step_ms,
@@ -1788,16 +1877,20 @@ fn data_grid(params: &PlanParams) -> Option<Grid> {
     })
 }
 
-/// Issue #579: the request's grid for a shape-A node, or `None` when the
-/// arithmetic its statement evaluates would overflow: [`data_grid`]'s guard
+/// Issue #579: the selector's grid for a shape-A node, or `None` when the
+/// arithmetic its statement evaluates would overflow: [`grid_of`]'s guard
 /// with the range in place of the lookback — a sample covers grid indices
-/// up to `ts + range` — and the window's lower bound, `start - range`.
-fn range_grid_of(params: &PlanParams, range_ms: i64) -> Option<Grid> {
-    params.start_ms.checked_sub(range_ms)?;
-    let grid = data_grid(&PlanParams {
+/// up to `ts + range`.
+fn range_grid_of(
+    sel: &pulsus_promql::SelectorSpec,
+    params: &PlanParams,
+    range_ms: i64,
+) -> Option<Grid> {
+    let ranged = PlanParams {
         lookback_ms: range_ms,
         ..*params
-    })?;
+    };
+    let grid = grid_of(sel, &ranged)?;
     Some(Grid {
         lookback_ms: params.lookback_ms,
         ..grid

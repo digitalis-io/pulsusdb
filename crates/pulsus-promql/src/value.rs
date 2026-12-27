@@ -388,7 +388,9 @@ impl SeriesData {
 ///
 /// `steps[i]` is the node's vector at `start_ms + i * step_ms`, in
 /// `aggregate_reduce`'s output order (sorted by labels, then name). An
-/// instant query is a one-point grid with `step_ms = 1`.
+/// instant query is a one-point grid with `step_ms = 1`. Issue #989 step
+/// P7b: `step_ms = 0` is an answer that holds at every time, a selector's
+/// pinned by `@`: one vector, whatever the time it is read at.
 ///
 /// `annotations` are the ones the node raises over the whole grid; the
 /// evaluator merges them when it reads the node.
@@ -576,23 +578,46 @@ impl PushedNode {
     /// Every step's vector (a5 scratch: the tests' reader).
     pub fn vectors(&self) -> Vec<Vec<InstantSample>> {
         let mut cursors = NodeCursors::default();
-        (0..)
+        let points = if self.holds() { 1 } else { i64::MAX };
+        (0..points)
             .map(|i| self.vector_at(self.start_ms + i * self.step_ms, &mut cursors))
             .take_while(Option::is_some)
             .flatten()
             .collect()
     }
 
+    /// Whether the one answer holds at every time.
+    fn holds(&self) -> bool {
+        self.step_ms == 0
+    }
+
+    /// The index of the vector that answers `t_ms`, or `None` when it is
+    /// not a point of this node's grid.
+    fn index_at(&self, t_ms: i64) -> Option<usize> {
+        if self.holds() {
+            return Some(0);
+        }
+        let past_start = t_ms.checked_sub(self.start_ms)?;
+        if past_start < 0 || self.step_ms < 0 || past_start % self.step_ms != 0 {
+            return None;
+        }
+        usize::try_from(past_start / self.step_ms).ok()
+    }
+
     /// The node's vector at `t_ms`, or `None` when `t_ms` is not a point
     /// of this node's grid.
     pub fn vector_at(&self, t_ms: i64, cursors: &mut NodeCursors) -> Option<Vec<InstantSample>> {
-        let offset = t_ms.checked_sub(self.start_ms)?;
-        if offset < 0 || self.step_ms <= 0 || offset % self.step_ms != 0 {
-            return None;
-        }
-        let i = usize::try_from(offset / self.step_ms).ok()?;
+        let i = self.index_at(t_ms)?;
         match &self.answer {
-            NodeAnswer::Steps(steps) => steps.get(i).map(|v| v.to_vec()),
+            NodeAnswer::Steps(steps) => {
+                let mut vector = steps.get(i)?.to_vec();
+                if self.holds() {
+                    for sample in &mut vector {
+                        sample.t_ms = t_ms;
+                    }
+                }
+                Some(vector)
+            }
             NodeAnswer::Spans(spans) => {
                 let i = u32::try_from(i).ok()?;
                 let cursor = cursors.0.entry(self as *const _).or_default();

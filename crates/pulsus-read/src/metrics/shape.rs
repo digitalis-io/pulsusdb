@@ -602,11 +602,11 @@ pub(super) fn choose<'s, 'n>(
             };
             // P4b: the naming, read once; a grouped instant read's push over
             // the cache's list, made once: on the raw arm, or on a level arm on
-            // a grid that reads its built point (`reads_built_point`, the one
+            // a grid of a range query's steps (`over_steps`, the one
             // owner).
             let listed_push = match (node, series.naming_ref()) {
                 (Some((_, PushKind::Instant(shape))), NamingRef::Listed(list))
-                    if level.is_some() && super::exec::reads_built_point(shape.grid) =>
+                    if level.is_some() && super::exec::over_steps(shape.grid) =>
                 {
                     Some(listed_push(shape, list, name))
                 }
@@ -625,7 +625,7 @@ pub(super) fn choose<'s, 'n>(
                     chosen(Shape::LevelJoinSide { route, series })
                 }
                 // P4b: a listed selector routed to a level, under a grouped
-                // instant read on a grid that reads its built point.
+                // instant read on a grid of a range query's steps.
                 (Some((node, PushKind::Instant(_))), Some(route)) if listed_push.is_some() => {
                     let push = listed_push.expect("a listed push");
                     chosen(Shape::LevelInstant {

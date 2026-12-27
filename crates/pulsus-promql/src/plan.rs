@@ -216,6 +216,12 @@ pub struct FetchExtent {
 }
 
 impl SelectorSpec {
+    /// The time this selector is read at for evaluation time `t_ms`: its `@`
+    /// or `t_ms`, less its offset. Wide, so the caller sees an overflow.
+    pub fn data_time(&self, t_ms: i64) -> i128 {
+        i128::from(self.at_ms.unwrap_or(t_ms)) - i128::from(self.offset_ms)
+    }
+
     /// The range as written, when `read_ms`, the range of the read in use,
     /// is another: the one test of a rounded range.
     pub fn written_from(&self, read_ms: i64) -> Option<i64> {

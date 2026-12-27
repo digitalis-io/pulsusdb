@@ -660,16 +660,11 @@ fn fits(sel: &SelectorSpec, params: &PlanParams, use_: RollupUse, res: i64, buck
 }
 
 /// G2: every window of the selector ends on a bucket end of the level of
-/// width `res`: the `@` time less the offset, or `start` less the offset
-/// and the step, are whole numbers of buckets.
+/// width `res`: the time it is read at for the first step, and the step
+/// where one moves it, are whole numbers of buckets.
 fn fits_time(sel: &SelectorSpec, params: &PlanParams, res: i64) -> bool {
-    match sel.at_ms {
-        Some(t) => (t - sel.offset_ms).rem_euclid(res) == 0,
-        None => {
-            (params.start_ms - sel.fetch.total_offset_ms).rem_euclid(res) == 0
-                && params.step_ms.rem_euclid(res) == 0
-        }
-    }
+    sel.data_time(params.start_ms).rem_euclid(i128::from(res)) == 0
+        && (sel.at_ms.is_some() || params.step_ms.rem_euclid(res) == 0)
 }
 
 /// Plan Q5: what keeps a selector on raw whatever its step and range.
