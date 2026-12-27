@@ -621,7 +621,7 @@ mod tests {
         RoutedRow {
             arm,
             fingerprint: Fingerprint::from_raw(fp),
-            t: 0,
+            time_or_count: 0,
             t_last: 0,
             last: 0.0,
             min: 0.0,
@@ -630,7 +630,7 @@ mod tests {
             count: 0,
             inc: 0.0,
             flags: 0,
-            h: Vec::new(),
+            hists: Vec::new(),
             labels: String::new(),
             shard: 0,
         }

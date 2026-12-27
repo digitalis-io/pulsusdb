@@ -21,9 +21,6 @@ pub(super) struct Route {
     pub width: Option<i64>,
     /// The lattice the request is read at, when one is.
     pub lattice: Option<(Arc<Levels>, Lattice)>,
-    /// The levels and the width the reads are routed at.
-    #[allow(dead_code)] // the arms, `route_res` and `instant_lead` are read from it
-    pub routing: Option<(Arc<Levels>, i64)>,
     /// The grid the reads are made on: a filled lattice's bucket ends, else
     /// the evaluated grid.
     pub read_grid: MetricQueryParams,
@@ -35,6 +32,8 @@ pub(super) struct Route {
     pub arms: HashMap<SelectorId, Arm>,
     /// How the reads are routed.
     pub reads: ReadMix,
+    /// How many selectors are read at a level.
+    pub routed: usize,
     /// The width the reads are routed at.
     pub route_res: Option<i64>,
     /// Issue #836: how much earlier an instant level read starts its window.
@@ -61,29 +60,29 @@ impl<'l> Routes<'l> {
         }
     }
 
-    /// The route of `sel` read with `p` at width `res`, asked once.
+    /// The route of `sel` read with `params` at width `res`, asked once.
     pub(crate) fn route_once(
         &mut self,
         sel: &SelectorSpec,
-        p: &PlanParams,
+        params: &PlanParams,
         res: i64,
     ) -> Option<rollup::Route> {
         let key = (
             sel.id,
             sel.range_ms,
             (
-                p.start_ms,
-                p.end_ms,
-                p.step_ms,
-                p.lookback_ms,
-                p.experimental_functions,
+                params.start_ms,
+                params.end_ms,
+                params.step_ms,
+                params.lookback_ms,
+                params.experimental_functions,
             ),
             res,
         );
         let levels = self.levels;
         self.asked
             .entry(key)
-            .or_insert_with(|| rollup::route(sel, p, levels, res))
+            .or_insert_with(|| rollup::route(sel, params, levels, res))
             .clone()
     }
 }
@@ -93,20 +92,22 @@ impl<'l> Routes<'l> {
 pub(super) fn select(
     routes: &mut Routes<'_>,
     sel: &mut SelectorSpec,
-    p: &PlanParams,
+    params: &PlanParams,
     kind: Kind,
     res: i64,
 ) -> Arm {
     if !rollup::eligible(sel) {
         return Arm::Raw;
     }
-    if let Some(r) = routes.route_once(sel, p, res) {
-        return Arm::Level(r);
+    if let Some(route) = routes.route_once(sel, params, res) {
+        return Arm::Level(route);
     }
-    if let Some(r2) = counter_rounding(routes, sel, p, kind, res) {
+    if let Some(r2) = counter_rounding(routes, sel, params, kind, res) {
         // Set whether or not it then routes, as before.
         sel.range_ms = Some(r2);
-        return routes.route_once(sel, p, res).map_or(Arm::Raw, Arm::Level);
+        return routes
+            .route_once(sel, params, res)
+            .map_or(Arm::Raw, Arm::Level);
     }
     Arm::Raw
 }
@@ -119,18 +120,18 @@ pub(super) fn select(
 pub(crate) fn counter_rounding(
     routes: &mut Routes<'_>,
     sel: &SelectorSpec,
-    p: &PlanParams,
+    params: &PlanParams,
     kind: Kind,
     res: i64,
 ) -> Option<i64> {
     if kind != Kind::Range
         || sel.rollup_use != Some(RollupUse::Counter)
         || !rollup::eligible(sel)
-        || routes.route_once(sel, p, res).is_some()
+        || routes.route_once(sel, params, res).is_some()
     {
         return None;
     }
-    rollup::rounded_counter_range(sel, p, routes.levels, res)
+    rollup::rounded_counter_range(sel, params, routes.levels, res)
 }
 
 /// Stage R: the routing of `plan`, the evaluated grid `grid`'s plan, which
@@ -154,30 +155,35 @@ pub(super) fn decide(
     };
     let mut arms = HashMap::with_capacity(plan.selectors.len());
     let (routing, read_grid, read_until, lattice) = match lattice {
-        Some((lv, l, g)) => {
-            for ((sel, range), r) in plan.selectors.iter_mut().zip(g.ranges).zip(g.routes) {
+        Some((lv, accepted, accepted_grid)) => {
+            for ((sel, range), selector_route) in plan
+                .selectors
+                .iter_mut()
+                .zip(accepted_grid.ranges)
+                .zip(accepted_grid.routes)
+            {
                 if let Some(range) = range {
                     sel.range_ms = Some(range);
                 }
-                arms.insert(sel.id, Arm::Level(r));
+                arms.insert(sel.id, Arm::Level(selector_route));
             }
-            let (read_grid, read_until) = match l.until_ms {
+            let (read_grid, read_until) = match accepted.until_ms {
                 None => (grid.clone(), None),
                 Some(gu) => (
                     MetricQueryParams {
-                        start_ms: g.start_ms,
+                        start_ms: accepted_grid.start_ms,
                         end_ms: gu,
-                        step_ms: l.width,
+                        step_ms: accepted.width,
                         peer_view: grid.peer_view.clone(),
                     },
-                    Some(g.t_last_ms),
+                    Some(accepted_grid.t_last_ms),
                 ),
             };
             (
-                Some((Arc::clone(&lv), l.width)),
+                Some((Arc::clone(&lv), accepted.width)),
                 read_grid,
                 read_until,
-                Some((lv, l)),
+                Some((lv, accepted)),
             )
         }
         None => {
@@ -200,14 +206,15 @@ pub(super) fn decide(
         Some((lv, res)) if planned.kind == Kind::Instant => rollup::build_age_ms(lv, *res),
         _ => 0,
     };
+    let (reads, routed) = read_mix(&arms);
     Route {
         has_levels: levels.is_some(),
         width: planned.width,
-        reads: read_mix(&arms),
         route_res: routing.as_ref().map(|(_, r)| *r),
         shards: levels.map_or(1, |l| l.shards.max(1)),
         lattice,
-        routing,
+        reads,
+        routed,
         read_grid,
         read_params,
         read_until,
@@ -216,13 +223,32 @@ pub(super) fn decide(
     }
 }
 
+impl Route {
+    /// Issue #18 (D9): whether the query is read at its lattice's bucket
+    /// ends and each step filled from the bucket that holds it.
+    pub(super) fn filled(&self) -> bool {
+        self.read_until.is_some()
+    }
+}
+
+/// The routes of the selectors read at a level.
+pub(super) fn level_routes(
+    arms: &HashMap<SelectorId, Arm>,
+) -> impl Iterator<Item = &rollup::Route> {
+    arms.values().filter_map(|a| match a {
+        Arm::Level(route) => Some(route),
+        Arm::Raw => None,
+    })
+}
+
 /// Issue #810 (D14): how a query's reads are routed, from each selector's
-/// arm.
-pub(super) fn read_mix(arms: &HashMap<SelectorId, Arm>) -> ReadMix {
-    let routed = arms.values().filter(|a| matches!(a, Arm::Level(_))).count();
-    match routed {
+/// arm, and how many are read at a level.
+fn read_mix(arms: &HashMap<SelectorId, Arm>) -> (ReadMix, usize) {
+    let routed = level_routes(arms).count();
+    let mix = match routed {
         0 => ReadMix::Unrouted,
         n if n == arms.len() => ReadMix::AllRouted,
         _ => ReadMix::Mixed,
-    }
+    };
+    (mix, routed)
 }

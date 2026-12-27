@@ -516,7 +516,7 @@ Same day, 15 s scrape, three runs, `read_rows` of a query:
 |---|---|
 | cluster behaviour (§4.1) | no figure here; `each_shard_builds_its_slice_once` runs in CI's cluster job |
 | sizes of sets other than levels drawn from 5, 60, 720, 7200 and 86400 s | not measured |
-| per-run reads under live merges with the block keys | not measured as figures; `each_run_reads_its_window` (`crates/pulsus-schema/tests/live_rollup_levels.rs:857`) asserts that every first-level run reads less than landing holds and that every 720 s and 7200 s run that wrote data read its source's stage and no projection |
+| per-run reads under live merges with the block keys | not measured as figures; `each_run_reads_its_window` (`crates/pulsus-schema/tests/live_rollup_levels.rs:880`) asserts that every first-level run reads less than landing holds and that every 720 s and 7200 s run that wrote data read its source's stage and no projection |
 | disk I/O contention (§5) | not measured |
 | the sizes of §6.1 with `flags` | not re-measured; `flags` alone is §1.3's 1.8 % |
 | the stage on a cluster | no figure. That the stage view fires only on the inserting replica is what `each_shard_builds_its_slice_once` holds, in CI's cluster job |
