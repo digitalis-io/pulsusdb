@@ -19,18 +19,18 @@ use crate::error::PromqlError;
 use crate::plan::{BinOp, FillValues, Group, Matching, SetOp};
 use crate::value::{InstantSample, Labels};
 
-fn apply_arith(op: BinOp, l: f64, r: f64) -> f64 {
+fn apply_arith(op: BinOp, left: f64, right: f64) -> f64 {
     match op {
-        BinOp::Add => l + r,
-        BinOp::Sub => l - r,
-        BinOp::Mul => l * r,
-        BinOp::Div => l / r,
-        BinOp::Mod => l % r,
-        BinOp::Pow => l.powf(r),
+        BinOp::Add => left + right,
+        BinOp::Sub => left - right,
+        BinOp::Mul => left * right,
+        BinOp::Div => left / right,
+        BinOp::Mod => left % right,
+        BinOp::Pow => left.powf(right),
         // Issue #70 (M6-07): arithmetic-class per upstream
         // `changesMetricSchema` — computes, never filters, drops
         // `__name__`.
-        BinOp::Atan2 => l.atan2(r),
+        BinOp::Atan2 => left.atan2(right),
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
             unreachable!("comparison operators are handled by apply_compare")
         }
@@ -54,21 +54,21 @@ fn apply_arith(op: BinOp, l: f64, r: f64) -> f64 {
 /// — and identically for `EQLC`/`GTR`/`LSS`/`GTE`/`LTE`. So `NaN != 5`
 /// upstream evaluates `keep = true` (kept/passes in filter mode, `1.0` in
 /// `bool` mode) and `NaN == 5` evaluates `keep = false` (dropped/`0.0`) —
-/// exactly what Rust's `l != r` / `l == r` already produce for `f64`
+/// exactly what Rust's `left != right` / `left == right` already produce for `f64`
 /// (IEEE 754 `!=`/`==` need no special-casing to match Go's). A "fix" that
 /// special-cases NaN to always compare false/dropped would *introduce* a
 /// divergence from upstream, not correct one — see the `nan_vs_*` golden
 /// tests below, which pin this exact behavior across all six operators and
 /// every evaluation shape (scalar-scalar, vector-scalar, scalar-vector,
 /// vector-vector, filter and `bool` mode).
-fn apply_compare(op: BinOp, l: f64, r: f64) -> bool {
+fn apply_compare(op: BinOp, left: f64, right: f64) -> bool {
     match op {
-        BinOp::Eq => l == r,
-        BinOp::Ne => l != r,
-        BinOp::Lt => l < r,
-        BinOp::Le => l <= r,
-        BinOp::Gt => l > r,
-        BinOp::Ge => l >= r,
+        BinOp::Eq => left == right,
+        BinOp::Ne => left != right,
+        BinOp::Lt => left < right,
+        BinOp::Le => left <= right,
+        BinOp::Gt => left > right,
+        BinOp::Ge => left >= right,
         BinOp::Add
         | BinOp::Sub
         | BinOp::Mul
@@ -85,12 +85,15 @@ fn apply_compare(op: BinOp, l: f64, r: f64) -> bool {
 }
 
 /// Scalar–scalar: comparisons always produce `1.0`/`0.0` (there is no
-/// vector to filter), regardless of `bool`.
-pub fn scalar_scalar(op: BinOp, l: f64, r: f64) -> f64 {
-    if op.is_comparison() {
-        f64::from(apply_compare(op, l, r))
+/// vector to filter), regardless of `bool`. `None` for a histogram trim,
+/// which no two numbers have (issue #129: upstream `scalarBinop` panics).
+pub fn scalar_scalar(op: BinOp, left: f64, right: f64) -> Option<f64> {
+    if op.is_trim() {
+        None
+    } else if op.is_comparison() {
+        Some(f64::from(apply_compare(op, left, right)))
     } else {
-        apply_arith(op, l, r)
+        Some(apply_arith(op, left, right))
     }
 }
 
@@ -98,11 +101,11 @@ pub fn scalar_scalar(op: BinOp, l: f64, r: f64) -> f64 {
 /// `vectorElemBinop` (`engine.go:3456-3556`, pinned `40af9c2`). `keep =
 /// false` means the pair is DROPPED (an info/warning was already added to
 /// `annos`, never a hard error — every histogram binop divergence from
-/// float behavior is a drop, not a query failure). `v`/`h` are meaningful
+/// float behavior is a drop, not a query failure). `value`/`histogram` are meaningful
 /// only when `keep = true`.
 pub(super) struct ElemBinopResult {
-    pub(super) v: f64,
-    pub(super) h: Option<FloatHistogram>,
+    pub(super) value: f64,
+    pub(super) histogram: Option<FloatHistogram>,
     pub(super) keep: bool,
     /// Issue #154: `true` when the pair was dropped through the pin's
     /// annotation-ERROR channel (`vectorElemBinop` returning
@@ -133,8 +136,8 @@ pub(super) fn vector_elem_binop_hist(
             messages::incompatible_types_in_binop_info(lhs_type, op.item_type_str(), rhs_type),
         );
         ElemBinopResult {
-            v: 0.0,
-            h: None,
+            value: 0.0,
+            histogram: None,
             keep: false,
             // The pin returns this info through the ERROR channel —
             // dropped before the `returnBool` rewrite (issue #154).
@@ -149,15 +152,15 @@ pub(super) fn vector_elem_binop_hist(
         (None, None) => {
             if op.is_comparison() {
                 ElemBinopResult {
-                    v: lv,
-                    h: None,
+                    value: lv,
+                    histogram: None,
                     keep: apply_compare(op, lv, rv),
                     incompatible: false,
                 }
             } else {
                 ElemBinopResult {
-                    v: apply_arith(op, lv, rv),
-                    h: None,
+                    value: apply_arith(op, lv, rv),
+                    histogram: None,
                     keep: true,
                     incompatible: false,
                 }
@@ -171,8 +174,8 @@ pub(super) fn vector_elem_binop_hist(
             result.mul(lv);
             result.compact();
             ElemBinopResult {
-                v: 0.0,
-                h: Some(result),
+                value: 0.0,
+                histogram: Some(result),
                 keep: true,
                 incompatible: false,
             }
@@ -184,8 +187,8 @@ pub(super) fn vector_elem_binop_hist(
             result.mul(rv);
             result.compact();
             ElemBinopResult {
-                v: 0.0,
-                h: Some(result),
+                value: 0.0,
+                histogram: Some(result),
                 keep: true,
                 incompatible: false,
             }
@@ -195,8 +198,8 @@ pub(super) fn vector_elem_binop_hist(
             result.div(rv);
             result.compact();
             ElemBinopResult {
-                v: 0.0,
-                h: Some(result),
+                value: 0.0,
+                histogram: Some(result),
                 keep: true,
                 incompatible: false,
             }
@@ -208,8 +211,8 @@ pub(super) fn vector_elem_binop_hist(
         (Some(lh), None) if op == BinOp::TrimUpper => {
             let result = lh.trim_buckets(rv, true);
             ElemBinopResult {
-                v: 0.0,
-                h: Some(result),
+                value: 0.0,
+                histogram: Some(result),
                 keep: true,
                 incompatible: false,
             }
@@ -217,8 +220,8 @@ pub(super) fn vector_elem_binop_hist(
         (Some(lh), None) if op == BinOp::TrimLower => {
             let result = lh.trim_buckets(rv, false);
             ElemBinopResult {
-                v: 0.0,
-                h: Some(result),
+                value: 0.0,
+                histogram: Some(result),
                 keep: true,
                 incompatible: false,
             }
@@ -248,8 +251,8 @@ pub(super) fn vector_elem_binop_hist(
                     let mut result = outcome.result;
                     result.compact();
                     ElemBinopResult {
-                        v: 0.0,
-                        h: Some(result),
+                        value: 0.0,
+                        histogram: Some(result),
                         keep: true,
                         incompatible: false,
                     }
@@ -264,8 +267,8 @@ pub(super) fn vector_elem_binop_hist(
                     // return, issue #154) - though `bool` can never reach
                     // an arithmetic op, the flag keeps the port uniform.
                     ElemBinopResult {
-                        v: 0.0,
-                        h: None,
+                        value: 0.0,
+                        histogram: None,
                         keep: false,
                         incompatible: true,
                     }
@@ -298,8 +301,8 @@ pub(super) fn vector_elem_binop_hist(
                     result.counter_reset_hint = pulsus_model::CounterResetHint::Gauge;
                     result.compact();
                     ElemBinopResult {
-                        v: 0.0,
-                        h: Some(result),
+                        value: 0.0,
+                        histogram: Some(result),
                         keep: true,
                         incompatible: false,
                     }
@@ -314,8 +317,8 @@ pub(super) fn vector_elem_binop_hist(
                     // return, issue #154) - though `bool` can never reach
                     // an arithmetic op, the flag keeps the port uniform.
                     ElemBinopResult {
-                        v: 0.0,
-                        h: None,
+                        value: 0.0,
+                        histogram: None,
                         keep: false,
                         incompatible: true,
                     }
@@ -326,14 +329,14 @@ pub(super) fn vector_elem_binop_hist(
             // evaluator carries already is (every producer ends in
             // `.compact()`), so `equals` is called directly.
             BinOp::Eq => ElemBinopResult {
-                v: 0.0,
-                h: Some(lh.clone()),
+                value: 0.0,
+                histogram: Some(lh.clone()),
                 keep: lh.equals(rh),
                 incompatible: false,
             },
             BinOp::Ne => ElemBinopResult {
-                v: 0.0,
-                h: Some(lh.clone()),
+                value: 0.0,
+                histogram: Some(lh.clone()),
                 keep: !lh.equals(rh),
                 incompatible: false,
             },
@@ -350,6 +353,14 @@ pub(super) fn vector_elem_binop_hist(
             | BinOp::TrimLower => drop_incompatible_types("histogram", "histogram", annos),
         },
     }
+}
+
+/// Whether [`vector_scalar`] drops the elements' names, terminally: it does
+/// where it computes a value, arithmetic or `bool`, and not where it passes
+/// an element through. The read crate asks it for a number the database
+/// applies (issue #989 step P5c).
+pub fn vector_scalar_drops_name(op: BinOp, bool_modifier: bool) -> bool {
+    bool_modifier || op.changes_metric_schema()
 }
 
 /// Vector–scalar (or scalar–vector, via `scalar_on_left`). The result
@@ -369,18 +380,18 @@ pub fn vector_scalar(
 ) -> Vec<InstantSample> {
     vector
         .iter()
-        .filter_map(|s| {
-            let (l, r) = if scalar_on_left {
-                (scalar, s.v)
+        .filter_map(|element| {
+            let (left, right) = if scalar_on_left {
+                (scalar, element.v)
             } else {
-                (s.v, scalar)
+                (element.v, scalar)
             };
             let (lh, rh): (Option<&FloatHistogram>, Option<&FloatHistogram>) = if scalar_on_left {
-                (None, s.h.as_deref())
+                (None, element.h.as_deref())
             } else {
-                (s.h.as_deref(), None)
+                (element.h.as_deref(), None)
             };
-            let result = vector_elem_binop_hist(op, l, lh, r, rh, pos, annos);
+            let result = vector_elem_binop_hist(op, left, lh, right, rh, pos, annos);
             // Issue #154: an incompatible-types pair is dropped BEFORE
             // the `bool` rewrite — upstream `VectorscalarBinop` skips the
             // sample when `vectorElemBinop` errored (engine.go:3388-3393
@@ -394,17 +405,18 @@ pub fn vector_scalar(
             // `drop_name` — upstream `VectorscalarBinop` copies
             // `lhsSample` and only overwrites `F`/`H`, always restoring
             // the VECTOR side's own value — `vectorElemBinop`'s `rf`/`rh`
-            // after the swap-back, mirrored here by reading `s.v`/`s.h`
-            // directly rather than `result.v`/`result.h`); arithmetic and
+            // after the swap-back, mirrored here by reading `element.v`/`element.h`
+            // directly rather than `result.value`/`result.histogram`); arithmetic and
             // `bool`-mode comparisons both **compute** a new value, so
             // both drop `__name__` — under the delayed model (issue #86)
             // that is a RETAINED name + `DropName = true` (engine.go:3410
             // `changesMetricSchema(op) || returnBool`), nulled terminally.
-            let (v, h, metric_name, drop_name) = if op.is_comparison() {
+            let drop_name = element.drop_name || vector_scalar_drops_name(op, bool_modifier);
+            let (value, histogram) = if op.is_comparison() {
                 if bool_modifier {
-                    (f64::from(result.keep), None, s.metric_name.clone(), true)
+                    (f64::from(result.keep), None)
                 } else if result.keep {
-                    (s.v, s.h.clone(), s.metric_name.clone(), s.drop_name)
+                    (element.v, element.h.clone())
                 } else {
                     return None;
                 }
@@ -416,20 +428,15 @@ pub fn vector_scalar(
                 // does NOT change the metric schema (`engine.go:4407-4414`
                 // excludes TRIM) — its output stays "the same metric",
                 // subject only to the input's own already-marked verdict.
-                (
-                    result.v,
-                    result.h.map(Box::new),
-                    s.metric_name.clone(),
-                    op.changes_metric_schema() || s.drop_name,
-                )
+                (result.value, result.histogram.map(Box::new))
             };
             Some(InstantSample {
-                labels: s.labels.clone(),
-                metric_name,
+                labels: element.labels.clone(),
+                metric_name: element.metric_name.clone(),
                 drop_name,
-                t_ms: s.t_ms,
-                v,
-                h,
+                t_ms: element.t_ms,
+                v: value,
+                h: histogram,
             })
         })
         .collect()
@@ -578,17 +585,17 @@ pub(crate) fn reference_identity_key(labels: &Labels, metric_name: Option<&str>)
     }
     pairs.sort_unstable();
     let mut bytes = Vec::new();
-    for (k, v) in pairs {
-        for part in [k, v] {
-            let n = part.len();
-            if n < 255 {
-                bytes.push(n as u8);
+    for (name, value) in pairs {
+        for part in [name, value] {
+            let length = part.len();
+            if length < 255 {
+                bytes.push(length as u8);
             } else {
                 bytes.extend_from_slice(&[
                     255,
-                    (n & 255) as u8,
-                    ((n >> 8) & 255) as u8,
-                    ((n >> 16) & 255) as u8,
+                    (length & 255) as u8,
+                    ((length >> 8) & 255) as u8,
+                    ((length >> 16) & 255) as u8,
                 ]);
             }
             bytes.extend_from_slice(part.as_bytes());
@@ -694,7 +701,7 @@ fn emit_pair(
         // both return `(vl, hl)` verbatim, matching upstream's `doBinOp`
         // reading `vectorElemBinop`'s float/histogram return straight into
         // the output sample).
-        (elem.v, elem.h, elem.keep)
+        (elem.value, elem.histogram, elem.keep)
     };
 
     // resultMetric under the delayed model (issue #86, pinned
@@ -1024,14 +1031,14 @@ pub fn vector_vector(
 
     // Main pass: every many-side sample against its one-side match (or
     // the one-side fill value when unmatched).
-    for l in many {
-        let key = matching_key(&l.labels, &l.metric_name, matching);
+    for many_sample in many {
+        let key = matching_key(&many_sample.labels, &many_sample.metric_name, matching);
         match one_by_key.get(&key) {
-            Some(r) => emit_pair(&ctx, &mut state, l, r, &key, pos, annos)?,
+            Some(r) => emit_pair(&ctx, &mut state, many_sample, r, &key, pos, annos)?,
             None => {
                 let Some(fill_value) = fill_one else { continue };
-                let synthetic = synthetic_fill_sample(&key, l, fill_value);
-                emit_pair(&ctx, &mut state, l, &synthetic, &key, pos, annos)?;
+                let synthetic = synthetic_fill_sample(&key, many_sample, fill_value);
+                emit_pair(&ctx, &mut state, many_sample, &synthetic, &key, pos, annos)?;
             }
         }
     }
@@ -1040,13 +1047,13 @@ pub fn vector_vector(
     // pairs against a synthetic many side, when the many-side fill value
     // is set.
     if let Some(fill_value) = fill_many {
-        for r in one {
-            let key = matching_key(&r.labels, &r.metric_name, matching);
+        for one_sample in one {
+            let key = matching_key(&one_sample.labels, &one_sample.metric_name, matching);
             if state.already_matched(one_to_one, &key) {
                 continue;
             }
-            let synthetic = synthetic_fill_sample(&key, r, fill_value);
-            emit_pair(&ctx, &mut state, &synthetic, r, &key, pos, annos)?;
+            let synthetic = synthetic_fill_sample(&key, one_sample, fill_value);
+            emit_pair(&ctx, &mut state, &synthetic, one_sample, &key, pos, annos)?;
         }
     }
 
@@ -1057,13 +1064,13 @@ pub fn vector_vector(
 mod tests {
     use super::*;
 
-    fn sample(labels: &[(&str, &str)], v: f64) -> InstantSample {
+    fn sample(labels: &[(&str, &str)], value: f64) -> InstantSample {
         InstantSample {
             labels: Labels::new(labels.iter().map(|(k, v)| (k.to_string(), v.to_string()))),
             metric_name: Some("test_metric".to_string()),
             drop_name: false,
             t_ms: 0,
-            v,
+            v: value,
             h: None,
         }
     }
@@ -1071,13 +1078,13 @@ mod tests {
     /// Like [`sample`], but with an explicit `metric_name` — needed for
     /// the `on(__name__)`/`ignoring(__name__)` tests below, which must
     /// distinguish two *differently*-named series.
-    fn named_sample(name: &str, labels: &[(&str, &str)], v: f64) -> InstantSample {
+    fn named_sample(name: &str, labels: &[(&str, &str)], value: f64) -> InstantSample {
         InstantSample {
             labels: Labels::new(labels.iter().map(|(k, v)| (k.to_string(), v.to_string()))),
             metric_name: Some(name.to_string()),
             drop_name: false,
             t_ms: 0,
-            v,
+            v: value,
             h: None,
         }
     }
@@ -1112,14 +1119,14 @@ mod tests {
 
     #[test]
     fn scalar_scalar_arithmetic() {
-        assert_eq!(scalar_scalar(BinOp::Add, 2.0, 3.0), 5.0);
-        assert_eq!(scalar_scalar(BinOp::Mul, 2.0, 3.0), 6.0);
+        assert_eq!(scalar_scalar(BinOp::Add, 2.0, 3.0), Some(5.0));
+        assert_eq!(scalar_scalar(BinOp::Mul, 2.0, 3.0), Some(6.0));
     }
 
     #[test]
     fn scalar_scalar_comparison_is_always_zero_or_one() {
-        assert_eq!(scalar_scalar(BinOp::Gt, 5.0, 3.0), 1.0);
-        assert_eq!(scalar_scalar(BinOp::Gt, 1.0, 3.0), 0.0);
+        assert_eq!(scalar_scalar(BinOp::Gt, 5.0, 3.0), Some(1.0));
+        assert_eq!(scalar_scalar(BinOp::Gt, 1.0, 3.0), Some(0.0));
     }
 
     #[test]
@@ -1558,19 +1565,19 @@ mod tests {
         // `!=`/`<`/`<=`/`>`/`>=` all evaluate `true` for NaN (IEEE: NaN
         // compares unordered/unequal to everything, including itself);
         // only `==` evaluates `false`.
-        assert_eq!(scalar_scalar(BinOp::Eq, NAN, 5.0), 0.0);
-        assert_eq!(scalar_scalar(BinOp::Ne, NAN, 5.0), 1.0);
-        assert_eq!(scalar_scalar(BinOp::Lt, NAN, 5.0), 0.0);
-        assert_eq!(scalar_scalar(BinOp::Le, NAN, 5.0), 0.0);
-        assert_eq!(scalar_scalar(BinOp::Gt, NAN, 5.0), 0.0);
-        assert_eq!(scalar_scalar(BinOp::Ge, NAN, 5.0), 0.0);
+        assert_eq!(scalar_scalar(BinOp::Eq, NAN, 5.0), Some(0.0));
+        assert_eq!(scalar_scalar(BinOp::Ne, NAN, 5.0), Some(1.0));
+        assert_eq!(scalar_scalar(BinOp::Lt, NAN, 5.0), Some(0.0));
+        assert_eq!(scalar_scalar(BinOp::Le, NAN, 5.0), Some(0.0));
+        assert_eq!(scalar_scalar(BinOp::Gt, NAN, 5.0), Some(0.0));
+        assert_eq!(scalar_scalar(BinOp::Ge, NAN, 5.0), Some(0.0));
     }
 
     #[test]
     fn nan_vs_scalar_scalar_nan_vs_nan() {
         // NaN never compares equal to anything, including another NaN.
-        assert_eq!(scalar_scalar(BinOp::Eq, NAN, NAN), 0.0);
-        assert_eq!(scalar_scalar(BinOp::Ne, NAN, NAN), 1.0);
+        assert_eq!(scalar_scalar(BinOp::Eq, NAN, NAN), Some(0.0));
+        assert_eq!(scalar_scalar(BinOp::Ne, NAN, NAN), Some(1.0));
     }
 
     #[test]
@@ -2764,14 +2771,14 @@ mod tests {
     // mixed histogram and float samples"; `:1024-1033` histogram/
     // histogram MUL/DIV/EQLC). --
 
-    fn hist_sample(labels: &[(&str, &str)], h: FloatHistogram) -> InstantSample {
+    fn hist_sample(labels: &[(&str, &str)], histogram: FloatHistogram) -> InstantSample {
         InstantSample {
             labels: Labels::new(labels.iter().map(|(k, v)| (k.to_string(), v.to_string()))),
             metric_name: Some("test_metric".to_string()),
             drop_name: false,
             t_ms: 0,
             v: 0.0,
-            h: Some(Box::new(h)),
+            h: Some(Box::new(histogram)),
         }
     }
 
@@ -2900,8 +2907,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out.len(), 1);
-        let h = out[0].h.as_ref().expect("h+h computes a histogram");
-        assert!(h.bits_eq(&exp_hist(8.0, 10.0, vec![2.0, 4.0, 2.0])));
+        let histogram = out[0].h.as_ref().expect("h+h computes a histogram");
+        assert!(histogram.bits_eq(&exp_hist(8.0, 10.0, vec![2.0, 4.0, 2.0])));
         assert!(annos.is_empty());
     }
 
@@ -2992,11 +2999,11 @@ mod tests {
         let vector = vec![hist_sample(&[], exp_hist(30.0, 33.0, vec![3.0, 3.0, 3.0]))];
         let out = vector_scalar(BinOp::Mul, false, &vector, 3.0, false, 0, &mut annos);
         assert_eq!(out.len(), 1);
-        let h = out[0]
+        let histogram = out[0]
             .h
             .as_ref()
             .expect("histogram * scalar computes a histogram");
-        assert!(h.bits_eq(&exp_hist(90.0, 99.0, vec![9.0, 9.0, 9.0])));
+        assert!(histogram.bits_eq(&exp_hist(90.0, 99.0, vec![9.0, 9.0, 9.0])));
         assert!(annos.is_empty());
     }
 
@@ -3009,8 +3016,8 @@ mod tests {
     #[test]
     fn vector_scalar_trim_upper_computes_the_trim_and_keeps_the_metric_name() {
         let mut annos = Annotations::new();
-        let h = exp_hist(4.0, 5.0, vec![1.0, 2.0, 1.0]);
-        let vector = vec![hist_sample(&[], h.clone())];
+        let histogram = exp_hist(4.0, 5.0, vec![1.0, 2.0, 1.0]);
+        let vector = vec![hist_sample(&[], histogram.clone())];
         let out = vector_scalar(BinOp::TrimUpper, false, &vector, 2.0, false, 0, &mut annos);
         assert_eq!(out.len(), 1);
         assert!(
@@ -3018,7 +3025,7 @@ mod tests {
                 .h
                 .as_ref()
                 .unwrap()
-                .bits_eq(&h.trim_buckets(2.0, true))
+                .bits_eq(&histogram.trim_buckets(2.0, true))
         );
         assert_eq!(out[0].metric_name.as_deref(), Some("test_metric"));
         assert!(
@@ -3034,8 +3041,8 @@ mod tests {
     #[test]
     fn vector_scalar_trim_lower_computes_the_trim_and_propagates_drop_name() {
         let mut annos = Annotations::new();
-        let h = exp_hist(4.0, 5.0, vec![1.0, 2.0, 1.0]);
-        let mut marked = hist_sample(&[], h.clone());
+        let histogram = exp_hist(4.0, 5.0, vec![1.0, 2.0, 1.0]);
+        let mut marked = hist_sample(&[], histogram.clone());
         marked.drop_name = true;
         let out = vector_scalar(
             BinOp::TrimLower,
@@ -3052,7 +3059,7 @@ mod tests {
                 .h
                 .as_ref()
                 .unwrap()
-                .bits_eq(&h.trim_buckets(2.0, false))
+                .bits_eq(&histogram.trim_buckets(2.0, false))
         );
         assert!(out[0].drop_name, "the input's drop verdict survives trim");
     }
@@ -3140,8 +3147,8 @@ mod tests {
     #[test]
     fn vector_vector_trim_lower_over_a_histogram_and_a_float_vector_computes_and_keeps_name() {
         let mut annos = Annotations::new();
-        let h = exp_hist(4.0, 5.0, vec![1.0, 2.0, 1.0]);
-        let lhs = vec![hist_sample(&[("job", "a")], h.clone())];
+        let histogram = exp_hist(4.0, 5.0, vec![1.0, 2.0, 1.0]);
+        let lhs = vec![hist_sample(&[("job", "a")], histogram.clone())];
         let rhs = vec![sample(&[("job", "a")], 2.0)];
         let out = vector_vector(
             BinOp::TrimLower,
@@ -3161,7 +3168,7 @@ mod tests {
                 .h
                 .as_ref()
                 .unwrap()
-                .bits_eq(&h.trim_buckets(2.0, false))
+                .bits_eq(&histogram.trim_buckets(2.0, false))
         );
         assert_eq!(out[0].metric_name.as_deref(), Some("test_metric"));
         assert!(!out[0].drop_name);
@@ -3174,7 +3181,7 @@ mod tests {
     /// `xxHash64` of the reference's default label encoding.
     #[test]
     fn the_identity_key_is_the_references() {
-        let l = |pairs: &[(&str, &str)]| {
+        let labels = |pairs: &[(&str, &str)]| {
             Labels::new(pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())))
         };
         let x254 = "x".repeat(254);
@@ -3182,27 +3189,31 @@ mod tests {
         let x300 = "x".repeat(300);
         let cases: [(Labels, Option<&str>, u64); 9] = [
             (
-                l(&[("device", "d0"), ("instance", "i0")]),
+                labels(&[("device", "d0"), ("instance", "i0")]),
                 Some("q_one_total"),
                 10_862_058_126_096_718_055,
             ),
             (
-                l(&[("device", "d1"), ("instance", "i2"), ("role", "m")]),
+                labels(&[("device", "d1"), ("instance", "i2"), ("role", "m")]),
                 None,
                 11_498_421_115_328_139_097,
             ),
             (
-                l(&[("__unit__", "bytes"), ("instance", "i3")]),
+                labels(&[("__unit__", "bytes"), ("instance", "i3")]),
                 None,
                 303_765_800_756_503_461,
             ),
-            (l(&[]), None, 17_241_709_254_077_376_921),
-            (l(&[("a", ""), ("b", "y")]), None, 8_496_399_924_857_557_067),
-            (l(&[("é", "v")]), None, 16_833_172_124_303_451_532),
-            (l(&[("a", &x254)]), None, 15_390_423_940_348_798_586),
-            (l(&[("a", &x255)]), None, 7_843_869_350_762_009_678),
+            (labels(&[]), None, 17_241_709_254_077_376_921),
             (
-                l(&[("a", &x300), ("b", "é")]),
+                labels(&[("a", ""), ("b", "y")]),
+                None,
+                8_496_399_924_857_557_067,
+            ),
+            (labels(&[("é", "v")]), None, 16_833_172_124_303_451_532),
+            (labels(&[("a", &x254)]), None, 15_390_423_940_348_798_586),
+            (labels(&[("a", &x255)]), None, 7_843_869_350_762_009_678),
+            (
+                labels(&[("a", &x300), ("b", "é")]),
                 None,
                 2_939_218_523_603_856_172,
             ),
@@ -3215,8 +3226,8 @@ mod tests {
             );
         }
         assert_eq!(
-            reference_identity_key(&l(&[("a", ""), ("b", "y")]), None),
-            reference_identity_key(&l(&[("b", "y")]), None),
+            reference_identity_key(&labels(&[("a", ""), ("b", "y")]), None),
+            reference_identity_key(&labels(&[("b", "y")]), None),
             "an empty value is removed before the key"
         );
     }
@@ -3225,15 +3236,15 @@ mod tests {
     /// labels**, before its identity is checked.
     #[test]
     fn a_binary_result_drops_its_empty_labels() {
-        let m = sample(&[("i", "x"), ("a", "")], 1.0);
-        let o = sample(&[("i", "x")], 1.0);
+        let many = sample(&[("i", "x"), ("a", "")], 1.0);
+        let one = sample(&[("i", "x")], 1.0);
         let out = vv_group(
             BinOp::Mul,
             false,
             &on(&["i"]),
             &group_left(&[]),
-            std::slice::from_ref(&m),
-            std::slice::from_ref(&o),
+            std::slice::from_ref(&many),
+            std::slice::from_ref(&one),
         )
         .expect("one match");
         assert_eq!(out.len(), 1, "{out:?}");
@@ -3247,8 +3258,8 @@ mod tests {
             false,
             &on(&["i"]),
             &group_left(&[]),
-            &[m.clone(), sample(&[("i", "x")], 2.0)],
-            std::slice::from_ref(&o),
+            &[many.clone(), sample(&[("i", "x")], 2.0)],
+            std::slice::from_ref(&one),
         );
         assert!(
             err.as_ref().is_err_and(|e| e
@@ -3260,7 +3271,7 @@ mod tests {
             BinOp::Add,
             false,
             &on(&["i", "a"]),
-            std::slice::from_ref(&m),
+            std::slice::from_ref(&many),
             &[sample(&[("i", "x"), ("a", "")], 1.0)],
         )
         .expect("one-to-one");

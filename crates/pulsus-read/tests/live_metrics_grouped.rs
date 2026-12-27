@@ -60,7 +60,7 @@ use pulsus_clickhouse::{ChClient, ChConnConfig, ChProto, ChRow, Idempotency, Que
 use pulsus_model::{ACTIVITY_BUCKET_MS, Fingerprint, FpLiteral, STALE_NAN_BITS};
 use pulsus_promql::DEFAULT_LOOKBACK_MS;
 use pulsus_promql::parser::parse;
-use pulsus_read::metrics::grouped::{Grid, GroupedOp, RunForm};
+use pulsus_read::metrics::grouped::{Grid, GroupedOp, RangeAggOp, RunForm, ScalarSteps};
 use pulsus_read::metrics::render::{grouped, sample};
 use pulsus_read::{
     HistOrFloat, LabelCache, LabelCacheConfig, MetricQueryParams, MetricsConfig, MetricsEngine,
@@ -1063,6 +1063,293 @@ async fn t_p5a_5_a_pushed_fold_answers_the_evaluators_digits() {
     reading.finish().await;
 }
 
+/// T-P5c-6's queries over [`fold_corpus`], `OP` one of the six aggregations.
+fn numbered_queries() -> Vec<String> {
+    let mut out = Vec::new();
+    for op in ["sum", "avg", "min", "max", "count", "group"] {
+        // Every operator, on both sides, over a whole group.
+        for inside in [
+            "X * 8",
+            "X / 1024 / 1024",
+            "8 / X",
+            "-X",
+            "X + 0.1 - 0.3",
+            "2 - (X + 1) * 3",
+            "X > 0.01",
+            "0.01 < X",
+            "X >= bool 1",
+            "1 != bool X",
+            "X == 0",
+            "X != 0 != 1 != 2",
+            "X != NaN",
+            "X < Inf > -Inf",
+            "(X > 5) * 8 <= 400",
+            "X * 0",
+            "X / 0 == Inf",
+            "X > Inf",
+        ] {
+            let selector = inside.replace('X', "fold_a");
+            out.push(format!("{op} by (g) ({selector})"));
+        }
+        // One series a group, no grouping, a name kept or dropped, two names
+        // (two groups of one name and dropped names are refused, by both).
+        for aggregate in [
+            "OP by (i) (-fold_a)",
+            "OP by (i) (fold_a > 5)",
+            "OP(fold_a * 3)",
+            "OP without (i, z) (fold_a / 3)",
+            r#"OP by (__name__) ({__name__=~"fold_a|fold_b"} * 2)"#,
+            r#"OP by (__name__, g) (fold_b * 2)"#,
+            r#"OP by (__name__) ({__name__=~"fold_a|fold_b"} > 2)"#,
+            r#"OP by (g) ({__name__=~"fold_a|fold_b"} / 7)"#,
+            r#"OP(fold_a{z="zero"} * -1)"#,
+        ] {
+            out.push(aggregate.replace("OP", op));
+        }
+        // Over a range function.
+        for aggregate in [
+            "OP by (g) (rate(fold_b[5m]) * 8)",
+            "OP by (i) (increase(fold_b[5m]) > 1)",
+            "OP by (g) (1 / irate(fold_b[5m]) > bool 0)",
+            "OP(-rate(fold_b[5m]) != 0)",
+        ] {
+            out.push(aggregate.replace("OP", op));
+        }
+    }
+    // Each operator, the number on each side.
+    for op in ["+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">="] {
+        for inside in ["X OP 3", "3 OP X", "X OP bool 3", "3 OP bool X"] {
+            if inside.contains("bool") && "+-*/".contains(op) {
+                continue;
+            }
+            let selector = inside.replace("OP", op).replace('X', "fold_a");
+            out.push(format!("sum by (i) ({selector})"));
+        }
+    }
+    // Numbers whose text must read back to the same bits.
+    for number in [
+        "0.1",
+        "1e16",
+        "1e23",
+        "9007199254740993",
+        "123456789.123456789",
+        "1.7976931348623157e308",
+        "2.2250738585072014e-308",
+        "5e-324",
+        "4.35",
+        "0x1p-3",
+        "NaN",
+        "-Inf",
+        "-0",
+    ] {
+        if parse(number).is_ok() {
+            out.push(format!("sum by (i) (fold_b * {number})"));
+            out.push(format!("count by (i) (fold_b != {number})"));
+        }
+    }
+    out
+}
+
+/// **T-P5c-6**: an aggregate with numbers inside, pushed, answers what the
+/// evaluator answers over the samples read in: every group, point and float
+/// digit, the series' order and the annotations, at an instant and over
+/// three grids; and one pushed statement was sent for each. The corpus holds
+/// NaN, both infinities, both zeros, stale markers, a silent series and two
+/// readings of one time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t_p5c_6_a_number_inside_a_pushed_aggregate_answers_the_evaluator() {
+    skip_unless_live!();
+    let end = (now_ms() / 60_000) * 60_000;
+    let db = pulsus_testkit::test_db("pulsus_read_it_grouped_number");
+    let mut corpus = fold_corpus(end);
+    // Two readings of one time: the later in the stored bits' order wins,
+    // whatever a number makes of them.
+    corpus.push(Series {
+        fp: 91_000,
+        metric: "fold_a".to_string(),
+        labels: lbl(&[("g", "a"), ("i", "twice")]),
+        samples: (0..=260i64)
+            .flat_map(|reading| {
+                let at = end - 3_900_000 + reading * 15_000;
+                [(at, 1.5f64.to_bits()), (at, (-2.5f64).to_bits())]
+            })
+            .collect(),
+        hist_samples: Vec::new(),
+    });
+    let reading = harness(&db, &corpus).await;
+    let comment = format!("{db}_number_{}", now_ms());
+    let pushing = MetricsEngine::new(
+        ChClient::new(test_config(&db)).await.expect("connect"),
+        Arc::clone(&reading.cache),
+        engine_config(&db),
+    )
+    .with_query_log_comment(&comment);
+    let grid = |start_ms: i64, step_ms: i64| MetricQueryParams {
+        start_ms,
+        end_ms: end,
+        step_ms,
+        peer_view: None,
+    };
+    let grids = [
+        reading.instant(),
+        grid(end - 3_600_000, 60_000),
+        grid(end - 1_500_000 + 3_001, 7_000),
+        grid(end, 15_000),
+    ];
+    let mut failures = Vec::new();
+    let mut asked = 0u64;
+    let (mut points, mut empty, mut refused) = (0usize, 0usize, 0usize);
+    for query in numbered_queries() {
+        let expr = parse(&query).expect("parse");
+        for params in &grids {
+            let pushed = pushing.query(&no_tenant(), &expr, params).await;
+            let read_in = reading.unpushed.query(&no_tenant(), &expr, params).await;
+            let told = |answer: &Result<(QueryResult, pulsus_promql::Annotations), _>| {
+                answer
+                    .as_ref()
+                    .map(|(result, notes)| format!("{:?} {result:?}", notes.base_messages()))
+                    .map_err(|error: &pulsus_read::ReadError| format!("{error:?}"))
+            };
+            if told(&pushed) != told(&read_in) {
+                failures.push(format!("{query} step {}", params.step_ms));
+            }
+            asked += 1;
+            // Two names in two groups, dropped: one refusal, the same.
+            let two_names = query.contains("by (__name__) ({") && query.contains('*');
+            let Ok((read_in, _)) = read_in else {
+                if !two_names {
+                    failures.push(format!("{query} step {}: refused", params.step_ms));
+                }
+                refused += 1;
+                continue;
+            };
+            let compared: usize = answer_of(read_in).iter().map(|(_, at)| at.len()).sum();
+            points += compared;
+            empty += usize::from(compared == 0);
+        }
+    }
+    assert!(failures.is_empty(), "T-P5c-6:\n{}", failures.join("\n"));
+    assert!(points > 50_000, "only {points} points compared");
+    assert!(empty > 10, "only {empty} requests a filter emptied");
+    assert!(refused > 0, "no request was refused");
+    let logged = |filter: &str| {
+        format!(
+            "SELECT toUInt64(count()) AS n FROM system.query_log \
+             WHERE type = 'QueryFinish' AND log_comment = '{comment}'{filter}"
+        )
+    };
+    assert_eq!(
+        reading.settled_count(&logged("")).await,
+        asked,
+        "one statement a request"
+    );
+    assert_eq!(
+        reading
+            .count(&logged(" AND query LIKE '%AS grid_start%'"))
+            .await,
+        asked,
+        "each a pushed node"
+    );
+
+    // The statement cap: one over the statement's own length it is sent, at
+    // it the node declines and the samples are read. `count` with a number
+    // is the fold, whose text is longer than `count`'s own.
+    let query = "count by (g) (fold_a * 8)";
+    let expr = parse(query).expect("parse");
+    let capped = |cap: u64| {
+        let cache = Arc::clone(&reading.cache);
+        let db = db.clone();
+        async move {
+            MetricsEngine::new(
+                ChClient::new(test_config(&db)).await.expect("connect"),
+                cache,
+                engine_config(&db),
+            )
+            .with_statement_cap(cap)
+        }
+    };
+    let (want, _, explain) = capped(1 << 23)
+        .await
+        .query_explained(&no_tenant(), &expr, &grids[1])
+        .await
+        .expect("answers");
+    let node = explain
+        .stages
+        .iter()
+        .find(|stage| stage.name == "grouped_fetch");
+    let length = node.expect("a pushed node").sql.len() as u64;
+    for (cap, declined) in [(length + 1, false), (length, true)] {
+        let (got, _, explain) = capped(cap)
+            .await
+            .query_explained(&no_tenant(), &expr, &grids[1])
+            .await
+            .expect("answers");
+        let said = explain
+            .stages
+            .iter()
+            .any(|stage| stage.sql == "declined: StatementTooLarge");
+        assert_eq!(said, declined, "a cap of {cap} for {length} bytes");
+        assert_eq!(format!("{got:?}"), format!("{want:?}"), "a cap of {cap}");
+    }
+    reading.finish().await;
+}
+
+/// **T-P5c-7**: an aggregate with a number inside is charged what the
+/// database returned, not the 96,400 samples read: each answers at its
+/// charge and is refused one below. A filter's dropped points cost nothing;
+/// one read in for a histogram is charged both reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t_p5c_7_a_number_inside_is_charged_what_came_back() {
+    skip_unless_live!();
+    let end = (now_ms() / 60_000) * 60_000;
+    let db = pulsus_testkit::test_db("pulsus_read_it_grouped_charge_number");
+    let reading = harness(&db, &corpus_a(end, "charge_a", 1..401)).await;
+    for (inside, charge) in [
+        ("sum by (status) (charge_a * 8)", 4 * 241),
+        ("max by (status) (charge_a / 1024 / 1024)", 4 * 241),
+        ("count by (status) (charge_a > bool 0)", 4),
+        ("sum by (status) (charge_a > Inf)", 0),
+        // A range function's rows, one a group and step, and the row that
+        // counts histogram samples, which a filter leaves.
+        ("sum by (status) (rate(charge_a[5m]) * 8)", 4 * 240 + 1),
+        ("sum by (status) (rate(charge_a[5m]) > Inf)", 1),
+    ] {
+        let case = ChargeCase {
+            query: inside.to_string(),
+            params: corpus_a_params(end),
+        };
+        let got = measured_charge(&reading, &db, &case).await;
+        assert_eq!(got, charge.max(1), "{inside}");
+        if charge > 0 {
+            assert_pair(&reading, &db, &case, charge, inside).await;
+        }
+    }
+    reading.finish().await;
+    let db = pulsus_testkit::test_db("pulsus_read_it_grouped_charge_number_hist");
+    let one = Series {
+        fp: 1,
+        metric: "charge_h".to_string(),
+        labels: lbl(&[("status", "200")]),
+        samples: Vec::new(),
+        hist_samples: vec![end],
+    };
+    let reading = harness(&db, &[one]).await;
+    for op in ["sum", "max", "count"] {
+        let case = ChargeCase {
+            query: format!("{op}(charge_h * 2)"),
+            params: MetricQueryParams {
+                start_ms: end,
+                end_ms: end,
+                step_ms: 0,
+                peer_view: None,
+            },
+        };
+        let charge = measured_charge(&reading, &db, &case).await;
+        assert_eq!(charge, 2, "{op} over a histogram");
+    }
+    reading.finish().await;
+}
+
 /// Criterion 2's gap, as runs: a series silent for longer than the
 /// lookback leaves its group with no member, and the group's series is
 /// absent for exactly those grid points on both routes.
@@ -1449,8 +1736,8 @@ async fn pushed_rows_never_exceed_twice_the_raw_rows() {
             GroupedOp::Min,
             GroupedOp::Count,
             GroupedOp::Group,
-            GroupedOp::Sum,
-            GroupedOp::Avg,
+            GroupedOp::Fold(RangeAggOp::Sum),
+            GroupedOp::Fold(RangeAggOp::Avg),
         ] {
             let sql = grouped::grouped_fetch(
                 &no_tenant(),
@@ -1462,6 +1749,7 @@ async fn pushed_rows_never_exceed_twice_the_raw_rows() {
                 case.lower_excl_ms,
                 case.upper_incl_ms,
                 op,
+                &ScalarSteps::NONE,
                 grouped::RunShape::of(
                     case.grid,
                     case.lower_excl_ms,
@@ -1512,6 +1800,7 @@ async fn pushed_rows_never_exceed_twice_the_raw_rows() {
             case.lower_excl_ms,
             case.upper_incl_ms,
             GroupedOp::Max,
+            &ScalarSteps::NONE,
             grouped::RunShape::of(
                 case.grid,
                 case.lower_excl_ms,
@@ -2028,6 +2317,7 @@ async fn the_budget_answers_before_a_later_statements_failure() {
         params.start_ms - DEFAULT_LOOKBACK_MS,
         params.end_ms,
         GroupedOp::Max,
+        &ScalarSteps::NONE,
         grouped::RunShape::PerPoint,
     );
     let first_charge = harness
@@ -2073,6 +2363,7 @@ async fn the_budget_answers_before_a_later_statements_failure() {
         params.start_ms - DEFAULT_LOOKBACK_MS,
         params.end_ms,
         GroupedOp::Max,
+        &ScalarSteps::NONE,
         grouped::RunShape::PerPoint,
     );
     const ROWS: u64 = 50_000;
@@ -2298,6 +2589,7 @@ async fn the_grouped_fps_array_types_as_uint128_and_maps_each_boundary_value() {
         1_782_907_200_000,
         1_782_907_230_000,
         GroupedOp::Max,
+        &ScalarSteps::NONE,
         grouped::RunShape::of(
             grid,
             1_782_907_200_000,
@@ -2677,8 +2969,8 @@ async fn t_p4r_4_one_member_a_group_returns_todays_rows() {
                 GroupedOp::Min,
                 GroupedOp::Count,
                 GroupedOp::Group,
-                GroupedOp::Sum,
-                GroupedOp::Avg,
+                GroupedOp::Fold(RangeAggOp::Sum),
+                GroupedOp::Fold(RangeAggOp::Avg),
             ] {
                 let form = RunForm::of(fps.len(), gids.len());
                 let render = |form| {
@@ -2692,6 +2984,7 @@ async fn t_p4r_4_one_member_a_group_returns_todays_rows() {
                         lo,
                         hi,
                         op,
+                        &ScalarSteps::NONE,
                         grouped::RunShape::of(*one_grid, lo, hi, form),
                     )
                 };

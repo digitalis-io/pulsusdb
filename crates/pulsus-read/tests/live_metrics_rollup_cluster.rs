@@ -10845,6 +10845,7 @@ async fn p4b_forms(
             grid,
             window,
             op,
+            &pulsus_read::metrics::grouped::ScalarSteps::NONE,
             form,
         )
     };
@@ -11381,6 +11382,565 @@ async fn t_p5a_6_a_pushed_fold_answers_the_evaluator_on_the_cluster() {
     }
     drop_database(&landed.fixture.bootstrap, &landed.fixture.db).await;
     assert!(failures.is_empty(), "T-P5a-6:\n{}", failures.join("\n"));
+}
+
+/// T-P5c-8's requests: a name, the query, its grid, whether the short cache
+/// is used, the statements the pushed request sends, and what the pushed
+/// node's text holds.
+type P5cCase = (
+    &'static str,
+    &'static str,
+    MetricQueryParams,
+    bool,
+    usize,
+    Option<&'static str>,
+);
+
+fn p5c_cases(anchor: i64) -> Vec<P5cCase> {
+    let raw = || cc_range(anchor, 2 * HOUR, 15_000);
+    let level = || cc_range(anchor, 4 * HOUR, MIN);
+    let long = || cc_range(anchor, 48 * HOUR, 12 * MIN);
+    vec![
+        (
+            "raw",
+            "sum by (job) (gs * 8)",
+            raw(),
+            false,
+            1,
+            Some("(v * 8.0) AS v"),
+        ),
+        (
+            "raw filter",
+            "count by (job) (gs > 25)",
+            raw(),
+            false,
+            1,
+            Some("(v > 25.0)"),
+        ),
+        (
+            "raw one a group",
+            "max by (i) (-gs)",
+            raw(),
+            false,
+            1,
+            Some("(v * (-1.0)) AS v"),
+        ),
+        (
+            "instant",
+            "sum(gs / 1024 / 1024)",
+            cc_instant(anchor),
+            false,
+            1,
+            Some("((last.1 / 1024.0) / 1024.0) AS v"),
+        ),
+        (
+            "rate instant",
+            "sum(8 / rate(w_total[5m]))",
+            cc_instant(anchor),
+            false,
+            1,
+            Some("(8.0 / v)"),
+        ),
+        (
+            "instant filter",
+            "avg(gs != 0)",
+            cc_instant(anchor),
+            false,
+            1,
+            Some("(last.1 != 0.0)"),
+        ),
+        (
+            "level",
+            "avg by (job) (gs * 0.1 + 3)",
+            level(),
+            false,
+            1,
+            Some("((v * 0.1) + 3.0) AS v"),
+        ),
+        (
+            "level filter",
+            "group by (job) (gs >= 49)",
+            level(),
+            false,
+            1,
+            Some("is_hist OR fingerprint = 0 OR (v >= 49.0)"),
+        ),
+        (
+            "level one a group",
+            "min by (i) (8 / gs)",
+            level(),
+            false,
+            1,
+            Some("(8.0 / v) AS v"),
+        ),
+        (
+            "long level",
+            "sum(gs > bool 5)",
+            long(),
+            false,
+            1,
+            Some("toFloat64(v > 5.0) AS v"),
+        ),
+        (
+            "looked up raw",
+            "avg(w_total / 3)",
+            raw(),
+            true,
+            1,
+            Some("(v / 3.0) AS v"),
+        ),
+        (
+            "looked up level",
+            "sum(w_total * 2 > 9)",
+            level(),
+            true,
+            1,
+            None,
+        ),
+        (
+            "no name",
+            r#"sum by (job) ({job="x",i=~".+"} * 0.1)"#,
+            raw(),
+            false,
+            1,
+            Some("(v * 0.1) AS v"),
+        ),
+        (
+            "rate raw",
+            "sum(rate(w_total[5m]) * 8)",
+            raw(),
+            false,
+            1,
+            Some("groupArray((v * 8.0))"),
+        ),
+        (
+            "rate raw filter",
+            "count(rate(w_total[5m]) > 0.1)",
+            raw(),
+            false,
+            1,
+            Some("WHERE (v > 0.1)"),
+        ),
+        (
+            "rate raw looked up",
+            "avg by (i) (rate(w_total[5m]) * 60)",
+            raw(),
+            true,
+            1,
+            Some("groupArray((v * 60.0))"),
+        ),
+        (
+            "rate level",
+            "sum(rate(w_total[12m]) * 8 > 0.5)",
+            level(),
+            false,
+            1,
+            Some("(v * 8.0)"),
+        ),
+        (
+            "rate level keyed",
+            "max without (i) (rate(w_total[12m]) / 3)",
+            level(),
+            false,
+            1,
+            Some("(v / 3.0)"),
+        ),
+        (
+            "rate level keyed filter",
+            "count without (job) (increase(w_total[12m]) > 40)",
+            level(),
+            false,
+            1,
+            Some("(v > 40.0)"),
+        ),
+        (
+            "rate level looked up",
+            "sum(1 / rate(w_total[12m]))",
+            level(),
+            true,
+            1,
+            Some("(1.0 / v)"),
+        ),
+        (
+            "rate no name",
+            r#"sum by (i) (rate({job="x",i=~".+"}[5m]) * 8)"#,
+            raw(),
+            false,
+            1,
+            Some("groupArray((v * 8.0))"),
+        ),
+        (
+            "rate histogram",
+            "sum(rate(h[5m]) * 8)",
+            raw(),
+            false,
+            2,
+            Some("groupArray((v * 8.0))"),
+        ),
+        // The members looked up inside, one a group; the listed statement
+        // that follows, with the number too; the read in.
+        (
+            "no name, one a group, histogram",
+            r#"sum by (__name__, i, instance) ({job="x"} > 3)"#,
+            raw(),
+            false,
+            3,
+            Some("(v > 3.0)"),
+        ),
+        // A lookup of more than 256 series before those.
+        (
+            "looked up inside, histogram",
+            "max by (i) (wide * 2)",
+            raw(),
+            true,
+            4,
+            Some("(v * 2.0) AS v"),
+        ),
+        // The members looked up in the statement, where a read in asks for
+        // them first.
+        (
+            "rate looked up, histogram",
+            "count(rate(h[5m]) * 8)",
+            raw(),
+            true,
+            2,
+            Some("groupArray((v * 8.0))"),
+        ),
+        // At most 256 series: a lookup, the listed node, the read in.
+        (
+            "looked up, then listed, histogram",
+            "sum by (i) (h * 2)",
+            raw(),
+            true,
+            3,
+            Some("(v * 2.0) AS v"),
+        ),
+        // Some of a name's series: looked up in the statement, not written.
+        (
+            "rate raw, some of the series",
+            r#"sum(rate(gs{i="a"}[5m]) * 8)"#,
+            raw(),
+            false,
+            1,
+            Some("groupArray((v * 8.0))"),
+        ),
+        // None of a name's series, at a level: an instant sends nothing.
+        (
+            "level instant of nothing",
+            r#"sum(rate(gs{i="gone"}[8h]) * 8)"#,
+            cc_instant(anchor),
+            false,
+            0,
+            None,
+        ),
+        (
+            "level range of nothing",
+            r#"sum(rate(gs{i="gone"}[12m]) * 8)"#,
+            level(),
+            false,
+            1,
+            None,
+        ),
+        (
+            "level range of no reading",
+            r#"sum(gs{i="gone"} * 8)"#,
+            level(),
+            false,
+            1,
+            None,
+        ),
+        // Two reads beside the node, which are one without it.
+        (
+            "beside two reads",
+            "sum(gs * 8) + scalar(avg(abs(w_total))) + scalar(avg(abs(gs)))",
+            raw(),
+            false,
+            3,
+            Some("(v * 8.0) AS v"),
+        ),
+        (
+            "one number, one none",
+            "sum(gs * 8) / sum(gs)",
+            raw(),
+            false,
+            2,
+            Some("(v * 8.0) AS v"),
+        ),
+        // Two aggregates of one selector are two nodes, each its number.
+        (
+            "two nodes",
+            "sum(gs * 8) / sum(gs / 2)",
+            raw(),
+            false,
+            2,
+            Some("(v * 8.0) AS v"),
+        ),
+        (
+            "outside",
+            "sum(gs) * 8",
+            raw(),
+            false,
+            1,
+            Some("rank, fingerprint, v, is_hist"),
+        ),
+        (
+            "histogram raw",
+            "sum(h * 2)",
+            raw(),
+            false,
+            2,
+            Some("(v * 2.0) AS v"),
+        ),
+        (
+            "histogram max",
+            "max(h * 2)",
+            raw(),
+            false,
+            2,
+            Some("(v * 2.0) AS v"),
+        ),
+        (
+            "histogram count",
+            "count(h > 1)",
+            raw(),
+            false,
+            2,
+            Some("(v > 1.0)"),
+        ),
+        (
+            "histogram added",
+            "group(h + 1)",
+            raw(),
+            false,
+            2,
+            Some("(v + 1.0) AS v"),
+        ),
+        (
+            "histogram level",
+            "count(h / 2)",
+            level(),
+            false,
+            3,
+            Some("(v / 2.0) AS v"),
+        ),
+        // One of two nodes holds a histogram: both again raw, then its read.
+        (
+            "histogram level beside floats",
+            "sum(gs * 8) + count(h * 2)",
+            level(),
+            false,
+            5,
+            None,
+        ),
+        (
+            "mixed names",
+            r#"count by (__name__) ({__name__=~"gs|h"} > 2)"#,
+            raw(),
+            false,
+            2,
+            Some("(v > 2.0)"),
+        ),
+        // A filter drops the histogram with its annotation; the floats stay.
+        (
+            "mixed group",
+            r#"max({__name__=~"gs|h"} > 3)"#,
+            raw(),
+            false,
+            2,
+            Some("(v > 3.0)"),
+        ),
+    ]
+}
+
+/// The engine T-P5c-8 asks: over `landed`'s levels, a minute past `anchor`.
+async fn p5c_engine(
+    landed: &P4bDb,
+    cache: &Arc<LabelCache>,
+    anchor: i64,
+    config: MetricsConfig,
+) -> MetricsEngine {
+    MetricsEngine::new(
+        ChClient::new(shard1_config(&landed.fixture.db))
+            .await
+            .expect("connect"),
+        Arc::clone(cache),
+        config,
+    )
+    .with_rollup_levels(Arc::clone(&landed.slot))
+    .with_now_ms(anchor + MIN)
+}
+
+/// One request of T-P5c-8, pushed under `comment` and read in: what the
+/// evaluator answers over the samples read in, and what is wrong with the
+/// pushed answer or with what either's explain says of the node.
+async fn p5c_ask(
+    landed: &P4bDb,
+    anchor: i64,
+    (name, query, params, short, ..): &P5cCase,
+    org: &str,
+    comment: &str,
+) -> (String, Vec<String>) {
+    let expr = parse(query).expect("parses");
+    let cache = if *short { &landed.short } else { &landed.warm };
+    let mut answers = Vec::new();
+    let mut failures = Vec::new();
+    for push in [true, false] {
+        let engine = p5c_engine(landed, cache, anchor, engine_config(&landed.fixture.db)).await;
+        let engine = if push {
+            engine.with_query_log_comment(comment)
+        } else {
+            engine.without_push()
+        };
+        let (result, notes, explain) = engine
+            .query_explained(&cc_tenant(org), &expr, params)
+            .await
+            .unwrap_or_else(|error| panic!("{name} '{org}' {push}: {error:?}"));
+        let says = |text: &str| explain.stages.iter().any(|stage| stage.sql == text);
+        let histogram = name.contains("histogram") || name.contains("mixed");
+        // Explain says where the members are looked up.
+        let looked_up = match *name {
+            "no name" => "read in the pushed statement",
+            "rate raw looked up" => "lookup inside: pushed raw aggregate",
+            _ => "",
+        };
+        let told = explain.stages.iter().any(|stage| {
+            stage.name == "series_resolution"
+                && (stage.sql.contains(looked_up)
+                    || stage.note.as_deref().unwrap_or("").contains(looked_up))
+        });
+        if (push && !looked_up.is_empty() && !told)
+            || says("declined: HistogramSamples") != (push && histogram)
+            || says("declined: NoSeriesListed") != (push && name.starts_with("level range of no"))
+        {
+            failures.push(format!("{name} '{org}' {push}: {:?}", explain.stages));
+        }
+        answers.push(format!("{:?}\n{result:?}", notes.as_strings(query, 10, 10)));
+    }
+    if answers[0] != answers[1] {
+        failures.push(format!(
+            "{name} '{org}': the answers differ: {}",
+            p4a_first_diff(&answers[0], &answers[1]).unwrap_or_default()
+        ));
+    }
+    (answers.swap_remove(1), failures)
+}
+
+/// **T-P5c-8**: a number inside an aggregate on the cluster, both tenants
+/// (other values), raw and at a level, listed, looked up and with no name,
+/// over a plain selector and a range function, over floats, histograms and
+/// both, the levels built to 40 minutes before the end: the pushed request
+/// answers what the evaluator answers over the samples read in, to the last
+/// digit, in the series' order and with its annotations; it sends the
+/// statements its case names, the node's holding the number; and its explain
+/// shows the node declined where it held a histogram.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p5c_8_a_number_inside_answers_the_evaluator_on_the_cluster() {
+    if skipping() {
+        return;
+    }
+    let anchor = cc_text_anchor().await;
+    let landed = p4b_database(
+        &pulsus_testkit::test_db("pulsus_read_it_p5c"),
+        anchor,
+        40 * MIN,
+    )
+    .await;
+    p5a_land_wide(&landed.fixture).await;
+    let stamp = format!("{}_p5c_{}", landed.fixture.db, std::process::id());
+    let cases = p5c_cases(anchor);
+    let requests = cc_requests(&cases);
+    let comment = |name: &str, org: &str| format!("{stamp}_{}_{org}", name.replace(' ', "_"));
+    let ran = cc_side_by_side(&requests, async |(case, org)| {
+        p5c_ask(&landed, anchor, case, org, &comment(case.0, org)).await
+    })
+    .await;
+    let mut failures: Vec<String> = ran.iter().flat_map(|run| run.1.clone()).collect();
+    let answered = ran.iter().filter(|run| run.0.contains("labels")).count();
+    if answered < ran.len() - 14 {
+        failures.push(format!("only {answered} of {} requests answer", ran.len()));
+    }
+    let log = cc_log(&landed.fixture, &stamp).await;
+    for ((name, _, _, _, statements, holds), org) in &requests {
+        let sent = log.sent(&comment(name, org));
+        // Every statement that computes the node holds its number.
+        let is_node = |sql: &str| sql.contains(" AS grid_start") || sql.contains("AS grid_start,");
+        let nodes: Vec<&str> = sent
+            .iter()
+            .map(|statement| statement.query.as_str())
+            .filter(|sql| is_node(sql))
+            .collect();
+        let holding = |text: &str| nodes.iter().filter(|sql| sql.contains(text)).count();
+        let held = holds.is_none_or(|text| match *name {
+            "two nodes" => [nodes.len(), holding(text), holding("(v / 2.0) AS v")] == [2, 1, 1],
+            "one number, one none" => [nodes.len(), holding(text)] == [2, 1],
+            _ => !nodes.is_empty() && holding(text) == nodes.len(),
+        });
+        // Members looked up in it: such a statement waits for no replica.
+        let waits = sent
+            .iter()
+            .any(|statement| statement.settings.contains("max_replica_delay"));
+        let settled = *name != "rate raw, some of the series" || !waits;
+        if sent.len() != *statements || !held || !settled {
+            let texts: Vec<&str> = sent.iter().map(|one| one.query.as_str()).collect();
+            failures.push(format!(
+                "{name} '{org}': {} statements, want {statements} and {holds:?}:\n{}",
+                sent.len(),
+                texts.join("\n--\n")
+            ));
+        }
+    }
+    // A range function at a level: two rows that count histogram samples,
+    // the level's and the window's end, also when a filter leaves no other.
+    let level = cc_range(anchor, 4 * HOUR, MIN);
+    for query in [
+        "sum(rate(w_total[12m]) * 8 > Inf)",
+        "count without (job) (increase(w_total[12m]) > Inf)",
+    ] {
+        let expr = parse(query).expect("parses");
+        for (org, cap) in CC_TENANTS.iter().flat_map(|org| [(org, 2), (org, 1)]) {
+            let mut config = engine_config(&landed.fixture.db);
+            config.max_samples = cap;
+            let answer = p5c_engine(&landed, &landed.warm, anchor, config)
+                .await
+                .query(&cc_tenant(org), &expr, &level)
+                .await;
+            let told = format!("MetricSamples {{ cap: {cap} }}");
+            let refused = matches!(&answer, Err(error) if format!("{error:?}").contains(&told));
+            if (cap == 2 && answer.is_err()) || (cap == 1 && !refused) {
+                failures.push(format!("{query} '{org}' at {cap}: {answer:?}"));
+            }
+        }
+    }
+    // A series registered since the cache was filled: some of a name's
+    // series are looked up in the statement, which counts it already.
+    let expr = parse(r#"count(rate(gs{i=~"a|e"}[5m]) * 8)"#).expect("parses");
+    let unseen = [CcSeries {
+        metric: "gs",
+        index: 4,
+        labels: r#"{"i":"e","job":"x"}"#.to_string(),
+        value_type: 0,
+        first: landed.fixture.hi - 99 * CC_SCRAPE,
+        last: landed.fixture.hi,
+    }];
+    for org in CC_TENANTS {
+        cc_register(&landed.fixture, org, &unseen).await;
+        cc_land_samples(&landed.fixture, org, &unseen, "toFloat64(n)", "1").await;
+        for (push, want) in [(true, 2.0), (false, 1.0)] {
+            let config = engine_config(&landed.fixture.db);
+            let engine = p5c_engine(&landed, &landed.warm, anchor, config).await;
+            let engine = if push { engine } else { engine.without_push() };
+            let answer = engine
+                .query(&cc_tenant(org), &expr, &cc_instant(anchor))
+                .await;
+            let counted = matches!(&answer, Ok((QueryResult::Vector(samples), _))
+                if samples.len() == 1 && samples[0].value == want);
+            if !counted {
+                failures.push(format!("a new series '{org}' {push}: {answer:?}"));
+            }
+        }
+    }
+    drop_database(&landed.fixture.bootstrap, &landed.fixture.db).await;
+    assert!(failures.is_empty(), "T-P5c-8:\n{}", failures.join("\n"));
 }
 
 /// **T-P4b-2**: every uncapped run and every §6 pin with a positive charge

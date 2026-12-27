@@ -316,6 +316,7 @@ fn render() -> String {
                             shape.grid,
                             shape.range_ms,
                             shape.op,
+                            &pulsus_read::metrics::grouped::ScalarSteps::NONE,
                             shape.func,
                         ),
                     );
@@ -336,6 +337,7 @@ fn render() -> String {
                             lo,
                             hi,
                             shape.op,
+                            &pulsus_read::metrics::grouped::ScalarSteps::NONE,
                             render::grouped::RunShape::of(
                                 shape.grid,
                                 lo,
@@ -518,6 +520,7 @@ fn the_grouped_statement_in_schemas_md_is_the_one_the_builder_renders() {
         1_782_906_900_000,
         1_782_910_800_000,
         grouped::GroupedOp::Max,
+        &pulsus_read::metrics::grouped::ScalarSteps::NONE,
         render::grouped::RunShape::PerPoint,
     );
     assert!(

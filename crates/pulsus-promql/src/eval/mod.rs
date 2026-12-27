@@ -5040,15 +5040,12 @@ fn eval_step<N: Nodes>(
                     );
                     // Issue #129: upstream `scalarBinop` panics for TRIM
                     // (`engine.go:3434`, surfaced as a query error via
-                    // `ev.recover`) — `binop::scalar_scalar` has no
-                    // fallible signature, so trim is intercepted here,
-                    // before it is ever called.
-                    if op.is_trim() {
-                        return Err(PromqlError::ScalarOp {
+                    // `ev.recover`).
+                    binop::scalar_scalar(*op, left, right)
+                        .map(StepValue::Scalar)
+                        .ok_or(PromqlError::ScalarOp {
                             op: op.item_type_str(),
-                        });
-                    }
-                    Ok(StepValue::Scalar(binop::scalar_scalar(*op, left, right)))
+                        })
                 }
                 (StepValue::Vector(vector), StepValue::Scalar(scalar)) => {
                     debug_assert!(
@@ -5501,7 +5498,7 @@ mod tests {
         }
     }
 
-    fn s(t_ms: i64, value: f64) -> Sample {
+    fn float_at(t_ms: i64, value: f64) -> Sample {
         Sample::float(t_ms, value)
     }
 
@@ -5509,19 +5506,19 @@ mod tests {
 
     #[test]
     fn windowed_non_stale_excludes_the_lower_bound_and_includes_the_upper_bound() {
-        let samples = vec![s(0, 1.0), s(100, 2.0), s(200, 3.0)];
+        let samples = vec![float_at(0, 1.0), float_at(100, 2.0), float_at(200, 3.0)];
         let windowed = windowed_non_stale(&samples, 0, 200);
         // t=0 excluded (left-open), t=100 and t=200 included (right-closed
         // at the upper edge too).
-        assert_eq!(windowed, vec![s(100, 2.0), s(200, 3.0)]);
+        assert_eq!(windowed, vec![float_at(100, 2.0), float_at(200, 3.0)]);
     }
 
     #[test]
     fn windowed_non_stale_drops_stale_marked_samples() {
         let stale = f64::from_bits(STALE_NAN_BITS);
-        let samples = vec![s(0, 1.0), s(50, stale), s(100, 2.0)];
+        let samples = vec![float_at(0, 1.0), float_at(50, stale), float_at(100, 2.0)];
         let windowed = windowed_non_stale(&samples, -1, 100);
-        assert_eq!(windowed, vec![s(0, 1.0), s(100, 2.0)]);
+        assert_eq!(windowed, vec![float_at(0, 1.0), float_at(100, 2.0)]);
     }
 
     /// Issue #155: the paired variant slices and stale-filters `(sample,
@@ -5530,14 +5527,19 @@ mod tests {
     #[test]
     fn windowed_non_stale_with_st_moves_pairs_together_through_slicing_and_stale_filtering() {
         let stale = f64::from_bits(STALE_NAN_BITS);
-        let samples = vec![s(0, 1.0), s(50, stale), s(100, 2.0), s(200, 3.0)];
+        let samples = vec![
+            float_at(0, 1.0),
+            float_at(50, stale),
+            float_at(100, 2.0),
+            float_at(200, 3.0),
+        ];
         let st = vec![10, 20, 30, 40];
         let (windowed, w_st) = windowed_non_stale_with_st(&samples, &st, -1, 100);
-        assert_eq!(windowed, vec![s(0, 1.0), s(100, 2.0)]);
+        assert_eq!(windowed, vec![float_at(0, 1.0), float_at(100, 2.0)]);
         assert_eq!(w_st, vec![10, 30]);
         // Left-open lower bound drops the paired ST too.
         let (windowed, w_st) = windowed_non_stale_with_st(&samples, &st, 0, 200);
-        assert_eq!(windowed, vec![s(100, 2.0), s(200, 3.0)]);
+        assert_eq!(windowed, vec![float_at(100, 2.0), float_at(200, 3.0)]);
         assert_eq!(w_st, vec![30, 40]);
     }
 
@@ -5551,8 +5553,8 @@ mod tests {
         data.insert(
             0,
             vec![
-                series(1, &[("job", "a")], vec![s(900, 5.0)]),
-                series(2, &[("job", "b")], vec![s(900, 7.0)]),
+                series(1, &[("job", "a")], vec![float_at(900, 5.0)]),
+                series(2, &[("job", "b")], vec![float_at(900, 7.0)]),
             ],
         );
         match evaluate(&planned, &data).unwrap() {
@@ -5580,8 +5582,12 @@ mod tests {
         data.insert(
             0,
             vec![
-                series(1, &[("env", "b")], vec![s(0, 1.0), s(60_000, 2.0)]),
-                series(2, &[("env", "a")], vec![s(120_000, 3.0)]),
+                series(
+                    1,
+                    &[("env", "b")],
+                    vec![float_at(0, 1.0), float_at(60_000, 2.0)],
+                ),
+                series(2, &[("env", "a")], vec![float_at(120_000, 3.0)]),
             ],
         );
         match evaluate(&planned, &data).unwrap() {
@@ -5626,8 +5632,12 @@ mod tests {
         data.insert(
             0,
             vec![
-                series(1, &[("env", "a")], vec![s(60_000, 1.0), s(120_000, stale)]),
-                series(2, &[("env", "b")], vec![s(60_000, stale)]),
+                series(
+                    1,
+                    &[("env", "a")],
+                    vec![float_at(60_000, 1.0), float_at(120_000, stale)],
+                ),
+                series(2, &[("env", "b")], vec![float_at(60_000, stale)]),
             ],
         );
         match evaluate(&planned, &data).unwrap() {
@@ -5658,7 +5668,11 @@ mod tests {
             vec![series(
                 1,
                 &[("env", "a")],
-                vec![s(30_000, 1.0), s(60_000, 2.0), s(90_000, 3.0)],
+                vec![
+                    float_at(30_000, 1.0),
+                    float_at(60_000, 2.0),
+                    float_at(90_000, 3.0),
+                ],
             )],
         );
         match evaluate(&planned, &data).unwrap() {
@@ -5734,14 +5748,18 @@ mod tests {
                     1,
                     &[("env", "a")],
                     vec![
-                        s(30_000, 1.0),
-                        s(90_000, 2.0),
+                        float_at(30_000, 1.0),
+                        float_at(90_000, 2.0),
                         Sample::hist(100_000, stale_hist),
-                        s(120_000, 3.0),
+                        float_at(120_000, 3.0),
                     ],
                 ),
                 // Only at/before mint (60s): extends to nothing → omitted.
-                series(2, &[("env", "b")], vec![s(30_000, 5.0), s(60_000, 6.0)]),
+                series(
+                    2,
+                    &[("env", "b")],
+                    vec![float_at(30_000, 5.0), float_at(60_000, 6.0)],
+                ),
             ],
         );
         match evaluate(&planned, &data).unwrap() {
@@ -5784,7 +5802,11 @@ mod tests {
             vec![series(
                 1,
                 &[("env", "a")],
-                vec![s(30_000, 1.0), s(90_000, 2.0), s(150_000, 4.0)],
+                vec![
+                    float_at(30_000, 1.0),
+                    float_at(90_000, 2.0),
+                    float_at(150_000, 4.0),
+                ],
             )],
         );
         match evaluate(&planned, &data).unwrap() {
@@ -5820,7 +5842,7 @@ mod tests {
         data.insert(
             0,
             vec![
-                series(1, &[("env", "a")], vec![s(90_000, 1.0)]),
+                series(1, &[("env", "a")], vec![float_at(90_000, 1.0)]),
                 series(
                     2,
                     &[("env", "b")],
@@ -5845,7 +5867,7 @@ mod tests {
                 1,
                 &[("env", "a")],
                 vec![
-                    s(90_000, 1.0),
+                    float_at(90_000, 1.0),
                     Sample::hist(200_000, single_histogram().to_float()),
                 ],
             )],
@@ -5867,7 +5889,7 @@ mod tests {
     fn sort_in_a_range_query_warns_once_and_an_instant_sort_does_not() {
         let expr = crate::parser::parse("sort(up)").unwrap();
         let mut data = SeriesData::new();
-        data.insert(0, vec![series(1, &[("job", "a")], vec![s(0, 1.0)])]);
+        data.insert(0, vec![series(1, &[("job", "a")], vec![float_at(0, 1.0)])]);
 
         let planned = plan(&expr, params(0, 120_000, 60_000)).unwrap();
         let (_v, annotations) = super::evaluate(&planned, &data).unwrap();
@@ -5899,7 +5921,11 @@ mod tests {
         let mut data = SeriesData::new();
         data.insert(
             0,
-            vec![series(1, &[("job", "a")], vec![s(0, 1.0), s(60_000, 2.0)])],
+            vec![series(
+                1,
+                &[("job", "a")],
+                vec![float_at(0, 1.0), float_at(60_000, 2.0)],
+            )],
         );
         let (_v, annotations) = super::evaluate(&planned, &data).unwrap();
         let (warnings, _infos) = annotations.base_messages();
@@ -6468,8 +6494,8 @@ mod tests {
         data.insert(
             0,
             vec![
-                series(1, &[("job", "a")], vec![s(900, 3.0)]),
-                series(2, &[("job", "b")], vec![s(900, 4.0)]),
+                series(1, &[("job", "a")], vec![float_at(900, 3.0)]),
+                series(2, &[("job", "b")], vec![float_at(900, 4.0)]),
             ],
         );
         match evaluate(&planned, &data).unwrap() {
@@ -6487,7 +6513,7 @@ mod tests {
         let expr = crate::parser::parse("up").unwrap();
         let planned = plan(&expr, params(1_000_000, 1_000_000, 0)).unwrap();
         let mut data = SeriesData::new();
-        data.insert(0, vec![series(1, &[("job", "a")], vec![s(0, 5.0)])]);
+        data.insert(0, vec![series(1, &[("job", "a")], vec![float_at(0, 5.0)])]);
         match evaluate(&planned, &data).unwrap() {
             QueryValue::Vector(v) => assert!(v.is_empty()),
             other => panic!("expected Vector, got {other:?}"),
@@ -6501,7 +6527,14 @@ mod tests {
         let mut data = SeriesData::new();
         // t=1, not t=0: the range window at eval time 60_000 is left-open
         // `(0, 60_000]`, so a sample exactly at t=0 would be excluded.
-        data.insert(0, vec![series(1, &[], vec![s(1, 0.0), s(60_000, 60.0)])]);
+        data.insert(
+            0,
+            vec![series(
+                1,
+                &[],
+                vec![float_at(1, 0.0), float_at(60_000, 60.0)],
+            )],
+        );
         match evaluate(&planned, &data).unwrap() {
             QueryValue::Vector(v) => {
                 assert_eq!(v.len(), 1);
@@ -6519,9 +6552,9 @@ mod tests {
         data.insert(
             0,
             vec![
-                series(1, &[("job", "a")], vec![s(0, 1.0)]),
-                series(2, &[("job", "a")], vec![s(0, 2.0)]),
-                series(3, &[("job", "b")], vec![s(0, 5.0)]),
+                series(1, &[("job", "a")], vec![float_at(0, 1.0)]),
+                series(2, &[("job", "a")], vec![float_at(0, 2.0)]),
+                series(3, &[("job", "b")], vec![float_at(0, 5.0)]),
             ],
         );
         match evaluate(&planned, &data).unwrap() {
@@ -6542,8 +6575,8 @@ mod tests {
         data.insert(
             0,
             vec![
-                series(1, &[("job", "a")], vec![s(0, 3.0)]),
-                series(2, &[("job", "b")], vec![s(0, 7.0)]),
+                series(1, &[("job", "a")], vec![float_at(0, 3.0)]),
+                series(2, &[("job", "b")], vec![float_at(0, 7.0)]),
             ],
         );
         for query in ["group(m + m)", "group by (job) (m * 2)"] {
@@ -6581,7 +6614,10 @@ mod tests {
         .unwrap();
         let mut data = SeriesData::new();
         for spec in &planned.selectors {
-            data.insert(spec.id, vec![series(1, &[("job", "a")], vec![s(0, 1.0)])]);
+            data.insert(
+                spec.id,
+                vec![series(1, &[("job", "a")], vec![float_at(0, 1.0)])],
+            );
         }
         let err = evaluate(&planned, &data).unwrap_err();
         match err {
@@ -6620,7 +6656,11 @@ mod tests {
                     vec![series(
                         1,
                         &[("job", "a")],
-                        vec![s(0, 1.0), s(60_000, 1.0), s(120_000, 1.0)],
+                        vec![
+                            float_at(0, 1.0),
+                            float_at(60_000, 1.0),
+                            float_at(120_000, 1.0),
+                        ],
                     )],
                 );
             }
@@ -6645,7 +6685,11 @@ mod tests {
                     vec![series(
                         1,
                         &[("job", "a")],
-                        vec![s(0, 1.0), s(60_000, 1.0), s(120_000, 1.0)],
+                        vec![
+                            float_at(0, 1.0),
+                            float_at(60_000, 1.0),
+                            float_at(120_000, 1.0),
+                        ],
                     )],
                 );
             }
@@ -6674,7 +6718,11 @@ mod tests {
                     vec![series(
                         1,
                         &[],
-                        vec![s(0, 0.5), s(60_000, 1.1), s(120_000, 1.3)],
+                        vec![
+                            float_at(0, 0.5),
+                            float_at(60_000, 1.1),
+                            float_at(120_000, 1.3),
+                        ],
                     )],
                 ),
                 Some("m") => data.insert(
@@ -6682,7 +6730,11 @@ mod tests {
                     vec![series(
                         2,
                         &[("job", "a")],
-                        vec![s(0, 1.0), s(60_000, 1.0), s(120_000, 1.0)],
+                        vec![
+                            float_at(0, 1.0),
+                            float_at(60_000, 1.0),
+                            float_at(120_000, 1.0),
+                        ],
                     )],
                 ),
                 other => panic!("unexpected selector {other:?}"),
@@ -6716,7 +6768,11 @@ mod tests {
                     vec![series(
                         1,
                         &[],
-                        vec![s(0, 1.2), s(60_000, -1.3), s(120_000, 0.5)],
+                        vec![
+                            float_at(0, 1.2),
+                            float_at(60_000, -1.3),
+                            float_at(120_000, 0.5),
+                        ],
                     )],
                 ),
                 Some("m") => data.insert(
@@ -6724,7 +6780,11 @@ mod tests {
                     vec![series(
                         2,
                         &[("job", "a")],
-                        vec![s(0, 1.0), s(60_000, 1.0), s(120_000, 1.0)],
+                        vec![
+                            float_at(0, 1.0),
+                            float_at(60_000, 1.0),
+                            float_at(120_000, 1.0),
+                        ],
                     )],
                 ),
                 other => panic!("unexpected selector {other:?}"),
@@ -6760,7 +6820,7 @@ mod tests {
             vec![series(
                 1,
                 &[("instance", "a"), ("job", "1")],
-                vec![s(0, 0.0)],
+                vec![float_at(0, 0.0)],
             )],
         );
         data.insert(
@@ -6792,7 +6852,7 @@ mod tests {
             vec![series(
                 1,
                 &[("instance", "a"), ("job", "1")],
-                vec![s(0, 7.0)],
+                vec![float_at(0, 7.0)],
             )],
         );
         data.insert(
@@ -6829,7 +6889,7 @@ mod tests {
             vec![series(
                 1,
                 &[("instance", "a"), ("job", "1")],
-                vec![s(0, 3.0)],
+                vec![float_at(0, 3.0)],
             )],
         );
         data.insert(
@@ -6837,7 +6897,7 @@ mod tests {
             vec![series(
                 2,
                 &[("instance", "a"), ("job", "1"), ("data", "x")],
-                vec![s(0, 1.0)],
+                vec![float_at(0, 1.0)],
             )],
         );
         let (value, annotations) = super::evaluate(&planned, &data).unwrap();
@@ -6861,9 +6921,9 @@ mod tests {
         data.insert(
             0,
             vec![
-                series(1, &[("i", "0")], vec![s(0, 6.0)]),
-                series(2, &[("i", "1")], vec![s(0, 6.0)]),
-                series(3, &[("i", "2")], vec![s(0, 7.0)]),
+                series(1, &[("i", "0")], vec![float_at(0, 6.0)]),
+                series(2, &[("i", "1")], vec![float_at(0, 6.0)]),
+                series(3, &[("i", "2")], vec![float_at(0, 7.0)]),
             ],
         );
         let expr = crate::parser::parse(r#"count_values("version", m)"#).unwrap();
@@ -6900,7 +6960,7 @@ mod tests {
         let expr = crate::parser::parse("up * 2").unwrap();
         let planned = plan(&expr, params(0, 0, 0)).unwrap();
         let mut data = SeriesData::new();
-        data.insert(0, vec![series(1, &[], vec![s(0, 3.0)])]);
+        data.insert(0, vec![series(1, &[], vec![float_at(0, 3.0)])]);
         match evaluate(&planned, &data).unwrap() {
             QueryValue::Vector(v) => assert_eq!(v[0].v, 6.0),
             other => panic!("expected Vector, got {other:?}"),
@@ -6912,8 +6972,8 @@ mod tests {
         let expr = crate::parser::parse("foo + on(job) bar").unwrap();
         let planned = plan(&expr, params(0, 0, 0)).unwrap();
         let mut data = SeriesData::new();
-        data.insert(0, vec![series(1, &[("job", "a")], vec![s(0, 2.0)])]);
-        data.insert(1, vec![series(2, &[("job", "a")], vec![s(0, 3.0)])]);
+        data.insert(0, vec![series(1, &[("job", "a")], vec![float_at(0, 2.0)])]);
+        data.insert(1, vec![series(2, &[("job", "a")], vec![float_at(0, 3.0)])]);
         match evaluate(&planned, &data).unwrap() {
             QueryValue::Vector(v) => assert_eq!(v[0].v, 5.0),
             other => panic!("expected Vector, got {other:?}"),
@@ -6955,11 +7015,11 @@ mod tests {
         data.insert(
             0,
             vec![
-                series(1, &[("le", "0.1")], vec![s(0, 1.0)]),
-                series(2, &[("le", "0.2")], vec![s(0, 2.0)]),
-                series(3, &[("le", "0.5")], vec![s(0, 5.0)]),
-                series(4, &[("le", "1")], vec![s(0, 10.0)]),
-                series(5, &[("le", "+Inf")], vec![s(0, 10.0)]),
+                series(1, &[("le", "0.1")], vec![float_at(0, 1.0)]),
+                series(2, &[("le", "0.2")], vec![float_at(0, 2.0)]),
+                series(3, &[("le", "0.5")], vec![float_at(0, 5.0)]),
+                series(4, &[("le", "1")], vec![float_at(0, 10.0)]),
+                series(5, &[("le", "+Inf")], vec![float_at(0, 10.0)]),
             ],
         );
         match evaluate(&planned, &data).unwrap() {
@@ -6984,9 +7044,9 @@ mod tests {
         data.insert(
             0,
             vec![
-                series(1, &[("le", "0.1")], vec![s(0, 5.0)]),
-                series(2, &[("le", "0.5")], vec![s(0, 3.0)]),
-                series(3, &[("le", "+Inf")], vec![s(0, 10.0)]),
+                series(1, &[("le", "0.1")], vec![float_at(0, 5.0)]),
+                series(2, &[("le", "0.5")], vec![float_at(0, 3.0)]),
+                series(3, &[("le", "+Inf")], vec![float_at(0, 10.0)]),
             ],
         );
         let (value, annotations) = super::evaluate(&planned, &data).unwrap();
@@ -7005,9 +7065,9 @@ mod tests {
         data.insert(
             0,
             vec![
-                series(1, &[("le", "0.1")], vec![s(0, 3.0)]),
-                series(2, &[("le", "0.5")], vec![s(0, 5.0)]),
-                series(3, &[("le", "+Inf")], vec![s(0, 10.0)]),
+                series(1, &[("le", "0.1")], vec![float_at(0, 3.0)]),
+                series(2, &[("le", "0.5")], vec![float_at(0, 5.0)]),
+                series(3, &[("le", "+Inf")], vec![float_at(0, 10.0)]),
             ],
         );
         let (_, annotations) = super::evaluate(&planned, &data).unwrap();
@@ -7034,9 +7094,9 @@ mod tests {
         data.insert(
             0,
             vec![
-                series(1, &[("le", "0.1")], vec![s(0, 5.0)]),
-                series(2, &[("le", "0.5")], vec![s(0, 3.0)]),
-                series(3, &[("le", "+Inf")], vec![s(0, 10.0)]),
+                series(1, &[("le", "0.1")], vec![float_at(0, 5.0)]),
+                series(2, &[("le", "0.5")], vec![float_at(0, 3.0)]),
+                series(3, &[("le", "+Inf")], vec![float_at(0, 10.0)]),
             ],
         );
         let (value, annotations) = super::evaluate(&planned, &data).unwrap();
@@ -7118,9 +7178,9 @@ mod tests {
         data.insert(
             0,
             vec![
-                series(1, &[("le", "0.1")], vec![s(0, 5.0)]),
-                series(2, &[("le", "0.5")], vec![s(0, 3.0)]),
-                series(3, &[("le", "+Inf")], vec![s(0, 10.0)]),
+                series(1, &[("le", "0.1")], vec![float_at(0, 5.0)]),
+                series(2, &[("le", "0.5")], vec![float_at(0, 3.0)]),
+                series(3, &[("le", "+Inf")], vec![float_at(0, 10.0)]),
             ],
         );
         let (warnings, infos) = wire_strings(query, &planned, &data);
@@ -7210,7 +7270,7 @@ mod tests {
                 vec![Sample::hist(0, single_histogram().to_float())],
             )],
         );
-        data.insert(1, vec![series(2, &[("job", "a")], vec![s(0, 1.0)])]);
+        data.insert(1, vec![series(2, &[("job", "a")], vec![float_at(0, 1.0)])]);
         let (_, infos) = wire_strings(query, &planned, &data);
         assert_eq!(
             infos,
@@ -7260,7 +7320,7 @@ mod tests {
                 1,
                 &[("job", "a")],
                 vec![
-                    s(10_000, 1.0),
+                    float_at(10_000, 1.0),
                     Sample::hist(30_000, single_histogram().to_float()),
                 ],
             )],
@@ -7293,7 +7353,7 @@ mod tests {
                 "m",
                 1,
                 &[("job", "a")],
-                vec![s(10_000, 1.0), s(30_000, 2.0)],
+                vec![float_at(10_000, 1.0), float_at(30_000, 2.0)],
             )],
         );
         let (warnings, _) = wire_strings(query, &planned, &data);
@@ -7325,7 +7385,7 @@ mod tests {
                 1,
                 &[("job", "a")],
                 vec![
-                    s(10_000, 1.0),
+                    float_at(10_000, 1.0),
                     Sample::hist(30_000, single_histogram().to_float()),
                 ],
             )],
@@ -7354,16 +7414,24 @@ mod tests {
             0,
             vec![
                 // job=a: classic buckets AND a native histogram — conflict.
-                series(1, &[("job", "a"), ("le", "1")], vec![s(900, 5.0)]),
-                series(2, &[("job", "a"), ("le", "+Inf")], vec![s(900, 10.0)]),
+                series(1, &[("job", "a"), ("le", "1")], vec![float_at(900, 5.0)]),
+                series(
+                    2,
+                    &[("job", "a"), ("le", "+Inf")],
+                    vec![float_at(900, 10.0)],
+                ),
                 series(
                     3,
                     &[("job", "a")],
                     vec![Sample::hist(900, single_histogram().to_float())],
                 ),
                 // job=b: clean classic identity — evaluates normally.
-                series(4, &[("job", "b"), ("le", "1")], vec![s(900, 5.0)]),
-                series(5, &[("job", "b"), ("le", "+Inf")], vec![s(900, 10.0)]),
+                series(4, &[("job", "b"), ("le", "1")], vec![float_at(900, 5.0)]),
+                series(
+                    5,
+                    &[("job", "b"), ("le", "+Inf")],
+                    vec![float_at(900, 10.0)],
+                ),
             ],
         );
         let (value, annotations) = super::evaluate(&planned, &data).unwrap();
@@ -7399,11 +7467,11 @@ mod tests {
         data.insert(
             0,
             vec![
-                series(1, &[("le", "0.1")], vec![s(0, 1.0)]),
+                series(1, &[("le", "0.1")], vec![float_at(0, 1.0)]),
                 // Malformed `le` — must be skipped, not a hard error.
-                series(2, &[("le", "notanumber")], vec![s(0, 2.0)]),
-                series(3, &[("le", "1")], vec![s(0, 10.0)]),
-                series(4, &[("le", "+Inf")], vec![s(0, 10.0)]),
+                series(2, &[("le", "notanumber")], vec![float_at(0, 2.0)]),
+                series(3, &[("le", "1")], vec![float_at(0, 10.0)]),
+                series(4, &[("le", "+Inf")], vec![float_at(0, 10.0)]),
             ],
         );
         let (value, annotations) = super::evaluate(&planned, &data).unwrap();
@@ -7431,10 +7499,10 @@ mod tests {
         data.insert(
             0,
             vec![
-                series(1, &[("le", "0.1")], vec![s(0, 1.0)]),
+                series(1, &[("le", "0.1")], vec![float_at(0, 1.0)]),
                 // No `le` label at all.
-                series(2, &[("job", "a")], vec![s(0, 2.0)]),
-                series(3, &[("le", "+Inf")], vec![s(0, 10.0)]),
+                series(2, &[("job", "a")], vec![float_at(0, 2.0)]),
+                series(3, &[("le", "+Inf")], vec![float_at(0, 10.0)]),
             ],
         );
         let (value, annotations) = super::evaluate(&planned, &data).unwrap();
@@ -7636,7 +7704,11 @@ mod tests {
             vec![series(
                 1,
                 &[("job", "a")],
-                vec![s(0, 1.0), s(60_000, 2.0), s(120_000, 3.0)],
+                vec![
+                    float_at(0, 1.0),
+                    float_at(60_000, 2.0),
+                    float_at(120_000, 3.0),
+                ],
             )],
         );
         match evaluate(&planned, &data).unwrap() {
@@ -7673,12 +7745,20 @@ mod tests {
                 series(
                     1,
                     &[("job", "a")],
-                    vec![s(0, 1.0), s(300_000, 1.0), s(600_000, 1.0)],
+                    vec![
+                        float_at(0, 1.0),
+                        float_at(300_000, 1.0),
+                        float_at(600_000, 1.0),
+                    ],
                 ),
                 // Series B: first sample lands mid-window (t=300_000) — at
                 // t=0 its lookback window `(-300_000, 0]` has no sample of
                 // B in it, so it is correctly absent from that step alone.
-                series(2, &[("job", "b")], vec![s(300_000, 1.0), s(600_000, 1.0)]),
+                series(
+                    2,
+                    &[("job", "b")],
+                    vec![float_at(300_000, 1.0), float_at(600_000, 1.0)],
+                ),
             ],
         );
         match evaluate(&planned, &data).unwrap() {
@@ -7702,7 +7782,7 @@ mod tests {
         let mut data = SeriesData::new();
         // Sample lives at t=60_000; querying "up offset 1m" at t=120_000
         // should look up t=60_000 effectively.
-        data.insert(0, vec![series(1, &[], vec![s(60_000, 9.0)])]);
+        data.insert(0, vec![series(1, &[], vec![float_at(60_000, 9.0)])]);
         match evaluate(&planned, &data).unwrap() {
             QueryValue::Vector(vector) => {
                 assert_eq!(vector.len(), 1);
@@ -7735,7 +7815,7 @@ mod tests {
         let expr = crate::parser::parse("up").unwrap();
         let planned = plan(&expr, params(0, 0, 0)).unwrap();
         let mut data = SeriesData::new();
-        data.insert(0, vec![series(1, &[("job", "a")], vec![s(0, 1.0)])]);
+        data.insert(0, vec![series(1, &[("job", "a")], vec![float_at(0, 1.0)])]);
         let vector = instant_vector(evaluate(&planned, &data).unwrap());
         assert_eq!(vector[0].metric_name.as_deref(), Some("up"));
     }
@@ -7749,7 +7829,11 @@ mod tests {
         let mut data = SeriesData::new();
         data.insert(
             0,
-            vec![series(1, &[("job", "a")], vec![s(0, 1.0), s(60_000, 2.0)])],
+            vec![series(
+                1,
+                &[("job", "a")],
+                vec![float_at(0, 1.0), float_at(60_000, 2.0)],
+            )],
         );
         match evaluate(&planned, &data).unwrap() {
             QueryValue::Matrix(m) => {
@@ -7770,8 +7854,8 @@ mod tests {
         data.insert(
             0,
             vec![
-                series(1, &[("job", "a")], vec![s(0, 1.0)]),
-                series(2, &[("job", "b")], vec![s(0, 2.0)]),
+                series(1, &[("job", "a")], vec![float_at(0, 1.0)]),
+                series(2, &[("job", "b")], vec![float_at(0, 2.0)]),
             ],
         );
         let vector = instant_vector(evaluate(&planned, &data).unwrap());
@@ -7786,7 +7870,14 @@ mod tests {
         let expr = crate::parser::parse("rate(http_requests_total[1m])").unwrap();
         let planned = plan(&expr, params(60_000, 60_000, 0)).unwrap();
         let mut data = SeriesData::new();
-        data.insert(0, vec![series(1, &[], vec![s(1, 0.0), s(60_000, 60.0)])]);
+        data.insert(
+            0,
+            vec![series(
+                1,
+                &[],
+                vec![float_at(1, 0.0), float_at(60_000, 60.0)],
+            )],
+        );
         let vector = instant_vector(evaluate(&planned, &data).unwrap());
         assert_eq!(vector.len(), 1);
         assert_eq!(vector[0].metric_name, None);
@@ -7798,7 +7889,14 @@ mod tests {
         let expr = crate::parser::parse("avg_over_time(up[1m])").unwrap();
         let planned = plan(&expr, params(60_000, 60_000, 0)).unwrap();
         let mut data = SeriesData::new();
-        data.insert(0, vec![series(1, &[], vec![s(1, 1.0), s(60_000, 3.0)])]);
+        data.insert(
+            0,
+            vec![series(
+                1,
+                &[],
+                vec![float_at(1, 1.0), float_at(60_000, 3.0)],
+            )],
+        );
         let vector = instant_vector(evaluate(&planned, &data).unwrap());
         assert_eq!(vector.len(), 1);
         assert_eq!(vector[0].metric_name, None);
@@ -7814,8 +7912,8 @@ mod tests {
         data.insert(
             0,
             vec![
-                series(1, &[("le", "0.5")], vec![s(0, 5.0)]),
-                series(2, &[("le", "+Inf")], vec![s(0, 5.0)]),
+                series(1, &[("le", "0.5")], vec![float_at(0, 5.0)]),
+                series(2, &[("le", "+Inf")], vec![float_at(0, 5.0)]),
             ],
         );
         let vector = instant_vector(evaluate(&planned, &data).unwrap());
@@ -7829,7 +7927,7 @@ mod tests {
         let expr = crate::parser::parse("up * 2").unwrap();
         let planned = plan(&expr, params(0, 0, 0)).unwrap();
         let mut data = SeriesData::new();
-        data.insert(0, vec![series(1, &[], vec![s(0, 3.0)])]);
+        data.insert(0, vec![series(1, &[], vec![float_at(0, 3.0)])]);
         let vector = instant_vector(evaluate(&planned, &data).unwrap());
         assert_eq!(vector[0].metric_name, None);
     }
@@ -7841,7 +7939,7 @@ mod tests {
         let expr = crate::parser::parse("up > 0").unwrap();
         let planned = plan(&expr, params(0, 0, 0)).unwrap();
         let mut data = SeriesData::new();
-        data.insert(0, vec![series(1, &[], vec![s(0, 3.0)])]);
+        data.insert(0, vec![series(1, &[], vec![float_at(0, 3.0)])]);
         let vector = instant_vector(evaluate(&planned, &data).unwrap());
         assert_eq!(vector.len(), 1);
         assert_eq!(vector[0].metric_name.as_deref(), Some("up"));
@@ -7854,7 +7952,7 @@ mod tests {
         let expr = crate::parser::parse("up > bool 0").unwrap();
         let planned = plan(&expr, params(0, 0, 0)).unwrap();
         let mut data = SeriesData::new();
-        data.insert(0, vec![series(1, &[], vec![s(0, 3.0)])]);
+        data.insert(0, vec![series(1, &[], vec![float_at(0, 3.0)])]);
         let vector = instant_vector(evaluate(&planned, &data).unwrap());
         assert_eq!(vector[0].metric_name, None);
     }
@@ -7866,8 +7964,8 @@ mod tests {
         let expr = crate::parser::parse("foo + on(job) bar").unwrap();
         let planned = plan(&expr, params(0, 0, 0)).unwrap();
         let mut data = SeriesData::new();
-        data.insert(0, vec![series(1, &[("job", "a")], vec![s(0, 2.0)])]);
-        data.insert(1, vec![series(2, &[("job", "a")], vec![s(0, 3.0)])]);
+        data.insert(0, vec![series(1, &[("job", "a")], vec![float_at(0, 2.0)])]);
+        data.insert(1, vec![series(2, &[("job", "a")], vec![float_at(0, 3.0)])]);
         let vector = instant_vector(evaluate(&planned, &data).unwrap());
         assert_eq!(vector[0].metric_name, None);
     }
@@ -7908,7 +8006,7 @@ mod tests {
         let expr = crate::parser::parse("scalar(up)").unwrap();
         let planned = plan(&expr, params(0, 0, 0)).unwrap();
         let mut data = SeriesData::new();
-        data.insert(0, vec![series(1, &[("job", "a")], vec![s(0, 42.0)])]);
+        data.insert(0, vec![series(1, &[("job", "a")], vec![float_at(0, 42.0)])]);
         match evaluate(&planned, &data).unwrap() {
             QueryValue::Scalar(v) => assert_eq!(v, 42.0),
             other => panic!("expected Scalar, got {other:?}"),
@@ -7924,8 +8022,8 @@ mod tests {
         data.insert(
             0,
             vec![
-                series(1, &[("job", "a")], vec![s(0, 1.0)]),
-                series(2, &[("job", "b")], vec![s(0, 2.0)]),
+                series(1, &[("job", "a")], vec![float_at(0, 1.0)]),
+                series(2, &[("job", "b")], vec![float_at(0, 2.0)]),
             ],
         );
         match evaluate(&planned, &data).unwrap() {
@@ -7961,7 +8059,11 @@ mod tests {
         let mut data = SeriesData::new();
         data.insert(
             0,
-            vec![series(1, &[("job", "a")], vec![s(0, 5.0), s(60_000, 7.0)])],
+            vec![series(
+                1,
+                &[("job", "a")],
+                vec![float_at(0, 5.0), float_at(60_000, 7.0)],
+            )],
         );
         let vector = instant_vector(evaluate(&planned, &data).unwrap());
         assert_eq!(vector.len(), 1);
@@ -7987,7 +8089,11 @@ mod tests {
             let mut data = SeriesData::new();
             data.insert(
                 0,
-                vec![series(1, &[("job", "a")], vec![s(0, 5.0), s(60_000, 7.0)])],
+                vec![series(
+                    1,
+                    &[("job", "a")],
+                    vec![float_at(0, 5.0), float_at(60_000, 7.0)],
+                )],
             );
             let vector = instant_vector(evaluate(&planned, &data).unwrap());
             assert_eq!(vector.len(), 1, "{query}");
@@ -8006,7 +8112,7 @@ mod tests {
         let expr = crate::parser::parse("timestamp(up offset 1m)").unwrap();
         let planned = plan(&expr, params(120_000, 120_000, 0)).unwrap();
         let mut data = SeriesData::new();
-        data.insert(0, vec![series(1, &[], vec![s(45_000, 9.0)])]);
+        data.insert(0, vec![series(1, &[], vec![float_at(45_000, 9.0)])]);
         let vector = instant_vector(evaluate(&planned, &data).unwrap());
         assert_eq!(vector.len(), 1);
         assert_eq!(vector[0].v, 45.0);
@@ -8020,8 +8126,8 @@ mod tests {
         data.insert(
             0,
             vec![
-                series(1, &[("t", "epoch")], vec![s(0, 0.0)]),
-                series(2, &[("t", "nov85")], vec![s(0, 500_000_000.0)]),
+                series(1, &[("t", "epoch")], vec![float_at(0, 0.0)]),
+                series(2, &[("t", "nov85")], vec![float_at(0, 500_000_000.0)]),
             ],
         );
         let mut vector = instant_vector(evaluate(&planned, &data).unwrap());
@@ -8043,11 +8149,11 @@ mod tests {
         data.insert(
             0,
             vec![
-                series(1, &[("t", "nan")], vec![s(0, f64::NAN)]),
-                series(2, &[("t", "inf")], vec![s(0, f64::INFINITY)]),
-                series(3, &[("t", "ninf")], vec![s(0, f64::NEG_INFINITY)]),
-                series(4, &[("t", "big")], vec![s(0, 1e19)]),
-                series(5, &[("t", "fin")], vec![s(0, 500_000_000.0)]),
+                series(1, &[("t", "nan")], vec![float_at(0, f64::NAN)]),
+                series(2, &[("t", "inf")], vec![float_at(0, f64::INFINITY)]),
+                series(3, &[("t", "ninf")], vec![float_at(0, f64::NEG_INFINITY)]),
+                series(4, &[("t", "big")], vec![float_at(0, 1e19)]),
+                series(5, &[("t", "fin")], vec![float_at(0, 500_000_000.0)]),
             ],
         );
         let mut vector = instant_vector(evaluate(&planned, &data).unwrap());
@@ -8100,7 +8206,14 @@ mod tests {
             let expr = crate::parser::parse(query).unwrap();
             let planned = plan(&expr, params(60_000, 60_000, 0)).unwrap();
             let mut data = SeriesData::new();
-            data.insert(0, vec![series(1, &[], vec![s(1, 1.0), s(60_000, 3.0)])]);
+            data.insert(
+                0,
+                vec![series(
+                    1,
+                    &[],
+                    vec![float_at(1, 1.0), float_at(60_000, 3.0)],
+                )],
+            );
             let vector = instant_vector(evaluate(&planned, &data).unwrap());
             assert_eq!(vector.len(), 1, "{query}");
             assert_eq!(vector[0].metric_name, None, "{query}");
@@ -8123,7 +8236,14 @@ mod tests {
             let expr = crate::parser::parse(query).unwrap();
             let planned = plan(&expr, experimental(params(60_000, 60_000, 0))).unwrap();
             let mut data = SeriesData::new();
-            data.insert(0, vec![series(1, &[], vec![s(1, 1.0), s(60_000, 3.0)])]);
+            data.insert(
+                0,
+                vec![series(
+                    1,
+                    &[],
+                    vec![float_at(1, 1.0), float_at(60_000, 3.0)],
+                )],
+            );
             let vector = instant_vector(evaluate(&planned, &data).unwrap());
             assert_eq!(vector.len(), 1, "{query}");
             assert_eq!(vector[0].metric_name.as_deref(), Some("up"), "{query}");
@@ -8139,7 +8259,14 @@ mod tests {
         let expr = crate::parser::parse("predict_linear(up[1m], 10)").unwrap();
         let planned = plan(&expr, params(2_000, 2_000, 0)).unwrap();
         let mut data = SeriesData::new();
-        data.insert(0, vec![series(1, &[], vec![s(1_000, 1.0), s(2_000, 3.0)])]);
+        data.insert(
+            0,
+            vec![series(
+                1,
+                &[],
+                vec![float_at(1_000, 1.0), float_at(2_000, 3.0)],
+            )],
+        );
         let vector = instant_vector(evaluate(&planned, &data).unwrap());
         assert_eq!(vector.len(), 1);
         assert_eq!(vector[0].v, 23.0);
@@ -8154,7 +8281,14 @@ mod tests {
         let expr = crate::parser::parse("double_exponential_smoothing(up[1m], 2, 0.5)").unwrap();
         let planned = plan(&expr, experimental(params(60_000, 60_000, 0))).unwrap();
         let mut data = SeriesData::new();
-        data.insert(0, vec![series(1, &[], vec![s(1, 1.0), s(60_000, 3.0)])]);
+        data.insert(
+            0,
+            vec![series(
+                1,
+                &[],
+                vec![float_at(1, 1.0), float_at(60_000, 3.0)],
+            )],
+        );
         let err = evaluate(&planned, &data).unwrap_err();
         assert!(
             matches!(err, PromqlError::InvalidParameter { .. }),
@@ -8187,7 +8321,7 @@ mod tests {
             // A matched series whose window is empty at the step (its
             // only sample lies far outside the 1m range window).
             let mut data = SeriesData::new();
-            data.insert(0, vec![series(1, &[], vec![s(10_000_000, 1.0)])]);
+            data.insert(0, vec![series(1, &[], vec![float_at(10_000_000, 1.0)])]);
             let vector = instant_vector(evaluate(&planned, &data).unwrap());
             assert!(
                 vector.is_empty(),
@@ -8205,7 +8339,10 @@ mod tests {
         // Present at 60s.
         let planned = plan(&expr, params(60_000, 60_000, 0)).unwrap();
         let mut data = SeriesData::new();
-        data.insert(0, vec![series(1, &[("job", "api")], vec![s(30_000, 1.0)])]);
+        data.insert(
+            0,
+            vec![series(1, &[("job", "api")], vec![float_at(30_000, 1.0)])],
+        );
         let vector = instant_vector(evaluate(&planned, &data).unwrap());
         assert!(
             vector.is_empty(),
@@ -8286,7 +8423,7 @@ mod tests {
         // 1m window is non-empty at 60s only.
         let planned = plan(&expr, params(60_000, 180_000, 60_000)).unwrap();
         let mut data = SeriesData::new();
-        data.insert(0, vec![series(1, &[], vec![s(50_000, 1.0)])]);
+        data.insert(0, vec![series(1, &[], vec![float_at(50_000, 1.0)])]);
         match evaluate(&planned, &data).unwrap() {
             QueryValue::Matrix(m) => {
                 assert_eq!(m.len(), 1);
@@ -8304,8 +8441,8 @@ mod tests {
         let expr = crate::parser::parse("foo > bar").unwrap();
         let planned = plan(&expr, params(0, 0, 0)).unwrap();
         let mut data = SeriesData::new();
-        data.insert(0, vec![series(1, &[("job", "a")], vec![s(0, 5.0)])]);
-        data.insert(1, vec![series(2, &[("job", "a")], vec![s(0, 3.0)])]);
+        data.insert(0, vec![series(1, &[("job", "a")], vec![float_at(0, 5.0)])]);
+        data.insert(1, vec![series(2, &[("job", "a")], vec![float_at(0, 3.0)])]);
         let vector = instant_vector(evaluate(&planned, &data).unwrap());
         assert_eq!(vector.len(), 1);
         assert_eq!(vector[0].metric_name.as_deref(), Some("foo"));
@@ -8320,7 +8457,7 @@ mod tests {
         let expr = crate::parser::parse("abs(up)").unwrap();
         let planned = plan(&expr, params(0, 0, 0)).unwrap();
         let mut data = SeriesData::new();
-        data.insert(0, vec![series(1, &[("job", "a")], vec![s(0, -3.0)])]);
+        data.insert(0, vec![series(1, &[("job", "a")], vec![float_at(0, -3.0)])]);
         let vector = instant_vector(evaluate(&planned, &data).unwrap());
         assert_eq!(vector.len(), 1);
         assert_eq!(vector[0].metric_name, None);
@@ -8335,8 +8472,8 @@ mod tests {
         data.insert(
             0,
             vec![
-                series(1, &[("l", "a")], vec![s(0, -50.0)]),
-                series(2, &[("l", "b")], vec![s(0, 100.0)]),
+                series(1, &[("l", "a")], vec![float_at(0, -50.0)]),
+                series(2, &[("l", "b")], vec![float_at(0, 100.0)]),
             ],
         );
         let mut vector = instant_vector(evaluate(&planned, &data).unwrap());
@@ -8352,7 +8489,7 @@ mod tests {
         let expr = crate::parser::parse("clamp(up, 5, -5)").unwrap();
         let planned = plan(&expr, params(0, 0, 0)).unwrap();
         let mut data = SeriesData::new();
-        data.insert(0, vec![series(1, &[("l", "a")], vec![s(0, 1.0)])]);
+        data.insert(0, vec![series(1, &[("l", "a")], vec![float_at(0, 1.0)])]);
         let vector = instant_vector(evaluate(&planned, &data).unwrap());
         assert!(
             vector.is_empty(),
@@ -8369,7 +8506,7 @@ mod tests {
             let expr = crate::parser::parse(query).unwrap();
             let planned = plan(&expr, params(0, 0, 0)).unwrap();
             let mut data = SeriesData::new();
-            data.insert(0, vec![series(1, &[("l", "a")], vec![s(0, 1.0)])]);
+            data.insert(0, vec![series(1, &[("l", "a")], vec![float_at(0, 1.0)])]);
             let vector = instant_vector(evaluate(&planned, &data).unwrap());
             assert_eq!(vector.len(), 1, "{query}: NaN bound must keep the sample");
             assert!(
@@ -8385,7 +8522,7 @@ mod tests {
         let expr = crate::parser::parse("round(up)").unwrap();
         let planned = plan(&expr, params(0, 0, 0)).unwrap();
         let mut data = SeriesData::new();
-        data.insert(0, vec![series(1, &[("l", "a")], vec![s(0, 2.5)])]);
+        data.insert(0, vec![series(1, &[("l", "a")], vec![float_at(0, 2.5)])]);
         let vector = instant_vector(evaluate(&planned, &data).unwrap());
         assert_eq!(vector[0].v, 3.0);
     }
@@ -8433,7 +8570,11 @@ mod tests {
         let mut data = SeriesData::new();
         data.insert(
             0,
-            vec![series(1, &[("l", "a")], vec![s(0, -1.0), s(60_000, -2.0)])],
+            vec![series(
+                1,
+                &[("l", "a")],
+                vec![float_at(0, -1.0), float_at(60_000, -2.0)],
+            )],
         );
         match evaluate(&planned, &data).unwrap() {
             QueryValue::Matrix(m) => {
@@ -8452,8 +8593,8 @@ mod tests {
         let expr = crate::parser::parse("foo > bool bar").unwrap();
         let planned = plan(&expr, params(0, 0, 0)).unwrap();
         let mut data = SeriesData::new();
-        data.insert(0, vec![series(1, &[("job", "a")], vec![s(0, 5.0)])]);
-        data.insert(1, vec![series(2, &[("job", "a")], vec![s(0, 3.0)])]);
+        data.insert(0, vec![series(1, &[("job", "a")], vec![float_at(0, 5.0)])]);
+        data.insert(1, vec![series(2, &[("job", "a")], vec![float_at(0, 3.0)])]);
         let vector = instant_vector(evaluate(&planned, &data).unwrap());
         assert_eq!(vector[0].metric_name, None);
     }
@@ -8468,8 +8609,8 @@ mod tests {
         data.insert(
             0,
             vec![
-                series(1, &[("job", "a")], vec![s(0, 5.0)]),
-                series(2, &[("job", "b")], vec![s(0, 1.0)]),
+                series(1, &[("job", "a")], vec![float_at(0, 5.0)]),
+                series(2, &[("job", "b")], vec![float_at(0, 1.0)]),
             ],
         );
         let vector = instant_vector(evaluate(&planned, &data).unwrap());
@@ -8490,7 +8631,7 @@ mod tests {
             vec![series(
                 1,
                 &[("job", "a"), ("instance", "1")],
-                vec![s(0, 5.0)],
+                vec![float_at(0, 5.0)],
             )],
         );
         data.insert(
@@ -8498,7 +8639,7 @@ mod tests {
             vec![series(
                 2,
                 &[("job", "a"), ("instance", "2")],
-                vec![s(0, 5.0)],
+                vec![float_at(0, 5.0)],
             )],
         );
         let vector = instant_vector(evaluate(&planned, &data).unwrap());
@@ -8520,7 +8661,7 @@ mod tests {
             vec![series(
                 1,
                 &[("job", "a"), ("instance", "1")],
-                vec![s(0, 5.0)],
+                vec![float_at(0, 5.0)],
             )],
         );
         data.insert(
@@ -8528,7 +8669,7 @@ mod tests {
             vec![series(
                 2,
                 &[("job", "a"), ("instance", "2")],
-                vec![s(0, 5.0)],
+                vec![float_at(0, 5.0)],
             )],
         );
         let vector = instant_vector(evaluate(&planned, &data).unwrap());
@@ -8553,9 +8694,9 @@ mod tests {
             data.insert(
                 0,
                 vec![
-                    series(1, &[("i", "a")], vec![s(0, f64::NAN)]),
-                    series(2, &[("i", "b")], vec![s(0, 3.0)]),
-                    series(3, &[("i", "c")], vec![s(0, 1.0)]),
+                    series(1, &[("i", "a")], vec![float_at(0, f64::NAN)]),
+                    series(2, &[("i", "b")], vec![float_at(0, 3.0)]),
+                    series(3, &[("i", "c")], vec![float_at(0, 1.0)]),
                 ],
             );
             let vector = instant_vector(evaluate(&planned, &data).unwrap());
@@ -8579,7 +8720,10 @@ mod tests {
                 .unwrap();
         let planned = plan(&expr, params(0, 0, 0)).unwrap();
         let mut data = SeriesData::new();
-        data.insert(0, vec![series(1, &[("src", "source-10")], vec![s(0, 1.0)])]);
+        data.insert(
+            0,
+            vec![series(1, &[("src", "source-10")], vec![float_at(0, 1.0)])],
+        );
         let vector = instant_vector(evaluate(&planned, &data).unwrap());
         assert_eq!(vector.len(), 1);
         assert_eq!(vector[0].labels.get("dst"), Some("value-10"));
@@ -8620,7 +8764,7 @@ mod tests {
     #[test]
     fn absent_is_empty_when_present_and_empty_labeled_for_computed_arguments() {
         let mut data = SeriesData::new();
-        data.insert(0, vec![series(1, &[("job", "a")], vec![s(0, 1.0)])]);
+        data.insert(0, vec![series(1, &[("job", "a")], vec![float_at(0, 1.0)])]);
         for query in ["absent(up)", "absent(sum(up))"] {
             let expr = crate::parser::parse(query).unwrap();
             let planned = plan(&expr, params(0, 0, 0)).unwrap();
@@ -8665,12 +8809,20 @@ mod tests {
                 series(
                     1,
                     &[("kind", "foo"), ("shared", "x")],
-                    vec![s(0, 1.0), s(300_000, 2.0), s(600_000, 3.0)],
+                    vec![
+                        float_at(0, 1.0),
+                        float_at(300_000, 2.0),
+                        float_at(600_000, 3.0),
+                    ],
                 ),
                 series(
                     2,
                     &[("kind", "bar"), ("shared", "x")],
-                    vec![s(0, 4.0), s(300_000, 5.0), s(600_000, 6.0)],
+                    vec![
+                        float_at(0, 4.0),
+                        float_at(300_000, 5.0),
+                        float_at(600_000, 6.0),
+                    ],
                 ),
             ],
         );
@@ -8703,11 +8855,15 @@ mod tests {
         data.insert(
             0,
             vec![
-                series(1, &[("kind", "foo"), ("shared", "x")], vec![s(0, 1.0)]),
+                series(
+                    1,
+                    &[("kind", "foo"), ("shared", "x")],
+                    vec![float_at(0, 1.0)],
+                ),
                 series(
                     2,
                     &[("kind", "bar"), ("shared", "x")],
-                    vec![s(600_000, 6.0)],
+                    vec![float_at(600_000, 6.0)],
                 ),
             ],
         );
@@ -8735,8 +8891,16 @@ mod tests {
         data.insert(
             0,
             vec![
-                series(1, &[("kind", "foo"), ("shared", "x")], vec![s(0, 1.0)]),
-                series(2, &[("kind", "bar"), ("shared", "x")], vec![s(0, 4.0)]),
+                series(
+                    1,
+                    &[("kind", "foo"), ("shared", "x")],
+                    vec![float_at(0, 1.0)],
+                ),
+                series(
+                    2,
+                    &[("kind", "bar"), ("shared", "x")],
+                    vec![float_at(0, 4.0)],
+                ),
             ],
         );
         // The pre-fix accumulator, verbatim in shape: keyed by `Labels`
@@ -8797,11 +8961,15 @@ mod tests {
         data.insert(
             0,
             vec![
-                series(1, &[("kind", "one"), ("shared", "x")], vec![s(0, 7.0)]),
+                series(
+                    1,
+                    &[("kind", "one"), ("shared", "x")],
+                    vec![float_at(0, 7.0)],
+                ),
                 series(
                     2,
                     &[("kind", "two"), ("shared", "x")],
-                    vec![s(600_000, 9.0)],
+                    vec![float_at(600_000, 9.0)],
                 ),
             ],
         );
@@ -8821,8 +8989,16 @@ mod tests {
         data.insert(
             0,
             vec![
-                series(1, &[("kind", "one"), ("shared", "x")], vec![s(0, 1.0)]),
-                series(2, &[("kind", "two"), ("shared", "x")], vec![s(0, 2.0)]),
+                series(
+                    1,
+                    &[("kind", "one"), ("shared", "x")],
+                    vec![float_at(0, 1.0)],
+                ),
+                series(
+                    2,
+                    &[("kind", "two"), ("shared", "x")],
+                    vec![float_at(0, 2.0)],
+                ),
             ],
         );
         let err = evaluate(&planned, &data).unwrap_err();
@@ -8861,7 +9037,11 @@ mod tests {
             vec![series(
                 1,
                 &[("job", "a")],
-                vec![s(60_000, 5.0), s(100_000, 7.0), s(120_000, 9.0)],
+                vec![
+                    float_at(60_000, 5.0),
+                    float_at(100_000, 7.0),
+                    float_at(120_000, 9.0),
+                ],
             )],
         );
         match evaluate(&planned, &data).unwrap() {
@@ -8881,7 +9061,11 @@ mod tests {
         let mut data = SeriesData::new();
         data.insert(
             0,
-            vec![series(1, &[], vec![s(50_000, 3.0), s(100_000, 9.0)])],
+            vec![series(
+                1,
+                &[],
+                vec![float_at(50_000, 3.0), float_at(100_000, 9.0)],
+            )],
         );
         match evaluate(&planned, &data).unwrap() {
             QueryValue::Vector(v) => {
@@ -8903,7 +9087,7 @@ mod tests {
         // their inner-grid points.
         let planned = plan(&expr, params(0, 60_000, 10_000)).unwrap();
         let mut data = SeriesData::new();
-        let samples: Vec<Sample> = (0..=12).map(|k| s(k * 10_000, 1.0)).collect();
+        let samples: Vec<Sample> = (0..=12).map(|k| float_at(k * 10_000, 1.0)).collect();
         data.insert(0, vec![series(1, &[("job", "a")], samples)]);
         let (value, counts, _annotations) = evaluate_counted(&planned, &data).unwrap();
         // Union grid: multiples of 10s in (0−60s, 60s] = (−60s, 60s] →
@@ -8946,7 +9130,7 @@ mod tests {
             .unwrap();
         let planned = plan(&expr, params(0, 0, 0)).unwrap();
         let mut data = SeriesData::new();
-        let samples: Vec<Sample> = (0..=10).map(|k| s(k * 10_000, 1.0)).collect();
+        let samples: Vec<Sample> = (0..=10).map(|k| float_at(k * 10_000, 1.0)).collect();
         data.insert(0, vec![series(1, &[], samples)]);
         let (value, counts, _annotations) = evaluate_counted(&planned, &data).unwrap();
         // Outer grid: (70s, 100s] step 10s = {80, 90, 100}s → 3 evals of
@@ -8988,7 +9172,7 @@ mod tests {
         let expr = crate::parser::parse("sum_over_time(up[30s:10s])").unwrap();
         let planned = plan(&expr, params(0, 3_600_000, 600_000)).unwrap();
         let mut data = SeriesData::new();
-        let samples: Vec<Sample> = (0..=360).map(|k| s(k * 10_000, 1.0)).collect();
+        let samples: Vec<Sample> = (0..=360).map(|k| float_at(k * 10_000, 1.0)).collect();
         data.insert(0, vec![series(1, &[("job", "a")], samples)]);
         let (value, counts, annotations) = evaluate_counted(&planned, &data).unwrap();
         assert_eq!(
@@ -9029,7 +9213,7 @@ mod tests {
         let expr = crate::parser::parse("sum_over_time(up[30s:10s])").unwrap();
         let planned = plan(&expr, params(0, 3_600_000, 600_000)).unwrap();
         let mut data = SeriesData::new();
-        let samples: Vec<Sample> = (0..=360).map(|k| s(k * 10_000, 1.0)).collect();
+        let samples: Vec<Sample> = (0..=360).map(|k| float_at(k * 10_000, 1.0)).collect();
         data.insert(0, vec![series(1, &[("job", "a")], samples)]);
 
         let PlanExpr::OverTime {
@@ -9081,7 +9265,7 @@ mod tests {
         let mut data = SeriesData::new();
         // Dense 10s-spaced coverage from −10s through 1210s — every live
         // point either subquery ever visits falls inside this range.
-        let samples: Vec<Sample> = (-1..=121).map(|k| s(k * 10_000, 1.0)).collect();
+        let samples: Vec<Sample> = (-1..=121).map(|k| float_at(k * 10_000, 1.0)).collect();
         data.insert(0, vec![series(1, &[("job", "a")], samples)]);
         let (value, counts, _annotations) = evaluate_counted(&planned, &data).unwrap();
         // Outer subquery (range=20s, step=10s): consumer = the query's 3
@@ -9111,7 +9295,7 @@ mod tests {
         let expr = crate::parser::parse("sum_over_time(metric[100s:1s] @ 100)").unwrap();
         let planned = plan(&expr, params(0, 0, 0)).unwrap();
         let mut data = SeriesData::new();
-        let samples: Vec<Sample> = (0..=100).map(|k| s(k * 1_000, 1.0)).collect();
+        let samples: Vec<Sample> = (0..=100).map(|k| float_at(k * 1_000, 1.0)).collect();
         data.insert(0, vec![series(1, &[], samples)]);
         let (_value, counts, _annotations) = evaluate_counted(&planned, &data).unwrap();
         assert_eq!(
@@ -9139,7 +9323,7 @@ mod tests {
         let expr = crate::parser::parse("sum_over_time((up + 1)[30s:10s])").unwrap();
         let planned = plan(&expr, params(0, 3_600_000, 600_000)).unwrap();
         let mut data = SeriesData::new();
-        let mut samples: Vec<Sample> = (0..=360).map(|k| s(k * 10_000, 1.0)).collect();
+        let mut samples: Vec<Sample> = (0..=360).map(|k| float_at(k * 10_000, 1.0)).collect();
         // A lone native-histogram sample at t=100s — a GAP point: 100s
         // lies outside every consumer window `(t−30s, t]` for t ∈ {0,
         // 600, …, 3600}s (the nearest window edges are 0s and 570s).
@@ -9292,11 +9476,11 @@ mod tests {
                     1,
                     &[("job", "a")],
                     vec![
-                        s(1_000, 5.0),
+                        float_at(1_000, 5.0),
                         Sample::hist(2_000, single_histogram().to_float()),
                         Sample::hist(3_000, nhcb),
                         Sample::hist(4_000, nan_sum),
-                        s(5_000, 7.0),
+                        float_at(5_000, 7.0),
                     ],
                 ),
                 // A "malformed" classic-bucket-shaped series: an `le`
@@ -9307,7 +9491,11 @@ mod tests {
                 series(
                     2,
                     &[("job", "a"), ("le", "not-a-number")],
-                    vec![s(1_000, 1.0), s(3_000, 2.0), s(5_000, 3.0)],
+                    vec![
+                        float_at(1_000, 1.0),
+                        float_at(3_000, 2.0),
+                        float_at(5_000, 3.0),
+                    ],
                 ),
             ],
         );
@@ -9377,7 +9565,7 @@ mod tests {
             panic!("expected an OverTime node over a subquery source");
         };
         let mut data = SeriesData::new();
-        data.insert(0, vec![series(1, &[("job", "a")], vec![s(0, 1.0)])]);
+        data.insert(0, vec![series(1, &[("job", "a")], vec![float_at(0, 1.0)])]);
         let mut caches = EvalCaches::default();
         let mut inner_evals = 0u64;
         let mut classifier = crate::plan::StepInvariance::new(&planned.selectors);
@@ -9431,7 +9619,7 @@ mod tests {
             panic!("expected an OverTime node over a subquery source");
         };
         let mut data = SeriesData::new();
-        let samples: Vec<Sample> = (3..=9).map(|k| s(k * 1_000, 1.0)).collect();
+        let samples: Vec<Sample> = (3..=9).map(|k| float_at(k * 1_000, 1.0)).collect();
         data.insert(0, vec![series(1, &[("job", "a")], samples)]);
 
         let envelope = Horizon {
@@ -9562,7 +9750,7 @@ mod tests {
             vec![series(
                 1,
                 &[("chip", "core-x"), ("job", "a")],
-                (0..=240).map(|i| s(i * 15_000, i as f64)).collect(),
+                (0..=240).map(|i| float_at(i * 15_000, i as f64)).collect(),
             )],
         );
         let (value, _counts, _annotations) = evaluate_counted(&planned, &data).unwrap();
@@ -9595,7 +9783,10 @@ mod tests {
         // Range 1s..4s step 1s — 4 steps, odd start ⇒ frozen k = 1.
         let planned = plan(&expr, params(1_000, 4_000, 1_000)).unwrap();
         let mut data = SeriesData::new();
-        data.insert(0, vec![series(1, &[("job", "a")], vec![s(10_000, 1.0)])]);
+        data.insert(
+            0,
+            vec![series(1, &[("job", "a")], vec![float_at(10_000, 1.0)])],
+        );
         let (value, counts, _annotations) = evaluate_counted(&planned, &data).unwrap();
         assert_eq!(
             counts.step_invariant_evals, 1,
@@ -9626,7 +9817,10 @@ mod tests {
         let expr = crate::parser::parse("abs(m{job=\"a\"} @ 30)").unwrap();
         let planned = plan(&expr, params(0, 60_000, 10_000)).unwrap();
         let mut data = SeriesData::new();
-        data.insert(0, vec![series(1, &[("job", "a")], vec![s(30_000, -3.0)])]);
+        data.insert(
+            0,
+            vec![series(1, &[("job", "a")], vec![float_at(30_000, -3.0)])],
+        );
         let (value, counts, _annotations) = evaluate_counted(&planned, &data).unwrap();
         assert_eq!(counts.step_invariant_evals, 1);
         let QueryValue::Matrix(matrix) = value else {
@@ -9645,7 +9839,12 @@ mod tests {
     /// `m @ 30 = 3` (frozen at the pin) and the plain `m{job="a"}` reads
     /// 0 at 7–9s and 1 at 10–13s (last-sample lookback).
     fn m_ten_second_grid() -> Vec<Sample> {
-        vec![s(0, 0.0), s(10_000, 1.0), s(20_000, 2.0), s(30_000, 3.0)]
+        vec![
+            float_at(0, 0.0),
+            float_at(10_000, 1.0),
+            float_at(20_000, 2.0),
+            float_at(30_000, 3.0),
+        ]
     }
 
     /// Issue #95 (Tier-1 gate — the subquery-inner freeze count): the
@@ -9799,12 +9998,20 @@ mod tests {
                 series(
                     1,
                     &[("job", "a")],
-                    vec![s(0, 1.0), s(10_000, 1.0), s(20_000, 2.0)],
+                    vec![
+                        float_at(0, 1.0),
+                        float_at(10_000, 1.0),
+                        float_at(20_000, 2.0),
+                    ],
                 ),
                 series(
                     2,
                     &[("job", "a")],
-                    vec![s(0, 1.0), s(10_000, 3.0), s(20_000, 2.0)],
+                    vec![
+                        float_at(0, 1.0),
+                        float_at(10_000, 3.0),
+                        float_at(20_000, 2.0),
+                    ],
                 ),
             ],
         );
@@ -9927,7 +10134,10 @@ mod tests {
         let planned = plan(&expr, params(0, 20_000, 10_000)).unwrap();
         for want in [3.0, 7.0] {
             let mut data = SeriesData::new();
-            data.insert(0, vec![series(1, &[("job", "a")], vec![s(30_000, -want)])]);
+            data.insert(
+                0,
+                vec![series(1, &[("job", "a")], vec![float_at(30_000, -want)])],
+            );
             let QueryValue::Matrix(matrix) = evaluate(&planned, &data).unwrap() else {
                 panic!("expected Matrix");
             };
@@ -9982,7 +10192,7 @@ mod tests {
         let expr = crate::parser::parse("topk(time() % 2, m{job=\"a\"})").unwrap();
         let planned = plan(&expr, params(1_000, 4_000, 1_000)).unwrap();
         let mut data = SeriesData::new();
-        data.insert(0, vec![series(1, &[("job", "a")], vec![s(0, 5.0)])]);
+        data.insert(0, vec![series(1, &[("job", "a")], vec![float_at(0, 5.0)])]);
         let (value, counts, _annotations) = evaluate_counted(&planned, &data).unwrap();
         assert_eq!(counts.step_invariant_evals, 0);
         let QueryValue::Matrix(matrix) = value else {
@@ -10009,7 +10219,14 @@ mod tests {
             let expr = crate::parser::parse(query).unwrap();
             let planned = plan(&expr, params(1_111_111_000_000, 1_111_111_000_000, 0)).unwrap();
             let mut data = SeriesData::new();
-            data.insert(0, vec![series(1, &[], vec![s(0, 1.0), s(10_000, 2.0)])]);
+            data.insert(
+                0,
+                vec![series(
+                    1,
+                    &[],
+                    vec![float_at(0, 1.0), float_at(10_000, 2.0)],
+                )],
+            );
             match evaluate(&planned, &data).unwrap() {
                 QueryValue::Vector(v) => assert!(v.is_empty(), "{query}: {v:?}"),
                 other => panic!("{query}: expected Vector, got {other:?}"),
@@ -10025,7 +10242,7 @@ mod tests {
         let expr = crate::parser::parse("last_over_time(up[60s:10s])").unwrap();
         let planned = plan(&expr, params(60_000, 60_000, 0)).unwrap();
         let mut data = SeriesData::new();
-        data.insert(0, vec![series(1, &[("job", "a")], vec![s(0, 4.0)])]);
+        data.insert(0, vec![series(1, &[("job", "a")], vec![float_at(0, 4.0)])]);
         match evaluate(&planned, &data).unwrap() {
             QueryValue::Vector(v) => {
                 assert_eq!(v.len(), 1);
@@ -10042,7 +10259,7 @@ mod tests {
     #[test]
     fn unary_minus_negates_a_vector_and_drops_the_metric_name() {
         let mut data = SeriesData::new();
-        data.insert(0, vec![series(1, &[("job", "a")], vec![s(0, 10.0)])]);
+        data.insert(0, vec![series(1, &[("job", "a")], vec![float_at(0, 10.0)])]);
         for (query, want) in [("-up", -10.0), ("---up", -10.0), ("--up", 10.0)] {
             let expr = crate::parser::parse(query).unwrap();
             let planned = plan(&expr, params(0, 0, 0)).unwrap();
@@ -10077,8 +10294,8 @@ mod tests {
         data.insert(
             0,
             vec![
-                named_series("foo", 1, &[("job", "a")], vec![s(0, 1.0)]),
-                named_series("bar", 2, &[("job", "a")], vec![s(0, 2.0)]),
+                named_series("foo", 1, &[("job", "a")], vec![float_at(0, 1.0)]),
+                named_series("bar", 2, &[("job", "a")], vec![float_at(0, 2.0)]),
             ],
         );
         match evaluate(&planned, &data).unwrap() {
@@ -10131,7 +10348,7 @@ mod tests {
                 "m",
                 1,
                 &[("__type__", "counter"), ("__unit__", "request"), ("l", "x")],
-                vec![s(0, 5.0)],
+                vec![float_at(0, 5.0)],
             )]
         };
         let mut data = SeriesData::new();
@@ -10185,13 +10402,13 @@ mod tests {
                     "m",
                     1,
                     &[("__type__", "counter"), ("l", "x")],
-                    vec![s(0, 1.0)],
+                    vec![float_at(0, 1.0)],
                 ),
                 named_series(
                     "m",
                     2,
                     &[("__type__", "gauge"), ("l", "x")],
-                    vec![s(0, 2.0)],
+                    vec![float_at(0, 2.0)],
                 ),
             ],
         );
@@ -10224,13 +10441,13 @@ mod tests {
                     "metric_total",
                     1,
                     &[("env", "1")],
-                    vec![s(1, 0.0), s(300_000, 30.0)],
+                    vec![float_at(1, 0.0), float_at(300_000, 30.0)],
                 ),
                 named_series(
                     "another_metric_total",
                     2,
                     &[("env", "1")],
-                    vec![s(1, 0.0), s(300_000, 60.0)],
+                    vec![float_at(1, 0.0), float_at(300_000, 60.0)],
                 ),
             ],
         );
@@ -10259,13 +10476,13 @@ mod tests {
                     "m",
                     1,
                     &[("__type__", "counter"), ("l", "x")],
-                    vec![s(0, 1.0)],
+                    vec![float_at(0, 1.0)],
                 ),
                 named_series(
                     "m",
                     2,
                     &[("__type__", "gauge"), ("l", "x")],
-                    vec![s(300_000, 2.0)],
+                    vec![float_at(300_000, 2.0)],
                 ),
             ],
         );
@@ -10295,13 +10512,13 @@ mod tests {
                     "m",
                     1,
                     &[("__type__", "counter"), ("l", "x")],
-                    vec![s(0, 1.0)],
+                    vec![float_at(0, 1.0)],
                 ),
                 named_series(
                     "m",
                     2,
                     &[("__type__", "gauge"), ("l", "x")],
-                    vec![s(0, 2.0)],
+                    vec![float_at(0, 2.0)],
                 ),
             ],
         );
@@ -10324,7 +10541,7 @@ mod tests {
         let expr = crate::parser::parse("abs(up)").unwrap();
         let planned = plan(&expr, params(0, 0, 0)).unwrap();
         let mut data = SeriesData::new();
-        data.insert(0, vec![series(1, &[("job", "a")], vec![s(0, -3.0)])]);
+        data.insert(0, vec![series(1, &[("job", "a")], vec![float_at(0, -3.0)])]);
 
         // Mid-tree (one raw step, before finalize): retained + marked.
         let step = eval_step(
@@ -10356,7 +10573,14 @@ mod tests {
     #[test]
     fn label_replace_reads_a_to_be_dropped_name_and_can_preserve_it() {
         let mut data = SeriesData::new();
-        data.insert(0, vec![series(1, &[], vec![s(1, 0.0), s(60_000, 60.0)])]);
+        data.insert(
+            0,
+            vec![series(
+                1,
+                &[],
+                vec![float_at(1, 0.0), float_at(60_000, 60.0)],
+            )],
+        );
 
         let expr = crate::parser::parse(
             r#"label_replace(rate(up[1m]), "my_name", "rate_$1", "__name__", "(.+)")"#,
@@ -10394,7 +10618,7 @@ mod tests {
                 "m",
                 1,
                 &[("__type__", "counter"), ("job", "a")],
-                vec![s(0, 1.0)],
+                vec![float_at(0, 1.0)],
             )],
         );
 
@@ -10442,7 +10666,7 @@ mod tests {
         // First step passes the filter (drop_name=false latched) ⇒ the
         // name survives even though the second step came from the
         // name-dropping arithmetic arm.
-        let data = make_data(vec![s(0, 1.0), s(300_000, -1.0)]);
+        let data = make_data(vec![float_at(0, 1.0), float_at(300_000, -1.0)]);
         match evaluate(&planned, &data).unwrap() {
             QueryValue::Matrix(m) => {
                 assert_eq!(m.len(), 1, "{m:?}");
@@ -10454,7 +10678,7 @@ mod tests {
 
         // First step comes from the arithmetic arm (drop_name=true
         // latched) ⇒ the name is nulled for the whole series.
-        let data = make_data(vec![s(0, -1.0), s(300_000, 1.0)]);
+        let data = make_data(vec![float_at(0, -1.0), float_at(300_000, 1.0)]);
         match evaluate(&planned, &data).unwrap() {
             QueryValue::Matrix(m) => {
                 assert_eq!(m.len(), 1, "{m:?}");
@@ -10489,7 +10713,7 @@ mod tests {
         // branch (drop_name=false latched) ⇒ last_over_time's input
         // verdict is false ⇒ the name survives, even though the LAST
         // grid step came from the name-dropping arithmetic branch.
-        let data = make_data(vec![s(120_000, 1.0), s(240_000, -1.0)]);
+        let data = make_data(vec![float_at(120_000, 1.0), float_at(240_000, -1.0)]);
         let vector = instant_vector(evaluate(&planned, &data).unwrap());
         assert_eq!(vector.len(), 1);
         assert_eq!(vector[0].metric_name.as_deref(), Some("m"));
@@ -10501,7 +10725,7 @@ mod tests {
         // First grid step takes the arithmetic branch (drop_name=true
         // latched) ⇒ the name drops, even though the LAST grid step was
         // the name-keeping filter branch.
-        let data = make_data(vec![s(120_000, -1.0), s(240_000, 1.0)]);
+        let data = make_data(vec![float_at(120_000, -1.0), float_at(240_000, 1.0)]);
         let vector = instant_vector(evaluate(&planned, &data).unwrap());
         assert_eq!(vector.len(), 1);
         assert_eq!(vector[0].metric_name, None);
@@ -10520,7 +10744,14 @@ mod tests {
         let expr = crate::parser::parse("rate(up[1m]) > 0").unwrap();
         let planned = plan(&expr, params(60_000, 60_000, 0)).unwrap();
         let mut data = SeriesData::new();
-        data.insert(0, vec![series(1, &[], vec![s(1, 0.0), s(60_000, 60.0)])]);
+        data.insert(
+            0,
+            vec![series(
+                1,
+                &[],
+                vec![float_at(1, 0.0), float_at(60_000, 60.0)],
+            )],
+        );
         let vector = instant_vector(evaluate(&planned, &data).unwrap());
         assert_eq!(vector.len(), 1, "the comparison passes (rate > 0)");
         assert_eq!(
@@ -10574,7 +10805,11 @@ mod tests {
         let mut range_data = SeriesData::new();
         range_data.insert(
             0,
-            vec![series(1, &[("job", "a")], vec![s(0, 1.0), s(60_000, 2.0)])],
+            vec![series(
+                1,
+                &[("job", "a")],
+                vec![float_at(0, 1.0), float_at(60_000, 2.0)],
+            )],
         );
         assert!(
             matches!(
@@ -10610,7 +10845,7 @@ mod tests {
         let expr = crate::parser::parse("sum_over_time(up[60s:10s])").unwrap();
         let sq_plan = plan(&expr, params(0, 0, 0)).unwrap();
         let mut sq_data = SeriesData::new();
-        let samples: Vec<Sample> = (0..=12).map(|k| s(k * 10_000, 1.0)).collect();
+        let samples: Vec<Sample> = (0..=12).map(|k| float_at(k * 10_000, 1.0)).collect();
         sq_data.insert(0, vec![series(1, &[("job", "a")], samples)]);
 
         let mut caches = EvalCaches {
@@ -10958,7 +11193,7 @@ mod tests {
     #[test]
     fn a_rounded_increase_is_scaled_to_the_range_asked() {
         let close = |a: f64, b: f64| (a - b).abs() <= 1e-12 * b.abs().max(1.0);
-        let floats: Vec<Sample> = (0..=40).map(|i| s(i * 15_000, i as f64)).collect();
+        let floats: Vec<Sample> = (0..=40).map(|i| float_at(i * 15_000, i as f64)).collect();
         let (five, _) = at_600("rate(x[5m])", None, &floats);
         let (rate, _) = at_600("rate(x[2m15s])", Some(300_000), &floats);
         assert_eq!(
@@ -11042,8 +11277,12 @@ mod tests {
             "max_over_time(x[2m])",
             Some(720_000),
             Some(120_000),
-            &[s(600_000, 1.0), s(1_400_000, 2.0), s(2_100_000, 3.0)],
-            &[s(2_250_000, 9.0), s(2_390_000, 10.0)],
+            &[
+                float_at(600_000, 1.0),
+                float_at(1_400_000, 2.0),
+                float_at(2_100_000, 3.0),
+            ],
+            &[float_at(2_250_000, 9.0), float_at(2_390_000, 10.0)],
         );
         let QueryValue::Matrix(matrix) = value else {
             panic!("a range query answers a matrix: {value:?}");
@@ -11080,8 +11319,12 @@ mod tests {
             "(m > 0) or (m + 1)",
             None,
             None,
-            &[s(600_000, 1.0), s(1_400_000, 1.0), s(2_100_000, 1.0)],
-            &[s(2_250_000, -5.0), s(2_390_000, -5.0)],
+            &[
+                float_at(600_000, 1.0),
+                float_at(1_400_000, 1.0),
+                float_at(2_100_000, 1.0),
+            ],
+            &[float_at(2_250_000, -5.0), float_at(2_390_000, -5.0)],
         );
         let QueryValue::Matrix(matrix) = value else {
             panic!("a range query answers a matrix: {value:?}");
@@ -11131,7 +11374,7 @@ mod tests {
     fn a_widened_sum_over_time_is_scaled_to_the_range_asked() {
         let close = |a: f64, b: f64| (a - b).abs() <= 1e-12 * b.abs().max(1.0);
         let scale = 120_000.0 / 720_000.0;
-        let floats: Vec<Sample> = (0..=48).map(|i| s(i * 15_000, i as f64)).collect();
+        let floats: Vec<Sample> = (0..=48).map(|i| float_at(i * 15_000, i as f64)).collect();
         let (twelve, _) = at_720("sum_over_time(x[12m])", None, &floats);
         let (sum, _) = at_720("sum_over_time(x[2m])", Some(720_000), &floats);
         assert!(
@@ -11189,20 +11432,25 @@ mod tests {
             r#"{__name__=~"a|b"}"#,
             params(0, 300_000, 60_000),
             vec![
-                named_series("a", 1, &[("job", "x")], vec![s(0, 1.0), s(120_000, 2.0)]),
+                named_series(
+                    "a",
+                    1,
+                    &[("job", "x")],
+                    vec![float_at(0, 1.0), float_at(120_000, 2.0)],
+                ),
                 named_series(
                     "b",
                     2,
                     &[("job", "x")],
-                    vec![s(60_000, 5.0), s(180_000, stale)],
+                    vec![float_at(60_000, 5.0), float_at(180_000, stale)],
                 ),
                 named_series(
                     "a",
                     3,
                     &[("job", "y")],
-                    vec![Sample::hist(0, h1()), s(240_000, 7.0)],
+                    vec![Sample::hist(0, h1()), float_at(240_000, 7.0)],
                 ),
-                named_series("a", 4, &[("job", "z")], vec![s(-400_000, 1.0)]),
+                named_series("a", 4, &[("job", "z")], vec![float_at(-400_000, 1.0)]),
             ],
         )
     }
@@ -11213,8 +11461,12 @@ mod tests {
             "x",
             None,
             None,
-            &[s(600_000, 1.0), s(1_400_000, 2.0), s(2_100_000, 3.0)],
-            &[s(2_250_000, 9.0)],
+            &[
+                float_at(600_000, 1.0),
+                float_at(1_400_000, 2.0),
+                float_at(2_100_000, 3.0),
+            ],
+            &[float_at(2_250_000, 9.0)],
         )
     }
 
@@ -11227,7 +11479,7 @@ mod tests {
             &[
                 Sample::hist(600_000, h1()),
                 Sample::hist(1_400_000, h2()),
-                s(2_100_000, 3.0),
+                float_at(2_100_000, 3.0),
             ],
             &[Sample::hist(2_250_000, h1())],
         )
@@ -11241,14 +11493,18 @@ mod tests {
             vec![series(
                 1,
                 &[("job", "a")],
-                vec![s(0, -0.0), s(60_000, f64::NAN), s(120_000, 0.0)],
+                vec![
+                    float_at(0, -0.0),
+                    float_at(60_000, f64::NAN),
+                    float_at(120_000, 0.0),
+                ],
             )],
         )
     }
 
     /// A one-sample series at 0 s, the input of T1 (a), (c), (d), (e).
     fn one_sample() -> Vec<FetchedSeries> {
-        vec![series(1, &[("job", "a")], vec![s(0, 1.0)])]
+        vec![series(1, &[("job", "a")], vec![float_at(0, 1.0)])]
     }
 
     /// A matrix projected to bits: per series `(labels, metric_name,
@@ -11598,7 +11854,7 @@ mod tests {
                         ("cluster", "primary"),
                     ],
                     (0..30)
-                        .map(|k| s(-280_000 + k * 20_000, k as f64))
+                        .map(|k| float_at(-280_000 + k * 20_000, k as f64))
                         .collect(),
                 )
             })
@@ -11637,7 +11893,7 @@ mod tests {
                 fp,
                 &[("job", job)],
                 (0..20)
-                    .map(|j| s(100_000 + 5_000 * j, (fp * 10 + j as u64) as f64))
+                    .map(|j| float_at(100_000 + 5_000 * j, (fp * 10 + j as u64) as f64))
                     .collect(),
             )
         };
@@ -12293,7 +12549,11 @@ mod tests {
                 .enumerate()
                 .map(|(i, &v)| {
                     let job = format!("j{i}");
-                    series(i as u64 + 1, &[("job", job.as_str())], vec![s(60_000, v)])
+                    series(
+                        i as u64 + 1,
+                        &[("job", job.as_str())],
+                        vec![float_at(60_000, v)],
+                    )
                 })
                 .collect();
             let (planned, data) = planned_over(query, params(60_000, 60_000, 1_000), series);
@@ -12309,11 +12569,15 @@ mod tests {
     /// step counts there alone.
     #[test]
     fn a_prepared_slot_starts_at_its_first_member() {
-        let every = |v: f64| (20..=25).map(|k| s(k * 1_000, v)).collect::<Vec<_>>();
+        let every = |v: f64| {
+            (20..=25)
+                .map(|k| float_at(k * 1_000, v))
+                .collect::<Vec<_>>()
+        };
         let series = vec![
             series(1, &[("job", "a")], every(9.0)),
             series(2, &[("job", "b")], every(4.0)),
-            series(3, &[("job", "c")], vec![s(25_000, 7.0)]),
+            series(3, &[("job", "c")], vec![float_at(25_000, 7.0)]),
         ];
         for (query, want) in [
             (
@@ -12346,7 +12610,7 @@ mod tests {
                     .map(|k| {
                         let value =
                             (k * (1 + i as i64 % 3)) as f64 + ((i as i64 * k) % 5) as f64 * 0.25;
-                        s(-150_000 + 15_000 * k, value)
+                        float_at(-150_000 + 15_000 * k, value)
                     })
                     .collect();
                 match i {
@@ -12519,7 +12783,11 @@ mod tests {
         series(
             1,
             &[],
-            vec![s(10_000, 10.0), s(20_000, 20.0), s(25_000, 35.0)],
+            vec![
+                float_at(10_000, 10.0),
+                float_at(20_000, 20.0),
+                float_at(25_000, 35.0),
+            ],
         )
     }
 
@@ -12617,7 +12885,7 @@ mod tests {
             let mut ov = q2_series();
             ov.raw_overlay = Some(crate::value::RawOverlay {
                 pieces: vec![(0, 30_000)],
-                samples: vec![s(10_000, 10.0), s(20_000, 50.0)],
+                samples: vec![float_at(10_000, 10.0), float_at(20_000, 50.0)],
             });
             let (answer, counts, _) = q2_case(query, vec![ov], no_edit, no_data_edit);
             assert_eq!(sf_values(&answer), vec![4.0; 6], "{query}: overlay");
@@ -12679,7 +12947,7 @@ mod tests {
         }
         // A lone sample: plain `rate` answers nothing; `anchored` and
         // `smoothed` six zeros.
-        let lone = || vec![series(1, &[], vec![s(20_000, 20.0)])];
+        let lone = || vec![series(1, &[], vec![float_at(20_000, 20.0)])];
         let (answer, counts, _) = q2_case("rate(m[20s])", lone(), no_edit, no_data_edit);
         assert_eq!(sf_values(&answer), Vec::<f64>::new(), "plain rate");
         assert_eq!(counts.series_first_roots, 1, "plain rate is taken");
@@ -12694,7 +12962,11 @@ mod tests {
         let mixed = series(
             1,
             &[],
-            vec![s(10_000, 10.0), Sample::hist(20_000, h1()), s(25_000, 35.0)],
+            vec![
+                float_at(10_000, 10.0),
+                Sample::hist(20_000, h1()),
+                float_at(25_000, 35.0),
+            ],
         );
         let (answer, counts, _) = q2_case(query, vec![mixed], no_edit, no_data_edit);
         let Ok((QueryValue::Matrix(matrix), _, annotations)) = &answer else {
@@ -12712,8 +12984,16 @@ mod tests {
         // Operators with a parameter.
         let two = || {
             vec![
-                series(1, &[("job", "a")], vec![s(20_000, 9.0), s(25_000, 9.0)]),
-                series(2, &[("job", "b")], vec![s(20_000, 4.0), s(25_000, 4.0)]),
+                series(
+                    1,
+                    &[("job", "a")],
+                    vec![float_at(20_000, 9.0), float_at(25_000, 9.0)],
+                ),
+                series(
+                    2,
+                    &[("job", "b")],
+                    vec![float_at(20_000, 4.0), float_at(25_000, 4.0)],
+                ),
             ]
         };
         for (query, want) in [
@@ -12787,7 +13067,7 @@ mod tests {
                         base + i,
                         &[("instance", instance.as_str())],
                         (0..30)
-                            .map(|k| s(-150_000 + 15_000 * k, k as f64))
+                            .map(|k| float_at(-150_000 + 15_000 * k, k as f64))
                             .collect(),
                     )
                 })
@@ -12971,7 +13251,7 @@ mod tests {
             1,
             &[],
             (-5_760..40_320)
-                .map(|k| s(k * 15_000, ((k * 71) % 97) as f64))
+                .map(|k| float_at(k * 15_000, ((k * 71) % 97) as f64))
                 .collect(),
         );
         for query in ["avg_over_time(m[1d])", "sum(avg_over_time(m[1d]))"] {
@@ -13094,7 +13374,7 @@ mod tests {
     fn counter_drops_are_found_once_per_series() {
         let query = "sum(increase(m[5m]))";
         let samples = (0..100i64)
-            .map(|k| s(k * 15_000, (k % 7) as f64 + (k / 7) as f64 * 0.5))
+            .map(|k| float_at(k * 15_000, (k % 7) as f64 + (k / 7) as f64 * 0.5))
             .collect();
         let (planned, data) = planned_over(
             query,
@@ -13131,7 +13411,9 @@ mod tests {
         ];
         let stale = f64::from_bits(STALE_NAN_BITS);
         let make = |f: &dyn Fn(usize) -> f64| -> Vec<Sample> {
-            (0..120usize).map(|k| s(k as i64 * 15_000, f(k))).collect()
+            (0..120usize)
+                .map(|k| float_at(k as i64 * 15_000, f(k)))
+                .collect()
         };
         vec![
             series(1, &[("job", "a"), ("i", "1")], make(&|k| PATTERN[k % 15])),
@@ -13204,7 +13486,7 @@ mod tests {
         let samples = [1.0, 2.0, 3.0, 1.0, 2.0, 3.0]
             .iter()
             .enumerate()
-            .map(|(k, &v)| s((k as i64 + 1) * 15_000, v))
+            .map(|(k, &v)| float_at((k as i64 + 1) * 15_000, v))
             .collect();
         let (planned, data) = planned_over(
             query,
@@ -13232,10 +13514,10 @@ mod tests {
         let query = "increase(m[1m])";
         let big = 2f64.powi(54);
         let samples = vec![
-            s(15_000, big),
-            s(30_000, 0.0),
-            s(45_000, 1.0),
-            s(60_000, 0.0),
+            float_at(15_000, big),
+            float_at(30_000, 0.0),
+            float_at(45_000, 1.0),
+            float_at(60_000, 0.0),
         ];
         let (planned, data) = planned_over(
             query,
@@ -13272,7 +13554,7 @@ mod tests {
     #[test]
     fn label_replace_never_rewrites_the_fetched_labels() {
         let query = r#"label_replace(m, "src", "x$1", "src", "(.*)")"#;
-        let samples = (0..4i64).map(|k| s(k * 15_000, k as f64)).collect();
+        let samples = (0..4i64).map(|k| float_at(k * 15_000, k as f64)).collect();
         let (planned, data) = planned_over(
             query,
             params(0, 45_000, 15_000),
@@ -13296,7 +13578,11 @@ mod tests {
     #[test]
     fn duplicate_errors_keep_their_text() {
         let plan_params = params(0, 30_000, 15_000);
-        let every = |v: f64| (0..3i64).map(|k| s(k * 15_000, v)).collect::<Vec<_>>();
+        let every = |v: f64| {
+            (0..3i64)
+                .map(|k| float_at(k * 15_000, v))
+                .collect::<Vec<_>>()
+        };
         let cases: [(&str, ByName<'_>, &str); 3] = [
             (
                 r#"label_replace(m, "a", "z", "a", ".*")"#,
@@ -13365,12 +13651,12 @@ mod tests {
     #[test]
     fn two_warnings_keep_their_order_and_text() {
         let query = "sum(h) or rate(g_total[1m])";
-        let floats = (0..7i64).map(|k| s(k * 15_000, k as f64)).collect();
+        let floats = (0..7i64).map(|k| float_at(k * 15_000, k as f64)).collect();
         let hists = (0..7i64).map(|k| Sample::hist(k * 15_000, h1())).collect();
         let mixed = (0..7i64)
             .map(|step| {
                 if step % 2 == 0 {
-                    s(step * 15_000, step as f64)
+                    float_at(step * 15_000, step as f64)
                 } else {
                     Sample::hist(step * 15_000, h1())
                 }
@@ -13442,7 +13728,7 @@ mod tests {
             .map(|j| {
                 let instance = format!("i{j}");
                 let samples = (0..80i64)
-                    .map(|k| s(-300_000 + 15_000 * k, (j as i64 + 1 + k) as f64))
+                    .map(|k| float_at(-300_000 + 15_000 * k, (j as i64 + 1 + k) as f64))
                     .collect();
                 series(
                     j + 1,
@@ -13591,21 +13877,29 @@ mod tests {
             (
                 "sum(m)",
                 params(0, 60_000, 15_000),
-                vec![s(0, 1.0), s(30_000, 2.0), s(45_000, stale)],
+                vec![
+                    float_at(0, 1.0),
+                    float_at(30_000, 2.0),
+                    float_at(45_000, stale),
+                ],
                 vec![(0, 1.0), (15_000, 1.0), (30_000, 2.0)],
                 5,
             ),
             (
                 "sum(m)",
                 params(0, 300_000, 150_000),
-                vec![s(0, 5.0)],
+                vec![float_at(0, 5.0)],
                 vec![(0, 5.0), (150_000, 5.0)],
                 3,
             ),
             (
                 "sum(m offset 1m)",
                 params(60_000, 120_000, 60_000),
-                vec![s(0, 1.0), s(60_000, 2.0), s(120_000, 3.0)],
+                vec![
+                    float_at(0, 1.0),
+                    float_at(60_000, 2.0),
+                    float_at(120_000, 3.0),
+                ],
                 vec![(60_000, 1.0), (120_000, 2.0)],
                 2,
             ),
@@ -13683,7 +13977,7 @@ mod tests {
     #[test]
     fn p2_t6_a_late_group_takes_its_place() {
         let mx = f64::MAX;
-        let every = |from: i64, v: f64| (from..6).map(|k| s(k * 15_000, v)).collect();
+        let every = |from: i64, v: f64| (from..6).map(|k| float_at(k * 15_000, v)).collect();
         let fixtures = [
             (
                 vec![
@@ -13728,8 +14022,8 @@ mod tests {
         let by: ByName<'_> = vec![(
             "",
             vec![
-                named_series("a", 1, &[("job", "x")], vec![s(0, 1.5)]),
-                named_series("b", 2, &[("job", "x")], vec![s(0, 2.25)]),
+                named_series("a", 1, &[("job", "x")], vec![float_at(0, 1.5)]),
+                named_series("b", 2, &[("job", "x")], vec![float_at(0, 2.25)]),
             ],
         )];
         let query = r#"sum by (job) ({__name__=~"a|b"} * 1)"#;
@@ -13757,7 +14051,7 @@ mod tests {
         let ser = vec![series(
             1,
             &[("job", "a")],
-            (0..3).map(|k| s(k * 15_000, 2.0)).collect(),
+            (0..3).map(|k| float_at(k * 15_000, 2.0)).collect(),
         )];
         let query =
             r#"sum by (__name__) (label_replace(m, "__name__", "x", "", "") or on (__name__) m)"#;
@@ -13853,7 +14147,7 @@ mod tests {
                 let pod = format!("pod-{j:03}-{}", "x".repeat(40));
                 let from = 15_000 * j as i64;
                 let samples = (0..60i64)
-                    .map(|k| s(from + 15_000 * k, (j as i64 + k) as f64))
+                    .map(|k| float_at(from + 15_000 * k, (j as i64 + k) as f64))
                     .collect();
                 series(
                     j + 1,
@@ -13906,7 +14200,7 @@ mod tests {
                 .map(|j| {
                     let instance = format!("host-{j}");
                     let samples = (0..80i64)
-                        .map(|k| s(-300_000 + 15_000 * k, k as f64))
+                        .map(|k| float_at(-300_000 + 15_000 * k, k as f64))
                         .collect();
                     series(
                         j + 1,
@@ -13982,7 +14276,7 @@ mod tests {
                     .filter(|&(_, t)| {
                         survivors.contains(&j) || t <= 150_000 || (j == back && t >= 600_000)
                     })
-                    .map(|(k, t)| s(t, (100 * (j as i64 + 1) + k) as f64))
+                    .map(|(k, t)| float_at(t, (100 * (j as i64 + 1) + k) as f64))
                     .collect();
                 series(j + 1, &[("pod", pod.as_str())], samples)
             })
@@ -14064,7 +14358,7 @@ mod tests {
                 let samples = (0..80i64)
                     .map(|k| (k, -300_000 + 15_000 * k))
                     .filter(|&(_, t)| from <= t && t <= to)
-                    .map(|(k, t)| s(t, scale * (j as f64 + 1.0) + k as f64))
+                    .map(|(k, t)| float_at(t, scale * (j as f64 + 1.0) + k as f64))
                     .collect();
                 named_series(name, fp + j, &labels, samples)
             })
@@ -14700,7 +14994,7 @@ mod tests {
                         ("pod", pod.as_str()),
                         ("container", "c"),
                     ],
-                    vec![s(t_ms, 1.0), s(t_ms + 15_000, stale)],
+                    vec![float_at(t_ms, 1.0), float_at(t_ms + 15_000, stale)],
                 )
             })
             .collect();
@@ -14737,7 +15031,7 @@ mod tests {
                             labels.push(pair);
                         }
                         let samples = (0..80i64)
-                            .map(|k| s(-300_000 + 15_000 * k, value))
+                            .map(|k| float_at(-300_000 + 15_000 * k, value))
                             .collect();
                         named_series(name, fp + j, &labels, samples)
                     })
@@ -15102,7 +15396,7 @@ mod tests {
             .map(|(i, &value)| {
                 let inst = format!("i{i}");
                 let samples = (0..30i64)
-                    .map(|k| s(-150_000 + 15_000 * k, value))
+                    .map(|k| float_at(-150_000 + 15_000 * k, value))
                     .collect();
                 series(
                     i as u64 + 1,
@@ -15132,7 +15426,9 @@ mod tests {
         with_full.push(series(
             1_000,
             &[("namespace", "ns"), ("pod", "always")],
-            (-4..=240i64).map(|k| s(15_000 * k, k as f64)).collect(),
+            (-4..=240i64)
+                .map(|k| float_at(15_000 * k, k as f64))
+                .collect(),
         ));
         for (fixture, groups) in [(p2_rolling(), 240usize), (with_full, 241)] {
             for (query, slot) in [

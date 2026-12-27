@@ -159,8 +159,10 @@ pub enum PqlShape {
     /// [`seed_relation`] only for a selector whose grouped push was
     /// taken.
     GroupedRuns {
-        /// The pushed `Aggregate` node's `self_pos`.
-        node: usize,
+        /// The pushed `Aggregate` node's `self_pos`, until its link is
+        /// lowered; then `None`. Every link up to it is in its statement: a
+        /// number inside the aggregate too (issue #989 step P5c).
+        node: Option<usize>,
     },
 }
 
@@ -372,32 +374,36 @@ impl Lower<Pql> for SelectLower {
 }
 
 impl Lower<Pql> for NodeLower {
-    /// One link lowers: the `Aggregate` node the grouped statement was
-    /// sent for, when the relation's shape is [`PqlShape::GroupedRuns`]
-    /// naming it (issue #549; issue #989 step P4a). Every other link — an
-    /// outer aggregate over the pushed one included — is `NotYetLowered`.
+    /// The links up to the `Aggregate` node the grouped statement was sent
+    /// for lower, when the relation's shape is [`PqlShape::GroupedRuns`]
+    /// still naming it (issue #549; issue #989 steps P4a, P5c). Every other
+    /// link — an outer aggregate over the pushed one included — is
+    /// `NotYetLowered`.
     /// Which operators push is `GroupedOp::of`'s decision, not this one's.
     ///
     /// None of the rest is `Never`: every candidate — `stddev`/`stdvar`,
     /// the binary-operator tree — is unwritten rather than unwritable,
     /// and a `Never` here would put a word on a public surface that no
     /// code can produce.
-    fn capability(&self, link: &PqlLink, rel: &Relation<Pql>) -> Capability {
-        if let PqlShape::GroupedRuns { node } = rel.shape
-            && let PqlLink::Node(NodeKind::Aggregate(_, _, pos)) = link
-            && *pos == node
-        {
+    fn capability(&self, _link: &PqlLink, rel: &Relation<Pql>) -> Capability {
+        if let PqlShape::GroupedRuns { node: Some(_) } = rel.shape {
             return Capability::Yes;
         }
         Capability::No(BlockReason::NotYetLowered)
     }
 
+    /// Past the node the statement was sent for, no further link is in it.
     fn apply(
         &self,
-        _s: &PqlLink,
-        rel: Relation<Pql>,
+        link: &PqlLink,
+        mut rel: Relation<Pql>,
         _cx: &LowerCx<'_, Pql>,
     ) -> Result<Relation<Pql>, ReadError> {
+        if let PqlLink::Node(NodeKind::Aggregate(_, _, pos)) = link
+            && rel.shape == (PqlShape::GroupedRuns { node: Some(*pos) })
+        {
+            rel.shape = PqlShape::GroupedRuns { node: None };
+        }
         Ok(rel)
     }
 
@@ -1478,9 +1484,29 @@ mod tests {
                 pair("Aggregate(max)", "lowered")
             ]
         );
+        // T-P5c-10: a number inside the pushed aggregate is in its statement;
+        // one outside is not.
+        assert_eq!(
+            links("sum(m / 1024 > 5) * 8"),
+            vec![
+                pair("Select(0)", "lowered"),
+                pair("Binary(div)", "lowered"),
+                pair("Binary(gt)", "lowered"),
+                pair("Aggregate(sum)", "lowered"),
+                pair("Binary(mul)", "residual"),
+            ]
+        );
+        assert_eq!(
+            links("sum(m % 2)"),
+            vec![
+                pair("Select(0)", "lowered"),
+                pair("Binary(mod)", "residual"),
+                pair("Aggregate(sum)", "residual"),
+            ]
+        );
         let src = include_str!("compile.rs");
         let at = src
-            .find("    fn capability(&self, link: &PqlLink")
+            .find("    /// The links up to the `Aggregate` node")
             .expect("capability");
         let end = src[at..]
             .find("Capability::No(BlockReason::NotYetLowered)")
@@ -1508,7 +1534,7 @@ mod tests {
             reads.push(SelectorRead {
                 selector: i,
                 shape: if let Some(node) = node {
-                    PqlShape::GroupedRuns { node }
+                    PqlShape::GroupedRuns { node: Some(node) }
                 } else {
                     PqlShape::Samples
                 },

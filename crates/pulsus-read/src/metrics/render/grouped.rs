@@ -85,6 +85,8 @@
 //! produce **byte-identical text** outside the `gids` array within one
 //! [`RunForm`].
 
+use std::borrow::Cow;
+
 use pulsus_model::{FpLiteral, Tenant};
 
 use pulsus_promql::Grouping;
@@ -92,7 +94,7 @@ use pulsus_promql::Grouping;
 use crate::logql::escape::ch_string;
 
 use super::super::grouped::{
-    FLOAT_FLAG, Grid, GroupedOp, HIST_FLAG, JoinOp, PushedRangeFn, RangeAggOp, RunForm,
+    FLOAT_FLAG, Grid, GroupedOp, HIST_FLAG, JoinOp, PushedRangeFn, RangeAggOp, RunForm, ScalarSteps,
 };
 use super::names::{self, Col, IdsFrom, Set, SideForm, member, scope, series_ids_decl};
 use super::routed::hist_n;
@@ -145,6 +147,7 @@ pub fn grouped_fetch(
     lower_excl_ms: i64,
     upper_incl_ms: i64,
     op: GroupedOp,
+    steps: &ScalarSteps,
     shape: RunShape,
 ) -> String {
     let fp_array = sample::render_fingerprint_array(fps);
@@ -166,6 +169,7 @@ pub fn grouped_fetch(
         lower_excl_ms,
         upper_incl_ms,
         op,
+        steps,
         None,
         shape,
     );
@@ -265,7 +269,7 @@ struct RunPolicy {
 impl RunPolicy {
     fn of(op: GroupedOp) -> Self {
         let bitwise = match op {
-            GroupedOp::Min | GroupedOp::Max | GroupedOp::Sum | GroupedOp::Avg => true,
+            GroupedOp::Min | GroupedOp::Max | GroupedOp::Fold(_) => true,
             GroupedOp::Count | GroupedOp::Group => false,
         };
         RunPolicy {
@@ -357,6 +361,7 @@ fn run_body(
     lower_excl_ms: i64,
     upper_incl_ms: i64,
     op: GroupedOp,
+    steps: &ScalarSteps,
     guard: Option<&dyn std::fmt::Display>,
     shape: RunShape,
 ) -> (String, &'static str) {
@@ -412,14 +417,15 @@ fn run_body(
     // P4r: a range statement of one member a group answers each group from
     // its readings.
     if shape == RunShape::PerSeries {
-        return (per_series_body(&samples, op, upper_incl_ms), flags);
+        return (per_series_body(&samples, op, steps, upper_incl_ms), flags);
     }
     let coverage = if instant {
+        let last = stepped(steps, "last.1");
         format!(
             "\x20     FROM (\n\
              \x20       SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, \
              {rank_made}fingerprint,\n\
-             \x20         last.1 AS v, last.2 AS is_hist, toUInt32(0) AS gi\n\
+             \x20         {value} AS v, last.2 AS is_hist, toUInt32(0) AS gi\n\
              \x20       FROM (\n\
              \x20         SELECT fingerprint,\n\
              \x20           argMax((v, is_hist, stale), bitShiftLeft(toUInt128(ts), 65) + \
@@ -430,11 +436,14 @@ fn run_body(
              \x20         )\n\
              \x20         GROUP BY fingerprint\n\
              \x20       )\n\
-             \x20       WHERE NOT last.3\n\
-             \x20     )"
+             \x20       WHERE NOT {stale}\n\
+             \x20     )",
+            value = last.value,
+            stale = stale_or_dropped("last.3", "last.2", last.kept.as_deref()),
         )
     } else {
         let sep = "\n\x20             ";
+        let reading = Reading::of(steps, "is_hist");
         let range = format!(
             "range(\n\
              \x20           {},\n\
@@ -445,12 +454,12 @@ fn run_body(
         );
         format!(
             "\x20     FROM (\n\
-             \x20       SELECT gid, {rank_passed}fingerprint, v, is_hist,\n\
+             \x20       SELECT gid, {rank_passed}fingerprint, {value}, is_hist,\n\
              \x20         arrayJoin({range}) AS gi\n\
              \x20       FROM (\n\
              \x20         SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, \
              {rank_made}fingerprint,\n\
-             \x20           ts, v, is_hist, stale,\n\
+             \x20           ts, v, is_hist, {stale},\n\
              \x20           {cover_end}\n\
              \x20         FROM (\n\
              \x20           {samples}\n\
@@ -458,6 +467,8 @@ fn run_body(
              \x20       )\n\
              \x20       WHERE NOT stale\n\
              \x20     )",
+            value = reading.value,
+            stale = reading.stale,
             cover_end = cover_end(upper_incl_ms),
         )
     };
@@ -482,7 +493,13 @@ fn run_body(
 /// the two chart-point indexes of today's coverage arithmetic, equal
 /// neighbours merged per group by today's `is_new` test; the same columns
 /// as [`run_body`]'s other forms. `samples` is [`run_samples`]' text.
-fn per_series_body(samples: &str, op: GroupedOp, upper_incl_ms: i64) -> String {
+fn per_series_body(
+    samples: &str,
+    op: GroupedOp,
+    steps: &ScalarSteps,
+    upper_incl_ms: i64,
+) -> String {
+    let reading = Reading::of(steps, "is_hist");
     let runs = per_series_runs(op);
     let out = runs.out;
     let zip = runs.zip;
@@ -500,8 +517,8 @@ fn per_series_body(samples: &str, op: GroupedOp, upper_incl_ms: i64) -> String {
             head: &head,
             key: "",
             run: &run,
-            cols: "gid, is_hist, v",
-            extra: "ts, v, is_hist, stale",
+            cols: format_args!("gid, is_hist, {}", reading.value),
+            extra: format_args!("ts, v, is_hist, {}", reading.stale),
             source: &source,
             keep: "",
         },
@@ -516,8 +533,8 @@ struct PerSeriesShape<'a> {
     head: &'a dyn std::fmt::Display,
     key: &'a str,
     run: &'a dyn std::fmt::Display,
-    cols: &'a str,
-    extra: &'a str,
+    cols: std::fmt::Arguments<'a>,
+    extra: std::fmt::Arguments<'a>,
     source: &'a dyn std::fmt::Display,
     keep: &'a str,
 }
@@ -599,8 +616,12 @@ fn per_series_runs(op: GroupedOp) -> PerSeriesRuns {
     let val = match op {
         GroupedOp::Min | GroupedOp::Max => "if(is_hist, 0., v)",
         GroupedOp::Count | GroupedOp::Group => "toUInt32(1)",
-        // The fold of one value: `0. + v`, so `-0.` answers `0.`.
-        GroupedOp::Sum | GroupedOp::Avg => "if(is_hist, 0., v + 0.)",
+        GroupedOp::Fold(fold) => match fold {
+            // The fold of one value: `0. + v`, so `-0.` answers `0.`.
+            RangeAggOp::Sum | RangeAggOp::Avg => "if(is_hist, 0., v + 0.)",
+            RangeAggOp::Min | RangeAggOp::Max => "if(is_hist, 0., v)",
+            RangeAggOp::Count | RangeAggOp::Group => "1.",
+        },
     };
     let policy = RunPolicy::of(op);
     let (kind, out) = if policy.flags {
@@ -686,8 +707,136 @@ fn member_rank(fingerprint: &str) -> String {
 
 /// The members' values at one point in member order, the input of
 /// [`range_agg_expression`], for every statement that folds: `sum` and
-/// `avg` are not associative, so the order is part of the answer.
-const VALUES_IN_ORDER: &str = "arraySort((x, r) -> r, groupArray(v), groupArray(rank)) AS vs";
+/// `avg` are not associative, so the order is part of the answer. `value`
+/// is a member's, over the rows' columns.
+fn values_in_order(value: &str) -> impl std::fmt::Display {
+    std::fmt::from_fn(move |f| {
+        write!(
+            f,
+            "arraySort((x, r) -> r, groupArray({value}), groupArray(rank)) AS vs"
+        )
+    })
+}
+
+/// Step P5c: the group stage's two parts over a range node's rows `gid,
+/// rank, gi, v`: a member's value after the aggregate's numbers, for
+/// [`values_in_order`], and the `WHERE` line that keeps the rows a filter
+/// passes. With a carrier its row passes as it is.
+fn grouped_value(steps: &ScalarSteps, carrier: bool) -> (Cow<'static, str>, String) {
+    let Stepped { value, kept } = stepped(steps, "v");
+    let (value, spared) = if carrier && !steps.is_empty() {
+        (
+            Cow::Owned(format!("if({CARRIER_GI}, v, {value})")),
+            format!("{CARRIER_GI} OR "),
+        )
+    } else {
+        (value, String::new())
+    };
+    let kept = kept.map_or_else(String::new, |kept| format!("\n  WHERE {spared}{kept}"));
+    (value, kept)
+}
+
+/// Step P5c: a value after an aggregate's numbers, and the test a filter
+/// among them keeps it by.
+struct Stepped {
+    value: Cow<'static, str>,
+    kept: Option<String>,
+}
+
+/// Step P5c: the one writer of the numbers inside an aggregate, over the SQL
+/// text `value`. Each step is written over the last one's result, in the
+/// order they are applied: `x / 1024 / 1024` divides twice, for one division
+/// by the product can differ in the last bit.
+fn stepped(steps: &ScalarSteps, value: &'static str) -> Stepped {
+    let mut value = Cow::Borrowed(value);
+    let mut kept: Option<String> = None;
+    for step in steps.iter() {
+        let number = number_text(step.number).to_string();
+        let (left, right) = if step.number_on_left {
+            (number.as_str(), &*value)
+        } else {
+            (&*value, number.as_str())
+        };
+        let (result, test) = binary_value(step.op, step.bool_modifier, left, right, &value);
+        value = Cow::Owned(if step.op.is_cmp() {
+            result
+        } else {
+            format!("({result})")
+        });
+        if let Some(test) = test {
+            // Not `AND`: the server makes three `!=` of one value a `NOT IN`,
+            // which compares bits, and so keeps `-0.` through `!= 0`.
+            kept = Some(match kept {
+                None => format!("({test})"),
+                Some(kept) => format!("bitAnd({kept}, {test})"),
+            });
+        }
+    }
+    Stepped { value, kept }
+}
+
+/// A number as the statement writes it: the shortest digits that read back
+/// to the same `Float64`.
+fn number_text(number: f64) -> impl std::fmt::Display {
+    std::fmt::from_fn(move |f| {
+        if number.is_sign_negative() {
+            write!(f, "({number:?})")
+        } else {
+            write!(f, "{number:?}")
+        }
+    })
+}
+
+/// `left op right` for a join's pair and for a number inside an aggregate:
+/// the value, and for a comparison without `bool`, which passes `passed` on,
+/// the test it is kept by.
+fn binary_value(
+    op: JoinOp,
+    bool_modifier: bool,
+    left: &str,
+    right: &str,
+    passed: &str,
+) -> (String, Option<String>) {
+    let result = format_args!("{left} {} {right}", op.sql());
+    match (op.is_cmp(), bool_modifier) {
+        (false, _) => (result.to_string(), None),
+        (true, true) => (format!("toFloat64({result})"), None),
+        (true, false) => (passed.to_string(), Some(result.to_string())),
+    }
+}
+
+/// Step P5c: whether a run statement drops a reading: a stale marker, or one
+/// a filter does not keep. Such a reading still ends the one before it, so
+/// it is dropped where a stale marker is: after its coverage is known.
+/// `spared` names the rows no number is applied to.
+fn stale_or_dropped(stale: &'static str, spared: &str, kept: Option<&str>) -> Cow<'static, str> {
+    match kept {
+        None => Cow::Borrowed(stale),
+        Some(kept) => Cow::Owned(format!("({stale} OR NOT ({spared} OR {kept}))")),
+    }
+}
+
+/// Step P5c: the two columns the numbers change in a range run statement:
+/// `stale`, made where a reading's coverage is, and `value`, passed on from
+/// there. The coverage orders readings of one time by the value as stored.
+struct Reading {
+    value: Cow<'static, str>,
+    stale: Cow<'static, str>,
+}
+
+impl Reading {
+    fn of(steps: &ScalarSteps, spared: &str) -> Self {
+        let Stepped { value, kept } = stepped(steps, "v");
+        let column = |text: Cow<'static, str>, name: &str| match text {
+            Cow::Borrowed(own) => Cow::Borrowed(own),
+            Cow::Owned(text) => Cow::Owned(format!("{text} AS {name}")),
+        };
+        Reading {
+            value: column(value, "v"),
+            stale: column(stale_or_dropped("stale", spared, kept.as_deref()), "stale"),
+        }
+    }
+}
 
 /// Issue #989 step P5a: the points of a run statement, one row a group and
 /// grid index, for the raw and the level routes: the one place that chooses
@@ -757,11 +906,12 @@ fn write_folded_points(
     write!(
         formatter,
         "{flags} AS flags,\n\
-         \x20             {VALUES_IN_ORDER}\n\
+         \x20             {values}\n\
          {coverage}\n\
          \x20           GROUP BY gi, gid\n\
          \x20         )\n\
-         \x20       )"
+         \x20       )",
+        values = values_in_order("v"),
     )
 }
 
@@ -805,7 +955,7 @@ fn point_agg(op: GroupedOp, sep: &str, typed: bool) -> String {
         GroupedOp::Count => "count()".to_string(),
         GroupedOp::Group if typed => "toUInt32(1)".to_string(),
         GroupedOp::Group => "1".to_string(),
-        GroupedOp::Sum | GroupedOp::Avg => {
+        GroupedOp::Fold(_) => {
             unreachable!("PointRows writes an op with a fold by write_folded_points")
         }
     }
@@ -830,6 +980,7 @@ pub fn level_runs_fetch(
     grid: Grid,
     (lo, hi): (i64, i64),
     op: GroupedOp,
+    steps: &ScalarSteps,
     form: RunForm,
 ) -> String {
     let fp_array = sample::render_fingerprint_array(fps);
@@ -868,6 +1019,8 @@ pub fn level_runs_fetch(
     let policy = RunPolicy::of(op);
     let cover_end = cover_end(hi);
     let gid = "transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid";
+    // The run rows, fingerprint 0, carry the built point, never a reading.
+    let Reading { value, stale } = Reading::of(steps, "is_hist OR fingerprint = 0");
     let body = if form == RunForm::PerSeries {
         let runs = per_series_runs(op);
         let flags = if policy.flags { "run.4" } else { "toUInt8(0)" };
@@ -897,8 +1050,10 @@ pub fn level_runs_fetch(
                 head: &head,
                 key: ", c",
                 run: &run,
-                cols: "gid, fingerprint, fingerprint = 0 AS c, is_hist, v, shard, ts",
-                extra: "fingerprint, ts, v, is_hist, stale, shard",
+                cols: format_args!(
+                    "gid, fingerprint, fingerprint = 0 AS c, is_hist, {value}, shard, ts"
+                ),
+                extra: format_args!("fingerprint, ts, v, is_hist, {stale}, shard"),
                 source: &source,
                 keep: "c OR ",
             },
@@ -927,10 +1082,10 @@ pub fn level_runs_fetch(
             write!(
                 formatter,
                 "\x20       FROM (\n\
-                 \x20         SELECT gid, {rank_passed}fingerprint, v, is_hist, shard, ts,\n\
+                 \x20         SELECT gid, {rank_passed}fingerprint, {value}, is_hist, shard, ts,\n\
                  \x20           arrayJoin(if(fingerprint = 0, [toUInt32(grid_n)], {range})) AS gi\n\
                  \x20         FROM (\n\
-                 \x20           SELECT {gid}, {rank_made}fingerprint, ts, v, is_hist, stale, shard,\n\
+                 \x20           SELECT {gid}, {rank_made}fingerprint, ts, v, is_hist, {stale}, shard,\n\
                  \x20             {cover_end}\n\
                  \x20           FROM (\n\
                  \x20     {source}\n\
@@ -999,6 +1154,7 @@ pub fn grouped_fetch_by_mem(
     lower_excl_ms: i64,
     upper_incl_ms: i64,
     op: GroupedOp,
+    steps: &ScalarSteps,
     cap: Option<u64>,
     instant: bool,
 ) -> String {
@@ -1056,6 +1212,7 @@ pub fn grouped_fetch_by_mem(
         lower_excl_ms,
         upper_incl_ms,
         op,
+        steps,
         guard_text,
         if instant {
             RunShape::Instant
@@ -1150,7 +1307,7 @@ impl std::fmt::Display for MemberIds {
 struct SqlCount(&'static str);
 
 impl super::super::grouped::MemberCounts for SqlCount {
-    type B = String;
+    type Comparison = String;
     fn positive(&self) -> String {
         format!("{} > 0", self.0)
     }
@@ -1185,6 +1342,7 @@ pub fn range_aggregate_fetch_by_mem(
     grid: Grid,
     range_ms: i64,
     op: RangeAggOp,
+    steps: &ScalarSteps,
     func: PushedRangeFn,
     r_sql: &str,
     cap: u64,
@@ -1197,6 +1355,7 @@ pub fn range_aggregate_fetch_by_mem(
         grid,
         range_ms,
         op,
+        steps,
         func,
         Members::Mem { r_sql, cap },
     )
@@ -1271,6 +1430,7 @@ pub fn range_aggregate_fetch(
     grid: Grid,
     range_ms: i64,
     op: RangeAggOp,
+    steps: &ScalarSteps,
     func: PushedRangeFn,
 ) -> String {
     range_aggregate_text(
@@ -1281,6 +1441,7 @@ pub fn range_aggregate_fetch(
         grid,
         range_ms,
         op,
+        steps,
         func,
         Members::Joined {
             labels_table,
@@ -1306,6 +1467,7 @@ pub fn range_aggregate_side(
     grid: Grid,
     range_ms: i64,
     op: RangeAggOp,
+    steps: &ScalarSteps,
     func: PushedRangeFn,
 ) -> String {
     let members = match form {
@@ -1327,6 +1489,7 @@ pub fn range_aggregate_side(
         grid,
         range_ms,
         op,
+        steps,
         func,
         members,
     )
@@ -1342,6 +1505,7 @@ fn range_aggregate_text(
     grid: Grid,
     range_ms: i64,
     op: RangeAggOp,
+    steps: &ScalarSteps,
     func: PushedRangeFn,
     members: Members<'_>,
 ) -> String {
@@ -1361,6 +1525,8 @@ fn range_aggregate_text(
         ""
     };
     let agg = range_agg_expression(op);
+    let (member_value, kept) = grouped_value(steps, false);
+    let values = values_in_order(&member_value);
     let gkey = group_key_expression(grouping);
     // The four places the two forms differ: the `WITH` list, the series
     // predicate of both reads, the members, and the series count row.
@@ -1470,7 +1636,7 @@ SELECT gid, gi, agg FROM (
 SELECT gid, gi,
 {agg}
 FROM (
-  SELECT gid, gi, {VALUES_IN_ORDER}
+  SELECT gid, gi, {values}
   FROM (
     SELECT gid, rank, toUInt32(st.4) AS gi,
         st.1.2 AS i_f, st.1.1 AS t_f, st.1.3 AS y_f, st.2.2 AS i_l, st.2.1 AS t_l, st.2.3 AS y_l, st.3 AS result,
@@ -1481,7 +1647,7 @@ FROM (
 {windows}
       ) AS s{member_join}
     ){keep}
-  )
+  ){kept}
   GROUP BY gid, gi
 )
 )
@@ -1627,10 +1793,8 @@ fn value_parts(func: PushedRangeFn, range: &str, scale: Option<f64>) -> [Vec<Str
             ];
         }
     };
-    // Rust's shortest round-trip text of the factor, which the
-    // statement reads back as the same `Float64`.
     let scaled = match scale {
-        Some(f) => format!("result * factor * {f:?} AS v"),
+        Some(scale) => format!("result * factor * {} AS v", number_text(scale)),
         None => "result * factor AS v".to_string(),
     };
     [
@@ -2363,6 +2527,7 @@ fn aggregate_over(
     tenant: &Tenant,
     grid: Grid,
     op: RangeAggOp,
+    steps: &ScalarSteps,
     inner: &str,
     hist_samples_table: &str,
     sentinel_where: &str,
@@ -2373,6 +2538,7 @@ fn aggregate_over(
         tenant,
         grid,
         op,
+        steps,
         inner,
         hist_samples_table,
         sentinel_where,
@@ -2403,6 +2569,7 @@ fn aggregate_over_with(
     tenant: &Tenant,
     grid: Grid,
     op: RangeAggOp,
+    steps: &ScalarSteps,
     inner: &str,
     hist_samples_table: &str,
     sentinel_where: &str,
@@ -2417,6 +2584,8 @@ fn aggregate_over_with(
         ..
     } = grid;
     let agg = agg_with_carrier(op, carrier);
+    let (member_value, kept) = grouped_value(steps, carrier);
+    let values = values_in_order(&member_value);
     let mut with = format!("{start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n");
     if let Some(ids) = ids {
         with.push_str(&format!(",\n     {ids}"));
@@ -2443,10 +2612,10 @@ SELECT gid, gi, agg FROM (
 SELECT gid, gi,
 {agg}
 FROM (
-  SELECT gid, gi, {VALUES_IN_ORDER}
+  SELECT gid, gi, {values}
   FROM (
 {inner}
-  )
+  ){kept}
   GROUP BY gid, gi
 )
 )
@@ -2530,6 +2699,7 @@ pub fn level_aggregate_fetch(
     grouping: Option<&Grouping>,
     grid: Grid,
     op: RangeAggOp,
+    steps: &ScalarSteps,
     counts: &Counts<'_>,
     ids_once: bool,
 ) -> String {
@@ -2539,6 +2709,7 @@ pub fn level_aggregate_fetch(
         grouping,
         grid,
         op,
+        steps,
         counts,
         ids_once,
     )
@@ -2548,12 +2719,14 @@ pub fn level_aggregate_fetch(
 /// Issue #579 part 4: shape A over a `Level` arm (S3a), with the form of
 /// its rows: [`RowFormat::Keyed`] exactly when it renders the keyed form
 /// (issue #989 step 1).
+#[allow(clippy::too_many_arguments)]
 pub fn level_aggregate_statement(
     side: &SideSql<'_>,
     hist_samples_table: &str,
     grouping: Option<&Grouping>,
     grid: Grid,
     op: RangeAggOp,
+    steps: &ScalarSteps,
     counts: &Counts<'_>,
     ids_once: bool,
 ) -> Rendered {
@@ -2574,6 +2747,7 @@ pub fn level_aggregate_statement(
             side.tenant,
             grid,
             op,
+            steps,
             &inner,
             hist_samples_table,
             &sentinel,
@@ -2599,6 +2773,7 @@ pub fn level_aggregate_statement(
                 grouping.expect("a keyed node groups"),
                 grid,
                 op,
+                steps,
                 counts,
                 &ids,
             ),
@@ -2635,6 +2810,7 @@ pub fn level_aggregate_statement(
         side.tenant,
         grid,
         op,
+        steps,
         &inner,
         hist_samples_table,
         &sentinel,
@@ -2671,6 +2847,7 @@ fn keyed_level_fetch(
     grouping: &Grouping,
     grid: Grid,
     op: RangeAggOp,
+    steps: &ScalarSteps,
     counts: &Counts<'_>,
     ids: &str,
 ) -> String {
@@ -2707,6 +2884,8 @@ fn keyed_level_fetch(
         members_join(&members, carrier, "    ")
     ));
     let agg = agg_with_carrier(op, carrier);
+    let (member_value, kept) = grouped_value(steps, carrier);
+    let values = values_in_order(&member_value);
     // P3-cut: the carrier's group is read as a sentinel, arm 1, its key
     // the carrier's.
     let cells = std::fmt::from_fn(|formatter| {
@@ -2746,10 +2925,10 @@ SELECT {cells}, gi, agg FROM (
 SELECT gx, gi,
 {agg}
 FROM (
-  SELECT gx, gi, {VALUES_IN_ORDER}
+  SELECT gx, gi, {values}
   FROM (
 {inner}
-  )
+  ){kept}
   GROUP BY gx, gi
 )
 )
@@ -2836,6 +3015,7 @@ pub fn match_aggregate_fetch(
         lhs.tenant,
         grid,
         op,
+        &ScalarSteps::NONE,
         &inner,
         hist_samples_table,
         &sentinel,
@@ -2885,20 +3065,8 @@ fn match_texts(
     } else {
         ("x.2", "one[1].2")
     };
-    let sym = bin.sql();
-    let (val, keep) = if !bin.is_cmp() {
-        (format!("{left_value} {sym} {right_value}"), "1".to_string())
-    } else if bool_modifier {
-        (
-            format!("toFloat64({left_value} {sym} {right_value})"),
-            "1".to_string(),
-        )
-    } else {
-        (
-            left_value.to_string(),
-            format!("{left_value} {sym} {right_value}"),
-        )
-    };
+    let (val, keep) = binary_value(bin, bool_modifier, left_value, right_value, left_value);
+    let keep = keep.unwrap_or_else(|| "1".to_string());
     let arith = !bin.is_cmp();
     // Each label list is built as a vector and joined, so a list never
     // renders empty or with a leading comma. An include list holding only
@@ -3110,21 +3278,14 @@ pub fn join_aggregate_fetch(
     bool_modifier: bool,
     counts: &Counts<'_>,
 ) -> String {
-    let sym = bin.sql();
-    let (val, outkv) = match bin.is_cmp() {
-        false => (
-            format!("l.v {sym} r.v"),
-            "arrayFilter(k -> k.2 != '', arrayFilter(kv -> kv.1 NOT IN ('__type__', '__unit__'), lm.kv))",
-        ),
-        true if bool_modifier => (
-            format!("toFloat64(l.v {sym} r.v)"),
-            "arrayFilter(k -> k.2 != '', lm.kv)",
-        ),
-        true => ("l.v".to_string(), "arrayFilter(k -> k.2 != '', lm.kv)"),
+    let outkv = if bin.is_cmp() {
+        "arrayFilter(k -> k.2 != '', lm.kv)"
+    } else {
+        "arrayFilter(k -> k.2 != '', arrayFilter(kv -> kv.1 NOT IN ('__type__', '__unit__'), lm.kv))"
     };
-    // A comparison without `bool` keeps the pairs it holds for: the one
-    // owner of that filter, for both join forms below.
-    let keep = (bin.is_cmp() && !bool_modifier).then(|| format!("l.v {sym} r.v"));
+    // A comparison without `bool` keeps the pairs it holds for, in both join
+    // forms below.
+    let (val, keep) = binary_value(bin, bool_modifier, "l.v", "r.v", "l.v");
     // P3-cut r6: with a level side's carrier, both joins are left joins,
     // so no join returns a row its built input left unmatched. The
     // statement reads from a carrying side (the left side when it carries,
@@ -3211,6 +3372,7 @@ pub fn join_aggregate_fetch(
         lhs.tenant,
         grid,
         op,
+        &ScalarSteps::NONE,
         &inner,
         hist_samples_table,
         &sentinel,
@@ -3287,6 +3449,7 @@ pub(crate) mod members_probe {
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::grouped::ScalarStep;
     use super::*;
     use pulsus_model::Fingerprint;
     use pulsus_promql::BinOp;
@@ -3338,6 +3501,7 @@ mod tests {
             plan_grid(),
             300_000,
             RangeAggOp::Sum,
+            &ScalarSteps::NONE,
             PushedRangeFn::Rate,
         );
         (sql, form)
@@ -3452,6 +3616,7 @@ mod tests {
                     plan_grid(),
                     300_000,
                     RangeAggOp::Sum,
+                    &ScalarSteps::NONE,
                     PushedRangeFn::Rate,
                 );
                 assert_eq!(sql, today, "U7-3 {whole} {count:?} {grouping}");
@@ -3622,6 +3787,7 @@ mod tests {
             1_782_906_900_000,
             1_782_910_800_000,
             op,
+            &ScalarSteps::NONE,
             RunShape::of(
                 grid(),
                 1_782_906_900_000,
@@ -3681,6 +3847,7 @@ mod tests {
                 1_782_906_900_000,
                 1_782_910_800_000,
                 op,
+                &ScalarSteps::NONE,
                 RunShape::of(grid(), 1_782_906_900_000, 1_782_910_800_000, form),
             );
             let count = alloc_meter::count();
@@ -3721,6 +3888,7 @@ mod tests {
             },
             (1_782_906_900_000, 1_782_921_600_000),
             op,
+            &ScalarSteps::NONE,
             form,
         )
     }
@@ -3908,6 +4076,7 @@ mod tests {
             0,
             100,
             GroupedOp::Max,
+            &ScalarSteps::NONE,
             RunShape::of(grid(), 0, 100, RunForm::PerPoint),
         );
         let second = grouped_fetch(
@@ -3923,6 +4092,7 @@ mod tests {
             0,
             100,
             GroupedOp::Max,
+            &ScalarSteps::NONE,
             RunShape::of(grid(), 0, 100, RunForm::PerPoint),
         );
         assert_ne!(first, second);
@@ -4045,6 +4215,7 @@ mod tests {
             plan_grid(),
             300_000,
             op,
+            &ScalarSteps::NONE,
             func,
         )
     }
@@ -4280,6 +4451,7 @@ mod tests {
                         plan_grid(),
                         300_000,
                         op,
+                        &ScalarSteps::NONE,
                         func,
                     );
                     assert_eq!(
@@ -4499,6 +4671,7 @@ mod tests {
                 grid(),
                 300_000,
                 RangeAggOp::Sum,
+                &ScalarSteps::NONE,
                 PushedRangeFn::Rate,
                 members,
             )
@@ -4561,6 +4734,7 @@ mod tests {
                         &without,
                         grid(),
                         RangeAggOp::Sum,
+                        &ScalarSteps::NONE,
                         &t2_counts("P"),
                         "IDS",
                     ),
@@ -4741,6 +4915,7 @@ mod tests {
                 mode.as_ref(),
                 grid,
                 RangeAggOp::Sum,
+                &ScalarSteps::NONE,
                 &counts,
                 false,
             );
@@ -5148,6 +5323,7 @@ mod tests {
                 &tenant,
                 t11_grid(),
                 *op,
+                &ScalarSteps::NONE,
                 &matched,
                 "metric_hist_samples",
                 &sentinel,
@@ -5236,6 +5412,7 @@ mod tests {
             lo,
             hi,
             op,
+            &ScalarSteps::NONE,
             RunShape::of(grid, lo, hi, form),
         )
     }
@@ -5329,7 +5506,8 @@ mod tests {
             ),
             ("t2", tenant_named("t2")),
         ] {
-            for op in [GroupedOp::Sum, GroupedOp::Avg] {
+            for fold in [RangeAggOp::Sum, RangeAggOp::Avg] {
+                let op = GroupedOp::Fold(fold);
                 for (name, grid, until, form) in [
                     ("instant", instant, range.start_ms, RunForm::PerPoint),
                     ("range", range, hi, RunForm::PerPoint),
@@ -5345,9 +5523,10 @@ mod tests {
                         lo,
                         until,
                         op,
+                        &ScalarSteps::NONE,
                         RunShape::of(grid, lo, until, form),
                     );
-                    block(format!("{op:?} {name} '{org}'"), sql);
+                    block(format!("{fold:?} {name} '{org}'"), sql);
                 }
                 let sql = grouped_fetch_by_mem(
                     &tenant,
@@ -5361,10 +5540,11 @@ mod tests {
                     lo,
                     hi,
                     op,
+                    &ScalarSteps::NONE,
                     Some(100),
                     is_instant(range, lo, hi),
                 );
-                block(format!("{op:?} by member '{org}'"), sql);
+                block(format!("{fold:?} by member '{org}'"), sql);
                 for form in [RunForm::PerPoint, RunForm::PerSeries] {
                     let sql = level_runs_fetch(
                         &tenant,
@@ -5378,13 +5558,241 @@ mod tests {
                         range,
                         (lo, hi),
                         op,
+                        &ScalarSteps::NONE,
                         form,
                     );
-                    block(format!("{op:?} level {form:?} '{org}'"), sql);
+                    block(format!("{fold:?} level {form:?} '{org}'"), sql);
                 }
             }
         }
         out
+    }
+
+    fn step(op: JoinOp, number: f64, number_on_left: bool, bool_modifier: bool) -> ScalarStep {
+        ScalarStep {
+            op,
+            number,
+            number_on_left,
+            bool_modifier,
+            // The answer's, not the statement's.
+            drops_name: false,
+        }
+    }
+
+    /// **T-P5c-2**: the text of the numbers inside an aggregate: the value
+    /// after each step in turn, and the test a filter keeps it by.
+    #[test]
+    fn t_p5c_2_the_numbers_are_written_in_the_order_they_are_applied() {
+        use JoinOp::{Div, Eq, Gt, Lt, Mul, Ne, Sub};
+        for (steps, value, kept) in [
+            (vec![], "v", None),
+            (vec![step(Mul, 8., false, false)], "(v * 8.0)", None),
+            (vec![step(Mul, -1., false, false)], "(v * (-1.0))", None),
+            (vec![step(Mul, -0., false, false)], "(v * (-0.0))", None),
+            (vec![step(Div, 8., true, false)], "(8.0 / v)", None),
+            (
+                vec![step(Div, 1024., false, false); 2],
+                "((v / 1024.0) / 1024.0)",
+                None,
+            ),
+            (vec![step(Gt, 0.01, false, false)], "v", Some("(v > 0.01)")),
+            (vec![step(Lt, 0.01, true, false)], "v", Some("(0.01 < v)")),
+            (
+                vec![step(Gt, 0.01, false, true)],
+                "toFloat64(v > 0.01)",
+                None,
+            ),
+            (
+                vec![
+                    step(Ne, f64::NAN, false, false),
+                    step(Sub, 1e16, true, false),
+                    step(Eq, f64::NEG_INFINITY, false, false),
+                    step(Mul, 5e-324, false, false),
+                ],
+                "((1e16 - v) * 5e-324)",
+                Some("bitAnd((v != NaN), (1e16 - v) = (-inf))"),
+            ),
+        ] {
+            let got = stepped(&ScalarSteps::of(steps), "v");
+            assert_eq!((&*got.value, got.kept.as_deref()), (value, kept));
+        }
+    }
+
+    /// One block a statement form for an aggregate with numbers inside, for
+    /// both tenants: what `p5c_numbers.txt` holds (T-P5c-3).
+    fn p5c_numbers_text() -> String {
+        let (range, lo, hi) = p4r_range();
+        let instant = Grid { points: 1, ..range };
+        let fps: Vec<FpLiteral> = [11u128, 205, 9_000_000]
+            .map(|value| Fingerprint::from_raw(value).sql_literal())
+            .to_vec();
+        let by_i = Grouping {
+            without: false,
+            labels: vec!["i".to_string()],
+        };
+        let without_i = Grouping {
+            without: true,
+            labels: vec!["i".to_string()],
+        };
+        let groups = |form: RunForm| match form {
+            RunForm::PerPoint => [0, 1, 0],
+            RunForm::PerSeries => [0, 1, 2],
+        };
+        // A filter, then a multiplication: both columns change.
+        let steps = ScalarSteps::of(vec![
+            step(JoinOp::Gt, 0.01, false, false),
+            step(JoinOp::Mul, 8., false, false),
+        ]);
+        let mut out = String::new();
+        let mut block = |head: String, sql: String| out.push_str(&format!("-- {head}\n{sql}\n"));
+        for (org, tenant) in [
+            (
+                "",
+                Tenant::from_header(None, false).expect("the empty tenant"),
+            ),
+            ("t2", tenant_named("t2")),
+        ] {
+            for fold in [RangeAggOp::Sum, RangeAggOp::Count] {
+                let op = GroupedOp::Fold(fold);
+                for (name, grid, until, form) in [
+                    ("instant", instant, range.start_ms, RunForm::PerPoint),
+                    ("range", range, hi, RunForm::PerPoint),
+                    ("range, one a group", range, hi, RunForm::PerSeries),
+                ] {
+                    let sql = grouped_fetch(
+                        &tenant,
+                        "metric_samples",
+                        "metric_hist_samples",
+                        &fps,
+                        &groups(form),
+                        grid,
+                        lo,
+                        until,
+                        op,
+                        &steps,
+                        RunShape::of(grid, lo, until, form),
+                    );
+                    block(format!("{fold:?} {name} '{org}'"), sql);
+                }
+                let sql = grouped_fetch_by_mem(
+                    &tenant,
+                    "metric_samples",
+                    "metric_hist_samples",
+                    "SELECT 2",
+                    "SELECT 1",
+                    Some(&by_i),
+                    false,
+                    range,
+                    lo,
+                    hi,
+                    op,
+                    &steps,
+                    Some(100),
+                    is_instant(range, lo, hi),
+                );
+                block(format!("{fold:?} by member '{org}'"), sql);
+                for form in [RunForm::PerPoint, RunForm::PerSeries] {
+                    let sql = level_runs_fetch(
+                        &tenant,
+                        "metric_samples_60s",
+                        "metric_hist_samples",
+                        "shardNum()",
+                        2,
+                        "HIST_PARTS",
+                        &fps,
+                        &groups(form),
+                        range,
+                        (lo, hi),
+                        op,
+                        &steps,
+                        form,
+                    );
+                    block(format!("{fold:?} level {form:?} '{org}'"), sql);
+                }
+            }
+            let sql = range_aggregate_text(
+                &tenant,
+                "metric_samples",
+                "metric_hist_samples",
+                Some(&by_i),
+                range,
+                300_000,
+                RangeAggOp::Sum,
+                &steps,
+                PushedRangeFn::Rate,
+                Members::Joined {
+                    labels_table: "metric_labels",
+                    ids_sql: "IDS",
+                    members_scope: Some("m"),
+                },
+            );
+            block(format!("rate raw '{org}'"), sql);
+            // The level's built point known, and read by the statement (its
+            // carrier row).
+            let side = |built: Option<BuiltCut<'static>>| SideSql {
+                tenant: &tenant,
+                samples_table: "metric_samples",
+                labels_table: "metric_labels",
+                series: SideSeries::Ids { ids: "IDS" },
+                metric_name: "m",
+                func: PushedRangeFn::Rate,
+                range_ms: 300_000,
+                scale: None,
+                window: T11_WINDOW,
+                level: Some(LevelRead {
+                    built,
+                    ..t11_level()
+                }),
+            };
+            let read = Some(BuiltCut {
+                shard: "shardNum()",
+                shards: 2,
+            });
+            for (name, built, ids_once) in [
+                ("rate level", None, false),
+                ("rate level, its built point read", read, false),
+                ("rate level, IDs once", read, true),
+            ] {
+                let sql = level_aggregate_fetch(
+                    &side(built),
+                    "metric_hist_samples",
+                    Some(&by_i),
+                    range,
+                    RangeAggOp::Sum,
+                    &steps,
+                    &t2_counts("P"),
+                    ids_once,
+                );
+                block(format!("{name} '{org}'"), sql);
+            }
+            let leveled = side(read);
+            let sql = keyed_level_fetch(
+                &leveled,
+                &leveled,
+                "metric_hist_samples",
+                &without_i,
+                range,
+                RangeAggOp::Sum,
+                &steps,
+                &t2_counts("P"),
+                "IDS",
+            );
+            block(format!("rate level keyed '{org}'"), sql);
+        }
+        out
+    }
+
+    /// **T-P5c-3**: the statements of an aggregate with numbers inside are the
+    /// committed ones, in every form, for both tenants.
+    #[test]
+    fn t_p5c_3_the_statements_with_numbers_are_the_committed_ones() {
+        let got = p5c_numbers_text();
+        if let Ok(path) = std::env::var("P5C_WRITE") {
+            std::fs::write(path, &got).expect("write the statements");
+        }
+        let want = include_str!("../../../tests/golden/promql_compiler/p5c_numbers.txt");
+        assert_eq!(got, want, "T-P5c-3: the statements' texts");
+        assert_eq!(got.matches("\n-- ").count() + 1, 34);
     }
 
     /// **T-P5a-7**: the run statements of `sum` and `avg` are the committed
@@ -5409,7 +5817,11 @@ mod tests {
             };
             let folds = !head.contains("one a group") && !head.contains("PerSeries");
             assert_eq!(block.contains(&range_agg_expression(op)), folds, "{head}");
-            assert_eq!(block.contains(VALUES_IN_ORDER), folds, "{head}");
+            assert_eq!(
+                block.contains(&values_in_order("v").to_string()),
+                folds,
+                "{head}"
+            );
             assert!(block.contains("AS flags"), "{head}");
         }
     }
@@ -5433,7 +5845,7 @@ mod tests {
             ("point_agg(", &["run_body", "level_runs_fetch"]),
             // No other function tells the folded ops apart but for a
             // reading's own value and the flags.
-            ("GroupedOp::Sum", &["of", "per_series_runs", "point_agg"]),
+            ("GroupedOp::Fold", &["of", "per_series_runs", "point_agg"]),
         ] {
             let got = homes(text, call);
             if got != want {
@@ -5515,6 +5927,7 @@ mod tests {
                         lo,
                         hi,
                         op,
+                        &ScalarSteps::NONE,
                         cap,
                         is_instant(grid, lo, hi),
                     );
@@ -5634,6 +6047,7 @@ mod tests {
                         lo,
                         hi,
                         op,
+                        &ScalarSteps::NONE,
                         Some(100),
                         is_instant(*grid, lo, hi),
                     )
@@ -5649,6 +6063,7 @@ mod tests {
                     lo,
                     hi,
                     GroupedOp::Count,
+                    &ScalarSteps::NONE,
                     RunShape::of(*grid, lo, hi, RunForm::PerPoint),
                 );
                 // Addendum 4: the cap guard inside the set; issue #989 step
@@ -5804,6 +6219,7 @@ UNION ALL
                     lo,
                     hi,
                     GroupedOp::Max,
+                    &ScalarSteps::NONE,
                     Some(100),
                     is_instant(grid, lo, hi),
                 ),
@@ -5817,6 +6233,7 @@ UNION ALL
                     lo,
                     hi,
                     GroupedOp::Count,
+                    &ScalarSteps::NONE,
                     RunShape::of(grid, lo, hi, RunForm::PerPoint),
                 ),
             ]
@@ -5870,6 +6287,7 @@ UNION ALL
                 grid(),
                 300_000,
                 RangeAggOp::Sum,
+                &ScalarSteps::NONE,
                 PushedRangeFn::Rate,
                 "SELECT 1",
                 100,
@@ -5913,6 +6331,7 @@ UNION ALL
                 grid(),
                 300_000,
                 RangeAggOp::Sum,
+                &ScalarSteps::NONE,
                 PushedRangeFn::Rate,
             );
             assert!(
@@ -6009,6 +6428,7 @@ UNION ALL
             grouping.as_ref(),
             grid,
             RangeAggOp::Sum,
+            &ScalarSteps::NONE,
             &Counts {
                 hist_parts: Some(&hist_parts),
             },
@@ -6055,6 +6475,7 @@ UNION ALL
                 lookback_ms: 300_000,
             },
             RangeAggOp::Sum,
+            &ScalarSteps::NONE,
             &Counts::default(),
             true,
         );
@@ -6133,6 +6554,7 @@ UNION ALL
                 grouping.as_ref(),
                 grid,
                 RangeAggOp::Sum,
+                &ScalarSteps::NONE,
                 &Counts {
                     hist_parts: Some(&hist_parts),
                 },
@@ -6445,6 +6867,7 @@ UNION ALL
                         grouping,
                         grid,
                         RangeAggOp::Sum,
+                        &ScalarSteps::NONE,
                         &counts,
                         once,
                     )
