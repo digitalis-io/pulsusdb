@@ -357,12 +357,14 @@ WITH 1791431280000 AS grid_start, 60000 AS grid_step, 52 AS grid_n, 300000 AS ra
 SELECT gid, gi, agg FROM (
 SELECT gid, gi,
   arrayCumSum(vs) AS t,
-  arrayExists(x -> isInfinite(x), arrayPopFront(t)) AS inf_sum,
+  arrayFirstIndex((x, j) -> j > 1 AND isInfinite(x), t, arrayEnumerate(t)) AS inf_at,
   arrayMap((p, x, s) -> if(abs(p) >= abs(x), (p - s) + x, (x - s) + p),
            arrayPopBack(t), arrayPopFront(vs), arrayPopFront(t)) AS terms,
   toFloat64(length(vs)) AS n,
-  [t[-1] / n + arrayCumSum(arrayPushFront(terms, 0.))[-1] / n,
-   if((arrayFold((acc, x) -> if(acc.1 = 0., (1., x, 0., toUInt8(0), 0.), if(acc.4 = 1, ((acc.1 + 1.), acc.2, if(isInfinite((((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * acc.5) + (x / (acc.1 + 1.)))), 0., if(abs(((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * acc.5)) >= abs((x / (acc.1 + 1.))), ((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * acc.3) + ((((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * acc.5) - (((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * acc.5) + (x / (acc.1 + 1.)))) + (x / (acc.1 + 1.))), ((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * acc.3) + (((x / (acc.1 + 1.)) - (((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * acc.5) + (x / (acc.1 + 1.)))) + ((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * acc.5)))), toUInt8(1), (((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * acc.5) + (x / (acc.1 + 1.)))), if(NOT isInfinite((acc.2 + x)), ((acc.1 + 1.), (acc.2 + x), if(isInfinite((acc.2 + x)), 0., if(abs(acc.2) >= abs(x), acc.3 + ((acc.2 - (acc.2 + x)) + x), acc.3 + ((x - (acc.2 + x)) + acc.2))), toUInt8(0), 0.), ((acc.1 + 1.), acc.2, if(isInfinite((((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * (acc.2 / ((acc.1 + 1.) - 1.))) + (x / (acc.1 + 1.)))), 0., if(abs(((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * (acc.2 / ((acc.1 + 1.) - 1.)))) >= abs((x / (acc.1 + 1.))), ((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * (acc.3 / ((acc.1 + 1.) - 1.))) + ((((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * (acc.2 / ((acc.1 + 1.) - 1.))) - (((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * (acc.2 / ((acc.1 + 1.) - 1.))) + (x / (acc.1 + 1.)))) + (x / (acc.1 + 1.))), ((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * (acc.3 / ((acc.1 + 1.) - 1.))) + (((x / (acc.1 + 1.)) - (((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * (acc.2 / ((acc.1 + 1.) - 1.))) + (x / (acc.1 + 1.)))) + ((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * (acc.2 / ((acc.1 + 1.) - 1.)))))), toUInt8(1), (((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * (acc.2 / ((acc.1 + 1.) - 1.))) + (x / (acc.1 + 1.))))))), if(inf_sum, vs, []), CAST((0., 0., 0., 0, 0.), 'Tuple(Float64, Float64, Float64, UInt8, Float64)')) AS fs).4 = 1, fs.5 + fs.3, fs.2 / fs.1 + fs.3 / fs.1)][inf_sum + 1] AS agg
+  arrayFold((acc, x) -> ((acc.1 * x.2 + x.1), if(isInfinite((acc.1 * x.2 + x.1)), 0., if(abs(acc.1 * x.2) >= abs(x.1), acc.2 * x.2 + ((acc.1 * x.2 - (acc.1 * x.2 + x.1)) + x.1), acc.2 * x.2 + ((x.1 - (acc.1 * x.2 + x.1)) + acc.1 * x.2)))),
+           arrayMap((x, j) -> (x / j, (j - 1) / j), if(inf_at = 0, [], arraySlice(vs, inf_at)), if(inf_at = 0, [], arraySlice(arrayEnumerate(vs), inf_at))),
+           (t[inf_at - 1] / (inf_at - 1), arrayCumSum(arrayPushFront(terms, 0.))[inf_at - 1] / (inf_at - 1))) AS m,
+  [t[-1] / n + arrayCumSum(arrayPushFront(terms, 0.))[-1] / n, m.1 + m.2][(inf_at != 0) + 1] AS agg
 FROM (
   SELECT gid, gi, arraySort((x, r) -> r, groupArray(v), groupArray(rank)) AS vs
   FROM (

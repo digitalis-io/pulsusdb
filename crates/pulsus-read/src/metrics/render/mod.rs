@@ -611,6 +611,11 @@ impl Then {
         Then(bits)
     }
 
+    /// Issue #989 step P5a: this set and `continuation`.
+    pub(in crate::metrics) const fn and(self, continuation: Continuation) -> Then {
+        Then(self.0 | 1 << continuation as u8)
+    }
+
     pub(in crate::metrics) fn has(self, continuation: Continuation) -> bool {
         self.0 & (1 << continuation as u8) != 0
     }
@@ -637,8 +642,13 @@ impl Then {
 /// nothing.
 pub(in crate::metrics) fn continuation_entry(position: usize, then: Then) -> Option<String> {
     if then.has(Continuation::Follow) {
+        let read_in = if then.has(Continuation::Histograms) {
+            "; its selector is read again if their rows decline it"
+        } else {
+            ""
+        };
         Some(format!(
-            "node {position}: a second statement follows if this statement's rows show one series a group"
+            "node {position}: a second statement follows if this statement's rows show one series a group{read_in}"
         ))
     } else if !then.decides() {
         None
@@ -2892,6 +2902,16 @@ mod tests {
             )
         );
         assert_eq!(continuation_entry(1, Then::NONE), None);
+        // Step P5a: a set with one more, and both of a looked-up fold's.
+        assert_eq!(set(Then::NONE.and(Histograms)), [Histograms]);
+        assert_eq!(set(Then::FOLLOW.and(Histograms)), [Histograms, Follow]);
+        assert_eq!(
+            continuation_entry(3, Then::FOLLOW.and(Histograms)).as_deref(),
+            Some(
+                "node 3: a second statement follows if this statement's rows show one series a \
+                 group; its selector is read again if their rows decline it"
+            )
+        );
     }
 
     /// **Review r2, finding 1**: a pushed node's side is given once, so the
@@ -3034,7 +3054,11 @@ mod tests {
                 "range_window",
                 "kahan_inc",
                 "range_agg_expression",
-                "avg_fold",
+                "mean_fold",
+                "member_rank",
+                "VALUES_IN_ORDER",
+                "write_folded_points",
+                "rank_columns",
                 "LevelRead",
                 "BuiltCut",
                 "SideSeries",
@@ -3447,7 +3471,7 @@ mod tests {
                     "routed_plan",
                     "fetch_raw_again",
                     "grouped_statement",
-                    "fan_out_plan",
+                    "read_declined",
                     // Issue #989 step P2: the verdict's sides.
                     "render_verdict",
                     // Issue #989 step P9: the raw push's staging.
@@ -3703,7 +3727,9 @@ mod tests {
             "group_key_expression",
             "kahan_inc",
             "range_agg_expression",
-            "avg_fold",
+            "mean_fold",
+            "write_folded_points",
+            "rank_columns",
             "members_known",
             "members_known_for",
             "level_scan",
