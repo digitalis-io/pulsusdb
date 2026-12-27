@@ -252,10 +252,10 @@ fn run_samples(
 }
 
 /// P4r review: the one policy of how an op's runs compare and which flags
-/// they carry, read by both run forms. `min` and `max` compare a value by
-/// its bits (a NaN payload that does not change stays one run, and `-0.`
-/// and `0.` differ) and carry the float and histogram flags; `count` and
-/// `group` compare by value and carry none.
+/// they carry, read by both run forms. `min`, `max`, `sum` and `avg`
+/// compare a value by its bits (a NaN payload that does not change stays
+/// one run, and `-0.` and `0.` differ) and carry the float and histogram
+/// flags; `count` and `group` compare by value and carry none.
 #[derive(Debug, Clone, Copy)]
 struct RunPolicy {
     flags: bool,
@@ -265,8 +265,8 @@ struct RunPolicy {
 impl RunPolicy {
     fn of(op: GroupedOp) -> Self {
         let bitwise = match op {
-            GroupedOp::Min | GroupedOp::Max => true,
-            GroupedOp::Count | GroupedOp::Group | GroupedOp::Sum | GroupedOp::Avg => false,
+            GroupedOp::Min | GroupedOp::Max | GroupedOp::Sum | GroupedOp::Avg => true,
+            GroupedOp::Count | GroupedOp::Group => false,
         };
         RunPolicy {
             flags: op.carries_flags(),
@@ -374,7 +374,6 @@ fn run_body(
     // (`RunPolicy`): whether the value compares by its bits, and whether
     // the runs carry flags.
     let policy = RunPolicy::of(op);
-    let agg_expr = point_agg(op, ",\n           ", true);
     let (outer_tail, carried, agg_tail) = if policy.flags {
         (
             ", any(flags) AS flags",
@@ -386,7 +385,7 @@ fn run_body(
     };
     let is_new = run_start(&policy, "", "\n              ");
 
-    let agg_projection = format!("        {agg_expr} AS agg{agg_tail}");
+    let (rank_made, rank_passed) = rank_columns(op);
     // F3 reads its window in the table's order (addendum 4).
     let in_order = if instant {
         "\n\x20           ORDER BY fingerprint, ts"
@@ -419,7 +418,7 @@ fn run_body(
         format!(
             "\x20     FROM (\n\
              \x20       SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, \
-             fingerprint,\n\
+             {rank_made}fingerprint,\n\
              \x20         last.1 AS v, last.2 AS is_hist, toUInt32(0) AS gi\n\
              \x20       FROM (\n\
              \x20         SELECT fingerprint,\n\
@@ -446,11 +445,11 @@ fn run_body(
         );
         format!(
             "\x20     FROM (\n\
-             \x20       SELECT gid, fingerprint, v, is_hist,\n\
+             \x20       SELECT gid, {rank_passed}fingerprint, v, is_hist,\n\
              \x20         arrayJoin({range}) AS gi\n\
              \x20       FROM (\n\
              \x20         SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, \
-             fingerprint,\n\
+             {rank_made}fingerprint,\n\
              \x20           ts, v, is_hist, stale,\n\
              \x20           {cover_end}\n\
              \x20         FROM (\n\
@@ -463,14 +462,19 @@ fn run_body(
         )
     };
 
-    let points = std::fmt::from_fn(|f| {
-        write!(
+    let agg_expr = match op.fold() {
+        Some(_) => String::new(),
+        None => point_agg(op, ",\n           ", true),
+    };
+    let points = std::fmt::from_fn(|f| match op.fold() {
+        Some(fold) => write_folded_points(f, fold, None, &coverage),
+        None => write!(
             f,
             "\x20     SELECT gid, gi,\n\
-             {agg_projection}\n\
+             \x20       {agg_expr} AS agg{agg_tail}\n\
              {coverage}\n\
              \x20     GROUP BY gi, gid"
-        )
+        ),
     });
     let body = run_assembly((outer_tail, carried), &is_new, &points, "");
     (body, flags)
@@ -597,7 +601,9 @@ fn per_series_runs(op: GroupedOp) -> PerSeriesRuns {
     // One member a group: the group's value at a point is its reading.
     let val = match op {
         GroupedOp::Min | GroupedOp::Max => "if(is_hist, 0., v)",
-        GroupedOp::Count | GroupedOp::Group | GroupedOp::Sum | GroupedOp::Avg => "toUInt32(1)",
+        GroupedOp::Count | GroupedOp::Group => "toUInt32(1)",
+        // The fold of one value: `0. + v`, so `-0.` answers `0.`.
+        GroupedOp::Sum | GroupedOp::Avg => "if(is_hist, 0., v + 0.)",
     };
     let policy = RunPolicy::of(op);
     let (kind, out) = if policy.flags {
@@ -675,18 +681,80 @@ fn run_assembly(
     )
 }
 
-/// P4b: a group's value at one point, the one rule for every op, read by
-/// the raw run statements and the level node: `min`/`max` the extremum of
+/// The place in the member list of the series `fingerprint` names, the
+/// evaluator's fold order.
+fn member_rank(fingerprint: &str) -> String {
+    format!("transform({fingerprint}, fps, arrayEnumerate(fps), toUInt32(0))")
+}
+
+/// The members' values at one point in member order, the input of
+/// [`range_agg_expression`], for every statement that folds: `sum` and
+/// `avg` are not associative, so the order is part of the answer.
+const VALUES_IN_ORDER: &str = "arraySort((x, r) -> r, groupArray(v), groupArray(rank)) AS vs";
+
+/// Issue #989 step P5a: the points of an op whose value is a fold
+/// ([`GroupedOp::fold`]), one row a group and grid index, for the raw and
+/// the level run statements: the values gathered in member order, the
+/// evaluator's fold over them, and the flags. A histogram reading is
+/// gathered as 0: a node that holds one is discarded by its flags.
+/// `coverage` gives `gid, rank, gi, v, is_hist`. `built` is the level
+/// node's carrier point, its value at `gi = grid_n`.
+fn write_folded_points(
+    f: &mut std::fmt::Formatter<'_>,
+    fold: RangeAggOp,
+    built: Option<&str>,
+    coverage: &dyn std::fmt::Display,
+) -> std::fmt::Result {
+    let stage = range_agg_expression(fold);
+    let flags = RunPolicy::group_flags();
+    let (agg, carried) = match built {
+        Some(_) => ("if(gi = grid_n, built, agg) AS agg", "built, "),
+        None => ("agg", ""),
+    };
+    write!(
+        f,
+        "\x20       SELECT gid, gi, {agg}, flags\n\
+         \x20       FROM (\n\
+         \x20         SELECT gid, gi, {carried}flags,\n\
+         {stage}\n\
+         \x20         FROM (\n\
+         \x20           SELECT gid, gi, "
+    )?;
+    if let Some(built) = built {
+        write!(f, "toFloat64({built}) AS built, ")?;
+    }
+    write!(
+        f,
+        "{flags} AS flags,\n\
+         \x20             {VALUES_IN_ORDER}\n\
+         {coverage}\n\
+         \x20           GROUP BY gi, gid\n\
+         \x20         )\n\
+         \x20       )"
+    )
+}
+
+/// Issue #989 step P5a: the column a fold's coverage carries beside each
+/// reading, where it is made and where it is passed on; neither for an op
+/// an aggregate function answers.
+fn rank_columns(op: GroupedOp) -> (String, &'static str) {
+    match op.fold() {
+        Some(_) => (
+            format!("{} AS rank, ", member_rank("fingerprint")),
+            "rank, ",
+        ),
+        None => (String::new(), ""),
+    }
+}
+
+/// P4b: a group's value at one point, for every op an aggregate function
+/// answers, read by the raw run statements and the level node: `min`/`max` the extremum of
 /// the float members that are not NaN, or, when every float member is NaN,
 /// the NaN of the last float member in fold order (the highest list
 /// position, `argMaxIf` over `arrayEnumerate(fps)`); `count` every member, a
 /// histogram one included; `group` 1. `sep` is the text between the
 /// all-NaN result and the extremum (the caller's layout); `typed` writes
 /// `count` and `group` as `UInt32`, as the raw rows decode them.
-/// Stub: step P5a.
-#[cfg(test)]
-const VALUES_IN_ORDER: &str = "";
-
 fn point_agg(op: GroupedOp, sep: &str, typed: bool) -> String {
     match op {
         GroupedOp::Min | GroupedOp::Max => {
@@ -695,9 +763,10 @@ fn point_agg(op: GroupedOp, sep: &str, typed: bool) -> String {
             } else {
                 "maxIf"
             };
+            let rank = member_rank("fingerprint");
             format!(
                 "if(countIf(NOT is_hist AND NOT isNaN(v)) = 0, \
-                 argMaxIf(v, transform(fingerprint, fps, arrayEnumerate(fps), toUInt32(0)), NOT is_hist){sep}\
+                 argMaxIf(v, {rank}, NOT is_hist){sep}\
                  {extremum}(v, NOT is_hist AND NOT isNaN(v)))"
             )
         }
@@ -705,8 +774,9 @@ fn point_agg(op: GroupedOp, sep: &str, typed: bool) -> String {
         GroupedOp::Count => "count()".to_string(),
         GroupedOp::Group if typed => "toUInt32(1)".to_string(),
         GroupedOp::Group => "1".to_string(),
-        // Stub: step P5a.
-        GroupedOp::Sum | GroupedOp::Avg => "1".to_string(),
+        GroupedOp::Sum | GroupedOp::Avg => {
+            unreachable!("an op with a fold is written by write_folded_points")
+        }
     }
 }
 
@@ -804,7 +874,7 @@ pub fn level_runs_fetch(
             &cover_end,
         )
     } else {
-        let agg = point_agg(op, ", ", false);
+        let (rank_made, rank_passed) = rank_columns(op);
         let (flags_col, carried, outer_flags, flags) = if policy.flags {
             (
                 format!(", {} AS flags", RunPolicy::group_flags()),
@@ -822,24 +892,35 @@ pub fn level_runs_fetch(
             chart_index("ts", sep),
             chart_index("cover_end", sep)
         );
-        let point_rows = std::fmt::from_fn(|f| {
+        let agg = match op.fold() {
+            Some(_) => String::new(),
+            None => point_agg(op, ", ", false),
+        };
+        let coverage = std::fmt::from_fn(|f| {
             write!(
                 f,
-                "\x20       SELECT gid, gi, if(gi = grid_n, toFloat64({built}), toFloat64({agg})) AS agg{flags_col}\n\
-             \x20       FROM (\n\
-             \x20         SELECT gid, fingerprint, v, is_hist, shard, ts,\n\
-             \x20           arrayJoin(if(fingerprint = 0, [toUInt32(grid_n)], {range})) AS gi\n\
-             \x20         FROM (\n\
-             \x20           SELECT {gid}, fingerprint, ts, v, is_hist, stale, shard,\n\
-             \x20             {cover_end}\n\
-             \x20           FROM (\n\
-             \x20     {source}\n\
-             \x20           )\n\
-             \x20         )\n\
-             \x20         WHERE NOT stale\n\
-             \x20       )\n\
-             \x20       GROUP BY gi, gid"
+                "\x20       FROM (\n\
+                 \x20         SELECT gid, {rank_passed}fingerprint, v, is_hist, shard, ts,\n\
+                 \x20           arrayJoin(if(fingerprint = 0, [toUInt32(grid_n)], {range})) AS gi\n\
+                 \x20         FROM (\n\
+                 \x20           SELECT {gid}, {rank_made}fingerprint, ts, v, is_hist, stale, shard,\n\
+                 \x20             {cover_end}\n\
+                 \x20           FROM (\n\
+                 \x20     {source}\n\
+                 \x20           )\n\
+                 \x20         )\n\
+                 \x20         WHERE NOT stale\n\
+                 \x20       )"
             )
+        });
+        let point_rows = std::fmt::from_fn(|f| match op.fold() {
+            Some(fold) => write_folded_points(f, fold, Some(&built), &coverage),
+            None => write!(
+                f,
+                "\x20       SELECT gid, gi, if(gi = grid_n, toFloat64({built}), toFloat64({agg})) AS agg{flags_col}\n\
+                 {coverage}\n\
+                 \x20       GROUP BY gi, gid"
+            ),
         });
         format!(
             "SELECT toUInt8(if(gi_start = grid_n, 0, 5)) AS arm, gid, toUInt32(gi_start) AS gi_start, \
@@ -1317,9 +1398,10 @@ fn range_aggregate_text(
   arrayEnumerateDense(mem.2) AS gids, length(fps) AS series_n"
             ),
             (member(Col::Fp, Set::List("fps")), Some(cap)),
-            "keys[transform(s.fingerprint, fps, gids, toUInt32(0))] AS gid, \
-             transform(s.fingerprint, fps, arrayEnumerate(fps), toUInt32(0)) AS rank"
-                .to_string(),
+            format!(
+                "keys[transform(s.fingerprint, fps, gids, toUInt32(0))] AS gid, {} AS rank",
+                member_rank("s.fingerprint")
+            ),
             sql_text(format_args!(
                 "\n      WHERE {}",
                 member(Col::S, Set::List("fps"))
@@ -1358,7 +1440,7 @@ SELECT gid, gi, agg FROM (
 SELECT gid, gi,
 {agg}
 FROM (
-  SELECT gid, gi, arraySort((x, r) -> r, groupArray(v), groupArray(rank)) AS vs
+  SELECT gid, gi, {VALUES_IN_ORDER}
   FROM (
     SELECT gid, rank, toUInt32(st.4) AS gi,
         st.1.2 AS i_f, st.1.1 AS t_f, st.1.3 AS y_f, st.2.2 AS i_l, st.2.1 AS t_l, st.2.3 AS y_l, st.3 AS result,
@@ -1622,28 +1704,20 @@ pub fn range_agg_expression(op: RangeAggOp) -> String {
             .to_string(),
         // `aggregate_reduce`'s float `avg`: the first member raw, then
         // Kahan while the running sum stays finite, read out as
-        // `sum / n + c / n`. That is the running sum `t` and the running
-        // sum of the compensation terms after the first member. A running
-        // sum that turns infinite switches the evaluator to its
-        // incremental mean, which only part 1's fold computes, so those
-        // rows keep it: the fold runs over their members and over an empty
-        // array on every other row.
-        //
-        // The two answers are picked by index rather than by `if`. Under
-        // `if` the fold's readout runs only on the rows that take it, and
-        // there two NaN members' sum answered the other member's payload
-        // from the evaluator's (measured on ClickHouse 26.3.29.7:
-        // `0x7ff8000000000108` against `0x7ff800000000002c`); over the
-        // whole column, as part 1 ran it, it answers the evaluator's.
+        // `sum / n + c / n`: the running sum `t` and the running sum of the
+        // compensation terms after the first member. From the member whose
+        // running sum turns infinite, `inf_at`, the evaluator's incremental
+        // mean takes over ([`mean_fold`]), over that member and every later
+        // one; on every other row the fold runs over an empty array.
         RangeAggOp::Avg => format!(
             "  arrayCumSum(vs) AS t,\n\
-             \x20 arrayExists(x -> isInfinite(x), arrayPopFront(t)) AS inf_sum,\n\
+             \x20 arrayFirstIndex((x, j) -> j > 1 AND isInfinite(x), t, arrayEnumerate(t)) AS inf_at,\n\
              \x20 arrayMap((p, x, s) -> if(abs(p) >= abs(x), (p - s) + x, (x - s) + p),\n\
              \x20          arrayPopBack(t), arrayPopFront(vs), arrayPopFront(t)) AS terms,\n\
              \x20 toFloat64(length(vs)) AS n,\n\
-             \x20 [t[-1] / n + arrayCumSum(arrayPushFront(terms, 0.))[-1] / n,\n\
-             \x20  {}][inf_sum + 1] AS agg",
-            avg_fold("if(inf_sum, vs, [])", "fs")
+             \x20 {} AS m,\n\
+             \x20 [t[-1] / n + arrayCumSum(arrayPushFront(terms, 0.))[-1] / n, m.1 + m.2][(inf_at != 0) + 1] AS agg",
+            mean_fold()
         ),
         RangeAggOp::Count => "  toFloat64(length(vs)) AS agg".to_string(),
         // The reference's replacement rule: replace when the comparison
@@ -1665,37 +1739,22 @@ pub fn range_agg_expression(op: RangeAggOp) -> String {
     }
 }
 
-/// Part 1's `avg` over `values`, over state `(n, sum, c, incremental,
-/// mean)` named `state`: the first member raw; Kahan while the sum stays
-/// finite; on the first infinite sum the incremental mean, which absorbs
-/// that member and every later one; the split readout.
-fn avg_fold(values: &str, state: &str) -> String {
-    let n1 = "(acc.1 + 1.)";
-    let (ks, kc) = kahan_inc("x", "acc.2", "acc.3");
-    let q = format!("(({n1} - 1.) / {n1})");
-    let (im_s, im_c) = kahan_inc(
-        &format!("(x / {n1})"),
-        &format!("({q} * (acc.2 / ({n1} - 1.)))"),
-        &format!("({q} * (acc.3 / ({n1} - 1.)))"),
-    );
-    let (ii_s, ii_c) = kahan_inc(
-        &format!("(x / {n1})"),
-        &format!("({q} * acc.5)"),
-        &format!("({q} * acc.3)"),
-    );
-    let lambda = format!(
-        "(acc, x) -> if(acc.1 = 0., (1., x, 0., toUInt8(0), 0.), \
-         if(acc.4 = 1, ({n1}, acc.2, {ii_c}, toUInt8(1), {ii_s}), \
-         if(NOT isInfinite({ks}), ({n1}, {ks}, {kc}, toUInt8(0), 0.), \
-         ({n1}, acc.2, {im_c}, toUInt8(1), {im_s}))))"
-    );
-    let fold = format!(
-        "arrayFold({lambda}, {values}, CAST((0., 0., 0., 0, 0.), \
-         'Tuple(Float64, Float64, Float64, UInt8, Float64)'))"
-    );
+/// The evaluator's incremental mean from member `inf_at` on: the state is
+/// the mean and its compensation, begun from the sum and the compensation
+/// of the members before it, each over their count. A member `j` scales the
+/// state by `(j - 1) / j` and adds `value / j` by [`kahan_inc`]. Both
+/// factors are worked out once for each member, before the fold: written
+/// inside it they are repeated in the text as often as the state is read,
+/// and the statement took ClickHouse 115 ms to analyse, not 30.
+fn mean_fold() -> String {
+    let (mean, compensation) = kahan_inc("x.1", "acc.1 * x.2", "acc.2 * x.2");
+    let late = |values: &str| format!("if(inf_at = 0, [], arraySlice({values}, inf_at))");
     format!(
-        "if(({fold} AS {state}).4 = 1, {state}.5 + {state}.3, \
-         {state}.2 / {state}.1 + {state}.3 / {state}.1)"
+        "arrayFold((acc, x) -> ({mean}, {compensation}),\n\
+         \x20          arrayMap((x, j) -> (x / j, (j - 1) / j), {values}, {places}),\n\
+         \x20          (t[inf_at - 1] / (inf_at - 1), arrayCumSum(arrayPushFront(terms, 0.))[inf_at - 1] / (inf_at - 1)))",
+        values = late("vs"),
+        places = late("arrayEnumerate(vs)"),
     )
 }
 
@@ -2346,7 +2405,7 @@ SELECT gid, gi, agg FROM (
 SELECT gid, gi,
 {agg}
 FROM (
-  SELECT gid, gi, arraySort((x, r) -> r, groupArray(v), groupArray(rank)) AS vs
+  SELECT gid, gi, {VALUES_IN_ORDER}
   FROM (
 {inner}
   )
@@ -2646,7 +2705,7 @@ SELECT {cells}, gi, agg FROM (
 SELECT gx, gi,
 {agg}
 FROM (
-  SELECT gx, gi, arraySort((x, r) -> r, groupArray(v), groupArray(rank)) AS vs
+  SELECT gx, gi, {VALUES_IN_ORDER}
   FROM (
 {inner}
   )

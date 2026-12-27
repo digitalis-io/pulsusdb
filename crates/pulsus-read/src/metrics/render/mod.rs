@@ -611,10 +611,9 @@ impl Then {
         Then(bits)
     }
 
-    /// Issue #989 step P5a: this set and `continuation`. Stub.
-    #[cfg(test)]
-    pub(in crate::metrics) const fn and(self, _continuation: Continuation) -> Then {
-        self
+    /// Issue #989 step P5a: this set and `continuation`.
+    pub(in crate::metrics) const fn and(self, continuation: Continuation) -> Then {
+        Then(self.0 | 1 << continuation as u8)
     }
 
     pub(in crate::metrics) fn has(self, continuation: Continuation) -> bool {
@@ -643,8 +642,13 @@ impl Then {
 /// nothing.
 pub(in crate::metrics) fn continuation_entry(position: usize, then: Then) -> Option<String> {
     if then.has(Continuation::Follow) {
+        let read_in = if then.has(Continuation::Histograms) {
+            "; its selector is read again if their rows decline it"
+        } else {
+            ""
+        };
         Some(format!(
-            "node {position}: a second statement follows if this statement's rows show one series a group"
+            "node {position}: a second statement follows if this statement's rows show one series a group{read_in}"
         ))
     } else if !then.decides() {
         None

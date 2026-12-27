@@ -351,8 +351,8 @@ pub(super) enum StagedKind {
     Instant {
         push: GroupedPush,
         level: Option<Box<RoutedRead>>,
-        /// Stub: step P5a.
-        #[allow(dead_code)]
+        /// P5a: read raw, its selector's unsent read, sent only when its
+        /// rows decline it (`exec::folded`); `None` when they never do.
         own: Option<Box<Fallback>>,
     },
     /// Issue #904 part 6: a shape-B node whose statement reads statement R,
@@ -364,6 +364,8 @@ pub(super) enum StagedKind {
         /// covers when the push follows (`then`'s Follow) and the sentinel
         /// shows one member a group.
         window: (i64, i64),
+        /// P5a: as `Instant`'s.
+        own: Option<Box<Fallback>>,
     },
     /// Shapes A and C, a row a group and step, and today's fetch for each
     /// selector of the node, sent only on F6.
