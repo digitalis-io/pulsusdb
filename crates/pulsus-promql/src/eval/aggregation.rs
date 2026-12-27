@@ -913,8 +913,8 @@ fn aggregate_quantile(
     // query is outcome-identical to the pin's once-per-query emission).
     // Pinned by `aggregators.test:544` (`quantile without(point)(NaN,
     // data)` + `expect warn`).
-    // NaN is outside the range too (`contains` is false for NaN) — the
-    // pin's three checks collapse into one.
+    // `valid_quantile` is the one place with the bounds, NaN outside them;
+    // the pin's three checks collapse into one.
     if !valid_quantile(phi) {
         annos.warning_at(param_pos, messages::invalid_quantile_warning(phi));
     }

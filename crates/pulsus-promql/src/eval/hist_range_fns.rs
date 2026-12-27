@@ -977,8 +977,8 @@ pub fn eval_quantile_over_time_hist(
     if floats.is_empty() {
         return None;
     }
-    // NaN is outside the range too (`contains` is false for NaN) — the
-    // pin's `IsNaN(q) || q < 0 || q > 1` collapses into one check.
+    // `valid_quantile` is the one place with the bounds, NaN outside them;
+    // the pin's `IsNaN(q) || q < 0 || q > 1` collapses into one check.
     if !super::functions::valid_quantile(phi) {
         annos.warning_at(pos, messages::invalid_quantile_warning(phi));
     }
