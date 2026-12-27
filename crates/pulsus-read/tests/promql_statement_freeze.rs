@@ -106,6 +106,12 @@
 //! statements moved, and the markers after them. 42,635 bytes became 42,651,
 //! and the digest moved from `52be4aca…` to `c1971232…`.
 //!
+//! Issue #989 step P6a computes `stddev` in the database, so the entry that
+//! stood for an aggregation read in is `quantile by (status) (2, …)`, whose
+//! parameter is out of range: the same two statements, and the markers after
+//! its longer heading. 42,651 bytes became 42,656, and the digest moved from
+//! `c1971232…` to `fec3932f…`.
+//!
 //! # Every boundary in this golden is writer-emitted
 //!
 //! The writer emits `-- statement[i]` before each statement, and the live
@@ -174,7 +180,7 @@ const PINNED: &str = include_str!("golden/promql_statements.sha256");
 /// whose statement 1 holds its lookup in one scalar set.
 const ENTRIES: usize = 30;
 const LINES: usize = 801;
-const BYTES: usize = 42_651;
+const BYTES: usize = 42_656;
 /// The statements the writer's markers declare. Sixty before issue #549;
 /// four entries now send ONE statement where they sent two, and issue #579
 /// made it five.
@@ -204,7 +210,7 @@ const QUERIES: &[(&str, bool)] = &[
     ("group(http_requests_total{status=\"500\"})", false),
     ("topk(3, http_requests_total{status=\"500\"})", false),
     ("count_values(\"v\", http_requests_total{status=\"500\"})", false),
-    ("stddev by (status) (http_requests_total{status=\"500\"})", false),
+    ("quantile by (status) (2, http_requests_total{status=\"500\"})", false),
     ("histogram_quantile(0.5, http_requests_total{status=\"500\"})", false),
     ("label_replace(http_requests_total{status=\"500\"}, \"l\", \"$1\", \"status\", \"(.*)\")", false),
     ("timestamp(http_requests_total{status=\"500\"})", false),
@@ -531,7 +537,7 @@ fn the_grouped_statement_in_schemas_md_is_the_one_the_builder_renders() {
     // And the sentences beside it, which the block alone cannot carry.
     for needle in [
         "the grouped instant read (issue #549)",
-        "`min`, `max`, `count` and `group`",
+        "`min`, `max`, `count`, `group`, `stddev`, `stdvar` and `quantile`",
         "group key never enters the SQL",
         "`pushed_rows <= 2 * raw_rows`",
     ] {

@@ -81,6 +81,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use pulsus_promql::eval::binop;
+use pulsus_promql::eval::functions::valid_quantile;
 use pulsus_promql::{
     AggOp, Annotations, CancelToken, Grouping, InstantSample, Labels, PlanExpr, PlanParams,
     PromqlError, PushedNode, QueryPlan, SelectorId, group_key_of,
@@ -143,9 +144,10 @@ impl MemberCounts for usize {
 ///
 /// `min`, `max`, `count` and `group` of the readings themselves are
 /// answered whatever the members hold. `sum` and `avg` (issue #989 step
-/// P5a), and every op over readings a number was applied to (step P5c), are
-/// the evaluator's own fold over float members; a node whose rows show a
-/// histogram member is discarded and its selector read in.
+/// P5a), `stddev`, `stdvar` and `quantile` (step P6a), and every op over
+/// readings a number was applied to (step P5c), are the evaluator's own fold
+/// over float members; a node whose rows show a histogram member is
+/// discarded and its selector read in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupedOp {
     Min,
@@ -174,13 +176,13 @@ impl GroupedOp {
         }
     }
 
-    /// The one place that says which aggregations a run statement answers,
-    /// and how. `stepped`: numbers are applied to the readings first (step
-    /// P5c). A number may drop a histogram, scale it or raise an
-    /// annotation, so such a node answers over float members alone: by the
-    /// fold, whatever the op.
-    fn of(op: AggOp, stepped: bool) -> Option<Self> {
-        Some(match RangeAggOp::of(op)? {
+    /// The one place that says how a run statement answers `op` with its
+    /// parameter, for the ops [`RangeAggOp::of`] says the database computes.
+    /// `stepped`: numbers are applied to the readings first (step P5c). A
+    /// number may drop a histogram, scale it or raise an annotation, so such
+    /// a node answers over float members alone: by the fold, whatever the op.
+    fn of(op: AggOp, param: Option<&PlanExpr>, stepped: bool) -> Option<Self> {
+        Some(match RangeAggOp::of(op, param)? {
             RangeAggOp::Min if !stepped => GroupedOp::Min,
             RangeAggOp::Max if !stepped => GroupedOp::Max,
             RangeAggOp::Count if !stepped => GroupedOp::Count,
@@ -328,6 +330,28 @@ pub enum RangeAggOp {
     Min,
     Max,
     Group,
+    Stddev,
+    Stdvar,
+    Quantile(Phi),
+}
+
+/// Issue #989 step P6a: a `quantile`'s parameter where the database answers
+/// it: from 0 to 1. Any other (NaN among them) is the evaluator's, which
+/// answers it without reading the members and warns.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Phi(f64);
+
+/// No NaN is a [`Phi`].
+impl Eq for Phi {}
+
+impl Phi {
+    pub fn of(number: f64) -> Option<Self> {
+        valid_quantile(number).then_some(Phi(number))
+    }
+
+    pub fn number(self) -> f64 {
+        self.0
+    }
 }
 
 /// Issue #579: the range functions shape A computes in the database.
@@ -759,7 +783,7 @@ fn walk(
         && let Some(verdict) = verdict_of(
             *op,
             expr,
-            param.is_some(),
+            param.as_deref(),
             grouping.as_ref(),
             *expr_pos,
             plan,
@@ -841,7 +865,7 @@ fn children(parent: &PlanExpr) -> Vec<&PlanExpr> {
 fn verdict_of(
     op: AggOp,
     expr: &PlanExpr,
-    has_param: bool,
+    param: Option<&PlanExpr>,
     grouping: Option<&Grouping>,
     expr_pos: usize,
     plan: &QueryPlan,
@@ -853,7 +877,7 @@ fn verdict_of(
     match operand.leaf {
         // Shape B: issue #549's checks, at any node.
         PlanExpr::Selector(id) => {
-            let Some(op) = GroupedOp::of(op, stepped).filter(|_| !has_param) else {
+            let Some(op) = GroupedOp::of(op, param, stepped) else {
                 return Some(Err(NodeDecline::Aggregation));
             };
             let sel = plan.selectors.iter().find(|s| s.id == *id)?;
@@ -881,7 +905,7 @@ fn verdict_of(
         }
         // Shape A.
         PlanExpr::RangeFn { func, source, .. } => {
-            let Some(op) = RangeAggOp::of(op).filter(|_| !has_param) else {
+            let Some(op) = RangeAggOp::of(op, param) else {
                 return Some(Err(NodeDecline::Aggregation));
             };
             let Some(func) = PushedRangeFn::of(*func) else {
@@ -949,7 +973,7 @@ fn verdict_of(
             else {
                 return None;
             };
-            let Some(op) = RangeAggOp::of(op).filter(|_| !has_param) else {
+            let Some(op) = RangeAggOp::of(op, param) else {
                 return Some(Err(NodeDecline::Aggregation));
             };
             let (Some(lf), Some(rf)) = (PushedRangeFn::of(*lf), PushedRangeFn::of(*rf)) else {
@@ -1017,7 +1041,7 @@ fn verdict_of(
             })))
         }
         PlanExpr::OverTime { .. } | PlanExpr::OverTimeParam { .. } => {
-            Some(Err(if RangeAggOp::of(op).is_some() && !has_param {
+            Some(Err(if RangeAggOp::of(op, param).is_some() {
                 NodeDecline::RangeFunction
             } else {
                 NodeDecline::Aggregation
@@ -1665,7 +1689,10 @@ pub fn instant_node(
 }
 
 impl RangeAggOp {
-    fn of(op: AggOp) -> Option<Self> {
+    /// The one owner of which aggregations, with which parameter, the
+    /// database computes: over a plain selector ([`GroupedOp::of`]), a range
+    /// function and a join.
+    fn of(op: AggOp, param: Option<&PlanExpr>) -> Option<Self> {
         match op {
             AggOp::Sum => Some(RangeAggOp::Sum),
             AggOp::Avg => Some(RangeAggOp::Avg),
@@ -1673,6 +1700,12 @@ impl RangeAggOp {
             AggOp::Min => Some(RangeAggOp::Min),
             AggOp::Max => Some(RangeAggOp::Max),
             AggOp::Group => Some(RangeAggOp::Group),
+            AggOp::Stddev => Some(RangeAggOp::Stddev),
+            AggOp::Stdvar => Some(RangeAggOp::Stdvar),
+            AggOp::Quantile => param
+                .and_then(constant_of)
+                .and_then(Phi::of)
+                .map(RangeAggOp::Quantile),
             _ => None,
         }
     }
@@ -1796,7 +1829,7 @@ pub fn decide(shape: &GroupedShape, members: &[Member], grid: Grid) -> GroupedPu
 /// name, so for them it is ascending fingerprint (issue #579 part 2). The
 /// statements fold by a member's position in this list, never by its
 /// fingerprint: the run statement's NaN payload rule, and the
-/// shape-A statement's compensated `sum` and `avg`.
+/// folds of [`RangeAggOp`], whose answer depends on the order.
 #[allow(clippy::type_complexity)]
 fn assign_groups(
     members: &[Member],
@@ -1962,11 +1995,9 @@ mod tests {
     #[test]
     fn everything_out_of_scope_declines() {
         for query in [
-            // not one of the six
-            "stddev by (status) (m)",
-            "stdvar by (status) (m)",
+            // not one the database computes
             "topk(3, m)",
-            "quantile(0.5, m)",
+            "quantile(2, m)",
             "count_values(\"v\", m)",
             // the child is not the selector
             "max by (status) (rate(m[5m]))",
@@ -2066,8 +2097,16 @@ mod tests {
                 ("max", RangeAggOp::Max),
                 ("count", RangeAggOp::Count),
                 ("group", RangeAggOp::Group),
+                ("stddev", RangeAggOp::Stddev),
+                ("stdvar", RangeAggOp::Stdvar),
+                (
+                    "quantile",
+                    RangeAggOp::Quantile(Phi::of(0.9).expect("a quantile")),
+                ),
             ] {
-                let query = format!("{op} by (status) ({})", inside.replace('X', "m"));
+                let param = if op == "quantile" { "0.9, " } else { "" };
+                let over = |leaf: &str| format!("{param}{}", inside.replace('X', leaf));
+                let query = format!("{op} by (status) ({})", over("m"));
                 for query_params in [range_params(), params(1_000, 1_000, 0)] {
                     let offered = shape(&query, query_params, true)
                         .unwrap_or_else(|| panic!("{query} was declined"));
@@ -2075,7 +2114,7 @@ mod tests {
                     assert_eq!(steps_text(&offered.steps), want, "{query}");
                     assert_eq!(offered.steps.drops_name(), drops_name, "{query}");
                 }
-                let query = format!("{op} by (status) ({})", inside.replace('X', "rate(m[5m])"));
+                let query = format!("{op} by (status) ({})", over("rate(m[5m])"));
                 let offered = nodes(&query, range_params());
                 let [
                     PushShape {
@@ -2104,7 +2143,7 @@ mod tests {
                 NodeDecline::Operator,
             ),
             (
-                &["stddev(m * 2)", "topk(3, m * 2)"],
+                &["quantile(2, m * 2)", "topk(3, m * 2)"],
                 NodeDecline::Aggregation,
             ),
             (&["sum(m offset 5m * 2)"], NodeDecline::Selector),
@@ -2139,6 +2178,98 @@ mod tests {
         // Outside the aggregate a number is the evaluator's.
         let outside = shape("sum(m) * 8", range_params(), true).expect("eligible");
         assert!(outside.steps.is_empty());
+    }
+
+    /// **T-P6a-1**: `stddev`, `stdvar` and `quantile` are offered with their
+    /// op over a plain selector, a range function and a join; `quantile` with
+    /// a constant parameter from 0 to 1, and with no other.
+    #[test]
+    fn t_p6a_1_a_deviation_and_a_quantile_are_offered() {
+        let quantile =
+            |number: f64| RangeAggOp::Quantile(Phi::of(number).expect("a number from 0 to 1"));
+        for (aggregate, op) in [
+            ("stddev", RangeAggOp::Stddev),
+            ("stdvar", RangeAggOp::Stdvar),
+            ("quantile 0.9, ", quantile(0.9)),
+            ("quantile 0, ", quantile(0.)),
+            ("quantile 1, ", quantile(1.)),
+            ("quantile 95 / 100, ", quantile(0.95)),
+            ("quantile (1 - 0.01), ", quantile(1. - 0.01)),
+            ("quantile 2 > bool 1, ", quantile(1.)),
+        ] {
+            let (name, param) = aggregate.split_once(' ').unwrap_or((aggregate, ""));
+            for grouping in ["", "by (job) ", "without (i) "] {
+                let query = |over: &str| format!("{name} {grouping}({param}{over})");
+                let offered = nodes(&query("m"), range_params());
+                let [
+                    PushShape {
+                        kind: PushKind::Instant(instant),
+                        ..
+                    },
+                ] = &offered[..]
+                else {
+                    panic!("{}: {offered:?}", query("m"));
+                };
+                assert_eq!(instant.op, GroupedOp::Fold(op), "{}", query("m"));
+                for over in ["rate(m[5m])", "irate(m[5m])", "increase(m[5m])"] {
+                    let offered = nodes(&query(over), params(1_000, 1_000, 0));
+                    let [
+                        PushShape {
+                            kind: PushKind::Range(range),
+                            ..
+                        },
+                    ] = &offered[..]
+                    else {
+                        panic!("{}: {offered:?}", query(over));
+                    };
+                    assert_eq!(range.op, op, "{}", query(over));
+                }
+                let joined = query("rate(m[5m]) / on (i) rate(n[5m])");
+                let join = join_of(&joined, &[]);
+                assert_eq!(join.op, op, "{joined}");
+            }
+        }
+        // The evaluator answers these: a number out of range without the
+        // members and with a warning, a histogram trim of two numbers with
+        // its error; the last three may change with the step.
+        for param in [
+            "2",
+            "1.0000000000000002",
+            "1 </ 2",
+            "-0.1",
+            "NaN",
+            "Inf",
+            "-Inf",
+            "scalar(x)",
+            "time()",
+            "1 / scalar(x)",
+        ] {
+            for over in ["m", "rate(m[5m])", "rate(m[5m]) + rate(n[5m])"] {
+                assert_declines(
+                    &[&format!("quantile by (job) ({param}, {over})")],
+                    NodeDecline::Aggregation,
+                );
+            }
+        }
+        // Declined for what they are over, as `sum` is.
+        assert_declines(
+            &[
+                "stddev(m offset 5m)",
+                "quantile(0.9, rate(m[5m] offset 5m))",
+            ],
+            NodeDecline::Selector,
+        );
+        assert_declines(
+            &[
+                "stdvar(delta(m[5m]))",
+                "quantile(0.9, max_over_time(m[5m]))",
+            ],
+            NodeDecline::RangeFunction,
+        );
+        assert_declines(
+            &["stddev by (__name__) (rate(m[5m]))"],
+            NodeDecline::NameGrouping,
+        );
     }
 
     /// **T-P5a-2**: a fold's run answers its value at every point it covers
@@ -3257,12 +3388,10 @@ mod tests {
     fn f1_other_aggregations_decline_and_name_it() {
         assert_declines(
             &[
-                "stddev by (mode) (rate(m[5m]))",
-                "stdvar by (mode) (rate(m[5m]))",
-                "quantile by (mode) (0.5, rate(m[5m]))",
+                "quantile by (mode) (2, rate(m[5m]))",
                 "topk by (mode) (3, rate(m[5m]))",
                 "bottomk by (mode) (3, rate(m[5m]))",
-                "stddev by (mode) (m)",
+                "quantile by (mode) (2, m)",
                 "topk by (mode) (3, m)",
             ],
             NodeDecline::Aggregation,
@@ -3915,7 +4044,7 @@ mod tests {
         // D1.
         assert_part4_declines(
             &[
-                "stddev(rate(rx[5m]) + rate(tx[5m]))",
+                "quantile(2, rate(rx[5m]) + rate(tx[5m]))",
                 "topk(3, rate(rx[5m]) + rate(tx[5m]))",
             ],
             &[],

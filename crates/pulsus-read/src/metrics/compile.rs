@@ -381,8 +381,8 @@ impl Lower<Pql> for NodeLower {
     /// `NotYetLowered`.
     /// Which operators push is `GroupedOp::of`'s decision, not this one's.
     ///
-    /// None of the rest is `Never`: every candidate — `stddev`/`stdvar`,
-    /// the binary-operator tree — is unwritten rather than unwritable,
+    /// None of the rest is `Never`: every candidate — `topk`, the
+    /// binary-operator tree — is unwritten rather than unwritable,
     /// and a `Never` here would put a word on a public surface that no
     /// code can produce.
     fn capability(&self, _link: &PqlLink, rel: &Relation<Pql>) -> Capability {
@@ -1391,9 +1391,9 @@ mod tests {
     /// not):
     ///
     /// ```text
-    ///   mutation                               query it turns eligible    case
-    ///   widen the pushed set to Stddev         stddev by (status) (m)     1
-    ///   accept ANY child, taking the plan's    max by (status) (abs(m))   3
+    ///   mutation                               query it turns eligible     case
+    ///   answer a `quantile` of any number      quantile by (status) (2, m) 1
+    ///   accept ANY child, taking the plan's    max by (status) (abs(m))    3
     ///     single selector
     /// ```
     ///
@@ -1413,8 +1413,8 @@ mod tests {
     fn every_unpushed_query_keeps_todays_plan_byte_for_byte() {
         let cases: [(&str, &str); 3] = [
             (
-                "stddev by (status) (http_requests_total{status=\"500\"})",
-                r#"{"parts":[{"kind":"sql","name":"metric_samples","issue":"once","cut":null,"seed":null,"yields":"candidates"},{"kind":"sql","name":"metric_hist_samples","issue":"once","cut":{"why":"disjoint_sources","sources":["metric_samples","metric_hist_samples"]},"seed":null,"yields":"candidates"},{"kind":"engine","links":[1]}],"links":[{"i":0,"part":0,"stage":"Select(0)","how":"lowered","fidelity":"wider"},{"i":1,"part":2,"stage":"Aggregate(stddev)","how":"residual","why":"not_yet_lowered"}]}"#,
+                "quantile by (status) (2, http_requests_total{status=\"500\"})",
+                r#"{"parts":[{"kind":"sql","name":"metric_samples","issue":"once","cut":null,"seed":null,"yields":"candidates"},{"kind":"sql","name":"metric_hist_samples","issue":"once","cut":{"why":"disjoint_sources","sources":["metric_samples","metric_hist_samples"]},"seed":null,"yields":"candidates"},{"kind":"engine","links":[1]}],"links":[{"i":0,"part":0,"stage":"Select(0)","how":"lowered","fidelity":"wider"},{"i":1,"part":2,"stage":"Aggregate(quantile)","how":"residual","why":"not_yet_lowered"}]}"#,
             ),
             (
                 "max by (status) (rate(http_requests_total{status=\"500\"}[5m]))",

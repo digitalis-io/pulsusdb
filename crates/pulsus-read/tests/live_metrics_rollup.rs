@@ -3828,6 +3828,17 @@ fn served_tables(answer: &Answer) -> std::collections::BTreeSet<String> {
         .collect()
 }
 
+/// The aggregations the database computes over a range function.
+const AGGREGATIONS: [&str; 9] = [
+    "sum", "avg", "count", "min", "max", "group", "stddev", "stdvar", "quantile",
+];
+
+/// `agg`, its grouping and what it is over, `quantile` with 0.9.
+fn aggregated(agg: &str, grouping: &str, over: &str) -> String {
+    let param = if agg == "quantile" { "0.9, " } else { "" };
+    format!("{agg} {grouping}({param}{over})")
+}
+
 /// **T1 (issue #579 part 4): shape A over the 60 s level answers as in
 /// process.** Every aggregation, `rate` and `increase`, three groupings and
 /// two ranges, over 15 h at 2 m, 6 h at 1 m and an instant at `end − 1 h`.
@@ -3845,11 +3856,15 @@ async fn a_level_rate_aggregate_answers_as_in_process() {
         range(end - HOUR, end - HOUR, 0),
     ];
     let mut failures = Vec::new();
-    for agg in ["sum", "avg", "count", "min", "max", "group"] {
+    for agg in AGGREGATIONS {
         for function in ["rate", "increase"] {
             for grouping in ["by (instance) ", "without (device) ", ""] {
                 for range_text in ["2m15s", "5m"] {
-                    let query = format!("{agg} {grouping}({function}(p_rx_total[{range_text}]))");
+                    let query = aggregated(
+                        agg,
+                        grouping,
+                        &format!("{function}(p_rx_total[{range_text}])"),
+                    );
                     for window in &windows {
                         failures
                             .extend(pushed_against_in_process(&on, &off, &query, window).await.2);
@@ -3939,11 +3954,14 @@ async fn a_vector_match_under_an_aggregate_answers_as_in_process() {
     for comparison in ["==", "!=", ">", "<", ">=", "<="] {
         ops.push(format!("{comparison} bool"));
     }
-    for agg in ["sum", "avg", "count", "min", "max", "group"] {
+    for agg in AGGREGATIONS {
         for grouping in ["by (instance) ", "without (device) "] {
             for op in &ops {
-                let query =
-                    format!("{agg} {grouping}(rate(p_rx_total[5m]) {op} rate(p_tx_total[5m]))");
+                let query = aggregated(
+                    agg,
+                    grouping,
+                    &format!("rate(p_rx_total[5m]) {op} rate(p_tx_total[5m])"),
+                );
                 let (on_answer, off_answer, found) =
                     pushed_against_in_process(&on, &off, &query, &params).await;
                 failures.extend(found);
@@ -4189,11 +4207,15 @@ async fn a_coarse_level_aggregate_answers_as_in_process() {
             ));
         }
     };
-    for agg in ["sum", "avg", "count", "min", "max", "group"] {
+    for agg in AGGREGATIONS {
         for function in ["rate", "increase"] {
             for grouping in ["by (instance) ", "without (device) ", ""] {
                 for (range_text, params, is24) in &cases {
-                    let query = format!("{agg} {grouping}({function}(p_rx_total[{range_text}]))");
+                    let query = aggregated(
+                        agg,
+                        grouping,
+                        &format!("{function}(p_rx_total[{range_text}])"),
+                    );
                     let (_, off_answer, found) =
                         pushed_against_in_process(&on, &off, &query, params).await;
                     failures.extend(found);
@@ -4205,8 +4227,11 @@ async fn a_coarse_level_aggregate_answers_as_in_process() {
     for agg in ["sum", "max"] {
         for grouping in ["by (instance) ", "without (device) "] {
             for op in ["+", "/", ">", "> bool"] {
-                let query =
-                    format!("{agg} {grouping}(rate(p_rx_total[12m]) {op} rate(p_tx_total[12m]))");
+                let query = aggregated(
+                    agg,
+                    grouping,
+                    &format!("rate(p_rx_total[12m]) {op} rate(p_tx_total[12m])"),
+                );
                 let (_, off_answer, found) =
                     pushed_against_in_process(&on, &off, &query, &w24).await;
                 failures.extend(found);
@@ -5673,14 +5698,14 @@ async fn a_matched_binary_under_an_aggregate_answers_as_in_process() {
     let six_hours = range(end - 6 * HOUR, end, MIN);
     let fifteen_hours = range(end - 15 * HOUR, end, 2 * MIN);
     let instant = range(end - HOUR, end - HOUR, 0);
-    let every = ["sum", "avg", "count", "min", "max", "group"];
+    let every = AGGREGATIONS;
     let mut cases: Vec<(String, MetricQueryParams)> = Vec::new();
     let mut add =
         |aggs: &[&str], groupings: &[&str], binary: &str, windows: &[&MetricQueryParams]| {
             for agg in aggs {
                 for grouping in groupings {
                     for window in windows {
-                        cases.push((format!("{agg} {grouping}({binary})"), (*window).clone()));
+                        cases.push((aggregated(agg, grouping, binary), (*window).clone()));
                     }
                 }
             }
@@ -6550,6 +6575,12 @@ async fn an_instant_query_reads_the_level_as_of_its_built_bucket() {
         ("max(increase(g[8h])) + scalar(max_over_time(g[8h]))", 1.0),
         ("count(rate(g[8h])) / avg(avg_over_time(g[8h]))", 1.0),
         ("group(rate(g[8h])) + scalar(max_over_time(g[8h]))", 2.0),
+        ("stddev(rate(g[8h])) + scalar(max_over_time(g[8h]))", 1.0),
+        ("stdvar(rate(g[8h])) + scalar(max_over_time(g[8h]))", 1.0),
+        (
+            "quantile(0.9, rate(g[8h])) + scalar(max_over_time(g[8h]))",
+            1.0,
+        ),
         ("count(rate(g[3h])) / avg(avg_over_time(g[3h]))", 1.0),
         (
             "count(rate(g[8h]) == rate(g[8h])) + scalar(max_over_time(g[8h]))",
@@ -6581,14 +6612,20 @@ async fn an_instant_query_reads_the_level_as_of_its_built_bucket() {
         step_ms: 12 * HOUR,
         peer_view: None,
     };
-    for query in ["group(rate(g[8h]))", "count(rate(g[8h]))"] {
+    for (query, value) in [
+        ("group(rate(g[8h]))", 1.0),
+        ("count(rate(g[8h]))", 1.0),
+        ("stddev(rate(g[8h]))", 0.0),
+        ("stdvar(rate(g[8h]))", 0.0),
+        ("quantile(0.9, rate(g[8h]))", 0.0),
+    ] {
         let got = pushed
             .query(&tenant, &parse(query).expect("parse"), &one_step)
             .await;
         let answered = matches!(&got, Ok((QueryResult::Matrix(series), notes))
-            if notes.is_empty() && series.len() == 1 && series[0].points == [(at, 1.0)]);
+            if notes.is_empty() && series.len() == 1 && series[0].points == [(at, value)]);
         if !answered {
-            failures.push(format!("one step, {query}: {got:?}, want 1 at {at}"));
+            failures.push(format!("one step, {query}: {got:?}, want {value} at {at}"));
         }
     }
     // The newest steps alone of a range read at a level, in one bucket of it,

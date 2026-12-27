@@ -256,7 +256,7 @@ fn run_samples(
 }
 
 /// P4r review: the one policy of how an op's runs compare and which flags
-/// they carry, read by both run forms. `min`, `max`, `sum` and `avg`
+/// they carry, read by both run forms. `min`, `max` and every fold
 /// compare a value by its bits (a NaN payload that does not change stays
 /// one run, and `-0.` and `0.` differ) and carry the float and histogram
 /// flags; `count` and `group` compare by value and carry none.
@@ -611,17 +611,27 @@ impl PerSeriesRuns {
     }
 }
 
+/// What [`range_agg_expression`] answers for a group of one member of value
+/// `v`, by the same arithmetic: not `v` itself where the value is `-0.`, an
+/// infinity or NaN. A histogram reading is 0: its node is discarded.
+fn one_member_value(fold: RangeAggOp) -> &'static str {
+    match fold {
+        RangeAggOp::Sum | RangeAggOp::Avg => "if(is_hist, 0., v + 0.)",
+        RangeAggOp::Stdvar => "if(is_hist, 0., 0. + v * (v - v))",
+        RangeAggOp::Stddev => "if(is_hist, 0., sqrt(0. + v * (v - v)))",
+        RangeAggOp::Quantile(_) => "if(is_hist, 0., v * 1. + v * 0.)",
+        // Reached by a node with numbers inside it (step P5c).
+        RangeAggOp::Min | RangeAggOp::Max => "if(is_hist, 0., v)",
+        RangeAggOp::Count | RangeAggOp::Group => "1.",
+    }
+}
+
 fn per_series_runs(op: GroupedOp) -> PerSeriesRuns {
     // One member a group: the group's value at a point is its reading.
     let val = match op {
         GroupedOp::Min | GroupedOp::Max => "if(is_hist, 0., v)",
         GroupedOp::Count | GroupedOp::Group => "toUInt32(1)",
-        GroupedOp::Fold(fold) => match fold {
-            // The fold of one value: `0. + v`, so `-0.` answers `0.`.
-            RangeAggOp::Sum | RangeAggOp::Avg => "if(is_hist, 0., v + 0.)",
-            RangeAggOp::Min | RangeAggOp::Max => "if(is_hist, 0., v)",
-            RangeAggOp::Count | RangeAggOp::Group => "1.",
-        },
+        GroupedOp::Fold(fold) => one_member_value(fold),
     };
     let policy = RunPolicy::of(op);
     let (kind, out) = if policy.flags {
@@ -706,8 +716,9 @@ fn member_rank(fingerprint: &str) -> String {
 }
 
 /// The members' values at one point in member order, the input of
-/// [`range_agg_expression`], for every statement that folds: `sum` and
-/// `avg` are not associative, so the order is part of the answer. `value`
+/// [`range_agg_expression`], for every statement that folds: a
+/// floating-point sum or mean depends on the order it is taken in, so the
+/// order is part of the answer. `value`
 /// is a member's, over the rows' columns.
 fn values_in_order(value: &str) -> impl std::fmt::Display {
     std::fmt::from_fn(move |f| {
@@ -1914,6 +1925,22 @@ pub fn range_agg_expression(op: RangeAggOp) -> String {
             mean_fold()
         ),
         RangeAggOp::Count => "  toFloat64(length(vs)) AS agg".to_string(),
+        RangeAggOp::Stdvar => deviation("m.3 / m.1"),
+        RangeAggOp::Stddev => deviation("sqrt(m.3 / m.1)"),
+        // `quantile_of`: the members sorted, NaN first, and the two beside
+        // the place `phi` names, each by its weight. Members that compare
+        // equal keep their order, which shows only between `0.` and `-0.`:
+        // the zeros are taken as they stand between the two sorted parts, a
+        // seventh of the time of a sort that also compares places.
+        RangeAggOp::Quantile(phi) => format!(
+            "  arrayConcat(arrayFilter(x -> isNaN(x), vs), arraySort(arrayFilter(x -> x < 0., vs)),\n\
+             \x20             arrayFilter(x -> x = 0., vs), arraySort(arrayFilter(x -> x > 0., vs))) AS sorted,\n\
+             \x20 {} * (toFloat64(length(vs)) - 1.) AS place,\n\
+             \x20 toUInt32(floor(place)) AS below,\n\
+             \x20 place - floor(place) AS weight,\n\
+             \x20 sorted[below + 1] * (1. - weight) + sorted[least(below + 2, length(vs))] * weight AS agg",
+            number_text(phi.number())
+        ),
         // A group is here only with a member at the step.
         RangeAggOp::Group => "  toFloat64(1) AS agg".to_string(),
         // The reference's replacement rule: replace when the comparison
@@ -1933,6 +1960,16 @@ pub fn range_agg_expression(op: RangeAggOp) -> String {
             )
         }
     }
+}
+
+/// The evaluator's Welford fold: `m` is the count, the mean and the sum of
+/// the squared differences; `value` reads `agg` from it.
+fn deviation(value: &str) -> String {
+    format!(
+        "  arrayFold((acc, x) -> (acc.1 + 1., acc.2 + (x - acc.2) / (acc.1 + 1.),\n\
+         \x20                        acc.3 + (x - acc.2) * (x - (acc.2 + (x - acc.2) / (acc.1 + 1.)))), vs, (0., 0., 0.)) AS m,\n\
+         \x20 {value} AS agg"
+    )
 }
 
 /// The evaluator's incremental mean from member `inf_at` on: the state is
@@ -4245,6 +4282,8 @@ mod tests {
             "min" => RangeAggOp::Min,
             "max" => RangeAggOp::Max,
             "group" => RangeAggOp::Group,
+            "stddev" => RangeAggOp::Stddev,
+            "stdvar" => RangeAggOp::Stdvar,
             other => panic!("unknown op {other}"),
         }
     }
@@ -4409,6 +4448,9 @@ mod tests {
             RangeAggOp::Min,
             RangeAggOp::Max,
             RangeAggOp::Group,
+            RangeAggOp::Stddev,
+            RangeAggOp::Stdvar,
+            RangeAggOp::Quantile(crate::metrics::grouped::Phi::of(0.9).expect("a quantile")),
         ] {
             for func in [
                 PushedRangeFn::Rate,
@@ -5478,11 +5520,12 @@ mod tests {
         }
     }
 
-    /// The run statements of `sum` and `avg`, for both tenants, headed `--
+    /// The run statements of `ops`, each a fold, for both tenants, headed `--
     /// <op> <form> '<tenant>'`: listed raw at an instant, one row a point
     /// and one series a group, by the member statement, and at a level in
-    /// both forms: what `p5a_folds.txt` holds (T-P5a-7).
-    fn p5a_folds_text() -> String {
+    /// both forms: what `p5a_folds.txt` (T-P5a-7) and `p6a_folds.txt`
+    /// (T-P6a-3) hold.
+    fn folds_text(ops: &[RangeAggOp]) -> String {
         let (range, lo, hi) = p4r_range();
         let instant = Grid { points: 1, ..range };
         let fps: Vec<FpLiteral> = [11u128, 205, 9_000_000]
@@ -5506,7 +5549,7 @@ mod tests {
             ),
             ("t2", tenant_named("t2")),
         ] {
-            for fold in [RangeAggOp::Sum, RangeAggOp::Avg] {
+            for &fold in ops {
                 let op = GroupedOp::Fold(fold);
                 for (name, grid, until, form) in [
                     ("instant", instant, range.start_ms, RunForm::PerPoint),
@@ -5801,7 +5844,7 @@ mod tests {
     /// a group has nothing to fold.
     #[test]
     fn t_p5a_7_the_folds_statements_are_the_committed_ones() {
-        let got = p5a_folds_text();
+        let got = folds_text(&[RangeAggOp::Sum, RangeAggOp::Avg]);
         if let Ok(path) = std::env::var("P5A_WRITE") {
             std::fs::write(path, &got).expect("write the folds' texts");
         }
@@ -5823,6 +5866,119 @@ mod tests {
                 "{head}"
             );
             assert!(block.contains("AS flags"), "{head}");
+        }
+    }
+
+    /// **T-P6a-3**: the run statements of `stddev`, `stdvar` and `quantile`
+    /// are the committed ones: `sum`'s, but for the fold's text and, with one
+    /// series a group, the reading's own value.
+    #[test]
+    fn t_p6a_3_the_folds_statements_are_sums_but_for_the_value() {
+        let ops = [
+            RangeAggOp::Stddev,
+            RangeAggOp::Stdvar,
+            RangeAggOp::Quantile(crate::metrics::grouped::Phi::of(0.9).expect("a quantile")),
+        ];
+        let got = folds_text(&ops);
+        if let Ok(path) = std::env::var("P6A_WRITE") {
+            std::fs::write(path, &got).expect("write the folds' texts");
+        }
+        let want = include_str!("../../../tests/golden/promql_compiler/p6a_folds.txt");
+        assert_eq!(got, want, "T-P6a-3: the folds' texts");
+        for op in ops {
+            let as_op = folds_text(&[RangeAggOp::Sum])
+                .replace(
+                    &range_agg_expression(RangeAggOp::Sum),
+                    &range_agg_expression(op),
+                )
+                .replace(one_member_value(RangeAggOp::Sum), one_member_value(op))
+                .replace("-- Sum", &format!("-- {op:?}"));
+            assert_eq!(folds_text(&[op]), as_op, "{op:?}");
+        }
+        // Six forms, two of them with one series a group.
+        for (value, blocks) in [
+            ("sqrt(m.3 / m.1) AS agg", 8),
+            ("  m.3 / m.1 AS agg", 8),
+            ("0.9 * (toFloat64(length(vs)) - 1.) AS place", 8),
+            ("if(is_hist, 0., sqrt(0. + v * (v - v)))", 4),
+            ("if(is_hist, 0., 0. + v * (v - v))", 4),
+            ("if(is_hist, 0., v * 1. + v * 0.)", 4),
+        ] {
+            assert_eq!(got.matches(value).count(), blocks, "{value}");
+        }
+    }
+
+    /// **T-P6a-6**: with numbers inside the aggregate, the run statement of
+    /// each of the nine writes the changed reading, then its own value over
+    /// it: the group's fold, or, for one series a group, what the fold of
+    /// one value is. The three are `sum`'s but for that.
+    #[test]
+    fn t_p6a_6_a_number_inside_changes_the_reading_alone() {
+        let (range, lo, hi) = p4r_range();
+        let steps = ScalarSteps::of(vec![
+            step(JoinOp::Gt, 0.01, false, false),
+            step(JoinOp::Mul, 8., false, false),
+        ]);
+        let fps: Vec<FpLiteral> = [11u128, 205, 9_000_000]
+            .map(|value| Fingerprint::from_raw(value).sql_literal())
+            .to_vec();
+        let phi = crate::metrics::grouped::Phi::of(0.9).expect("a quantile");
+        for tenant in [
+            Tenant::from_header(None, false).expect("the empty tenant"),
+            tenant_named("t2"),
+        ] {
+            let statement = |op: RangeAggOp, gids: [u32; 3], form: RunForm| {
+                grouped_fetch(
+                    &tenant,
+                    "metric_samples",
+                    "metric_hist_samples",
+                    &fps,
+                    &gids,
+                    range,
+                    lo,
+                    hi,
+                    GroupedOp::Fold(op),
+                    &steps,
+                    RunShape::of(range, lo, hi, form),
+                )
+            };
+            let (whole, single) = ([0, 1, 0], [0, 1, 2]);
+            let of_sum = (
+                statement(RangeAggOp::Sum, whole, RunForm::PerPoint),
+                statement(RangeAggOp::Sum, single, RunForm::PerSeries),
+            );
+            let sum_of_one = "if(is_hist, 0., v + 0.)";
+            assert_eq!(of_sum.1.matches(sum_of_one).count(), 1, "{}", of_sum.1);
+            for (op, of_one) in [
+                (RangeAggOp::Sum, sum_of_one),
+                (RangeAggOp::Avg, sum_of_one),
+                (RangeAggOp::Min, "if(is_hist, 0., v)"),
+                (RangeAggOp::Max, "if(is_hist, 0., v)"),
+                (RangeAggOp::Count, "1."),
+                (RangeAggOp::Group, "1."),
+                (
+                    RangeAggOp::Stddev,
+                    "if(is_hist, 0., sqrt(0. + v * (v - v)))",
+                ),
+                (RangeAggOp::Stdvar, "if(is_hist, 0., 0. + v * (v - v))"),
+                (
+                    RangeAggOp::Quantile(phi),
+                    "if(is_hist, 0., v * 1. + v * 0.)",
+                ),
+            ] {
+                let point = statement(op, whole, RunForm::PerPoint);
+                let series = statement(op, single, RunForm::PerSeries);
+                for text in [&point, &series] {
+                    assert!(text.contains("(v * 8.0) AS v"), "{op:?}: {text}");
+                    assert!(text.contains("(v > 0.01)"), "{op:?}: {text}");
+                }
+                let folded = of_sum.0.replace(
+                    &range_agg_expression(RangeAggOp::Sum),
+                    &range_agg_expression(op),
+                );
+                assert_eq!(point, folded, "{op:?}");
+                assert_eq!(series, of_sum.1.replace(sum_of_one, of_one), "{op:?}");
+            }
         }
     }
 

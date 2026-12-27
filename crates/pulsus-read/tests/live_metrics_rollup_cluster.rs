@@ -11203,6 +11203,70 @@ fn p5a_cases(anchor: i64) -> Vec<(&'static str, &'static str, MetricQueryParams,
             false,
             2,
         ),
+        // P6a's three, each form of statement and each kind of member. A
+        // histogram is left out, and a note says so; no point where there is
+        // nothing else.
+        ("raw stddev", "stddev by (job) (gs)", raw(), false, 1),
+        ("raw quantile", "quantile(0.9, gs)", raw(), false, 1),
+        (
+            "raw quantile, one a group",
+            "quantile by (i) (0.5, gs)",
+            raw(),
+            false,
+            1,
+        ),
+        (
+            "instant quantile",
+            "quantile(0.5, gs)",
+            cc_instant(anchor),
+            false,
+            1,
+        ),
+        ("level stddev", "stddev by (job) (gs)", level(), false, 1),
+        (
+            "level quantile",
+            "quantile by (job) (0.9, gs)",
+            level_off(),
+            false,
+            1,
+        ),
+        ("long level stdvar", "stdvar(gs)", long(), false, 1),
+        ("looked up stddev", "stddev(w_total)", raw(), true, 1),
+        (
+            "no name, quantile",
+            r#"quantile by (job) (0.9, {job="x",i=~".+"})"#,
+            raw(),
+            false,
+            1,
+        ),
+        (
+            "ignored histogram quantile",
+            "quantile by (i) (0.9, h)",
+            raw(),
+            true,
+            3,
+        ),
+        (
+            "ignored histogram level stddev",
+            "stddev(h)",
+            level(),
+            false,
+            3,
+        ),
+        (
+            "mixed names, stddev",
+            r#"stddev({__name__=~"gs|h"})"#,
+            raw(),
+            false,
+            2,
+        ),
+        (
+            "mixed names, quantile",
+            r#"quantile(0.9, {__name__=~"gs|h"})"#,
+            raw(),
+            false,
+            2,
+        ),
         // One group of both kinds: no point, and a warning.
         ("mixed group", r#"avg({__name__=~"gs|h"})"#, raw(), false, 2),
     ]
@@ -11244,7 +11308,7 @@ async fn p5a_land_wide(fixture: &Fixture) {
     }
 }
 
-/// **T-P5a-6**: `sum` and `avg` over a plain selector on the cluster, both
+/// **T-P5a-6**, and P6a's three: a fold over a plain selector on the cluster, both
 /// tenants (other values), raw and at a level, listed, looked up and with
 /// no name, over floats, histograms and both: the pushed request answers
 /// what the evaluator answers over the samples read in, to the last digit,
@@ -11262,6 +11326,7 @@ async fn t_p5a_6_a_pushed_fold_answers_the_evaluator_on_the_cluster() {
     let landed = p4b_database(&pulsus_testkit::test_db("pulsus_read_it_p5a"), anchor, 0).await;
     p5a_land_wide(&landed.fixture).await;
     let stamp = format!("{}_p5a_{}", landed.fixture.db, std::process::id());
+    let no_point = |name: &str| name == "mixed group" || name.starts_with("ignored");
     let mut failures = Vec::new();
     let mut runs = Vec::new();
     for (number, (name, query, params, short, statements)) in
@@ -11308,7 +11373,7 @@ async fn t_p5a_6_a_pushed_fold_answers_the_evaluator_on_the_cluster() {
             if answers[0] != answers[1] {
                 failures.push(format!("{name} '{org}': the answers differ"));
             }
-            if answers[1].contains("labels") == (name == "mixed group") {
+            if answers[1].contains("labels") == no_point(name) {
                 failures.push(format!("{name} '{org}': {}", answers[1]));
             }
             runs.push((name, org, comment, statements, answers.swap_remove(1)));
@@ -11316,7 +11381,7 @@ async fn t_p5a_6_a_pushed_fold_answers_the_evaluator_on_the_cluster() {
     }
     // The tenants' values differ, so an answer from the other's rows shows.
     for pair in runs.chunks(2) {
-        if pair[0].0 != "mixed group" && pair[0].4 == pair[1].4 {
+        if !no_point(pair[0].0) && pair[0].4 == pair[1].4 {
             failures.push(format!("{}: both tenants answer alike", pair[0].0));
         }
     }
@@ -11341,6 +11406,11 @@ async fn t_p5a_6_a_pushed_fold_answers_the_evaluator_on_the_cluster() {
             "raw sum",
             "raw avg",
             "raw one a group",
+            "raw stddev",
+            "raw quantile",
+            "raw quantile, one a group",
+            "level stddev",
+            "level quantile",
             "instant",
             "level sum",
             "level avg",
@@ -11408,6 +11478,56 @@ fn p5c_cases(anchor: i64) -> Vec<P5cCase> {
             false,
             1,
             Some("(v * 8.0) AS v"),
+        ),
+        // P6a's three, each way a statement writes a number, and one series
+        // a group.
+        (
+            "raw stddev",
+            "stddev by (job) (gs * 8)",
+            raw(),
+            false,
+            1,
+            Some("(v * 8.0) AS v"),
+        ),
+        (
+            "raw quantile, one a group",
+            "quantile by (i) (0.9, gs / 1024)",
+            raw(),
+            false,
+            1,
+            Some("(v / 1024.0) AS v"),
+        ),
+        (
+            "level stdvar filter",
+            "stdvar by (job) (gs > 5)",
+            level(),
+            false,
+            1,
+            Some("is_hist OR fingerprint = 0 OR (v > 5.0)"),
+        ),
+        (
+            "rate raw stddev",
+            "stddev(rate(w_total[5m]) * 60)",
+            raw(),
+            false,
+            1,
+            Some("groupArray((v * 60.0))"),
+        ),
+        (
+            "rate level keyed quantile",
+            "quantile without (i) (0.9, rate(w_total[12m]) * 60)",
+            level(),
+            false,
+            1,
+            Some("(v * 60.0)"),
+        ),
+        (
+            "histogram quantile",
+            "quantile(0.9, h * 2)",
+            raw(),
+            false,
+            2,
+            Some("(v * 2.0) AS v"),
         ),
         (
             "raw filter",

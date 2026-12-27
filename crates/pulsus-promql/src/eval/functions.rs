@@ -193,8 +193,8 @@ fn eval_extrapolated(
         // startTimestamps[i+1], currPoint.T))`, recording the same addends
         // in the same order.
         Some(st) => {
-            let mut w = window::summarize_ends(samples);
-            if let Some(w) = w.as_mut().filter(|_| is_counter) {
+            let mut summary = window::summarize_ends(samples);
+            if let Some(summary) = summary.as_mut().filter(|_| is_counter) {
                 for i in 1..samples.len() {
                     let prev = &samples[i - 1];
                     let curr = &samples[i];
@@ -202,11 +202,11 @@ fn eval_extrapolated(
                         || (i < st.len()
                             && is_start_timestamp_reset(st[i - 1], prev.t_ms, st[i], curr.t_ms))
                     {
-                        w.corrections.push(prev.v);
+                        summary.corrections.push(prev.v);
                     }
                 }
             }
-            w
+            summary
         }
     }?;
     // Line 510 onward — `resultFloat = last - first`, each correction
@@ -249,11 +249,11 @@ pub fn eval_over_time(func: OverTimeFn, samples: &[Sample]) -> Option<f64> {
     match func {
         OverTimeFn::Count => Some(samples.len() as f64),
         OverTimeFn::Sum => {
-            let mut k = KahanSum::new();
+            let mut total = KahanSum::new();
             for s in samples {
-                k.add(s.v);
+                total.add(s.v);
             }
-            Some(k.value())
+            Some(total.value())
         }
         OverTimeFn::Avg => Some(eval_avg_over_time(samples)),
         OverTimeFn::Min => Some(eval_extremum_over_time(samples, WhichExtremum::Min)),
@@ -349,7 +349,7 @@ pub fn eval_over_time_param(
 /// be a divergence — the #39 lesson is "match the reference's arithmetic",
 /// not "improve" it), plus the `constY` short-circuit: a constant series
 /// returns `(0, y)` before any division, or `(NaN, NaN)` when the constant
-/// is `±Inf`. `x` is `(t_ms - intercept_time_ms) / 1e3` seconds, exactly
+/// is `±Inf`. `seconds` is `(t_ms - intercept_time_ms) / 1e3`, exactly
 /// upstream's `float64(sample.T-interceptTime) / 1e3`.
 ///
 /// Callers guarantee `samples.len() >= 2` (`deriv`/`predict_linear` both
@@ -359,21 +359,21 @@ fn linear_regression(samples: &[Sample], intercept_time_ms: i64) -> (f64, f64) {
     debug_assert!(samples.len() >= 2, "callers check < 2 samples first");
     let init_y = samples[0].v;
     let mut const_y = true;
-    let mut n = 0.0_f64;
+    let mut count = 0.0_f64;
     let mut sum_x = 0.0_f64;
     let mut sum_y = 0.0_f64;
     let mut sum_xy = 0.0_f64;
     let mut sum_x2 = 0.0_f64;
-    for (i, s) in samples.iter().enumerate() {
-        if const_y && i > 0 && s.v != init_y {
+    for (i, sample) in samples.iter().enumerate() {
+        if const_y && i > 0 && sample.v != init_y {
             const_y = false;
         }
-        n += 1.0;
-        let x = (s.t_ms - intercept_time_ms) as f64 / 1e3;
-        sum_x += x;
-        sum_y += s.v;
-        sum_xy += x * s.v;
-        sum_x2 += x * x;
+        count += 1.0;
+        let seconds = (sample.t_ms - intercept_time_ms) as f64 / 1e3;
+        sum_x += seconds;
+        sum_y += sample.v;
+        sum_xy += seconds * sample.v;
+        sum_x2 += seconds * seconds;
     }
     if const_y {
         if init_y.is_infinite() {
@@ -381,10 +381,10 @@ fn linear_regression(samples: &[Sample], intercept_time_ms: i64) -> (f64, f64) {
         }
         return (0.0, init_y);
     }
-    let cov_xy = sum_xy - sum_x * sum_y / n;
-    let var_x = sum_x2 - sum_x * sum_x / n;
+    let cov_xy = sum_xy - sum_x * sum_y / count;
+    let var_x = sum_x2 - sum_x * sum_x / count;
     let slope = cov_xy / var_x;
-    let intercept = sum_y / n - slope * sum_x / n;
+    let intercept = sum_y / count - slope * sum_x / count;
     (slope, intercept)
 }
 
@@ -439,13 +439,13 @@ fn eval_stdvar_over_time(samples: &[Sample]) -> f64 {
     let mut c_mean = 0.0_f64;
     let mut aux = 0.0_f64;
     let mut c_aux = 0.0_f64;
-    for s in samples {
+    for sample in samples {
         count += 1.0;
-        let delta = s.v - (mean + c_mean);
+        let delta = sample.v - (mean + c_mean);
         let (new_mean, new_c_mean) = kahan_inc(delta / count, mean, c_mean);
         mean = new_mean;
         c_mean = new_c_mean;
-        let (new_aux, new_c_aux) = kahan_inc(delta * (s.v - (mean + c_mean)), aux, c_aux);
+        let (new_aux, new_c_aux) = kahan_inc(delta * (sample.v - (mean + c_mean)), aux, c_aux);
         aux = new_aux;
         c_aux = new_c_aux;
     }
@@ -482,17 +482,39 @@ fn eval_ts_of_extremum(samples: &[Sample], which: TsExtremum) -> f64 {
     debug_assert!(!samples.is_empty(), "caller already checked non-empty");
     let mut extremum = samples[0].v;
     let mut ts_ms = samples[0].t_ms;
-    for s in samples {
+    for sample in samples {
         let better = match which {
-            TsExtremum::Min => s.v < extremum,
-            TsExtremum::Max => s.v > extremum,
+            TsExtremum::Min => sample.v < extremum,
+            TsExtremum::Max => sample.v > extremum,
         };
         if better || extremum.is_nan() {
-            extremum = s.v;
-            ts_ms = s.t_ms;
+            extremum = sample.v;
+            ts_ms = sample.t_ms;
         }
     }
     ts_ms as f64 / 1000.0
+}
+
+/// What a quantile asked for at `phi` answers where `phi` is not one:
+/// `-Inf` below 0, `+Inf` above 1, NaN for NaN; `None` from 0 to 1. The one
+/// place that holds the bounds. The routines that compute a quantile ask it,
+/// each keeping its own answer for no input, before or after.
+pub(crate) fn answer_outside_quantiles(phi: f64) -> Option<f64> {
+    if phi.is_nan() {
+        Some(f64::NAN)
+    } else if phi < 0.0 {
+        Some(f64::NEG_INFINITY)
+    } else if phi > 1.0 {
+        Some(f64::INFINITY)
+    } else {
+        None
+    }
+}
+
+/// Whether `phi` is a quantile. A query with any other is answered with a
+/// warning, and the database is never asked for one.
+pub fn valid_quantile(phi: f64) -> bool {
+    answer_outside_quantiles(phi).is_none()
 }
 
 /// The scalar quantile over raw values — ported from `promql/quantile.go`
@@ -508,27 +530,24 @@ fn eval_ts_of_extremum(samples: &[Sample], which: TsExtremum) -> f64 {
 /// operator — upstream's own `quantile()` is likewise the single shared
 /// implementation for all three.
 pub(crate) fn quantile_of(phi: f64, values: &mut [f64]) -> f64 {
-    if values.is_empty() || phi.is_nan() {
+    if values.is_empty() {
         return f64::NAN;
     }
-    if phi < 0.0 {
-        return f64::NEG_INFINITY;
+    if let Some(answer) = answer_outside_quantiles(phi) {
+        return answer;
     }
-    if phi > 1.0 {
-        return f64::INFINITY;
-    }
-    values.sort_by(|a, b| match (a.is_nan(), b.is_nan()) {
+    values.sort_by(|left, right| match (left.is_nan(), right.is_nan()) {
         (true, true) => std::cmp::Ordering::Equal,
         (true, false) => std::cmp::Ordering::Less,
         (false, true) => std::cmp::Ordering::Greater,
         // Total by construction: both sides are non-NaN here.
-        (false, false) => a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal),
+        (false, false) => left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal),
     });
 
-    let n = values.len() as f64;
-    let rank = phi * (n - 1.0);
+    let count = values.len() as f64;
+    let rank = phi * (count - 1.0);
     let lower_index = rank.floor().max(0.0);
-    let upper_index = (lower_index + 1.0).min(n - 1.0);
+    let upper_index = (lower_index + 1.0).min(count - 1.0);
     let weight = rank - rank.floor();
     values[lower_index as usize] * (1.0 - weight) + values[upper_index as usize] * weight
 }
@@ -572,29 +591,29 @@ fn eval_double_exponential_smoothing(
 
     let mut s0 = 0.0_f64;
     let mut s1 = samples[0].v;
-    let mut b = samples[1].v - samples[0].v;
+    let mut trend = samples[1].v - samples[0].v;
     for (i, sample) in samples.iter().enumerate().skip(1) {
         // Scale the raw value against the smoothing factor.
-        let x = sf * sample.v;
+        let from_sample = sf * sample.v;
         // Scale the last smoothed value with the trend at this point.
-        b = calc_trend_value(i - 1, tf, s0, s1, b);
-        let y = (1.0 - sf) * (s1 + b);
+        trend = calc_trend_value(i - 1, tf, s0, s1, trend);
+        let from_smoothed = (1.0 - sf) * (s1 + trend);
         s0 = s1;
-        s1 = x + y;
+        s1 = from_sample + from_smoothed;
     }
     Ok(Some(s1))
 }
 
 /// `calcTrendValue` (v3.13.0): the trend recurrence
-/// `tf*(s1-s0) + (1-tf)*b`, with the seed trend `b` passed through
+/// `tf*(s1-s0) + (1-tf)*trend`, with the seed `trend` passed through
 /// unchanged on the first iteration (`i == 0`).
-fn calc_trend_value(i: usize, tf: f64, s0: f64, s1: f64, b: f64) -> f64 {
+fn calc_trend_value(i: usize, tf: f64, s0: f64, s1: f64, trend: f64) -> f64 {
     if i == 0 {
-        return b;
+        return trend;
     }
-    let x = tf * (s1 - s0);
-    let y = (1.0 - tf) * b;
-    x + y
+    let from_change = tf * (s1 - s0);
+    let from_trend = (1.0 - tf) * trend;
+    from_change + from_trend
 }
 
 /// Which extremum [`eval_extremum_over_time`] tracks (an enum, not a
@@ -652,10 +671,10 @@ fn eval_avg_over_time(samples: &[Sample]) -> f64 {
     let mut incremental_mean = false;
     let mut count = 1.0_f64;
 
-    for (i, s) in samples[1..].iter().enumerate() {
+    for (i, sample) in samples[1..].iter().enumerate() {
         count = (i + 2) as f64;
         if !incremental_mean {
-            let (new_sum, new_c) = kahan_inc(s.v, sum, kahan_c);
+            let (new_sum, new_c) = kahan_inc(sample.v, sum, kahan_c);
             if !new_sum.is_infinite() {
                 sum = new_sum;
                 kahan_c = new_c;
@@ -667,8 +686,12 @@ fn eval_avg_over_time(samples: &[Sample]) -> f64 {
             mean = sum / (count - 1.0);
             kahan_c /= count - 1.0;
         }
-        let q = (count - 1.0) / count;
-        let (new_mean, new_c) = kahan_inc(s.v / count, q * mean, q * kahan_c);
+        let prior_weight = (count - 1.0) / count;
+        let (new_mean, new_c) = kahan_inc(
+            sample.v / count,
+            prior_weight * mean,
+            prior_weight * kahan_c,
+        );
         mean = new_mean;
         kahan_c = new_c;
     }
@@ -703,21 +726,21 @@ const MIN_NORMAL: f64 = f64::MIN_POSITIVE;
 /// ported for [`ensure_monotonic_and_ignore_small_deltas`]'s tolerance
 /// check. The stale-NaN/NaN special cases are ported for fidelity even
 /// though cumulative bucket counts are never NaN in practice.
-fn almost_equal(a: f64, b: f64, epsilon: f64) -> bool {
-    let a_stale = a.to_bits() == pulsus_model::STALE_NAN_BITS;
-    let b_stale = b.to_bits() == pulsus_model::STALE_NAN_BITS;
+fn almost_equal(left: f64, right: f64, epsilon: f64) -> bool {
+    let a_stale = left.to_bits() == pulsus_model::STALE_NAN_BITS;
+    let b_stale = right.to_bits() == pulsus_model::STALE_NAN_BITS;
     if a_stale || b_stale {
         return a_stale && b_stale;
     }
-    if a.is_nan() && b.is_nan() {
+    if left.is_nan() && right.is_nan() {
         return true;
     }
-    if a == b {
+    if left == right {
         return true;
     }
-    let abs_sum = a.abs() + b.abs();
-    let diff = (a - b).abs();
-    if a == 0.0 || b == 0.0 || abs_sum < MIN_NORMAL {
+    let abs_sum = left.abs() + right.abs();
+    let diff = (left - right).abs();
+    if left == 0.0 || right == 0.0 || abs_sum < MIN_NORMAL {
         return diff < epsilon * MIN_NORMAL;
     }
     diff / abs_sum.min(f64::MAX) < epsilon
@@ -770,8 +793,8 @@ fn ensure_monotonic_and_ignore_small_deltas(
     let mut max_bucket = f64::NEG_INFINITY;
     let mut max_diff = 0.0f64;
     let mut prev = buckets[0].count;
-    for b in &mut buckets[1..] {
-        let curr = b.count;
+    for bucket in &mut buckets[1..] {
+        let curr = bucket.count;
         if curr == prev {
             continue;
         }
@@ -779,19 +802,19 @@ fn ensure_monotonic_and_ignore_small_deltas(
             // Silently correct numerically insignificant differences from
             // floating-point precision errors, regardless of direction.
             // `prev` is NOT updated (the difference is ignored).
-            b.count = prev;
+            bucket.count = prev;
             continue;
         }
         if curr < prev {
             // Force monotonicity by removing any decreases regardless of
             // magnitude. `prev` is NOT updated (the decrease is ignored).
-            b.count = prev;
+            bucket.count = prev;
             forced_monotonic = true;
-            if b.le < min_bucket {
-                min_bucket = b.le;
+            if bucket.le < min_bucket {
+                min_bucket = bucket.le;
             }
-            if b.le > max_bucket {
-                max_bucket = b.le;
+            if bucket.le > max_bucket {
+                max_bucket = bucket.le;
             }
             let diff = prev - curr;
             if diff > max_diff {
@@ -836,14 +859,8 @@ pub fn histogram_quantile_with_monotonicity_report(
     quantile: f64,
     mut buckets: Vec<Bucket>,
 ) -> Result<(f64, MonotonicityReport), PromqlError> {
-    if quantile.is_nan() {
-        return Ok((f64::NAN, MonotonicityReport::NONE));
-    }
-    if quantile < 0.0 {
-        return Ok((f64::NEG_INFINITY, MonotonicityReport::NONE));
-    }
-    if quantile > 1.0 {
-        return Ok((f64::INFINITY, MonotonicityReport::NONE));
+    if let Some(answer) = answer_outside_quantiles(quantile) {
+        return Ok((answer, MonotonicityReport::NONE));
     }
     if buckets.is_empty() {
         return Err(PromqlError::HistogramBucket {
@@ -946,12 +963,12 @@ fn interpolate_bucket_linearly(
     upper_bound: f64,
     count: f64,
     rank: f64,
-    v: f64,
+    value: f64,
 ) -> f64 {
     if lower_bound == f64::NEG_INFINITY {
         count
     } else {
-        rank + (count - rank) * (v - lower_bound) / (upper_bound - lower_bound)
+        rank + (count - rank) * (value - lower_bound) / (upper_bound - lower_bound)
     }
 }
 
@@ -994,11 +1011,11 @@ pub fn bucket_fraction(lower: f64, upper: f64, mut buckets: Vec<Bucket>) -> f64 
         0.0
     };
 
-    for (i, b) in buckets.iter().enumerate() {
+    for (i, bucket) in buckets.iter().enumerate() {
         if i > 0 {
             lower_bound = buckets[i - 1].le;
         }
-        let upper_bound = b.le;
+        let upper_bound = bucket.le;
 
         if !lower_set && lower_bound >= lower {
             lower_rank = rank;
@@ -1013,18 +1030,18 @@ pub fn bucket_fraction(lower: f64, upper: f64, mut buckets: Vec<Bucket>) -> f64 
         }
         if !lower_set && lower_bound < lower && upper_bound > lower {
             lower_rank =
-                interpolate_bucket_linearly(lower_bound, upper_bound, b.count, rank, lower);
+                interpolate_bucket_linearly(lower_bound, upper_bound, bucket.count, rank, lower);
             lower_set = true;
         }
         if !upper_set && lower_bound < upper && upper_bound > upper {
             upper_rank =
-                interpolate_bucket_linearly(lower_bound, upper_bound, b.count, rank, upper);
+                interpolate_bucket_linearly(lower_bound, upper_bound, bucket.count, rank, upper);
             upper_set = true;
         }
         if lower_set && upper_set {
             break;
         }
-        rank = b.count;
+        rank = bucket.count;
     }
     if !lower_set || lower_rank > count {
         lower_rank = count;
@@ -1039,8 +1056,8 @@ pub fn bucket_fraction(lower: f64, upper: f64, mut buckets: Vec<Bucket>) -> f64 
 mod tests {
     use super::*;
 
-    fn s(t_ms: i64, v: f64) -> Sample {
-        Sample::float(t_ms, v)
+    fn float_at(t_ms: i64, value: f64) -> Sample {
+        Sample::float(t_ms, value)
     }
 
     // --- rate / increase / delta: edge case 2 (AC) ---
@@ -1048,25 +1065,25 @@ mod tests {
     #[test]
     fn rate_divides_increase_by_the_range_width_in_seconds() {
         // 2 samples exactly at the window edges: no extrapolation needed.
-        let samples = vec![s(0, 0.0), s(60_000, 60.0)];
-        let v = eval_range_fn(RangeFn::Rate, &samples, 60_000, 0, 60_000, None).unwrap();
-        assert!((v - 1.0).abs() < 1e-9, "got {v}");
+        let samples = vec![float_at(0, 0.0), float_at(60_000, 60.0)];
+        let answer = eval_range_fn(RangeFn::Rate, &samples, 60_000, 0, 60_000, None).unwrap();
+        assert!((answer - 1.0).abs() < 1e-9, "got {answer}");
     }
 
     #[test]
     fn increase_does_not_divide_by_the_range_width() {
-        let samples = vec![s(0, 0.0), s(60_000, 60.0)];
-        let v = eval_range_fn(RangeFn::Increase, &samples, 60_000, 0, 60_000, None).unwrap();
-        assert!((v - 60.0).abs() < 1e-9, "got {v}");
+        let samples = vec![float_at(0, 0.0), float_at(60_000, 60.0)];
+        let answer = eval_range_fn(RangeFn::Increase, &samples, 60_000, 0, 60_000, None).unwrap();
+        assert!((answer - 60.0).abs() < 1e-9, "got {answer}");
     }
 
     #[test]
     fn delta_does_not_apply_counter_reset_correction() {
         // A "drop" in a delta (gauge) series is a real negative delta, not
         // a reset to correct for.
-        let samples = vec![s(0, 10.0), s(60_000, 4.0)];
-        let v = eval_range_fn(RangeFn::Delta, &samples, 60_000, 0, 60_000, None).unwrap();
-        assert!((v - (-6.0)).abs() < 1e-9, "got {v}");
+        let samples = vec![float_at(0, 10.0), float_at(60_000, 4.0)];
+        let answer = eval_range_fn(RangeFn::Delta, &samples, 60_000, 0, 60_000, None).unwrap();
+        assert!((answer - (-6.0)).abs() < 1e-9, "got {answer}");
     }
 
     #[test]
@@ -1075,13 +1092,13 @@ mod tests {
         // sampled every minute. Corrected total increase = 100 + (40-0) =
         // 140 (the drop from 100 to 10 adds the pre-drop value 100 back).
         let samples = vec![
-            s(0, 0.0),
-            s(60_000, 100.0),
-            s(120_000, 10.0),
-            s(180_000, 40.0),
+            float_at(0, 0.0),
+            float_at(60_000, 100.0),
+            float_at(120_000, 10.0),
+            float_at(180_000, 40.0),
         ];
-        let v = eval_range_fn(RangeFn::Increase, &samples, 180_000, 0, 180_000, None).unwrap();
-        assert!((v - 140.0).abs() < 1e-9, "got {v}");
+        let answer = eval_range_fn(RangeFn::Increase, &samples, 180_000, 0, 180_000, None).unwrap();
+        assert!((answer - 140.0).abs() < 1e-9, "got {answer}");
     }
 
     #[test]
@@ -1097,15 +1114,16 @@ mod tests {
         // (duration_to_start/end = 10s, well under the 1.1x * 60s = 66s
         // threshold) -> both edges fully extrapolate by their small gap.
         let samples = vec![
-            s(30_000, 0.0),
-            s(90_000, 10.0),
-            s(150_000, 20.0),
-            s(210_000, 30.0),
+            float_at(30_000, 0.0),
+            float_at(90_000, 10.0),
+            float_at(150_000, 20.0),
+            float_at(210_000, 30.0),
         ];
-        let v = eval_range_fn(RangeFn::Delta, &samples, 200_000, 20_000, 220_000, None).unwrap();
+        let answer =
+            eval_range_fn(RangeFn::Delta, &samples, 200_000, 20_000, 220_000, None).unwrap();
         // sampled_interval = 180s, extrapolate_to = 180 + 10 + 10 = 200s
         // raw delta = 30, scale = 200/180 -> 100/3.
-        assert!((v - 100.0 / 3.0).abs() < 1e-6, "got {v}");
+        assert!((answer - 100.0 / 3.0).abs() < 1e-6, "got {answer}");
     }
 
     #[test]
@@ -1118,15 +1136,15 @@ mod tests {
         // different result from the "near the edge" case (100/3 there vs.
         // 40 here), demonstrating the AC's near-vs-far distinction.
         let samples = vec![
-            s(30_000, 0.0),
-            s(90_000, 10.0),
-            s(150_000, 20.0),
-            s(210_000, 30.0),
+            float_at(30_000, 0.0),
+            float_at(90_000, 10.0),
+            float_at(150_000, 20.0),
+            float_at(210_000, 30.0),
         ];
         // range_start = -1_000_000 (duration_to_start huge), range_end =
         // 1_000_000 (duration_to_end huge): average interval = 60s,
         // extrapolate_to = 180 + 30 + 30 = 240s (half-interval each side).
-        let v = eval_range_fn(
+        let answer = eval_range_fn(
             RangeFn::Delta,
             &samples,
             2_000_000,
@@ -1135,25 +1153,25 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!((v - 40.0).abs() < 1e-6, "got {v}");
+        assert!((answer - 40.0).abs() < 1e-6, "got {answer}");
     }
 
     #[test]
     fn a_two_sample_series_still_extrapolates() {
-        let samples = vec![s(10_000, 5.0), s(50_000, 25.0)];
-        let v = eval_range_fn(RangeFn::Increase, &samples, 60_000, 0, 60_000, None).unwrap();
+        let samples = vec![float_at(10_000, 5.0), float_at(50_000, 25.0)];
+        let answer = eval_range_fn(RangeFn::Increase, &samples, 60_000, 0, 60_000, None).unwrap();
         // sampled_interval = 40s, avg interval = 40s, threshold = 44s.
         // duration_to_start = 10s (< threshold) -> full extrapolation;
         // duration_to_end = 10s (< threshold) -> full extrapolation.
         // extrapolate_to = 40 + 10 + 10 = 60s; raw increase = 20; scale =
         // 60/40 -> 30.
-        assert!((v - 30.0).abs() < 1e-9, "got {v}");
+        assert!((answer - 30.0).abs() < 1e-9, "got {answer}");
     }
 
     #[test]
     fn fewer_than_two_samples_yields_no_result() {
         assert_eq!(
-            eval_range_fn(RangeFn::Rate, &[s(0, 1.0)], 60_000, 0, 60_000, None),
+            eval_range_fn(RangeFn::Rate, &[float_at(0, 1.0)], 60_000, 0, 60_000, None),
             None
         );
         assert_eq!(
@@ -1192,20 +1210,20 @@ mod tests {
         // independently in Python against the corpus module's own
         // algorithm during this fix's investigation).
         let samples = vec![
-            s(1_784_061_084_208, 66_846.0),
-            s(1_784_061_099_208, 68_855.0),
-            s(1_784_061_114_208, 70_858.0),
-            s(1_784_061_129_208, 72_866.0),
-            s(1_784_061_144_208, 74_905.0),
-            s(1_784_061_159_208, 76_939.0),
-            s(1_784_061_174_208, 78_951.0),
-            s(1_784_061_189_208, 80_974.0),
+            float_at(1_784_061_084_208, 66_846.0),
+            float_at(1_784_061_099_208, 68_855.0),
+            float_at(1_784_061_114_208, 70_858.0),
+            float_at(1_784_061_129_208, 72_866.0),
+            float_at(1_784_061_144_208, 74_905.0),
+            float_at(1_784_061_159_208, 76_939.0),
+            float_at(1_784_061_174_208, 78_951.0),
+            float_at(1_784_061_189_208, 80_974.0),
         ];
         let range_ms = 120_000; // `[2m]`
         let range_end_ms = 1_784_061_189_208; // the corpus's last sample ts.
         let range_start_ms = range_end_ms - range_ms;
 
-        let v = eval_range_fn(
+        let answer = eval_range_fn(
             RangeFn::Rate,
             &samples,
             range_ms,
@@ -1217,11 +1235,11 @@ mod tests {
 
         let expected = 134.552_380_952_380_93_f64;
         assert_eq!(
-            v.to_bits(),
+            answer.to_bits(),
             expected.to_bits(),
-            "got {v:?} (bits {:x}), want {expected:?} (bits {:x}) — real Prometheus's own \
+            "got {answer:?} (bits {:x}), want {expected:?} (bits {:x}) — real Prometheus's own \
              reported value for this exact input",
-            v.to_bits(),
+            answer.to_bits(),
             expected.to_bits()
         );
     }
@@ -1230,31 +1248,39 @@ mod tests {
 
     #[test]
     fn irate_uses_only_the_last_two_samples() {
-        let samples = vec![s(0, 0.0), s(60_000, 100.0), s(120_000, 130.0)];
-        let v = eval_range_fn(RangeFn::Irate, &samples, 120_000, 0, 120_000, None).unwrap();
+        let samples = vec![
+            float_at(0, 0.0),
+            float_at(60_000, 100.0),
+            float_at(120_000, 130.0),
+        ];
+        let answer = eval_range_fn(RangeFn::Irate, &samples, 120_000, 0, 120_000, None).unwrap();
         // (130 - 100) / 60s = 0.5/s
-        assert!((v - 0.5).abs() < 1e-9, "got {v}");
+        assert!((answer - 0.5).abs() < 1e-9, "got {answer}");
     }
 
     #[test]
     fn irate_treats_a_drop_as_a_reset_using_the_last_value() {
-        let samples = vec![s(0, 100.0), s(60_000, 10.0)];
-        let v = eval_range_fn(RangeFn::Irate, &samples, 60_000, 0, 60_000, None).unwrap();
-        assert!((v - (10.0 / 60.0)).abs() < 1e-9, "got {v}");
+        let samples = vec![float_at(0, 100.0), float_at(60_000, 10.0)];
+        let answer = eval_range_fn(RangeFn::Irate, &samples, 60_000, 0, 60_000, None).unwrap();
+        assert!((answer - (10.0 / 60.0)).abs() < 1e-9, "got {answer}");
     }
 
     // --- over_time ---
 
     #[test]
     fn sum_over_time_uses_kahan_summation() {
-        let samples = vec![s(0, 1e100), s(60_000, 1.0), s(120_000, -1e100)];
-        let v = eval_over_time(OverTimeFn::Sum, &samples).unwrap();
-        assert_eq!(v, 1.0);
+        let samples = vec![
+            float_at(0, 1e100),
+            float_at(60_000, 1.0),
+            float_at(120_000, -1e100),
+        ];
+        let answer = eval_over_time(OverTimeFn::Sum, &samples).unwrap();
+        assert_eq!(answer, 1.0);
     }
 
     #[test]
     fn avg_over_time_divides_by_the_sample_count() {
-        let samples = vec![s(0, 2.0), s(60_000, 4.0)];
+        let samples = vec![float_at(0, 2.0), float_at(60_000, 4.0)];
         assert_eq!(eval_over_time(OverTimeFn::Avg, &samples), Some(3.0));
     }
 
@@ -1280,16 +1306,16 @@ mod tests {
         let samples: Vec<Sample> = values
             .iter()
             .enumerate()
-            .map(|(i, &v)| s(i as i64 * 60_000, v))
+            .map(|(i, &v)| float_at(i as i64 * 60_000, v))
             .collect();
 
         let avg = eval_over_time(OverTimeFn::Avg, &samples).unwrap();
 
-        let mut k = KahanSum::new();
+        let mut total = KahanSum::new();
         for v in values {
-            k.add(v);
+            total.add(v);
         }
-        let naive_sum_then_divide = k.value() / values.len() as f64;
+        let naive_sum_then_divide = total.value() / values.len() as f64;
 
         assert_ne!(
             avg.to_bits(),
@@ -1308,10 +1334,10 @@ mod tests {
     #[test]
     fn avg_over_time_falls_back_to_incremental_mean_on_overflow() {
         let samples = vec![
-            s(0, f64::MAX),
-            s(60_000, f64::MAX),
-            s(120_000, 1.0),
-            s(180_000, 2.0),
+            float_at(0, f64::MAX),
+            float_at(60_000, f64::MAX),
+            float_at(120_000, 1.0),
+            float_at(180_000, 2.0),
         ];
         let avg = eval_over_time(OverTimeFn::Avg, &samples).unwrap();
         assert!(avg.is_finite(), "got {avg:?}");
@@ -1323,7 +1349,11 @@ mod tests {
 
     #[test]
     fn min_max_count_over_time() {
-        let samples = vec![s(0, 3.0), s(60_000, 1.0), s(120_000, 2.0)];
+        let samples = vec![
+            float_at(0, 3.0),
+            float_at(60_000, 1.0),
+            float_at(120_000, 2.0),
+        ];
         assert_eq!(eval_over_time(OverTimeFn::Min, &samples), Some(1.0));
         assert_eq!(eval_over_time(OverTimeFn::Max, &samples), Some(3.0));
         assert_eq!(eval_over_time(OverTimeFn::Count, &samples), Some(3.0));
@@ -1336,11 +1366,15 @@ mod tests {
     /// returned (`f64::min` ignores `NaN` operands entirely).
     #[test]
     fn min_over_time_all_nan_window_is_nan() {
-        let two = vec![s(0, f64::NAN), s(60_000, f64::NAN)];
-        let three = vec![s(0, f64::NAN), s(60_000, f64::NAN), s(120_000, f64::NAN)];
+        let two = vec![float_at(0, f64::NAN), float_at(60_000, f64::NAN)];
+        let three = vec![
+            float_at(0, f64::NAN),
+            float_at(60_000, f64::NAN),
+            float_at(120_000, f64::NAN),
+        ];
         for samples in [two, three] {
-            let v = eval_over_time(OverTimeFn::Min, &samples).unwrap();
-            assert!(v.is_nan(), "got {v:?}");
+            let answer = eval_over_time(OverTimeFn::Min, &samples).unwrap();
+            assert!(answer.is_nan(), "got {answer:?}");
         }
     }
 
@@ -1348,11 +1382,15 @@ mod tests {
     /// `f64::max`-fold returned `-Inf`).
     #[test]
     fn max_over_time_all_nan_window_is_nan() {
-        let two = vec![s(0, f64::NAN), s(60_000, f64::NAN)];
-        let three = vec![s(0, f64::NAN), s(60_000, f64::NAN), s(120_000, f64::NAN)];
+        let two = vec![float_at(0, f64::NAN), float_at(60_000, f64::NAN)];
+        let three = vec![
+            float_at(0, f64::NAN),
+            float_at(60_000, f64::NAN),
+            float_at(120_000, f64::NAN),
+        ];
         for samples in [two, three] {
-            let v = eval_over_time(OverTimeFn::Max, &samples).unwrap();
-            assert!(v.is_nan(), "got {v:?}");
+            let answer = eval_over_time(OverTimeFn::Max, &samples).unwrap();
+            assert!(answer.is_nan(), "got {answer:?}");
         }
     }
 
@@ -1363,13 +1401,13 @@ mod tests {
     /// observe the sign.
     #[test]
     fn min_over_time_signed_zero_tie_keeps_first() {
-        let samples = vec![s(0, 0.0_f64), s(60_000, -0.0_f64)];
-        let v = eval_over_time(OverTimeFn::Min, &samples).unwrap();
+        let samples = vec![float_at(0, 0.0_f64), float_at(60_000, -0.0_f64)];
+        let answer = eval_over_time(OverTimeFn::Min, &samples).unwrap();
         assert_eq!(
-            v.to_bits(),
+            answer.to_bits(),
             0.0_f64.to_bits(),
-            "got {v:?} (bits {:x})",
-            v.to_bits()
+            "got {answer:?} (bits {:x})",
+            answer.to_bits()
         );
     }
 
@@ -1377,13 +1415,13 @@ mod tests {
     /// -0`, first sample wins. The old `f64::max` fold returned `+0` here.
     #[test]
     fn max_over_time_signed_zero_tie_keeps_first() {
-        let samples = vec![s(0, -0.0_f64), s(60_000, 0.0_f64)];
-        let v = eval_over_time(OverTimeFn::Max, &samples).unwrap();
+        let samples = vec![float_at(0, -0.0_f64), float_at(60_000, 0.0_f64)];
+        let answer = eval_over_time(OverTimeFn::Max, &samples).unwrap();
         assert_eq!(
-            v.to_bits(),
+            answer.to_bits(),
             (-0.0_f64).to_bits(),
-            "got {v:?} (bits {:x})",
-            v.to_bits()
+            "got {answer:?} (bits {:x})",
+            answer.to_bits()
         );
     }
 
@@ -1393,7 +1431,11 @@ mod tests {
     /// is `NaN`, so once a finite sample has been seen it sticks.
     #[test]
     fn min_max_over_time_skip_interior_nan() {
-        let samples = vec![s(0, 5.0), s(60_000, f64::NAN), s(120_000, 3.0)];
+        let samples = vec![
+            float_at(0, 5.0),
+            float_at(60_000, f64::NAN),
+            float_at(120_000, 3.0),
+        ];
         assert_eq!(eval_over_time(OverTimeFn::Min, &samples), Some(3.0));
         assert_eq!(eval_over_time(OverTimeFn::Max, &samples), Some(5.0));
     }
@@ -1405,7 +1447,11 @@ mod tests {
     /// value win). Distinct from the interior-`NaN` guard above.
     #[test]
     fn min_max_over_time_leading_nan_is_replaced_by_first_finite() {
-        let samples = vec![s(0, f64::NAN), s(60_000, 5.0), s(120_000, 3.0)];
+        let samples = vec![
+            float_at(0, f64::NAN),
+            float_at(60_000, 5.0),
+            float_at(120_000, 3.0),
+        ];
         assert_eq!(eval_over_time(OverTimeFn::Min, &samples), Some(3.0));
         assert_eq!(eval_over_time(OverTimeFn::Max, &samples), Some(5.0));
     }
@@ -1436,13 +1482,13 @@ mod tests {
             (1.0, 10.0),
             (f64::INFINITY, 10.0),
         ]);
-        let q = histogram_quantile(0.5, bs).unwrap();
+        let answer = histogram_quantile(0.5, bs).unwrap();
         // rank = 5.0 -> exactly at the (0.5, 5.0) bucket boundary count;
         // b_idx finds the bucket where count >= rank, i.e. index 2 (le=0.5,
         // count=5.0). bucket_start = buckets[1].le = 0.2, count in bucket =
         // 5-2=3, rank_in_bucket = 5-2=3 -> interpolated = 0.2 + (0.5-0.2)*
         // (3/3) = 0.5.
-        assert!((q - 0.5).abs() < 1e-9, "got {q}");
+        assert!((answer - 0.5).abs() < 1e-9, "got {answer}");
     }
 
     #[test]
@@ -1454,11 +1500,11 @@ mod tests {
             (1.0, 10.0),
             (f64::INFINITY, 10.0),
         ]);
-        let q = histogram_quantile(0.9, bs).unwrap();
+        let answer = histogram_quantile(0.9, bs).unwrap();
         // rank = 9.0 -> falls in bucket le=1.0 (count 10 >= 9). bucket_start
         // = 0.5, count = 10-5=5, rank_in_bucket = 9-5=4 -> 0.5 + 0.5*(4/5)
         // = 0.9.
-        assert!((q - 0.9).abs() < 1e-9, "got {q}");
+        assert!((answer - 0.9).abs() < 1e-9, "got {answer}");
     }
 
     #[test]
@@ -1472,13 +1518,13 @@ mod tests {
             (1.0, 10.0),
             (f64::INFINITY, 10.0),
         ]);
-        let q = histogram_quantile(0.5, bs).unwrap();
+        let answer = histogram_quantile(0.5, bs).unwrap();
         // After forcing monotonicity: le=0.5 count becomes 5 (clamped up
         // from 3). rank = 5.0 falls exactly at le=0.2 or le=0.5 (both count
         // 5) -> b_idx finds the first with count >= rank, index 1 (le=0.2).
         // bucket_start = buckets[0].le = 0.1, count = 5-1=4, rank_in_bucket
         // = 5-1=4 -> 0.1 + 0.1*(4/4) = 0.2.
-        assert!((q - 0.2).abs() < 1e-9, "got {q}");
+        assert!((answer - 0.2).abs() < 1e-9, "got {answer}");
     }
 
     #[test]
@@ -1495,15 +1541,15 @@ mod tests {
         // interpolate against, so the result is NaN — never a fabricated
         // wrong quantile.
         let bs = buckets(&[(f64::INFINITY, 10.0)]);
-        let q = histogram_quantile(0.5, bs).unwrap();
-        assert!(q.is_nan());
+        let answer = histogram_quantile(0.5, bs).unwrap();
+        assert!(answer.is_nan());
     }
 
     #[test]
     fn histogram_quantile_of_zero_total_observations_is_nan() {
         let bs = buckets(&[(0.1, 0.0), (f64::INFINITY, 0.0)]);
-        let q = histogram_quantile(0.5, bs).unwrap();
-        assert!(q.is_nan());
+        let answer = histogram_quantile(0.5, bs).unwrap();
+        assert!(answer.is_nan());
     }
 
     #[test]
@@ -1514,6 +1560,76 @@ mod tests {
             f64::NEG_INFINITY
         );
         assert_eq!(histogram_quantile(1.5, bs).unwrap(), f64::INFINITY);
+    }
+
+    /// Issue #989 step P6a (T-P6a-7): the three routines that compute a
+    /// quantile and [`valid_quantile`] agree on the bounds, to the next
+    /// float past each; each keeps its own answer for no input.
+    #[test]
+    fn t_p6a_7_every_quantile_routine_has_the_same_bounds() {
+        use crate::eval::histogram_fns::histogram_quantile as native_quantile;
+        let native = |phi: f64, count: f64| {
+            let histogram = pulsus_model::FloatHistogram {
+                counter_reset_hint: pulsus_model::CounterResetHint::Unknown,
+                schema: 0,
+                zero_threshold: 1.0,
+                zero_count: count,
+                count,
+                sum: count,
+                positive_spans: vec![],
+                negative_spans: vec![],
+                positive_buckets: vec![],
+                negative_buckets: vec![],
+                custom_values: vec![],
+            };
+            native_quantile(
+                phi,
+                &histogram,
+                "",
+                0,
+                &mut crate::annotations::Annotations::new(),
+            )
+        };
+        let classic = buckets(&[(1.0, 2.0), (2.0, 4.0), (f64::INFINITY, 4.0)]);
+        let told = |answer: f64| match answer {
+            f64::NEG_INFINITY => "-Inf",
+            f64::INFINITY => "+Inf",
+            other if other.is_nan() => "NaN",
+            _ => "a number",
+        };
+        for (phi, expected) in [
+            (f64::NEG_INFINITY, "-Inf"),
+            (-0.1, "-Inf"),
+            (-5e-324, "-Inf"),
+            (-0.0, "a number"),
+            (0.0, "a number"),
+            (0.5, "a number"),
+            (1.0, "a number"),
+            (1.0000000000000002, "+Inf"),
+            (95.0, "+Inf"),
+            (f64::INFINITY, "+Inf"),
+            (f64::NAN, "NaN"),
+        ] {
+            let inside = expected == "a number";
+            assert_eq!(valid_quantile(phi), inside, "{phi:?}");
+            assert_eq!(told(quantile_of(phi, &mut [3.0, 1.0])), expected, "{phi:?}");
+            assert_eq!(
+                told(histogram_quantile(phi, classic.clone()).unwrap()),
+                expected,
+                "{phi:?}"
+            );
+            assert_eq!(told(native(phi, 4.0)), expected, "{phi:?}");
+            // No input: NaN for values whatever the number; for buckets and
+            // for a native histogram the number is looked at first.
+            assert_eq!(told(quantile_of(phi, &mut [])), "NaN", "{phi:?}");
+            assert_eq!(
+                histogram_quantile(phi, vec![]).ok().map(told),
+                (!inside).then_some(expected),
+                "{phi:?}"
+            );
+            let empty = if inside { "NaN" } else { expected };
+            assert_eq!(told(native(phi, 0.0)), empty, "{phi:?}");
+        }
     }
 
     // --- histogram_quantile lowest-bucket rules (#164): the pinned
@@ -1532,8 +1648,8 @@ mod tests {
             (0.3, 20.0),
             (f64::INFINITY, 20.0),
         ]);
-        let q = histogram_quantile(0.0, bs).unwrap();
-        assert_eq!(q, -0.25, "got {q}");
+        let answer = histogram_quantile(0.0, bs).unwrap();
+        assert_eq!(answer, -0.25, "got {answer}");
     }
 
     #[test]
@@ -1548,8 +1664,8 @@ mod tests {
             (1.0, 110.0),
             (f64::INFINITY, 120.0),
         ]);
-        let q = histogram_quantile(0.2, bs).unwrap();
-        assert!((q - 0.048).abs() < 1e-12, "got {q}");
+        let answer = histogram_quantile(0.2, bs).unwrap();
+        assert!((answer - 0.048).abs() < 1e-12, "got {answer}");
     }
 
     #[test]
@@ -1579,8 +1695,8 @@ mod tests {
         // default arm (quantile.go:156-167) and computes 0 + 0.1*(0/0) =
         // NaN — the pin has no count guard.
         let bs = buckets(&[(0.1, 0.0), (f64::INFINITY, 10.0)]);
-        let q = histogram_quantile(0.0, bs).unwrap();
-        assert!(q.is_nan(), "got {q}");
+        let answer = histogram_quantile(0.0, bs).unwrap();
+        assert!(answer.is_nan(), "got {answer}");
     }
 
     // --- ensure_monotonic_and_ignore_small_deltas (M7-A5b-i: the
@@ -1598,13 +1714,13 @@ mod tests {
         assert_eq!(report.max_bucket, 0.5);
         assert_eq!(report.max_diff, 2.0);
         // The clamped quantile verdict is unchanged from the pre-A5b port.
-        let (q, report) = histogram_quantile_with_monotonicity_report(
+        let (answer, report) = histogram_quantile_with_monotonicity_report(
             0.5,
             buckets(&[(0.1, 5.0), (0.5, 3.0), (f64::INFINITY, 10.0)]),
         )
         .unwrap();
         assert!(report.forced);
-        assert!(q.is_finite());
+        assert!(answer.is_finite());
     }
 
     #[test]
@@ -1671,9 +1787,9 @@ mod tests {
                 count: 5.0,
             },
         ];
-        let (q, report) = histogram_quantile_with_monotonicity_report(0.5, bs).unwrap();
+        let (answer, report) = histogram_quantile_with_monotonicity_report(0.5, bs).unwrap();
         assert!(!report.forced, "a coalesced duplicate is not a decrease");
-        assert!(q.is_finite());
+        assert!(answer.is_finite());
     }
 
     // --- bucket_fraction: classic-le histogram_fraction counterpart ---
@@ -1699,16 +1815,19 @@ mod tests {
     #[test]
     fn bucket_fraction_full_range_is_one() {
         let bs = buckets(&[(1.0, 5.0), (f64::INFINITY, 10.0)]);
-        let f = bucket_fraction(f64::NEG_INFINITY, f64::INFINITY, bs);
-        assert!((f - 1.0).abs() < 1e-12, "got {f}");
+        let fraction = bucket_fraction(f64::NEG_INFINITY, f64::INFINITY, bs);
+        assert!((fraction - 1.0).abs() < 1e-12, "got {fraction}");
     }
 
     #[test]
     fn bucket_fraction_is_inverse_of_histogram_quantile_at_the_same_point() {
         let bs = buckets(&[(1.0, 5.0), (2.0, 8.0), (f64::INFINITY, 10.0)]);
-        let q = histogram_quantile(0.5, bs.clone()).unwrap();
-        let f = bucket_fraction(f64::NEG_INFINITY, q, bs);
-        assert!((f - 0.5).abs() < 1e-9, "quantile={q} fraction={f}");
+        let median = histogram_quantile(0.5, bs.clone()).unwrap();
+        let fraction = bucket_fraction(f64::NEG_INFINITY, median, bs);
+        assert!(
+            (fraction - 0.5).abs() < 1e-9,
+            "quantile={median} fraction={fraction}"
+        );
     }
 
     #[test]
@@ -1731,8 +1850,8 @@ mod tests {
         ];
         // All 5 observations are at/below 1.0 (coalesced le=1.0 count=5),
         // so the full range [−Inf, +Inf) fraction is 1.0.
-        let f = bucket_fraction(f64::NEG_INFINITY, f64::INFINITY, bs);
-        assert!((f - 1.0).abs() < 1e-12, "got {f}");
+        let fraction = bucket_fraction(f64::NEG_INFINITY, f64::INFINITY, bs);
+        assert!((fraction - 1.0).abs() < 1e-12, "got {fraction}");
     }
 
     // =======================================================================
@@ -1750,7 +1869,11 @@ mod tests {
     /// any division (upstream linearRegression).
     #[test]
     fn deriv_and_predict_linear_of_a_constant_series_short_circuit_to_zero_slope() {
-        let samples = vec![s(0, 5.0), s(60_000, 5.0), s(120_000, 5.0)];
+        let samples = vec![
+            float_at(0, 5.0),
+            float_at(60_000, 5.0),
+            float_at(120_000, 5.0),
+        ];
         assert_eq!(eval_over_time(OverTimeFn::Deriv, &samples), Some(0.0));
         // predict = 0 * t + 5 exactly, regardless of duration/intercept time.
         assert_eq!(
@@ -1765,14 +1888,24 @@ mod tests {
     #[test]
     fn deriv_and_predict_linear_of_a_constant_infinite_series_are_nan() {
         for inf in [f64::INFINITY, f64::NEG_INFINITY] {
-            let samples = vec![s(0, inf), s(60_000, inf), s(120_000, inf)];
-            let d = eval_over_time(OverTimeFn::Deriv, &samples).unwrap();
-            assert!(d.is_nan(), "constant {inf} deriv must be NaN, got {d}");
-            let p =
+            let samples = vec![
+                float_at(0, inf),
+                float_at(60_000, inf),
+                float_at(120_000, inf),
+            ];
+            let slope = eval_over_time(OverTimeFn::Deriv, &samples).unwrap();
+            assert!(
+                slope.is_nan(),
+                "constant {inf} deriv must be NaN, got {slope}"
+            );
+            let predicted =
                 eval_over_time_param(OverTimeParamFn::PredictLinear, &samples, &[600.0], 120_000)
                     .unwrap()
                     .unwrap();
-            assert!(p.is_nan(), "constant {inf} predict must be NaN, got {p}");
+            assert!(
+                predicted.is_nan(),
+                "constant {inf} predict must be NaN, got {predicted}"
+            );
         }
     }
 
@@ -1788,11 +1921,11 @@ mod tests {
         let samples: Vec<Sample> = vals
             .iter()
             .enumerate()
-            .map(|(i, &v)| s(i as i64 * 300_000, v))
+            .map(|(i, &v)| float_at(i as i64 * 300_000, v))
             .collect();
-        let d = eval_over_time(OverTimeFn::Deriv, &samples).unwrap();
+        let slope = eval_over_time(OverTimeFn::Deriv, &samples).unwrap();
         let expected = 0.010_606_060_606_060_607_f64;
-        assert_eq!(d.to_bits(), expected.to_bits(), "got {d:?}");
+        assert_eq!(slope.to_bits(), expected.to_bits(), "got {slope:?}");
     }
 
     /// The upstream `predict_linear(testcounter_reset_middle_total[50m],
@@ -1807,9 +1940,9 @@ mod tests {
         let samples: Vec<Sample> = vals
             .iter()
             .enumerate()
-            .map(|(i, &v)| s((i as i64 + 1) * 300_000, v))
+            .map(|(i, &v)| float_at((i as i64 + 1) * 300_000, v))
             .collect();
-        let p = eval_over_time_param(
+        let predicted = eval_over_time_param(
             OverTimeParamFn::PredictLinear,
             &samples,
             &[3600.0],
@@ -1817,7 +1950,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(p.to_bits(), 70.0_f64.to_bits(), "got {p:?}");
+        assert_eq!(predicted.to_bits(), 70.0_f64.to_bits(), "got {predicted:?}");
     }
 
     /// The intercept-timestamp convention isolated on a 2-sample series
@@ -1826,7 +1959,7 @@ mod tests {
     /// anchoring at samples[0] (1s) would instead give 21 — pinned apart.
     #[test]
     fn predict_linear_anchors_the_intercept_at_the_step_time_not_the_first_sample() {
-        let samples = vec![s(1_000, 1.0), s(2_000, 3.0)];
+        let samples = vec![float_at(1_000, 1.0), float_at(2_000, 3.0)];
         let at_step =
             eval_over_time_param(OverTimeParamFn::PredictLinear, &samples, &[10.0], 2_000)
                 .unwrap()
@@ -1865,7 +1998,7 @@ mod tests {
         let samples: Vec<Sample> = vals
             .iter()
             .enumerate()
-            .map(|(i, &v)| s(i as i64 * 60_000, v))
+            .map(|(i, &v)| float_at(i as i64 * 60_000, v))
             .collect();
         // deriv = the regression slope anchored at samples[0].
         let slope = eval_over_time(OverTimeFn::Deriv, &samples).unwrap();
@@ -1889,9 +2022,15 @@ mod tests {
 
     #[test]
     fn deriv_and_predict_linear_need_at_least_two_samples() {
-        assert_eq!(eval_over_time(OverTimeFn::Deriv, &[s(0, 1.0)]), None);
+        assert_eq!(eval_over_time(OverTimeFn::Deriv, &[float_at(0, 1.0)]), None);
         assert_eq!(
-            eval_over_time_param(OverTimeParamFn::PredictLinear, &[s(0, 1.0)], &[60.0], 0).unwrap(),
+            eval_over_time_param(
+                OverTimeParamFn::PredictLinear,
+                &[float_at(0, 1.0)],
+                &[60.0],
+                0
+            )
+            .unwrap(),
             None
         );
     }
@@ -1903,19 +2042,22 @@ mod tests {
         // The upstream fixture: 0 50 100 50 -> idelta = -50 (no
         // counter-reset branch in non-rate mode, no per-second division).
         let samples = vec![
-            s(0, 0.0),
-            s(300_000, 50.0),
-            s(600_000, 100.0),
-            s(900_000, 50.0),
+            float_at(0, 0.0),
+            float_at(300_000, 50.0),
+            float_at(600_000, 100.0),
+            float_at(900_000, 50.0),
         ];
-        let v = eval_over_time(OverTimeFn::Idelta, &samples).unwrap();
-        assert_eq!(v.to_bits(), (-50.0_f64).to_bits());
+        let answer = eval_over_time(OverTimeFn::Idelta, &samples).unwrap();
+        assert_eq!(answer.to_bits(), (-50.0_f64).to_bits());
     }
 
     #[test]
     fn idelta_with_fewer_than_two_samples_yields_no_result() {
         assert_eq!(eval_over_time(OverTimeFn::Idelta, &[]), None);
-        assert_eq!(eval_over_time(OverTimeFn::Idelta, &[s(0, 1.0)]), None);
+        assert_eq!(
+            eval_over_time(OverTimeFn::Idelta, &[float_at(0, 1.0)]),
+            None
+        );
     }
 
     /// The shared `instantValue` zero-interval drop (#67 review round-1
@@ -1923,7 +2065,11 @@ mod tests {
     /// mode — never a `v2 - v1` over a zero interval.
     #[test]
     fn idelta_with_equal_final_two_timestamps_yields_no_result() {
-        let samples = vec![s(0, 1.0), s(60_000, 2.0), s(60_000, 5.0)];
+        let samples = vec![
+            float_at(0, 1.0),
+            float_at(60_000, 2.0),
+            float_at(60_000, 5.0),
+        ];
         assert_eq!(eval_over_time(OverTimeFn::Idelta, &samples), None);
     }
 
@@ -1941,7 +2087,7 @@ mod tests {
             let samples: Vec<Sample> = vals
                 .iter()
                 .enumerate()
-                .map(|(i, &v)| s(i as i64 * 300_000, v))
+                .map(|(i, &v)| float_at(i as i64 * 300_000, v))
                 .collect();
             assert_eq!(
                 eval_over_time(OverTimeFn::Resets, &samples),
@@ -1955,18 +2101,29 @@ mod tests {
     fn resets_never_counts_nan_adjacent_pairs() {
         // IEEE `<` is false for any NaN operand, so 0 -> NaN -> 0 has no
         // reset; a single sample has 0 resets (not absent).
-        let samples = vec![s(0, 0.0), s(300_000, f64::NAN), s(600_000, 0.0)];
+        let samples = vec![
+            float_at(0, 0.0),
+            float_at(300_000, f64::NAN),
+            float_at(600_000, 0.0),
+        ];
         assert_eq!(eval_over_time(OverTimeFn::Resets, &samples), Some(0.0));
-        assert_eq!(eval_over_time(OverTimeFn::Resets, &[s(0, 7.0)]), Some(0.0));
+        assert_eq!(
+            eval_over_time(OverTimeFn::Resets, &[float_at(0, 7.0)]),
+            Some(0.0)
+        );
     }
 
     #[test]
     fn changes_counts_value_changes_including_one_sided_nan_transitions() {
         // The upstream NaN fixture: NaN NaN NaN -> 0 (NaN <-> NaN never
         // counts); 0 NaN 0 -> 2 (each one-sided NaN transition counts).
-        let all_nan: Vec<Sample> = (0..3).map(|i| s(i * 300_000, f64::NAN)).collect();
+        let all_nan: Vec<Sample> = (0..3).map(|i| float_at(i * 300_000, f64::NAN)).collect();
         assert_eq!(eval_over_time(OverTimeFn::Changes, &all_nan), Some(0.0));
-        let one_sided = vec![s(0, 0.0), s(300_000, f64::NAN), s(600_000, 0.0)];
+        let one_sided = vec![
+            float_at(0, 0.0),
+            float_at(300_000, f64::NAN),
+            float_at(600_000, 0.0),
+        ];
         assert_eq!(eval_over_time(OverTimeFn::Changes, &one_sided), Some(2.0));
         // The counter fixture row, all 10 samples: 1 2 3 0 1 0 0 1 2 0 ->
         // 8 changes (the 0 -> 0 pair at indices 5,6 is the only
@@ -1976,10 +2133,13 @@ mod tests {
         let counter: Vec<Sample> = [1.0, 2.0, 3.0, 0.0, 1.0, 0.0, 0.0, 1.0, 2.0, 0.0]
             .iter()
             .enumerate()
-            .map(|(i, &v)| s(i as i64 * 300_000, v))
+            .map(|(i, &v)| float_at(i as i64 * 300_000, v))
             .collect();
         assert_eq!(eval_over_time(OverTimeFn::Changes, &counter), Some(8.0));
-        assert_eq!(eval_over_time(OverTimeFn::Changes, &[s(0, 7.0)]), Some(0.0));
+        assert_eq!(
+            eval_over_time(OverTimeFn::Changes, &[float_at(0, 7.0)]),
+            Some(0.0)
+        );
     }
 
     // --- stddev_over_time / stdvar_over_time ---
@@ -1994,7 +2154,7 @@ mod tests {
         let samples: Vec<Sample> = [0.0, 8.0, 8.0, 2.0, 3.0]
             .iter()
             .enumerate()
-            .map(|(i, &v)| s(i as i64 * 10_000, v))
+            .map(|(i, &v)| float_at(i as i64 * 10_000, v))
             .collect();
         let var = eval_over_time(OverTimeFn::Stdvar, &samples).unwrap();
         assert_eq!(
@@ -2013,12 +2173,15 @@ mod tests {
     #[test]
     fn stdvar_over_time_of_a_constant_series_is_exactly_zero() {
         let samples: Vec<Sample> = (0..3)
-            .map(|i| s(i * 10_000, 1.599_050_563_727_786_8))
+            .map(|i| float_at(i * 10_000, 1.599_050_563_727_786_8))
             .collect();
         assert_eq!(eval_over_time(OverTimeFn::Stdvar, &samples), Some(0.0));
         assert_eq!(eval_over_time(OverTimeFn::Stddev, &samples), Some(0.0));
         // A single sample is variance 0, not absent.
-        assert_eq!(eval_over_time(OverTimeFn::Stdvar, &[s(0, 9.0)]), Some(0.0));
+        assert_eq!(
+            eval_over_time(OverTimeFn::Stdvar, &[float_at(0, 9.0)]),
+            Some(0.0)
+        );
     }
 
     // --- quantile_over_time / mad_over_time ---
@@ -2027,7 +2190,7 @@ mod tests {
         let samples: Vec<Sample> = vals
             .iter()
             .enumerate()
-            .map(|(i, &v)| s(i as i64 * 10_000, v))
+            .map(|(i, &v)| float_at(i as i64 * 10_000, v))
             .collect();
         eval_over_time_param(OverTimeParamFn::Quantile, &samples, &[phi], 0)
             .expect("quantile_over_time never errors")
@@ -2041,8 +2204,8 @@ mod tests {
         // the 2nd and 3rd sorted values.
         assert_eq!(quantile_ot(0.5, &[1.0, 3.0, 2.0, 4.0]), Some(2.5));
         // Two samples 0 1 at φ=0.8 -> 0.8 (upstream fixture).
-        let v = quantile_ot(0.8, &[0.0, 1.0]).unwrap();
-        assert!((v - 0.8).abs() < 1e-12, "got {v}");
+        let answer = quantile_ot(0.8, &[0.0, 1.0]).unwrap();
+        assert!((answer - 0.8).abs() < 1e-12, "got {answer}");
     }
 
     /// NaN samples sort FIRST (upstream vectorByValueHeap's Less), so
@@ -2051,8 +2214,8 @@ mod tests {
     fn quantile_over_time_sorts_nan_samples_first() {
         assert_eq!(quantile_ot(0.5, &[f64::NAN, 0.0, 1.0]), Some(0.0));
         assert_eq!(quantile_ot(0.5, &[0.0, f64::NAN, 1.0]), Some(0.0));
-        let v = quantile_ot(0.0, &[0.0, f64::NAN, 1.0]).unwrap();
-        assert!(v.is_nan(), "φ=0 selects the NaN rank, got {v}");
+        let answer = quantile_ot(0.0, &[0.0, f64::NAN, 1.0]).unwrap();
+        assert!(answer.is_nan(), "φ=0 selects the NaN rank, got {answer}");
     }
 
     /// Out-of-range/NaN φ clamps — NEVER an error (#67 plan v2 Δ5, the
@@ -2061,8 +2224,8 @@ mod tests {
     fn quantile_over_time_clamps_out_of_range_phi_without_error() {
         assert_eq!(quantile_ot(-1.0, &[0.0, 1.0]), Some(f64::NEG_INFINITY));
         assert_eq!(quantile_ot(2.0, &[0.0, 1.0]), Some(f64::INFINITY));
-        let v = quantile_ot(f64::NAN, &[0.0, 1.0]).unwrap();
-        assert!(v.is_nan(), "got {v}");
+        let answer = quantile_ot(f64::NAN, &[0.0, 1.0]).unwrap();
+        assert!(answer.is_nan(), "got {answer}");
         // An empty window is absent regardless of φ (upstream returns
         // before ranging φ).
         assert_eq!(quantile_ot(2.0, &[]), None);
@@ -2075,7 +2238,7 @@ mod tests {
         let samples: Vec<Sample> = [6.0, 2.0, 1.0, 999.0, 1.0, 2.0]
             .iter()
             .enumerate()
-            .map(|(i, &v)| s(i as i64 * 10_000, v))
+            .map(|(i, &v)| float_at(i as i64 * 10_000, v))
             .collect();
         assert_eq!(eval_over_time(OverTimeFn::Mad, &samples), Some(1.0));
     }
@@ -2084,7 +2247,11 @@ mod tests {
 
     #[test]
     fn last_first_present_over_time_are_positional() {
-        let samples = vec![s(0, 5.0), s(10_000, 7.0), s(20_000, 3.0)];
+        let samples = vec![
+            float_at(0, 5.0),
+            float_at(10_000, 7.0),
+            float_at(20_000, 3.0),
+        ];
         assert_eq!(eval_over_time(OverTimeFn::Last, &samples), Some(3.0));
         assert_eq!(eval_over_time(OverTimeFn::First, &samples), Some(5.0));
         assert_eq!(eval_over_time(OverTimeFn::Present, &samples), Some(1.0));
@@ -2095,7 +2262,11 @@ mod tests {
 
     #[test]
     fn ts_of_first_and_last_over_time_are_positional_timestamps_in_seconds() {
-        let samples = vec![s(10_500, 5.0), s(20_500, 7.0), s(30_500, 3.0)];
+        let samples = vec![
+            float_at(10_500, 5.0),
+            float_at(20_500, 7.0),
+            float_at(30_500, 3.0),
+        ];
         assert_eq!(eval_over_time(OverTimeFn::TsOfFirst, &samples), Some(10.5));
         assert_eq!(eval_over_time(OverTimeFn::TsOfLast, &samples), Some(30.5));
     }
@@ -2104,7 +2275,12 @@ mod tests {
     /// review round-1 Δ4).
     #[test]
     fn ts_of_min_max_over_time_keep_the_first_equal_extremum() {
-        let samples = vec![s(0, 1.0), s(10_000, 3.0), s(20_000, 3.0), s(30_000, 1.0)];
+        let samples = vec![
+            float_at(0, 1.0),
+            float_at(10_000, 3.0),
+            float_at(20_000, 3.0),
+            float_at(30_000, 1.0),
+        ];
         assert_eq!(eval_over_time(OverTimeFn::TsOfMax, &samples), Some(10.0));
         assert_eq!(eval_over_time(OverTimeFn::TsOfMin, &samples), Some(0.0));
     }
@@ -2113,7 +2289,11 @@ mod tests {
     /// `|| IsNaN(extremum)` disjunct), then ordinary comparison resumes.
     #[test]
     fn ts_of_min_max_over_time_replace_a_leading_nan() {
-        let samples = vec![s(0, f64::NAN), s(10_000, 5.0), s(20_000, 2.0)];
+        let samples = vec![
+            float_at(0, f64::NAN),
+            float_at(10_000, 5.0),
+            float_at(20_000, 2.0),
+        ];
         assert_eq!(eval_over_time(OverTimeFn::TsOfMax, &samples), Some(10.0));
         assert_eq!(eval_over_time(OverTimeFn::TsOfMin, &samples), Some(20.0));
     }
@@ -2122,7 +2302,7 @@ mod tests {
     /// LAST sample's timestamp wins.
     #[test]
     fn ts_of_min_max_over_time_of_an_all_nan_window_select_the_last_sample() {
-        let samples: Vec<Sample> = (0..3).map(|i| s(i * 10_000, f64::NAN)).collect();
+        let samples: Vec<Sample> = (0..3).map(|i| float_at(i * 10_000, f64::NAN)).collect();
         assert_eq!(eval_over_time(OverTimeFn::TsOfMax, &samples), Some(20.0));
         assert_eq!(eval_over_time(OverTimeFn::TsOfMin, &samples), Some(20.0));
     }
@@ -2136,9 +2316,9 @@ mod tests {
         let samples: Vec<Sample> = [1.0, 4.0, 9.0, 16.0, 25.0]
             .iter()
             .enumerate()
-            .map(|(i, &v)| s(i as i64 * 10_000, v))
+            .map(|(i, &v)| float_at(i as i64 * 10_000, v))
             .collect();
-        let v = eval_over_time_param(
+        let answer = eval_over_time_param(
             OverTimeParamFn::DoubleExpSmoothing,
             &samples,
             &[0.5, 0.5],
@@ -2146,12 +2326,12 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(v.to_bits(), 21.6875_f64.to_bits(), "got {v:?}");
+        assert_eq!(answer.to_bits(), 21.6875_f64.to_bits(), "got {answer:?}");
     }
 
     #[test]
     fn double_exponential_smoothing_needs_at_least_two_samples() {
-        let one = [s(0, 1.0)];
+        let one = [float_at(0, 1.0)];
         assert_eq!(
             eval_over_time_param(OverTimeParamFn::DoubleExpSmoothing, &one, &[0.5, 0.5], 0)
                 .unwrap(),
@@ -2165,7 +2345,7 @@ mod tests {
     /// empty/short window rejects an invalid factor.
     #[test]
     fn double_exponential_smoothing_rejects_out_of_range_factors() {
-        let samples = vec![s(0, 1.0), s(10_000, 2.0)];
+        let samples = vec![float_at(0, 1.0), float_at(10_000, 2.0)];
         for bad_sf in [0.0, 1.0, 2.0, -0.5] {
             let err = eval_over_time_param(
                 OverTimeParamFn::DoubleExpSmoothing,
@@ -2199,7 +2379,7 @@ mod tests {
         // Validation-before-count: a single-sample window still errors.
         let err = eval_over_time_param(
             OverTimeParamFn::DoubleExpSmoothing,
-            &[s(0, 1.0)],
+            &[float_at(0, 1.0)],
             &[2.0, 0.5],
             0,
         )
@@ -2240,7 +2420,7 @@ mod tests {
     /// sample's timestamp (`functions.go:521`).
     #[test]
     fn eval_extrapolated_adds_the_previous_value_on_a_start_timestamp_reset() {
-        let samples = [s(60_000, 1.0), s(120_000, 2.0)];
+        let samples = [float_at(60_000, 1.0), float_at(120_000, 2.0)];
         let none = eval_range_fn(RangeFn::Increase, &samples, 120_000, 0, 120_000, None).unwrap();
         // No value drop ⇒ no reset without the ST channel: raw delta 1,
         // zero-point clamp keeps durationToStart at 60s ⇒ factor 2.
@@ -2264,7 +2444,7 @@ mod tests {
     /// (`functions.go:837`).
     #[test]
     fn eval_irate_returns_the_last_value_on_a_start_timestamp_reset() {
-        let samples = [s(0, 5.0), s(60_000, 7.0)];
+        let samples = [float_at(0, 5.0), float_at(60_000, 7.0)];
         let none = eval_range_fn(RangeFn::Irate, &samples, 60_000, 0, 60_000, None).unwrap();
         assert_eq!(none, (7.0 - 5.0) / 60.0);
         let with_st = eval_range_fn(
@@ -2286,7 +2466,7 @@ mod tests {
     /// exactly like the pin's.
     #[test]
     fn eval_delta_ignores_a_start_timestamp_channel() {
-        let samples = [s(60_000, 1.0), s(120_000, 2.0)];
+        let samples = [float_at(60_000, 1.0), float_at(120_000, 2.0)];
         let none = eval_range_fn(RangeFn::Delta, &samples, 120_000, 0, 120_000, None);
         let with_st = eval_range_fn(
             RangeFn::Delta,
@@ -2312,43 +2492,51 @@ mod tests {
         let spaced = |step: i64, vals: &[f64]| -> Vec<Sample> {
             vals.iter()
                 .enumerate()
-                .map(|(i, &v)| s(i as i64 * step, v))
+                .map(|(i, &v)| float_at(i as i64 * step, v))
                 .collect()
         };
         let nan = f64::NAN;
         let inf = f64::INFINITY;
         vec![
-            vec![s(0, 0.0), s(60_000, 60.0)],
-            vec![s(0, 10.0), s(60_000, 4.0)],
+            vec![float_at(0, 0.0), float_at(60_000, 60.0)],
+            vec![float_at(0, 10.0), float_at(60_000, 4.0)],
             vec![
-                s(0, 0.0),
-                s(60_000, 100.0),
-                s(120_000, 10.0),
-                s(180_000, 40.0),
+                float_at(0, 0.0),
+                float_at(60_000, 100.0),
+                float_at(120_000, 10.0),
+                float_at(180_000, 40.0),
             ],
             vec![
-                s(30_000, 0.0),
-                s(90_000, 10.0),
-                s(150_000, 20.0),
-                s(210_000, 30.0),
+                float_at(30_000, 0.0),
+                float_at(90_000, 10.0),
+                float_at(150_000, 20.0),
+                float_at(210_000, 30.0),
             ],
-            vec![s(10_000, 5.0), s(50_000, 25.0)],
-            vec![s(0, 1.0)],
+            vec![float_at(10_000, 5.0), float_at(50_000, 25.0)],
+            vec![float_at(0, 1.0)],
             vec![],
             vec![
-                s(1_784_061_084_208, 66_846.0),
-                s(1_784_061_099_208, 68_855.0),
-                s(1_784_061_114_208, 70_858.0),
-                s(1_784_061_129_208, 72_866.0),
-                s(1_784_061_144_208, 74_905.0),
-                s(1_784_061_159_208, 76_939.0),
-                s(1_784_061_174_208, 78_951.0),
-                s(1_784_061_189_208, 80_974.0),
+                float_at(1_784_061_084_208, 66_846.0),
+                float_at(1_784_061_099_208, 68_855.0),
+                float_at(1_784_061_114_208, 70_858.0),
+                float_at(1_784_061_129_208, 72_866.0),
+                float_at(1_784_061_144_208, 74_905.0),
+                float_at(1_784_061_159_208, 76_939.0),
+                float_at(1_784_061_174_208, 78_951.0),
+                float_at(1_784_061_189_208, 80_974.0),
             ],
-            vec![s(0, 0.0), s(60_000, 100.0), s(120_000, 130.0)],
-            vec![s(0, 100.0), s(60_000, 10.0)],
-            vec![s(0, 1e100), s(60_000, 1.0), s(120_000, -1e100)],
-            vec![s(0, 2.0), s(60_000, 4.0)],
+            vec![
+                float_at(0, 0.0),
+                float_at(60_000, 100.0),
+                float_at(120_000, 130.0),
+            ],
+            vec![float_at(0, 100.0), float_at(60_000, 10.0)],
+            vec![
+                float_at(0, 1e100),
+                float_at(60_000, 1.0),
+                float_at(120_000, -1e100),
+            ],
+            vec![float_at(0, 2.0), float_at(60_000, 4.0)],
             spaced(
                 60_000,
                 &[
@@ -2362,42 +2550,95 @@ mod tests {
                 ],
             ),
             vec![
-                s(0, f64::MAX),
-                s(60_000, f64::MAX),
-                s(120_000, 1.0),
-                s(180_000, 2.0),
+                float_at(0, f64::MAX),
+                float_at(60_000, f64::MAX),
+                float_at(120_000, 1.0),
+                float_at(180_000, 2.0),
             ],
-            vec![s(0, 3.0), s(60_000, 1.0), s(120_000, 2.0)],
-            vec![s(0, nan), s(60_000, nan)],
-            vec![s(0, nan), s(60_000, nan), s(120_000, nan)],
-            vec![s(0, 0.0), s(60_000, -0.0)],
-            vec![s(0, -0.0), s(60_000, 0.0)],
-            vec![s(0, 5.0), s(60_000, nan), s(120_000, 3.0)],
-            vec![s(0, nan), s(60_000, 5.0), s(120_000, 3.0)],
-            vec![s(0, 5.0), s(60_000, 5.0), s(120_000, 5.0)],
-            vec![s(0, inf), s(60_000, inf), s(120_000, inf)],
-            vec![s(0, -inf), s(60_000, -inf), s(120_000, -inf)],
-            vec![s(1_000, 1.0), s(2_000, 3.0)],
             vec![
-                s(0, 0.0),
-                s(300_000, 50.0),
-                s(600_000, 100.0),
-                s(900_000, 50.0),
+                float_at(0, 3.0),
+                float_at(60_000, 1.0),
+                float_at(120_000, 2.0),
             ],
-            vec![s(0, 1.0), s(60_000, 2.0), s(60_000, 5.0)],
+            vec![float_at(0, nan), float_at(60_000, nan)],
+            vec![
+                float_at(0, nan),
+                float_at(60_000, nan),
+                float_at(120_000, nan),
+            ],
+            vec![float_at(0, 0.0), float_at(60_000, -0.0)],
+            vec![float_at(0, -0.0), float_at(60_000, 0.0)],
+            vec![
+                float_at(0, 5.0),
+                float_at(60_000, nan),
+                float_at(120_000, 3.0),
+            ],
+            vec![
+                float_at(0, nan),
+                float_at(60_000, 5.0),
+                float_at(120_000, 3.0),
+            ],
+            vec![
+                float_at(0, 5.0),
+                float_at(60_000, 5.0),
+                float_at(120_000, 5.0),
+            ],
+            vec![
+                float_at(0, inf),
+                float_at(60_000, inf),
+                float_at(120_000, inf),
+            ],
+            vec![
+                float_at(0, -inf),
+                float_at(60_000, -inf),
+                float_at(120_000, -inf),
+            ],
+            vec![float_at(1_000, 1.0), float_at(2_000, 3.0)],
+            vec![
+                float_at(0, 0.0),
+                float_at(300_000, 50.0),
+                float_at(600_000, 100.0),
+                float_at(900_000, 50.0),
+            ],
+            vec![
+                float_at(0, 1.0),
+                float_at(60_000, 2.0),
+                float_at(60_000, 5.0),
+            ],
             spaced(300_000, &[1.0, 2.0, 3.0, 0.0, 1.0, 0.0, 0.0, 1.0, 2.0, 0.0]),
             spaced(300_000, &[1.0, 2.0, 3.0, 4.0, 5.0, 1.0, 2.0, 3.0, 4.0, 5.0]),
             spaced(300_000, &[0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0]),
-            vec![s(0, 0.0), s(300_000, nan), s(600_000, 0.0)],
-            vec![s(0, 7.0)],
-            vec![s(0, 9.0)],
-            vec![s(0, 5.0), s(10_000, 7.0), s(20_000, 3.0)],
-            vec![s(10_500, 5.0), s(20_500, 7.0), s(30_500, 3.0)],
-            vec![s(0, 1.0), s(10_000, 3.0), s(20_000, 3.0), s(30_000, 1.0)],
-            vec![s(0, nan), s(10_000, 5.0), s(20_000, 2.0)],
-            vec![s(0, 1.0), s(10_000, 2.0)],
-            vec![s(60_000, 1.0), s(120_000, 2.0)],
-            vec![s(0, 5.0), s(60_000, 7.0)],
+            vec![
+                float_at(0, 0.0),
+                float_at(300_000, nan),
+                float_at(600_000, 0.0),
+            ],
+            vec![float_at(0, 7.0)],
+            vec![float_at(0, 9.0)],
+            vec![
+                float_at(0, 5.0),
+                float_at(10_000, 7.0),
+                float_at(20_000, 3.0),
+            ],
+            vec![
+                float_at(10_500, 5.0),
+                float_at(20_500, 7.0),
+                float_at(30_500, 3.0),
+            ],
+            vec![
+                float_at(0, 1.0),
+                float_at(10_000, 3.0),
+                float_at(20_000, 3.0),
+                float_at(30_000, 1.0),
+            ],
+            vec![
+                float_at(0, nan),
+                float_at(10_000, 5.0),
+                float_at(20_000, 2.0),
+            ],
+            vec![float_at(0, 1.0), float_at(10_000, 2.0)],
+            vec![float_at(60_000, 1.0), float_at(120_000, 2.0)],
+            vec![float_at(0, 5.0), float_at(60_000, 7.0)],
         ]
     }
 
@@ -2407,14 +2648,14 @@ mod tests {
     impl Rng {
         fn next_u64(&mut self) -> u64 {
             self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = self.0;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^ (z >> 31)
+            let mut mixed = self.0;
+            mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            mixed ^ (mixed >> 31)
         }
 
-        fn below(&mut self, n: u64) -> u64 {
-            self.next_u64() % n
+        fn below(&mut self, limit: u64) -> u64 {
+            self.next_u64() % limit
         }
     }
 
@@ -2423,16 +2664,16 @@ mod tests {
     /// 1e-300. Times rise by 0 to 30 s, so equal milliseconds occur.
     fn generated(rng: &mut Rng) -> Vec<Sample> {
         let len = rng.below(41) as usize;
-        let mut t = rng.below(100_000) as i64;
-        let mut v = 0.0_f64;
+        let mut time_ms = rng.below(100_000) as i64;
+        let mut value = 0.0_f64;
         (0..len)
             .map(|_| {
-                t += match rng.below(8) {
+                time_ms += match rng.below(8) {
                     0 => 0,
                     1 => rng.below(30_000) as i64,
                     _ => 15_000,
                 };
-                v = match rng.below(16) {
+                value = match rng.below(16) {
                     0 => 0.0,
                     1 => -0.0,
                     2 => f64::NAN,
@@ -2442,9 +2683,9 @@ mod tests {
                     6 => 1e-300,
                     7 => rng.below(5) as f64,
                     8 => -(rng.below(5) as f64),
-                    _ => v + rng.below(4) as f64,
+                    _ => value + rng.below(4) as f64,
                 };
-                s(t, v)
+                float_at(time_ms, value)
             })
             .collect()
     }
@@ -2464,7 +2705,7 @@ mod tests {
 
     /// Every refactored function and its copy, as bits.
     fn compare_with_legacy(samples: &[Sample], range: i64, lo: i64, hi: i64) -> usize {
-        let b = |v: Option<f64>| v.map(f64::to_bits);
+        let bits = |v: Option<f64>| v.map(f64::to_bits);
         let nonempty = |f: fn(&[Sample]) -> f64| (!samples.is_empty()).then(|| f(samples));
         let pairs: [(&str, Option<f64>, Option<f64>); 9] = [
             (
@@ -2516,7 +2757,11 @@ mod tests {
             ),
         ];
         for (name, got, want) in pairs {
-            assert_eq!(b(got), b(want), "{name} over ({lo}, {hi}] of {samples:?}");
+            assert_eq!(
+                bits(got),
+                bits(want),
+                "{name} over ({lo}, {hi}] of {samples:?}"
+            );
         }
         pairs.len()
     }
@@ -2531,11 +2776,11 @@ mod tests {
         let mut rng = Rng(0x0018_0003);
         inputs.extend((0..10_000).map(|_| generated(&mut rng)));
         let cancellation = vec![
-            s(0, 1e16),
-            s(1_000, 0.0),
-            s(2_000, 1.0),
-            s(3_000, 0.0),
-            s(4_000, 1.0),
+            float_at(0, 1e16),
+            float_at(1_000, 0.0),
+            float_at(2_000, 1.0),
+            float_at(3_000, 0.0),
+            float_at(4_000, 1.0),
         ];
         inputs.push(cancellation.clone());
         let mut compared = 0;

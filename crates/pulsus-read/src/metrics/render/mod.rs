@@ -1899,6 +1899,7 @@ mod tests {
         use pulsus_model::LabelSet;
         use pulsus_promql::{BinOp, Group};
         use series_where::SeriesTables;
+        let quantile = super::super::grouped::Phi::of(0.9).expect("a quantile");
         const NOW_MS: i64 = 1_765_000_000_000;
         fn fps(count: u128) -> Vec<FpLiteral> {
             (0..count)
@@ -2238,6 +2239,9 @@ mod tests {
                     GroupedOp::Max,
                     GroupedOp::Count,
                     GroupedOp::Group,
+                    GroupedOp::Fold(RangeAggOp::Sum),
+                    GroupedOp::Fold(RangeAggOp::Stddev),
+                    GroupedOp::Fold(RangeAggOp::Quantile(quantile)),
                 ] {
                     put(
                         format!("grouped {op:?}"),
@@ -2291,6 +2295,9 @@ mod tests {
                     RangeAggOp::Min,
                     RangeAggOp::Max,
                     RangeAggOp::Group,
+                    RangeAggOp::Stddev,
+                    RangeAggOp::Stdvar,
+                    RangeAggOp::Quantile(quantile),
                 ] {
                     for func in [
                         PushedRangeFn::Rate,
@@ -2645,7 +2652,7 @@ mod tests {
         // The matrix's size (plan §2.4: 2,908; P3b adds 1,056 table-form
         // statements: 192 level ranges, 864 joins and matches; P5b's `group`
         // adds 108), so a dimension dropped later is seen.
-        assert_eq!(count, 4_072, "T64-9: the matrix's size");
+        assert_eq!(count, 4_480, "T64-9: the matrix's size");
     }
 
     /// **T-P3b-7** (plan-P3b §2.6): the prototype's 12j and 13p table

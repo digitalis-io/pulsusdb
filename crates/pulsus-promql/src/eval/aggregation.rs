@@ -23,7 +23,7 @@ use xxhash_rust::xxh64::xxh64;
 
 use crate::annotations::{Annotations, go_float, messages};
 use crate::error::PromqlError;
-use crate::eval::functions::quantile_of;
+use crate::eval::functions::{quantile_of, valid_quantile};
 use crate::eval::labels::full_labels;
 use crate::math::KahanSum;
 use crate::plan::{AggOp, Grouping};
@@ -68,8 +68,8 @@ impl GroupKey {
 /// yield distinct drop-marked groups whose post-drop labelsets collide at
 /// the terminal cleanup (`name_label_dropping.test:84`'s `expect fail`).
 /// The group's own verdict is the member OR ([`Acc::drop_name`]).
-fn group_key(s: &InstantSample, grouping: Option<&Grouping>) -> GroupKey {
-    let (labels, name) = group_key_of(&s.labels, s.metric_name.as_deref(), grouping);
+fn group_key(sample: &InstantSample, grouping: Option<&Grouping>) -> GroupKey {
+    let (labels, name) = group_key_of(&sample.labels, sample.metric_name.as_deref(), grouping);
     GroupKey { name, labels }
 }
 
@@ -94,9 +94,9 @@ pub fn group_key_of(
     match grouping {
         None => (Labels::default(), None),
         Some(g) if g.without => (labels.without(&g.labels), None),
-        Some(g) => (
-            labels.only(&g.labels),
-            if g.keeps_name() {
+        Some(grouping) => (
+            labels.only(&grouping.labels),
+            if grouping.keeps_name() {
                 metric_name.map(str::to_string)
             } else {
                 None
@@ -224,11 +224,11 @@ impl FloatAcc {
         }
     }
 
-    /// Folds one float member `v` into the group under `op`; `first` is
+    /// Folds one float member `value` into the group under `op`; `first` is
     /// whether it is the group's first member.
-    pub(crate) fn fold(&mut self, op: AggOp, v: f64, first: bool) {
+    pub(crate) fn fold(&mut self, op: AggOp, value: f64, first: bool) {
         match op {
-            AggOp::Sum => self.kahan.add(v),
+            AggOp::Sum => self.kahan.add(value),
             // Issue #154: the pin's AVG float step (engine.go:3783-3800
             // at 40af9c2). Group init seeds `floatValue` with the first
             // member's RAW value (:3604, no compensation); later members
@@ -240,11 +240,11 @@ impl FloatAcc {
             AggOp::Avg => {
                 self.count += 1.0;
                 if first {
-                    self.avg_sum = v;
+                    self.avg_sum = value;
                 } else {
                     if !self.avg_incremental_mean {
                         let (new_sum, new_c) =
-                            crate::math::kahan_inc(v, self.avg_sum, self.avg_kahan_c);
+                            crate::math::kahan_inc(value, self.avg_sum, self.avg_kahan_c);
                         if !new_sum.is_infinite() {
                             self.avg_sum = new_sum;
                             self.avg_kahan_c = new_c;
@@ -255,14 +255,14 @@ impl FloatAcc {
                         }
                     }
                     if self.avg_incremental_mean {
-                        let q = (self.count - 1.0) / self.count;
-                        let (mean, c) = crate::math::kahan_inc(
-                            v / self.count,
-                            q * self.avg_mean,
-                            q * self.avg_kahan_c,
+                        let prior_weight = (self.count - 1.0) / self.count;
+                        let (mean, compensation) = crate::math::kahan_inc(
+                            value / self.count,
+                            prior_weight * self.avg_mean,
+                            prior_weight * self.avg_kahan_c,
                         );
                         self.avg_mean = mean;
-                        self.avg_kahan_c = c;
+                        self.avg_kahan_c = compensation;
                     }
                 }
             }
@@ -289,11 +289,11 @@ impl FloatAcc {
             // `+0.0` answers `-0.0` — which loosening these to
             // `<=`/`>=` would break.
             AggOp::Min | AggOp::Max => {
-                if self.min > v || self.min.is_nan() {
-                    self.min = v;
+                if self.min > value || self.min.is_nan() {
+                    self.min = value;
                 }
-                if self.max < v || self.max.is_nan() {
-                    self.max = v;
+                if self.max < value || self.max.is_nan() {
+                    self.max = value;
                 }
                 self.count += 1.0;
             }
@@ -301,9 +301,9 @@ impl FloatAcc {
                 self.count += 1.0;
                 // Welford: count is incremented BEFORE the mean update
                 // divides by it (the recurrence's own definition).
-                let d = v - self.mean;
-                self.mean += d / self.count;
-                self.m2 += d * (v - self.mean);
+                let delta = value - self.mean;
+                self.mean += delta / self.count;
+                self.m2 += delta * (value - self.mean);
             }
             AggOp::Count => self.count += 1.0,
             AggOp::Group => {}
@@ -343,7 +343,7 @@ impl FloatAcc {
 
 struct Acc {
     /// The float half of the group's state (issue #917, D3).
-    f: FloatAcc,
+    float: FloatAcc,
     /// Issue #86 (M6-08d): the group's delayed name-removal verdict — the
     /// OR of every member's `drop_name` (upstream `groupedAggregation.
     /// dropName`, "True if any sample in this group has DropName set",
@@ -393,7 +393,7 @@ struct Acc {
 impl Acc {
     fn fresh(t_ms: i64) -> Self {
         Acc {
-            f: FloatAcc::fresh(),
+            float: FloatAcc::fresh(),
             drop_name: false,
             t_ms,
             seen: true,
@@ -414,8 +414,8 @@ impl Acc {
 /// group's collision-tracking booleans — the pin's `switch
 /// h.CounterResetHint` at the three tracked sites (`engine.go:3619-3621,
 /// 3681-3683,3736-3738`).
-fn track_counter_reset(acc: &mut Acc, h: &FloatHistogram) {
-    match h.counter_reset_hint {
+fn track_counter_reset(acc: &mut Acc, histogram: &FloatHistogram) {
+    match histogram.counter_reset_hint {
         pulsus_model::CounterResetHint::CounterReset => acc.counter_reset_seen = true,
         pulsus_model::CounterResetHint::NotCounterReset => acc.not_counter_reset_seen = true,
         _ => {}
@@ -443,7 +443,7 @@ fn flush_compensation(value: FloatHistogram, comp: &FloatHistogram) -> FloatHist
     }
 }
 
-/// Folds ONE histogram sample `h` into `acc` for `Sum`/`Avg` — the pin's
+/// Folds ONE histogram sample `histogram` into `acc` for `Sum`/`Avg` — the pin's
 /// `AVG`/`SUM` step-case histogram arm (`engine.go:3673-3703,3719-3762`),
 /// reached only when `acc.hist_value.is_some()` (i.e. this group's FIRST
 /// member was itself a histogram — a float-first group's histogram
@@ -455,14 +455,14 @@ fn flush_compensation(value: FloatHistogram, comp: &FloatHistogram) -> FloatHist
 fn fold_histogram_into_sum(
     acc: &mut Acc,
     sample_metric_name: &str,
-    h: &FloatHistogram,
+    histogram: &FloatHistogram,
     pos: usize,
     annos: &mut Annotations,
 ) {
     let Some(current) = acc.hist_value.clone() else {
         return;
     };
-    match current.kahan_add(h, acc.hist_kahan_c.as_ref()) {
+    match current.kahan_add(histogram, acc.hist_kahan_c.as_ref()) {
         Ok(outcome) => {
             if outcome.nhcb_bounds_reconciled {
                 annos.info_at(
@@ -495,7 +495,7 @@ fn fold_histogram_into_sum(
 fn fold_histogram_into_avg(
     acc: &mut Acc,
     sample_metric_name: &str,
-    h: &FloatHistogram,
+    histogram: &FloatHistogram,
     pos: usize,
     annos: &mut Annotations,
 ) {
@@ -503,7 +503,7 @@ fn fold_histogram_into_avg(
         return;
     };
     if !acc.hist_incremental_mean {
-        let outcome = match current.kahan_add(h, acc.hist_kahan_c.as_ref()) {
+        let outcome = match current.kahan_add(histogram, acc.hist_kahan_c.as_ref()) {
             Ok(o) => o,
             Err(FloatHistogramOpError::IncompatibleSchema) => {
                 annos.warning_at(
@@ -536,27 +536,27 @@ fn fold_histogram_into_avg(
         // `engine.go:3746-3748` — full `Div`, buckets included).
         acc.hist_incremental_mean = true;
         let mut mean = current;
-        mean.div(acc.f.count - 1.0);
+        mean.div(acc.float.count - 1.0);
         acc.hist_mean = Some(mean);
         if let Some(c) = acc.hist_kahan_c.as_mut() {
-            c.div(acc.f.count - 1.0);
+            c.div(acc.float.count - 1.0);
         }
     }
     // Incremental-mean update (both freshly-switched and already-
     // incremental paths share this tail — upstream has no `break` between
     // them, `engine.go:3743-3762`). `kahanC.Mul(q)` is a full-histogram
     // scale, guarded on presence like the pin's `!= nil`.
-    let q = (acc.f.count - 1.0) / acc.f.count;
+    let prior_weight = (acc.float.count - 1.0) / acc.float.count;
     if let Some(c) = acc.hist_kahan_c.as_mut() {
-        c.mul(q);
+        c.mul(prior_weight);
     }
-    let mut to_add = h.clone();
-    to_add.div(acc.f.count);
+    let mut to_add = histogram.clone();
+    to_add.div(acc.float.count);
     let mut scaled_mean = acc
         .hist_mean
         .clone()
         .expect("hist_incremental_mean implies hist_mean is Some");
-    scaled_mean.mul(q);
+    scaled_mean.mul(prior_weight);
     match scaled_mean.kahan_add(&to_add, acc.hist_kahan_c.as_ref()) {
         Ok(outcome) => {
             if outcome.nhcb_bounds_reconciled {
@@ -590,10 +590,10 @@ fn aggregate_reduce(
     annos: &mut Annotations,
 ) -> Vec<InstantSample> {
     let mut groups: HashMap<GroupKey, Acc> = HashMap::new();
-    for s in vector {
-        let key = group_key(s, grouping);
+    for sample in vector {
+        let key = group_key(sample, grouping);
         let is_new = !groups.contains_key(&key);
-        let acc = groups.entry(key).or_insert_with(|| Acc::fresh(s.t_ms));
+        let acc = groups.entry(key).or_insert_with(|| Acc::fresh(sample.t_ms));
         // Upstream's `if !group.seen { *group = groupedAggregation{...};
         // <op-specific init>; continue }` (`engine.go:3598-3660`): a group
         // that has never stabilized (every member so far was a histogram,
@@ -601,7 +601,7 @@ fn aggregate_reduce(
         // on each new arrival.
         let is_first = is_new || !acc.seen;
         if is_first && !is_new {
-            *acc = Acc::fresh(s.t_ms);
+            *acc = Acc::fresh(sample.t_ms);
         }
         // Upstream's `if group.incompatibleHistograms { continue }`
         // (`engine.go:3663-3665`), checked right after the not-seen/reinit
@@ -611,45 +611,45 @@ fn aggregate_reduce(
         if !is_first && acc.incompatible_histograms {
             continue;
         }
-        acc.drop_name |= s.drop_name;
+        acc.drop_name |= sample.drop_name;
 
-        match (op, &s.h) {
-            (AggOp::Sum, Some(h)) => {
+        match (op, &sample.h) {
+            (AggOp::Sum, Some(histogram)) => {
                 acc.has_histogram = true;
                 if is_first {
-                    acc.hist_value = Some((**h).clone());
-                    track_counter_reset(acc, h);
+                    acc.hist_value = Some((**histogram).clone());
+                    track_counter_reset(acc, histogram);
                 } else {
                     // Hint tracking only for a histogram-first group — the
                     // pin guards on `group.histogramValue != nil`
                     // (`engine.go:3679-3683`); a float-first group's
                     // histogram members are never folded OR tracked.
                     if acc.hist_value.is_some() {
-                        track_counter_reset(acc, h);
+                        track_counter_reset(acc, histogram);
                     }
                     fold_histogram_into_sum(
                         acc,
-                        s.metric_name.as_deref().unwrap_or(""),
-                        h,
+                        sample.metric_name.as_deref().unwrap_or(""),
+                        histogram,
                         pos,
                         annos,
                     );
                 }
             }
-            (AggOp::Avg, Some(h)) => {
-                acc.f.count += 1.0;
+            (AggOp::Avg, Some(histogram)) => {
+                acc.float.count += 1.0;
                 acc.has_histogram = true;
                 if is_first {
-                    acc.hist_value = Some((**h).clone());
-                    track_counter_reset(acc, h);
+                    acc.hist_value = Some((**histogram).clone());
+                    track_counter_reset(acc, histogram);
                 } else {
                     if acc.hist_value.is_some() {
-                        track_counter_reset(acc, h);
+                        track_counter_reset(acc, histogram);
                     }
                     fold_histogram_into_avg(
                         acc,
-                        s.metric_name.as_deref().unwrap_or(""),
-                        h,
+                        sample.metric_name.as_deref().unwrap_or(""),
+                        histogram,
                         pos,
                         annos,
                     );
@@ -658,7 +658,7 @@ fn aggregate_reduce(
             // Issue #917 (D3): every float arm is `FloatAcc::fold`.
             (AggOp::Sum | AggOp::Avg, None) => {
                 acc.has_float = true;
-                acc.f.fold(op, s.v, is_first);
+                acc.float.fold(op, sample.v, is_first);
             }
             (AggOp::Min | AggOp::Max, Some(_)) => {
                 annos.info_at(
@@ -673,7 +673,7 @@ fn aggregate_reduce(
                 // Else: the group already stabilized on an earlier float
                 // member — this histogram is simply skipped.
             }
-            (AggOp::Min | AggOp::Max, None) => acc.f.fold(op, s.v, is_first),
+            (AggOp::Min | AggOp::Max, None) => acc.float.fold(op, sample.v, is_first),
             (AggOp::Stddev | AggOp::Stdvar, Some(_)) => {
                 annos.info_at(
                     pos,
@@ -686,7 +686,7 @@ fn aggregate_reduce(
                 }
             }
             (AggOp::Stddev | AggOp::Stdvar, None) | (AggOp::Count | AggOp::Group, _) => {
-                acc.f.fold(op, s.v, is_first);
+                acc.float.fold(op, sample.v, is_first);
             }
             _ => unreachable!("handled by aggregate_topk/aggregate_limit/aggregate_quantile"),
         }
@@ -718,7 +718,7 @@ fn aggregate_reduce(
                     ),
                 );
             }
-            let (v, h) = match op {
+            let (value, histogram) = match op {
                 // The pin's SUM output arm (`engine.go:3893-3901`): flush
                 // the FULL compensation histogram via `Add` (skipped when
                 // it never materialized — the `!= nil` guard), then
@@ -751,10 +751,10 @@ fn aggregate_reduce(
                         let mut result = acc.hist_value.expect(
                             "has_histogram implies hist_value is Some for a stabilized group",
                         );
-                        result.div(acc.f.count);
+                        result.div(acc.float.count);
                         match acc.hist_kahan_c {
                             Some(mut c) => {
-                                c.div(acc.f.count);
+                                c.div(acc.float.count);
                                 flush_compensation(result, &c)
                             }
                             None => result,
@@ -764,7 +764,7 @@ fn aggregate_reduce(
                     (0.0, Some(Box::new(result)))
                 }
                 // Issue #917 (D3): every float readout is `FloatAcc::value`.
-                _ => (acc.f.value(op), None),
+                _ => (acc.float.value(op), None),
             };
             // Issue #37: every `aggregate_reduce` op **computes** a new
             // value (a sum/avg/min/max/count/group/stddev/stdvar over a
@@ -783,8 +783,8 @@ fn aggregate_reduce(
                 metric_name: key.name,
                 drop_name: acc.drop_name,
                 t_ms: acc.t_ms,
-                v,
-                h,
+                v: value,
+                h: histogram,
             })
         })
         .collect();
@@ -804,7 +804,7 @@ fn aggregate_topk(
     pos: usize,
     annos: &mut Annotations,
 ) -> Result<Vec<InstantSample>, PromqlError> {
-    let k = param.ok_or_else(|| PromqlError::BadMatching {
+    let limit = param.ok_or_else(|| PromqlError::BadMatching {
         detail: "topk/bottomk require a k parameter".to_string(),
     })?;
     // Issue #154: the pin's parameter gauntlet IN ORDER
@@ -814,23 +814,23 @@ fn aggregate_topk(
     // then the int64 under/overflow errors. The `< 1` early return makes
     // the underflow arm unreachable here (single-extremum instant/step
     // shape) — kept for the message parity anyway.
-    if k < 1.0 {
+    if limit < 1.0 {
         return Ok(Vec::new());
     }
-    if k.is_nan() {
+    if limit.is_nan() {
         return Err(PromqlError::InvalidParameter {
             detail: "Parameter value is NaN".to_string(),
         });
     }
-    if k >= i64::MAX as f64 {
+    if limit >= i64::MAX as f64 {
         return Err(PromqlError::InvalidParameter {
             detail: format!(
                 "Scalar value {} overflows int64",
-                crate::annotations::go_float::format_g(k)
+                crate::annotations::go_float::format_g(limit)
             ),
         });
     }
-    let k = k as usize;
+    let limit = limit as usize;
 
     // M7-A5b-iii: a histogram member is skipped + `HistogramIgnoredIn
     // AggregationInfo` (`aggregationK`'s `TOPK`/`BOTTOMK` cases,
@@ -838,16 +838,16 @@ fn aggregate_topk(
     // members are ALL histograms therefore never appears in `groups`
     // (equivalent to upstream's `!aggr.seen` output skip).
     let mut groups: HashMap<GroupKey, Vec<InstantSample>> = HashMap::new();
-    for s in vector {
-        if s.h.is_some() {
+    for sample in vector {
+        if sample.h.is_some() {
             annos.info_at(
                 pos,
                 messages::histogram_ignored_in_aggregation_info(ignored_in_aggregation_name(op)),
             );
             continue;
         }
-        let key = group_key(s, grouping);
-        groups.entry(key).or_default().push(s.clone());
+        let key = group_key(sample, grouping);
+        groups.entry(key).or_default().push(sample.clone());
     }
 
     let mut group_keys: Vec<GroupKey> = groups.keys().cloned().collect();
@@ -862,13 +862,13 @@ fn aggregate_topk(
     // BOTH directions. The old `partial_cmp(..).unwrap_or(Equal)`
     // comparator was NON-TRANSITIVE in the presence of NaN (garbage order
     // AND garbage selection — `aggregators.test:287-378`).
-    fn nan_last(a: f64, b: f64, descending: bool) -> Ordering {
-        match (a.is_nan(), b.is_nan()) {
+    fn nan_last(left: f64, right: f64, descending: bool) -> Ordering {
+        match (left.is_nan(), right.is_nan()) {
             (true, true) => Ordering::Equal,
             (true, false) => Ordering::Greater,
             (false, true) => Ordering::Less,
             (false, false) => {
-                let ord = a.partial_cmp(&b).expect("both values are non-NaN");
+                let ord = left.partial_cmp(&right).expect("both values are non-NaN");
                 if descending { ord.reverse() } else { ord }
             }
         }
@@ -881,7 +881,7 @@ fn aggregate_topk(
             AggOp::Bottomk => members.sort_by(|a, b| nan_last(a.v, b.v, false)),
             _ => unreachable!("only called for Topk/Bottomk"),
         }
-        out.extend(members.into_iter().take(k));
+        out.extend(members.into_iter().take(limit));
     }
     Ok(out)
 }
@@ -913,9 +913,9 @@ fn aggregate_quantile(
     // query is outcome-identical to the pin's once-per-query emission).
     // Pinned by `aggregators.test:544` (`quantile without(point)(NaN,
     // data)` + `expect warn`).
-    // NaN is outside the range too (`contains` is false for NaN) — the
-    // pin's three checks collapse into one.
-    if !(0.0..=1.0).contains(&phi) {
+    // `valid_quantile` is the one place with the bounds, NaN outside them;
+    // the pin's three checks collapse into one.
+    if !valid_quantile(phi) {
         annos.warning_at(param_pos, messages::invalid_quantile_warning(phi));
     }
 
@@ -927,20 +927,20 @@ fn aggregate_quantile(
     // `(values, group drop_name OR — issue #86, the `Acc::drop_name`
     // rule, t_ms)` per group.
     let mut groups: HashMap<GroupKey, (Vec<f64>, bool, i64)> = HashMap::new();
-    for s in vector {
-        if s.h.is_some() {
+    for sample in vector {
+        if sample.h.is_some() {
             annos.info_at(
                 expr_pos,
                 messages::histogram_ignored_in_aggregation_info("quantile"),
             );
             continue;
         }
-        let key = group_key(s, grouping);
+        let key = group_key(sample, grouping);
         let entry = groups
             .entry(key)
-            .or_insert_with(|| (Vec::new(), false, s.t_ms));
-        entry.0.push(s.v);
-        entry.1 |= s.drop_name;
+            .or_insert_with(|| (Vec::new(), false, sample.t_ms));
+        entry.0.push(sample.v);
+        entry.1 |= sample.drop_name;
     }
 
     let mut group_keys: Vec<GroupKey> = groups.keys().cloned().collect();
@@ -950,13 +950,13 @@ fn aggregate_quantile(
     for key in group_keys {
         let (mut values, drop_name, t_ms) =
             groups.remove(&key).expect("key came from groups.keys()");
-        let v = quantile_of(phi, &mut values);
+        let value = quantile_of(phi, &mut values);
         out.push(InstantSample {
             labels: key.labels,
             metric_name: key.name,
             drop_name,
             t_ms,
-            v,
+            v: value,
             h: None,
         });
     }
@@ -1014,25 +1014,25 @@ fn aggregate_limit(
             if !param.is_finite() || param < 1.0 {
                 return Ok(Vec::new());
             }
-            let k = param as usize;
+            let limit = param as usize;
             // Streaming first-k per group: preserves input order and only
             // clones the selected members.
             let mut taken: HashMap<GroupKey, usize> = HashMap::new();
             let mut out = Vec::new();
-            for s in vector {
-                let n = taken.entry(group_key(s, grouping)).or_insert(0);
-                if *n < k {
-                    *n += 1;
-                    out.push(s.clone());
+            for sample in vector {
+                let count = taken.entry(group_key(sample, grouping)).or_insert(0);
+                if *count < limit {
+                    *count += 1;
+                    out.push(sample.clone());
                 }
             }
             Ok(out)
         }
         AggOp::LimitRatio => {
-            let r = param.clamp(-1.0, 1.0);
+            let ratio = param.clamp(-1.0, 1.0);
             Ok(vector
                 .iter()
-                .filter(|s| ratio_includes(r, series_offset(s)))
+                .filter(|s| ratio_includes(ratio, series_offset(s)))
                 .cloned()
                 .collect())
         }
@@ -1058,18 +1058,18 @@ pub fn count_values(
     grouping: Option<&Grouping>,
 ) -> Vec<InstantSample> {
     let mut groups: HashMap<GroupKey, (f64, i64)> = HashMap::new();
-    for s in vector {
-        let mut key = group_key(s, grouping);
-        let formatted = match &s.h {
+    for sample in vector {
+        let mut key = group_key(sample, grouping);
+        let formatted = match &sample.h {
             Some(h) => histogram_display_string(h),
-            None => format_count_values_value(s.v),
+            None => format_count_values_value(sample.v),
         };
         if label == "__name__" {
             key.name = Some(formatted);
         } else {
             key.labels.set(label.to_string(), formatted);
         }
-        groups.entry(key).or_insert((0.0, s.t_ms)).0 += 1.0;
+        groups.entry(key).or_insert((0.0, sample.t_ms)).0 += 1.0;
     }
     let mut out: Vec<InstantSample> = groups
         .into_iter()
@@ -1099,27 +1099,27 @@ pub fn count_values(
 /// doc proves its sequence (negative-descending, zero, positive-ascending)
 /// is exactly the one `String()`'s reversed-negative-iterator walk
 /// produces, so no separate walk is needed here.
-fn histogram_display_string(h: &FloatHistogram) -> String {
-    let mut s = format!(
+fn histogram_display_string(histogram: &FloatHistogram) -> String {
+    let mut text = format!(
         "{{count:{}, sum:{}",
-        go_float::format_g(h.count),
-        go_float::format_g(h.sum)
+        go_float::format_g(histogram.count),
+        go_float::format_g(histogram.sum)
     );
-    for b in h.all_buckets() {
-        if b.count == 0.0 {
+    for bucket in histogram.all_buckets() {
+        if bucket.count == 0.0 {
             continue;
         }
-        s.push_str(&format!(
+        text.push_str(&format!(
             ", {}{},{}{}:{}",
-            if b.lower_inclusive { '[' } else { '(' },
-            go_float::format_g(b.lower),
-            go_float::format_g(b.upper),
-            if b.upper_inclusive { ']' } else { ')' },
-            go_float::format_g(b.count),
+            if bucket.lower_inclusive { '[' } else { '(' },
+            go_float::format_g(bucket.lower),
+            go_float::format_g(bucket.upper),
+            if bucket.upper_inclusive { ']' } else { ')' },
+            go_float::format_g(bucket.count),
         ));
     }
-    s.push('}');
-    s
+    text.push('}');
+    text
 }
 
 /// Go `strconv.FormatFloat(f, 'f', -1, 64)` — the value-label text
@@ -1129,15 +1129,15 @@ fn histogram_display_string(h: &FloatHistogram) -> String {
 /// spellings differ (`+Inf`/`-Inf` vs Rust's `inf`) and are special-cased
 /// (`NaN` is written explicitly too, for the golden's sake, though Rust
 /// agrees there).
-fn format_count_values_value(v: f64) -> String {
-    if v == f64::INFINITY {
+fn format_count_values_value(value: f64) -> String {
+    if value == f64::INFINITY {
         "+Inf".to_string()
-    } else if v == f64::NEG_INFINITY {
+    } else if value == f64::NEG_INFINITY {
         "-Inf".to_string()
-    } else if v.is_nan() {
+    } else if value.is_nan() {
         "NaN".to_string()
     } else {
-        format!("{v}")
+        format!("{value}")
     }
 }
 
@@ -1153,9 +1153,9 @@ fn format_count_values_value(v: f64) -> String {
 /// `rationale`, issue #69 adjudication 3) — but stable across steps and
 /// processes, which is what the partition/stability/complement invariants
 /// require of ANY fixed offset.
-fn series_offset(s: &InstantSample) -> f64 {
+fn series_offset(sample: &InstantSample) -> f64 {
     let mut buf = Vec::new();
-    for (k, v) in full_labels(s) {
+    for (k, v) in full_labels(sample) {
         buf.extend_from_slice(k.as_bytes());
         buf.push(0xFF);
         buf.extend_from_slice(v.as_bytes());
@@ -1169,8 +1169,8 @@ fn series_offset(s: &InstantSample) -> f64 {
 /// upstream's non-guarantee at `r = 1.0` (a series whose offset rounds to
 /// 1.0 is excluded even by `limit_ratio(1.0, …)`; only `r = -1.0`
 /// guarantees all series — issue #69 plan v2 Δ2).
-fn offset_from_hash(h: u64) -> f64 {
-    h as f64 / (u64::MAX as f64)
+fn offset_from_hash(hash: u64) -> f64 {
+    hash as f64 / (u64::MAX as f64)
 }
 
 /// Upstream `AddRatioSample`'s inclusion predicate, verbatim:
@@ -1178,11 +1178,11 @@ fn offset_from_hash(h: u64) -> f64 {
 /// would fail both branches (every comparison with NaN is false) — kept
 /// total, though [`aggregate_limit`] errors on a NaN parameter before
 /// this predicate is ever reached.
-fn ratio_includes(r: f64, offset: f64) -> bool {
-    if r >= 0.0 {
-        offset < r
+fn ratio_includes(ratio: f64, offset: f64) -> bool {
+    if ratio >= 0.0 {
+        offset < ratio
     } else {
-        offset >= 1.0 + r
+        offset >= 1.0 + ratio
     }
 }
 
@@ -1191,7 +1191,7 @@ fn ratio_includes(r: f64, offset: f64) -> bool {
 /// do for its op.
 pub(crate) trait Fold: Copy {
     fn fresh() -> Self;
-    fn fold(&mut self, v: f64, first: bool);
+    fn fold(&mut self, value: f64, first: bool);
     fn value(&self) -> f64;
 }
 
@@ -1201,8 +1201,8 @@ impl Fold for SumFold {
     fn fresh() -> Self {
         SumFold(crate::math::KahanSum::new())
     }
-    fn fold(&mut self, v: f64, _: bool) {
-        self.0.add(v)
+    fn fold(&mut self, value: f64, _: bool) {
+        self.0.add(value)
     }
     fn value(&self) -> f64 {
         self.0.value()
@@ -1214,7 +1214,7 @@ pub(crate) struct AvgFold {
     count: f64,
     sum: f64,
     mean: f64,
-    c: f64,
+    compensation: f64,
     incremental: bool,
 }
 impl Fold for AvgFold {
@@ -1223,39 +1223,43 @@ impl Fold for AvgFold {
             count: 0.0,
             sum: 0.0,
             mean: 0.0,
-            c: 0.0,
+            compensation: 0.0,
             incremental: false,
         }
     }
-    fn fold(&mut self, v: f64, first: bool) {
+    fn fold(&mut self, value: f64, first: bool) {
         self.count += 1.0;
         if first {
-            self.sum = v;
+            self.sum = value;
             return;
         }
         if !self.incremental {
-            let (new_sum, new_c) = crate::math::kahan_inc(v, self.sum, self.c);
+            let (new_sum, new_c) = crate::math::kahan_inc(value, self.sum, self.compensation);
             if !new_sum.is_infinite() {
                 self.sum = new_sum;
-                self.c = new_c;
+                self.compensation = new_c;
             } else {
                 self.incremental = true;
                 self.mean = self.sum / (self.count - 1.0);
-                self.c /= self.count - 1.0;
+                self.compensation /= self.count - 1.0;
             }
         }
         if self.incremental {
-            let q = (self.count - 1.0) / self.count;
-            let (mean, c) = crate::math::kahan_inc(v / self.count, q * self.mean, q * self.c);
+            let prior_weight = (self.count - 1.0) / self.count;
+            let (mean, compensation) = crate::math::kahan_inc(
+                value / self.count,
+                prior_weight * self.mean,
+                prior_weight * self.compensation,
+            );
             self.mean = mean;
-            self.c = c;
+            self.compensation = compensation;
         }
     }
     fn value(&self) -> f64 {
         if self.incremental {
-            self.mean + self.c
+            self.mean + self.compensation
         } else {
-            self.sum / self.count + self.c / self.count
+            self.sum / self.count + self.compensation / self.count
         }
     }
 }
@@ -1266,9 +1270,9 @@ impl Fold for MinFold {
     fn fresh() -> Self {
         MinFold(f64::NAN)
     }
-    fn fold(&mut self, v: f64, _: bool) {
-        if self.0 > v || self.0.is_nan() {
-            self.0 = v;
+    fn fold(&mut self, value: f64, _: bool) {
+        if self.0 > value || self.0.is_nan() {
+            self.0 = value;
         }
     }
     fn value(&self) -> f64 {
@@ -1282,9 +1286,9 @@ impl Fold for MaxFold {
     fn fresh() -> Self {
         MaxFold(f64::NAN)
     }
-    fn fold(&mut self, v: f64, _: bool) {
-        if self.0 < v || self.0.is_nan() {
-            self.0 = v;
+    fn fold(&mut self, value: f64, _: bool) {
+        if self.0 < value || self.0.is_nan() {
+            self.0 = value;
         }
     }
     fn value(&self) -> f64 {
@@ -1332,25 +1336,25 @@ mod tests {
 
     use super::*;
 
-    fn sample(labels: &[(&str, &str)], v: f64) -> InstantSample {
+    fn sample(labels: &[(&str, &str)], value: f64) -> InstantSample {
         InstantSample {
             labels: Labels::new(labels.iter().map(|(k, v)| (k.to_string(), v.to_string()))),
             metric_name: Some("test_metric".to_string()),
             drop_name: false,
             t_ms: 0,
-            v,
+            v: value,
             h: None,
         }
     }
 
-    fn hist_sample(labels: &[(&str, &str)], h: FloatHistogram) -> InstantSample {
+    fn hist_sample(labels: &[(&str, &str)], histogram: FloatHistogram) -> InstantSample {
         InstantSample {
             labels: Labels::new(labels.iter().map(|(k, v)| (k.to_string(), v.to_string()))),
             metric_name: Some("metric".to_string()),
             drop_name: false,
             t_ms: 0,
             v: 0.0,
-            h: Some(Box::new(h)),
+            h: Some(Box::new(histogram)),
         }
     }
 
@@ -1427,8 +1431,8 @@ mod tests {
         let mut annos = Annotations::new();
         let out = aggregate(AggOp::Sum, &vector, None, None, zero_pos(), &mut annos).unwrap();
         assert_eq!(out.len(), 1);
-        let h = out[0].h.as_ref().unwrap();
-        assert!(h.bits_eq(&exp_hist(5.0, 7.0, vec![2.0, 3.0, 2.0])));
+        let histogram = out[0].h.as_ref().unwrap();
+        assert!(histogram.bits_eq(&exp_hist(5.0, 7.0, vec![2.0, 3.0, 2.0])));
         assert!(
             annos.as_strings("", 0, 0).0.is_empty(),
             "no warning expected"
@@ -1495,8 +1499,8 @@ mod tests {
         let mut annos = Annotations::new();
         let out = aggregate(AggOp::Sum, &vector, None, None, zero_pos(), &mut annos).unwrap();
         assert_eq!(out.len(), 1);
-        let h = out[0].h.as_ref().unwrap();
-        assert!(h.bits_eq(&nhcb_hist(2.0, 2.0, vec![10.0], vec![2.0])));
+        let histogram = out[0].h.as_ref().unwrap();
+        assert!(histogram.bits_eq(&nhcb_hist(2.0, 2.0, vec![10.0], vec![2.0])));
         assert!(
             annos.as_strings("", 0, 0).0.is_empty(),
             "no warning expected"
@@ -1784,25 +1788,25 @@ mod tests {
         const BIG: f64 = 9007199254740992.0; // 2^53
         const BIG_PLUS_2: f64 = 9007199254740994.0;
         let mk = |label: &str, bucket: f64| {
-            let mut h = exp_hist(bucket, bucket, vec![bucket]);
-            h.zero_threshold = 0.001;
-            h.zero_count = bucket;
-            hist_sample(&[("s", label)], h)
+            let mut histogram = exp_hist(bucket, bucket, vec![bucket]);
+            histogram.zero_threshold = 0.001;
+            histogram.zero_count = bucket;
+            hist_sample(&[("s", label)], histogram)
         };
         let vector = vec![mk("1", BIG), mk("2", 1.0), mk("3", 1.0)];
         let mut annos = Annotations::new();
         let out = aggregate(AggOp::Sum, &vector, None, None, zero_pos(), &mut annos).unwrap();
         assert_eq!(out.len(), 1);
-        let h = out[0].h.as_ref().unwrap();
-        assert_eq!(h.positive_buckets, vec![BIG_PLUS_2]);
+        let histogram = out[0].h.as_ref().unwrap();
+        assert_eq!(histogram.positive_buckets, vec![BIG_PLUS_2]);
         assert_ne!(
-            h.positive_buckets,
+            histogram.positive_buckets,
             vec![BIG],
             "plain bucket accumulation would plateau at 2^53"
         );
-        assert_eq!(h.zero_count, BIG_PLUS_2);
-        assert_eq!(h.count, BIG_PLUS_2);
-        assert_eq!(h.sum, BIG_PLUS_2);
+        assert_eq!(histogram.zero_count, BIG_PLUS_2);
+        assert_eq!(histogram.count, BIG_PLUS_2);
+        assert_eq!(histogram.sum, BIG_PLUS_2);
         assert!(annos.is_empty());
     }
 
@@ -1821,17 +1825,17 @@ mod tests {
         let mut annos = Annotations::new();
         let out = aggregate(AggOp::Avg, &vector, None, None, zero_pos(), &mut annos).unwrap();
         assert_eq!(out.len(), 1);
-        let h = out[0].h.as_ref().unwrap();
+        let histogram = out[0].h.as_ref().unwrap();
         // The pin's exact arithmetic: value/3 + comp/3 (both compensations
         // are exactly 2.0 here since the two +1.0s were lost whole).
         let expected = BIG / 3.0 + 2.0 / 3.0;
-        assert_eq!(h.positive_buckets, vec![expected]);
+        assert_eq!(histogram.positive_buckets, vec![expected]);
         assert_ne!(
-            h.positive_buckets,
+            histogram.positive_buckets,
             vec![BIG / 3.0],
             "compensation must do work"
         );
-        assert_eq!(h.count, expected);
+        assert_eq!(histogram.count, expected);
     }
 
     #[test]
@@ -1858,11 +1862,11 @@ mod tests {
             sample(&[("job", "a"), ("inst", "2")], 2.0),
             sample(&[("job", "b"), ("inst", "1")], 5.0),
         ];
-        let g = grouping(false, &["job"]);
+        let group_by = grouping(false, &["job"]);
         let out = aggregate(
             AggOp::Sum,
             &vector,
-            Some(&g),
+            Some(&group_by),
             None,
             zero_pos(),
             &mut Annotations::new(),
@@ -1900,11 +1904,11 @@ mod tests {
             sample(&[("job", "a"), ("inst", "1")], 1.0),
             sample(&[("job", "a"), ("inst", "2")], 2.0),
         ];
-        let g = grouping(true, &["inst"]);
+        let without = grouping(true, &["inst"]);
         let out = aggregate(
             AggOp::Sum,
             &vector,
-            Some(&g),
+            Some(&without),
             None,
             zero_pos(),
             &mut Annotations::new(),
@@ -1971,11 +1975,11 @@ mod tests {
             sample(&[("job", "a")], 1.0),
             sample(&[("job", "b")], 1.0),
         ];
-        let g = grouping(false, &["job"]);
+        let group_by = grouping(false, &["job"]);
         let out = aggregate(
             AggOp::Count,
             &vector,
-            Some(&g),
+            Some(&group_by),
             None,
             zero_pos(),
             &mut Annotations::new(),
@@ -2142,11 +2146,11 @@ mod tests {
             sample(&[("job", "a")], 2.0),
             sample(&[("job", "b")], 9.0),
         ];
-        let g = grouping(false, &["job"]);
+        let group_by = grouping(false, &["job"]);
         let out = aggregate(
             AggOp::Topk,
             &vector,
-            Some(&g),
+            Some(&group_by),
             Some(1.0),
             zero_pos(),
             &mut Annotations::new(),
@@ -2176,13 +2180,13 @@ mod tests {
 
     // --- issue #69 (M6-06): stddev/stdvar (Welford, population) ---
 
-    fn named_sample(name: Option<&str>, labels: &[(&str, &str)], v: f64) -> InstantSample {
+    fn named_sample(name: Option<&str>, labels: &[(&str, &str)], value: f64) -> InstantSample {
         InstantSample {
             labels: Labels::new(labels.iter().map(|(k, v)| (k.to_string(), v.to_string()))),
             metric_name: name.map(str::to_string),
             drop_name: false,
             t_ms: 0,
-            v,
+            v: value,
             h: None,
         }
     }
@@ -2261,8 +2265,8 @@ mod tests {
     /// is exactly why the recurrence must run for the first sample too.
     #[test]
     fn stddev_and_stdvar_of_a_single_inf_sample_are_nan() {
-        for v in [f64::INFINITY, f64::NEG_INFINITY] {
-            let vector = vec![sample(&[("label", "a")], v)];
+        for value in [f64::INFINITY, f64::NEG_INFINITY] {
+            let vector = vec![sample(&[("label", "a")], value)];
             assert!(
                 aggregate(
                     AggOp::Stdvar,
@@ -2324,7 +2328,7 @@ mod tests {
         );
     }
 
-    /// All-equal values yield EXACTLY `0.0` (every `d` after the first is
+    /// All-equal values yield EXACTLY `0.0` (every `delta` after the first is
     /// exactly 0 — no accumulated rounding), matching upstream's own
     /// Welford choice.
     #[test]
@@ -2382,11 +2386,11 @@ mod tests {
                 .v
                 .is_nan()
         );
-        let g = grouping(false, &["label"]);
+        let group_by = grouping(false, &["label"]);
         let out = aggregate(
             AggOp::Stddev,
             &vector,
-            Some(&g),
+            Some(&group_by),
             None,
             zero_pos(),
             &mut Annotations::new(),
@@ -2410,11 +2414,11 @@ mod tests {
             named_sample(Some("metric_a"), &[("env", "1")], 10.0),
             named_sample(Some("metric_b"), &[("env", "1")], 32.0),
         ];
-        let g = grouping(false, &["__name__"]);
+        let group_by = grouping(false, &["__name__"]);
         let out = aggregate(
             AggOp::Sum,
             &vector,
-            Some(&g),
+            Some(&group_by),
             None,
             zero_pos(),
             &mut Annotations::new(),
@@ -2447,11 +2451,11 @@ mod tests {
             named_sample(None, &[("env", "1")], 0.2),
             named_sample(None, &[("env", "2")], 0.2),
         ];
-        let g = grouping(false, &["__name__"]);
+        let group_by = grouping(false, &["__name__"]);
         let out = aggregate(
             AggOp::Sum,
             &vector,
-            Some(&g),
+            Some(&group_by),
             None,
             zero_pos(),
             &mut Annotations::new(),
@@ -2471,11 +2475,11 @@ mod tests {
             named_sample(Some("metric_a"), &[("job", "a")], 1.0),
             named_sample(Some("metric_b"), &[("job", "b")], 2.0),
         ];
-        let g = grouping(true, &["job"]);
+        let without = grouping(true, &["job"]);
         let out = aggregate(
             AggOp::Sum,
             &vector,
-            Some(&g),
+            Some(&without),
             None,
             zero_pos(),
             &mut Annotations::new(),
@@ -2495,11 +2499,11 @@ mod tests {
             named_sample(Some("metric_a"), &[("i", "2")], 9.0),
             named_sample(Some("metric_b"), &[("i", "1")], 5.0),
         ];
-        let g = grouping(false, &["__name__"]);
+        let group_by = grouping(false, &["__name__"]);
         let out = aggregate(
             AggOp::Topk,
             &vector,
-            Some(&g),
+            Some(&group_by),
             Some(1.0),
             zero_pos(),
             &mut Annotations::new(),
@@ -2546,8 +2550,8 @@ mod tests {
             sample(&[("job", "app"), ("g", "p")], 6.0),
             sample(&[("job", "app"), ("g", "c")], 7.0),
         ];
-        let g = grouping(false, &["job", "g"]);
-        let out = count_values(&vector, "job", Some(&g));
+        let group_by = grouping(false, &["job", "g"]);
+        let out = count_values(&vector, "job", Some(&group_by));
         assert_eq!(out.len(), 2, "{out:?}");
         let six = out
             .iter()
@@ -2613,8 +2617,8 @@ mod tests {
             named_sample(Some("metric_a"), &[], 6.0),
             named_sample(Some("metric_b"), &[], 6.0),
         ];
-        let g = grouping(false, &["__name__"]);
-        let out = count_values(&vector, "__name__", Some(&g));
+        let group_by = grouping(false, &["__name__"]);
+        let out = count_values(&vector, "__name__", Some(&group_by));
         assert_eq!(out.len(), 1, "shared value 6 merges both names: {out:?}");
         assert_eq!(out[0].metric_name.as_deref(), Some("6"));
         assert_eq!(out[0].v, 2.0);
@@ -2626,7 +2630,7 @@ mod tests {
     /// spellings (plan v2 Δ4 / AC5).
     #[test]
     fn count_values_formatting_matches_go_format_float() {
-        for (v, want) in [
+        for (value, want) in [
             (0.0, "0"),
             (-0.0, "-0"),
             (6.0, "6"),
@@ -2640,7 +2644,7 @@ mod tests {
             (f64::NEG_INFINITY, "-Inf"),
             (f64::NAN, "NaN"),
         ] {
-            assert_eq!(format_count_values_value(v), want, "value {v}");
+            assert_eq!(format_count_values_value(value), want, "value {value}");
         }
     }
 
@@ -2661,7 +2665,7 @@ mod tests {
         vector.extend(data("three", &[0.0, 1.0, 2.0]));
         vector.extend(data("uneven", &[0.0, 1.0, 4.0]));
         vector.extend(data("nan", &[0.0, 1.0, f64::NAN]));
-        let g = grouping(true, &["point"]);
+        let without = grouping(true, &["point"]);
 
         let by_test = |out: &[InstantSample], test: &str| -> f64 {
             out.iter()
@@ -2672,7 +2676,7 @@ mod tests {
         let p80 = aggregate(
             AggOp::Quantile,
             &vector,
-            Some(&g),
+            Some(&without),
             Some(0.8),
             zero_pos(),
             &mut Annotations::new(),
@@ -2688,7 +2692,7 @@ mod tests {
         let p20 = aggregate(
             AggOp::Quantile,
             &vector,
-            Some(&g),
+            Some(&without),
             Some(0.2),
             zero_pos(),
             &mut Annotations::new(),
@@ -2745,11 +2749,11 @@ mod tests {
             named_sample(Some("metric_a"), &[("i", "1")], 1.0),
             named_sample(Some("metric_a"), &[("i", "2")], 3.0),
         ];
-        let g = grouping(false, &["__name__"]);
+        let group_by = grouping(false, &["__name__"]);
         let out = aggregate(
             AggOp::Quantile,
             &vector,
-            Some(&g),
+            Some(&group_by),
             Some(0.5),
             zero_pos(),
             &mut Annotations::new(),
@@ -2792,24 +2796,24 @@ mod tests {
     #[test]
     fn limitk_count_is_min_of_k_and_group_size() {
         let vector = six_series();
-        for (k, want) in [(1.0, 1), (2.0, 2), (5.0, 5), (6.0, 6), (100.0, 6)] {
+        for (limit, want) in [(1.0, 1), (2.0, 2), (5.0, 5), (6.0, 6), (100.0, 6)] {
             let out = aggregate(
                 AggOp::LimitK,
                 &vector,
                 None,
-                Some(k),
+                Some(limit),
                 zero_pos(),
                 &mut Annotations::new(),
             )
             .unwrap();
-            assert_eq!(out.len(), want, "k={k}");
+            assert_eq!(out.len(), want, "k={limit}");
         }
-        let g = grouping(false, &["group"]);
+        let group_by = grouping(false, &["group"]);
         // production has 2 members, canary 4: min(3,2)+min(3,4) = 5.
         let out = aggregate(
             AggOp::LimitK,
             &vector,
-            Some(&g),
+            Some(&group_by),
             Some(3.0),
             zero_pos(),
             &mut Annotations::new(),
@@ -2845,19 +2849,19 @@ mod tests {
     #[test]
     fn limitk_parameter_boundaries_follow_the_topk_guard() {
         let vector = six_series();
-        for k in [0.0, -1.0, 0.9, f64::INFINITY, f64::NEG_INFINITY] {
+        for limit in [0.0, -1.0, 0.9, f64::INFINITY, f64::NEG_INFINITY] {
             assert!(
                 aggregate(
                     AggOp::LimitK,
                     &vector,
                     None,
-                    Some(k),
+                    Some(limit),
                     zero_pos(),
                     &mut Annotations::new()
                 )
                 .unwrap()
                 .is_empty(),
-                "k={k} must select nothing"
+                "k={limit} must select nothing"
             );
         }
         let out = aggregate(
@@ -2924,7 +2928,7 @@ mod tests {
                 ..s.clone()
             })
             .collect();
-        let a: Vec<Labels> = aggregate(
+        let first: Vec<Labels> = aggregate(
             AggOp::LimitK,
             &vector,
             None,
@@ -2936,7 +2940,7 @@ mod tests {
         .into_iter()
         .map(|s| s.labels)
         .collect();
-        let b: Vec<Labels> = aggregate(
+        let second: Vec<Labels> = aggregate(
             AggOp::LimitK,
             &later,
             None,
@@ -2948,7 +2952,7 @@ mod tests {
         .into_iter()
         .map(|s| s.labels)
         .collect();
-        assert_eq!(a, b);
+        assert_eq!(first, second);
     }
 
     // --- issue #69 (M6-06): limit_ratio ---
@@ -3061,12 +3065,12 @@ mod tests {
     #[test]
     fn limit_ratio_complements_partition_the_input() {
         let vector = six_series();
-        for r in [0.2, 0.5, 0.8] {
+        for ratio in [0.2, 0.5, 0.8] {
             let selected = aggregate(
                 AggOp::LimitRatio,
                 &vector,
                 None,
-                Some(r),
+                Some(ratio),
                 zero_pos(),
                 &mut Annotations::new(),
             )
@@ -3075,7 +3079,7 @@ mod tests {
                 AggOp::LimitRatio,
                 &vector,
                 None,
-                Some(-(1.0 - r)),
+                Some(-(1.0 - ratio)),
                 zero_pos(),
                 &mut Annotations::new(),
             )
@@ -3083,12 +3087,12 @@ mod tests {
             assert_eq!(
                 selected.len() + complement.len(),
                 vector.len(),
-                "r={r}: union must be everything"
+                "r={ratio}: union must be everything"
             );
             for s in &selected {
                 assert!(
                     !complement.contains(s),
-                    "r={r}: {s:?} in both sides — not disjoint"
+                    "r={ratio}: {s:?} in both sides — not disjoint"
                 );
             }
             // Union == input (both sides preserve input order, so a merge
@@ -3097,7 +3101,7 @@ mod tests {
             union.sort_by(|a, b| a.labels.cmp(&b.labels));
             let mut want: Vec<&InstantSample> = vector.iter().collect();
             want.sort_by(|a, b| a.labels.cmp(&b.labels));
-            assert_eq!(union, want, "r={r}");
+            assert_eq!(union, want, "r={ratio}");
         }
     }
 
@@ -3114,7 +3118,7 @@ mod tests {
                 ..s.clone()
             })
             .collect();
-        let a: Vec<Labels> = aggregate(
+        let first: Vec<Labels> = aggregate(
             AggOp::LimitRatio,
             &vector,
             None,
@@ -3126,7 +3130,7 @@ mod tests {
         .into_iter()
         .map(|s| s.labels)
         .collect();
-        let b: Vec<Labels> = aggregate(
+        let second: Vec<Labels> = aggregate(
             AggOp::LimitRatio,
             &later,
             None,
@@ -3138,7 +3142,7 @@ mod tests {
         .into_iter()
         .map(|s| s.labels)
         .collect();
-        assert_eq!(a, b);
+        assert_eq!(first, second);
     }
 
     /// The Δ2 boundary golden: `u64::MAX as f64` rounds to 2^64, so a
@@ -3162,12 +3166,12 @@ mod tests {
     /// independent offsets.
     #[test]
     fn series_offset_depends_on_the_metric_name_channel() {
-        let a = named_sample(Some("metric_a"), &[("job", "x")], 1.0);
-        let b = named_sample(Some("metric_b"), &[("job", "x")], 1.0);
-        assert_ne!(series_offset(&a), series_offset(&b));
+        let first = named_sample(Some("metric_a"), &[("job", "x")], 1.0);
+        let second = named_sample(Some("metric_b"), &[("job", "x")], 1.0);
+        assert_ne!(series_offset(&first), series_offset(&second));
         // And is a pure function of identity.
-        assert_eq!(series_offset(&a), series_offset(&a.clone()));
-        let o = series_offset(&a);
-        assert!((0.0..=1.0).contains(&o));
+        assert_eq!(series_offset(&first), series_offset(&first.clone()));
+        let offset = series_offset(&first);
+        assert!((0.0..=1.0).contains(&offset));
     }
 }

@@ -1322,7 +1322,7 @@ explain-only, 1 listed
   stage series_resolution [3c077e0859bdc6b7] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started false plans 5319210a0fc63fb6
   undetermined statements after these depend on their rows
-=== nodes the planner declines | None | stddev by (job) (m) or max by (job) (m offset 5m) or topk(1, m) or sum by (__name__) (rate(m[5m]))
+=== nodes the planner declines | None | quantile by (job) (2, m) or max by (job) (m offset 5m) or topk(1, m) or sum by (__name__) (rate(m[5m]))
 explained
   stage pushed_aggregate [declined: Aggregation] Some("issue #579: this node is evaluated over the sample fetch")
   stage pushed_aggregate [declined: Selector] Some("issue #579: this node is evaluated over the sample fetch")
@@ -1333,7 +1333,7 @@ explained
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage combined_read [4d05fcc231ec8eda] Some("issue #904 part 4: 4 listed reads in one statement")
-  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 1f888626578784ae
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 31131f1475a4b9f8
 explain-only, 1 listed
   stage pushed_aggregate [declined: Aggregation] Some("issue #579: this node is evaluated over the sample fetch")
   stage pushed_aggregate [declined: Selector] Some("issue #579: this node is evaluated over the sample fetch")
@@ -1344,7 +1344,7 @@ explain-only, 1 listed
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage combined_read [4d05fcc231ec8eda] Some("issue #904 part 4: 4 listed reads in one statement")
-  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 1f888626578784ae
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 31131f1475a4b9f8
 === a lookup with no series | None | m{job="x"}
 explained
   stage series_resolution [92be0403a9aea19b] Some("OverCardinality { matched: 2, cap: 1 }; no series: read with the lookup inside")
@@ -2850,7 +2850,7 @@ explain-only, 1 listed
   stage series_resolution [7739192bca6a4b36] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started false plans 5319210a0fc63fb6
   undetermined statements after these depend on their rows
-=== nodes the planner declines | Some("t2") | stddev by (job) (m) or max by (job) (m offset 5m) or topk(1, m) or sum by (__name__) (rate(m[5m]))
+=== nodes the planner declines | Some("t2") | quantile by (job) (2, m) or max by (job) (m offset 5m) or topk(1, m) or sum by (__name__) (rate(m[5m]))
 explained
   stage pushed_aggregate [declined: Aggregation] Some("issue #579: this node is evaluated over the sample fetch")
   stage pushed_aggregate [declined: Selector] Some("issue #579: this node is evaluated over the sample fetch")
@@ -2861,7 +2861,7 @@ explained
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage combined_read [e1552db2a8464edb] Some("issue #904 part 4: 4 listed reads in one statement")
-  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 1f888626578784ae
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 31131f1475a4b9f8
 explain-only, 1 listed
   stage pushed_aggregate [declined: Aggregation] Some("issue #579: this node is evaluated over the sample fetch")
   stage pushed_aggregate [declined: Selector] Some("issue #579: this node is evaluated over the sample fetch")
@@ -2872,7 +2872,7 @@ explain-only, 1 listed
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage combined_read [e1552db2a8464edb] Some("issue #904 part 4: 4 listed reads in one statement")
-  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 1f888626578784ae
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 31131f1475a4b9f8
 === a lookup with no series | Some("t2") | m{job="x"}
 explained
   stage series_resolution [faf17acc207274c9] Some("OverCardinality { matched: 2, cap: 1 }; no series: read with the lookup inside")
