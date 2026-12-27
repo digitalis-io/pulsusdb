@@ -8,8 +8,9 @@ read_cache_live_s5	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19
 # Issue #917 part 1: instant queries answered from this server's memory —
 # two `pulsusdb` processes, the memory route on and off, bodies compared
 # byte for byte; and the same through the engine in process, over the
-# shared answer, rate, multi-name and grouped test sets.
-promql_recent_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	ci/test-summary.sh run promql_recent_live -p pulsus-server --test promql_recent_live
+# shared answer, rate, multi-name and grouped test sets. The first suite's
+# cases mostly wait for their stores to age, so all of them wait together.
+promql_recent_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	ci/test-summary.sh run promql_recent_live -p pulsus-server --test promql_recent_live --test-threads 16
 promql_recent_engine_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	ci/test-summary.sh run promql_recent_engine_live -p pulsus-server --bin pulsusdb promql_recent_tests
 # The memory route's allocation on one series of an 18,000-series metric.
 promql_recent_coverage_alloc	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	ci/test-summary.sh run promql_recent_coverage_alloc -p pulsus-read --test promql_recent_coverage_alloc
