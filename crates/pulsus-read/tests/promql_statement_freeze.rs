@@ -101,6 +101,11 @@
 //! moved is a marker's offset or length. 43,049 bytes became 42,635, and
 //! the digest moved from `38731f06…` to `52be4aca…`.
 //!
+//! Issue #989 step P5a writes the grouped reads' array in parentheses,
+//! `fingerprint IN (fps)`: the two reads of each of the four grouped
+//! statements moved, and the markers after them. 42,635 bytes became 42,651,
+//! and the digest moved from `52be4aca…` to `c1971232…`.
+//!
 //! # Every boundary in this golden is writer-emitted
 //!
 //! The writer emits `-- statement[i]` before each statement, and the live
@@ -169,7 +174,7 @@ const PINNED: &str = include_str!("golden/promql_statements.sha256");
 /// whose statement 1 holds its lookup in one scalar set.
 const ENTRIES: usize = 30;
 const LINES: usize = 801;
-const BYTES: usize = 42_635;
+const BYTES: usize = 42_651;
 /// The statements the writer's markers declare. Sixty before issue #549;
 /// four entries now send ONE statement where they sent two, and issue #579
 /// made it five.
@@ -247,7 +252,7 @@ fn render() -> String {
         out.push('\n');
         statement += 1;
     };
-    for (q, instant) in QUERIES {
+    for (query, instant) in QUERIES {
         let params = PlanParams {
             start_ms: START_MS,
             end_ms: if *instant { START_MS } else { END_MS },
@@ -255,18 +260,18 @@ fn render() -> String {
             lookback_ms: DEFAULT_LOOKBACK_MS,
             experimental_functions: true,
         };
-        out.push_str(&format!("== {q} ==\n"));
+        out.push_str(&format!("== {query} ==\n"));
         out.push_str(&format!(
             "params start_ms={} end_ms={} step_ms={}\n",
             params.start_ms, params.end_ms, params.step_ms
         ));
-        let p = plan(&parse(q).expect("parse"), params).expect("plan");
-        out.push_str(&format!("selectors {}\n", p.selectors.len()));
+        let query_plan = plan(&parse(query).expect("parse"), params).expect("plan");
+        out.push_str(&format!("selectors {}\n", query_plan.selectors.len()));
         // Issue #549: the same decision `exec` takes, so an eligibility
         // change reaches this golden.
         // Issue #579: any node, either shape.
-        let pushed = grouped::pushed_nodes(&p, &params, true);
-        for (i, sel) in p.selectors.iter().enumerate() {
+        let pushed = grouped::pushed_nodes(&query_plan, &params, true);
+        for (i, sel) in query_plan.selectors.iter().enumerate() {
             let (lo, hi) = sel.fetch_window(&params);
             out.push_str(&format!(
                 "-- selector[{i}] name={} range_ms={} window=({lo}, {hi}]\n",
@@ -456,10 +461,10 @@ fn the_promql_statement_freeze_matches_its_committed_digest() {
 fn every_statement_is_the_one_the_committed_golden_holds() {
     let rendered = render();
     if rendered != GOLDEN {
-        let (a, b) = first_difference(&rendered, GOLDEN);
+        let (rendered_line, golden_line) = first_difference(&rendered, GOLDEN);
         panic!(
             "a statement moved from the one the committed golden holds.\n\
-             rendered: {a:?}\n  golden: {b:?}\n\
+             rendered: {rendered_line:?}\n  golden: {golden_line:?}\n\
              Regenerating this golden against a changed tree moves the digest away from a \
              number already published; say in the notes which query's statement moved and why."
         );
@@ -580,10 +585,10 @@ fn the_grouped_statement_in_schemas_md_is_the_one_the_builder_renders() {
 
 /// The first line the two texts disagree on, so a failure names the byte
 /// that moved rather than printing 26,727 of them.
-fn first_difference<'a>(a: &'a str, b: &'a str) -> (&'a str, &'a str) {
-    for (x, y) in a.lines().zip(b.lines()) {
-        if x != y {
-            return (x, y);
+fn first_difference<'a>(left: &'a str, right: &'a str) -> (&'a str, &'a str) {
+    for (left_line, right_line) in left.lines().zip(right.lines()) {
+        if left_line != right_line {
+            return (left_line, right_line);
         }
     }
     ("<one text is a prefix of the other>", "")

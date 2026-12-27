@@ -794,7 +794,7 @@ mod split_lookup {
         assert_eq!(sent.len(), 2, "{sent:#?}");
         assert!((0..3).all(|k| sent[1].contains(&lit(k))), "{}", sent[1]);
         assert!(
-            sent[1].contains("AS gids") && sent[1].contains("fingerprint IN fps"),
+            sent[1].contains("AS gids") && sent[1].contains("fingerprint IN (fps)"),
             "the grouped statement: {}",
             sent[1]
         );
@@ -2567,7 +2567,8 @@ mod split_lookup {
     /// 5,373): count 5,375 → 5,373, phase 3 1,025,543 → 1,024,433, live
     /// 939,967 → 938,857. Step 9b-2 (its series list and raw arms no longer
     /// grown as texts of their own): count 5,373 → 5,337. Step 9c: counts
-    /// 5,337 → 5,171 and 4,779 → 4,722.
+    /// 5,337 → 5,171 and 4,779 → 4,722. Step P5a: the pushed count 4,722 →
+    /// 4,739, the three replica settings it is now sent with.
     const S3_7_ROUTED: Phased = Phased {
         count: 5_171,
         peak: 1_707_830,
@@ -2575,7 +2576,7 @@ mod split_lookup {
         after_loop: 938_857,
     };
     const S3_7_PUSHED: Phased = Phased {
-        count: 4_722,
+        count: 4_739,
         peak: 74_228,
         phases: [34_482, 33_798, 74_228],
         after_loop: 18_201,
@@ -3652,7 +3653,7 @@ mod split_lookup {
                 "f",
                 push_case(
                     empty_reads(),
-                    "sum by (job) (m)",
+                    "stddev by (job) (m)",
                     range(NOW_MS - HOUR, NOW_MS),
                     None,
                 ),
@@ -5043,11 +5044,13 @@ mod split_lookup {
     /// Issue #989 step 9c: a statement's settings are built once, not copied
     /// to be sent: A and AS count −57, bytes −2,500; SF, SFS and SB count
     /// −54, bytes −2,402; SF's and SB's peak −2,602.
+    /// Issue #989 step P5a: a staged node has room for its selector's unsent
+    /// read: A and AS bytes +16, in both tenants; count and peak unchanged.
     const WHOLE_A: [WholeWant; 2] = [
         want(
             None,
             242_827,
-            30_737_390,
+            30_737_406,
             7_182_122,
             [321_062, 313_178, 7_182_122],
             376_360,
@@ -5056,7 +5059,7 @@ mod split_lookup {
         want(
             Some("t2"),
             242_827,
-            30_737_422,
+            30_737_438,
             7_182_122,
             [321_062, 313_178, 7_182_122],
             376_364,
@@ -5067,7 +5070,7 @@ mod split_lookup {
         want(
             None,
             118_661,
-            13_967_216,
+            13_967_232,
             3_557_146,
             [218_162, 210_278, 3_557_146],
             275_450,
@@ -5076,7 +5079,7 @@ mod split_lookup {
         want(
             Some("t2"),
             118_661,
-            13_967_248,
+            13_967_264,
             3_557_146,
             [218_162, 210_278, 3_557_146],
             275_454,
@@ -6376,6 +6379,95 @@ mod split_lookup {
             }
             super::super::super::exec::LEVEL_INSTANT_SET.with(|s| s.set(None));
             assert!(failures.is_empty(), "T-P9-15:\n{}", failures.join("\n"));
+        }
+
+        /// A raw instant's one run, value 7 over grid indexes 2 to 5.
+        fn raw_instant_run(flags: u8) -> Reply {
+            let mut row = Vec::new();
+            for cell in [0u32, 2, 5] {
+                row.extend_from_slice(&cell.to_le_bytes());
+            }
+            row.extend_from_slice(&7f64.to_le_bytes());
+            row.push(flags);
+            Reply::Rows(level_runs_header()[1..6].to_vec(), row)
+        }
+
+        /// **T-P5a-3**: a `sum` or `avg` read raw whose rows show a
+        /// histogram member is declined and its selector read in, one more
+        /// statement; one whose rows show none is one statement, as `max` is
+        /// either way. At a level, its own count seeing one pushes it again
+        /// raw first: three statements.
+        #[tokio::test]
+        async fn t_p5a_3_a_fold_over_histograms_reads_its_selector_in() {
+            let paired = "(SELECT toUInt8(3) AS arm";
+            let mut failures = Vec::new();
+            for (case, op, routed, flags, want) in [
+                ("float", "sum", false, 1u8, 1usize),
+                ("float", "avg", false, 1, 1),
+                ("float", "max", false, 1, 1),
+                ("histogram", "sum", false, 2, 2),
+                ("histogram", "avg", false, 2, 2),
+                ("histogram", "max", false, 2, 1),
+                ("mixed", "sum", false, 3, 2),
+                ("mixed", "avg", false, 3, 2),
+                ("mixed", "max", false, 3, 1),
+                ("level", "sum", true, 2, 3),
+                ("level", "avg", true, 2, 3),
+                ("level", "max", true, 2, 2),
+            ] {
+                let mode = Mode::Needles {
+                    routes: vec![
+                        ("metric_samples_720s", level_hist_n(1)),
+                        (paired, Reply::Empty(paired_header())),
+                    ],
+                    otherwise: raw_instant_run(flags),
+                };
+                for org in [None, Some("t2")] {
+                    let query = format!("{op} by (job) (m)");
+                    let (got, sent) = run(mode.clone(), &query, org, routed, 1_000).await;
+                    let read_in = sent.iter().filter(|sql| sql.contains(paired)).count();
+                    let pushes = sent.iter().filter(|sql| is_mem_push(sql)).count();
+                    let falls_back = usize::from(op != "max" && flags != 1);
+                    if got.is_err() || (sent.len(), read_in, pushes) != (want, falls_back, 1) {
+                        failures.push(format!(
+                            "{case} {op} {org:?}: {got:?}, {} sent, {read_in} read in, {pushes} pushed",
+                            sent.len()
+                        ));
+                    }
+                }
+            }
+            assert!(failures.is_empty(), "T-P5a-3:\n{}", failures.join("\n"));
+        }
+
+        /// **T-P5a-4**: what an explain-only run says may follow a node of
+        /// each op, raw: the selector's read for a fold, nothing for `max`.
+        #[tokio::test]
+        async fn t_p5a_4_explain_only_says_a_fold_may_read_in() {
+            for (op, want) in [("sum", 1), ("avg", 1), ("max", 0), ("count", 0)] {
+                let answering = StubServer::start(Mode::Code(60));
+                let labels = StubServer::start(Mode::Code(60));
+                let engine = engine_over(
+                    &answering,
+                    cache(&labels, 1_000, 200).await,
+                    metrics_config(),
+                )
+                .await
+                .explain_only();
+                let expr = pulsus_promql::parse(&format!("{op} by (job) (m)")).expect("parses");
+                let answer = engine
+                    .query_explain_only(&tenant(None), &expr, &grid(), None, false)
+                    .await
+                    .expect("explains");
+                let of_node = answer
+                    .explain
+                    .undetermined
+                    .iter()
+                    .filter(|entry| entry.starts_with("node "))
+                    .count();
+                assert_eq!(of_node, want, "{op}: {:?}", answer.explain.undetermined);
+                assert_eq!(answer.statements.len(), 1, "{op}");
+                assert_eq!(answering.answered(), 0, "{op}: a statement was sent");
+            }
         }
 
         /// **T-P9-10**: an instant whose level node lists no series (kept with
@@ -9523,7 +9615,10 @@ mod split_lookup {
                 /// more than recorded ([`held`]), to the byte, whatever their
                 /// rows decide: kept at a level; pushed again raw; followed by
                 /// a listed read; declined; in doubt. Step 10: its level
-                /// instants no more than step 9c's.
+                /// instants no more than step 9c's. Step P5a: explained, its
+                /// twelve and forty level instants +96 and +8 bytes, and forty
+                /// again raw +184: a staged node's room for its selector's
+                /// unsent read.
                 #[test]
                 fn t9b7_2_no_outcome_holds_more() {
                     let instant = |k: usize| format!("max by (job) (m) * {}", k + 1);
@@ -9575,7 +9670,7 @@ mod split_lookup {
                             true,
                             answered(),
                             12,
-                            [283696, 379922],
+                            [283696, 380018],
                         ),
                         (
                             "forty level instants",
@@ -9583,7 +9678,7 @@ mod split_lookup {
                             true,
                             answered(),
                             40,
-                            [1312536, 1968158],
+                            [1312536, 1968166],
                         ),
                         (
                             "forty level ranges",
@@ -9607,7 +9702,7 @@ mod split_lookup {
                             true,
                             again(),
                             81,
-                            [1339285, 2013972],
+                            [1339285, 2014156],
                         ),
                         (
                             "one that a read follows",
@@ -10900,7 +10995,7 @@ mod split_lookup {
                     );
                     assert!(sent[0].ends_with("\nLIMIT 257"), "{head}: {}", sent[0]);
                     let gate =
-                        format!("fingerprint IN if(NOT {ONE}, fps, CAST([], 'Array(UInt128)'))");
+                        format!("fingerprint IN (if(NOT {ONE}, fps, CAST([], 'Array(UInt128)')))");
                     assert_eq!(sent[1].matches(&gate).count(), 2, "{head}: {}", sent[1]);
                     assert!(sent[1].contains("AS mem"), "{head}: {}", sent[1]);
                     assert!(
@@ -13500,11 +13595,9 @@ mod shapes {
         if kinds.len() != 4 || kinds[..2] != ["node", "node"] || tail != ["raw push", "raw push"] {
             failures.push(format!("sent {kinds:?}"));
         }
-        // The nodes keep the three; a raw push, as the routing-off request's
-        // raw statements, none.
+        // Each keeps the three: every one names its series as a literal set.
         for (query, set) in &sent {
-            let want: &[&str] = if kind(query) == "raw push" { &[] } else { &lag };
-            if set != want {
+            if set != &lag {
                 failures.push(format!("{}: {set:?}", kind(query)));
             }
         }
@@ -13804,25 +13897,25 @@ mod shapes {
     ];
 
     /// **T9b1-1**: a listed grouped instant (C1 case 7's query) whose run
-    /// statement is `L` bytes escaped (2,378 in the empty tenant, 2,382 in
+    /// statement is `L` bytes escaped (2,382 in the empty tenant, 2,386 in
     /// `t2`): at a cap of `L + 1` its statement is listed; at `L` and `L -
     /// 1` it is declined with the instant's record, its stage, reason and
     /// note, and the selector takes its sample fetch.
     #[tokio::test(flavor = "multi_thread")]
     async fn t9b1_1_a_listed_instant_past_the_cap_takes_its_sample_fetch() {
         let (run_e, fetch_e): (Listed, Listed) =
-            (&[(2378, "96d6a3f545640632")], &[(1190, "c1188ccb588058b6")]);
+            (&[(2382, "4256afa4796df701")], &[(1190, "c1188ccb588058b6")]);
         let (run_t, fetch_t): (Listed, Listed) =
-            (&[(2382, "6268779fc69c060e")], &[(1194, "6e322946ce81b4f1")]);
+            (&[(2386, "eb9e3fea5bc02b03")], &[(1194, "6e322946ce81b4f1")]);
         let want: &Want = &[
             (None, None, run_e, LISTED_SENT),
-            (None, Some(2379), run_e, LISTED_SENT),
-            (None, Some(2378), fetch_e, LISTED_DECLINED),
-            (None, Some(2377), fetch_e, LISTED_DECLINED),
+            (None, Some(2383), run_e, LISTED_SENT),
+            (None, Some(2382), fetch_e, LISTED_DECLINED),
+            (None, Some(2381), fetch_e, LISTED_DECLINED),
             (Some("t2"), None, run_t, LISTED_SENT),
-            (Some("t2"), Some(2383), run_t, LISTED_SENT),
-            (Some("t2"), Some(2382), fetch_t, LISTED_DECLINED),
-            (Some("t2"), Some(2381), fetch_t, LISTED_DECLINED),
+            (Some("t2"), Some(2387), run_t, LISTED_SENT),
+            (Some("t2"), Some(2386), fetch_t, LISTED_DECLINED),
+            (Some("t2"), Some(2385), fetch_t, LISTED_DECLINED),
         ];
         check(r#"max by (i) (g{job="x"})"#, g_series, &at(NOW_MS), want).await;
     }
@@ -13850,22 +13943,22 @@ mod shapes {
     );
 
     /// **T9b1-2**: a name-less grouped instant (T4-1 case 14's query),
-    /// its run statement `L` bytes (7,531; 7,535 in `t2`): at `L + 1`
+    /// its run statement `L` bytes (7,535; 7,539 in `t2`): at `L + 1`
     /// listed; at `L` and `L - 1` declined with the instant's record, and
     /// the selector takes the fan-out, its two statements.
     #[tokio::test(flavor = "multi_thread")]
     async fn t9b1_2_a_groups_instant_past_the_cap_takes_the_fan_out() {
-        let run_e: Listed = &[(7531, "b95537038f383a7f")];
-        let run_t: Listed = &[(7535, "6bf7aa9b8111d79b")];
+        let run_e: Listed = &[(7535, "b12ec127602c8326")];
+        let run_t: Listed = &[(7539, "50e5a7d7434d7930")];
         let want: &Want = &[
             (None, None, run_e, GROUPS_SENT),
-            (None, Some(7532), run_e, GROUPS_SENT),
-            (None, Some(7531), FAN_OUT.0, GROUPS_DECLINED),
-            (None, Some(7530), FAN_OUT.0, GROUPS_DECLINED),
+            (None, Some(7536), run_e, GROUPS_SENT),
+            (None, Some(7535), FAN_OUT.0, GROUPS_DECLINED),
+            (None, Some(7534), FAN_OUT.0, GROUPS_DECLINED),
             (Some("t2"), None, run_t, GROUPS_SENT),
-            (Some("t2"), Some(7536), run_t, GROUPS_SENT),
-            (Some("t2"), Some(7535), FAN_OUT.1, GROUPS_DECLINED),
-            (Some("t2"), Some(7534), FAN_OUT.1, GROUPS_DECLINED),
+            (Some("t2"), Some(7540), run_t, GROUPS_SENT),
+            (Some("t2"), Some(7539), FAN_OUT.1, GROUPS_DECLINED),
+            (Some("t2"), Some(7538), FAN_OUT.1, GROUPS_DECLINED),
         ];
         check(r#"count({__name__=~"m|n"})"#, fixture_d, &at(NOW_MS), want).await;
     }

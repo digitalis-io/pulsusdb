@@ -3053,7 +3053,7 @@
     undetermined selector 1: what it sends after this statement depends on its rows
   to 4003: the modes as at its first: true
   from 4004: answers, charge 2
-    2979 3a4f82977884893d "WITH 1764984960000 AS grid_s"
+    2983 f719d834b75425d7 "WITH 1764984960000 AS grid_s"
     3137 353d7872b2789321 "WITH ifNull((SELECT count() "
     4003 74503681c9afce44 "WITH 1764984960000 AS grid_s"
   explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
@@ -3064,14 +3064,14 @@
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [d3567d6074103c29] Some("native histograms: read raw (1764983940000, 1764999360000]")
-    stage grouped_fetch [ab1592bf3f19ced5] Some("native histograms in the query: pushed again raw")
+    stage grouped_fetch [ada01e09171d3249] Some("native histograms in the query: pushed again raw")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
     undetermined selector 1: what it sends after this statement depends on its rows
     undetermined node 0: its selectors are read again if this statement's rows decline it
     requests, plain and explained: (3, 0) (3, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 353d7872b2789321 74503681c9afce44 | 3a4f82977884893d
+    plain's rounds: 353d7872b2789321 74503681c9afce44 | f719d834b75425d7
     plain's first round is the listing: true
     budget 2: Ok(()); Ok(())
     budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))
@@ -3090,7 +3090,7 @@
     undetermined node 0: its selectors are read again if this statement's rows decline it
   to 4098: the modes as at its first: true
   from 4099: answers, charge 2
-    2979 3a4f82977884893d "WITH 1764984960000 AS grid_s"
+    2983 f719d834b75425d7 "WITH 1764984960000 AS grid_s"
     3137 353d7872b2789321 "WITH ifNull((SELECT count() "
     4098 fef9153ea91cf2e5 "WITH 1764984960000 AS grid_s"
   explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
@@ -3101,14 +3101,14 @@
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [d3567d6074103c29] Some("native histograms: read raw (1764983940000, 1764999360000]")
-    stage grouped_fetch [ab1592bf3f19ced5] Some("native histograms in the query: pushed again raw")
+    stage grouped_fetch [ada01e09171d3249] Some("native histograms in the query: pushed again raw")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
     undetermined selector 1: what it sends after this statement depends on its rows
     undetermined node 0: its selectors are read again if this statement's rows decline it
     requests, plain and explained: (3, 0) (3, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 353d7872b2789321 fef9153ea91cf2e5 | 3a4f82977884893d
+    plain's rounds: 353d7872b2789321 fef9153ea91cf2e5 | f719d834b75425d7
     plain's first round is the listing: true
     budget 2: Ok(()); Ok(())
     budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))
@@ -3312,7 +3312,7 @@
     undetermined selector 1: what it sends after this statement depends on its rows
   to 4007: the modes as at its first: true
   from 4008: answers, charge 2
-    2983 ed9f20021819bb3d "WITH 1764984960000 AS grid_s"
+    2987 5151eba84d09487b "WITH 1764984960000 AS grid_s"
     3145 f1eb7d263667b557 "WITH ifNull((SELECT count() "
     4007 bba58af0e9d5f556 "WITH 1764984960000 AS grid_s"
   explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
@@ -3323,14 +3323,14 @@
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [d6d30ca5bcd2a9a4] Some("native histograms: read raw (1764983940000, 1764999360000]")
-    stage grouped_fetch [6523d8fc2d381115] Some("native histograms in the query: pushed again raw")
+    stage grouped_fetch [b020e503804dcab5] Some("native histograms in the query: pushed again raw")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
     undetermined selector 1: what it sends after this statement depends on its rows
     undetermined node 0: its selectors are read again if this statement's rows decline it
     requests, plain and explained: (3, 0) (3, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: f1eb7d263667b557 bba58af0e9d5f556 | ed9f20021819bb3d
+    plain's rounds: f1eb7d263667b557 bba58af0e9d5f556 | 5151eba84d09487b
     plain's first round is the listing: true
     budget 2: Ok(()); Ok(())
     budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))
@@ -3349,7 +3349,7 @@
     undetermined node 0: its selectors are read again if this statement's rows decline it
   to 4102: the modes as at its first: true
   from 4103: answers, charge 2
-    2983 ed9f20021819bb3d "WITH 1764984960000 AS grid_s"
+    2987 5151eba84d09487b "WITH 1764984960000 AS grid_s"
     3145 f1eb7d263667b557 "WITH ifNull((SELECT count() "
     4102 17edc9ef9107992a "WITH 1764984960000 AS grid_s"
   explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
@@ -3360,14 +3360,14 @@
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [d6d30ca5bcd2a9a4] Some("native histograms: read raw (1764983940000, 1764999360000]")
-    stage grouped_fetch [6523d8fc2d381115] Some("native histograms in the query: pushed again raw")
+    stage grouped_fetch [b020e503804dcab5] Some("native histograms in the query: pushed again raw")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
     undetermined selector 1: what it sends after this statement depends on its rows
     undetermined node 0: its selectors are read again if this statement's rows decline it
     requests, plain and explained: (3, 0) (3, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: f1eb7d263667b557 17edc9ef9107992a | ed9f20021819bb3d
+    plain's rounds: f1eb7d263667b557 17edc9ef9107992a | 5151eba84d09487b
     plain's first round is the listing: true
     budget 2: Ok(()); Ok(())
     budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))

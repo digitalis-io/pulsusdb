@@ -4,8 +4,8 @@
 //!
 //! Two shapes, at any node of the query:
 //!
-//! - **shape B** (#549): `min`/`max`/`count`/`group` over a plain instant
-//!   selector, one run statement;
+//! - **shape B** (#549, #989): `sum`/`avg`/`min`/`max`/`count`/`group` over a
+//!   plain instant selector, one run statement;
 //! - **shape A** (#579): `sum`/`avg`/`count`/`min`/`max` over
 //!   `rate`/`irate`/`increase` of a plain range selector, one statement
 //!   per node, returning one row per group per step.
@@ -137,26 +137,40 @@ impl MemberCounts for usize {
     }
 }
 
-/// The four aggregations that are exactly reproducible in a statement
-/// with no runtime condition.
+/// The aggregations a run statement answers over a plain selector.
 ///
-/// `sum` and `avg` are not here: they need a per-group condition on
-/// whether the group mixed floats and histograms. `stddev`/`stdvar`
-/// accumulate a float through Welford's recurrence and are never pushed.
+/// `min`, `max`, `count` and `group` are answered whatever the members
+/// hold. `sum` and `avg` (issue #989 step P5a) are the evaluator's
+/// compensated folds ([`GroupedOp::fold`]) over float members; a node whose
+/// rows show a histogram member is discarded and its selector read in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupedOp {
     Min,
     Max,
     Count,
     Group,
+    Sum,
+    Avg,
 }
 
 impl GroupedOp {
     /// P4b: whether this op's runs carry flags (a float member, a
-    /// histogram member): `min` and `max` do, `count` and `group` none. The
-    /// one rule the run statements' renderer and every run decoder read.
+    /// histogram member): `count` and `group` carry none. The one rule the
+    /// run statements' renderer and every run decoder read.
     pub fn carries_flags(self) -> bool {
-        matches!(self, GroupedOp::Min | GroupedOp::Max)
+        !matches!(self, GroupedOp::Count | GroupedOp::Group)
+    }
+
+    /// Issue #989 step P5a: the fold this op's value is, over the members'
+    /// values in member order: shape A's own. `None` for an op an aggregate
+    /// function answers. An op with a fold has no answer over a histogram
+    /// member, which is why its node may be read in instead.
+    pub fn fold(self) -> Option<RangeAggOp> {
+        match self {
+            GroupedOp::Sum => Some(RangeAggOp::Sum),
+            GroupedOp::Avg => Some(RangeAggOp::Avg),
+            GroupedOp::Min | GroupedOp::Max | GroupedOp::Count | GroupedOp::Group => None,
+        }
     }
 
     fn of(op: AggOp) -> Option<Self> {
@@ -165,6 +179,8 @@ impl GroupedOp {
             AggOp::Max => Some(GroupedOp::Max),
             AggOp::Count => Some(GroupedOp::Count),
             AggOp::Group => Some(GroupedOp::Group),
+            AggOp::Sum => Some(GroupedOp::Sum),
+            AggOp::Avg => Some(GroupedOp::Avg),
             _ => None,
         }
     }
@@ -173,12 +189,13 @@ impl GroupedOp {
     /// `Min`/`Max` arms of `pulsus-promql`'s own
     /// `ignored_in_aggregation_name`. `Count`/`Group` raise no
     /// annotation at all: they count a histogram member rather than
-    /// ignoring it, so they have nothing to report.
+    /// ignoring it, so they have nothing to report. A `Sum` or `Avg` node
+    /// with a histogram member never answers from its runs.
     fn ignored_in_aggregation_name(self) -> Option<&'static str> {
         match self {
             GroupedOp::Min => Some("min"),
             GroupedOp::Max => Some("max"),
-            GroupedOp::Count | GroupedOp::Group => None,
+            GroupedOp::Count | GroupedOp::Group | GroupedOp::Sum | GroupedOp::Avg => None,
         }
     }
 }
@@ -221,6 +238,22 @@ pub struct Run {
     pub gi_end: u32,
     pub agg: f64,
     pub flags: Option<u8>,
+}
+
+/// The run flags' two bits: a float member, a histogram member. The run
+/// statements write them and every reader of a run tests them.
+pub const FLOAT_FLAG: u8 = 1;
+pub const HIST_FLAG: u8 = 2;
+
+/// Whether a run holds a histogram member: the one reader of [`HIST_FLAG`].
+fn holds_histogram(run: &Run) -> bool {
+    run.flags.is_some_and(|flags| flags & HIST_FLAG != 0)
+}
+
+/// Issue #989 step P5a: whether any of a node's runs holds a histogram
+/// member.
+pub fn hold_histograms(runs: &[Run]) -> bool {
+    runs.iter().any(holds_histogram)
 }
 
 /// What [`node_verdicts`] establishes for a shape-B node without looking
@@ -1429,7 +1462,7 @@ pub fn instant_node(
             return Err(PromqlError::Cancelled);
         }
         if (run.gid as usize) < push.groups.len() && clip(run).is_some() {
-            any_histogram_member |= run.flags.is_some_and(|f| f & 2 != 0);
+            any_histogram_member |= holds_histogram(run);
         }
     }
     // Stable: each group's runs keep their arrival order.
@@ -1699,6 +1732,11 @@ fn fold_one(op: GroupedOp, cell: &mut Cell, run: &Run) {
             cell.seen = true;
             cell.value = 1.0;
         }
+        // The statement folded the whole group: one run covers a point.
+        GroupedOp::Sum | GroupedOp::Avg => {
+            cell.seen = true;
+            cell.value = run.agg;
+        }
     }
 }
 
@@ -1710,8 +1748,8 @@ fn fold_one(op: GroupedOp, cell: &mut Cell, run: &Run) {
 /// emitted.
 fn emits(op: GroupedOp, cell: &Cell) -> bool {
     match op {
-        GroupedOp::Min | GroupedOp::Max => cell.seen && cell.flags & 1 != 0,
-        GroupedOp::Count | GroupedOp::Group => cell.seen,
+        GroupedOp::Min | GroupedOp::Max => cell.seen && cell.flags & FLOAT_FLAG != 0,
+        GroupedOp::Count | GroupedOp::Group | GroupedOp::Sum | GroupedOp::Avg => cell.seen,
     }
 }
 
@@ -1781,9 +1819,7 @@ mod tests {
     #[test]
     fn everything_out_of_scope_declines() {
         for query in [
-            // not one of the four
-            "sum by (status) (m)",
-            "avg by (status) (m)",
+            // not one of the six
             "stddev by (status) (m)",
             "stdvar by (status) (m)",
             "topk(3, m)",
@@ -1810,6 +1846,67 @@ mod tests {
                 "{query} was eligible"
             );
         }
+    }
+
+    /// **T-P5a-1**: `sum` and `avg` over a plain selector are offered with
+    /// their op, over a range and at an instant.
+    #[test]
+    fn t_p5a_1_a_sum_and_an_average_over_a_selector_are_offered() {
+        for (query, op) in [
+            ("sum by (status) (m)", GroupedOp::Sum),
+            ("sum(m)", GroupedOp::Sum),
+            ("avg without (instance) (m)", GroupedOp::Avg),
+            ("avg(m)", GroupedOp::Avg),
+        ] {
+            for query_params in [range_params(), params(1_000, 1_000, 0)] {
+                let offered = shape(query, query_params, true)
+                    .unwrap_or_else(|| panic!("{query} was declined"));
+                assert_eq!(offered.op, op, "{query}");
+            }
+        }
+        // Not a plain selector: declined for that, as `max` is.
+        assert_declines(
+            &[
+                "sum(m offset 5m)",
+                "avg(m @ 1782907200)",
+                "histogram_count(sum(m))",
+                "sum({__name__=\"m\", __name__!~\"x\"})",
+            ],
+            NodeDecline::Selector,
+        );
+    }
+
+    /// **T-P5a-2**: a fold's run answers its value at every point it covers
+    /// and at no other; a node holds a histogram when any run's flags say
+    /// so, and never for an op that carries no flags.
+    #[test]
+    fn t_p5a_2_a_folds_run_is_its_value() {
+        let run = |agg: f64, flags: Option<u8>| Run {
+            gid: 0,
+            gi_start: 0,
+            gi_end: 1,
+            agg,
+            flags,
+        };
+        for op in [GroupedOp::Sum, GroupedOp::Avg] {
+            let mut cell = EMPTY_CELL;
+            assert!(!emits(op, &cell), "{op:?}: a point no run covers");
+            fold_one(op, &mut cell, &run(2.5, Some(FLOAT_FLAG)));
+            assert!(emits(op, &cell), "{op:?}");
+            assert_eq!(cell.value.to_bits(), 2.5f64.to_bits(), "{op:?}");
+        }
+        let held = |flags: &[Option<u8>]| {
+            hold_histograms(
+                &flags
+                    .iter()
+                    .map(|flags| run(1., *flags))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert!(!held(&[]));
+        assert!(!held(&[None, Some(0), Some(FLOAT_FLAG)]));
+        assert!(held(&[Some(FLOAT_FLAG), Some(HIST_FLAG)]));
+        assert!(held(&[Some(FLOAT_FLAG | HIST_FLAG)]));
     }
 
     /// An instant query is eligible and answers a one-point grid.
@@ -2896,7 +2993,8 @@ mod tests {
                 "topk by (mode) (3, rate(m[5m]))",
                 "bottomk by (mode) (3, rate(m[5m]))",
                 "group by (mode) (rate(m[5m]))",
-                "sum by (mode) (m)",
+                "stddev by (mode) (m)",
+                "topk by (mode) (3, m)",
             ],
             NodeDecline::Aggregation,
         );

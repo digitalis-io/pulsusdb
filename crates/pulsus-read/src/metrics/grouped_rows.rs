@@ -2,19 +2,19 @@
 //! [`super::sample_rows`]'s `#[derive(Row)]` convention — deserialized
 //! straight off `ChClient::query_stream`.
 //!
-//! **Two shapes, not one.** `min`/`max` return a `Float64` answer beside
-//! a `UInt8` flags byte; `count`/`group` return a `UInt32` answer and no
-//! flags column at all, because they count a histogram member rather
-//! than ignoring it and so have nothing to report about the channel a
-//! group's members came from. A single five-column struct would decode a
-//! four-column result set as a column-count mismatch.
+//! **Two shapes, not one.** `sum`/`avg`/`min`/`max` return a `Float64`
+//! answer beside a `UInt8` flags byte; `count`/`group` return a `UInt32`
+//! answer and no flags column at all, because they count a histogram
+//! member like any other and so have nothing to report about the channel
+//! a group's members came from. A single five-column struct would decode
+//! a four-column result set as a column-count mismatch.
 
 use pulsus_clickhouse::Row;
 use serde::{Deserialize, Serialize};
 
-/// One run row from [`super::render::grouped::grouped_fetch`]'s `min`/`max`
-/// templates: `SELECT gid, min(gi) AS gi_start, max(gi) AS gi_end,
-/// any(agg) AS agg, any(flags) AS flags`.
+/// One run row from [`super::render::grouped::grouped_fetch`]'s `sum`,
+/// `avg`, `min` and `max` templates: `SELECT gid, min(gi) AS gi_start,
+/// max(gi) AS gi_end, any(agg) AS agg, any(flags) AS flags`.
 ///
 /// No `PartialEq` derive — `agg` is a NaN payload whenever the group's
 /// members were all NaN, and a derived `==` would report two identical
@@ -28,7 +28,8 @@ pub struct GroupedRunRow {
     /// Bit 0: the group had a float member at this grid index. Bit 1: it
     /// had a histogram member. `min`/`max` ignore histogram members, so
     /// bit 0 clear is the reference's not-seen rule and the reader drops
-    /// the group there.
+    /// the group there. A `sum` or `avg` with bit 1 set in any run is read
+    /// again from its samples.
     pub flags: u8,
 }
 

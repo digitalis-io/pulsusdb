@@ -1651,7 +1651,10 @@ impl MetricsEngine {
                     Planned::Node(self.raw_instant_node(cq, node, shape, name, instant, window))
                 }
                 Shape::FanOut(groups) => {
-                    Planned::Read(self.fan_out_plan(cq, groups, (lower_excl, upper_incl))?)
+                    // Issue #85 (M6-08c): one flat `fingerprint IN (…)`
+                    // fetch over every group.
+                    let fan_out = FanOut::of(groups.into_groups(), (lower_excl, upper_incl))?;
+                    Planned::Read(self.multi_fetch_plan(cq, fan_out))
                 }
                 Shape::GroupsInstant { node, push, groups } => Planned::Node(NodePlan::listed(
                     node,
@@ -1679,7 +1682,7 @@ impl MetricsEngine {
                     // F6: today's multi-name fetch, sent only if the
                     // statement counts a histogram sample; refused now if
                     // its series are too many to name (step 9b-2).
-                    let fan_out = FanOut::of(groups.into_groups(), (lower_excl, upper_incl))?;
+                    let fallback = OwnRead::Groups(groups).unsent((lower_excl, upper_incl))?;
                     let side = raw_side(
                         selector_id,
                         ids_sql,
@@ -1692,7 +1695,7 @@ impl MetricsEngine {
                         ),
                         Some(series),
                         (lower_excl, upper_incl),
-                        Fallback::FanOut(fan_out),
+                        fallback,
                     );
                     Planned::Node(NodePlan::raw_range(node, shape, side))
                 }
@@ -2522,7 +2525,7 @@ impl MetricsEngine {
             plan: round.plan(cq),
             scope,
         };
-        match self.stage_node(at, node) {
+        match self.stage_node(at, node)? {
             Staging::Held(node) => {
                 if let Some(trace) = explain {
                     trace.node(round, &node);
@@ -2548,7 +2551,7 @@ impl MetricsEngine {
     /// form, for stage P and for P9's raw push: its statement fitted and the
     /// staged record; declined, why, and what its selectors read instead. A
     /// [`NodeForm`] is told apart here and nowhere after.
-    fn stage_node(&self, at: At<'_, '_>, node: NodePlan<'_>) -> Staging {
+    fn stage_node(&self, at: At<'_, '_>, node: NodePlan<'_>) -> Result<Staging, ReadError> {
         let self_pos = node.self_pos;
         match node.form {
             NodeForm::Listed {
@@ -2595,19 +2598,23 @@ impl MetricsEngine {
     }
 
     /// [`Self::stage_node`]'s body, one for every form.
-    fn stage_form<F: StagedForm>(&self, self_pos: usize, mut form: F) -> Staging {
+    fn stage_form<F: StagedForm>(
+        &self,
+        self_pos: usize,
+        mut form: F,
+    ) -> Result<Staging, ReadError> {
         let sql = match self.fit_node(&mut form) {
             Ok(sql) => sql,
             // The rejected push is dropped before its selectors' reads are
             // written.
-            Err(why) => return Staging::Declined(why.record(), form.declined(why)),
+            Err(why) => return Ok(Staging::Declined(why.record(), form.declined(why))),
         };
-        let (then, kind) = form.staged();
-        Staging::Held(StagedNode {
+        let (then, kind) = form.staged()?;
+        Ok(Staging::Held(StagedNode {
             self_pos,
             sql: NodeStatement::of(sql, then),
             kind,
-        })
+        }))
     }
 
     /// Issue #989 step 9b-3: a node declined while it is staged: its
@@ -2627,37 +2634,13 @@ impl MetricsEngine {
             }
         };
         match declined {
-            Declined::Own { id, read, window } => {
-                let read = match read {
-                    OwnRead::Named(naming) => self.concrete_fetch_plan(
-                        cq,
-                        &plan.selectors[id],
-                        naming,
-                        window.0,
-                        window.1,
-                    ),
-                    OwnRead::Groups(groups) => self.fan_out_plan(cq, groups, window)?,
-                };
-                take(id, read);
-            }
+            Declined::Own { id, read, window } => fallback((id, read.unsent(window)?)),
             Declined::Routed(id, read) => fallback((id, Fallback::Routed(read))),
             Declined::Sides(sides) => sides
                 .into_iter()
-                .for_each(|s| fallback((s.selector, s.fallback))),
+                .for_each(|side| fallback((side.selector, side.fallback))),
         }
         Ok(())
-    }
-
-    /// Issue #85 (M6-08c): a name-less selector's groups read in ONE flat
-    /// `fingerprint IN (…)` fetch.
-    fn fan_out_plan(
-        &self,
-        cq: &CompiledQuery<'_>,
-        groups: super::labels::MetricGroups,
-        window: (i64, i64),
-    ) -> Result<SelectorFetchPlan, ReadError> {
-        let fan_out = FanOut::of(groups.into_groups(), window)?;
-        Ok(self.multi_fetch_plan(cq, fan_out))
     }
 
     /// Issue #989 step 9b-3: a concrete selector's raw range node, its side
@@ -3727,6 +3710,7 @@ impl MetricsEngine {
                 StagedKind::Instant {
                     push,
                     level: Some(level),
+                    ..
                 },
                 Some(sql),
             ) => {
@@ -3744,11 +3728,21 @@ impl MetricsEngine {
                     Some(built),
                 )))
             }
-            (StagedKind::Instant { push, .. }, sql) => {
+            (StagedKind::Instant { push, own, .. }, sql) => {
                 let runs = self.fetch_grouped_runs(&push, sql, budget).await?;
-                Ok(Sent::Reply(NodeReply::instant(self_pos, then, push, runs)))
+                Ok(Sent::Reply(NodeReply::instant(
+                    self_pos, then, push, runs, own,
+                )))
             }
-            (StagedKind::Mem { shape, cap, window }, sql) => {
+            (
+                StagedKind::Mem {
+                    shape,
+                    cap,
+                    window,
+                    own,
+                },
+                sql,
+            ) => {
                 let sql = sql.expect("a node that reads statement R has a statement");
                 // Issue #904 part 6: each row charged as it arrives; the
                 // cap and the route judged after the stream.
@@ -3761,7 +3755,7 @@ impl MetricsEngine {
                     |row, class| read.row(row, class),
                 )
                 .await?;
-                mem_result(self_pos, &shape, read.finish(cap)?, window, then)
+                mem_result(self_pos, &shape, read.finish(cap)?, window, then, own)
             }
             (
                 StagedKind::Range {
@@ -5810,6 +5804,17 @@ pub(super) enum OwnRead {
     Groups(super::labels::MetricGroups),
 }
 
+impl OwnRead {
+    /// Issue #989 step P5a: this read over `window`, kept unsent. Groups too
+    /// many to name are refused here, as reading them in refuses them.
+    fn unsent(self, window: (i64, i64)) -> Result<Fallback, ReadError> {
+        Ok(match self {
+            OwnRead::Named(naming) => Fallback::Raw { naming, window },
+            OwnRead::Groups(groups) => Fallback::FanOut(FanOut::of(groups.into_groups(), window)?),
+        })
+    }
+}
+
 /// Issue #579 part 4: a `Level` side's level. Issue #810 (D1): the
 /// route's level alone, over the selector's fetch window.
 pub(super) struct LevelSide {
@@ -6055,7 +6060,7 @@ trait StagedForm: Sized {
         Ok(self.render(None))
     }
     /// What the node's rows may decide, and what reads and follows them.
-    fn staged(self) -> (Then, StagedKind);
+    fn staged(self) -> Result<(Then, StagedKind), ReadError>;
     /// What its selectors read, declined.
     fn declined(self, why: Self::Refusal) -> Declined;
 }
@@ -6072,6 +6077,22 @@ fn raw_range_push(shape: &super::grouped::RangeShape, fallback: Fallback) -> (Th
         level_lo: None,
     };
     (Then::for_node(false), kind)
+}
+
+/// Issue #989 step P5a: what a grouped instant's rows, read raw, may decide
+/// beside `then`, and its selector's unsent read, `read`: an op whose value
+/// is a fold is declined by a histogram member (F6) and its selector read in,
+/// so it keeps the read; no other op's node is, and none is made. The one
+/// place that is decided, for a listed node and one that reads statement R.
+fn folded(
+    op: super::grouped::GroupedOp,
+    then: Then,
+    read: impl FnOnce() -> Result<Fallback, ReadError>,
+) -> Result<(Then, Option<Box<Fallback>>), ReadError> {
+    if op.fold().is_none() {
+        return Ok((then, None));
+    }
+    Ok((then.and(Continuation::Histograms), Some(Box::new(read()?))))
 }
 
 /// Issues #549 and #579: a grouped instant over a list, read raw: its run
@@ -6107,12 +6128,17 @@ impl StagedForm for ListedInstant<'_, '_> {
     fn last(&mut self) -> Result<Statement, Self::Refusal> {
         Err(&INSTANT_TOO_LARGE)
     }
-    fn staged(self) -> (Then, StagedKind) {
+    fn staged(self) -> Result<(Then, StagedKind), ReadError> {
+        let ListedInstant {
+            push, window, own, ..
+        } = self;
+        let (then, own) = folded(push.op, Then::NONE, || own.unsent(window))?;
         let kind = StagedKind::Instant {
-            push: self.push,
+            push,
             level: None,
+            own,
         };
-        (Then::NONE, kind)
+        Ok((then, kind))
     }
     fn declined(self, _: Self::Refusal) -> Declined {
         Declined::Own {
@@ -6189,15 +6215,16 @@ impl StagedForm for LevelInstant<'_, '_> {
     fn last(&mut self) -> Result<Statement, Self::Refusal> {
         Err(&NODE_TOO_LARGE)
     }
-    fn staged(self) -> (Then, StagedKind) {
+    fn staged(self) -> Result<(Then, StagedKind), ReadError> {
         let then = Then::LEVEL_INSTANT;
         #[cfg(test)]
         let then = LEVEL_INSTANT_SET.with(std::cell::Cell::get).unwrap_or(then);
         let kind = StagedKind::Instant {
             level: Some(self.read),
             push: self.push,
+            own: None,
         };
-        (then, kind)
+        Ok((then, kind))
     }
     fn declined(self, _: Self::Refusal) -> Declined {
         Declined::Routed(self.push.selector, self.read)
@@ -6258,18 +6285,27 @@ impl StagedForm for MemInstant<'_, '_, '_> {
             self.instant,
         )
     }
-    fn staged(self) -> (Then, StagedKind) {
+    fn staged(self) -> Result<(Then, StagedKind), ReadError> {
         let then = if self.instant {
             Then::NONE
         } else {
             Then::FOLLOW
         };
+        let MemInstant {
+            shape,
+            members,
+            window,
+            ..
+        } = self;
+        let cap = members.cap;
+        let (then, own) = folded(shape.op, then, || Ok(members.unsent(window)))?;
         let kind = StagedKind::Mem {
-            shape: self.shape.clone(),
-            cap: self.members.cap,
-            window: self.window,
+            shape: shape.clone(),
+            cap,
+            window,
+            own,
         };
-        (then, kind)
+        Ok((then, kind))
     }
     fn declined(self, why: Self::Refusal) -> Declined {
         match why {}
@@ -6304,13 +6340,9 @@ impl StagedForm for MemRange<'_, '_, '_> {
             self.members.cap,
         )
     }
-    fn staged(self) -> (Then, StagedKind) {
-        let fallback = Fallback::Index {
-            ids: self.members.ids_sql,
-            cap: self.members.cap,
-            window: self.window,
-        };
-        raw_range_push(self.shape, fallback)
+    fn staged(self) -> Result<(Then, StagedKind), ReadError> {
+        let fallback = MemMembers::from(self.members).unsent(self.window);
+        Ok(raw_range_push(self.shape, fallback))
     }
     fn declined(self, why: Self::Refusal) -> Declined {
         match why {}
@@ -6364,8 +6396,8 @@ impl StagedForm for RawRange<'_, '_, '_> {
     fn last(&mut self) -> Result<Statement, Self::Refusal> {
         Ok(self.render_as(&super::render::names::SideForm::Lookup))
     }
-    fn staged(self) -> (Then, StagedKind) {
-        raw_range_push(self.shape, self.side.fallback)
+    fn staged(self) -> Result<(Then, StagedKind), ReadError> {
+        Ok(raw_range_push(self.shape, self.side.fallback))
     }
     fn declined(self, why: Self::Refusal) -> Declined {
         match why {}
@@ -6564,7 +6596,7 @@ impl StagedForm for Sided<'_, '_, '_> {
     fn last(&mut self) -> Result<Statement, Self::Refusal> {
         self.table_form().ok_or(&NODE_TOO_LARGE)
     }
-    fn staged(self) -> (Then, StagedKind) {
+    fn staged(self) -> Result<(Then, StagedKind), ReadError> {
         let (push, drop_name) = self.form.push();
         // Issue #989 step 9a: its continuations, from its sides, recorded
         // once.
@@ -6596,7 +6628,7 @@ impl StagedForm for Sided<'_, '_, '_> {
             again,
             level_lo: self.level_lo,
         };
-        (then, kind)
+        Ok((then, kind))
     }
     fn declined(self, _: Self::Refusal) -> Declined {
         Declined::Sides(self.sides)
@@ -6664,19 +6696,23 @@ struct NodeReply<'c> {
 }
 
 impl NodeReply<'_> {
-    /// Shape B's runs, read raw: nothing counted, nothing else to read.
+    /// Shape B's runs, read raw: nothing counted; `own` is its selector's
+    /// unsent read, when its rows may decline it (P5a).
     fn instant(
         self_pos: usize,
         then: Then,
         push: super::grouped::GroupedPush,
         runs: Vec<super::grouped::Run>,
+        own: Option<Box<Fallback>>,
     ) -> Self {
-        NodeReply::of_instant(self_pos, then, push, runs, false, None, None)
+        let side = own.map(|read| (push.selector, *read));
+        NodeReply::of_instant(self_pos, then, push, runs, false, side, None)
     }
 
-    /// Shape B's runs: the one count is both the node's own and what the
-    /// request turns raw on (`seen`), there is no match, and `side`, its
-    /// selector's unsent read, is its only one, so no raw side's record.
+    /// Shape B's runs: its own histograms are those its statement counted,
+    /// which the request turns raw on (`seen`), or its runs' members (P5a);
+    /// there is no match, and `side`, its selector's unsent read, is its only
+    /// one, so no raw side's record.
     fn of_instant(
         self_pos: usize,
         then: Then,
@@ -6686,13 +6722,14 @@ impl NodeReply<'_> {
         side: Option<(SelectorId, Fallback)>,
         built: Option<i64>,
     ) -> Self {
+        let own = seen || super::grouped::hold_histograms(&runs);
         NodeReply {
             node: NodeRows {
                 self_pos,
                 rows: Rows::Instant { push, runs },
             },
             seen,
-            fired: Fired::of(then, seen, None, side, Vec::new(), built),
+            fired: Fired::of(then, own, None, side, Vec::new(), built),
         }
     }
 }
@@ -6714,6 +6751,8 @@ struct FollowUp {
     /// Step 9a: its form, established by [`mem_result`] from the first
     /// statement's counts.
     shape: super::render::grouped::RunShape,
+    /// P5a: its selector's unsent read, which its runs may still ask for.
+    own: Option<Box<Fallback>>,
 }
 
 /// The nodes a listed read is still to be sent for, in their order.
@@ -7470,6 +7509,21 @@ pub(super) struct MemMembers {
     cap: Option<u64>,
 }
 
+impl MemMembers {
+    /// Issue #989 step P5a: the members' samples read in over `window`, kept
+    /// unsent: a name-less selector's capped read, or a lookup's.
+    fn unsent(self, window: (i64, i64)) -> Fallback {
+        let ids = self.ids_sql;
+        match self.cap {
+            Some(cap) => Fallback::Index { ids, cap, window },
+            None => Fallback::Raw {
+                naming: Naming::Lookup(ids),
+                window,
+            },
+        }
+    }
+}
+
 /// Issue #904 part 6 and P4a2: a name-less node's members, read from the
 /// label index: [`MetricsEngine::mem_of_index`]'s, for either grid.
 pub(super) struct IndexMembers {
@@ -7501,7 +7555,7 @@ fn follow_results<'c>(
             Sent::Reply(reply) => Ok(reply),
             Sent::Follow(f) => {
                 let runs = runs.next().expect("a follow-up's runs")?;
-                Ok(NodeReply::instant(f.self_pos, f.then, f.push, runs))
+                Ok(NodeReply::instant(f.self_pos, f.then, f.push, runs, f.own))
             }
         })
         .collect()
@@ -7516,6 +7570,7 @@ fn mem_result(
     read: MemRead,
     window: (i64, i64),
     then: Then,
+    own: Option<Box<Fallback>>,
 ) -> Result<Sent<'static>, ReadError> {
     use super::grouped::RunForm;
     let MemRead {
@@ -7541,12 +7596,15 @@ fn mem_result(
                 push,
                 window,
                 shape: super::render::grouped::RunShape::range(form),
+                own,
             }))
         }
         _ => {
             let (push, runs) = super::grouped::push_from_mem(shape, &keys_json, None, runs)
                 .map_err(ReadError::Promql)?;
-            Ok(Sent::Reply(NodeReply::instant(self_pos, then, push, runs)))
+            Ok(Sent::Reply(NodeReply::instant(
+                self_pos, then, push, runs, own,
+            )))
         }
     }
 }
@@ -9299,8 +9357,9 @@ mod tests {
                 push: push(),
                 window: (0, 120_000),
                 shape: super::super::render::grouped::RunShape::PerSeries,
+                own: None,
             };
-            let direct = Sent::Reply(NodeReply::instant(0, then, push(), Vec::new()));
+            let direct = Sent::Reply(NodeReply::instant(0, then, push(), Vec::new(), None));
             follow_results(
                 vec![Ok(direct), Ok(Sent::Follow(follow))],
                 vec![Ok(Vec::new())],
@@ -9447,6 +9506,7 @@ mod tests {
                 push: push(id),
                 window: (0, 120_000),
                 shape: super::super::render::grouped::RunShape::PerSeries,
+                own: None,
             }))
         };
         let direct = Ok(Sent::Reply(NodeReply::instant(
@@ -9454,6 +9514,7 @@ mod tests {
             Then::NONE,
             push(11),
             vec![run(5.0)],
+            None,
         )));
         let got = follow_results(
             vec![follow(0, 10), direct, follow(2, 12)],
@@ -11716,6 +11777,7 @@ mod tests {
                     instant: true,
                 },
                 level: None,
+                own: None,
             },
         };
         let merge = |plans: &[SelectorFetchPlan], pushed: bool, cap: u64| {
@@ -14319,11 +14381,7 @@ pub(super) mod verdict_tests {
             (product, "nameless_series_labels(", vec!["index_read"]),
             // The 8 MiB refusal is made with the set, at staging.
             (product, "FittedSet::of(", vec!["of"]),
-            (
-                product,
-                "FanOut::of(",
-                vec!["read_selectors", "fan_out_plan"],
-            ),
+            (product, "FanOut::of(", vec!["read_selectors", "unsent"]),
             (sample, "ensure_fingerprint_set_fits(", vec!["of"]),
             // A kept node's re-reads are made only in the raw round.
             (product, ".into_again(", vec!["continue_reads"]),
