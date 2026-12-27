@@ -1,5 +1,5 @@
-//! Issue #579: `sum`/`avg`/`count`/`min`/`max`/`group` over `rate`/`irate`/
-//! `increase`, answered in the database, against a live ClickHouse.
+//! Issue #579: `sum`/`avg`/`count`/`min`/`max`/`group`/`stddev`/`stdvar`/
+//! `quantile` over `rate`/`irate`/`increase`, answered in the database, against a live ClickHouse.
 //!
 //! Every test asks the same query of two engines over one label-cache
 //! snapshot — `grouped_push` on and off — and compares the answers as
@@ -33,9 +33,9 @@ use pulsus_read::{LabelCache, MetricQueryParams, MetricsEngine};
 use pushed_rate_corpus::{
     CPU_METRIC, EDGE_METRIC, EQUAL_TIME_METRIC, HIST_ONLY_METRIC, Harness, ISSUE_QUERY,
     MIXED_METRIC, Routed, SAMPLE_EDGE_METRIC, SeedSeries, WINDOW_EDGE_METRIC, anchor, cache_config,
-    cpu_corpus, edge_corpus, engine_config, equal_time_corpus, fixed_anchor, harness, harness_sql,
-    histogram_corpora, pushed_declines, pushed_statements, sample_edge_corpus, scale_corpus_sql,
-    seed_samples, test_config, window_edge_corpus, window_edge_hours,
+    cpu_corpus, edge_corpus, engine_config, equal_time_corpus, execute_all, fixed_anchor, harness,
+    harness_sql, histogram_corpora, pushed_declines, pushed_statements, sample_edge_corpus,
+    scale_corpus_sql, seed_samples, test_config, window_edge_corpus, window_edge_hours,
 };
 
 fn should_run() -> bool {
@@ -101,6 +101,17 @@ async fn the_cpu_query_answers_identically() {
     harness.finish().await;
 }
 
+/// The aggregations the database computes over a range function.
+const AGGREGATIONS: [&str; 9] = [
+    "sum", "avg", "count", "min", "max", "group", "stddev", "stdvar", "quantile",
+];
+
+/// `agg`, its grouping and what it is over, `quantile` with 0.9.
+fn aggregated(agg: &str, grouping: &str, over: &str) -> String {
+    let param = if agg == "quantile" { "0.9, " } else { "" };
+    format!("{agg} {grouping}({param}{over})")
+}
+
 /// T3 (item 3): each covered aggregation over each covered function,
 /// under every grouping form, at 60 s, 15 s and instant.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -112,9 +123,15 @@ async fn every_covered_shape_answers_identically() {
     let mut cases: Vec<(MetricQueryParams, String)> = Vec::new();
     for params in [harness.day(60_000), harness.day(15_000), harness.instant()] {
         for func in ["rate", "irate", "increase"] {
-            for agg in ["sum", "avg", "count", "min", "max", "group"] {
-                for grouping in ["by (mode) ", "by (cpu) ", "without (cpu) ", ""] {
-                    let query = format!("{agg} {grouping}({func}({CPU_METRIC}[5m]))");
+            for agg in AGGREGATIONS {
+                let all = ["by (mode) ", "", "by (cpu) ", "without (cpu) "];
+                // `sum` stands for the last three ops under the last two.
+                let groupings = match agg {
+                    "stddev" | "stdvar" | "quantile" => &all[..2],
+                    _ => &all[..],
+                };
+                for grouping in groupings {
+                    let query = aggregated(agg, grouping, &format!("{func}({CPU_METRIC}[5m])"));
                     cases.push((params.clone(), query));
                 }
             }
@@ -129,7 +146,7 @@ async fn every_covered_shape_answers_identically() {
         .buffer_unordered(PAIRS)
         .count()
         .await;
-    assert_eq!(compared, 216, "every covered shape was compared");
+    assert_eq!(compared, 270, "every covered shape was compared");
     harness.finish().await;
 }
 
@@ -144,8 +161,8 @@ async fn the_float_edges_answer_identically() {
     let mut saw_infinite_sum = false;
     for params in [harness.ten_minutes(15_000), harness.instant()] {
         for func in ["increase", "rate"] {
-            for agg in ["sum", "avg", "min", "max"] {
-                let query = format!("{agg}({func}({EDGE_METRIC}[5m]))");
+            for agg in ["sum", "avg", "min", "max", "stddev", "stdvar", "quantile"] {
+                let query = aggregated(agg, "", &format!("{func}({EDGE_METRIC}[5m])"));
                 let routed = harness.agree(&query, &params).await;
                 assert_pushed(&query, params.step_ms, &routed);
                 saw_infinite_sum |= agg == "sum"
@@ -205,7 +222,7 @@ async fn uncovered_queries_take_todays_route() {
     let cases: [(&str, &str, MetricQueryParams); 5] = [
         (
             "F1",
-            "stddev by (mode) (rate(node_cpu_seconds_total[5m]))",
+            "quantile by (mode) (2, rate(node_cpu_seconds_total[5m]))",
             day.clone(),
         ),
         (
@@ -377,8 +394,8 @@ async fn histogram_samples_fall_back() {
     let harness = harness(&db, anchor, &histogram_corpora(anchor)).await;
     for metric in [MIXED_METRIC, HIST_ONLY_METRIC] {
         for params in [harness.ten_minutes(15_000), harness.instant()] {
-            for agg in ["sum", "avg", "max", "group"] {
-                let query = format!("{agg}(rate({metric}[5m]))");
+            for agg in ["sum", "avg", "max", "group", "stddev", "stdvar", "quantile"] {
+                let query = aggregated(agg, "", &format!("rate({metric}[5m])"));
                 let routed = harness.agree(&query, &params).await;
                 assert!(
                     pushed_declines(&routed)
@@ -764,6 +781,10 @@ async fn twenty_thousand_series_by_and_without() {
         "min(increase(cpu_seconds[5m]))",
         "count(rate(cpu_seconds[5m]))",
         "group by (mode) (rate(cpu_seconds[5m]))",
+        "stddev by (mode) (rate(cpu_seconds[5m]))",
+        "stdvar(irate(cpu_seconds[5m]))",
+        "quantile by (mode) (0.95, rate(cpu_seconds[5m]))",
+        "quantile(0.5, increase(cpu_seconds[5m]))",
     ] {
         let routed = harness.agree(query, &params).await;
         assert_pushed(query, params.step_ms, &routed);
@@ -795,6 +816,101 @@ async fn histogram_fallback_above_the_cap() {
     harness.finish().await;
 }
 
+/// **T-P6a-5 (issue #989 step P6a): which series and which histograms a
+/// pushed fold sees.** A series registered after the cache's refresh is in
+/// the answer where the statement looks its series up (a part of the
+/// metric), and not where it lists the cache's (the whole metric); after a
+/// refresh both routes have it. A histogram that a float replaces before
+/// the next step costs a fold over the selector nothing: one statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_fold_sees_of_new_series_and_histograms() {
+    skip_unless_live!();
+    let anchor = anchor();
+    let db = pulsus_testkit::test_db("pulsus_read_it_pushed_rate_p6a_t5");
+    let harness = harness_sql(&db, anchor, &scale_corpus_sql(anchor, 64, false)).await;
+    let params = harness.ten_minutes(60_000);
+    let part = "rate(cpu_seconds{mode=\"user\"}[5m])";
+    let folds = ["sum", "stddev", "stdvar", "quantile"];
+    for statement in [
+        "INSERT INTO metric_landing (received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
+         SELECT toUnixTimestamp64Milli(now64(3)), 2, metric_name, fingerprint + 1, \
+                (SELECT t_end FROM p3_anchor) - h * 3600000, \
+                '{\"cpu\":\"new\",\"instance\":\"host-0:9100\",\"mode\":\"user\"}', 0 \
+         FROM p3_series ARRAY JOIN [0, 1] AS h WHERE s = 7",
+        "INSERT INTO metric_samples (fingerprint, unix_milli, value) \
+         SELECT fingerprint + 1, (SELECT t_end FROM p3_anchor) - 1200000 + k * 60000, toFloat64(k) * 5000 \
+         FROM p3_series ARRAY JOIN range(20) AS k WHERE s = 7",
+    ] {
+        execute_all(&harness.admin, &[statement.to_string()]).await;
+    }
+    let mut seen = Vec::new();
+    for agg in folds {
+        let whole = harness
+            .agree(&aggregated(agg, "", "rate(cpu_seconds[5m])"), &params)
+            .await;
+        assert_pushed(agg, params.step_ms, &whole);
+        let (pushed, listed) = harness.both(&aggregated(agg, "", part), &params).await;
+        assert_pushed(agg, params.step_ms, &pushed);
+        assert!(!listed.answer.is_empty(), "{agg}: the cache's list answers");
+        assert_ne!(pushed.answer, listed.answer, "{agg}: the new series counts");
+        seen.push(pushed.answer);
+    }
+    harness
+        .cache
+        .refresh_tenant(&no_tenant())
+        .await
+        .expect("refresh");
+    for (agg, before) in folds.into_iter().zip(seen) {
+        let after = harness.agree(&aggregated(agg, "", part), &params).await;
+        assert_eq!(told(agg, &after.answer), told(agg, &before), "{agg}");
+    }
+    harness.finish().await;
+
+    // `MIXED_METRIC`'s one histogram is 7 s after a step of 15 s, and its
+    // series' next float is at the step after.
+    let db = pulsus_testkit::test_db("pulsus_read_it_pushed_rate_p6a_t5h");
+    let harness = self::harness(&db, anchor, &histogram_corpora(anchor)).await;
+    let params = harness.ten_minutes(15_000);
+    for agg in folds {
+        let query = aggregated(agg, "", MIXED_METRIC);
+        let routed = harness.agree(&query, &params).await;
+        assert!(!routed.answer.is_empty(), "{query}");
+        assert!(
+            routed.annotations.is_empty(),
+            "{query}: no step shows the histogram"
+        );
+        let sent: Vec<&str> = routed
+            .stages
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .filter(|name| name.ends_with("_fetch"))
+            .collect();
+        assert_eq!(sent, ["grouped_fetch"], "{query}: {:?}", routed.stages);
+    }
+    harness.finish().await;
+}
+
+/// An answer as the test compares it. Which NaN a deviation or a quantile of
+/// several NaN members is depends on the order the compiler gives a sum's
+/// operands, and no response shows it: they are written `nan`. For the other
+/// ops the bits stand.
+fn told(agg: &str, answer: &[String]) -> Vec<String> {
+    let nan = |bits: &str| u64::from_str_radix(bits, 16).is_ok_and(|b| f64::from_bits(b).is_nan());
+    let one = |line: &String| -> String {
+        let points = line
+            .split(',')
+            .map(|point| match point.rsplit_once([':', ' ']) {
+                Some((at, bits)) if nan(bits) => format!("{at} nan"),
+                _ => point.to_string(),
+            });
+        points.collect::<Vec<_>>().join(",")
+    };
+    match agg {
+        "stddev" | "stdvar" | "quantile" => answer.iter().map(one).collect(),
+        _ => answer.to_vec(),
+    }
+}
+
 /// T10: the sample edges part 3's merge and dedup stages must keep:
 /// scrape intervals from 5 to 75 s, a single-sample series, infinities,
 /// NaN, stale markers, negative and `-0.` values, and every third series's
@@ -817,13 +933,15 @@ async fn the_sample_edges_answer_identically() {
     };
     for params in [half_hour(15_000), half_hour(60_000), harness.instant()] {
         for func in ["rate", "increase", "irate"] {
-            for agg in ["sum", "avg", "count", "min", "max", "group"] {
+            for agg in AGGREGATIONS {
                 for grouping in ["", "by (grp) "] {
-                    let query = format!("{agg} {grouping}({func}({SAMPLE_EDGE_METRIC}[5m]))");
+                    let query =
+                        aggregated(agg, grouping, &format!("{func}({SAMPLE_EDGE_METRIC}[5m])"));
                     let (pushed, unpushed) = harness.both(&query, &params).await;
                     assert_by_id_shape(&query, &pushed);
                     assert_eq!(
-                        pushed.answer, unpushed.answer,
+                        told(agg, &pushed.answer),
+                        told(agg, &unpushed.answer),
                         "{query} at step {}: the pushed answer differs from the unpushed one",
                         params.step_ms
                     );

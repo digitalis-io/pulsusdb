@@ -300,17 +300,17 @@ WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli
 
-== stddev by (status) (http_requests_total{status="500"}) ==
+== quantile by (status) (2, http_requests_total{status="500"}) ==
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 1
 -- selector[0] name=http_requests_total range_ms=- window=(1782906900000, 1782928800000]
--- statement[012] offset=00015438 len=000242
+-- statement[012] offset=00015443 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[013] offset=00015726 len=000405
+-- statement[013] offset=00015731 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
@@ -321,13 +321,13 @@ ORDER BY fingerprint, unix_milli
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 1
 -- selector[0] name=http_requests_total range_ms=- window=(1782906900000, 1782928800000]
--- statement[014] offset=00016409 len=000242
+-- statement[014] offset=00016414 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[015] offset=00016697 len=000405
+-- statement[015] offset=00016702 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
@@ -338,13 +338,13 @@ ORDER BY fingerprint, unix_milli
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 1
 -- selector[0] name=http_requests_total range_ms=- window=(1782906900000, 1782928800000]
--- statement[016] offset=00017399 len=000242
+-- statement[016] offset=00017404 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[017] offset=00017687 len=000405
+-- statement[017] offset=00017692 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
@@ -355,13 +355,13 @@ ORDER BY fingerprint, unix_milli
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 1
 -- selector[0] name=http_requests_total range_ms=- window=(1782906900000, 1782928800000]
--- statement[018] offset=00018356 len=000242
+-- statement[018] offset=00018361 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[019] offset=00018644 len=000405
+-- statement[019] offset=00018649 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
@@ -372,13 +372,13 @@ ORDER BY fingerprint, unix_milli
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 1
 -- selector[0] name=http_requests_total range_ms=- window=(1782906900000, 1782928800000]
--- statement[020] offset=00019310 len=000242
+-- statement[020] offset=00019315 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[021] offset=00019598 len=000405
+-- statement[021] offset=00019603 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
@@ -389,13 +389,13 @@ ORDER BY fingerprint, unix_milli
 params start_ms=1782907200000 end_ms=1782907200000 step_ms=0
 selectors 1
 -- selector[0] name=http_requests_total range_ms=- window=(1782906900000, 1782907200000]
--- statement[022] offset=00020263 len=000242
+-- statement[022] offset=00020268 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782907200000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[023] offset=00020551 len=000405
+-- statement[023] offset=00020556 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782907200000
@@ -406,13 +406,13 @@ ORDER BY fingerprint, unix_milli
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 1
 -- selector[0] name=http_requests_total range_ms=300000 window=(1782906600000, 1782928800000]
--- statement[024] offset=00021224 len=000242
+-- statement[024] offset=00021229 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906600000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[025] offset=00021512 len=000405
+-- statement[025] offset=00021517 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906600000 AND unix_milli <= 1782928800000
@@ -424,7 +424,7 @@ params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 1
 -- selector[0] name=http_requests_total range_ms=300000 window=(1782906600000, 1782928800000]
 -- pushed op=Sum func=Rate grouping=Some(Grouping { without: false, labels: ["status"] })
--- statement[026] offset=00022293 len=006939
+-- statement[026] offset=00022298 len=006939
 WITH 1782907200000 AS grid_start, 60000 AS grid_step, 361 AS grid_n, 300000 AS range_ms
 SELECT gid, gi, agg FROM (
 SELECT gid, gi,
@@ -565,13 +565,13 @@ ORDER BY gid, gi
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 1
 -- selector[0] name=http_requests_total range_ms=60000 window=(1782906840000, 1782928800000]
--- statement[027] offset=00029508 len=000242
+-- statement[027] offset=00029513 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906840000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[028] offset=00029796 len=000405
+-- statement[028] offset=00029801 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906840000 AND unix_milli <= 1782928800000
@@ -582,13 +582,13 @@ ORDER BY fingerprint, unix_milli
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 1
 -- selector[0] name=http_requests_total range_ms=600000 window=(1782906300000, 1782928800000]
--- statement[029] offset=00030489 len=000242
+-- statement[029] offset=00030494 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906300000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[030] offset=00030777 len=000405
+-- statement[030] offset=00030782 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906300000 AND unix_milli <= 1782928800000
@@ -599,13 +599,13 @@ ORDER BY fingerprint, unix_milli
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 1
 -- selector[0] name=http_requests_total range_ms=300000 window=(1782903000000, 1782925200000]
--- statement[031] offset=00031469 len=000242
+-- statement[031] offset=00031474 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782903000000 AND unix_milli <= 1782925200000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[032] offset=00031757 len=000405
+-- statement[032] offset=00031762 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782903000000 AND unix_milli <= 1782925200000
@@ -616,13 +616,13 @@ ORDER BY fingerprint, unix_milli
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 1
 -- selector[0] name=http_requests_total range_ms=300000 window=(1782899400000, 1782900000000]
--- statement[033] offset=00032452 len=000242
+-- statement[033] offset=00032457 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782899400000 AND unix_milli <= 1782900000000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[034] offset=00032740 len=000405
+-- statement[034] offset=00032745 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782899400000 AND unix_milli <= 1782900000000
@@ -633,13 +633,13 @@ ORDER BY fingerprint, unix_milli
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 1
 -- selector[0] name=http_requests_total range_ms=- window=(1782906600000, 1782928800000]
--- statement[035] offset=00033411 len=000242
+-- statement[035] offset=00033416 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906600000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[036] offset=00033699 len=000405
+-- statement[036] offset=00033704 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906600000 AND unix_milli <= 1782928800000
@@ -650,13 +650,13 @@ ORDER BY fingerprint, unix_milli
 params start_ms=1782907200000 end_ms=1782907200000 step_ms=0
 selectors 1
 -- selector[0] name=http_requests_total range_ms=300000 window=(1782906600000, 1782907200000]
--- statement[037] offset=00034362 len=000242
+-- statement[037] offset=00034367 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906600000 AND unix_milli <= 1782907200000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[038] offset=00034650 len=000405
+-- statement[038] offset=00034655 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906600000 AND unix_milli <= 1782907200000
@@ -679,26 +679,26 @@ selectors 0
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 2
 -- selector[0] name=http_requests_total range_ms=- window=(1782906900000, 1782928800000]
--- statement[039] offset=00035588 len=000242
+-- statement[039] offset=00035593 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[040] offset=00035876 len=000405
+-- statement[040] offset=00035881 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli
 -- selector[1] name=target_info range_ms=- window=(1782906900000, 1782928800000]
--- statement[041] offset=00036408 len=000242
+-- statement[041] offset=00036413 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[042] offset=00036696 len=000405
+-- statement[042] offset=00036701 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
@@ -709,26 +709,26 @@ ORDER BY fingerprint, unix_milli
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 2
 -- selector[0] name=http_requests_total range_ms=300000 window=(1782906600000, 1782928800000]
--- statement[043] offset=00037427 len=000242
+-- statement[043] offset=00037432 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906600000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[044] offset=00037715 len=000405
+-- statement[044] offset=00037720 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906600000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli
 -- selector[1] name=http_errors_total range_ms=300000 window=(1782906600000, 1782928800000]
--- statement[045] offset=00038258 len=000242
+-- statement[045] offset=00038263 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906600000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[046] offset=00038546 len=000405
+-- statement[046] offset=00038551 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906600000 AND unix_milli <= 1782928800000
@@ -739,26 +739,26 @@ ORDER BY fingerprint, unix_milli
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 2
 -- selector[0] name=http_requests_total range_ms=- window=(1782906900000, 1782928800000]
--- statement[047] offset=00039242 len=000242
+-- statement[047] offset=00039247 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[048] offset=00039530 len=000405
+-- statement[048] offset=00039535 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli
 -- selector[1] name=http_requests_total range_ms=- window=(1782906900000, 1782928800000]
--- statement[049] offset=00040070 len=000242
+-- statement[049] offset=00040075 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[050] offset=00040358 len=000405
+-- statement[050] offset=00040363 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
@@ -769,13 +769,13 @@ ORDER BY fingerprint, unix_milli
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 1
 -- selector[0] name=http_requests_total range_ms=- window=(1782906900000, 1782928800000]
--- statement[051] offset=00041022 len=000242
+-- statement[051] offset=00041027 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[052] offset=00041310 len=000405
+-- statement[052] offset=00041315 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
@@ -786,13 +786,13 @@ ORDER BY fingerprint, unix_milli
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 1
 -- selector[0] name=<none> range_ms=- window=(1782906900000, 1782928800000]
--- statement[053] offset=00041956 len=000242
+-- statement[053] offset=00041961 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[054] offset=00042244 len=000405
+-- statement[054] offset=00042249 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000

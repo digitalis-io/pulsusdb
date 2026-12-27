@@ -2143,11 +2143,11 @@ async fn explain_carries_the_real_generated_sample_fetch_sql() {
         peer_view: None,
     };
 
-    // Cache-hit chunk path: `stddev(up)`, which is read in, goes through the ordinary
+    // Cache-hit chunk path: `quantile(2, up)`, which is read in, goes through the ordinary
     // per-selector fetch (every read-in query does, since issue #33 removed the
     // count/group cache-only fast path), which resolves from the (warm,
     // in-window) cache.
-    let expr = parse("stddev(up)").expect("parse");
+    let expr = parse("quantile(2, up)").expect("parse");
     let (_, _annotations, explain) = engine
         .query_explained(&no_tenant(), &expr, &params)
         .await
@@ -2537,7 +2537,7 @@ async fn explain_carries_the_fallback_subquery_sample_fetch_sql() {
         peer_view: None,
     };
 
-    let expr = parse("stddev(up)").expect("parse");
+    let expr = parse("quantile(2, up)").expect("parse");
     let (_, _annotations, explain) = engine
         .query_explained(&no_tenant(), &expr, &params)
         .await

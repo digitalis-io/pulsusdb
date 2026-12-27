@@ -2577,8 +2577,8 @@ mod split_lookup {
     };
     const S3_7_PUSHED: Phased = Phased {
         count: 4_739,
-        peak: 74_228,
-        phases: [34_482, 33_798, 74_228],
+        peak: 74_292,
+        phases: [34_546, 33_862, 74_292],
         after_loop: 18_201,
     };
 
@@ -2815,7 +2815,7 @@ mod split_lookup {
         Phased {
             count: 464,
             peak: 30_229,
-            phases: [3_304, 3_420, 30_229],
+            phases: [3_368, 3_484, 30_229],
             after_loop: 8_324,
         },
         // P3-cut: a pending range push holds one `Option<i64>` more
@@ -2825,8 +2825,8 @@ mod split_lookup {
         Phased {
             count: 1_646,
             peak: 91_861,
-            phases: [3_546, 3_662, 91_861],
-            after_loop: 58_053,
+            phases: [3_610, 3_726, 91_861],
+            after_loop: 58_117,
         },
         // (f), added for code review r1's note 1: recorded on 5395d7e3,
         // whose S3-10 values (a) to (e) are the base's, 20 runs agreeing.
@@ -3653,7 +3653,7 @@ mod split_lookup {
                 "f",
                 push_case(
                     empty_reads(),
-                    "stddev by (job) (m)",
+                    "quantile by (job) (2, m)",
                     range(NOW_MS - HOUR, NOW_MS),
                     None,
                 ),
@@ -3842,37 +3842,37 @@ mod split_lookup {
         Phased {
             count: 9_067,
             peak: 334_349,
-            phases: [65_623, 64_939, 334_349],
+            phases: [65_687, 65_003, 334_349],
             after_loop: 68_659,
         },
         Phased {
             count: 9_280,
             peak: 364_810,
-            phases: [65_639, 64_955, 364_810],
+            phases: [65_703, 65_019, 364_810],
             after_loop: 69_047,
         },
         Phased {
             count: 2_227,
             peak: 280_041,
-            phases: [9_019, 9_071, 280_041],
+            phases: [9_083, 9_135, 280_041],
             after_loop: 13_303,
         },
         Phased {
             count: 2_440,
             peak: 300_634,
-            phases: [9_035, 9_087, 300_634],
+            phases: [9_099, 9_151, 300_634],
             after_loop: 13_691,
         },
         Phased {
             count: 9_067,
             peak: 344_769,
-            phases: [72_533, 71_849, 344_769],
+            phases: [72_597, 71_913, 344_769],
             after_loop: 75_569,
         },
         Phased {
             count: 9_280,
             peak: 385_630,
-            phases: [72_549, 71_865, 385_630],
+            phases: [72_613, 71_929, 385_630],
             after_loop: 75_957,
         },
     ];
@@ -3979,25 +3979,25 @@ mod split_lookup {
         Phased {
             count: 1_493,
             peak: 74_524,
-            phases: [34_281, 33_597, 74_524],
+            phases: [34_345, 33_661, 74_524],
             after_loop: 44_038,
         },
         Phased {
             count: 2_655,
             peak: 121_329,
-            phases: [65_629, 64_945, 121_329],
+            phases: [65_693, 65_009, 121_329],
             after_loop: 68_665,
         },
         Phased {
             count: 4_349,
             peak: 123_196,
-            phases: [34_394, 44_206, 123_196],
+            phases: [34_458, 44_206, 123_196],
             after_loop: 72_570,
         },
         Phased {
             count: 7_975,
-            peak: 143_984,
-            phases: [3_546, 3_662, 143_984],
+            peak: 144_048,
+            phases: [3_610, 3_726, 144_048],
             after_loop: 21_934,
         },
         // (e), step 4.2: recorded on 96a4aea1 (5395d7e3's product code),
@@ -4005,15 +4005,15 @@ mod split_lookup {
         Phased {
             count: 8_425,
             peak: 238_793,
-            phases: [65_699, 77_919, 238_793],
+            phases: [65_763, 77_919, 238_793],
             after_loop: 138_361,
         },
         // (f), step 4.2 review r1: recorded on 96a4aea1, 20 runs agreeing.
         Phased {
             count: 2_409,
             peak: 71_711,
-            phases: [34_334, 33_650, 71_711],
-            after_loop: 40_752,
+            phases: [34_686, 34_002, 71_711],
+            after_loop: 41_040,
         },
         // (g), (h), issue #989 step 8: two raw join sides of 6 and 16
         // series, recorded on 2788450c (step 7 merged), 3 runs agreeing:
@@ -4025,13 +4025,13 @@ mod split_lookup {
         Phased {
             count: 720,
             peak: 52_948,
-            phases: [5_884, 5_976, 52_948],
+            phases: [5_948, 6_040, 52_948],
             after_loop: 9_824,
         },
         Phased {
             count: 843,
             peak: 60_771,
-            phases: [9_025, 9_077, 60_771],
+            phases: [9_089, 9_141, 60_771],
             after_loop: 13_309,
         },
     ];
@@ -5056,19 +5056,19 @@ mod split_lookup {
         want(
             None,
             242_827,
-            30_737_406,
+            30_737_630,
             7_182_122,
-            [321_062, 313_178, 7_182_122],
-            376_360,
+            [321_126, 313_242, 7_182_122],
+            376_488,
             "series=200 points=72200 digest=c650259d1e065f02",
         ),
         want(
             Some("t2"),
             242_827,
-            30_737_438,
+            30_737_662,
             7_182_122,
-            [321_062, 313_178, 7_182_122],
-            376_364,
+            [321_126, 313_242, 7_182_122],
+            376_492,
             "series=200 points=72200 digest=7bdb0f8dbbab9988",
         ),
     ];
@@ -5076,19 +5076,19 @@ mod split_lookup {
         want(
             None,
             118_661,
-            13_967_232,
+            13_967_456,
             3_557_146,
-            [218_162, 210_278, 3_557_146],
-            275_450,
+            [218_226, 210_342, 3_557_146],
+            275_578,
             "series=1999 points=28443 digest=b1e99c826a630e31",
         ),
         want(
             Some("t2"),
             118_661,
-            13_967_264,
+            13_967_488,
             3_557_146,
-            [218_162, 210_278, 3_557_146],
-            275_454,
+            [218_226, 210_342, 3_557_146],
+            275_582,
             "series=1999 points=28443 digest=88bef2e16714bddd",
         ),
     ];
@@ -6398,7 +6398,7 @@ mod split_lookup {
             Reply::Rows(level_runs_header()[1..6].to_vec(), row)
         }
 
-        /// **T-P5a-3**: a `sum` or `avg` read raw whose rows show a
+        /// **T-P5a-3**, and P6a's three: a fold read raw whose rows show a
         /// histogram member is declined and its selector read in, one more
         /// statement; one whose rows show none is one statement, as `max` is
         /// either way. At a level, its own count seeing one pushes it again
@@ -6420,6 +6420,18 @@ mod split_lookup {
                 ("level", "sum", true, 2, 3),
                 ("level", "avg", true, 2, 3),
                 ("level", "max", true, 2, 2),
+                ("float", "stddev", false, 1, 1),
+                ("float", "stdvar", false, 1, 1),
+                ("float", "quantile", false, 1, 1),
+                ("histogram", "stddev", false, 2, 2),
+                ("histogram", "stdvar", false, 2, 2),
+                ("histogram", "quantile", false, 2, 2),
+                ("mixed", "stddev", false, 3, 2),
+                ("mixed", "stdvar", false, 3, 2),
+                ("mixed", "quantile", false, 3, 2),
+                ("level", "stddev", true, 2, 3),
+                ("level", "stdvar", true, 2, 3),
+                ("level", "quantile", true, 2, 3),
             ] {
                 let mode = Mode::Needles {
                     routes: vec![
@@ -6429,7 +6441,8 @@ mod split_lookup {
                     otherwise: raw_instant_run(flags),
                 };
                 for org in [None, Some("t2")] {
-                    let query = format!("{op} by (job) (m)");
+                    let param = if op == "quantile" { "0.9, " } else { "" };
+                    let query = format!("{op} by (job) ({param}m)");
                     let (got, sent) = run(mode.clone(), &query, org, routed, 1_000).await;
                     let read_in = sent.iter().filter(|sql| sql.contains(paired)).count();
                     let pushes = sent.iter().filter(|sql| is_mem_push(sql)).count();
@@ -6449,7 +6462,15 @@ mod split_lookup {
         /// each op, raw: the selector's read for a fold, nothing for `max`.
         #[tokio::test]
         async fn t_p5a_4_explain_only_says_a_fold_may_read_in() {
-            for (op, want) in [("sum", 1), ("avg", 1), ("max", 0), ("count", 0)] {
+            for (op, param, want) in [
+                ("sum", "", 1),
+                ("avg", "", 1),
+                ("stddev", "", 1),
+                ("stdvar", "", 1),
+                ("quantile", "0.9, ", 1),
+                ("max", "", 0),
+                ("count", "", 0),
+            ] {
                 let answering = StubServer::start(Mode::Code(60));
                 let labels = StubServer::start(Mode::Code(60));
                 let engine = engine_over(
@@ -6459,7 +6480,8 @@ mod split_lookup {
                 )
                 .await
                 .explain_only();
-                let expr = pulsus_promql::parse(&format!("{op} by (job) (m)")).expect("parses");
+                let expr =
+                    pulsus_promql::parse(&format!("{op} by (job) ({param}m)")).expect("parses");
                 let answer = engine
                     .query_explain_only(&tenant(None), &expr, &grid(), None, false)
                     .await
@@ -6484,7 +6506,10 @@ mod split_lookup {
         async fn t_p5c_4_a_number_over_histograms_reads_its_selector_in() {
             let paired = "(SELECT toUInt8(3) AS arm";
             let mut failures = Vec::new();
-            for op in ["sum", "avg", "min", "max", "count", "group"] {
+            for op in [
+                "sum", "avg", "min", "max", "count", "group", "stddev", "stdvar", "quantile",
+            ] {
+                let param = if op == "quantile" { "0.9, " } else { "" };
                 for inside in ["m * 8", "m > 0.01", "-m"] {
                     for (case, routed, flags, want) in [
                         ("float", false, 1u8, 1usize),
@@ -6500,7 +6525,7 @@ mod split_lookup {
                             otherwise: raw_instant_run(flags),
                         };
                         for org in [None, Some("t2")] {
-                            let query = format!("{op} by (job) ({inside})");
+                            let query = format!("{op} by (job) ({param}{inside})");
                             let (got, sent) = run(mode.clone(), &query, org, routed, 1_000).await;
                             let read_in = sent.iter().filter(|sql| sql.contains(paired)).count();
                             let falls_back = usize::from(flags != 1);
@@ -8609,18 +8634,18 @@ mod split_lookup {
                 fn t9b3_6_no_form_holds_more() {
                     let mut failures = Vec::new();
                     for (name, statements, peak) in [
-                        ("listed instant", 1, 74124),
-                        ("listed instant too large", 1, 74124),
-                        ("groups instant", 1, 144473),
-                        ("groups instant too large", 2, 144473),
+                        ("listed instant", 1, 74188),
+                        ("listed instant too large", 1, 74188),
+                        ("groups instant", 1, 144537),
+                        ("groups instant too large", 2, 144537),
                         ("no-name instant", 1, 33053),
                         ("looked-up instant", 2, 32975),
                         ("raw range", 1, 74423),
                         ("raw range past the cap", 1, 66211),
                         ("raw join", 1, 119120),
                         ("level join kept", 1, 200549),
-                        ("a join before an instant", 2, 203923),
-                        ("a join before an instant, both too large", 3, 203923),
+                        ("a join before an instant", 2, 203987),
+                        ("a join before an instant, both too large", 3, 203987),
                         ("two joins and a range", 3, 240696),
                         ("four joins", 4, 377921),
                         ("five joins", 5, 476442),
@@ -9765,7 +9790,7 @@ mod split_lookup {
                             true,
                             answered(),
                             1,
-                            [34066, 38879],
+                            [34138, 38975],
                         ),
                         (
                             "twelve level instants",
@@ -9773,7 +9798,7 @@ mod split_lookup {
                             true,
                             answered(),
                             12,
-                            [283696, 380018],
+                            [284496, 381010],
                         ),
                         (
                             "forty level instants",
@@ -9781,7 +9806,7 @@ mod split_lookup {
                             true,
                             answered(),
                             40,
-                            [1312536, 1968166],
+                            [1315624, 1972206],
                         ),
                         (
                             "forty level ranges",
@@ -9805,7 +9830,7 @@ mod split_lookup {
                             true,
                             again(),
                             81,
-                            [1339285, 2014156],
+                            [1342357, 2018196],
                         ),
                         (
                             "one that a read follows",
@@ -10173,6 +10198,146 @@ mod split_lookup {
                     assert!(failures.is_empty(), "T-P5b-2:\n{}", failures.join("\n"));
                 }
 
+                /// `query`, whose aggregations are all `sum`, with each one
+                /// `op` with `param` before what it is over.
+                fn sums_as(query: &str, op: &str, param: &str) -> String {
+                    let mut parts = query.split("sum");
+                    let mut out = parts.next().unwrap_or("").to_string();
+                    for part in parts {
+                        let grouped = part.starts_with(" by") || part.starts_with(" without");
+                        let opened = if grouped { ") (" } else { "(" };
+                        let (before, over) = part.split_once(opened).expect("an aggregation");
+                        out.push_str(&format!("{op}{before}{opened}{param}{over}"));
+                    }
+                    out
+                }
+
+                /// **T-P6a-2**: `name` with `param`, over a plain selector, a
+                /// range function or two joined, is `sum`'s request but for the
+                /// value's own text (`op`'s fold, and `of_one` where a group has
+                /// one series) and the operator's name in the explain: every
+                /// text and its settings, the charge, the explain, and what
+                /// explain-only lists. Each form a node is sent in, on one
+                /// server in the default tenant and on a cluster in `t2`.
+                async fn is_a_sum_with_its_value_changed(
+                    (name, param): (&str, &str),
+                    op: super::super::super::super::super::grouped::RangeAggOp,
+                    of_one: &str,
+                ) {
+                    use super::super::super::super::super::grouped::RangeAggOp;
+                    use super::super::super::super::super::render::grouped::range_agg_expression;
+                    let mut failures = Vec::new();
+                    let mut forms = std::collections::BTreeMap::<(bool, &str), usize>::new();
+                    let (sum, stage) = (
+                        range_agg_expression(RangeAggOp::Sum),
+                        range_agg_expression(op),
+                    );
+                    let as_op = |text: &str| {
+                        text.replace(&sum, &stage)
+                            .replace("if(is_hist, 0., v + 0.)", of_one)
+                            .replace("Aggregate(sum)", &format!("Aggregate({name})"))
+                    };
+                    // A node is named by its place in the query, which moves
+                    // with the length of what is before it.
+                    let unplaced = |text: &str| {
+                        let mut parts = text.split("\"node ");
+                        let mut out = parts.next().unwrap_or("").to_string();
+                        for part in parts {
+                            out.push_str("\"node ");
+                            out.push_str(part.trim_start_matches(|one: char| one.is_ascii_digit()));
+                        }
+                        out
+                    };
+                    for (org, clustered) in ENGINES {
+                        // Less than the difference between the texts, so that
+                        // neither fits.
+                        let mut own = at_own_length(org, clustered).await;
+                        for case in &mut own {
+                            case.cap = case.cap.map(|cap| cap - 1_000);
+                        }
+                        let all = super::cases()
+                            .into_iter()
+                            .chain(super::s9b3::cases())
+                            .chain(super::s9b7::cases())
+                            .chain(more())
+                            .chain(own);
+                        for mut case in all {
+                            // One case's limit is between the two texts.
+                            case.cap = case.cap.map(|cap| if cap == 9_000 { 12_000 } else { cap });
+                            let query = case
+                                .query
+                                .replace("max by (", "sum by (")
+                                .replace("max(", "sum(");
+                            if !query.contains("sum") || query.contains("sum_over_time") {
+                                continue;
+                            }
+                            let (sent, rest) = whole(&case, &query, org, clustered).await;
+                            let mut sent: Vec<String> =
+                                sent.iter().map(|text| as_op(text)).collect();
+                            sent.sort();
+                            let want = (sent, unplaced(&as_op(&rest)));
+                            let (texts, told) =
+                                whole(&case, &sums_as(&query, name, param), org, clustered).await;
+                            let got = (texts, unplaced(&told));
+                            for text in &got.0 {
+                                let folds = text.contains(&stage);
+                                let level = text.contains("metric_samples_720s");
+                                let ranged = text.contains("AS factor");
+                                let joined = text.contains(") AS l\n") || text.contains("any_many");
+                                for (form, marked) in [
+                                    ("selector", folds && !ranged),
+                                    ("selector, one a group", text.contains(of_one)),
+                                    ("range raw", folds && ranged && !level),
+                                    ("level", folds && level),
+                                    ("looked up inside", folds && text.contains(" AS mem")),
+                                    ("joined", folds && joined),
+                                    ("tables", folds && text.contains("FROM ids_lhs")),
+                                ] {
+                                    *forms.entry((clustered, form)).or_default() +=
+                                        usize::from(marked);
+                                }
+                            }
+                            if got != want {
+                                failures.push(format!("{} {org:?}: {got:?}\n{want:?}", case.name));
+                            }
+                        }
+                    }
+                    eprintln!("T-P6a-2 {name} {forms:?}");
+                    assert!(
+                        forms.len() == 14 && forms.values().all(|sent| *sent > 0),
+                        "{forms:?}"
+                    );
+                    assert!(
+                        failures.is_empty(),
+                        "T-P6a-2 {name}:\n{}",
+                        failures.join("\n")
+                    );
+                }
+
+                #[tokio::test]
+                async fn t_p6a_2_a_stddev_is_a_sum_with_its_value_changed() {
+                    use super::super::super::super::super::grouped::RangeAggOp;
+                    let of_one = "if(is_hist, 0., sqrt(0. + v * (v - v)))";
+                    is_a_sum_with_its_value_changed(("stddev", ""), RangeAggOp::Stddev, of_one)
+                        .await;
+                }
+
+                #[tokio::test]
+                async fn t_p6a_2_a_stdvar_is_a_sum_with_its_value_changed() {
+                    use super::super::super::super::super::grouped::RangeAggOp;
+                    let of_one = "if(is_hist, 0., 0. + v * (v - v))";
+                    is_a_sum_with_its_value_changed(("stdvar", ""), RangeAggOp::Stdvar, of_one)
+                        .await;
+                }
+
+                #[tokio::test]
+                async fn t_p6a_2_a_quantile_is_a_sum_with_its_value_changed() {
+                    use super::super::super::super::super::grouped::{Phi, RangeAggOp};
+                    let op = RangeAggOp::Quantile(Phi::of(0.9).expect("a quantile"));
+                    let of_one = "if(is_hist, 0., v * 1. + v * 0.)";
+                    is_a_sum_with_its_value_changed(("quantile", "0.9, "), op, of_one).await;
+                }
+
                 /// One case: what plain sends, whether explained sends the
                 /// same, and what explain-only lists.
                 async fn one(
@@ -10520,7 +10685,7 @@ mod split_lookup {
                         ),
                         plain(
                             "nodes the planner declines",
-                            "stddev by (job) (m) or max by (job) (m offset 5m) or topk(1, m) \
+                            "quantile by (job) (2, m) or max by (job) (m offset 5m) or topk(1, m) \
                              or sum by (__name__) (rate(m[5m]))",
                             1_000,
                             vec![("WITH CAST([", Reply::Empty(paired_header()))],
@@ -10915,7 +11080,7 @@ mod split_lookup {
                             Some(12_000),
                             empty(),
                             1,
-                            [125_868, 138_055],
+                            [125_932, 138_119],
                         ),
                         (
                             "declined, its reads apart",
@@ -10925,7 +11090,7 @@ mod split_lookup {
                             Some(12_000),
                             empty(),
                             3,
-                            [239_911, 240_665],
+                            [239_975, 240_729],
                         ),
                         (
                             "fan-out",

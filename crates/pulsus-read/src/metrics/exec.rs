@@ -14469,7 +14469,7 @@ pub(super) mod verdict_tests {
             std::mem::size_of::<super::NodeRows>(),
         );
         assert!(
-            pending <= 216 && sent <= 368 && kept <= 288,
+            pending <= 232 && sent <= 368 && kept <= 304,
             "StagedNode {pending} (9b-4 224), Sent {sent} (9a 368), NodeRows {kept} (9a 368)"
         );
     }

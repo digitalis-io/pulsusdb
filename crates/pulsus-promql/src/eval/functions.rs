@@ -495,6 +495,28 @@ fn eval_ts_of_extremum(samples: &[Sample], which: TsExtremum) -> f64 {
     ts_ms as f64 / 1000.0
 }
 
+/// What a quantile asked for at `phi` answers where `phi` is not one:
+/// `-Inf` below 0, `+Inf` above 1, NaN for NaN; `None` from 0 to 1. The one
+/// place that holds the bounds. The routines that compute a quantile ask it,
+/// each keeping its own answer for no input, before or after.
+pub(crate) fn answer_outside_quantiles(phi: f64) -> Option<f64> {
+    if phi.is_nan() {
+        Some(f64::NAN)
+    } else if phi < 0.0 {
+        Some(f64::NEG_INFINITY)
+    } else if phi > 1.0 {
+        Some(f64::INFINITY)
+    } else {
+        None
+    }
+}
+
+/// Whether `phi` is a quantile. A query with any other is answered with a
+/// warning, and the database is never asked for one.
+pub fn valid_quantile(phi: f64) -> bool {
+    answer_outside_quantiles(phi).is_none()
+}
+
 /// The scalar quantile over raw values — ported from `promql/quantile.go`
 /// v3.13.0's `quantile(q, values)`: NaN/out-of-range φ **clamps, never
 /// errors** (`NaN → NaN`, `φ < 0 → -Inf`, `φ > 1 → +Inf` — the same rule
@@ -1514,6 +1536,76 @@ mod tests {
             f64::NEG_INFINITY
         );
         assert_eq!(histogram_quantile(1.5, bs).unwrap(), f64::INFINITY);
+    }
+
+    /// Issue #989 step P6a (T-P6a-7): the three routines that compute a
+    /// quantile and [`valid_quantile`] agree on the bounds, to the next
+    /// float past each; each keeps its own answer for no input.
+    #[test]
+    fn t_p6a_7_every_quantile_routine_has_the_same_bounds() {
+        use crate::eval::histogram_fns::histogram_quantile as native_quantile;
+        let native = |phi: f64, count: f64| {
+            let histogram = pulsus_model::FloatHistogram {
+                counter_reset_hint: pulsus_model::CounterResetHint::Unknown,
+                schema: 0,
+                zero_threshold: 1.0,
+                zero_count: count,
+                count,
+                sum: count,
+                positive_spans: vec![],
+                negative_spans: vec![],
+                positive_buckets: vec![],
+                negative_buckets: vec![],
+                custom_values: vec![],
+            };
+            native_quantile(
+                phi,
+                &histogram,
+                "",
+                0,
+                &mut crate::annotations::Annotations::new(),
+            )
+        };
+        let classic = buckets(&[(1.0, 2.0), (2.0, 4.0), (f64::INFINITY, 4.0)]);
+        let told = |answer: f64| match answer {
+            f64::NEG_INFINITY => "-Inf",
+            f64::INFINITY => "+Inf",
+            other if other.is_nan() => "NaN",
+            _ => "a number",
+        };
+        for (phi, expected) in [
+            (f64::NEG_INFINITY, "-Inf"),
+            (-0.1, "-Inf"),
+            (-5e-324, "-Inf"),
+            (-0.0, "a number"),
+            (0.0, "a number"),
+            (0.5, "a number"),
+            (1.0, "a number"),
+            (1.0000000000000002, "+Inf"),
+            (95.0, "+Inf"),
+            (f64::INFINITY, "+Inf"),
+            (f64::NAN, "NaN"),
+        ] {
+            let inside = expected == "a number";
+            assert_eq!(valid_quantile(phi), inside, "{phi:?}");
+            assert_eq!(told(quantile_of(phi, &mut [3.0, 1.0])), expected, "{phi:?}");
+            assert_eq!(
+                told(histogram_quantile(phi, classic.clone()).unwrap()),
+                expected,
+                "{phi:?}"
+            );
+            assert_eq!(told(native(phi, 4.0)), expected, "{phi:?}");
+            // No input: NaN for values whatever the number; for buckets and
+            // for a native histogram the number is looked at first.
+            assert_eq!(told(quantile_of(phi, &mut [])), "NaN", "{phi:?}");
+            assert_eq!(
+                histogram_quantile(phi, vec![]).ok().map(told),
+                (!inside).then_some(expected),
+                "{phi:?}"
+            );
+            let empty = if inside { "NaN" } else { expected };
+            assert_eq!(told(native(phi, 0.0)), empty, "{phi:?}");
+        }
     }
 
     // --- histogram_quantile lowest-bucket rules (#164): the pinned

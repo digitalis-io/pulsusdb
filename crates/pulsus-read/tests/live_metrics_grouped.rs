@@ -962,10 +962,10 @@ fn fold_corpus(end: i64) -> Vec<Series> {
     out
 }
 
-/// **T-P5a-5**: `sum` and `avg` over a plain selector, pushed, answer what
-/// the evaluator answers over the samples read in: every group, point and
-/// float digit, the series' order and the annotations; and one pushed
-/// statement was sent for each. The ops, the groupings (some leave one
+/// **T-P5a-5**, and P6a's `stddev`, `stdvar` and `quantile`: a fold over a
+/// plain selector, pushed, answers what the evaluator answers over the
+/// samples read in: every group, point and float digit, the series' order
+/// and the annotations; and one pushed statement was sent for each. The ops, the groupings (some leave one
 /// series a group), one name, two names and none, at an instant and over
 /// four grids.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -997,19 +997,30 @@ async fn t_p5a_5_a_pushed_fold_answers_the_evaluators_digits() {
     let mut failures = Vec::new();
     let mut asked = 0u64;
     let mut points = 0usize;
-    for op in ["sum", "avg"] {
+    for (op, param) in [
+        ("sum", ""),
+        ("avg", ""),
+        ("stddev", ""),
+        ("stdvar", ""),
+        ("quantile", "0.9, "),
+        ("quantile", "0.5, "),
+        ("quantile", "0, "),
+        ("quantile", "1, "),
+    ] {
         for aggregate in [
-            "OP(fold_a)",
-            "OP by (g) (fold_a)",
-            "OP without (i, z) (fold_a)",
-            "OP by (z) (fold_a)",
-            "OP by (i) (fold_a)",
-            r#"OP by (g) ({__name__=~"fold_a|fold_b"})"#,
-            r#"OP by (__name__, g) ({g=~"a|b"})"#,
-            r#"OP(fold_a{z="zero"})"#,
-            r#"OP(fold_a{g="none"})"#,
+            "OP(Pfold_a)",
+            "OP by (g) (Pfold_a)",
+            "OP without (i, z) (Pfold_a)",
+            "OP by (z) (Pfold_a)",
+            "OP by (i) (Pfold_a)",
+            r#"OP by (g) (P{__name__=~"fold_a|fold_b"})"#,
+            r#"OP by (__name__, g) (P{g=~"a|b"})"#,
+            r#"OP(Pfold_a{z="zero"})"#,
+            r#"OP(Pfold_a{g="none"})"#,
         ] {
-            let query = aggregate.replace("OP", op);
+            let query = aggregate
+                .replace("(P", &format!("({param}"))
+                .replace("OP", op);
             let expr = parse(&query).expect("parse");
             for params in &grids {
                 let (pushed, pushed_notes) = pushing
@@ -1066,7 +1077,10 @@ async fn t_p5a_5_a_pushed_fold_answers_the_evaluators_digits() {
 /// T-P5c-6's queries over [`fold_corpus`], `OP` one of the six aggregations.
 fn numbered_queries() -> Vec<String> {
     let mut out = Vec::new();
-    for op in ["sum", "avg", "min", "max", "count", "group"] {
+    for op in [
+        "sum", "avg", "min", "max", "count", "group", "stddev", "stdvar", "quantile",
+    ] {
+        let param = if op == "quantile" { "0.9, " } else { "" };
         // Every operator, on both sides, over a whole group.
         for inside in [
             "X * 8",
@@ -1089,31 +1103,31 @@ fn numbered_queries() -> Vec<String> {
             "X > Inf",
         ] {
             let selector = inside.replace('X', "fold_a");
-            out.push(format!("{op} by (g) ({selector})"));
+            out.push(format!("{op} by (g) ({param}{selector})"));
         }
         // One series a group, no grouping, a name kept or dropped, two names
         // (two groups of one name and dropped names are refused, by both).
         for aggregate in [
-            "OP by (i) (-fold_a)",
-            "OP by (i) (fold_a > 5)",
-            "OP(fold_a * 3)",
-            "OP without (i, z) (fold_a / 3)",
-            r#"OP by (__name__) ({__name__=~"fold_a|fold_b"} * 2)"#,
-            r#"OP by (__name__, g) (fold_b * 2)"#,
-            r#"OP by (__name__) ({__name__=~"fold_a|fold_b"} > 2)"#,
-            r#"OP by (g) ({__name__=~"fold_a|fold_b"} / 7)"#,
-            r#"OP(fold_a{z="zero"} * -1)"#,
+            "OP by (i) (PARAM-fold_a)",
+            "OP by (i) (PARAMfold_a > 5)",
+            "OP(PARAMfold_a * 3)",
+            "OP without (i, z) (PARAMfold_a / 3)",
+            r#"OP by (__name__) (PARAM{__name__=~"fold_a|fold_b"} * 2)"#,
+            r#"OP by (__name__, g) (PARAMfold_b * 2)"#,
+            r#"OP by (__name__) (PARAM{__name__=~"fold_a|fold_b"} > 2)"#,
+            r#"OP by (g) (PARAM{__name__=~"fold_a|fold_b"} / 7)"#,
+            r#"OP(PARAMfold_a{z="zero"} * -1)"#,
         ] {
-            out.push(aggregate.replace("OP", op));
+            out.push(aggregate.replace("OP", op).replace("PARAM", param));
         }
         // Over a range function.
         for aggregate in [
-            "OP by (g) (rate(fold_b[5m]) * 8)",
-            "OP by (i) (increase(fold_b[5m]) > 1)",
-            "OP by (g) (1 / irate(fold_b[5m]) > bool 0)",
-            "OP(-rate(fold_b[5m]) != 0)",
+            "OP by (g) (PARAMrate(fold_b[5m]) * 8)",
+            "OP by (i) (PARAMincrease(fold_b[5m]) > 1)",
+            "OP by (g) (PARAM1 / irate(fold_b[5m]) > bool 0)",
+            "OP(PARAM-rate(fold_b[5m]) != 0)",
         ] {
-            out.push(aggregate.replace("OP", op));
+            out.push(aggregate.replace("OP", op).replace("PARAM", param));
         }
     }
     // Each operator, the number on each side.
@@ -1215,7 +1229,7 @@ async fn t_p5c_6_a_number_inside_a_pushed_aggregate_answers_the_evaluator() {
             }
             asked += 1;
             // Two names in two groups, dropped: one refusal, the same.
-            let two_names = query.contains("by (__name__) ({") && query.contains('*');
+            let two_names = query.contains("by (__name__) (") && query.contains('*');
             let Ok((read_in, _)) = read_in else {
                 if !two_names {
                     failures.push(format!("{query} step {}: refused", params.step_ms));
@@ -2026,7 +2040,7 @@ async fn the_charge_is_the_runs_this_query_materialised() {
     harness.finish().await;
 }
 
-/// **T-P5a-9**: `sum` and `avg` over a plain selector are charged the runs
+/// **T-P5a-9**, and P6a's three: a fold over a plain selector is charged the runs
 /// returned, as `max` is, not the 96,400 samples read: corpus A's four
 /// groups change at every one of 241 points. Each answers at its charge and
 /// is refused one below. A node read in for a histogram is charged both
@@ -2037,12 +2051,21 @@ async fn t_p5a_9_a_pushed_fold_is_charged_its_runs() {
     let end = (now_ms() / 60_000) * 60_000;
     let db = pulsus_testkit::test_db("pulsus_read_it_grouped_charge_fold");
     let reading = harness(&db, &corpus_a(end, "charge_a", 1..401)).await;
-    for op in ["sum", "avg"] {
+    let ops = [
+        ("sum", ""),
+        ("avg", ""),
+        ("stddev", ""),
+        ("stdvar", ""),
+        ("quantile", "0.9, "),
+    ];
+    for (op, param) in ops {
+        // The values of a group move together, so its deviation is one run.
+        let points = if op.starts_with("std") { 1 } else { 241 };
         let case = ChargeCase {
-            query: format!("{op} by (status) (charge_a)"),
+            query: format!("{op} by (status) ({param}charge_a)"),
             params: corpus_a_params(end),
         };
-        assert_pair(&reading, &db, &case, 4 * 241, op).await;
+        assert_pair(&reading, &db, &case, 4 * points, op).await;
     }
     reading.finish().await;
     // Read in for a histogram: the run it threw away and the sample.
@@ -2055,9 +2078,9 @@ async fn t_p5a_9_a_pushed_fold_is_charged_its_runs() {
         hist_samples: vec![end],
     };
     let reading = harness(&db, &[one]).await;
-    for op in ["sum", "avg"] {
+    for (op, param) in ops {
         let case = ChargeCase {
-            query: format!("{op}(charge_h)"),
+            query: format!("{op}({param}charge_h)"),
             params: MetricQueryParams {
                 start_ms: end,
                 end_ms: end,
@@ -2732,10 +2755,10 @@ const SUM_FOLD: &str = r#"(arrayFold((acc, x) -> (acc.1 + x, if(isInfinite(acc.1
 const AVG_FOLD: &str = r#"if((arrayFold((acc, x) -> if(acc.1 = 0., (1., x, 0., toUInt8(0), 0.), if(acc.4 = 1, ((acc.1 + 1.), acc.2, if(isInfinite((((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * acc.5) + (x / (acc.1 + 1.)))), 0., if(abs(((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * acc.5)) >= abs((x / (acc.1 + 1.))), ((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * acc.3) + ((((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * acc.5) - (((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * acc.5) + (x / (acc.1 + 1.)))) + (x / (acc.1 + 1.))), ((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * acc.3) + (((x / (acc.1 + 1.)) - (((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * acc.5) + (x / (acc.1 + 1.)))) + ((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * acc.5)))), toUInt8(1), (((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * acc.5) + (x / (acc.1 + 1.)))), if(NOT isInfinite((acc.2 + x)), ((acc.1 + 1.), (acc.2 + x), if(isInfinite((acc.2 + x)), 0., if(abs(acc.2) >= abs(x), acc.3 + ((acc.2 - (acc.2 + x)) + x), acc.3 + ((x - (acc.2 + x)) + acc.2))), toUInt8(0), 0.), ((acc.1 + 1.), acc.2, if(isInfinite((((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * (acc.2 / ((acc.1 + 1.) - 1.))) + (x / (acc.1 + 1.)))), 0., if(abs(((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * (acc.2 / ((acc.1 + 1.) - 1.)))) >= abs((x / (acc.1 + 1.))), ((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * (acc.3 / ((acc.1 + 1.) - 1.))) + ((((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * (acc.2 / ((acc.1 + 1.) - 1.))) - (((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * (acc.2 / ((acc.1 + 1.) - 1.))) + (x / (acc.1 + 1.)))) + (x / (acc.1 + 1.))), ((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * (acc.3 / ((acc.1 + 1.) - 1.))) + (((x / (acc.1 + 1.)) - (((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * (acc.2 / ((acc.1 + 1.) - 1.))) + (x / (acc.1 + 1.)))) + ((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * (acc.2 / ((acc.1 + 1.) - 1.)))))), toUInt8(1), (((((acc.1 + 1.) - 1.) / (acc.1 + 1.)) * (acc.2 / ((acc.1 + 1.) - 1.))) + (x / (acc.1 + 1.))))))), vs, CAST((0., 0., 0., 0, 0.), 'Tuple(Float64, Float64, Float64, UInt8, Float64)')) AS st).4 = 1, st.5 + st.3, st.2 / st.1 + st.3 / st.1)"#;
 const MIN_FOLD: &str = r#"arrayFold((acc, x) -> if(acc > x OR isNaN(acc), x, acc), vs, nan)"#;
 const MAX_FOLD: &str = r#"arrayFold((acc, x) -> if(acc < x OR isNaN(acc), x, acc), vs, nan)"#;
-/// T9's generator (part 3's plan, section 5): 100,000 arrays of 1 to 300
+/// T9's generator (part 3's plan, section 5): `lists` arrays of 1 to 300
 /// values — infinities, NaN one value in `nan_in`, `-0.`, `±1e308` and
 /// magnitudes from 1e-20 to 1e20.
-fn fold_generator(nan_in: u32) -> String {
+fn fold_generator(nan_in: u32, lists: u32) -> String {
     format!(
         "SELECT arrayMap(i -> multiIf(\
              cityHash64(number, i, 1) % 1000 = 0, inf, \
@@ -2746,7 +2769,7 @@ fn fold_generator(nan_in: u32) -> String {
              (toFloat64(cityHash64(number, i, 3) % 2000001) - 1000000.) \
                * exp10(toFloat64(cityHash64(number, i, 4) % 41) - 20.)), \
            range(1 + number % 300)) AS vs \
-         FROM numbers(100000)"
+         FROM numbers({lists})"
     )
 }
 
@@ -2805,7 +2828,7 @@ async fn group_stages_equal_their_folds() {
                     countIf(isFinite(a)) AS finite_answers \
              FROM (SELECT vs, {fold} AS a, {} FROM ({}))",
             grouped::range_agg_expression(op),
-            fold_generator(nan_in)
+            fold_generator(nan_in, 100_000)
         );
         let mut stream = client
             .query_stream::<FoldRow>(&sql, &QuerySettings::new())
@@ -2817,6 +2840,99 @@ async fn group_stages_equal_their_folds() {
         assert_eq!(row.arrays, 100_000, "{op:?}");
         assert_eq!(row.value_diffs, 0, "{op:?}: {row:?}");
     }
+}
+
+/// **T-P6a-4**: the group stages of `stddev`, `stdvar` and `quantile`, as
+/// `grouped::range_agg_expression` renders them, answer what the evaluator's
+/// own `aggregate` answers over the same members in the same order: 20,000
+/// lists of T9's generator for each, those of an odd length brought to
+/// ordinary sizes, bit for bit; a NaN answer equals a NaN answer of either
+/// sign.
+#[tokio::test]
+async fn t_p6a_4_a_stage_answers_the_evaluators_aggregate() {
+    skip_unless_live!();
+    use pulsus_promql::eval::aggregation::{AggPos, aggregate};
+    use pulsus_promql::{AggOp, Annotations, InstantSample, Labels};
+    use pulsus_read::metrics::grouped::Phi;
+
+    #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize, Debug)]
+    struct Folded {
+        vs: Vec<f64>,
+        agg: f64,
+    }
+
+    let client = ChClient::new(test_config("default"))
+        .await
+        .expect("connect");
+    let mut cases = vec![
+        (AggOp::Stddev, None, RangeAggOp::Stddev),
+        (AggOp::Stdvar, None, RangeAggOp::Stdvar),
+    ];
+    for number in [0., 0.01, 0.1, 0.5, 2. / 3., 0.9, 0.95, 0.99, 1.] {
+        let phi = Phi::of(number).expect("a number from 0 to 1");
+        cases.push((AggOp::Quantile, Some(number), RangeAggOp::Quantile(phi)));
+    }
+    let mut failures = Vec::new();
+    let mut seen = [0; 4];
+    for (op, param, stage) in cases {
+        let sql = format!(
+            "SELECT vs, agg FROM (SELECT vs, {} FROM ( \
+                SELECT if(length(vs) % 2 = 0, vs, \
+                          arrayMap(x -> if(isFinite(x), sign(x) * log(1. + abs(x)), 1.), vs)) AS vs \
+                FROM ({})))",
+            grouped::range_agg_expression(stage),
+            fold_generator(400, 20_000)
+        );
+        let mut stream = client
+            .query_stream::<Folded>(&sql, &QuerySettings::new())
+            .await
+            .unwrap_or_else(|error| panic!("{stage:?}: {error}"));
+        // Lists, then finite, infinite, NaN and negative zero answers.
+        let (mut lists, mut kinds, mut differ) = (0, [0; 4], 0);
+        let at = AggPos {
+            expr_pos: 0,
+            param_pos: 0,
+            self_pos: 0,
+        };
+        while let Some(row) = stream.next().await {
+            let row = row.expect("decode");
+            let members: Vec<InstantSample> = row
+                .vs
+                .iter()
+                .map(|value| InstantSample {
+                    labels: Labels::default(),
+                    metric_name: None,
+                    drop_name: false,
+                    t_ms: 0,
+                    v: *value,
+                    h: None,
+                })
+                .collect();
+            let mut notes = Annotations::new();
+            let answer = aggregate(op, &members, None, param, at, &mut notes).expect("aggregates");
+            let want = answer[0].v;
+            lists += 1;
+            kinds[0] += usize::from(want.is_finite());
+            kinds[1] += usize::from(want.is_infinite());
+            kinds[2] += usize::from(want.is_nan());
+            kinds[3] += usize::from(want.to_bits() == (-0.0f64).to_bits());
+            let same = want.to_bits() == row.agg.to_bits() || (want.is_nan() && row.agg.is_nan());
+            differ += usize::from(!same);
+        }
+        eprintln!("T-P6a-4 {stage:?}: {lists} lists, {kinds:?}, {differ} differ");
+        if lists != 20_000 || differ > 0 || kinds[0] < 5_000 {
+            failures.push(format!(
+                "{stage:?}: {lists} lists, {kinds:?}, {differ} differ"
+            ));
+        }
+        for (all, one) in seen.iter_mut().zip(kinds) {
+            *all += one;
+        }
+    }
+    if seen.contains(&0) {
+        failures.push(format!("a kind of answer is missing: {seen:?}"));
+    }
+    assert!(failures.is_empty(), "T-P6a-4:\n{}", failures.join("\n"));
 }
 
 /// The single-tenant deployment's tenant: no `X-Scope-OrgID`.
@@ -2952,6 +3068,7 @@ async fn t_p4r_4_one_member_a_group_returns_todays_rows() {
         ("2h at 60s", grid(end - 7_200_000, 60_000, 121)),
         ("10m at 1s", grid(end - 600_000, 1_000, 601)),
     ];
+    let quantile = pulsus_read::metrics::grouped::Phi::of(0.9).expect("a quantile");
     let mut failures = Vec::new();
     let mut compared = 0;
     for (tenant_index, org) in ["", "t2"].into_iter().enumerate() {
@@ -2971,6 +3088,9 @@ async fn t_p4r_4_one_member_a_group_returns_todays_rows() {
                 GroupedOp::Group,
                 GroupedOp::Fold(RangeAggOp::Sum),
                 GroupedOp::Fold(RangeAggOp::Avg),
+                GroupedOp::Fold(RangeAggOp::Stddev),
+                GroupedOp::Fold(RangeAggOp::Stdvar),
+                GroupedOp::Fold(RangeAggOp::Quantile(quantile)),
             ] {
                 let form = RunForm::of(fps.len(), gids.len());
                 let render = |form| {
@@ -3052,6 +3172,6 @@ async fn t_p4r_4_one_member_a_group_returns_todays_rows() {
         }
     }
     drop_database(&bootstrap, &db).await;
-    assert_eq!(compared, 48, "T-P4r-4: the comparisons");
+    assert_eq!(compared, 72, "T-P4r-4: the comparisons");
     assert!(failures.is_empty(), "T-P4r-4:\n{}", failures.join("\n"));
 }
