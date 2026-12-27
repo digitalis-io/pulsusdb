@@ -22,8 +22,8 @@ wide	jll	''	max_samples 348	MetricSamples { cap: 348 }	0	2	0	-		5,5		0	0
 wide	jll	't2'	-	ok	2880000	2	1	64aca5aa3a0cc45e	rollup_lattice,series_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate[declined: SplitListedMembers],rollup_piece,rollup_piece	5,5	cache 4000,cache 4000	3117502	240047554
 wide	jll	't2'	max_samples 347	MetricSamples { cap: 347 }	0	2	0	-		5,5		0	0
 wide	jll	't2'	max_samples 348	MetricSamples { cap: 348 }	0	2	0	-		5,5		0	0
-wide	jlr	''	-	ok	2860000	2	1	cdae5411956be719	series_resolution,rollup_route,series_resolution,pushed_aggregate[declined: SplitListedMembers],rollup_piece	5,5	cache 4000,cache 4000	3440641	182026267
-wide	jlr	't2'	-	ok	2860000	2	1	cdae5411956be719	series_resolution,rollup_route,series_resolution,pushed_aggregate[declined: SplitListedMembers],rollup_piece	5,5	cache 4000,cache 4000	3452449	182515811
+wide	jlr	''	-	ok	2860000	2	1	cdae5411956be719	series_resolution,rollup_route,series_resolution,pushed_aggregate[declined: SplitListedMembers],sample_fetch,rollup_piece	5,5	cache 4000,cache 4000	3440641	182026267
+wide	jlr	't2'	-	ok	2860000	2	1	cdae5411956be719	series_resolution,rollup_route,series_resolution,pushed_aggregate[declined: SplitListedMembers],sample_fetch,rollup_piece	5,5	cache 4000,cache 4000	3452449	182515811
 wide	jw	''	-	ok	2840000	2	1	e7a7456d3e1f55ec	rollup_lattice,series_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate[declined: SplitListedMembers],rollup_piece,rollup_piece	5,5	cache 4000,cache 4000	3112962	239697974
 wide	jw	''	max_samples 347	MetricSamples { cap: 347 }	0	2	0	-		5,5		0	0
 wide	jw	''	max_samples 348	MetricSamples { cap: 348 }	0	2	0	-		5,5		0	0
@@ -40,7 +40,7 @@ wide	jwhs	''	-	ok	2841420	3	1	061dd3696b4bef25	rollup_lattice,pushed_aggregate[d
 wide	jwhs	't2'	-	ok	2841420	3	1	061dd3696b4bef25	rollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,series_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate[declined: SplitListedMembers],rollup_piece,rollup_piece,rollup_piece	5,5,5	cache 4000,cache 4000,cache 1	3793159	125277903
 wide	jwm	''	-	ok	2840000	2	1	e7a7456d3e1f55ec	rollup_lattice,series_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate[declined: SplitListedMembers],rollup_piece,rollup_piece	5,5	cache 4000,cache 4000	3112962	239697974
 wide	jwm	't2'	-	ok	2840000	2	1	e7a7456d3e1f55ec	rollup_lattice,series_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate[declined: SplitListedMembers],rollup_piece,rollup_piece	5,5	cache 4000,cache 4000	3117502	240047554
-wide	jwmix	''	-	ok	2840000	2	1	88a340bc76688452	series_resolution,rollup_route,series_resolution,pushed_aggregate[declined: SplitListedMembers],rollup_piece	5,5	cache 4000,cache 4000	3440641	182026267
-wide	jwmix	't2'	-	ok	2840000	2	1	88a340bc76688452	series_resolution,rollup_route,series_resolution,pushed_aggregate[declined: SplitListedMembers],rollup_piece	5,5	cache 4000,cache 4000	3452449	182515811
+wide	jwmix	''	-	ok	2840000	2	1	88a340bc76688452	series_resolution,rollup_route,series_resolution,pushed_aggregate[declined: SplitListedMembers],sample_fetch,rollup_piece	5,5	cache 4000,cache 4000	3440641	182026267
+wide	jwmix	't2'	-	ok	2840000	2	1	88a340bc76688452	series_resolution,rollup_route,series_resolution,pushed_aggregate[declined: SplitListedMembers],sample_fetch,rollup_piece	5,5	cache 4000,cache 4000	3452449	182515811
 wide	jwor	''	-	ok	2840000	2	1	e7a7456d3e1f55ec	rollup_lattice,series_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate[declined: SplitListedMembers],rollup_piece,rollup_piece	5,5	cache 4000,cache 4000	3112962	239697974
 wide	jwor	't2'	-	ok	2840000	2	1	e7a7456d3e1f55ec	rollup_lattice,series_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate[declined: SplitListedMembers],rollup_piece,rollup_piece	5,5	cache 4000,cache 4000	3117502	240047554
