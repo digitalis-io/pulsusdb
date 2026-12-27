@@ -387,8 +387,8 @@ mod split_lookup {
         held: Option<usize>,
         tenant: &Tenant,
     ) -> Arc<LabelCache> {
-        let residents = held.map(|n| {
-            (0..n)
+        let residents = held.map(|count| {
+            (0..count)
                 .map(|k| vec![("job", "x".to_string()), ("i", format!("h{k}"))])
                 .collect()
         });
@@ -799,9 +799,9 @@ mod split_lookup {
             sent[1]
         );
         match got {
-            Ok((crate::QueryResult::Vector(v), _)) => {
-                assert_eq!(v.len(), 1, "{v:?}");
-                assert_eq!(v[0].value, 3.0);
+            Ok((crate::QueryResult::Vector(vector), _)) => {
+                assert_eq!(vector.len(), 1, "{vector:?}");
+                assert_eq!(vector[0].value, 3.0);
             }
             other => panic!("{other:?}"),
         }
@@ -3404,8 +3404,8 @@ mod split_lookup {
                         }
                         match sock.read(&mut tmp) {
                             Ok(0) => return false,
-                            Ok(n) => {
-                                buf.extend_from_slice(&tmp[..n]);
+                            Ok(read) => {
+                                buf.extend_from_slice(&tmp[..read]);
                                 return true;
                             }
                             Err(e)
@@ -4610,8 +4610,14 @@ mod split_lookup {
     /// jobs; the statement answers 200 groups at each of the 361 steps.
     fn whole_a(org: Option<&str>) -> WholeCase {
         let scale = scale(org);
-        let rows = (0..200u32).flat_map(move |g| {
-            (0..361u32).map(move |gi| (format!("j{g}"), gi, f64::from(gi * 7 + g) / 8.0 * scale))
+        let rows = (0..200u32).flat_map(move |group| {
+            (0..361u32).map(move |gi| {
+                (
+                    format!("j{group}"),
+                    gi,
+                    f64::from(gi * 7 + group) / 8.0 * scale,
+                )
+            })
         });
         WholeCase {
             stub: Mode::Route {
@@ -4738,8 +4744,8 @@ mod split_lookup {
             other => panic!("{query}: want a matrix with series, got {other:?}"),
         };
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        let mut eat = |b: &[u8]| {
-            for byte in b {
+        let mut eat = |bytes: &[u8]| {
+            for byte in bytes {
                 hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
             }
         };
@@ -5952,8 +5958,8 @@ mod split_lookup {
                             })
                             .unwrap_or_default();
                         let ok = matches!(next.as_slice(),
-                            [("pushed_aggregate", d), (f, _)]
-                                if *d == "declined: HistogramSamples" && *f == "sample_fetch");
+                            [("pushed_aggregate", reason), (next_stage, _)]
+                                if *reason == "declined: HistogramSamples" && *next_stage == "sample_fetch");
                         if !ok {
                             let names: Vec<_> = explain
                                 .stages
@@ -6369,7 +6375,7 @@ mod split_lookup {
                         }) => {}
                     other => failures.push(format!(
                         "({case}) explained: {:?}",
-                        other.map(|(_, _, e)| e
+                        other.map(|(_, _, explained)| explained
                             .stages
                             .iter()
                             .map(|s| (s.name, s.sql.clone()))
@@ -6589,9 +6595,16 @@ mod split_lookup {
                     let count = alloc_meter::count();
                     let raw = alloc_meter::phase_peaks()[1];
                     let peak = alloc_meter::stop();
-                    best = Some(best.map_or((peak, raw, count), |(p, r, c)| {
-                        (p.min(peak), r.min(raw), c.min(count))
-                    }));
+                    best = Some(best.map_or(
+                        (peak, raw, count),
+                        |(least_peak, least_raw, least_count)| {
+                            (
+                                least_peak.min(peak),
+                                least_raw.min(raw),
+                                least_count.min(count),
+                            )
+                        },
+                    ));
                 }
                 super::super::super::exec::BEFORE_AGAIN.with(|h| *h.borrow_mut() = None);
                 assert_eq!(met.load(std::sync::atomic::Ordering::Relaxed), 4, "T-P9-6");
@@ -7447,9 +7460,9 @@ mod split_lookup {
                 let from = server.recorded().len();
                 let start = (server.arrived(), cache_server.arrived());
                 match engine.query_explained(&tenant, &expr, &params).await {
-                    Ok((got, notes, x)) => {
+                    Ok((got, notes, explain)) => {
                         out.push(format!("explained {}", answer(&got, &notes)));
-                        out.extend(explained(&x));
+                        out.extend(explained(&explain));
                     }
                     Err(err) => out.push(format!("explained {err:?}")),
                 }
@@ -7482,8 +7495,9 @@ mod split_lookup {
                     Ok(got) => {
                         out.push("explain-only".to_string());
                         // In the order it lists them.
-                        out.extend(got.statements.iter().map(|w| {
-                            let listed_text = line(&w.sql, w.params.iter().cloned());
+                        out.extend(got.statements.iter().map(|statement| {
+                            let listed_text =
+                                line(&statement.sql, statement.params.iter().cloned());
                             format!("  listed {listed_text}")
                         }));
                         out.extend(explained(&got.explain));
@@ -7611,9 +7625,9 @@ mod split_lookup {
                     let middle = (server.arrived(), cache_server.arrived());
                     let from = server.recorded().len();
                     let mut out = match engine.query_explained(&tenant, &expr, &grid()).await {
-                        Ok((got, notes, x)) => {
+                        Ok((got, notes, explain)) => {
                             let mut out = vec![format!("explained {}", answer(&got, &notes))];
-                            out.extend(explained(&x));
+                            out.extend(explained(&explain));
                             out
                         }
                         Err(err) => vec![format!("explained {err:?}")],
@@ -7819,10 +7833,10 @@ mod split_lookup {
                                 && server.requests().len() == 1
                                 && server.requests()[0].contains(" AS grid_start");
                             let ok = match (&got, sent_fallback) {
-                                (Ok(QueryResult::Matrix(v)), false) => {
-                                    v.len() == 1
-                                        && v[0].points.len() == 1
-                                        && v[0].points[0].1.to_bits() == 7f64.to_bits()
+                                (Ok(QueryResult::Matrix(matrix)), false) => {
+                                    matrix.len() == 1
+                                        && matrix[0].points.len() == 1
+                                        && matrix[0].points[0].1.to_bits() == 7f64.to_bits()
                                 }
                                 (Err(crate::ReadError::Contract(breach)), true) => matches!(
                                     breach.rule,
@@ -8456,9 +8470,9 @@ mod split_lookup {
                 /// Requests of many joins: their sides are held from the first
                 /// side staged to the last.
                 fn many_joins() -> Vec<Case> {
-                    let many = |name, q: &'static str| Case {
+                    let many = |name, query: &'static str| Case {
                         rounds: &[],
-                        ..raw(name, q, vec![(" AS grid_start", kept_row())])
+                        ..raw(name, query, vec![(" AS grid_start", kept_row())])
                     };
                     vec![
                         many(
@@ -8559,9 +8573,10 @@ mod split_lookup {
                         (r#"{__name__="m",__name__!="n"}"#, false),
                         ("m offset 5m", false),
                     ];
-                    let range = |s: &str, r: &str| match s.split_once(" offset") {
-                        Some((m, o)) => format!("rate({m}[{r}] offset{o})"),
-                        None => format!("rate({s}[{r}])"),
+                    let range = |selector: &str, window: &str| match selector.split_once(" offset")
+                    {
+                        Some((name, offset)) => format!("rate({name}[{window}] offset{offset})"),
+                        None => format!("rate({selector}[{window}])"),
                     };
                     let cache_server = StubServer::start(Mode::Code(60));
                     let mut failures = Vec::new();
@@ -8734,10 +8749,10 @@ mod split_lookup {
                 pub(super) fn cases() -> Vec<Case> {
                     let end = ROUTED_END;
                     let first_id = "'9060001'";
-                    let one = |name, q, levels, rounds, routes| Case {
+                    let one = |name, query, levels, rounds, routes| Case {
                         levels,
                         rounds,
-                        ..case(name, q, routes)
+                        ..case(name, query, routes)
                     };
                     let sides = move || {
                         let read = float_rows(paired_header(), 200..201, end);
@@ -8865,13 +8880,13 @@ mod split_lookup {
                     let range = |k: usize| format!("sum(rate(m[{}m]))", 5 + k);
                     let join =
                         |k: usize| format!("sum(rate(m[{0}m]) / on(job) rate(n[{0}m]))", 5 + k);
-                    let of = |n: usize, f: &dyn Fn(usize) -> String| {
-                        (0..n).map(f).collect::<Vec<_>>().join(" or ")
+                    let of = |count: usize, member: &dyn Fn(usize) -> String| {
+                        (0..count).map(member).collect::<Vec<_>>().join(" or ")
                     };
-                    let any = |k: usize| match k % 3 {
-                        0 => instant(k),
-                        1 => range(k),
-                        _ => join(k),
+                    let any = |number: usize| match number % 3 {
+                        0 => instant(number),
+                        1 => range(number),
+                        _ => join(number),
                     };
                     let mut failures = Vec::new();
                     for (name, query, statements, peak) in [
@@ -9147,8 +9162,8 @@ mod split_lookup {
                         }
                     };
                     let read = |k: usize| format!("max_over_time(m[12m]) * {}", k + 1);
-                    let of = |n: usize, f: &dyn Fn(usize) -> String| {
-                        (0..n).map(f).collect::<Vec<_>>().join(" or ")
+                    let of = |count: usize, member: &dyn Fn(usize) -> String| {
+                        (0..count).map(member).collect::<Vec<_>>().join(" or ")
                     };
                     let raw = " or max_over_time(h[12m])";
                     let mut failures = Vec::new();
@@ -9627,8 +9642,8 @@ mod split_lookup {
                     let range = |k: usize| format!("sum(rate(m[5m])) * {}", k + 1);
                     let join =
                         |k: usize| format!("sum(rate(m[5m]) / on(job) rate(n[5m])) * {}", k + 1);
-                    let of = |n: usize, f: &dyn Fn(usize) -> String| {
-                        (0..n).map(f).collect::<Vec<_>>().join(" or ")
+                    let of = |count: usize, member: &dyn Fn(usize) -> String| {
+                        (0..count).map(member).collect::<Vec<_>>().join(" or ")
                     };
                     let raw = " or max_over_time(h[12m])";
                     let one = || members((1, 1.), JOB_X, ONE_MEMBER, false);
@@ -9926,6 +9941,150 @@ mod split_lookup {
                     out
                 }
 
+                /// What one query of `case` makes the engine do: each text sent
+                /// with its settings; then the charge or the error, the
+                /// explain, and what explain-only lists.
+                async fn whole(
+                    case: &Case,
+                    query: &str,
+                    org: Option<&'static str>,
+                    clustered: bool,
+                ) -> (Vec<String>, String) {
+                    let (server, cache_server) = (stub(case), StubServer::start(Mode::Code(60)));
+                    let tenant = tenant(org);
+                    let expr = pulsus_promql::parse(query).expect("parses");
+                    let grid = grid_past(case.past);
+                    let settings = |params: &[(String, String)]| {
+                        let mut kept: Vec<String> = params
+                            .iter()
+                            .filter(|(key, _)| key != "query_id" && key != "query")
+                            .map(|(key, value)| format!("{key}={value}"))
+                            .collect();
+                        kept.sort();
+                        kept.join("&")
+                    };
+                    let engine = engine_as(&server, &cache_server, case, clustered).await;
+                    let outcome = engine.query_explained(&tenant, &expr, &grid).await;
+                    let mut sent: Vec<String> = server
+                        .recorded()
+                        .iter()
+                        .map(|request| {
+                            format!("{}\n{}", request.text(), settings(&request.url_pairs()))
+                        })
+                        .collect();
+                    sent.sort();
+                    let charge = match engine.query_with_facts(&tenant, &expr, &grid).await {
+                        Ok((_, _, facts)) => facts.charged_samples.to_string(),
+                        Err(error) => format!("{error:?}"),
+                    };
+                    let explain = |explain: &crate::logql::PlanExplain| {
+                        format!(
+                            "{} {:?} {:?} {:?} {:?} {:?} {}",
+                            explain.result_type,
+                            explain.routing,
+                            explain.stages,
+                            explain.plan,
+                            explain.plans,
+                            explain.undetermined,
+                            explain.rollup
+                        )
+                        .replace("\\n", "\n")
+                    };
+                    let outcome = match outcome {
+                        Ok((_, _, explained)) => explain(&explained),
+                        Err(error) => format!("{error:?}"),
+                    };
+                    let only = engine_as(&server, &cache_server, case, clustered)
+                        .await
+                        .explain_only()
+                        .query_explain_only(&tenant, &expr, &grid, None, false)
+                        .await;
+                    let listed = match only {
+                        Ok(got) => {
+                            let texts = got.statements.iter();
+                            let texts: Vec<String> = texts
+                                .map(|one| format!("{}\n{}", one.sql, settings(&one.params)))
+                                .collect();
+                            format!("{}\n{}", texts.join("\n"), explain(&got.explain))
+                        }
+                        Err(error) => format!("{error:?}"),
+                    };
+                    (sent, format!("{charge}\n{outcome}\n{listed}"))
+                }
+
+                /// **T-P5b-2**: `group` over a range function, or over two
+                /// joined, is `count`'s request but for one expression, the
+                /// value, and the operator's name in the explain: every text
+                /// and its settings, the charge, the explain, and what
+                /// explain-only lists. Each form a range node is sent in, on
+                /// one server in the default tenant and on a cluster in `t2`.
+                #[tokio::test]
+                async fn t_p5b_2_a_group_is_a_count_with_one_expression_changed() {
+                    let mut failures = Vec::new();
+                    let mut forms = std::collections::BTreeMap::<(bool, &str), usize>::new();
+                    for (org, clustered) in ENGINES {
+                        // `sum`'s own length, less than `sum`'s text is longer
+                        // than theirs, so theirs do not fit either.
+                        let mut own = at_own_length(org, clustered).await;
+                        for case in &mut own {
+                            case.cap = case.cap.map(|cap| cap - 1_000);
+                        }
+                        let all = super::cases()
+                            .into_iter()
+                            .chain(super::s9b3::cases())
+                            .chain(super::s9b7::cases())
+                            .chain(more())
+                            .chain(own);
+                        for case in all.filter(|case| {
+                            case.query.contains("rate(") && !case.query.contains("sum(m")
+                        }) {
+                            let count = case.query.replace("sum", "count");
+                            let group = case.query.replace("sum", "group");
+                            let (sent, rest) = whole(&case, &count, org, clustered).await;
+                            let as_group = |text: &str| {
+                                text.replace(
+                                    "  toFloat64(length(vs)) AS agg",
+                                    "  toFloat64(1) AS agg",
+                                )
+                                .replace("Aggregate(count)", "Aggregate(group)")
+                            };
+                            let want = (
+                                sent.iter().map(|text| as_group(text)).collect::<Vec<_>>(),
+                                as_group(&rest),
+                            );
+                            let got = whole(&case, &group, org, clustered).await;
+                            let valued = got
+                                .0
+                                .iter()
+                                .filter(|text| text.contains("  toFloat64(1) AS agg"));
+                            for text in valued {
+                                for (form, marked) in [
+                                    (
+                                        "joined",
+                                        text.contains(") AS l\n") || text.contains("any_many"),
+                                    ),
+                                    ("level", text.contains("metric_samples_720s")),
+                                    ("looked up inside", text.contains(" AS mem")),
+                                    ("raw", !text.contains("metric_samples_720s")),
+                                    ("tables", text.contains("FROM ids_lhs")),
+                                ] {
+                                    *forms.entry((clustered, form)).or_default() +=
+                                        usize::from(marked);
+                                }
+                            }
+                            if got != want {
+                                failures.push(format!("{} {org:?}: {got:?}\n{want:?}", case.name));
+                            }
+                        }
+                    }
+                    eprintln!("T-P5b-2 {forms:?}");
+                    assert!(
+                        forms.len() == 10 && forms.values().all(|sent| *sent > 0),
+                        "{forms:?}"
+                    );
+                    assert!(failures.is_empty(), "T-P5b-2:\n{}", failures.join("\n"));
+                }
+
                 /// One case: what plain sends, whether explained sends the
                 /// same, and what explain-only lists.
                 async fn one(
@@ -9963,9 +10122,9 @@ mod split_lookup {
                         .query_explain_only(&tenant, &expr, &grid, None, false)
                         .await
                     {
-                        Ok(got) => out.extend(got.statements.iter().map(|w| {
-                            let params: Vec<_> = w.params.to_vec();
-                            format!("  listed {}", lists.line(&w.sql, &params))
+                        Ok(got) => out.extend(got.statements.iter().map(|statement| {
+                            let params: Vec<_> = statement.params.to_vec();
+                            format!("  listed {}", lists.line(&statement.sql, &params))
                         })),
                         Err(err) => out.push(format!("  explain-only {err:?}")),
                     }
@@ -11280,9 +11439,9 @@ mod split_lookup {
                         assert_eq!(series_of(&got), want, "({case})");
                     }
                     _ => match got {
-                        Ok((QueryResult::Vector(v), _)) => {
-                            assert_eq!(v.len(), 1, "({case}): {v:?}");
-                            assert_eq!(v[0].value.to_bits(), 1f64.to_bits());
+                        Ok((QueryResult::Vector(vector), _)) => {
+                            assert_eq!(vector.len(), 1, "({case}): {vector:?}");
+                            assert_eq!(vector[0].value.to_bits(), 1f64.to_bits());
                         }
                         other => panic!("({case}): {other:?}"),
                     },
@@ -12739,9 +12898,9 @@ mod listed_push {
     /// 50,000, series × steps past 1,048,576).
     async fn u1_4_run() -> (Vec<String>, Vec<(String, String)>) {
         let cache_server = StubServer::start(Mode::Code(60));
-        let wide: Labels<'_> = &|s: usize| {
+        let wide: Labels<'_> = &|series: usize| {
             (0..200)
-                .map(|k| (format!("l{k:03}"), format!("v{s}")))
+                .map(|k| (format!("l{k:03}"), format!("v{series}")))
                 .collect()
         };
         let label_cache = cache(
@@ -12895,9 +13054,12 @@ mod shapes {
     /// Fixture D: `m` 0–199 and `n` 200–399, each `{i="<k>", job="x"}`.
     fn fixture_d() -> Vec<Resident> {
         (0..400)
-            .map(|k| {
-                let name = if k < 200 { "m" } else { "n" };
-                (name, vec![("i", k.to_string()), ("job", "x".to_string())])
+            .map(|number| {
+                let name = if number < 200 { "m" } else { "n" };
+                (
+                    name,
+                    vec![("i", number.to_string()), ("job", "x".to_string())],
+                )
             })
             .collect()
     }
