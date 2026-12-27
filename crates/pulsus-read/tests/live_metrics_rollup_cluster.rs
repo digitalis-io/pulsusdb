@@ -2489,96 +2489,139 @@ fn cc_hours(first: i64, last: i64) -> (i64, i64) {
     (lo, (last.div_euclid(HOUR) * HOUR - lo) / HOUR + 1)
 }
 
-/// Registrations of `name`'s series `series_index` in `org`, one per UTC hour holding
-/// one of its samples, the first at `first` and the last at `last`.
-#[allow(clippy::too_many_arguments)]
-fn cc_register(
-    org: &str,
-    name: &str,
-    series_index: usize,
-    labels: &str,
+/// One series a loader lands: its index in its metric, its label JSON, its
+/// value type, and its first and last sample times.
+struct CcSeries {
+    metric: &'static str,
+    index: usize,
+    labels: String,
     value_type: u8,
     first: i64,
     last: i64,
-) -> String {
-    let fp = cc_fp(name, series_index);
-    let (from, hours) = cc_hours(first, last);
-    format!(
-        "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
-         {CC_DIST}SELECT '{org}', toInt64(toUnixTimestamp64Milli(now64(3))), 2, '{name}', {fp}, \
-                toInt64({from}) + toInt64(number) * {HOUR} + 1000, '{labels}', {value_type} FROM numbers({hours})"
+}
+
+/// Registers every one of `series` in `org` in one statement: a row for each
+/// UTC hour holding one of a series' samples.
+async fn cc_register(fixture: &Fixture, org: &str, series: &[CcSeries]) {
+    let rows = series
+        .iter()
+        .map(|entry| {
+            let (from, hours) = cc_hours(entry.first, entry.last);
+            format!(
+                "('{}', {}, toInt64({from}), {hours}, '{}', {})",
+                entry.metric,
+                cc_fp(entry.metric, entry.index),
+                entry.labels,
+                entry.value_type
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    exec(
+        &fixture.shard1,
+        &format!(
+            "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
+             {CC_DIST}SELECT '{org}', toInt64(toUnixTimestamp64Milli(now64(3))), 2, entry.1, entry.2, \
+                    entry.3 + toInt64(hour) * {HOUR} + 1000, entry.5, entry.6 \
+             FROM (SELECT arrayJoin([{rows}]) AS entry) ARRAY JOIN range(entry.4) AS hour"
+        ),
     )
+    .await;
+}
+
+/// Lands the samples of `series`, all of one metric, in `org` in one
+/// statement: one every 15 s from a series' first sample to its last, where
+/// `keep` holds, valued `value`. Both are SQL of `n`, the sample number from
+/// one, and `s`, the series' index. Returns the samples landed when every
+/// one is kept.
+async fn cc_land_samples(
+    fixture: &Fixture,
+    org: &str,
+    series: &[CcSeries],
+    value: &str,
+    keep: &str,
+) -> u64 {
+    let count = |entry: &CcSeries| (entry.last - entry.first) / CC_SCRAPE + 1;
+    let rows = series
+        .iter()
+        .map(|entry| {
+            format!(
+                "({}, {}, toInt64({}), {})",
+                entry.index,
+                cc_fp(entry.metric, entry.index),
+                entry.first,
+                count(entry)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    exec(
+        &fixture.shard1,
+        &format!(
+            "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
+             {CC_DIST}SELECT '{org}', toInt64(toUnixTimestamp64Milli(now64(3))), 0, '{}', entry.2, \
+                    entry.3 + (toInt64(n) - 1) * {CC_SCRAPE}, {value} \
+             FROM (SELECT entry, toUInt64(entry.1) AS s, toUInt64(number) AS n \
+                   FROM (SELECT arrayJoin([{rows}]) AS entry) \
+                   ARRAY JOIN range(1, entry.4 + 1) AS number) \
+             WHERE {keep}",
+            series[0].metric
+        ),
+    )
+    .await;
+    series.iter().map(|entry| count(entry) as u64).sum()
 }
 
 /// §3.1's test data, both tenants; returns the float sample rows landed per
-/// tenant.
+/// tenant. A tenant's registrations are one statement, and each metric's
+/// samples one.
 async fn cc_land(fixture: &Fixture) -> [u64; 2] {
     let scrapes = 6 * HOUR / CC_SCRAPE;
     let mut rows = [0u64; 2];
     for (tenant_index, org) in CC_TENANTS.iter().enumerate() {
-        for metric in cc_floats() {
-            for (series_index, labels) in metric.labels.iter().enumerate() {
-                if tenant_index == 0 && metric.t2_only.contains(&series_index) {
-                    continue;
-                }
-                exec(
-                    &fixture.shard1,
-                    &cc_register(
-                        org,
-                        metric.name,
-                        series_index,
-                        labels,
-                        0,
-                        fixture.lo + CC_SCRAPE,
-                        fixture.hi,
-                    ),
-                )
-                .await;
-                exec(
-                    &fixture.shard1,
-                    &format!(
-                        "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
-                         {CC_DIST}SELECT '{org}', toInt64(toUnixTimestamp64Milli(now64(3))), 0, '{}', {}, \
-                                toInt64({}) + toInt64(n) * {CC_SCRAPE}, {} \
-                         FROM (SELECT number AS n, {series_index} AS s FROM numbers(1, {scrapes}))",
-                        metric.name,
-                        cc_fp(metric.name, series_index),
-                        fixture.lo,
-                        metric.value[tenant_index]
-                    ),
-                )
-                .await;
-                rows[tenant_index] += scrapes as u64;
-            }
-        }
+        let series = |metric, index, labels: &str, value_type, first| CcSeries {
+            metric,
+            index,
+            labels: labels.to_string(),
+            value_type,
+            first,
+            last: fixture.hi,
+        };
+        let floats: Vec<(Vec<CcSeries>, &str)> = cc_floats()
+            .iter()
+            .map(|metric| {
+                let landed = metric
+                    .labels
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| tenant_index == 1 || !metric.t2_only.contains(index))
+                    .map(|(index, labels)| {
+                        series(metric.name, index, labels, 0, fixture.lo + CC_SCRAPE)
+                    })
+                    .collect();
+                (landed, metric.value[tenant_index])
+            })
+            .collect();
         // `edge`: one sample at `end − 30 min`.
         let labels = r#"{"job":"x"}"#;
-        let s_e = fixture.hi - 30 * MIN;
-        exec(
-            &fixture.shard1,
-            &cc_register(org, "edge", 0, labels, 0, s_e, s_e),
-        )
-        .await;
-        exec(
-            &fixture.shard1,
-            &format!(
-                "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
-                 {CC_DIST}SELECT '{org}', toInt64(toUnixTimestamp64Milli(now64(3))), 0, 'edge', {}, {}, {}",
-                cc_fp("edge", 0),
-                fixture.hi - 30 * MIN,
-                if tenant_index == 0 { 7 } else { 9 }
-            ),
-        )
-        .await;
-        rows[tenant_index] += 1;
+        let edge = CcSeries {
+            last: fixture.hi - 30 * MIN,
+            ..series("edge", 0, labels, 0, fixture.hi - 30 * MIN)
+        };
+        let edge_value = if tenant_index == 0 { "7" } else { "9" };
+        rows[tenant_index] +=
+            cc_land_samples(fixture, org, std::slice::from_ref(&edge), edge_value, "1").await;
+        for (landed, value) in &floats {
+            rows[tenant_index] += cc_land_samples(fixture, org, landed, value, "1").await;
+        }
+        let mut registered: Vec<CcSeries> =
+            floats.into_iter().flat_map(|(landed, _)| landed).collect();
+        registered.push(edge);
+        registered.push(series("h", 0, labels, 1, fixture.lo + CC_SCRAPE));
+        cc_register(fixture, org, &registered).await;
         // `h`: the rows the memory route's histogram fixture lands
         // (`promql_recent_tests.rs`), `t2`'s count and sum × 3.
         let tenant_factor = if tenant_index == 0 { 1 } else { 3 };
-        exec(
-            &fixture.shard1,
-            &cc_register(org, "h", 0, labels, 1, fixture.lo + CC_SCRAPE, fixture.hi),
-        )
-        .await;
         exec(
             &fixture.shard1,
             &format!(
@@ -5101,29 +5144,27 @@ async fn p3_land_wl(fixture: &Fixture) -> [u64; 2] {
 /// `late`'s series `{i="z", job="x"}` of `m_total` and `n_total`, both
 /// tenants, landed after the cache's pass.
 async fn p3_land_late(fixture: &Fixture) {
-    let scrapes = 6 * HOUR / CC_SCRAPE;
     for (tenant_index, org) in CC_TENANTS.iter().enumerate() {
-        for (name, val) in [
-            ("m_total", ["toFloat64(n * 13)", "toFloat64(n * 17)"]),
-            ("n_total", ["toFloat64(n * 19)", "toFloat64(n * 23)"]),
-        ] {
-            let labels = r#"{"i":"z","job":"x"}"#;
-            exec(
-                &fixture.shard1,
-                &cc_register(org, name, 7, labels, 0, fixture.lo + CC_SCRAPE, fixture.hi),
-            )
-            .await;
-            exec(
-                &fixture.shard1,
-                &format!(
-                    "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
-                     {CC_DIST}SELECT '{org}', toInt64(toUnixTimestamp64Milli(now64(3))), 0, '{name}', {}, \
-                            toInt64({}) + toInt64(n) * {CC_SCRAPE}, {} \
-                     FROM (SELECT number AS n FROM numbers(1, {scrapes}))",
-                    cc_fp(name, 7),
-                    fixture.lo,
-                    val[tenant_index]
-                ),
+        let late = |metric| CcSeries {
+            metric,
+            index: 7,
+            labels: r#"{"i":"z","job":"x"}"#.to_string(),
+            value_type: 0,
+            first: fixture.lo + CC_SCRAPE,
+            last: fixture.hi,
+        };
+        let series = [late("m_total"), late("n_total")];
+        cc_register(fixture, org, &series).await;
+        for (entry, value) in series.iter().zip([
+            ["toFloat64(n * 13)", "toFloat64(n * 17)"],
+            ["toFloat64(n * 19)", "toFloat64(n * 23)"],
+        ]) {
+            cc_land_samples(
+                fixture,
+                org,
+                std::slice::from_ref(entry),
+                value[tenant_index],
+                "1",
             )
             .await;
         }
@@ -8248,281 +8289,82 @@ async fn t_p4a2_3_the_lookup_has_no_series_cap() {
 
 // ===== P2 (plan-P2 §A, §A.1, §A.2): a pushed join's matching error from its first bad step =====
 
-/// Series `series_index` of `name` with `labels`, sampled every 15 s over
-/// `(first − 15 s, last]`, in `org`; value
-/// `n * (tenant_factor + series_index)`, the factor 3 in `''` and 5 in `t2`.
-async fn p2_series(
-    fixture: &Fixture,
-    org: &str,
-    name: &str,
-    series_index: usize,
-    labels: &str,
-    first: i64,
-    last: i64,
-) {
-    exec(
-        &fixture.shard1,
-        &cc_register(org, name, series_index, labels, 0, first, last),
-    )
-    .await;
-    let scrapes = (last - first) / CC_SCRAPE + 1;
-    let tenant_factor = if org.is_empty() { 3 } else { 5 };
-    exec(
-        &fixture.shard1,
-        &format!(
-            "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
-             {CC_DIST}SELECT '{org}', toInt64(toUnixTimestamp64Milli(now64(3))), 0, '{name}', {}, \
-                    toInt64({first}) + toInt64(n) * {CC_SCRAPE}, toFloat64((n + 1) * ({tenant_factor} + {series_index})) \
-             FROM (SELECT number AS n FROM numbers({scrapes}))",
-            cc_fp(name, series_index),
-        ),
-    )
-    .await;
+/// Series `index` of `metric` with `labels`, sampled every 15 s from `first`
+/// to `last`.
+fn p2_series(metric: &'static str, index: usize, labels: &str, first: i64, last: i64) -> CcSeries {
+    CcSeries {
+        metric,
+        index,
+        labels: labels.to_string(),
+        value_type: 0,
+        first,
+        last,
+    }
+}
+
+/// Lands `series`, a metric's together, in both tenants: registered in one
+/// statement, each metric's samples in one; value `n * (base + s)` with
+/// `base` 3 in `''` and 5 in `t2`.
+async fn p2_land(fixture: &Fixture, series: &[CcSeries]) {
+    for (org, base) in CC_TENANTS.iter().zip([3, 5]) {
+        cc_register(fixture, org, series).await;
+        for metric in series.chunk_by(|left, right| left.metric == right.metric) {
+            let value = format!("toFloat64(n * ({base} + s))");
+            cc_land_samples(fixture, org, metric, &value, "1").await;
+        }
+    }
 }
 
 async fn p2_extra(fixture: &Fixture) {
     let (lo, hi) = (fixture.lo + CC_SCRAPE, fixture.hi);
-    for org in CC_TENANTS {
+    let series = [
+        p2_series("pl_total", 0, r#"{"i":"a","job":"x"}"#, lo, hi),
+        p2_series("pl_total", 1, r#"{"i":"b","job":"x"}"#, hi - 90 * MIN, hi),
+        p2_series("ql_total", 0, r#"{"i":"a","job":"x"}"#, lo, hi),
+        p2_series("ql_total", 1, r#"{"i":"b","job":"x"}"#, hi - 40 * MIN, hi),
+        p2_series("rl_total", 0, r#"{"i":"a","job":"x"}"#, lo, hi),
+        p2_series("sl_total", 0, r#"{"i":"a","job":"x"}"#, lo, hi),
         p2_series(
-            fixture,
-            org,
-            "pl_total",
-            0,
-            r#"{"i":"a","job":"x"}"#,
-            lo,
-            hi,
-        )
-        .await;
-        p2_series(
-            fixture,
-            org,
-            "pl_total",
-            1,
-            r#"{"i":"b","job":"x"}"#,
-            hi - 90 * MIN,
-            hi,
-        )
-        .await;
-        p2_series(
-            fixture,
-            org,
-            "ql_total",
-            0,
-            r#"{"i":"a","job":"x"}"#,
-            lo,
-            hi,
-        )
-        .await;
-        p2_series(
-            fixture,
-            org,
-            "ql_total",
-            1,
-            r#"{"i":"b","job":"x"}"#,
-            hi - 40 * MIN,
-            hi,
-        )
-        .await;
-        p2_series(
-            fixture,
-            org,
-            "rl_total",
-            0,
-            r#"{"i":"a","job":"x"}"#,
-            lo,
-            hi,
-        )
-        .await;
-        p2_series(
-            fixture,
-            org,
-            "sl_total",
-            0,
-            r#"{"i":"a","job":"x"}"#,
-            lo,
-            hi,
-        )
-        .await;
-        p2_series(
-            fixture,
-            org,
             "sl_total",
             1,
             r#"{"i":"b","job":"x"}"#,
             hi - 80 * MIN,
             hi - 60 * MIN,
-        )
-        .await;
-        p2_series(
-            fixture,
-            org,
-            "sl_total",
-            2,
-            r#"{"i":"c","job":"x"}"#,
-            hi - 50 * MIN,
-            hi,
-        )
-        .await;
-        p2_series(
-            fixture,
-            org,
-            "gl_total",
-            0,
-            r#"{"i":"a","job":"x"}"#,
-            lo,
-            hi,
-        )
-        .await;
-        for (series_index, labels) in [
-            r#"{"i":"a","k":"1"}"#,
-            r#"{"i":"b","k":"1"}"#,
-            r#"{"i":"c","k":"2"}"#,
-        ]
-        .iter()
-        .enumerate()
-        {
-            p2_series(fixture, org, "pm_total", series_index, labels, lo, hi).await;
-        }
-        for (series_index, labels) in [
-            r#"{"i":"x","k":"1"}"#,
-            r#"{"i":"y","k":"2"}"#,
-            r#"{"i":"z","k":"2"}"#,
-        ]
-        .iter()
-        .enumerate()
-        {
-            p2_series(fixture, org, "qm_total", series_index, labels, lo, hi).await;
-        }
-        for (series_index, labels) in [
-            r#"{"i":"u","k":"1"}"#,
-            r#"{"i":"v","k":"1"}"#,
-            r#"{"i":"y","k":"2"}"#,
-            r#"{"i":"z","k":"2"}"#,
-        ]
-        .iter()
-        .enumerate()
-        {
-            p2_series(fixture, org, "qn_total", series_index, labels, lo, hi).await;
-        }
-        p2_series(
-            fixture,
-            org,
-            "gl_total",
-            1,
-            r#"{"i":"z","job":"y"}"#,
-            lo,
-            hi,
-        )
-        .await;
+        ),
+        p2_series("sl_total", 2, r#"{"i":"c","job":"x"}"#, hi - 50 * MIN, hi),
+        p2_series("gl_total", 0, r#"{"i":"a","job":"x"}"#, lo, hi),
+        p2_series("gl_total", 1, r#"{"i":"z","job":"y"}"#, lo, hi),
+        p2_series("pm_total", 0, r#"{"i":"a","k":"1"}"#, lo, hi),
+        p2_series("pm_total", 1, r#"{"i":"b","k":"1"}"#, lo, hi),
+        p2_series("pm_total", 2, r#"{"i":"c","k":"2"}"#, lo, hi),
+        p2_series("qm_total", 0, r#"{"i":"x","k":"1"}"#, lo, hi),
+        p2_series("qm_total", 1, r#"{"i":"y","k":"2"}"#, lo, hi),
+        p2_series("qm_total", 2, r#"{"i":"z","k":"2"}"#, lo, hi),
+        p2_series("qn_total", 0, r#"{"i":"u","k":"1"}"#, lo, hi),
+        p2_series("qn_total", 1, r#"{"i":"v","k":"1"}"#, lo, hi),
+        p2_series("qn_total", 2, r#"{"i":"y","k":"2"}"#, lo, hi),
+        p2_series("qn_total", 3, r#"{"i":"z","k":"2"}"#, lo, hi),
         // The cache-gap cases' cached series.
-        p2_series(
-            fixture,
-            org,
-            "ge_total",
-            0,
-            r#"{"i":"z","job":"y"}"#,
-            lo,
-            hi,
-        )
-        .await;
-        p2_series(
-            fixture,
-            org,
-            "gr_total",
-            0,
-            r#"{"i":"z","job":"y"}"#,
-            lo,
-            hi,
-        )
-        .await;
-        p2_series(
-            fixture,
-            org,
-            "gx_total",
-            0,
-            r#"{"i":"a","job":"x"}"#,
-            lo,
-            hi,
-        )
-        .await;
-        p2_series(
-            fixture,
-            org,
-            "gx_total",
-            1,
-            r#"{"i":"b","job":"x"}"#,
-            hi - 40 * MIN,
-            hi,
-        )
-        .await;
-        p2_series(
-            fixture,
-            org,
-            "gx_total",
-            2,
-            r#"{"i":"z","job":"y"}"#,
-            lo,
-            hi,
-        )
-        .await;
-    }
+        p2_series("ge_total", 0, r#"{"i":"z","job":"y"}"#, lo, hi),
+        p2_series("gr_total", 0, r#"{"i":"z","job":"y"}"#, lo, hi),
+        p2_series("gx_total", 0, r#"{"i":"a","job":"x"}"#, lo, hi),
+        p2_series("gx_total", 1, r#"{"i":"b","job":"x"}"#, hi - 40 * MIN, hi),
+        p2_series("gx_total", 2, r#"{"i":"z","job":"y"}"#, lo, hi),
+    ];
+    p2_land(fixture, &series).await;
 }
 
-/// Written after the cache's pass: a series its list does not hold.
+/// Written after the cache's pass: series its lists do not hold.
 async fn p2_late(fixture: &Fixture) {
-    for org in CC_TENANTS {
-        p2_series(
-            fixture,
-            org,
-            "gl_total",
-            2,
-            r#"{"i":"b","job":"x"}"#,
-            fixture.hi - 30 * MIN,
-            fixture.hi,
-        )
-        .await;
-        // Written after the cache's pass, as `gl_total`'s `b`.
-        p2_series(
-            fixture,
-            org,
-            "ge_total",
-            1,
-            r#"{"i":"a","job":"x"}"#,
-            fixture.hi - 30 * MIN,
-            fixture.hi,
-        )
-        .await;
-        p2_series(
-            fixture,
-            org,
-            "gr_total",
-            1,
-            r#"{"i":"a","job":"x"}"#,
-            fixture.hi - 30 * MIN,
-            fixture.hi,
-        )
-        .await;
-        p2_series(
-            fixture,
-            org,
-            "gr_total",
-            2,
-            r#"{"i":"b","job":"x"}"#,
-            fixture.hi - 30 * MIN,
-            fixture.hi,
-        )
-        .await;
-        p2_series(
-            fixture,
-            org,
-            "gx_total",
-            3,
-            r#"{"i":"c","job":"x"}"#,
-            fixture.hi - 60 * MIN,
-            fixture.hi,
-        )
-        .await;
-    }
+    let hi = fixture.hi;
+    let series = [
+        p2_series("gl_total", 2, r#"{"i":"b","job":"x"}"#, hi - 30 * MIN, hi),
+        p2_series("ge_total", 1, r#"{"i":"a","job":"x"}"#, hi - 30 * MIN, hi),
+        p2_series("gr_total", 1, r#"{"i":"a","job":"x"}"#, hi - 30 * MIN, hi),
+        p2_series("gr_total", 2, r#"{"i":"b","job":"x"}"#, hi - 30 * MIN, hi),
+        p2_series("gx_total", 3, r#"{"i":"c","job":"x"}"#, hi - 60 * MIN, hi),
+    ];
+    p2_land(fixture, &series).await;
 }
 
 /// One P2 case: its id, query, grid, cache and the read it asserts.
@@ -9722,42 +9564,29 @@ async fn regenerate_p2_lines() {
 /// 20-minute gap, `c` a stale marker then 10 minutes empty, `d` 30 minutes
 /// of NaN.
 async fn p4b_land(fixture: &Fixture) {
-    let scrapes = 6 * HOUR / CC_SCRAPE;
     for (tenant_index, org) in CC_TENANTS.iter().enumerate() {
         let tenant_factor = if tenant_index == 0 { 13 } else { 17 };
-        for (series_index, instance) in ["a", "b", "c", "d"].iter().enumerate() {
-            let labels = format!(r#"{{"i":"{instance}","job":"x"}}"#);
-            exec(
-                &fixture.shard1,
-                &cc_register(
-                    org,
-                    "gs",
-                    series_index,
-                    &labels,
-                    0,
-                    fixture.lo + CC_SCRAPE,
-                    fixture.hi,
-                ),
-            )
-            .await;
-            exec(
-                &fixture.shard1,
-                &format!(
-                    "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
-                     {CC_DIST}SELECT '{org}', toInt64(toUnixTimestamp64Milli(now64(3))), 0, 'gs', {fp}, \
-                            toInt64({lo}) + toInt64(n) * {CC_SCRAPE}, \
-                            multiIf(s = 2 AND n = 1160, reinterpretAsFloat64(toUInt64({stale})), \
-                                    s = 3 AND n >= 1240 AND n < 1360, nan, toFloat64(({tenant_factor} * n + s) % 50)) \
-                     FROM (SELECT number AS n, {series_index} AS s FROM numbers(1, {scrapes})) \
-                     WHERE NOT (s = 1 AND ((n >= 840 AND n < 852) OR (n >= 1024 AND n < 1104))) \
-                       AND NOT (s = 2 AND n > 1160 AND n < 1200)",
-                    fp = cc_fp("gs", series_index),
-                    lo = fixture.lo,
-                    stale = pulsus_model::STALE_NAN_BITS,
-                ),
-            )
-            .await;
-        }
+        let series: Vec<CcSeries> = ["a", "b", "c", "d"]
+            .iter()
+            .enumerate()
+            .map(|(index, name)| CcSeries {
+                metric: "gs",
+                index,
+                labels: format!(r#"{{"i":"{name}","job":"x"}}"#),
+                value_type: 0,
+                first: fixture.lo + CC_SCRAPE,
+                last: fixture.hi,
+            })
+            .collect();
+        cc_register(fixture, org, &series).await;
+        let value = format!(
+            "multiIf(s = 2 AND n = 1160, reinterpretAsFloat64(toUInt64({})), \
+                     s = 3 AND n >= 1240 AND n < 1360, nan, toFloat64(({tenant_factor} * n + s) % 50))",
+            pulsus_model::STALE_NAN_BITS
+        );
+        let keep = "NOT (s = 1 AND ((n >= 840 AND n < 852) OR (n >= 1024 AND n < 1104))) \
+                    AND NOT (s = 2 AND n > 1160 AND n < 1200)";
+        cc_land_samples(fixture, org, &series, &value, keep).await;
     }
 }
 
@@ -13720,11 +13549,15 @@ async fn p9_land_counter(
 async fn p9_land_h(fixture: &Fixture, org: &str, at: &[i64]) {
     let labels = r#"{"job":"x"}"#;
     let (first, last) = (at[0], at[at.len() - 1]);
-    exec(
-        &fixture.shard1,
-        &cc_register(org, "h", 0, labels, 1, first, last),
-    )
-    .await;
+    let series = CcSeries {
+        metric: "h",
+        index: 0,
+        labels: labels.to_string(),
+        value_type: 1,
+        first,
+        last,
+    };
+    cc_register(fixture, org, &[series]).await;
     let times = at
         .iter()
         .map(|t| t.to_string())
