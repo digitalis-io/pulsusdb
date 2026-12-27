@@ -7,29 +7,29 @@
   explained sends the same: true
   listed S1 5767 2d6cdfb956dd450f "WITH 1764984960000 AS grid_s"
 === mixed join kept | None | clustered false | sum(rate(m[12m]) / on(job) irate(n[12m]))
-  sent S0 11068 8d28e544b98770ed "WITH 1764984960000 AS grid_s"
+  sent S0 11047 17ee281b5274cce9 "WITH 1764984960000 AS grid_s"
   explained sends the same: true
-  listed S0 11068 8d28e544b98770ed "WITH 1764984960000 AS grid_s"
+  listed S0 11047 17ee281b5274cce9 "WITH 1764984960000 AS grid_s"
 === mixed join kept | Some("t2") | clustered true | sum(rate(m[12m]) / on(job) irate(n[12m]))
-  sent S1 11087 cce7c934bde65b5d "WITH 1764984960000 AS grid_s"
+  sent S1 11066 a8c816cd359b3830 "WITH 1764984960000 AS grid_s"
   explained sends the same: true
-  listed S1 11087 cce7c934bde65b5d "WITH 1764984960000 AS grid_s"
+  listed S1 11066 a8c816cd359b3830 "WITH 1764984960000 AS grid_s"
 === no name kept | None | clustered false | sum(rate({job="x"}[5m]))
-  sent S2 6122 13a49c52ca352fef "WITH 1764984960000 AS grid_s"
+  sent S2 6101 87836beb8ff0ff2d "WITH 1764984960000 AS grid_s"
   explained sends the same: true
-  listed S2 6122 13a49c52ca352fef "WITH 1764984960000 AS grid_s"
+  listed S2 6101 87836beb8ff0ff2d "WITH 1764984960000 AS grid_s"
 === no name kept | Some("t2") | clustered true | sum(rate({job="x"}[5m]))
-  sent S3 6132 4fa6a553a86534d0 "WITH 1764984960000 AS grid_s"
+  sent S3 6111 3db3c9aa5b7ba4d0 "WITH 1764984960000 AS grid_s"
   explained sends the same: true
-  listed S3 6132 4fa6a553a86534d0 "WITH 1764984960000 AS grid_s"
+  listed S3 6111 3db3c9aa5b7ba4d0 "WITH 1764984960000 AS grid_s"
 === names by regex kept | None | clustered false | sum(rate({__name__=~"m|n"}[5m]))
-  sent S2 6800 5b63412edf1bb74c "WITH 1764984960000 AS grid_s"
+  sent S2 6779 b5ac0eb0cbc6cdfd "WITH 1764984960000 AS grid_s"
   explained sends the same: true
-  listed S2 6800 5b63412edf1bb74c "WITH 1764984960000 AS grid_s"
+  listed S2 6779 b5ac0eb0cbc6cdfd "WITH 1764984960000 AS grid_s"
 === names by regex kept | Some("t2") | clustered true | sum(rate({__name__=~"m|n"}[5m]))
-  sent S3 6818 597bf138f0d1e436 "WITH 1764984960000 AS grid_s"
+  sent S3 6797 7d729475992fecc3 "WITH 1764984960000 AS grid_s"
   explained sends the same: true
-  listed S3 6818 597bf138f0d1e436 "WITH 1764984960000 AS grid_s"
+  listed S3 6797 7d729475992fecc3 "WITH 1764984960000 AS grid_s"
 === range F6 | None | clustered false | sum(rate(m[12m]))
   sent S0 2877 1ee70a5f163237da "WITH ifNull((SELECT count() "
   sent S0 5752 5206225cde7d86dc "WITH 1764984960000 AS grid_s"
@@ -55,17 +55,17 @@
   listed S1 5873 bc6743b6ff59eec1 "WITH 1764984960000 AS grid_s"
   listed S1 3000 3f79284a75cffcff "WITH ifNull((SELECT count() "
 === mixed join F6 | None | clustered false | sum(rate(m[12m]) / on(job) irate(n[12m]))
-  sent S0 10968 5cafbc2d58a5ee6f "WITH 1764984960000 AS grid_s"
+  sent S0 10947 6c69a7f8722abfce "WITH 1764984960000 AS grid_s"
   sent S0 2833 995897c5a600f11f "WITH ifNull((SELECT count() "
   sent S4 1124 9723a0ee5c3d3446 "(SELECT toUInt8(3) AS arm, f"
   explained sends the same: true
-  listed S0 10968 5cafbc2d58a5ee6f "WITH 1764984960000 AS grid_s"
+  listed S0 10947 6c69a7f8722abfce "WITH 1764984960000 AS grid_s"
 === mixed join F6 | Some("t2") | clustered true | sum(rate(m[12m]) / on(job) irate(n[12m]))
-  sent S1 10987 20c316d186f37dcb "WITH 1764984960000 AS grid_s"
+  sent S1 10966 2e6516bffd9b9c31 "WITH 1764984960000 AS grid_s"
   sent S1 2850 ee6369bb92b09535 "WITH ifNull((SELECT count() "
   sent S5 1128 d58d65c700be8881 "(SELECT toUInt8(3) AS arm, f"
   explained sends the same: true
-  listed S1 10987 20c316d186f37dcb "WITH 1764984960000 AS grid_s"
+  listed S1 10966 2e6516bffd9b9c31 "WITH 1764984960000 AS grid_s"
 === level join F6 | None | clustered false | sum(rate(m[12m]) / on(job) rate(n[12m]))
   sent S0 11551 75f92dc861cea2e9 "WITH 1764984960000 AS grid_s"
   sent S0 2928 6c521153e18dda89 "WITH ifNull((SELECT count() "
@@ -92,24 +92,24 @@
   listed S1 11577 c297c283580d4c45 "WITH 1764984960000 AS grid_s"
 === no name F6 | None | clustered false | sum(rate({job="x"}[5m]))
   sent S2 3095 2556b28189f9957a "(SELECT toUInt8(3) AS arm, f"
-  sent S2 6122 13a49c52ca352fef "WITH 1764984960000 AS grid_s"
+  sent S2 6101 87836beb8ff0ff2d "WITH 1764984960000 AS grid_s"
   explained sends the same: true
-  listed S2 6122 13a49c52ca352fef "WITH 1764984960000 AS grid_s"
+  listed S2 6101 87836beb8ff0ff2d "WITH 1764984960000 AS grid_s"
 === no name F6 | Some("t2") | clustered true | sum(rate({job="x"}[5m]))
   sent S3 3113 5e2e7334e85a53a1 "(SELECT toUInt8(3) AS arm, f"
-  sent S3 6132 4fa6a553a86534d0 "WITH 1764984960000 AS grid_s"
+  sent S3 6111 3db3c9aa5b7ba4d0 "WITH 1764984960000 AS grid_s"
   explained sends the same: true
-  listed S3 6132 4fa6a553a86534d0 "WITH 1764984960000 AS grid_s"
+  listed S3 6111 3db3c9aa5b7ba4d0 "WITH 1764984960000 AS grid_s"
 === names by regex F6 | None | clustered false | sum(rate({__name__=~"m|n"}[5m]))
-  sent S2 6800 5b63412edf1bb74c "WITH 1764984960000 AS grid_s"
+  sent S2 6779 b5ac0eb0cbc6cdfd "WITH 1764984960000 AS grid_s"
   sent S4 1190 a5e218a0a5fef94f "(SELECT toUInt8(3) AS arm, f"
   explained sends the same: true
-  listed S2 6800 5b63412edf1bb74c "WITH 1764984960000 AS grid_s"
+  listed S2 6779 b5ac0eb0cbc6cdfd "WITH 1764984960000 AS grid_s"
 === names by regex F6 | Some("t2") | clustered true | sum(rate({__name__=~"m|n"}[5m]))
-  sent S3 6818 597bf138f0d1e436 "WITH 1764984960000 AS grid_s"
+  sent S3 6797 7d729475992fecc3 "WITH 1764984960000 AS grid_s"
   sent S5 1194 04b8a07ece72ce73 "(SELECT toUInt8(3) AS arm, f"
   explained sends the same: true
-  listed S3 6818 597bf138f0d1e436 "WITH 1764984960000 AS grid_s"
+  listed S3 6797 7d729475992fecc3 "WITH 1764984960000 AS grid_s"
 === looked up, range F6 | None | clustered false | sum(rate(m[12m]))
   sent S0 2877 1ee70a5f163237da "WITH ifNull((SELECT count() "
   sent S0 5732 207d813e071e5873 "WITH 1764984960000 AS grid_s"
@@ -124,43 +124,43 @@
   listed S3 783 7739192bca6a4b36 "SELECT fingerprint, any(name"
 === kept, the query raw | None | clustered false | sum(rate(m[12m])) or max_over_time(h[12m])
   sent S0 2939 db1f5551ccd72fd8 "WITH ifNull((SELECT count() "
-  sent S0 4877 84dc3ec01ecc2ebd "WITH 1764984960000 AS grid_s"
+  sent S0 4856 c06a0405d9644836 "WITH 1764984960000 AS grid_s"
   sent S0 5847 6b0d055f0610dbb7 "WITH 1764984960000 AS grid_s"
   explained sends the same: true
   listed S0 5847 6b0d055f0610dbb7 "WITH 1764984960000 AS grid_s"
   listed S0 2939 db1f5551ccd72fd8 "WITH ifNull((SELECT count() "
 === kept, the query raw | Some("t2") | clustered true | sum(rate(m[12m])) or max_over_time(h[12m])
   sent S1 2956 1c071558e9a7d091 "WITH ifNull((SELECT count() "
-  sent S1 4881 5bd31ff50ad8eb50 "WITH 1764984960000 AS grid_s"
+  sent S1 4860 9e87aad1d4820cc2 "WITH 1764984960000 AS grid_s"
   sent S1 5862 d4de14c6ff1d03f1 "WITH 1764984960000 AS grid_s"
   explained sends the same: true
   listed S1 5862 d4de14c6ff1d03f1 "WITH 1764984960000 AS grid_s"
   listed S1 2956 1c071558e9a7d091 "WITH ifNull((SELECT count() "
 === mixed join kept, the query raw | None | clustered false | sum(rate(m[12m]) / on(job) irate(n[12m])) or max_over_time(h[12m])
-  sent S0 11063 13a9040b791220af "WITH 1764984960000 AS grid_s"
+  sent S0 11042 37cf65bb77d2644e "WITH 1764984960000 AS grid_s"
   sent S0 2928 a92089d674a64abc "WITH ifNull((SELECT count() "
-  sent S2 11850 18cee2be6f4b60f4 "WITH 1764984960000 AS grid_s"
+  sent S2 11808 68b39981de9232eb "WITH 1764984960000 AS grid_s"
   explained sends the same: true
-  listed S0 11063 13a9040b791220af "WITH 1764984960000 AS grid_s"
+  listed S0 11042 37cf65bb77d2644e "WITH 1764984960000 AS grid_s"
   listed S0 2928 a92089d674a64abc "WITH ifNull((SELECT count() "
 === mixed join kept, the query raw | Some("t2") | clustered true | sum(rate(m[12m]) / on(job) irate(n[12m])) or max_over_time(h[12m])
-  sent S1 11082 894b9052ee5daeb5 "WITH 1764984960000 AS grid_s"
+  sent S1 11061 a71eb23734da31c5 "WITH 1764984960000 AS grid_s"
   sent S1 2945 16880dc65adcbb19 "WITH ifNull((SELECT count() "
-  sent S3 11872 3528ae77840286f2 "WITH 1764984960000 AS grid_s"
+  sent S3 11830 c7af7761b1337b9a "WITH 1764984960000 AS grid_s"
   explained sends the same: true
-  listed S1 11082 894b9052ee5daeb5 "WITH 1764984960000 AS grid_s"
+  listed S1 11061 a71eb23734da31c5 "WITH 1764984960000 AS grid_s"
   listed S1 2945 16880dc65adcbb19 "WITH ifNull((SELECT count() "
 === looked up and kept, the query raw | None | clustered false | sum(rate(m[12m])) or max_over_time(h[12m])
   sent S0 2833 f533007e80e548d5 "WITH ifNull((SELECT count() "
   sent S0 5827 9d2a8f72f85f5c1c "WITH 1764984960000 AS grid_s"
-  sent S2 6639 c7a2dad734ada2fc "WITH 1764984960000 AS grid_s"
+  sent S2 6618 6cf6e66106b5dcc1 "WITH 1764984960000 AS grid_s"
   sent S2 777 3c077e0859bdc6b7 "SELECT fingerprint, any(name"
   explained sends the same: true
   listed S2 777 3c077e0859bdc6b7 "SELECT fingerprint, any(name"
 === looked up and kept, the query raw | Some("t2") | clustered true | sum(rate(m[12m])) or max_over_time(h[12m])
   sent S1 2850 b56c554e7420a31d "WITH ifNull((SELECT count() "
   sent S1 5842 0e240ddd95f5a958 "WITH 1764984960000 AS grid_s"
-  sent S3 6657 3aceec4a0f8966b9 "WITH 1764984960000 AS grid_s"
+  sent S3 6636 1d140a63b16d67d0 "WITH 1764984960000 AS grid_s"
   sent S3 783 7739192bca6a4b36 "SELECT fingerprint, any(name"
   explained sends the same: true
   listed S3 783 7739192bca6a4b36 "SELECT fingerprint, any(name"
@@ -180,14 +180,14 @@
   listed S1 3000 c1a717ce504a3e03 "WITH ifNull((SELECT count() "
 === kept off the level's buckets, the query raw | None | clustered false | sum(rate(m[12m])) or max_over_time(h[12m])
   sent S0 2939 e6b3eb6628ae5700 "WITH ifNull((SELECT count() "
-  sent S0 4877 1ae91bff49866d38 "WITH 1764985040000 AS grid_s"
+  sent S0 4856 5731739c33c06054 "WITH 1764985040000 AS grid_s"
   sent S0 5847 c32755b5008becd9 "WITH 1764985680000 AS grid_s"
   explained sends the same: true
   listed S0 5847 c32755b5008becd9 "WITH 1764985680000 AS grid_s"
   listed S0 2939 e6b3eb6628ae5700 "WITH ifNull((SELECT count() "
 === kept off the level's buckets, the query raw | Some("t2") | clustered true | sum(rate(m[12m])) or max_over_time(h[12m])
   sent S1 2956 81292fe92780a213 "WITH ifNull((SELECT count() "
-  sent S1 4881 2d3ee1d00c7ab87f "WITH 1764985040000 AS grid_s"
+  sent S1 4860 d351acd85df483d9 "WITH 1764985040000 AS grid_s"
   sent S1 5862 81bfe87e6ea7df62 "WITH 1764985680000 AS grid_s"
   explained sends the same: true
   listed S1 5862 81bfe87e6ea7df62 "WITH 1764985680000 AS grid_s"
@@ -389,41 +389,41 @@
   explained sends the same: true
   listed S3 783 7739192bca6a4b36 "SELECT fingerprint, any(name"
 === raw range | None | clustered false | sum(rate(m[5m]))
-  sent S0 4877 bfdba0ce301a3b85 "WITH 1764984960000 AS grid_s"
+  sent S0 4856 7381d63eccca0098 "WITH 1764984960000 AS grid_s"
   explained sends the same: true
-  listed S0 4877 bfdba0ce301a3b85 "WITH 1764984960000 AS grid_s"
+  listed S0 4856 7381d63eccca0098 "WITH 1764984960000 AS grid_s"
 === raw range | Some("t2") | clustered true | sum(rate(m[5m]))
-  sent S1 4881 121bc8a1bc3ae03f "WITH 1764984960000 AS grid_s"
+  sent S1 4860 c735cb194c679e4c "WITH 1764984960000 AS grid_s"
   explained sends the same: true
-  listed S1 4881 121bc8a1bc3ae03f "WITH 1764984960000 AS grid_s"
+  listed S1 4860 c735cb194c679e4c "WITH 1764984960000 AS grid_s"
 === raw range past the cap | None | clustered false | sum(rate(m[5m]))
-  sent S2 6639 8396892676c42059 "WITH 1764984960000 AS grid_s"
+  sent S2 6618 d66850e43bc59a0a "WITH 1764984960000 AS grid_s"
   explained sends the same: true
-  listed S2 6639 8396892676c42059 "WITH 1764984960000 AS grid_s"
+  listed S2 6618 d66850e43bc59a0a "WITH 1764984960000 AS grid_s"
 === raw range past the cap | Some("t2") | clustered true | sum(rate(m[5m]))
-  sent S3 6657 7a5dc69c04fc9e0c "WITH 1764984960000 AS grid_s"
+  sent S3 6636 61a37aa232ad218d "WITH 1764984960000 AS grid_s"
   explained sends the same: true
-  listed S3 6657 7a5dc69c04fc9e0c "WITH 1764984960000 AS grid_s"
+  listed S3 6636 61a37aa232ad218d "WITH 1764984960000 AS grid_s"
 === raw range, no series | None | clustered false | sum(rate(m{i="none"}[5m]))
   explained sends the same: true
 === raw range, no series | Some("t2") | clustered true | sum(rate(m{i="none"}[5m]))
   explained sends the same: true
 === raw range looked up | None | clustered false | sum(rate(m[5m]))
-  sent S2 6639 8396892676c42059 "WITH 1764984960000 AS grid_s"
+  sent S2 6618 d66850e43bc59a0a "WITH 1764984960000 AS grid_s"
   explained sends the same: true
-  listed S2 6639 8396892676c42059 "WITH 1764984960000 AS grid_s"
+  listed S2 6618 d66850e43bc59a0a "WITH 1764984960000 AS grid_s"
 === raw range looked up | Some("t2") | clustered true | sum(rate(m[5m]))
-  sent S3 6657 7a5dc69c04fc9e0c "WITH 1764984960000 AS grid_s"
+  sent S3 6636 61a37aa232ad218d "WITH 1764984960000 AS grid_s"
   explained sends the same: true
-  listed S3 6657 7a5dc69c04fc9e0c "WITH 1764984960000 AS grid_s"
+  listed S3 6636 61a37aa232ad218d "WITH 1764984960000 AS grid_s"
 === raw join | None | clustered false | sum(rate(m[5m]) / on(job) rate(n[5m]))
-  sent S0 10966 4ad2976f8eabc8c1 "WITH 1764984960000 AS grid_s"
+  sent S0 10924 4b7ccdfc39a21b90 "WITH 1764984960000 AS grid_s"
   explained sends the same: true
-  listed S0 10966 4ad2976f8eabc8c1 "WITH 1764984960000 AS grid_s"
+  listed S0 10924 4b7ccdfc39a21b90 "WITH 1764984960000 AS grid_s"
 === raw join | Some("t2") | clustered true | sum(rate(m[5m]) / on(job) rate(n[5m]))
-  sent S1 10976 c0a749b2d1a7620f "WITH 1764984960000 AS grid_s"
+  sent S1 10934 ee92149f554b8225 "WITH 1764984960000 AS grid_s"
   explained sends the same: true
-  listed S1 10976 c0a749b2d1a7620f "WITH 1764984960000 AS grid_s"
+  listed S1 10934 ee92149f554b8225 "WITH 1764984960000 AS grid_s"
 === raw join, no series | None | clustered false | sum(rate(m{i="none"}[5m]) / on(job) rate(n{i="none"}[5m]))
   explained sends the same: true
 === raw join, no series | Some("t2") | clustered true | sum(rate(m{i="none"}[5m]) / on(job) rate(n{i="none"}[5m]))
@@ -465,16 +465,16 @@
   explained sends the same: true
   listed S1 2814 e9d2a24d31f7bac3 "WITH ifNull((SELECT count() "
 === a join before an instant | None | clustered false | sum(rate(m[5m]) / on(job) rate(n[5m])) or max by (i) (n)
-  sent S0 10966 4ad2976f8eabc8c1 "WITH 1764984960000 AS grid_s"
+  sent S0 10924 4b7ccdfc39a21b90 "WITH 1764984960000 AS grid_s"
   sent S4 2543 3f0bf2a08270f1a6 "WITH 1764984960000 AS grid_s"
   explained sends the same: true
-  listed S0 10966 4ad2976f8eabc8c1 "WITH 1764984960000 AS grid_s"
+  listed S0 10924 4b7ccdfc39a21b90 "WITH 1764984960000 AS grid_s"
   listed S4 2543 3f0bf2a08270f1a6 "WITH 1764984960000 AS grid_s"
 === a join before an instant | Some("t2") | clustered true | sum(rate(m[5m]) / on(job) rate(n[5m])) or max by (i) (n)
-  sent S1 10976 c0a749b2d1a7620f "WITH 1764984960000 AS grid_s"
+  sent S1 10934 ee92149f554b8225 "WITH 1764984960000 AS grid_s"
   sent S5 2547 d470e7c6ad5d140c "WITH 1764984960000 AS grid_s"
   explained sends the same: true
-  listed S1 10976 c0a749b2d1a7620f "WITH 1764984960000 AS grid_s"
+  listed S1 10934 ee92149f554b8225 "WITH 1764984960000 AS grid_s"
   listed S5 2547 d470e7c6ad5d140c "WITH 1764984960000 AS grid_s"
 === a join before an instant, both too large | None | clustered false | sum(rate(m[5m]) / on(job) rate(n[5m])) or max by (i) (n)
   sent S4 1146 938251126df1225a "(SELECT toUInt8(3) AS arm, f"
@@ -493,61 +493,61 @@
   listed S5 1150 3a937fc2d1f5ff91 "(SELECT toUInt8(3) AS arm, f"
   listed S5 1150 74c48e040736146c "(SELECT toUInt8(3) AS arm, f"
 === a join before an instant, both failing | None | clustered false | sum(rate(m[5m]) / on(job) rate(n[5m])) or max by (i) (n)
-  sent S0 10966 4ad2976f8eabc8c1 "WITH 1764984960000 AS grid_s"
+  sent S0 10924 4b7ccdfc39a21b90 "WITH 1764984960000 AS grid_s"
   sent S4 2543 3f0bf2a08270f1a6 "WITH 1764984960000 AS grid_s"
   explained sends the same: true
-  listed S0 10966 4ad2976f8eabc8c1 "WITH 1764984960000 AS grid_s"
+  listed S0 10924 4b7ccdfc39a21b90 "WITH 1764984960000 AS grid_s"
   listed S4 2543 3f0bf2a08270f1a6 "WITH 1764984960000 AS grid_s"
 === a join before an instant, both failing | Some("t2") | clustered true | sum(rate(m[5m]) / on(job) rate(n[5m])) or max by (i) (n)
-  sent S1 10976 c0a749b2d1a7620f "WITH 1764984960000 AS grid_s"
+  sent S1 10934 ee92149f554b8225 "WITH 1764984960000 AS grid_s"
   sent S5 2547 d470e7c6ad5d140c "WITH 1764984960000 AS grid_s"
   explained sends the same: true
-  listed S1 10976 c0a749b2d1a7620f "WITH 1764984960000 AS grid_s"
+  listed S1 10934 ee92149f554b8225 "WITH 1764984960000 AS grid_s"
   listed S5 2547 d470e7c6ad5d140c "WITH 1764984960000 AS grid_s"
 === two joins and a range | None | clustered false | sum(rate(m[5m]) / on(job) rate(n[5m])) or sum(rate(m[5m])) or sum(irate(n[5m]) * on(job) rate(m[5m]))
-  sent S0 10535 dd7c29988a7a7dda "WITH 1764984960000 AS grid_s"
-  sent S0 10966 4ad2976f8eabc8c1 "WITH 1764984960000 AS grid_s"
-  sent S0 4877 bfdba0ce301a3b85 "WITH 1764984960000 AS grid_s"
+  sent S0 10493 7a9c54818326ed30 "WITH 1764984960000 AS grid_s"
+  sent S0 10924 4b7ccdfc39a21b90 "WITH 1764984960000 AS grid_s"
+  sent S0 4856 7381d63eccca0098 "WITH 1764984960000 AS grid_s"
   explained sends the same: true
-  listed S0 10966 4ad2976f8eabc8c1 "WITH 1764984960000 AS grid_s"
-  listed S0 10535 dd7c29988a7a7dda "WITH 1764984960000 AS grid_s"
-  listed S0 4877 bfdba0ce301a3b85 "WITH 1764984960000 AS grid_s"
+  listed S0 10924 4b7ccdfc39a21b90 "WITH 1764984960000 AS grid_s"
+  listed S0 10493 7a9c54818326ed30 "WITH 1764984960000 AS grid_s"
+  listed S0 4856 7381d63eccca0098 "WITH 1764984960000 AS grid_s"
 === two joins and a range | Some("t2") | clustered true | sum(rate(m[5m]) / on(job) rate(n[5m])) or sum(rate(m[5m])) or sum(irate(n[5m]) * on(job) rate(m[5m]))
-  sent S1 10545 9b89469c042b7b07 "WITH 1764984960000 AS grid_s"
-  sent S1 10976 c0a749b2d1a7620f "WITH 1764984960000 AS grid_s"
-  sent S1 4881 121bc8a1bc3ae03f "WITH 1764984960000 AS grid_s"
+  sent S1 10503 44d651b5a52ec3fa "WITH 1764984960000 AS grid_s"
+  sent S1 10934 ee92149f554b8225 "WITH 1764984960000 AS grid_s"
+  sent S1 4860 c735cb194c679e4c "WITH 1764984960000 AS grid_s"
   explained sends the same: true
-  listed S1 10976 c0a749b2d1a7620f "WITH 1764984960000 AS grid_s"
-  listed S1 10545 9b89469c042b7b07 "WITH 1764984960000 AS grid_s"
-  listed S1 4881 121bc8a1bc3ae03f "WITH 1764984960000 AS grid_s"
+  listed S1 10934 ee92149f554b8225 "WITH 1764984960000 AS grid_s"
+  listed S1 10503 44d651b5a52ec3fa "WITH 1764984960000 AS grid_s"
+  listed S1 4860 c735cb194c679e4c "WITH 1764984960000 AS grid_s"
 === each outcome in one round | None | clustered false | max by (job) (m) or sum(rate(m[12m])) or sum(irate(n[12m])) or sum(irate(m[5m]) / on(job) irate(n[5m]))
-  sent S0 10442 4a1590c7edc5b119 "WITH 1764984960000 AS grid_s"
-  sent S0 4428 3401da29a3cfe535 "WITH 1764984960000 AS grid_s"
+  sent S0 10400 4a78050426328741 "WITH 1764984960000 AS grid_s"
+  sent S0 4407 9330a486f685f86d "WITH 1764984960000 AS grid_s"
   sent S0 5780 0828aed224b31a43 "WITH 1764984960000 AS grid_s"
-  sent S0 8991 7c6475d715d6d218 "WITH 1764984960000 AS grid_s"
+  sent S0 8949 3769a26130090133 "WITH 1764984960000 AS grid_s"
   sent S4 1124 03cf5bb575b8ce41 "(SELECT toUInt8(3) AS arm, f"
   sent S4 1124 41c34f938da2729c "(SELECT toUInt8(3) AS arm, f"
   sent S4 1124 9723a0ee5c3d3446 "(SELECT toUInt8(3) AS arm, f"
   sent S4 3444 79f2e5533d341ff5 "WITH 1764984960000 AS grid_s"
   explained sends the same: true
   listed S0 5780 0828aed224b31a43 "WITH 1764984960000 AS grid_s"
-  listed S0 10442 4a1590c7edc5b119 "WITH 1764984960000 AS grid_s"
+  listed S0 10400 4a78050426328741 "WITH 1764984960000 AS grid_s"
   listed S4 3444 79f2e5533d341ff5 "WITH 1764984960000 AS grid_s"
-  listed S0 4428 3401da29a3cfe535 "WITH 1764984960000 AS grid_s"
+  listed S0 4407 9330a486f685f86d "WITH 1764984960000 AS grid_s"
 === each outcome in one round | Some("t2") | clustered true | max by (job) (m) or sum(rate(m[12m])) or sum(irate(n[12m])) or sum(irate(m[5m]) / on(job) irate(n[5m]))
-  sent S1 10454 b45e9d493627342a "WITH 1764984960000 AS grid_s"
-  sent S1 4432 2a66cd89f940ea5a "WITH 1764984960000 AS grid_s"
+  sent S1 10412 f9c4b94fd02d612a "WITH 1764984960000 AS grid_s"
+  sent S1 4411 3ea9a546d1d2f677 "WITH 1764984960000 AS grid_s"
   sent S1 5795 ac58b05a439a7b14 "WITH 1764984960000 AS grid_s"
-  sent S1 8999 149ff8c2edc3f5c4 "WITH 1764984960000 AS grid_s"
+  sent S1 8957 da421e17c20a57ea "WITH 1764984960000 AS grid_s"
   sent S5 1128 d58d65c700be8881 "(SELECT toUInt8(3) AS arm, f"
   sent S5 1128 d9451337cae500ad "(SELECT toUInt8(3) AS arm, f"
   sent S5 1128 f554f6307157df28 "(SELECT toUInt8(3) AS arm, f"
   sent S5 3457 07833c5834f9c523 "WITH 1764984960000 AS grid_s"
   explained sends the same: true
   listed S1 5795 ac58b05a439a7b14 "WITH 1764984960000 AS grid_s"
-  listed S1 10454 b45e9d493627342a "WITH 1764984960000 AS grid_s"
+  listed S1 10412 f9c4b94fd02d612a "WITH 1764984960000 AS grid_s"
   listed S5 3457 07833c5834f9c523 "WITH 1764984960000 AS grid_s"
-  listed S1 4432 2a66cd89f940ea5a "WITH 1764984960000 AS grid_s"
+  listed S1 4411 3ea9a546d1d2f677 "WITH 1764984960000 AS grid_s"
 === two level instants, each its own stage | None | clustered false | max by (job) (m) or min by (i) (n)
   sent S4 3480 b0139ab4aa9d5199 "WITH 1764984960000 AS grid_s"
   sent S4 3659 54c72bb6e16fc023 "WITH 1764984960000 AS grid_s"
@@ -561,11 +561,11 @@
   listed S5 3672 4659dd8a986b2088 "WITH 1764984960000 AS grid_s"
   listed S5 3493 f9c6fddcfef7313d "WITH 1764984960000 AS grid_s"
 === each outcome in the raw round | None | clustered false | sum(rate(m[12m])) or max by (job) (m) or sum(rate(n[12m]) / on(job) irate(m[12m])) or max_over_time(h[12m])
-  sent S0 11255 6760d311a571efe5 "WITH 1764984960000 AS grid_s"
+  sent S0 11234 d57d970df6de5fc9 "WITH 1764984960000 AS grid_s"
   sent S0 3118 933c54c19bf76f2b "WITH ifNull((SELECT count() "
-  sent S0 4855 21c92a2e3aee205c "WITH 1764984960000 AS grid_s"
+  sent S0 4834 83f7d0bb56283fbe "WITH 1764984960000 AS grid_s"
   sent S0 5970 1cd1966811c1bd4d "WITH 1764984960000 AS grid_s"
-  sent S2 11850 ebb4762731f4dd04 "WITH 1764984960000 AS grid_s"
+  sent S2 11808 49e580320a9014ca "WITH 1764984960000 AS grid_s"
   sent S2 3134 2a6300de7066bd71 "(SELECT toUInt8(3) AS arm, f"
   sent S4 1124 9723a0ee5c3d3446 "(SELECT toUInt8(3) AS arm, f"
   sent S4 1124 e3a49a8c2b280624 "(SELECT toUInt8(3) AS arm, f"
@@ -573,15 +573,15 @@
   sent S4 3634 9f9f5362acf62733 "WITH 1764984960000 AS grid_s"
   explained sends the same: true
   listed S0 5970 1cd1966811c1bd4d "WITH 1764984960000 AS grid_s"
-  listed S0 11255 6760d311a571efe5 "WITH 1764984960000 AS grid_s"
+  listed S0 11234 d57d970df6de5fc9 "WITH 1764984960000 AS grid_s"
   listed S4 3634 9f9f5362acf62733 "WITH 1764984960000 AS grid_s"
   listed S0 3118 933c54c19bf76f2b "WITH ifNull((SELECT count() "
 === each outcome in the raw round | Some("t2") | clustered true | sum(rate(m[12m])) or max by (job) (m) or sum(rate(n[12m]) / on(job) irate(m[12m])) or max_over_time(h[12m])
-  sent S1 11274 9af6107133710cd4 "WITH 1764984960000 AS grid_s"
+  sent S1 11253 abe9f07b59e64ee9 "WITH 1764984960000 AS grid_s"
   sent S1 3135 8ecbf43c8064a0ce "WITH ifNull((SELECT count() "
-  sent S1 4859 7f0febdfd0552439 "WITH 1764984960000 AS grid_s"
+  sent S1 4838 8f2ee81ca3f48287 "WITH 1764984960000 AS grid_s"
   sent S1 5985 b7d7a8b4d33119e8 "WITH 1764984960000 AS grid_s"
-  sent S3 11872 bf88f53b63b15408 "WITH 1764984960000 AS grid_s"
+  sent S3 11830 7841f4f40e680419 "WITH 1764984960000 AS grid_s"
   sent S3 3152 550413cd5a4a7077 "(SELECT toUInt8(3) AS arm, f"
   sent S5 1128 3530093a483c70df "(SELECT toUInt8(3) AS arm, f"
   sent S5 1128 d58d65c700be8881 "(SELECT toUInt8(3) AS arm, f"
@@ -589,7 +589,7 @@
   sent S5 3647 6582a47db219b98d "WITH 1764984960000 AS grid_s"
   explained sends the same: true
   listed S1 5985 b7d7a8b4d33119e8 "WITH 1764984960000 AS grid_s"
-  listed S1 11274 9af6107133710cd4 "WITH 1764984960000 AS grid_s"
+  listed S1 11253 abe9f07b59e64ee9 "WITH 1764984960000 AS grid_s"
   listed S5 3647 6582a47db219b98d "WITH 1764984960000 AS grid_s"
   listed S1 3135 8ecbf43c8064a0ce "WITH ifNull((SELECT count() "
 === two listed reads that follow | None | clustered false | max by (job) ({job="x"}) or max by (i) (m) or min by (i) ({i="1"})
@@ -761,29 +761,29 @@
   explained sends the same: true
   listed S3 834 faf17acc207274c9 "SELECT fingerprint, any(name"
 === a range over 600 | None | clustered false | sum(rate(m[5m]))
-  sent S0 11535 35b53c5a5529d0ec "WITH 1764984960000 AS grid_s"
+  sent S0 11514 96f5dff6cd6f429a "WITH 1764984960000 AS grid_s"
   explained sends the same: true
-  listed S0 11535 35b53c5a5529d0ec "WITH 1764984960000 AS grid_s"
+  listed S0 11514 96f5dff6cd6f429a "WITH 1764984960000 AS grid_s"
 === a range over 600 | Some("t2") | clustered true | sum(rate(m[5m]))
-  sent S1 11539 aefce47ca8b85309 "WITH 1764984960000 AS grid_s"
+  sent S1 11518 b252c10b48ce2035 "WITH 1764984960000 AS grid_s"
   explained sends the same: true
-  listed S1 11539 aefce47ca8b85309 "WITH 1764984960000 AS grid_s"
+  listed S1 11518 b252c10b48ce2035 "WITH 1764984960000 AS grid_s"
 === a range nested | None | clustered false | sum(rate(m[5m]))
-  sent S2 6639 8396892676c42059 "WITH 1764984960000 AS grid_s"
+  sent S2 6618 d66850e43bc59a0a "WITH 1764984960000 AS grid_s"
   explained sends the same: true
-  listed S2 6639 8396892676c42059 "WITH 1764984960000 AS grid_s"
+  listed S2 6618 d66850e43bc59a0a "WITH 1764984960000 AS grid_s"
 === a range nested | Some("t2") | clustered true | sum(rate(m[5m]))
-  sent S3 6657 7a5dc69c04fc9e0c "WITH 1764984960000 AS grid_s"
+  sent S3 6636 61a37aa232ad218d "WITH 1764984960000 AS grid_s"
   explained sends the same: true
-  listed S3 6657 7a5dc69c04fc9e0c "WITH 1764984960000 AS grid_s"
+  listed S3 6636 61a37aa232ad218d "WITH 1764984960000 AS grid_s"
 === a join over 600 | None | clustered false | sum(rate(m[5m]) / rate(n[5m]))
-  sent S2 12748 3a7838733e58f62d "WITH 1764984960000 AS grid_s"
+  sent S2 12706 759165753c5c30b9 "WITH 1764984960000 AS grid_s"
   explained sends the same: true
-  listed S2 12748 3a7838733e58f62d "WITH 1764984960000 AS grid_s"
+  listed S2 12706 759165753c5c30b9 "WITH 1764984960000 AS grid_s"
 === a join over 600 | Some("t2") | clustered true | sum(rate(m[5m]) / rate(n[5m]))
-  sent S3 12782 54849d9f8aae8e24 "WITH 1764984960000 AS grid_s"
+  sent S3 12740 d44c1aa7c3347dbb "WITH 1764984960000 AS grid_s"
   explained sends the same: true
-  listed S3 12782 54849d9f8aae8e24 "WITH 1764984960000 AS grid_s"
+  listed S3 12740 d44c1aa7c3347dbb "WITH 1764984960000 AS grid_s"
 === a join too large | None | clustered false | sum(rate(m[5m]) / rate(n[5m]))
   sent S4 12102 c90ff515f6fcf22e "(SELECT toUInt8(3) AS arm, f"
   sent S4 3302 39b7a2e97750e22b "(SELECT toUInt8(3) AS arm, f"

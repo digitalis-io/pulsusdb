@@ -33,9 +33,10 @@ use pulsus_read::{LabelCache, MetricQueryParams, MetricsEngine};
 use pushed_rate_corpus::{
     CPU_METRIC, EDGE_METRIC, EQUAL_TIME_METRIC, HIST_ONLY_METRIC, Harness, ISSUE_QUERY,
     MIXED_METRIC, Routed, SAMPLE_EDGE_METRIC, SeedSeries, WINDOW_EDGE_METRIC, anchor, cache_config,
-    cpu_corpus, edge_corpus, engine_config, equal_time_corpus, execute_all, fixed_anchor, harness,
-    harness_sql, histogram_corpora, pushed_declines, pushed_statements, sample_edge_corpus,
-    scale_corpus_sql, seed_samples, test_config, window_edge_corpus, window_edge_hours,
+    canonical_ordered, cpu_corpus, edge_corpus, engine_config, equal_time_corpus, execute_all,
+    fixed_anchor, harness, harness_sql, histogram_corpora, pushed_declines, pushed_statements,
+    sample_edge_corpus, scale_corpus_sql, seed_samples, test_config, window_edge_corpus,
+    window_edge_hours,
 };
 
 fn should_run() -> bool {
@@ -703,7 +704,8 @@ fn assert_by_id_shape(query: &str, routed: &Routed) {
         for unwanted in [
             "WINDOW w",
             "arrayFold((acc, x) -> (acc.1 + x",
-            "arraySort((x, k) -> k",
+            // The one sort by a key is of the falls, not the samples.
+            "arraySort((x, k) -> k, arrayConcat(",
         ] {
             assert!(
                 !statement.contains(unwanted),
@@ -1253,6 +1255,219 @@ async fn the_window_edges_answer_identically() {
         routed.answer
     );
     harness.finish().await;
+}
+
+/// **T-restarts-1**: a series' falls count in the steps whose window holds
+/// them, each once and in their order: `rate`, `increase` and `irate`, alone,
+/// grouped and joined, answer to the bit as in process. The series fall never,
+/// once an hour, every five minutes, at every other sample (one with
+/// fractions far apart in size, where the order of adding shows, one through
+/// 0), on and 1 ms beside a window's ends, and beside NaN, `+Inf`, stale
+/// markers and equal times. Labels listed and looked up; a second tenant holds
+/// each value negated, so it falls where the first rises.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t_restarts_1_each_fall_counts_in_the_steps_that_hold_it() {
+    skip_unless_live!();
+    let anchor = fixed_anchor();
+    let db = pulsus_testkit::test_db("pulsus_read_it_pushed_rate_restarts");
+    let mut random = pushed_rate_corpus::Rng::new(989);
+    let stale = f64::from_bits(9_218_868_437_227_405_314);
+    let from = anchor - 4 * 3_600_000;
+    let mut series: Vec<Vec<(i64, f64)>> = vec![Vec::new(); 9];
+    for index in 0..=4 * 240i64 {
+        let time = from + index * 15_000;
+        let count = index as f64;
+        series[0].push((time, 1.5 * count));
+        series[1].push((time, ((index + 97) % 240) as f64 * 0.1));
+        series[2].push((time, (index % 20) as f64 * 40.0));
+        series[3].push((time, random.uniform(0.0, 100.0)));
+        let size = if index % 7 == 0 { 1e16 } else { 1.0 };
+        series[4].push((time, random.uniform(0.1, 0.9) * size));
+        series[5].push((time, random.uniform(-50.0, 50.0)));
+        // A fall at each whole minute, or 1 ms to a side of it.
+        let beside = time + index / 4 % 3 - 1;
+        series[6].push((beside, (3 - index % 4) as f64 + 0.3));
+        let value = match index % 23 {
+            5 => f64::NAN,
+            11 => stale,
+            17 if index > 800 => f64::INFINITY,
+            _ => random.uniform(0.0, 9.0),
+        };
+        series[7].push((time, value));
+        series[8].push((time, (index % 5) as f64));
+        if index % 3 == 0 {
+            series[8].push((time, (index % 5) as f64 + 0.5));
+        }
+    }
+    let corpus: Vec<SeedSeries> = series
+        .into_iter()
+        .enumerate()
+        .map(|(number, samples)| SeedSeries {
+            fp: 0x5799_0000_0000_0000_0000_0000_0000_0000 | number as u128,
+            metric: "falls_total".to_string(),
+            labels: vec![
+                ("s".to_string(), number.to_string()),
+                ("grp".to_string(), (number % 2).to_string()),
+            ],
+            samples,
+            hist: Vec::new(),
+        })
+        .collect();
+    let harness = harness(&db, anchor, &corpus).await;
+    let copies = [
+        "metric_samples",
+        "metric_series",
+        "metric_labels",
+        "metric_label_index",
+        "metric_label_values",
+    ]
+    .map(|table| {
+        let value = if table == "metric_samples" {
+            ", -value AS value"
+        } else {
+            ""
+        };
+        format!("INSERT INTO {table} SELECT * REPLACE ('t2' AS org_id{value}) FROM {table}")
+    });
+    execute_all(&harness.admin, &copies).await;
+    let tenants = [None, Some(http::HeaderValue::from_static("t2"))]
+        .map(|org| pulsus_model::Tenant::from_header(org.as_ref(), false).expect("a tenant"));
+    let client = || async { ChClient::new(test_config(&db)).await.expect("connect") };
+    let [held, cold] =
+        [client().await, client().await].map(|to| Arc::new(LabelCache::new(to, cache_config(&db))));
+    for tenant in &tenants {
+        held.refresh_tenant(tenant).await.expect("refresh");
+    }
+    let engines = [
+        MetricsEngine::new(client().await, Arc::clone(&held), engine_config(&db)),
+        MetricsEngine::new(client().await, cold, engine_config(&db)),
+        MetricsEngine::new(client().await, held, engine_config(&db)).without_push(),
+    ];
+    let grids: [(i64, i64, i64); 9] = [
+        (300_000, 3_600_000, 15_000),
+        (60_000, 1_200_000, 1_000),
+        // Windows apart: a fall between two is in none.
+        (90_000, 3_600_000, 600_000),
+        (30_000, 3_600_000, 60_000),
+        (3_600_000, 3_600_000, 60_000),
+        // Longer than the grid.
+        (7_200_000, 1_200_000, 30_000),
+        (60_001, 1_200_000, 7_001),
+        (300_000, 0, 0),
+        (7_200_000, 0, 0),
+    ];
+    let mut cases = Vec::new();
+    for (range_ms, span_ms, step_ms) in grids {
+        let of = |name: &str| format!("{name}(falls_total[{range_ms}ms])");
+        for name in ["rate", "increase", "irate"] {
+            for query in [
+                format!("max by (s) ({})", of(name)),
+                format!("sum by (grp) ({} * 8)", of(name)),
+                format!("sum by (s) ({} / {})", of(name), of("increase")),
+                format!("sum by (s) ({} - on (s) {})", of("rate"), of(name)),
+            ] {
+                cases.push((query, span_ms, step_ms));
+            }
+        }
+    }
+    let (engines, tenants) = (&engines, &tenants);
+    let edge = anchor - 60_000;
+    let answers: Vec<_> = futures::stream::iter(&cases)
+        .map(|(query, span_ms, step_ms)| async move {
+            let expr = pulsus_promql::parse(query).expect("parse");
+            let params = MetricQueryParams {
+                start_ms: edge - span_ms,
+                end_ms: edge,
+                step_ms: *step_ms,
+                peer_view: None,
+            };
+            let mut failed = Vec::new();
+            let mut told = Vec::new();
+            for tenant in tenants {
+                let answers = futures::future::join_all(engines.iter().map(|engine| {
+                    let (expr, params) = (&expr, &params);
+                    async move {
+                        let (result, annotations, explain) = engine
+                            .query_explained(tenant, expr, params)
+                            .await
+                            .unwrap_or_else(|error| panic!("{query}: {error:?}"));
+                        let pushed = explain.stages.iter().any(|stage| {
+                            stage.name == "pushed_aggregate" && !stage.sql.starts_with("declined")
+                        });
+                        (
+                            canonical_ordered(&result),
+                            annotations.base_messages(),
+                            pushed,
+                        )
+                    }
+                }))
+                .await;
+                let (want, notes, _) = &answers[2];
+                for (state, (got, got_notes, pushed)) in
+                    ["listed", "looked up"].iter().zip(&answers)
+                {
+                    if got != want || got_notes != notes || !pushed {
+                        failed.push(format!("{query} step {step_ms}, {state}, pushed {pushed}"));
+                    }
+                }
+                told.push(want.clone());
+            }
+            (failed, told[0] != told[1], told[0].is_empty())
+        })
+        .buffer_unordered(PAIRS)
+        .collect()
+        .await;
+    harness.finish().await;
+    let apart = answers.iter().filter(|(_, apart, _)| *apart).count();
+    let empty = answers.iter().filter(|(_, _, empty)| *empty).count();
+    println!(
+        "T-restarts-1: {} requests, {apart} not alike for the tenants, {empty} with no series",
+        cases.len()
+    );
+    assert!(empty == 0, "{empty} have no series");
+    let failed: Vec<&String> = answers.iter().flat_map(|(failed, _, _)| failed).collect();
+    assert!(failed.is_empty(), "{} failed: {failed:#?}", failed.len());
+}
+
+/// **T-restarts-2**: a series' falls are not copied to every step: 25 series
+/// that fall at every other sample, over two hours at a step of 1 s, are
+/// answered within 400 MB. With every fall beside every step it took 1.5 GB.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_restarts_2_the_falls_of_a_series_take_little_memory() {
+    skip_unless_live!();
+    let anchor = fixed_anchor();
+    let db = pulsus_testkit::test_db("pulsus_read_it_pushed_rate_restarts_memory");
+    let mut random = pushed_rate_corpus::Rng::new(990);
+    let corpus: Vec<SeedSeries> = (0..25u128)
+        .map(|number| SeedSeries {
+            fp: 0x5799_1000_0000_0000_0000_0000_0000_0000 | number,
+            metric: "falls_total".to_string(),
+            labels: vec![("s".to_string(), number.to_string())],
+            samples: (0..500)
+                .map(|back| (anchor - back * 15_000, random.uniform(0.0, 100.0)))
+                .collect(),
+            hist: Vec::new(),
+        })
+        .collect();
+    let harness = harness(&db, anchor, &corpus).await;
+    let mut config = engine_config(&db);
+    config.read_max_memory_bytes = 400_000_000;
+    let client = || async { ChClient::new(test_config(&db)).await.expect("connect") };
+    let cache = Arc::new(LabelCache::new(client().await, cache_config(&db)));
+    cache.refresh().await.expect("refresh");
+    let engine = MetricsEngine::new(client().await, cache, config);
+    let params = MetricQueryParams {
+        start_ms: anchor - 7_200_000,
+        end_ms: anchor,
+        step_ms: 1_000,
+        peer_view: None,
+    };
+    let query = "sum by (s) (rate(falls_total[5m]))";
+    let expr = pulsus_promql::parse(query).expect("parse");
+    let got = engine.query(&no_tenant(), &expr, &params).await;
+    harness.finish().await;
+    let (got, _) = got.expect("answered within the limit");
+    assert_eq!(canonical_ordered(&got).len(), 25);
 }
 
 /// The single-tenant deployment's tenant: no `X-Scope-OrgID`.
