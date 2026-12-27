@@ -6,7 +6,7 @@
 # touching raw is raw. Reuses this job's container.
 # Issue #843 part 3: the two 8-day levels run in schema-it-promql-p2, with
 # pushed rate after them; read cache runs in schema-it-promql-p3.
-live_metrics_rollup	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123 CARGO_PROFILE_DEV_OPT_LEVEL=1	cargo test -p pulsus-read --test live_metrics_rollup -- --skip _at_7200s --skip _at_86400s
+live_metrics_rollup	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-read --test live_metrics_rollup -- --skip _at_7200s --skip _at_86400s
 # Issue #635 part 4: `X-Scope-OrgID` through the real binary — pushes,
 # the header's rule on every metrics route, push suppression per
 # tenant, and every `/api/v1` route over two tenants' rows.

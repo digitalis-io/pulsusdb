@@ -1202,6 +1202,7 @@ async fn b2_column(
         (on_c, off_c, ab)
     })
     .await;
+    assert_eq!(answers.len(), queries.len(), "one answer pair a query");
     for ((function, kind, query), (on_c, off_c, (answer, expected))) in queries.iter().zip(answers)
     {
         comments.push((query.clone(), secs, on_c, off_c));
