@@ -22,6 +22,8 @@
 mod pushed_rate_corpus;
 #[path = "query_log_wait/mod.rs"]
 mod query_log_wait;
+#[path = "side_by_side/mod.rs"]
+mod side_by_side;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -39,6 +41,7 @@ use pushed_rate_corpus::{
     cache_config, canonical, drop_database, engine_config, now_ms, test_config,
 };
 use query_log_wait::settle_query_log;
+use side_by_side::side_by_side;
 
 const MIN: i64 = 60_000;
 const HOUR: i64 = 3_600_000;
@@ -1186,24 +1189,26 @@ async fn b2_column(
             .filter(|((_, t), _)| *t >= column.from)
             .collect()
     };
-    let mut answers = futures::stream::iter(queries.iter().enumerate())
-        .map(|(qi, (_, _, query))| {
-            let on_c = format!("{}_{secs}_{qi}_on", column.run);
-            let off_c = format!("{}_{secs}_{qi}_off", column.run);
-            let params = &params;
-            async move {
-                let _slot = B2_SLOTS
-                    .acquire()
-                    .await
-                    .expect("the semaphore is never closed");
-                let ab = both(column.built, query, params, Some((&on_c, &off_c))).await;
-                (on_c, off_c, ab)
-            }
-        })
-        .buffered(B2_PAIRS);
-    let mut each = queries.iter();
-    while let Some((on_c, off_c, (routed_answer, raw_answer))) = answers.next().await {
-        let (function, kind, query) = each.next().expect("one answer a query");
+    let numbered: Vec<(usize, &String)> = queries
+        .iter()
+        .map(|(.., query)| query)
+        .enumerate()
+        .collect();
+    let answers = side_by_side(&numbered, B2_PAIRS, async |(number, query)| {
+        let on_c = format!("{}_{secs}_{number}_on", column.run);
+        let off_c = format!("{}_{secs}_{number}_off", column.run);
+        let _slot = B2_SLOTS
+            .acquire()
+            .await
+            .expect("the semaphore is never closed");
+        let ab = both(column.built, query, &params, Some((&on_c, &off_c))).await;
+        (on_c, off_c, ab)
+    })
+    .await;
+    assert_eq!(answers.len(), queries.len(), "one answer pair a query");
+    for ((function, kind, query), (on_c, off_c, (routed_answer, raw_answer))) in
+        queries.iter().zip(answers)
+    {
         comments.push((query.clone(), secs, on_c, off_c));
         let route = routed_answer.stages("rollup_route");
         let table = format!("metric_samples_{secs}s,");
