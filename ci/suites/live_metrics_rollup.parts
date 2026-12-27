@@ -1,0 +1,13 @@
+# The parts of live_metrics_rollup (format: ci/suite-part.sh).
+# `wide-reads`: the tests that read the most rows, whose time is this process
+# decoding them; their line in schema-it-promql-p2 is built optimized. The
+# first five read B2's levels; the next four share corpus D5_8 with them, and
+# the two after share D60_8.
+wide-reads each_served_function_is_within_its_distance_at_
+wide-reads a_week_reads_two_hour_rows
+wide-reads a_raw_only_query_keeps_its_grid
+wide-reads a_pushed_aggregate_beside_a_routed_selector
+wide-reads a_cold_cache_routed_read_answers_as_the_warm_one
+wide-reads a_week_and_three_hours_fill_from_their_levels
+wide-reads a_rounded_range_is_within_its_distance
+wide-reads a_known_side_past_the_syntax_tree_limit_answers_as_in_process
