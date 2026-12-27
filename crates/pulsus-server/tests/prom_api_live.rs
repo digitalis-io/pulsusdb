@@ -170,19 +170,19 @@ impl InsertSeries for ChClient {
         let received_ms = now_ms();
         let landing: Vec<pulsus_write::MetricLandingRow> = rows
             .iter()
-            .map(|r| {
+            .map(|series| {
                 let mut row = pulsus_write::MetricLandingRow::series(
                     &org,
                     received_ms,
                     &pulsus_write::SeriesRef {
-                        metric_name: std::sync::Arc::from(r.metric_name.as_str()),
-                        fingerprint: pulsus_model::Fingerprint::from_raw(r.fingerprint),
+                        metric_name: std::sync::Arc::from(series.metric_name.as_str()),
+                        fingerprint: pulsus_model::Fingerprint::from_raw(series.fingerprint),
                         labels: pulsus_model::LabelSet::default(),
                     },
-                    r.unix_milli,
+                    series.unix_milli,
                     0,
                 );
-                row.labels = r.labels.clone();
+                row.labels = series.labels.clone();
                 row
             })
             .collect();
@@ -727,7 +727,8 @@ const PROBE_SERIES: u64 = 100_000;
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct QueryLogProbeRow {
-    n: u64,
+    #[serde(rename = "n")]
+    count: u64,
 }
 
 /// Issue #398 AC M3. Asserts BOTH halves, and the second is what makes the
@@ -851,7 +852,7 @@ async fn promql_memory_breach_is_422_and_actually_dispatched() {
          WHERE current_database = '{db}' AND type != 'QueryStart' \
            AND query_kind = 'Select' AND query LIKE '%{PROBE_METRIC}%'"
     );
-    let mut n = 0u64;
+    let mut count = 0u64;
     {
         use futures::StreamExt;
         let mut stream = admin
@@ -859,11 +860,11 @@ async fn promql_memory_breach_is_422_and_actually_dispatched() {
             .await
             .expect("query system.query_log");
         while let Some(row) = stream.next().await {
-            n = row.expect("decode probe row").n;
+            count = row.expect("decode probe row").count;
         }
     }
     assert!(
-        n > 0,
+        count > 0,
         "the request never reached ClickHouse — a status-only assertion here would be vacuous \
          (no system.query_log Select for {db} mentions {PROBE_METRIC})"
     );
@@ -883,7 +884,7 @@ async fn promql_memory_breach_is_422_and_actually_dispatched() {
             .await
             .expect("query system.query_log");
         while let Some(row) = stream.next().await {
-            unbounded = row.expect("decode probe row").n;
+            unbounded = row.expect("decode probe row").count;
         }
     }
     assert_eq!(
@@ -1333,7 +1334,8 @@ async fn prom_api_query_surface_bundle_issue_471() {
 /// One `count()` off `system.query_log`.
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct StatementCountRow {
-    n: u64,
+    #[serde(rename = "n")]
+    count: u64,
 }
 
 /// One logged statement's text.
@@ -1369,11 +1371,11 @@ async fn statements_matching(admin: &ChClient, db: &str, predicate: &str) -> u64
         .query_stream::<StatementCountRow>(&sql, &QuerySettings::new())
         .await
         .expect("query system.query_log");
-    let mut n = 0u64;
+    let mut count = 0u64;
     while let Some(row) = stream.next().await {
-        n = row.expect("decode count row").n;
+        count = row.expect("decode count row").count;
     }
-    n
+    count
 }
 
 /// The distinct statement texts this run's database saw, for the test
@@ -1474,8 +1476,8 @@ async fn prom_api_name_values_bodies_and_narrow_dispatch_issue_472() {
         .await
         .expect("connect to seed data");
     let bucket_ms: i64 = 3_600_000;
-    // `h` is the CURRENT activity bucket — see the doc comment.
-    let h = (now_ms() / bucket_ms) * bucket_ms;
+    // `bucket_start` is the CURRENT activity bucket — see the doc comment.
+    let bucket_start = (now_ms() / bucket_ms) * bucket_ms;
     let corpus: &[(&str, u64, &str)] = &[
         ("a", 1001, r#"{"job":"api"}"#),
         (
@@ -1533,7 +1535,7 @@ async fn prom_api_name_values_bodies_and_narrow_dispatch_issue_472() {
                 .map(|(name, fp, labels)| SeedSeriesRow {
                     metric_name: (*name).to_string(),
                     fingerprint: u128::from(*fp),
-                    unix_milli: h,
+                    unix_milli: bucket_start,
                     labels: (*labels).to_string(),
                 })
                 .collect::<Vec<_>>(),
@@ -1541,8 +1543,8 @@ async fn prom_api_name_values_bodies_and_narrow_dispatch_issue_472() {
         .await
         .expect("seed metric_series");
 
-    let start = (h - 3_600_000) / 1000;
-    let end = (h + 3_600_000) / 1000;
+    let start = (bucket_start - 3_600_000) / 1000;
+    let end = (bucket_start + 3_600_000) / 1000;
     let bounds = format!("start={start}&end={end}");
     const ALL_SEVEN: &str = "{\"status\":\"success\",\"data\":[\"a\",\
         \"http_request_duration_seconds_bucket\",\"http_requests_created\",\
@@ -1786,7 +1788,7 @@ async fn prom_api_name_values_bodies_and_narrow_dispatch_issue_472() {
     let in_fetch_before = statements_matching(&admin, db, IN_FETCH).await;
     let probes_before = statements_matching(&admin, db, probe_96).await;
 
-    let regex_end = (h + 2 * 3_600_000) / 1000;
+    let regex_end = (bucket_start + 2 * 3_600_000) / 1000;
     let name_regex = "%7B__name__%3D~%22http_requests.%2A%22%7D";
     let (status, regex_body) = http_get(
         port,
@@ -1848,9 +1850,9 @@ async fn prom_api_name_values_bodies_and_narrow_dispatch_issue_472() {
 // metrics with the same labelset`.
 // ---------------------------------------------------------------------
 
-/// `a` + `c` + `b`.
-fn around(c: char) -> String {
-    format!("a{c}b")
+/// `a` + `between` + `b`.
+fn around(between: char) -> String {
+    format!("a{between}b")
 }
 
 /// The two seeded series, in the order their fingerprints are assigned:
@@ -1908,14 +1910,14 @@ async fn seed_c0_series(client: &ChClient, values: [f64; 2]) -> i64 {
     now
 }
 
-fn urlencode_query(s: &str) -> String {
+fn urlencode_query(text: &str) -> String {
     let mut out = String::new();
-    for b in s.bytes() {
-        match b {
+    for byte in text.bytes() {
+        match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
+                out.push(byte as char)
             }
-            _ => out.push_str(&format!("%{b:02X}")),
+            _ => out.push_str(&format!("%{byte:02X}")),
         }
     }
     out
@@ -2253,17 +2255,17 @@ fn remote_write_495(series: &[Series495<'_>]) -> Vec<u8> {
 }
 
 /// T5's two pushes: an OTLP gauge `checkout_requests` with the data-point
-/// attribute `service.name=checkout`, value 1 at `t`, and a remote write
+/// attribute `service.name=checkout`, value 1 at `at_ms`, and a remote write
 /// of `{__name__="checkout_requests", "service.name"="checkout"}`, value 2
-/// at `t + 15 s`.
-fn push_checkout_495(port: u16, t: i64) {
+/// at `at_ms + 15 s`.
+fn push_checkout_495(port: u16, at_ms: i64) {
     let otlp = format!(
         r#"{{"resourceMetrics":[{{"scopeMetrics":[{{"metrics":[
              {{"name":"checkout_requests","gauge":{{"dataPoints":[
                {{"timeUnixNano":"{}","asDouble":1,
                  "attributes":[{{"key":"service.name","value":{{"stringValue":"checkout"}}}}]}}]}}}}
            ]}}]}}]}}"#,
-        t * 1_000_000
+        at_ms * 1_000_000
     );
     let (status, body) = http_post_bytes(port, "/v1/metrics", "application/json", otlp.as_bytes());
     assert_eq!(status, 200, "the OTLP push: {body}");
@@ -2273,7 +2275,7 @@ fn push_checkout_495(port: u16, t: i64) {
             ("service.name", "checkout"),
         ],
         2.0,
-        t + 15_000,
+        at_ms + 15_000,
     )]);
     let (status, body) = http_post_bytes(port, "/api/v1/write", "application/x-protobuf", &rw);
     assert_eq!(status, 204, "the remote write: {body}");
@@ -2284,68 +2286,68 @@ fn anchor_495() -> i64 {
     (now_ms() / 60_000) * 60_000 - 300_000
 }
 
-/// `query_range` of `q` over `[t, t + 15 s]` at 15 s, as `(labels, values)`
+/// `query_range` of `query` over `[at_ms, at_ms + 15 s]` at 15 s, as `(labels, values)`
 /// per series, sorted.
-fn range_495(port: u16, q: &str, t: i64) -> Vec<(serde_json::Value, Vec<String>)> {
-    range_between(port, q, t, t + 15_000)
+fn range_495(port: u16, query: &str, at_ms: i64) -> Vec<(serde_json::Value, Vec<String>)> {
+    range_between(port, query, at_ms, at_ms + 15_000)
 }
 
-/// `query_range` of `q` over `[start_ms, end_ms]` at 15 s, as
+/// `query_range` of `query` over `[start_ms, end_ms]` at 15 s, as
 /// `(labels, values)` per series, sorted.
 fn range_between(
     port: u16,
-    q: &str,
+    query: &str,
     start_ms: i64,
     end_ms: i64,
 ) -> Vec<(serde_json::Value, Vec<String>)> {
     let path = format!(
         "/api/v1/query_range?query={}&start={}&end={}&step=15",
-        urlencode_query(q),
+        urlencode_query(query),
         start_ms as f64 / 1000.0,
         end_ms as f64 / 1000.0
     );
     let (status, body) = http_get(port, &path).expect("query_range reachable");
-    assert_eq!(status, 200, "{q}: {body}");
+    assert_eq!(status, 200, "{query}: {body}");
     let json: serde_json::Value = serde_json::from_str(&body).expect("JSON");
     let mut out: Vec<(serde_json::Value, Vec<String>)> = json["data"]["result"]
         .as_array()
         .cloned()
         .unwrap_or_default()
         .into_iter()
-        .map(|s| {
-            let values = s["values"]
+        .map(|series| {
+            let values = series["values"]
                 .as_array()
                 .cloned()
                 .unwrap_or_default()
                 .iter()
                 .map(|p| p[1].as_str().unwrap_or_default().to_string())
                 .collect();
-            (s["metric"].clone(), values)
+            (series["metric"].clone(), values)
         })
         .collect();
     out.sort_by_key(|(m, _)| m.to_string());
     out
 }
 
-/// The instant answer of `q` at `at_ms`, as `(labels, value)` per series.
-fn instant_495(port: u16, q: &str, at_ms: i64) -> Vec<(serde_json::Value, String)> {
+/// The instant answer of `query` at `at_ms`, as `(labels, value)` per series.
+fn instant_495(port: u16, query: &str, at_ms: i64) -> Vec<(serde_json::Value, String)> {
     let path = format!(
         "/api/v1/query?query={}&time={}",
-        urlencode_query(q),
+        urlencode_query(query),
         at_ms as f64 / 1000.0
     );
     let (status, body) = http_get(port, &path).expect("query reachable");
-    assert_eq!(status, 200, "{q}: {body}");
+    assert_eq!(status, 200, "{query}: {body}");
     let json: serde_json::Value = serde_json::from_str(&body).expect("JSON");
     let mut out: Vec<(serde_json::Value, String)> = json["data"]["result"]
         .as_array()
         .cloned()
         .unwrap_or_default()
         .into_iter()
-        .map(|s| {
+        .map(|series| {
             (
-                s["metric"].clone(),
-                s["value"][1].as_str().unwrap_or_default().to_string(),
+                series["metric"].clone(),
+                series["value"][1].as_str().unwrap_or_default().to_string(),
             )
         })
         .collect();
@@ -2353,12 +2355,12 @@ fn instant_495(port: u16, q: &str, at_ms: i64) -> Vec<(serde_json::Value, String
     out
 }
 
-/// Waits until `q` at `t + 15 s` answers `want` series: the writer flushes
+/// Waits until `query` at `at_ms + 15 s` answers `want` series: the writer flushes
 /// and the cache sweeps on timers.
-fn wait_for_series_495(port: u16, q: &str, t: i64, want: usize) {
+fn wait_for_series_495(port: u16, query: &str, at_ms: i64, want: usize) {
     let deadline = Instant::now() + Duration::from_secs(40);
     while Instant::now() < deadline {
-        if instant_495(port, q, t + 15_000).len() >= want {
+        if instant_495(port, query, at_ms + 15_000).len() >= want {
             return;
         }
         std::thread::sleep(Duration::from_millis(250));
@@ -2381,15 +2383,15 @@ async fn a_dotted_label_is_one_series_on_both_transports() {
         db,
         &[("PULSUS_OTLP_TRANSLATION_STRATEGY", "NoTranslation")],
     );
-    let t = anchor_495();
-    push_checkout_495(port, t);
-    wait_for_series_495(port, "checkout_requests", t, 2);
+    let anchor = anchor_495();
+    push_checkout_495(port, anchor);
+    wait_for_series_495(port, "checkout_requests", anchor, 2);
 
     let path = format!(
         "/api/v1/series?match[]={}&start={}&end={}",
         urlencode_query(r#"{"service.name"="checkout"}"#),
-        (t - 60_000) / 1000,
-        (t + 60_000) / 1000
+        (anchor - 60_000) / 1000,
+        (anchor + 60_000) / 1000
     );
     let (status, body) = http_get(port, &path).expect("series reachable");
     assert_eq!(status, 200, "{body}");
@@ -2399,22 +2401,22 @@ async fn a_dotted_label_is_one_series_on_both_transports() {
         serde_json::json!([{"__name__": "checkout_requests", "service.name": "checkout"}]),
         "T5 /series"
     );
-    for q in [
+    for query in [
         r#"{"service.name"="checkout"}"#,
         r#"checkout_requests{"service.name"="checkout"}"#,
         r#"{__name__="checkout_requests", "service.name"="checkout"}"#,
     ] {
         assert_eq!(
-            range_495(port, q, t),
+            range_495(port, query, anchor),
             vec![(
                 serde_json::json!({"__name__": "checkout_requests", "service.name": "checkout"}),
                 vec!["1".to_string(), "2".to_string()]
             )],
-            "T5 {q}"
+            "T5 {query}"
         );
     }
     assert!(
-        range_495(port, r#"{service_name="checkout"}"#, t).is_empty(),
+        range_495(port, r#"{service_name="checkout"}"#, anchor).is_empty(),
         "T5: nothing is stored as service_name"
     );
     drop_db(db).await;
@@ -2432,10 +2434,10 @@ async fn under_the_default_strategy_otlp_escapes_and_remote_write_does_not() {
     drop_db(db).await;
     let port: u16 = 31_811;
     let _guard = spawn_prom_server(port, db, &[]);
-    let t = anchor_495();
-    push_checkout_495(port, t);
-    wait_for_series_495(port, "checkout_requests", t, 2);
-    let at = t + 15_000;
+    let anchor = anchor_495();
+    push_checkout_495(port, anchor);
+    wait_for_series_495(port, "checkout_requests", anchor, 2);
+    let at = anchor + 15_000;
     assert_eq!(
         instant_495(port, r#"{service_name="checkout"}"#, at),
         vec![(
@@ -2475,10 +2477,14 @@ async fn a_dotted_name_reaches_every_label_route() {
         db,
         &[("PULSUS_OTLP_TRANSLATION_STRATEGY", "NoTranslation")],
     );
-    let t = anchor_495();
-    push_checkout_495(port, t);
-    wait_for_series_495(port, "checkout_requests", t, 2);
-    let window = format!("start={}&end={}", (t - 60_000) / 1000, (t + 60_000) / 1000);
+    let anchor = anchor_495();
+    push_checkout_495(port, anchor);
+    wait_for_series_495(port, "checkout_requests", anchor, 2);
+    let window = format!(
+        "start={}&end={}",
+        (anchor - 60_000) / 1000,
+        (anchor + 60_000) / 1000
+    );
     let (_, labels) = http_get(port, &format!("/api/v1/labels?{window}")).expect("labels");
     let labels: serde_json::Value = serde_json::from_str(&labels).expect("JSON");
     assert!(
@@ -2494,7 +2500,7 @@ async fn a_dotted_name_reaches_every_label_route() {
     .expect("values");
     let values: serde_json::Value = serde_json::from_str(&values).expect("JSON");
     assert_eq!(values["data"], serde_json::json!(["checkout"]), "T7 values");
-    let at = t + 15_000;
+    let at = anchor + 15_000;
     assert_eq!(
         instant_495(port, r#"sum by ("service.name") (checkout_requests)"#, at),
         vec![(
@@ -2523,7 +2529,7 @@ async fn every_name_shape_is_found_by_a_quoted_matcher_and_by_its_escaped_name()
     drop_db(db).await;
     let port: u16 = 31_813;
     let _guard = spawn_prom_server(port, db, &[]);
-    let t = anchor_495();
+    let anchor = anchor_495();
     let cases = [
         ("service.name", "U__service_2e_name"),
         ("http-method", "U__http_2d_method"),
@@ -2541,7 +2547,7 @@ async fn every_name_shape_is_found_by_a_quoted_matcher_and_by_its_escaped_name()
             (
                 vec![("__name__", "name_shapes"), (*name, v.as_str())],
                 1.0,
-                t,
+                anchor,
             )
         })
         .collect();
@@ -2556,22 +2562,26 @@ async fn every_name_shape_is_found_by_a_quoted_matcher_and_by_its_escaped_name()
         &remote_write_495(&refs),
     );
     assert_eq!(status, 204, "{body}");
-    wait_for_series_495(port, "name_shapes", t - 15_000, cases.len());
-    let window = format!("start={}&end={}", (t - 60_000) / 1000, (t + 60_000) / 1000);
-    for ((name, url), v) in cases.iter().zip(&values) {
-        let q = format!(r#"name_shapes{{"{name}"="{v}"}}"#);
+    wait_for_series_495(port, "name_shapes", anchor - 15_000, cases.len());
+    let window = format!(
+        "start={}&end={}",
+        (anchor - 60_000) / 1000,
+        (anchor + 60_000) / 1000
+    );
+    for ((name, url), value) in cases.iter().zip(&values) {
+        let query = format!(r#"name_shapes{{"{name}"="{value}"}}"#);
         assert_eq!(
-            instant_495(port, &q, t),
+            instant_495(port, &query, anchor),
             vec![(
-                serde_json::json!({"__name__": "name_shapes", (*name): v}),
+                serde_json::json!({"__name__": "name_shapes", (*name): value}),
                 "1".to_string()
             )],
-            "T8 {q}"
+            "T8 {query}"
         );
         let (_, body) =
             http_get(port, &format!("/api/v1/label/{url}/values?{window}")).expect("values");
         let json: serde_json::Value = serde_json::from_str(&body).expect("JSON");
-        assert_eq!(json["data"], serde_json::json!([v]), "T8 {url}");
+        assert_eq!(json["data"], serde_json::json!([value]), "T8 {url}");
     }
     drop_db(db).await;
 }
@@ -2647,12 +2657,12 @@ fn post_remote_write(port: u16, body: &[u8]) -> u16 {
 /// T5's pushes: `m` "A" and `m` "B" in two requests, then one request
 /// carrying `s` "S1" and "S2", and `u` "U" without and with a unit.
 fn push_t5_descriptors(port: u16) {
-    let t = now_ms();
+    let anchor = now_ms();
     for body in [
-        remote_write_descriptors(t, &[("m", "A", "")]),
-        remote_write_descriptors(t + 1_000, &[("m", "B", "")]),
+        remote_write_descriptors(anchor, &[("m", "A", "")]),
+        remote_write_descriptors(anchor + 1_000, &[("m", "B", "")]),
         remote_write_descriptors(
-            t + 2_000,
+            anchor + 2_000,
             &[
                 ("s", "S1", ""),
                 ("s", "S2", ""),
@@ -2771,7 +2781,7 @@ fn label_values_of(json: &serde_json::Value, label: &str) -> Vec<String> {
 
 /// Issue #499, H2: every `lookback_delta` the reference accepts reaches
 /// the engine, on both query routes. The one series' last sample is eight
-/// minutes before `t`: outside the default 5m lookback, inside 10m. So
+/// minutes before the anchor: outside the default 5m lookback, inside 10m. So
 /// `10m` returns it, and `""`, `0` and `-5`, which mean the default, are
 /// answered (not refused) without it.
 #[tokio::test(flavor = "multi_thread")]
@@ -2788,20 +2798,20 @@ async fn an_accepted_lookback_delta_reaches_the_engine() {
         .expect("connect to seed data");
 
     const MIN: i64 = 60_000;
-    let t = (now_ms() / 15_000) * 15_000 - MIN;
-    let ts = t / 1_000;
+    let anchor = (now_ms() / 15_000) * 15_000 - MIN;
+    let ts = anchor / 1_000;
     client
         .insert_series(&[SeedSeriesRow {
             metric_name: "lb499".to_string(),
             fingerprint: 9921,
-            unix_milli: t - 20 * MIN,
+            unix_milli: anchor - 20 * MIN,
             labels: r#"{"inst":"1"}"#.to_string(),
         }])
         .await
         .expect("seed series");
     let mut samples = Vec::new();
-    let mut at = t - 20 * MIN;
-    while at <= t - 8 * MIN {
+    let mut at = anchor - 20 * MIN;
+    while at <= anchor - 8 * MIN {
         samples.push(SeedSampleRow {
             org_id: String::new(),
             fingerprint: 9921,
@@ -2861,8 +2871,8 @@ async fn prom_api_query_parameters_issue_499() {
         .expect("connect to seed data");
 
     const MIN: i64 = 60_000;
-    let t = (now_ms() / 15_000) * 15_000 - MIN;
-    let ts = t / 1_000;
+    let anchor = (now_ms() / 15_000) * 15_000 - MIN;
+    let ts = anchor / 1_000;
     let series = |name: &str, fp: u128, labels: &str, at: i64| SeedSeriesRow {
         metric_name: name.to_string(),
         fingerprint: fp,
@@ -2870,28 +2880,33 @@ async fn prom_api_query_parameters_issue_499() {
         labels: labels.to_string(),
     };
     let mut rows = vec![
-        series("p499", 9901, r#"{"inst":"1","job":"a"}"#, t),
-        series("p499", 9902, r#"{"inst":"2","job":"a"}"#, t),
-        series("p499", 9903, r#"{"inst":"3","job":"b"}"#, t),
-        series("q499", 9904, r#"{"inst":"4"}"#, t),
-        series("q499", 9905, r#"{"inst":"5"}"#, t),
-        series("r499", 9906, r#"{"inst":"6"}"#, t),
-        series("v499", 9911, r#"{"inst":"c"}"#, t),
-        series("v499", 9912, r#"{"inst":"a"}"#, t),
-        series("v499", 9913, r#"{"inst":"b"}"#, t),
-        series("old499", 9907, r#"{"old_key":"v"}"#, t - 3 * 86_400_000),
+        series("p499", 9901, r#"{"inst":"1","job":"a"}"#, anchor),
+        series("p499", 9902, r#"{"inst":"2","job":"a"}"#, anchor),
+        series("p499", 9903, r#"{"inst":"3","job":"b"}"#, anchor),
+        series("q499", 9904, r#"{"inst":"4"}"#, anchor),
+        series("q499", 9905, r#"{"inst":"5"}"#, anchor),
+        series("r499", 9906, r#"{"inst":"6"}"#, anchor),
+        series("v499", 9911, r#"{"inst":"c"}"#, anchor),
+        series("v499", 9912, r#"{"inst":"a"}"#, anchor),
+        series("v499", 9913, r#"{"inst":"b"}"#, anchor),
+        series(
+            "old499",
+            9907,
+            r#"{"old_key":"v"}"#,
+            anchor - 3 * 86_400_000,
+        ),
     ];
     // Each p499 series is also active half an hour back, where its
     // samples start.
     for fp in [9901u128, 9902, 9903] {
-        let r = rows
+        let row = rows
             .iter()
             .find(|r| r.fingerprint == fp)
             .expect("seeded")
             .clone();
         rows.push(SeedSeriesRow {
-            unix_milli: t - 30 * MIN,
-            ..r
+            unix_milli: anchor - 30 * MIN,
+            ..row
         });
     }
     client.insert_series(&rows).await.expect("seed series");
@@ -2903,18 +2918,18 @@ async fn prom_api_query_parameters_issue_499() {
     };
     let mut samples = Vec::new();
     for (fp, value, until) in [
-        (9901u128, 1.0, t),
-        (9902, 2.0, t - 10 * MIN),
-        (9903, 3.0, t),
+        (9901u128, 1.0, anchor),
+        (9902, 2.0, anchor - 10 * MIN),
+        (9903, 3.0, anchor),
     ] {
-        let mut at = t - 30 * MIN;
+        let mut at = anchor - 30 * MIN;
         while at <= until {
             samples.push(sample(fp, at, value));
             at += 15_000;
         }
     }
     for fp in [9904u128, 9905, 9906, 9911, 9912, 9913] {
-        samples.push(sample(fp, t, 1.0));
+        samples.push(sample(fp, anchor, 1.0));
     }
     client
         .insert_block("metric_samples", &samples)
@@ -2924,10 +2939,10 @@ async fn prom_api_query_parameters_issue_499() {
         json["data"]["headStats"]["numSeries"] == 9
     });
 
-    let q = |path: &str| get_json(port, path);
+    let ask = |path: &str| get_json(port, path);
     let at = format!("time={ts}");
     let insts = |path: &str| {
-        let (status, json) = q(path);
+        let (status, json) = ask(path);
         assert_eq!(status, 200, "{path}: {json}");
         label_values_of(&json, "inst")
     };
@@ -2950,7 +2965,7 @@ async fn prom_api_query_parameters_issue_499() {
     }
 
     // The database holds no rollup level, so nothing routes.
-    let (status, info) = q("/api/v1/status/runtimeinfo");
+    let (status, info) = ask("/api/v1/status/runtimeinfo");
     assert_eq!(status, 200, "runtimeinfo: {info}");
     assert_eq!(
         info["data"]["rollupLevels"],
@@ -2964,10 +2979,10 @@ async fn prom_api_query_parameters_issue_499() {
         ("count(p499)", "%900000 AS lookback%".to_string()),
         (
             "count(abs(p499))",
-            format!("%unix_milli > {}%", t - 900_000),
+            format!("%unix_milli > {}%", anchor - 900_000),
         ),
     ] {
-        let (status, json) = q(&format!(
+        let (status, json) = ask(&format!(
             "/api/v1/query?query={query}&{at}&lookback_delta=15m"
         ));
         assert_eq!(status, 200, "L2 {query}: {json}");
@@ -2986,7 +3001,7 @@ async fn prom_api_query_parameters_issue_499() {
         insts(&format!("/api/v1/query_range?query=p499&{range}")).len(),
         2
     );
-    let (status, json) = q(&format!(
+    let (status, json) = ask(&format!(
         "/api/v1/query_range?query=p499&{range}&lookback_delta=15m"
     ));
     assert_eq!(status, 200, "L3: {json}");
@@ -3003,18 +3018,18 @@ async fn prom_api_query_parameters_issue_499() {
 
     // L4: `limit` truncates as the reference does.
     let truncated = serde_json::json!(["results truncated due to limit"]);
-    let (status, json) = q(&format!("/api/v1/query?query=v499&{at}&limit=2"));
+    let (status, json) = ask(&format!("/api/v1/query?query=v499&{at}&limit=2"));
     assert_eq!(status, 200, "L4: {json}");
     assert_eq!(label_values_of(&json, "inst"), ["a", "c"], "L4: {json}");
     assert_eq!(json["warnings"], truncated, "L4: {json}");
-    let (_, json) = q(&format!("/api/v1/query?query=v499&{at}&limit=3"));
+    let (_, json) = ask(&format!("/api/v1/query?query=v499&{at}&limit=3"));
     assert_eq!(
         label_values_of(&json, "inst").len(),
         3,
         "L4 limit=3: {json}"
     );
     assert!(json.get("warnings").is_none(), "L4 limit=3: {json}");
-    let (_, json) = q(&format!(
+    let (_, json) = ask(&format!(
         "/api/v1/query?query=sort_desc(p499)&{at}&lookback_delta=15m&limit=1"
     ));
     assert_eq!(
@@ -3026,12 +3041,12 @@ async fn prom_api_query_parameters_issue_499() {
         json["data"]["result"][0]["value"][1], "3",
         "L4 sort_desc: {json}"
     );
-    let (_, json) = q(&format!(
+    let (_, json) = ask(&format!(
         "/api/v1/query_range?query=p499&{range}&lookback_delta=15m&limit=1"
     ));
     assert_eq!(label_values_of(&json, "inst"), ["1"], "L4 range: {json}");
     assert_eq!(json["warnings"], truncated, "L4 range: {json}");
-    let (_, json) = q(&format!("/api/v1/query?query=1&{at}&limit=1"));
+    let (_, json) = ask(&format!("/api/v1/query?query=1&{at}&limit=1"));
     assert_eq!(json["data"]["resultType"], "scalar", "L4 scalar: {json}");
     assert!(json.get("warnings").is_none(), "L4 scalar: {json}");
 
@@ -3043,7 +3058,7 @@ async fn prom_api_query_parameters_issue_499() {
         format!("/api/v1/query?query=p499&{at}&stats=all"),
         format!("/api/v1/query_range?query=p499&{range}&stats=all"),
     ] {
-        let (status, json) = q(&path);
+        let (status, json) = ask(&path);
         assert_eq!(status, 200, "L5 {path}: {json}");
         assert_eq!(label_values_of(&json, "inst").len(), 2, "L5 {path}: {json}");
         assert_eq!(json["warnings"], stats_notice, "L5 {path}: {json}");
@@ -3053,12 +3068,12 @@ async fn prom_api_query_parameters_issue_499() {
         format!("/api/v1/query?query=p499&{at}&stats="),
         format!("/api/v1/query_range?query=p499&{range}&stats="),
     ] {
-        let (_, json) = q(&path);
+        let (_, json) = ask(&path);
         assert!(json.get("warnings").is_none(), "L5 {path}: {json}");
     }
 
     // L6: a discovery with no range reads all time.
-    let (status, labels) = q("/api/v1/labels");
+    let (status, labels) = ask("/api/v1/labels");
     assert_eq!(status, 200, "L6: {labels}");
     assert!(
         labels["data"]
@@ -3067,12 +3082,12 @@ async fn prom_api_query_parameters_issue_499() {
             .contains(&serde_json::json!("old_key")),
         "L6 /labels: {labels}"
     );
-    let (status, empty_range) = q("/api/v1/labels?start=&end=");
+    let (status, empty_range) = ask("/api/v1/labels?start=&end=");
     assert_eq!(status, 200, "L6 empty range: {empty_range}");
     assert_eq!(empty_range, labels, "L6 empty range");
-    let (_, values) = q("/api/v1/label/old_key/values");
+    let (_, values) = ask("/api/v1/label/old_key/values");
     assert_eq!(values["data"], serde_json::json!(["v"]), "L6: {values}");
-    let (_, names) = q("/api/v1/label/__name__/values");
+    let (_, names) = ask("/api/v1/label/__name__/values");
     assert!(
         names["data"]
             .as_array()
@@ -3084,7 +3099,7 @@ async fn prom_api_query_parameters_issue_499() {
         "/api/v1/series?match%5B%5D=old499",
         "/api/v1/series?match%5B%5D=%7B__name__%3D~%22old4..%22%7D",
     ] {
-        let (status, json) = q(path);
+        let (status, json) = ask(path);
         assert_eq!(status, 200, "L6 {path}: {json}");
         assert_eq!(
             json["data"].as_array().map(Vec::len),
@@ -3110,13 +3125,13 @@ async fn prom_api_query_parameters_issue_499() {
     let named = |pairs: &[(&str, u64)]| -> Vec<(String, u64)> {
         pairs.iter().map(|(n, c)| (n.to_string(), *c)).collect()
     };
-    let (_, json) = q("/api/v1/status/tsdb");
+    let (_, json) = ask("/api/v1/status/tsdb");
     assert_eq!(
         counts(&json),
         named(&[("p499", 3), ("v499", 3), ("q499", 2), ("r499", 1)]),
         "L8: {json}"
     );
-    let (_, json) = q("/api/v1/status/tsdb?limit=2");
+    let (_, json) = ask("/api/v1/status/tsdb?limit=2");
     assert_eq!(
         counts(&json),
         named(&[("p499", 3), ("v499", 3)]),
@@ -3126,17 +3141,17 @@ async fn prom_api_query_parameters_issue_499() {
         ("0", "limit must be a positive number"),
         ("10001", "limit must not exceed 10000"),
     ] {
-        let (status, json) = q(&format!("/api/v1/status/tsdb?limit={raw}"));
+        let (status, json) = ask(&format!("/api/v1/status/tsdb?limit={raw}"));
         assert_eq!(status, 400, "L8 limit={raw}: {json}");
         assert_eq!(json["error"], error, "L8 limit={raw}");
     }
 
     // L9: the exemplar validation. A selector with nothing stored is an
     // empty list; a query with no selector has no `data` (issue #501 part 2).
-    let (status, json) = q("/api/v1/query_exemplars?query=p499");
+    let (status, json) = ask("/api/v1/query_exemplars?query=p499");
     assert_eq!(status, 200, "L9: {json}");
     assert_eq!(json, serde_json::json!({"status": "success", "data": []}));
-    let (status, json) = q("/api/v1/query_exemplars?query=1");
+    let (status, json) = ask("/api/v1/query_exemplars?query=1");
     assert_eq!(status, 200, "L9 query=1: {json}");
     assert_eq!(json, serde_json::json!({"status": "success"}));
     for params in [
@@ -3145,11 +3160,11 @@ async fn prom_api_query_parameters_issue_499() {
         "query=p499&start=abc",
         "query=p499&start=10&end=5",
     ] {
-        let (status, json) = q(&format!("/api/v1/query_exemplars?{params}"));
+        let (status, json) = ask(&format!("/api/v1/query_exemplars?{params}"));
         assert_eq!(status, 400, "L9 {params}: {json}");
         assert_eq!(json["errorType"], "bad_data", "L9 {params}");
     }
-    let (_, json) = q("/api/v1/query_exemplars?query=p499&start=10&end=5");
+    let (_, json) = ask("/api/v1/query_exemplars?query=p499&start=10&end=5");
     assert_eq!(
         json["error"],
         "end timestamp must not be before start timestamp"
@@ -3160,7 +3175,7 @@ async fn prom_api_query_parameters_issue_499() {
         "/api/v1/query?query=p499&time=".to_string(),
         format!("/api/v1/query?query=p499&{at}&timeout="),
     ] {
-        let (status, json) = q(&path);
+        let (status, json) = ask(&path);
         assert_eq!(status, 200, "L10 {path}: {json}");
     }
 
@@ -3181,7 +3196,7 @@ async fn pushed_exemplars_are_answered_on_their_bucket_series() {
     let db = pulsus_testkit::test_db("pulsus_prom_501_s1");
     let port: u16 = 31_530;
     let guard = spawn_prom_server(port, &db, &[]);
-    let t = (now_ms() / 1_000) * 1_000 - 60_000;
+    let anchor = (now_ms() / 1_000) * 1_000 - 60_000;
     let ns = |ms: i64| (ms * 1_000_000).to_string();
     let otlp = format!(
         r#"{{"resourceMetrics":[{{"scopeMetrics":[{{"metrics":[
@@ -3194,25 +3209,25 @@ async fn pushed_exemplars_are_answered_on_their_bucket_series() {
                    {{"timeUnixNano":"{}","asDouble":3.0}},
                    {{"timeUnixNano":"{}","asDouble":7.0}}]}}]}}}}
            ]}}]}}]}}"#,
-        ns(t),
-        ns(t - 1_500),
-        ns(t - 1_000),
-        ns(t - 500)
+        ns(anchor),
+        ns(anchor - 1_500),
+        ns(anchor - 1_000),
+        ns(anchor - 500)
     );
     let (status, body) = http_post_bytes(port, "/v1/metrics", "application/json", otlp.as_bytes());
     assert_eq!(status, 200, "the OTLP push: {body}");
     let query = urlencode_query("histogram_quantile(0.9, rate(h_bucket[5m]))");
     let path = format!(
         "/api/v1/query_exemplars?query={query}&start={}&end={}",
-        (t - 60_000) / 1_000,
-        (t + 60_000) / 1_000
+        (anchor - 60_000) / 1_000,
+        (anchor + 60_000) / 1_000
     );
     let ts = |ms: i64| format!("{}.{}", ms.div_euclid(1_000), ms.rem_euclid(1_000) / 100);
     let want = format!(
         r#"{{"status":"success","data":[{{"seriesLabels":{{"__name__":"h_bucket","le":"+Inf"}},"exemplars":[{{"labels":{{}},"value":"7","timestamp":{}}}]}},{{"seriesLabels":{{"__name__":"h_bucket","le":"1"}},"exemplars":[{{"labels":{{"trace_id":"0102030405060708090a0b0c0d0e0f10"}},"value":"0.5","timestamp":{}}}]}},{{"seriesLabels":{{"__name__":"h_bucket","le":"5"}},"exemplars":[{{"labels":{{}},"value":"3","timestamp":{}}}]}}]}}"#,
-        ts(t - 500),
-        ts(t - 1_500),
-        (t - 1_000) / 1_000
+        ts(anchor - 500),
+        ts(anchor - 1_500),
+        (anchor - 1_000) / 1_000
     );
     let deadline = Instant::now() + Duration::from_secs(40);
     let mut last = String::new();
@@ -3314,20 +3329,20 @@ async fn remote_write_exemplars_are_answered_on_their_series() {
     let db = pulsus_testkit::test_db("pulsus_prom_501_rw_s1");
     let port: u16 = 31_531;
     let guard = spawn_prom_server(port, &db, &[]);
-    let t = (now_ms() / 1_000) * 1_000 - 60_000;
+    let anchor = (now_ms() / 1_000) * 1_000 - 60_000;
     let lower = "0102030405060708090a0b0c0d0e0f10";
     let upper = "0102030405060708090A0B0C0D0E0F10";
     let body = remote_write_body_501(vec![
-        series_501(&[("__name__", "m"), ("job", "a")], &[(1.0, t)], &[]),
+        series_501(&[("__name__", "m"), ("job", "a")], &[(1.0, anchor)], &[]),
         series_501(
             &[("__name__", "m"), ("job", "a")],
             &[],
-            &[(&[("trace_id", lower), ("k", "v")], 0.5, t - 1_000)],
+            &[(&[("trace_id", lower), ("k", "v")], 0.5, anchor - 1_000)],
         ),
         series_501(
             &[("__name__", "m"), ("job", "b")],
-            &[(1.0, t)],
-            &[(&[("trace_id", upper)], 2.0, t - 2_000)],
+            &[(1.0, anchor)],
+            &[(&[("trace_id", upper)], 2.0, anchor - 2_000)],
         ),
     ]);
     let status = post_remote_write(port, &body);
@@ -3337,13 +3352,13 @@ async fn remote_write_exemplars_are_answered_on_their_series() {
     );
     let path = format!(
         "/api/v1/query_exemplars?query=m&start={}&end={}",
-        (t - 60_000) / 1_000,
-        (t + 60_000) / 1_000
+        (anchor - 60_000) / 1_000,
+        (anchor + 60_000) / 1_000
     );
     let want = format!(
         r#"{{"status":"success","data":[{{"seriesLabels":{{"__name__":"m","job":"a"}},"exemplars":[{{"labels":{{"k":"v","trace_id":"{lower}"}},"value":"0.5","timestamp":{}}}]}},{{"seriesLabels":{{"__name__":"m","job":"b"}},"exemplars":[{{"labels":{{"trace_id":"{upper}"}},"value":"2","timestamp":{}}}]}}]}}"#,
-        (t - 1_000) / 1_000,
-        (t - 2_000) / 1_000
+        (anchor - 1_000) / 1_000,
+        (anchor - 2_000) / 1_000
     );
     let last = poll_until_501(port, &path, &want);
     drop(guard);
@@ -3362,11 +3377,11 @@ async fn an_exemplar_only_series_is_answered() {
     let db = pulsus_testkit::test_db("pulsus_prom_501_rw_s2");
     let port: u16 = 31_532;
     let guard = spawn_prom_server(port, &db, &[]);
-    let t = (now_ms() / 1_000) * 1_000 - 60_000;
+    let anchor = (now_ms() / 1_000) * 1_000 - 60_000;
     let body = remote_write_body_501(vec![series_501(
         &[("__name__", "n"), ("job", "c")],
         &[],
-        &[(&[("k", "v")], 3.0, t)],
+        &[(&[("k", "v")], 3.0, anchor)],
     )]);
     let status = post_remote_write(port, &body);
     assert!(
@@ -3375,12 +3390,12 @@ async fn an_exemplar_only_series_is_answered() {
     );
     let path = format!(
         "/api/v1/query_exemplars?query=n&start={}&end={}",
-        (t - 60_000) / 1_000,
-        (t + 60_000) / 1_000
+        (anchor - 60_000) / 1_000,
+        (anchor + 60_000) / 1_000
     );
     let want = format!(
         r#"{{"status":"success","data":[{{"seriesLabels":{{"__name__":"n","job":"c"}},"exemplars":[{{"labels":{{"k":"v"}},"value":"3","timestamp":{}}}]}}]}}"#,
-        t / 1_000
+        anchor / 1_000
     );
     let last = poll_until_501(port, &path, &want);
     drop(guard);
@@ -3399,7 +3414,7 @@ async fn remote_write_exemplar_names_and_values_are_answered_as_sent() {
     let db = pulsus_testkit::test_db("pulsus_prom_501_rw_s3");
     let port: u16 = 31_533;
     let guard = spawn_prom_server(port, &db, &[]);
-    let t = (now_ms() / 1_000) * 1_000 - 60_000;
+    let anchor = (now_ms() / 1_000) * 1_000 - 60_000;
     // Built by hand: a proto3 encoder, ours and the reference's, leaves a
     // zero `double` off the wire, negative zero included, so the negative
     // zero is written as its own field.
@@ -3415,14 +3430,14 @@ async fn remote_write_exemplar_names_and_values_are_answered_as_sent() {
         };
         let mut ts = series_501(
             &[("__name__", "v"), ("job", "d")],
-            &[(1.0, t)],
-            &[(&[("http.method", "GET")], -2.5, t - 2_000)],
+            &[(1.0, anchor)],
+            &[(&[("http.method", "GET")], -2.5, anchor - 2_000)],
         )
         .encode_to_vec();
         let mut negative_zero = vec![0x11];
         negative_zero.extend_from_slice(&(-0.0f64).to_le_bytes());
         negative_zero.push(0x18);
-        prost::encoding::encode_varint((t - 1_000) as u64, &mut negative_zero);
+        prost::encoding::encode_varint((anchor - 1_000) as u64, &mut negative_zero);
         let decoded = Exemplar::decode(negative_zero.as_slice()).expect("an exemplar");
         assert_eq!(decoded.value.to_bits(), (-0.0f64).to_bits());
         ts.extend_from_slice(&field(3, &negative_zero));
@@ -3437,13 +3452,13 @@ async fn remote_write_exemplar_names_and_values_are_answered_as_sent() {
     );
     let path = format!(
         "/api/v1/query_exemplars?query=v&start={}&end={}",
-        (t - 60_000) / 1_000,
-        (t + 60_000) / 1_000
+        (anchor - 60_000) / 1_000,
+        (anchor + 60_000) / 1_000
     );
     let want = format!(
         r#"{{"status":"success","data":[{{"seriesLabels":{{"__name__":"v","job":"d"}},"exemplars":[{{"labels":{{"http.method":"GET"}},"value":"-2.5","timestamp":{}}},{{"labels":{{}},"value":"-0","timestamp":{}}}]}}]}}"#,
-        (t - 2_000) / 1_000,
-        (t - 1_000) / 1_000
+        (anchor - 2_000) / 1_000,
+        (anchor - 1_000) / 1_000
     );
     let last = poll_until_501(port, &path, &want);
     drop(guard);
@@ -3466,7 +3481,7 @@ async fn an_otlp_end_of_series_marker_stops_the_series() {
     drop_db(db).await;
     let port: u16 = 31_534;
     let guard = spawn_prom_server(port, db, &[]);
-    let t = anchor_495();
+    let anchor = anchor_495();
     let ns = |ms: i64| (ms * 1_000_000).to_string();
     let push = |otlp: String| {
         let (status, body) =
@@ -3478,51 +3493,51 @@ async fn an_otlp_end_of_series_marker_stops_the_series() {
     let state =
         |s: &str| format!(r#""attributes":[{{"key":"state","value":{{"stringValue":"{s}"}}}}]"#);
 
-    // P1 at t.
-    let at = ns(t);
+    // P1 at the anchor.
+    let at = ns(anchor);
     push(format!(
         r#"{{"resourceMetrics":[{{{resource},"scopeMetrics":[{{"metrics":[
              {{"name":"stale_end_g","gauge":{{"dataPoints":[
-               {{"timeUnixNano":"{at}","asDouble":3,{r}}},
-               {{"timeUnixNano":"{at}","asDouble":4,{s}}}]}}}},
+               {{"timeUnixNano":"{at}","asDouble":3,{state_r}}},
+               {{"timeUnixNano":"{at}","asDouble":4,{state_s}}}]}}}},
              {{"name":"stale_end_requests","sum":{{"aggregationTemporality":2,"isMonotonic":true,
                "dataPoints":[{{"timeUnixNano":"{at}","asDouble":10}}]}}}},
              {{"name":"stale_end_h","histogram":{{"aggregationTemporality":2,"dataPoints":[
                {{"timeUnixNano":"{at}","count":"2","sum":1.5,
                  "bucketCounts":["1","1"],"explicitBounds":[1]}}]}}}}
            ]}}]}}]}}"#,
-        r = state("R"),
-        s = state("S"),
+        state_r = state("R"),
+        state_s = state("S"),
     ));
 
-    // P2 at t + 15 s: three markers with no value, and S's next value.
-    let at = ns(t + 15_000);
+    // P2 at the anchor + 15 s: three markers with no value, and S's next value.
+    let at = ns(anchor + 15_000);
     push(format!(
         r#"{{"resourceMetrics":[{{{resource},"scopeMetrics":[{{"metrics":[
              {{"name":"stale_end_g","gauge":{{"dataPoints":[
-               {{"timeUnixNano":"{at}","flags":1,{r}}},
-               {{"timeUnixNano":"{at}","asDouble":4,{s}}}]}}}},
+               {{"timeUnixNano":"{at}","flags":1,{state_r}}},
+               {{"timeUnixNano":"{at}","asDouble":4,{state_s}}}]}}}},
              {{"name":"stale_end_requests","sum":{{"aggregationTemporality":2,"isMonotonic":true,
                "dataPoints":[{{"timeUnixNano":"{at}","flags":1}}]}}}},
              {{"name":"stale_end_h_count","gauge":{{"dataPoints":[
                {{"timeUnixNano":"{at}","flags":1}}]}}}}
            ]}}]}}]}}"#,
-        r = state("R"),
-        s = state("S"),
+        state_r = state("R"),
+        state_s = state("S"),
     ));
 
-    // S's point at t + 15 s is in P2's block, so P2 has landed once it
+    // S's point at the anchor + 15 s is in P2's block, so P2 has landed once it
     // is counted, whatever happened to the markers.
     let wait = format!(
         "/api/v1/query?query={}&time={}",
         urlencode_query(r#"count_over_time(stale_end_g{state="S"}[1m])"#),
-        (t + 20_000) as f64 / 1000.0
+        (anchor + 20_000) as f64 / 1000.0
     );
     wait_for_body(port, &wait, |json| {
         json["data"]["result"][0]["value"][1].as_str() == Some("2")
     });
 
-    let at = t + 30_000;
+    let at = anchor + 30_000;
     let values = |q: &str| -> Vec<String> {
         instant_495(port, q, at)
             .into_iter()
@@ -3546,7 +3561,7 @@ async fn an_otlp_end_of_series_marker_stops_the_series() {
     );
     assert_eq!(values("stale_end_h_count"), Vec::<String>::new(), "Q5");
     assert_eq!(values("stale_end_h_sum"), vec!["1.5"], "Q6");
-    let range = range_between(port, r#"stale_end_g{state="R"}"#, t, t + 60_000);
+    let range = range_between(port, r#"stale_end_g{state="R"}"#, anchor, anchor + 60_000);
     assert_eq!(range.len(), 1, "Q7: {range:?}");
     assert_eq!(range[0].1, vec!["3"], "Q7");
     drop(guard);

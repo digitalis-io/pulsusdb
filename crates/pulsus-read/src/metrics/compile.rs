@@ -395,11 +395,11 @@ impl Lower<Pql> for NodeLower {
     /// Past the node the statement was sent for, no further link is in it.
     fn apply(
         &self,
-        s: &PqlLink,
+        link: &PqlLink,
         mut rel: Relation<Pql>,
         _cx: &LowerCx<'_, Pql>,
     ) -> Result<Relation<Pql>, ReadError> {
-        if let PqlLink::Node(NodeKind::Aggregate(_, _, pos)) = s
+        if let PqlLink::Node(NodeKind::Aggregate(_, _, pos)) = link
             && rel.shape == (PqlShape::GroupedRuns { node: Some(*pos) })
         {
             rel.shape = PqlShape::GroupedRuns { node: None };

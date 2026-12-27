@@ -1307,7 +1307,7 @@ impl std::fmt::Display for MemberIds {
 struct SqlCount(&'static str);
 
 impl super::super::grouped::MemberCounts for SqlCount {
-    type B = String;
+    type Comparison = String;
     fn positive(&self) -> String {
         format!("{} > 0", self.0)
     }

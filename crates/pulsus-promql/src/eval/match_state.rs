@@ -423,7 +423,7 @@ fn pair_value(
     Some(if ctx.op.is_comparison() && ctx.bool_modifier {
         (f64::from(elem.keep), None, true)
     } else {
-        (elem.v, elem.h, elem.keep)
+        (elem.value, elem.histogram, elem.keep)
     })
 }
 

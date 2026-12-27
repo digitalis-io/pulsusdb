@@ -114,20 +114,20 @@ impl RunForm {
 /// P4a2: a count a run form is judged over: a number here, a statement's
 /// column in `render::grouped`. `B` is what a comparison of two counts is.
 pub trait MemberCounts {
-    type B;
-    fn positive(&self) -> Self::B;
-    fn equals(&self, other: &Self) -> Self::B;
-    fn and(left: Self::B, right: Self::B) -> Self::B;
+    type Comparison;
+    fn positive(&self) -> Self::Comparison;
+    fn equals(&self, other: &Self) -> Self::Comparison;
+    fn and(left: Self::Comparison, right: Self::Comparison) -> Self::Comparison;
 }
 
 /// P4a2: the one definition of "every group has exactly one member, and
 /// there is one", over numbers or statement columns.
-pub fn every_group_one_member<C: MemberCounts>(members: C, groups: C) -> C::B {
+pub fn every_group_one_member<C: MemberCounts>(members: C, groups: C) -> C::Comparison {
     C::and(members.positive(), members.equals(&groups))
 }
 
 impl MemberCounts for usize {
-    type B = bool;
+    type Comparison = bool;
     fn positive(&self) -> bool {
         *self > 0
     }
