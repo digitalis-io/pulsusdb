@@ -4,8 +4,8 @@
 //!
 //! Two shapes, at any node of the query:
 //!
-//! - **shape B** (#549): `min`/`max`/`count`/`group` over a plain instant
-//!   selector, one run statement;
+//! - **shape B** (#549, #989): `sum`/`avg`/`min`/`max`/`count`/`group` over a
+//!   plain instant selector, one run statement;
 //! - **shape A** (#579): `sum`/`avg`/`count`/`min`/`max` over
 //!   `rate`/`irate`/`increase` of a plain range selector, one statement
 //!   per node, returning one row per group per step.
