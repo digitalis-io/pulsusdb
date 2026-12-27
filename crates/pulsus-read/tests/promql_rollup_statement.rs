@@ -475,6 +475,13 @@ fn level_statement(
         Set::List(&list)
     };
     let hist_parts = hist_part(names, (lo, hi));
+    let grid = Grid {
+        start_ms: start,
+        step_ms: case.step,
+        points: case.points,
+        lookback_ms: 300_000,
+        later_ms: Some(0),
+    };
     let side = SideSql {
         tenant: &tenant,
         samples_table: "metric_samples",
@@ -487,6 +494,7 @@ fn level_statement(
         func: case.func,
         range_ms: case.range,
         scale: case.scale,
+        grid,
         window: (lo, hi),
         level: Some(LevelRead {
             table: &table,
@@ -498,12 +506,6 @@ fn level_statement(
             }),
             markers_hi: hi,
         }),
-    };
-    let grid = Grid {
-        start_ms: start,
-        step_ms: case.step,
-        points: case.points,
-        lookback_ms: 300_000,
     };
     level_aggregate_statement(
         &side,
@@ -567,6 +569,13 @@ fn render(fx: &Fixture, case: &Case) -> Rendered {
     let table = format!("metric_samples_{}s{suffix}", case.res / 1000);
     let hist_table = format!("metric_hist_samples{suffix}");
     let hist_parts = hist_part(Set::List(&list), (lo, hi));
+    let grid = Grid {
+        start_ms: start,
+        step_ms: case.step,
+        points: case.points,
+        lookback_ms: 300_000,
+        later_ms: Some(0),
+    };
     let side = SideSql {
         tenant: &tenant,
         samples_table: "metric_samples",
@@ -579,6 +588,7 @@ fn render(fx: &Fixture, case: &Case) -> Rendered {
         func: case.func,
         range_ms: case.range,
         scale: case.scale,
+        grid,
         window: (lo, hi),
         level: Some(LevelRead {
             table: &table,
@@ -590,12 +600,6 @@ fn render(fx: &Fixture, case: &Case) -> Rendered {
             }),
             markers_hi: hi,
         }),
-    };
-    let grid = Grid {
-        start_ms: start,
-        step_ms: case.step,
-        points: case.points,
-        lookback_ms: 300_000,
     };
     let after = level_aggregate_fetch(
         &side,
@@ -609,7 +613,7 @@ fn render(fx: &Fixture, case: &Case) -> Rendered {
         },
         false,
     );
-    let steps_after = series_steps(&side, grid);
+    let steps_after = series_steps(&side, grid).to_string();
     let steps_before = before::series_steps(&side, grid);
     assert_eq!(
         after.matches(&steps_after).count(),
@@ -1031,6 +1035,7 @@ async fn keyed(client: &ChClient, case: &Case, end: i64, sql: &str) -> Result<Ve
             step_ms: case.step,
             points: case.points,
             lookback_ms: 300_000,
+            later_ms: Some(0),
         },
         range_ms: case.range,
     };
@@ -1768,6 +1773,7 @@ async fn l4_every_statement_folds_its_members_in_id_order() {
         step_ms: step,
         points: 51,
         lookback_ms: 300_000,
+        later_ms: Some(0),
     };
     let fold =
         "  arraySum(arrayMap((x, j) -> round(x) * pow(10, j - 1), vs, arrayEnumerate(vs))) AS agg";
@@ -1802,6 +1808,7 @@ async fn l4_every_statement_folds_its_members_in_id_order() {
                 func: PushedRangeFn::Rate,
                 range_ms: step,
                 scale: None,
+                grid,
                 window,
                 level: Some(LevelRead {
                     table: "metric_samples_720s",

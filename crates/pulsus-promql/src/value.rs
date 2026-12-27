@@ -983,6 +983,31 @@ mod t_p4a_11 {
         })
     }
 
+    /// **T-P7b-6** (issue #989 step P7b): a node whose step is 0 holds one
+    /// vector, which answers every time, stamped with it, by either answer.
+    #[test]
+    fn t_p7b_6_an_answer_that_holds_is_read_at_any_time() {
+        let step: Vec<Vec<InstantSample>> = steps().into_iter().take(1).collect();
+        let want: Vec<u64> = step[0].iter().map(|sample| sample.v.to_bits()).collect();
+        for answer in [
+            NodeAnswer::Spans(Box::new(spans_of(&step))),
+            NodeAnswer::Steps(step.clone()),
+        ] {
+            let node = PushedNode {
+                step_ms: 0,
+                ..node(answer)
+            };
+            assert_eq!(node.vectors().len(), 1);
+            let mut cursors = NodeCursors::default();
+            for t_ms in [500, -20, 0, 100, i64::MAX] {
+                let got = bits(node.vector_at(t_ms, &mut cursors)).expect("an answer");
+                assert!(got.iter().all(|(_, stamp, _)| *stamp == t_ms), "{t_ms}");
+                let values: Vec<u64> = got.iter().map(|(_, _, value)| *value).collect();
+                assert_eq!(values, want, "{t_ms}");
+            }
+        }
+    }
+
     /// **T-P4a-11**: the spans answer equals the steps answer at every
     /// index, read forward, backward and out of order through one cursor;
     /// off-grid and past-the-grid reads are `None`.

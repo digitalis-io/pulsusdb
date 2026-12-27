@@ -1576,6 +1576,38 @@ mod tests {
         );
     }
 
+    /// **T-P7b-13** (issue #989 step P7b): the level is chosen for the time
+    /// the selector is read at: its first step's, or its `@`, less its
+    /// offset; a step off the buckets is no matter under an `@`.
+    #[test]
+    fn t_p7b_13_a_shifted_selectors_level_is_its_windows() {
+        let lv = defaults(5);
+        let pin = |ms: i64| format!("@ {}", ms / 1_000);
+        for (shift, step, want) in [
+            (String::new(), 12 * MIN, Some(720_000)),
+            ("offset 24m".into(), 12 * MIN, Some(720_000)),
+            ("offset -12m".into(), 12 * MIN, Some(720_000)),
+            ("offset 1m".into(), 12 * MIN, Some(60_000)),
+            ("offset 90s".into(), 12 * MIN, None),
+            ("offset 24m".into(), 90_000, None),
+            (pin(BASE), 90_000, Some(720_000)),
+            (pin(BASE + MIN), 90_000, Some(60_000)),
+            (
+                format!("{} offset 1m", pin(BASE + MIN)),
+                90_000,
+                Some(720_000),
+            ),
+            (format!("{} offset 90s", pin(BASE)), 90_000, None),
+        ] {
+            let query = format!("rate(x[12m] {shift})");
+            assert_eq!(
+                routed(&query, BASE, DAY, step, &lv),
+                want,
+                "{query}, {step}"
+            );
+        }
+    }
+
     /// The range `round_counter_range` reads the query's one selector
     /// with, on the request's grid at the resolution its range selects.
     fn rounded(promql: &str, start: i64, range: i64, step: i64, lv: &Levels) -> Option<i64> {

@@ -1976,7 +1976,7 @@ impl MetricsEngine {
                 // The first bad step's one-point grid, built once: the
                 // verdict reads it and the request's errors are ordered by
                 // it.
-                let at = join.grid.point(at);
+                let at = join.grid().point(at);
                 if let Some(stmt) = self.render_verdict(cq, join, spec, &sides, at)
                     && self.limits().fits_text(stmt.sql())
                 {
@@ -5841,6 +5841,8 @@ pub(super) struct SideSpec<'a> {
     pub(super) range_ms: i64,
     pub(super) scale: Option<f64>,
     pub(super) metric_name: &'a str,
+    /// The side's own grid, its selector's.
+    pub(super) grid: super::grouped::Grid,
 }
 
 /// P4b: what [`MetricsEngine::fit_node`] is given of a node, which its form
@@ -9269,12 +9271,20 @@ mod tests {
         use super::super::grouped::{
             Arm, Grid, JoinOp, JoinShape, JoinSide, MatchSpec, PushedRangeFn, RangeAggOp,
         };
+        let grid = Grid {
+            start_ms: 0,
+            step_ms: 60_000,
+            points: 3,
+            lookback_ms: 300_000,
+            later_ms: Some(0),
+        };
         let side = |selector: usize, name: &str| JoinSide {
             func: PushedRangeFn::Rate,
             selector,
             metric_name: name.to_string(),
             range_ms: 300_000,
             scale: None,
+            grid,
             arm: Arm::Raw,
         };
         JoinShape {
@@ -9284,12 +9294,6 @@ mod tests {
             bool_modifier: false,
             lhs: side(0, "a"),
             rhs: side(1, "b"),
-            grid: Grid {
-                start_ms: 0,
-                step_ms: 60_000,
-                points: 3,
-                lookback_ms: 300_000,
-            },
             matching: Some(MatchSpec {
                 on: true,
                 labels: vec!["job".to_string()],
@@ -9345,6 +9349,7 @@ mod tests {
             step_ms: 60_000,
             points: 3,
             lookback_ms: 300_000,
+            later_ms: Some(0),
         };
         let push = || GroupedPush {
             op: GroupedOp::Max,
@@ -9445,6 +9450,7 @@ mod tests {
                             step_ms: 60_000,
                             points: 3,
                             lookback_ms: 300_000,
+                            later_ms: Some(0),
                         },
                         range_ms: 300_000,
                     },
@@ -9497,6 +9503,7 @@ mod tests {
                 step_ms: 60_000,
                 points: 3,
                 lookback_ms: 300_000,
+                later_ms: Some(0),
             },
             expr_pos: 0,
             instant: false,
@@ -9585,6 +9592,7 @@ mod tests {
                 step_ms: 60_000,
                 points: 10,
                 lookback_ms: 300_000,
+                later_ms: Some(0),
             },
             expr_pos: 0,
             instant: false,
@@ -9638,6 +9646,7 @@ mod tests {
                 step_ms: 60_000,
                 points: 10,
                 lookback_ms: 300_000,
+                later_ms: Some(0),
             },
             expr_pos: 0,
             instant: false,
@@ -11784,6 +11793,7 @@ mod tests {
                         step_ms: 1,
                         points: 1,
                         lookback_ms: 300_000,
+                        later_ms: Some(0),
                     },
                     expr_pos: 0,
                     instant: true,
@@ -14185,8 +14195,8 @@ pub(super) mod verdict_tests {
             ),
             // A node's rows, told apart here by the evaluator alone; the
             // explain, elsewhere, takes a level instant's selector.
-            ("Rows::Instant {", &["answer", "of_instant"]),
-            ("Rows::Range {", &["run_push", "answer"]),
+            ("Rows::Instant {", &["grid", "answer", "of_instant"]),
+            ("Rows::Range {", &["run_push", "grid", "answer"]),
             (".answer(&token)", &["nodes_offloaded"]),
             // An instant's runs, direct or followed: one reader, given the
             // statement or none.
@@ -14461,6 +14471,7 @@ pub(super) mod verdict_tests {
     /// no larger than step 9b-6's (9b-4: 224 bytes, 8 of them the set its
     /// statement now holds), what it comes back as than step 9a's; and step
     /// 9b-7: a kept node's rows, held until they are evaluated, than theirs.
+    /// Step P7b: each holds a grid, 16 bytes larger.
     #[test]
     fn u9a_3_a_staged_push_is_no_larger() {
         let (pending, sent, kept) = (
@@ -14469,15 +14480,16 @@ pub(super) mod verdict_tests {
             std::mem::size_of::<super::NodeRows>(),
         );
         assert!(
-            pending <= 232 && sent <= 368 && kept <= 304,
+            pending <= 248 && sent <= 376 && kept <= 320,
             "StagedNode {pending} (9b-4 224), Sent {sent} (9a 368), NodeRows {kept} (9a 368)"
         );
     }
 
     /// **U9b4-2** (issue #989 step 9b-4): the staged record borrows
     /// nothing, and one node's dispatch, which holds the record while it
-    /// runs, is no larger than step 9b-3's 2,584 bytes (this toolchain, the
-    /// test profile), so a request of any number of nodes holds no more.
+    /// runs, is no larger than it needs (step 9b-3: 2,584 bytes; step P6a's
+    /// 2,536 and, for the grid of step P7b, 64 more; this toolchain, the test
+    /// profile), so a request of any number of nodes holds no more.
     #[test]
     fn u9b4_2_a_staged_nodes_dispatch_is_no_larger() {
         use super::{MatchJoin, MetricsEngine, SampleBudget, StagedNode};
@@ -14489,7 +14501,7 @@ pub(super) mod verdict_tests {
         }
         owned::<StagedNode>();
         let got = sent(|e, n, j, b| e.run_push(n, j, b));
-        assert!(got <= 2_552, "U9b4-2: {got} (9b-3 2,584)");
+        assert!(got <= 2_600, "U9b4-2: {got} (9b-3 2,584)");
     }
 
     /// **U9b1-1** (issue #989 step 9b-1): `fit_node` is the one fit of a
@@ -15311,7 +15323,9 @@ pub(crate) mod statement_tests {
         assert_eq!(size_of::<Statement>(), size_of::<String>(), "Statement");
         for (name, got, base) in [
             ("SelectorFetchPlan", size_of::<SelectorFetchPlan>(), 120),
-            ("StagedNode", size_of::<StagedNode>(), 240),
+            // Issue #989 steps P6a and P7b: + a fold's number and the grid's
+            // shift (16 bytes each).
+            ("StagedNode", size_of::<StagedNode>(), 248),
             ("RollupFetch", size_of::<RollupFetch>(), 168),
             // Issue #989 step P9: + part W's fact (8 bytes with padding).
             ("Again", size_of::<Again>(), 104),
@@ -15549,6 +15563,7 @@ pub(crate) mod statement_tests {
                 step_ms: 60_000,
                 points: 61,
                 lookback_ms: 300_000,
+                later_ms: Some(0),
             },
             range_ms: 300_000,
         };
@@ -15980,6 +15995,7 @@ pub(crate) mod statement_tests {
                 step_ms: 60_000,
                 points: 2,
                 lookback_ms: 300_000,
+                later_ms: Some(0),
             },
             range_ms: 300_000,
         };
