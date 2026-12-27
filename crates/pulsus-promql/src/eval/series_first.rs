@@ -54,8 +54,8 @@ enum Func {
 impl Func {
     /// The function, source and annotation position of a `RangeFn` or a
     /// parameterless `OverTime` node.
-    fn of(e: &PlanExpr) -> Option<(Func, &RangeSource, usize)> {
-        match e {
+    fn of(expr: &PlanExpr) -> Option<(Func, &RangeSource, usize)> {
+        match expr {
             PlanExpr::RangeFn {
                 func,
                 source,
@@ -120,7 +120,7 @@ fn non_stale(samples: &[Sample]) -> Cow<'_, [Sample]> {
     }
 }
 
-/// Calls `f(k, t, v)` for each step `k` at time `t` where `func` has a
+/// Calls `visit(step, t_ms, value)` for each step where `func` has a
 /// value over the series' window `(eff_t − range, eff_t]`. `None` when a
 /// call raises an annotation or answers a histogram: the caller leaves the
 /// node or root to the step loop. Cancellation is checked before each
@@ -132,27 +132,27 @@ fn series_values(
     samples: &[Sample],
     name: &str,
     pos: usize,
-    p: &PlanParams,
+    params: &PlanParams,
     cancel: &CancelToken,
-    mut f: impl FnMut(usize, i64, f64),
+    mut visit: impl FnMut(usize, i64, f64),
 ) -> Result<Option<()>, PromqlError> {
     let mut annos = Annotations::new();
     let (mut lo, mut hi) = (0usize, 0usize);
     // Issue #964: `rate` and `increase` find the series' counter drops
-    // once; `d` is the first position in `drops` holding a `j > lo`.
+    // once; `dropped` is the first position in `drops` holding a `j > lo`.
     let drops = if matches!(func, Func::Range(RangeFn::Rate | RangeFn::Increase)) {
         super::window::drops(samples)
     } else {
         Vec::new()
     };
-    let mut d = 0usize;
-    let mut k = 0usize;
-    let mut t = p.start_ms;
-    while t <= p.end_ms {
+    let mut dropped = 0usize;
+    let mut step = 0usize;
+    let mut t_ms = params.start_ms;
+    while t_ms <= params.end_ms {
         if cancel.is_cancelled() {
             return Err(PromqlError::Cancelled);
         }
-        let (eff_t, range, _) = window_end(sel, t);
+        let (eff_t, range, _) = window_end(sel, t_ms);
         let Some(range) = range else {
             return Ok(None);
         };
@@ -168,40 +168,40 @@ fn series_values(
         #[cfg(test)]
         super::tests::sf_probe::window();
         let value = match func {
-            Func::Range(r @ (RangeFn::Rate | RangeFn::Increase | RangeFn::Delta)) => {
+            Func::Range(range_fn @ (RangeFn::Rate | RangeFn::Increase | RangeFn::Delta)) => {
                 // `summarize_counter` then `finish_extrapolated`, the step
                 // arm's float branch, with the corrections taken from the
                 // drops found once.
-                while d < drops.len() && drops[d] <= lo {
-                    d += 1;
+                while dropped < drops.len() && drops[dropped] <= lo {
+                    dropped += 1;
                 }
                 match (window.first(), window.last()) {
                     (Some(first), Some(last)) => {
-                        let is_counter = r != RangeFn::Delta;
-                        let mut w = super::window::WindowSummary::empty(
+                        let is_counter = range_fn != RangeFn::Delta;
+                        let mut summary = super::window::WindowSummary::empty(
                             hi - lo,
                             (first.t_ms, first.v),
                             (last.t_ms, last.v),
                         );
                         if is_counter {
-                            w.corrections =
-                                super::window::corrections(samples, &drops[d..], lo, hi);
+                            summary.corrections =
+                                super::window::corrections(samples, &drops[dropped..], lo, hi);
                         }
                         super::window::finish_extrapolated(
-                            &w,
+                            &summary,
                             range,
                             lower,
                             eff_t,
                             is_counter,
-                            r == RangeFn::Rate,
+                            range_fn == RangeFn::Rate,
                         )
                         .map(Some)
                     }
                     _ => None,
                 }
             }
-            Func::Range(r) => hist_range_fns::eval_range_fn_hist(
-                r,
+            Func::Range(range_fn) => hist_range_fns::eval_range_fn_hist(
+                range_fn,
                 window,
                 RangeWindow {
                     range_ms: range,
@@ -217,31 +217,31 @@ fn series_values(
                 RangeValue::Float(v) => Some(v),
                 RangeValue::Histogram(_) => None,
             }),
-            Func::OverTime(o) => hist_range_fns::eval_over_time_hist(
-                o, window, None, name, pos, &mut annos,
-            )
-            .map(|v| match v {
-                OverTimeValue::Float(v) => Some(v),
-                OverTimeValue::Histogram(_) => None,
-            }),
+            Func::OverTime(over_fn) => {
+                hist_range_fns::eval_over_time_hist(over_fn, window, None, name, pos, &mut annos)
+                    .map(|v| match v {
+                        OverTimeValue::Float(v) => Some(v),
+                        OverTimeValue::Histogram(_) => None,
+                    })
+            }
         };
         if !annos.is_empty() {
             return Ok(None);
         }
         match value {
-            Some(Some(v)) => f(k, t, v),
+            Some(Some(v)) => visit(step, t_ms, v),
             Some(None) => return Ok(None),
             None => {}
         }
-        t += p.step_ms;
-        k += 1;
+        t_ms += params.step_ms;
+        step += 1;
     }
     Ok(Some(()))
 }
 
 /// The steps of the query's grid.
-fn step_count(p: &PlanParams) -> usize {
-    usize::try_from((p.end_ms - p.start_ms) / p.step_ms + 1).unwrap_or(0)
+fn step_count(params: &PlanParams) -> usize {
+    usize::try_from((params.end_ms - params.start_ms) / params.step_ms + 1).unwrap_or(0)
 }
 
 /// The bound's held bytes, for the tests' probe.
@@ -269,24 +269,24 @@ pub(super) fn prepare_nodes(
     root: &PlanExpr,
     selectors: &[SelectorSpec],
     data: &EvalData<'_>,
-    p: &PlanParams,
+    params: &PlanParams,
     caches: &EvalCaches,
 ) -> Result<HashMap<usize, PushedNode>, PromqlError> {
     let mut out = HashMap::new();
-    if p.step_ms > 0 {
+    if params.step_ms > 0 {
         if caches.cancel.is_cancelled() {
             return Err(PromqlError::Cancelled);
         }
-        walk(root, selectors, data, p, caches, &mut out)?;
+        walk(root, selectors, data, params, caches, &mut out)?;
     }
     Ok(out)
 }
 
 fn walk(
-    e: &PlanExpr,
+    parent: &PlanExpr,
     selectors: &[SelectorSpec],
     data: &EvalData<'_>,
-    p: &PlanParams,
+    params: &PlanParams,
     caches: &EvalCaches,
     out: &mut HashMap<usize, PushedNode>,
 ) -> Result<(), PromqlError> {
@@ -294,7 +294,7 @@ fn walk(
     if !caches.step_invariant_marked.is_empty()
         && caches
             .step_invariant_marked
-            .contains(&(e as *const PlanExpr))
+            .contains(&(parent as *const PlanExpr))
     {
         return Ok(());
     }
@@ -305,12 +305,12 @@ fn walk(
         grouping,
         self_pos,
         ..
-    } = e
+    } = parent
         && folds(*op)
         && let Some((func, source, pos)) = Func::of(expr)
         && let Some(sel) = plain_selector(source, selectors)
-        && data.base.pushed(*self_pos, p.start_ms).is_none()
-        && data.base.pushed(*self_pos, p.end_ms).is_none()
+        && data.base.pushed(*self_pos, params.start_ms).is_none()
+        && data.base.pushed(*self_pos, params.end_ms).is_none()
     {
         if let Some(node) = aggregate(
             *op,
@@ -319,7 +319,7 @@ fn walk(
             grouping.as_ref(),
             pos,
             data,
-            p,
+            params,
             &caches.cancel,
         )? {
             // The map that holds the prepared nodes, by its growth.
@@ -337,7 +337,7 @@ fn walk(
         }
         return Ok(());
     }
-    match e {
+    match parent {
         // An `info()` base is evaluated at every step before stepping.
         PlanExpr::Info { .. } => Ok(()),
         // Below these there is only a selector or a subquery.
@@ -346,19 +346,19 @@ fn walk(
         | PlanExpr::OverTime { .. }
         | PlanExpr::AbsentOverTime { .. } => Ok(()),
         PlanExpr::OverTimeParam { args, .. } => {
-            for a in args {
-                walk(a, selectors, data, p, caches, out)?;
+            for arg in args {
+                walk(arg, selectors, data, params, caches, out)?;
             }
             Ok(())
         }
         _ => {
-            let mut r = Ok(());
-            for_each_child(e, &mut |c| {
-                if r.is_ok() {
-                    r = walk(c, selectors, data, p, caches, out);
+            let mut walked = Ok(());
+            for_each_child(parent, &mut |c| {
+                if walked.is_ok() {
+                    walked = walk(c, selectors, data, params, caches, out);
                 }
             });
-            r
+            walked
         }
     }
 }
@@ -385,18 +385,18 @@ fn aggregate(
     grouping: Option<&Grouping>,
     pos: usize,
     data: &EvalData<'_>,
-    p: &PlanParams,
+    params: &PlanParams,
     cancel: &CancelToken,
 ) -> Result<Option<PushedNode>, PromqlError> {
     // Issue #964 part 3b: each op folds into a slot holding only its fields.
-    let a = (func, sel, grouping, pos, data, p, cancel);
+    let aggregate_args = (func, sel, grouping, pos, data, params, cancel);
     match op {
-        AggOp::Sum => aggregate_with::<SumFold>(a),
-        AggOp::Avg => aggregate_with::<AvgFold>(a),
-        AggOp::Min => aggregate_with::<MinFold>(a),
-        AggOp::Max => aggregate_with::<MaxFold>(a),
-        AggOp::Count => aggregate_with::<CountFold>(a),
-        AggOp::Group => aggregate_with::<GroupFold>(a),
+        AggOp::Sum => aggregate_with::<SumFold>(aggregate_args),
+        AggOp::Avg => aggregate_with::<AvgFold>(aggregate_args),
+        AggOp::Min => aggregate_with::<MinFold>(aggregate_args),
+        AggOp::Max => aggregate_with::<MaxFold>(aggregate_args),
+        AggOp::Count => aggregate_with::<CountFold>(aggregate_args),
+        AggOp::Group => aggregate_with::<GroupFold>(aggregate_args),
         // `folds` admits only the six operators above.
         _ => Ok(None),
     }
@@ -414,7 +414,7 @@ type AggArgs<'a, 'b> = (
 
 /// [`aggregate`] for one operator's fold `A`.
 fn aggregate_with<A: Fold>(
-    (func, sel, grouping, pos, data, p, cancel): AggArgs<'_, '_>,
+    (func, sel, grouping, pos, data, params, cancel): AggArgs<'_, '_>,
 ) -> Result<Option<PushedNode>, PromqlError> {
     #[cfg(test)]
     super::tests::sf_probe::prepared();
@@ -422,19 +422,19 @@ fn aggregate_with<A: Fold>(
     if !all_floats(read) {
         return Ok(None);
     }
-    let steps = step_count(p);
+    let steps = step_count(params);
     let mut index: HashMap<(Labels, Option<String>), usize> = HashMap::new();
     let mut groups: Vec<Group<A>> = Vec::new();
-    for s in read {
-        let samples = non_stale(&s.samples);
-        let name = s.metric_name.as_deref().or(sel.metric_name.as_deref());
-        let key = group_key_of(&s.labels, name, grouping);
+    for series in read {
+        let samples = non_stale(&series.samples);
+        let name = series.metric_name.as_deref().or(sel.metric_name.as_deref());
+        let key = group_key_of(&series.labels, name, grouping);
         let mut bytes = 0usize;
-        let g = match index.get(&key) {
+        let group = match index.get(&key) {
             Some(&g) => g,
             None => {
                 let (map_cap, list_cap) = (index.capacity(), groups.capacity());
-                let g = groups.len();
+                let group = groups.len();
                 groups.push(Group {
                     labels: key.0.clone(),
                     name: key.1.clone(),
@@ -442,29 +442,29 @@ fn aggregate_with<A: Fold>(
                     filled: 0,
                 });
                 bytes += held_label_bytes(&key.0, key.1.as_ref())
-                    + held_label_bytes(&groups[g].labels, groups[g].name.as_ref())
-                    + groups[g].slots.capacity() * size_of::<Option<A>>();
-                index.insert(key, g);
+                    + held_label_bytes(&groups[group].labels, groups[group].name.as_ref())
+                    + groups[group].slots.capacity() * size_of::<Option<A>>();
+                index.insert(key, group);
                 bytes += map_table_bytes(index.capacity(), size_of::<GroupEntry>())
                     - map_table_bytes(map_cap, size_of::<GroupEntry>())
                     + (groups.capacity() - list_cap) * size_of::<Group<A>>();
-                g
+                group
             }
         };
-        let Group { slots, filled, .. } = &mut groups[g];
+        let Group { slots, filled, .. } = &mut groups[group];
         let folded = series_values(
             func,
             sel,
             &samples,
             name.unwrap_or(""),
             pos,
-            p,
+            params,
             cancel,
-            |k, _, v| match &mut slots[k] {
-                Some(acc) => acc.fold(v, false),
+            |step, _, value| match &mut slots[step] {
+                Some(acc) => acc.fold(value, false),
                 slot @ None => {
                     let mut acc = A::fresh();
-                    acc.fold(v, true);
+                    acc.fold(value, true);
                     *slot = Some(acc);
                     *filled += 1;
                 }
@@ -478,7 +478,7 @@ fn aggregate_with<A: Fold>(
         #[cfg(test)]
         super::tests::sf_probe::on_node_series(
             held(cancel),
-            std::ptr::eq(s, read.last().unwrap()),
+            std::ptr::eq(series, read.last().unwrap()),
             || prepared_bytes(Some(&index), &groups, &Vec::new()),
             &index,
             &groups,
@@ -497,31 +497,31 @@ fn aggregate_with<A: Fold>(
     // When every group has every step, each step's vector holds them all;
     // otherwise each is sized to the groups with a value at its step.
     let full = groups.iter().all(|g| g.filled == steps);
-    for k in 0..steps {
-        let t_ms = p.start_ms + k as i64 * p.step_ms;
-        let n = if full {
+    for step in 0..steps {
+        let t_ms = params.start_ms + step as i64 * params.step_ms;
+        let count = if full {
             groups.len()
         } else {
-            groups.iter().filter(|g| g.slots[k].is_some()).count()
+            groups.iter().filter(|g| g.slots[step].is_some()).count()
         };
-        let mut v = Vec::with_capacity(n);
+        let mut vector = Vec::with_capacity(count);
         let mut bytes = 0usize;
-        for g in &groups {
-            if let Some(acc) = &g.slots[k] {
-                let s = InstantSample {
-                    labels: g.labels.clone(),
-                    metric_name: g.name.clone(),
+        for group in &groups {
+            if let Some(acc) = &group.slots[step] {
+                let sample = InstantSample {
+                    labels: group.labels.clone(),
+                    metric_name: group.name.clone(),
                     drop_name,
                     t_ms,
                     v: acc.value(),
                     h: None,
                 };
-                bytes += held_label_bytes(&s.labels, s.metric_name.as_ref());
-                v.push(s);
+                bytes += held_label_bytes(&sample.labels, sample.metric_name.as_ref());
+                vector.push(sample);
             }
         }
-        bytes += v.capacity() * size_of::<InstantSample>();
-        outer.push(v);
+        bytes += vector.capacity() * size_of::<InstantSample>();
+        outer.push(vector);
         bytes += (outer.capacity() - outer_charged) * size_of::<Vec<InstantSample>>();
         outer_charged = outer.capacity();
         cancel.charge(bytes as u64);
@@ -544,8 +544,8 @@ fn aggregate_with<A: Fold>(
         outer.iter().map(|v| (v.capacity() - v.len()) as u64).sum(),
     );
     Ok(Some(PushedNode {
-        start_ms: p.start_ms,
-        step_ms: p.step_ms,
+        start_ms: params.start_ms,
+        step_ms: params.step_ms,
         answer: crate::value::NodeAnswer::Steps(outer),
         annotations: Annotations::new(),
     }))
@@ -560,9 +560,10 @@ fn prepared_bytes<A>(
     groups: &Vec<Group<A>>,
     outer: &Vec<Vec<InstantSample>>,
 ) -> u64 {
-    let map = index.map_or(0, |m| {
-        map_table_bytes(m.capacity(), size_of::<GroupEntry>())
-            + m.keys()
+    let map = index.map_or(0, |map| {
+        map_table_bytes(map.capacity(), size_of::<GroupEntry>())
+            + map
+                .keys()
                 .map(|(l, n)| held_label_bytes(l, n.as_ref()))
                 .sum::<usize>()
     });
@@ -577,9 +578,10 @@ fn prepared_bytes<A>(
     let steps = outer.capacity() * size_of::<Vec<InstantSample>>()
         + outer
             .iter()
-            .map(|v| {
-                v.capacity() * size_of::<InstantSample>()
-                    + v.iter()
+            .map(|vector| {
+                vector.capacity() * size_of::<InstantSample>()
+                    + vector
+                        .iter()
                         .map(|s| held_label_bytes(&s.labels, s.metric_name.as_ref()))
                         .sum::<usize>()
             })
@@ -622,10 +624,10 @@ pub(super) fn root_range(
     root: &PlanExpr,
     selectors: &[SelectorSpec],
     data: &EvalData<'_>,
-    p: &PlanParams,
+    params: &PlanParams,
     cancel: &CancelToken,
 ) -> Result<Option<Vec<RangeSeries>>, PromqlError> {
-    if p.step_ms <= 0 {
+    if params.step_ms <= 0 {
         return Ok(None);
     }
     // As the step loop's first step, with or without series.
@@ -644,18 +646,18 @@ pub(super) fn root_range(
     if !all_floats(read) {
         return Ok(None);
     }
-    let steps = step_count(p);
+    let steps = step_count(params);
     let drop_name = func.drops_name();
     let mut seen: HashSet<IdentityEntry<'_>> = HashSet::new();
     let mut out: Vec<RangeSeries> = Vec::new();
-    for s in read {
-        let name = s.metric_name.as_deref().or(sel.metric_name.as_deref());
+    for series in read {
+        let name = series.metric_name.as_deref().or(sel.metric_name.as_deref());
         // The identity the finalizer leaves the series: two that share it
         // would be merged there.
         let identity: IdentityEntry<'_> = if drop_name {
-            (None, without_metadata(&s.labels))
+            (None, without_metadata(&series.labels))
         } else {
-            (name, Cow::Borrowed(&s.labels))
+            (name, Cow::Borrowed(&series.labels))
         };
         let owned = match &identity.1 {
             Cow::Owned(l) => held_label_bytes(l, None),
@@ -670,7 +672,7 @@ pub(super) fn root_range(
         if !seen.insert(identity) {
             return Ok(None);
         }
-        let samples = non_stale(&s.samples);
+        let samples = non_stale(&series.samples);
         let mut points = Vec::with_capacity(steps);
         let valued = series_values(
             func,
@@ -678,7 +680,7 @@ pub(super) fn root_range(
             &samples,
             name.unwrap_or(""),
             pos,
-            p,
+            params,
             cancel,
             |_, t, v| points.push(Point::float(t, v)),
         )?;
@@ -690,22 +692,22 @@ pub(super) fn root_range(
             - map_table_bytes(seen_cap, size_of::<IdentityEntry<'_>>())
             + owned;
         if !points.is_empty() {
-            let r = RangeSeries {
-                labels: s.labels.clone(),
+            let range_series = RangeSeries {
+                labels: series.labels.clone(),
                 metric_name: name.map(str::to_owned),
                 drop_name,
                 points,
             };
-            bytes += r.points.capacity() * size_of::<Point>()
-                + held_label_bytes(&r.labels, r.metric_name.as_ref());
-            out.push(r);
+            bytes += range_series.points.capacity() * size_of::<Point>()
+                + held_label_bytes(&range_series.labels, range_series.metric_name.as_ref());
+            out.push(range_series);
         }
         bytes += (out.capacity() - out_cap) * size_of::<RangeSeries>();
         cancel.charge(bytes as u64);
         #[cfg(test)]
         super::tests::sf_probe::on_root_series(
             held(cancel),
-            std::ptr::eq(s, read.last().unwrap()),
+            std::ptr::eq(series, read.last().unwrap()),
             || root_bytes(&seen, &out),
             &seen,
             owned_probe,
@@ -720,13 +722,13 @@ pub(super) fn root_range(
     // map when a series drops its name. A trip here is read from the
     // bound by the caller's verdict.
     if out.iter().any(|s| s.drop_name) {
-        let n = out.len();
-        let bytes = n * size_of::<RangeSeries>()
+        let count = out.len();
+        let bytes = count * size_of::<RangeSeries>()
             + out
                 .iter()
                 .map(|s| held_label_bytes(&s.labels, s.metric_name.as_ref()))
                 .sum::<usize>()
-            + n * (size_of::<(SeriesIdentity, usize)>() + 1);
+            + count * (size_of::<(SeriesIdentity, usize)>() + 1);
         cancel.charge(bytes as u64);
         #[cfg(test)]
         super::tests::sf_probe::on_finalize(

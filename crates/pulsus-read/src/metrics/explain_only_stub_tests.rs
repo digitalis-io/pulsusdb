@@ -7396,8 +7396,8 @@ mod split_lookup {
                         out.push("explain-only".to_string());
                         // In the order it lists them.
                         out.extend(got.statements.iter().map(|w| {
-                            let listed = line(&w.sql, w.params.iter().cloned());
-                            format!("  listed {listed}")
+                            let listed_text = line(&w.sql, w.params.iter().cloned());
+                            format!("  listed {listed_text}")
                         }));
                         out.extend(explained(&got.explain));
                     }
@@ -8355,8 +8355,8 @@ mod split_lookup {
                         }
                     }
                     let mut got = String::new();
-                    for run in runs {
-                        got.push_str(&run.await.expect("a run"));
+                    for step_run in runs {
+                        got.push_str(&step_run.await.expect("a run"));
                         got.push('\n');
                     }
                     compare(
