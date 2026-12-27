@@ -1735,7 +1735,7 @@ UNION ALL
     },
     ExplainStage {
         name: "series_resolution",
-        sql: "SELECT fingerprint\nFROM metric_series_dist\nWHERE org_id = ''\n  AND day BETWEEN '{D+0}' AND '{D+0}'\n  AND bitAnd(hours, multiIf(day = '{D+0}' AND day = '{D+0}', 8, day = '{D+0}', 16777208, day = '{D+0}', 15, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels_dist\n      WHERE org_id = ''\n        AND metric_name = 'w_total'\n    ))) AS fingerprint\n  )",
+        sql: "label lookup: made inside a statement below",
         note: Some(
             "OutOfWindow",
         ),
@@ -1894,7 +1894,7 @@ UNION ALL
     },
     ExplainStage {
         name: "series_resolution",
-        sql: "SELECT fingerprint\nFROM metric_series_dist\nWHERE org_id = 't2'\n  AND day BETWEEN '{D+0}' AND '{D+0}'\n  AND bitAnd(hours, multiIf(day = '{D+0}' AND day = '{D+0}', 8, day = '{D+0}', 16777208, day = '{D+0}', 15, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels_dist\n      WHERE org_id = 't2'\n        AND metric_name = 'w_total'\n    ))) AS fingerprint\n  )",
+        sql: "label lookup: made inside a statement below",
         note: Some(
             "OutOfWindow",
         ),
@@ -2109,7 +2109,7 @@ UNION ALL
     },
     ExplainStage {
         name: "series_resolution",
-        sql: "SELECT fingerprint\nFROM metric_series_dist\nWHERE org_id = ''\n  AND day BETWEEN '{D+0}' AND '{D+0}'\n  AND bitAnd(hours, multiIf(day = '{D+0}' AND day = '{D+0}', 12, day = '{D+0}', 16777212, day = '{D+0}', 15, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels_dist\n      WHERE org_id = ''\n        AND metric_name = 'w_total'\n    ))) AS fingerprint\n  )",
+        sql: "label lookup: made inside a statement below",
         note: Some(
             "OutOfWindow",
         ),
@@ -2331,7 +2331,7 @@ UNION ALL
     },
     ExplainStage {
         name: "series_resolution",
-        sql: "SELECT fingerprint\nFROM metric_series_dist\nWHERE org_id = 't2'\n  AND day BETWEEN '{D+0}' AND '{D+0}'\n  AND bitAnd(hours, multiIf(day = '{D+0}' AND day = '{D+0}', 12, day = '{D+0}', 16777212, day = '{D+0}', 15, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels_dist\n      WHERE org_id = 't2'\n        AND metric_name = 'w_total'\n    ))) AS fingerprint\n  )",
+        sql: "label lookup: made inside a statement below",
         note: Some(
             "OutOfWindow",
         ),
@@ -2509,7 +2509,7 @@ UNION ALL
     },
     ExplainStage {
         name: "series_resolution",
-        sql: "SELECT fingerprint\nFROM metric_series_dist\nWHERE org_id = ''\n  AND day BETWEEN '{D+0}' AND '{D+0}'\n  AND bitAnd(hours, multiIf(day = '{D+0}' AND day = '{D+0}', 8, day = '{D+0}', 16777208, day = '{D+0}', 15, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels_dist\n      WHERE org_id = ''\n        AND metric_name = 'w_total'\n    ))) AS fingerprint\n  )",
+        sql: "label lookup: made inside a statement below",
         note: Some(
             "OutOfWindow",
         ),
@@ -2680,7 +2680,7 @@ UNION ALL
     },
     ExplainStage {
         name: "series_resolution",
-        sql: "SELECT fingerprint\nFROM metric_series_dist\nWHERE org_id = 't2'\n  AND day BETWEEN '{D+0}' AND '{D+0}'\n  AND bitAnd(hours, multiIf(day = '{D+0}' AND day = '{D+0}', 8, day = '{D+0}', 16777208, day = '{D+0}', 15, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels_dist\n      WHERE org_id = 't2'\n        AND metric_name = 'w_total'\n    ))) AS fingerprint\n  )",
+        sql: "label lookup: made inside a statement below",
         note: Some(
             "OutOfWindow",
         ),
@@ -2854,7 +2854,7 @@ UNION ALL
     },
     ExplainStage {
         name: "series_resolution",
-        sql: "SELECT fingerprint\nFROM metric_series_dist\nWHERE org_id = ''\n  AND day BETWEEN '{D+0}' AND '{D+0}'\n  AND bitAnd(hours, multiIf(day = '{D+0}' AND day = '{D+0}', 8, day = '{D+0}', 16777208, day = '{D+0}', 15, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels_dist\n      WHERE org_id = ''\n        AND metric_name = 'w_total'\n    ))) AS fingerprint\n  )",
+        sql: "label lookup: made inside a statement below",
         note: Some(
             "OutOfWindow",
         ),
@@ -3028,7 +3028,7 @@ UNION ALL
     },
     ExplainStage {
         name: "series_resolution",
-        sql: "SELECT fingerprint\nFROM metric_series_dist\nWHERE org_id = 't2'\n  AND day BETWEEN '{D+0}' AND '{D+0}'\n  AND bitAnd(hours, multiIf(day = '{D+0}' AND day = '{D+0}', 8, day = '{D+0}', 16777208, day = '{D+0}', 15, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels_dist\n      WHERE org_id = 't2'\n        AND metric_name = 'w_total'\n    ))) AS fingerprint\n  )",
+        sql: "label lookup: made inside a statement below",
         note: Some(
             "OutOfWindow",
         ),
@@ -3204,7 +3204,7 @@ UNION ALL
     },
     ExplainStage {
         name: "series_resolution",
-        sql: "SELECT fingerprint\nFROM metric_series_dist\nWHERE org_id = ''\n  AND day BETWEEN '{D+0}' AND '{D+0}'\n  AND bitAnd(hours, multiIf(day = '{D+0}' AND day = '{D+0}', 8, day = '{D+0}', 16777208, day = '{D+0}', 15, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels_dist\n      WHERE org_id = ''\n        AND metric_name = 'w_total'\n        AND JSONExtractString(labels, 'i') != '5'\n    ))) AS fingerprint\n  )",
+        sql: "label lookup: made inside a statement below",
         note: Some(
             "OutOfWindow",
         ),
@@ -3380,7 +3380,7 @@ UNION ALL
     },
     ExplainStage {
         name: "series_resolution",
-        sql: "SELECT fingerprint\nFROM metric_series_dist\nWHERE org_id = 't2'\n  AND day BETWEEN '{D+0}' AND '{D+0}'\n  AND bitAnd(hours, multiIf(day = '{D+0}' AND day = '{D+0}', 8, day = '{D+0}', 16777208, day = '{D+0}', 15, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels_dist\n      WHERE org_id = 't2'\n        AND metric_name = 'w_total'\n        AND JSONExtractString(labels, 'i') != '5'\n    ))) AS fingerprint\n  )",
+        sql: "label lookup: made inside a statement below",
         note: Some(
             "OutOfWindow",
         ),
@@ -3818,7 +3818,7 @@ UNION ALL
     },
     ExplainStage {
         name: "series_resolution",
-        sql: "SELECT fingerprint\nFROM metric_series_dist\nWHERE org_id = ''\n  AND day BETWEEN '{D+0}' AND '{D+0}'\n  AND bitAnd(hours, multiIf(day = '{D+0}' AND day = '{D+0}', 8, day = '{D+0}', 16777208, day = '{D+0}', 15, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels_dist\n      WHERE org_id = ''\n        AND metric_name = 'w_total'\n    ))) AS fingerprint\n  )",
+        sql: "label lookup: made inside a statement below",
         note: Some(
             "OutOfWindow",
         ),
@@ -3992,7 +3992,7 @@ UNION ALL
     },
     ExplainStage {
         name: "series_resolution",
-        sql: "SELECT fingerprint\nFROM metric_series_dist\nWHERE org_id = 't2'\n  AND day BETWEEN '{D+0}' AND '{D+0}'\n  AND bitAnd(hours, multiIf(day = '{D+0}' AND day = '{D+0}', 8, day = '{D+0}', 16777208, day = '{D+0}', 15, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels_dist\n      WHERE org_id = 't2'\n        AND metric_name = 'w_total'\n    ))) AS fingerprint\n  )",
+        sql: "label lookup: made inside a statement below",
         note: Some(
             "OutOfWindow",
         ),
@@ -4166,7 +4166,7 @@ UNION ALL
     },
     ExplainStage {
         name: "series_resolution",
-        sql: "SELECT fingerprint\nFROM metric_series_dist\nWHERE org_id = ''\n  AND day BETWEEN '{D+0}' AND '{D+0}'\n  AND bitAnd(hours, multiIf(day = '{D+0}' AND day = '{D+0}', 8, day = '{D+0}', 16777208, day = '{D+0}', 15, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels_dist\n      WHERE org_id = ''\n        AND metric_name = 'w_total'\n    ))) AS fingerprint\n  )",
+        sql: "label lookup: made inside a statement below",
         note: Some(
             "OutOfWindow",
         ),
@@ -4358,7 +4358,7 @@ UNION ALL
     },
     ExplainStage {
         name: "series_resolution",
-        sql: "SELECT fingerprint\nFROM metric_series_dist\nWHERE org_id = 't2'\n  AND day BETWEEN '{D+0}' AND '{D+0}'\n  AND bitAnd(hours, multiIf(day = '{D+0}' AND day = '{D+0}', 8, day = '{D+0}', 16777208, day = '{D+0}', 15, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels_dist\n      WHERE org_id = 't2'\n        AND metric_name = 'w_total'\n    ))) AS fingerprint\n  )",
+        sql: "label lookup: made inside a statement below",
         note: Some(
             "OutOfWindow",
         ),
@@ -4550,7 +4550,7 @@ UNION ALL
     },
     ExplainStage {
         name: "series_resolution",
-        sql: "SELECT fingerprint\nFROM metric_series_dist\nWHERE org_id = ''\n  AND day BETWEEN '{D+0}' AND '{D+0}'\n  AND bitAnd(hours, multiIf(day = '{D+0}' AND day = '{D+0}', 8, day = '{D+0}', 16777208, day = '{D+0}', 15, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels_dist\n      WHERE org_id = ''\n        AND metric_name = 'w_total'\n    ))) AS fingerprint\n  )",
+        sql: "label lookup: made inside a statement below",
         note: Some(
             "OutOfWindow",
         ),
@@ -5176,7 +5176,7 @@ UNION ALL
     },
     ExplainStage {
         name: "series_resolution",
-        sql: "SELECT fingerprint\nFROM metric_series_dist\nWHERE org_id = 't2'\n  AND day BETWEEN '{D+0}' AND '{D+0}'\n  AND bitAnd(hours, multiIf(day = '{D+0}' AND day = '{D+0}', 8, day = '{D+0}', 16777208, day = '{D+0}', 15, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels_dist\n      WHERE org_id = 't2'\n        AND metric_name = 'w_total'\n    ))) AS fingerprint\n  )",
+        sql: "label lookup: made inside a statement below",
         note: Some(
             "OutOfWindow",
         ),
@@ -5802,7 +5802,7 @@ UNION ALL
     },
     ExplainStage {
         name: "series_resolution",
-        sql: "SELECT fingerprint\nFROM metric_series_dist\nWHERE org_id = ''\n  AND day BETWEEN '{D+0}' AND '{D+0}'\n  AND bitAnd(hours, multiIf(day = '{D+0}' AND day = '{D+0}', 8, day = '{D+0}', 16777208, day = '{D+0}', 15, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels_dist\n      WHERE org_id = ''\n        AND metric_name = 'w_total'\n    ))) AS fingerprint\n  )",
+        sql: "label lookup: made inside a statement below",
         note: Some(
             "OutOfWindow",
         ),
@@ -5976,7 +5976,7 @@ UNION ALL
     },
     ExplainStage {
         name: "series_resolution",
-        sql: "SELECT fingerprint\nFROM metric_series_dist\nWHERE org_id = 't2'\n  AND day BETWEEN '{D+0}' AND '{D+0}'\n  AND bitAnd(hours, multiIf(day = '{D+0}' AND day = '{D+0}', 8, day = '{D+0}', 16777208, day = '{D+0}', 15, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels_dist\n      WHERE org_id = 't2'\n        AND metric_name = 'w_total'\n    ))) AS fingerprint\n  )",
+        sql: "label lookup: made inside a statement below",
         note: Some(
             "OutOfWindow",
         ),
@@ -6156,7 +6156,7 @@ UNION ALL
     },
     ExplainStage {
         name: "series_resolution",
-        sql: "SELECT fingerprint\nFROM metric_series_dist\nWHERE org_id = ''\n  AND day BETWEEN '{D+0}' AND '{D+0}'\n  AND bitAnd(hours, multiIf(day = '{D+0}' AND day = '{D+0}', 12, day = '{D+0}', 16777212, day = '{D+0}', 15, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels_dist\n      WHERE org_id = ''\n        AND metric_name = 'w_total'\n    ))) AS fingerprint\n  )",
+        sql: "label lookup: made inside a statement below",
         note: Some(
             "OutOfWindow",
         ),
@@ -6812,7 +6812,7 @@ UNION ALL
     },
     ExplainStage {
         name: "series_resolution",
-        sql: "SELECT fingerprint\nFROM metric_series_dist\nWHERE org_id = 't2'\n  AND day BETWEEN '{D+0}' AND '{D+0}'\n  AND bitAnd(hours, multiIf(day = '{D+0}' AND day = '{D+0}', 12, day = '{D+0}', 16777212, day = '{D+0}', 15, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels_dist\n      WHERE org_id = 't2'\n        AND metric_name = 'w_total'\n    ))) AS fingerprint\n  )",
+        sql: "label lookup: made inside a statement below",
         note: Some(
             "OutOfWindow",
         ),
@@ -7503,7 +7503,7 @@ UNION ALL
     },
     ExplainStage {
         name: "series_resolution",
-        sql: "SELECT fingerprint\nFROM metric_series_dist\nWHERE org_id = ''\n  AND day BETWEEN '{D+0}' AND '{D+0}'\n  AND bitAnd(hours, multiIf(day = '{D+0}' AND day = '{D+0}', 12, day = '{D+0}', 16777212, day = '{D+0}', 15, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels_dist\n      WHERE org_id = ''\n        AND metric_name = 'w_total'\n    ))) AS fingerprint\n  )",
+        sql: "label lookup: made inside a statement below",
         note: Some(
             "OutOfWindow",
         ),
@@ -8341,7 +8341,7 @@ UNION ALL
     },
     ExplainStage {
         name: "series_resolution",
-        sql: "SELECT fingerprint\nFROM metric_series_dist\nWHERE org_id = 't2'\n  AND day BETWEEN '{D+0}' AND '{D+0}'\n  AND bitAnd(hours, multiIf(day = '{D+0}' AND day = '{D+0}', 12, day = '{D+0}', 16777212, day = '{D+0}', 15, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels_dist\n      WHERE org_id = 't2'\n        AND metric_name = 'w_total'\n    ))) AS fingerprint\n  )",
+        sql: "label lookup: made inside a statement below",
         note: Some(
             "OutOfWindow",
         ),
@@ -9112,7 +9112,7 @@ UNION ALL
 [
     ExplainStage {
         name: "series_resolution",
-        sql: "SELECT fingerprint\nFROM metric_series_dist\nWHERE org_id = ''\n  AND day BETWEEN '{D+0}' AND '{D+0}'\n  AND bitAnd(hours, multiIf(day = '{D+0}' AND day = '{D+0}', 56, day = '{D+0}', 16777208, day = '{D+0}', 63, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels_dist\n      WHERE org_id = ''\n        AND metric_name = 'w_total'\n    ))) AS fingerprint\n  )",
+        sql: "label lookup: made inside a statement below",
         note: Some(
             "OutOfWindow; lookup inside: over 128 held",
         ),
@@ -9260,7 +9260,7 @@ UNION ALL
 [
     ExplainStage {
         name: "series_resolution",
-        sql: "SELECT fingerprint\nFROM metric_series_dist\nWHERE org_id = 't2'\n  AND day BETWEEN '{D+0}' AND '{D+0}'\n  AND bitAnd(hours, multiIf(day = '{D+0}' AND day = '{D+0}', 56, day = '{D+0}', 16777208, day = '{D+0}', 63, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels_dist\n      WHERE org_id = 't2'\n        AND metric_name = 'w_total'\n    ))) AS fingerprint\n  )",
+        sql: "label lookup: made inside a statement below",
         note: Some(
             "OutOfWindow; lookup inside: over 128 held",
         ),
@@ -9408,7 +9408,7 @@ UNION ALL
 [
     ExplainStage {
         name: "series_resolution",
-        sql: "SELECT fingerprint\nFROM metric_series_dist\nWHERE org_id = ''\n  AND day BETWEEN '{D+0}' AND '{D+0}'\n  AND bitAnd(hours, multiIf(day = '{D+0}' AND day = '{D+0}', 56, day = '{D+0}', 16777208, day = '{D+0}', 63, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels_dist\n      WHERE org_id = ''\n        AND metric_name = 'w_total'\n    ))) AS fingerprint\n  )",
+        sql: "label lookup: made inside a statement below",
         note: Some(
             "OutOfWindow; lookup inside: over 128 held",
         ),
@@ -9556,7 +9556,7 @@ UNION ALL
 [
     ExplainStage {
         name: "series_resolution",
-        sql: "SELECT fingerprint\nFROM metric_series_dist\nWHERE org_id = 't2'\n  AND day BETWEEN '{D+0}' AND '{D+0}'\n  AND bitAnd(hours, multiIf(day = '{D+0}' AND day = '{D+0}', 56, day = '{D+0}', 16777208, day = '{D+0}', 63, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels_dist\n      WHERE org_id = 't2'\n        AND metric_name = 'w_total'\n    ))) AS fingerprint\n  )",
+        sql: "label lookup: made inside a statement below",
         note: Some(
             "OutOfWindow; lookup inside: over 128 held",
         ),
@@ -9689,7 +9689,7 @@ UNION ALL
 [
     ExplainStage {
         name: "series_resolution",
-        sql: "SELECT fingerprint\nFROM metric_series_dist\nWHERE org_id = ''\n  AND day BETWEEN '{D+0}' AND '{D+0}'\n  AND bitAnd(hours, multiIf(day = '{D+0}' AND day = '{D+0}', 56, day = '{D+0}', 16777208, day = '{D+0}', 63, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels_dist\n      WHERE org_id = ''\n        AND metric_name = 'w_total'\n    ))) AS fingerprint\n  )",
+        sql: "label lookup: made inside a statement below",
         note: Some(
             "OutOfWindow; lookup inside: over 128 held",
         ),
@@ -9822,7 +9822,7 @@ UNION ALL
 [
     ExplainStage {
         name: "series_resolution",
-        sql: "SELECT fingerprint\nFROM metric_series_dist\nWHERE org_id = 't2'\n  AND day BETWEEN '{D+0}' AND '{D+0}'\n  AND bitAnd(hours, multiIf(day = '{D+0}' AND day = '{D+0}', 56, day = '{D+0}', 16777208, day = '{D+0}', 63, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels_dist\n      WHERE org_id = 't2'\n        AND metric_name = 'w_total'\n    ))) AS fingerprint\n  )",
+        sql: "label lookup: made inside a statement below",
         note: Some(
             "OutOfWindow; lookup inside: over 128 held",
         ),
@@ -10005,7 +10005,7 @@ UNION ALL
 [
     ExplainStage {
         name: "series_resolution",
-        sql: "SELECT fingerprint\nFROM metric_series_dist\nWHERE org_id = ''\n  AND day BETWEEN '{D+0}' AND '{D+0}'\n  AND bitAnd(hours, multiIf(day = '{D+0}' AND day = '{D+0}', 56, day = '{D+0}', 16777208, day = '{D+0}', 63, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels_dist\n      WHERE org_id = ''\n        AND metric_name = 'w_total'\n    ))) AS fingerprint\n  )",
+        sql: "label lookup: made inside a statement below",
         note: Some(
             "OutOfWindow; lookup inside: over 128 held",
         ),
@@ -10195,7 +10195,7 @@ UNION ALL
 [
     ExplainStage {
         name: "series_resolution",
-        sql: "SELECT fingerprint\nFROM metric_series_dist\nWHERE org_id = 't2'\n  AND day BETWEEN '{D+0}' AND '{D+0}'\n  AND bitAnd(hours, multiIf(day = '{D+0}' AND day = '{D+0}', 56, day = '{D+0}', 16777208, day = '{D+0}', 63, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels_dist\n      WHERE org_id = 't2'\n        AND metric_name = 'w_total'\n    ))) AS fingerprint\n  )",
+        sql: "label lookup: made inside a statement below",
         note: Some(
             "OutOfWindow; lookup inside: over 128 held",
         ),

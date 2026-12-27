@@ -489,18 +489,8 @@ PlanExplain {
             note: None,
         },
         ExplainStage {
-            name: "sample_fetch",
-            sql: "160c680c91d6\t(SELECT toUInt8(0) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], '?",
-            note: None,
-        },
-        ExplainStage {
             name: "series_resolution",
             sql: "77cb8e069019\tlabel cache: 0 matching series",
-            note: None,
-        },
-        ExplainStage {
-            name: "sample_fetch",
-            sql: "160c680c91d6\t(SELECT toUInt8(0) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], '?",
             note: None,
         },
         ExplainStage {
@@ -635,18 +625,8 @@ PlanExplain {
             note: None,
         },
         ExplainStage {
-            name: "sample_fetch",
-            sql: "03394ba81784\t(SELECT toUInt8(0) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], '?",
-            note: None,
-        },
-        ExplainStage {
             name: "series_resolution",
             sql: "77cb8e069019\tlabel cache: 0 matching series",
-            note: None,
-        },
-        ExplainStage {
-            name: "sample_fetch",
-            sql: "03394ba81784\t(SELECT toUInt8(0) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], '?",
             note: None,
         },
         ExplainStage {
@@ -1739,7 +1719,7 @@ PlanExplain {
     stages: [
         ExplainStage {
             name: "series_resolution",
-            sql: "963647bc7d30\tSELECT fingerprint FROM metric_series_dist WHERE org_id = ''   AND day BETWEEN '",
+            sql: "098341da9a0c\tlabel lookup: made inside a statement below",
             note: Some(
                 "OutOfWindow; lookup inside: pushed raw aggregate",
             ),
@@ -1852,7 +1832,7 @@ PlanExplain {
     stages: [
         ExplainStage {
             name: "series_resolution",
-            sql: "cfcffc021f65\tSELECT fingerprint FROM metric_series_dist WHERE org_id = 't2'   AND day BETWEEN",
+            sql: "098341da9a0c\tlabel lookup: made inside a statement below",
             note: Some(
                 "OutOfWindow; lookup inside: pushed raw aggregate",
             ),
@@ -2820,7 +2800,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "series_resolution",
-            sql: "7b03d1590488\tSELECT fingerprint FROM metric_series_dist WHERE org_id = ''   AND day BETWEEN '",
+            sql: "098341da9a0c\tlabel lookup: made inside a statement below",
             note: Some(
                 "OutOfWindow; lookup inside: over 128 held",
             ),
@@ -2868,7 +2848,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "series_resolution",
-            sql: "56590b467eb3\tSELECT fingerprint FROM metric_series_dist WHERE org_id = 't2'   AND day BETWEEN",
+            sql: "098341da9a0c\tlabel lookup: made inside a statement below",
             note: Some(
                 "OutOfWindow; lookup inside: over 128 held",
             ),
@@ -3931,7 +3911,7 @@ PlanExplain {
     stages: [
         ExplainStage {
             name: "series_resolution",
-            sql: "963647bc7d30\tSELECT fingerprint FROM metric_series_dist WHERE org_id = ''   AND day BETWEEN '",
+            sql: "098341da9a0c\tlabel lookup: made inside a statement below",
             note: Some(
                 "OutOfWindow; lookup inside: pushed raw aggregate",
             ),
@@ -4044,7 +4024,7 @@ PlanExplain {
     stages: [
         ExplainStage {
             name: "series_resolution",
-            sql: "cfcffc021f65\tSELECT fingerprint FROM metric_series_dist WHERE org_id = 't2'   AND day BETWEEN",
+            sql: "098341da9a0c\tlabel lookup: made inside a statement below",
             note: Some(
                 "OutOfWindow; lookup inside: pushed raw aggregate",
             ),
@@ -5489,7 +5469,7 @@ PlanExplain {
     stages: [
         ExplainStage {
             name: "series_resolution",
-            sql: "7b03d1590488\tSELECT fingerprint FROM metric_series_dist WHERE org_id = ''   AND day BETWEEN '",
+            sql: "098341da9a0c\tlabel lookup: made inside a statement below",
             note: Some(
                 "OutOfWindow; lookup inside: pushed raw aggregate",
             ),
@@ -5602,7 +5582,7 @@ PlanExplain {
     stages: [
         ExplainStage {
             name: "series_resolution",
-            sql: "56590b467eb3\tSELECT fingerprint FROM metric_series_dist WHERE org_id = 't2'   AND day BETWEEN",
+            sql: "098341da9a0c\tlabel lookup: made inside a statement below",
             note: Some(
                 "OutOfWindow; lookup inside: pushed raw aggregate",
             ),
@@ -5715,7 +5695,7 @@ PlanExplain {
     stages: [
         ExplainStage {
             name: "series_resolution",
-            sql: "963647bc7d30\tSELECT fingerprint FROM metric_series_dist WHERE org_id = ''   AND day BETWEEN '",
+            sql: "098341da9a0c\tlabel lookup: made inside a statement below",
             note: Some(
                 "OutOfWindow; lookup inside: pushed raw aggregate",
             ),
@@ -5828,7 +5808,7 @@ PlanExplain {
     stages: [
         ExplainStage {
             name: "series_resolution",
-            sql: "cfcffc021f65\tSELECT fingerprint FROM metric_series_dist WHERE org_id = 't2'   AND day BETWEEN",
+            sql: "098341da9a0c\tlabel lookup: made inside a statement below",
             note: Some(
                 "OutOfWindow; lookup inside: pushed raw aggregate",
             ),
@@ -7983,14 +7963,14 @@ PlanExplain {
     stages: [
         ExplainStage {
             name: "series_resolution",
-            sql: "963647bc7d30\tSELECT fingerprint FROM metric_series_dist WHERE org_id = ''   AND day BETWEEN '",
+            sql: "098341da9a0c\tlabel lookup: made inside a statement below",
             note: Some(
                 "OutOfWindow; lookup inside: pushed raw aggregate",
             ),
         },
         ExplainStage {
             name: "series_resolution",
-            sql: "963647bc7d30\tSELECT fingerprint FROM metric_series_dist WHERE org_id = ''   AND day BETWEEN '",
+            sql: "098341da9a0c\tlabel lookup: made inside a statement below",
             note: Some(
                 "OutOfWindow; lookup inside: pushed raw aggregate",
             ),
@@ -8159,14 +8139,14 @@ PlanExplain {
     stages: [
         ExplainStage {
             name: "series_resolution",
-            sql: "cfcffc021f65\tSELECT fingerprint FROM metric_series_dist WHERE org_id = 't2'   AND day BETWEEN",
+            sql: "098341da9a0c\tlabel lookup: made inside a statement below",
             note: Some(
                 "OutOfWindow; lookup inside: pushed raw aggregate",
             ),
         },
         ExplainStage {
             name: "series_resolution",
-            sql: "cfcffc021f65\tSELECT fingerprint FROM metric_series_dist WHERE org_id = 't2'   AND day BETWEEN",
+            sql: "098341da9a0c\tlabel lookup: made inside a statement below",
             note: Some(
                 "OutOfWindow; lookup inside: pushed raw aggregate",
             ),

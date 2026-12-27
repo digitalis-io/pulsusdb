@@ -473,32 +473,32 @@ explained
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
   stage series_resolution [label cache: 1 matching series] None
   stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+  stage sample_fetch [9723a0ee5c3d3446] None
   stage rollup_piece [d3c9483a9db04c1a] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
-  metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup true started true plans 5319210a0fc63fb6
+  metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup true started true plans 4372fbb551b94b65
   undetermined selector 0: what it sends after this statement depends on its rows
-  sent, no stage 9723a0ee5c3d3446 "(SELECT toUInt8(3) AS arm, f"
 explain-only, 2 listed
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
   stage series_resolution [label cache: 1 matching series] None
   stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+  stage sample_fetch [9723a0ee5c3d3446] None
   stage rollup_piece [d3c9483a9db04c1a] None
-  metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup false started true plans 5319210a0fc63fb6
+  metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup false started true plans 4372fbb551b94b65
   undetermined selector 0: what it sends after this statement depends on its rows
-  sent, no stage 9723a0ee5c3d3446 "(SELECT toUInt8(3) AS arm, f"
 === raw join too large, its sides' reads merged | None | sum(rate(m[5m]) / on(job) rate(n[5m]))
 explained
   stage series_resolution [label cache: 1 matching series] None
   stage series_resolution [label cache: 1 matching series] None
   stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
   stage combined_read [d1a505d03957d591] Some("issue #904 part 4: 2 listed reads in one statement")
-  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5319210a0fc63fb6
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans f2741d72760c36a6
 explain-only, 1 listed
   stage series_resolution [label cache: 1 matching series] None
   stage series_resolution [label cache: 1 matching series] None
   stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
   stage combined_read [d1a505d03957d591] Some("issue #904 part 4: 2 listed reads in one statement")
-  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5319210a0fc63fb6
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans f2741d72760c36a6
 === level instant too large | None | max by (job) (m)
 explained
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
@@ -602,11 +602,10 @@ explain-only, 1 listed
 === looked-up instant | None | max by (job) (m)
 explained
   stage series_resolution [3c077e0859bdc6b7] Some("OverCardinality { matched: 2, cap: 1 }; lookup failed: read with the lookup inside (clickhouse: server [60]: Code: 60. DB::Exception: stub)")
-  stage series_resolution [c08b11fc30e12b85] Some("OverCardinality { matched: 2, cap: 1 }")
+  stage series_resolution [label lookup: made inside a statement below] Some("OverCardinality { matched: 2, cap: 1 }")
   stage grouped_fetch [d58cc934d8e204d9] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   undetermined node 0: a second statement follows if this statement's rows show one series a group
-  stage series_resolution, not sent c08b11fc30e12b85
 explain-only, 1 listed
   stage series_resolution [3c077e0859bdc6b7] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started false plans 5319210a0fc63fb6
@@ -642,17 +641,15 @@ explain-only, 0 listed
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5319210a0fc63fb6
 === raw range looked up | None | sum(rate(m[5m]))
 explained
-  stage series_resolution [c08b11fc30e12b85] Some("OverCardinality { matched: 2, cap: 1 }; lookup inside: pushed raw aggregate")
+  stage series_resolution [label lookup: made inside a statement below] Some("OverCardinality { matched: 2, cap: 1 }; lookup inside: pushed raw aggregate")
   stage pushed_aggregate [8396892676c42059] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
-  stage series_resolution, not sent c08b11fc30e12b85
 explain-only, 1 listed
-  stage series_resolution [c08b11fc30e12b85] Some("OverCardinality { matched: 2, cap: 1 }; lookup inside: pushed raw aggregate")
+  stage series_resolution [label lookup: made inside a statement below] Some("OverCardinality { matched: 2, cap: 1 }; lookup inside: pushed raw aggregate")
   stage pushed_aggregate [8396892676c42059] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
-  stage series_resolution, not sent c08b11fc30e12b85
 === raw join | None | sum(rate(m[5m]) / on(job) rate(n[5m]))
 explained
   stage series_resolution [label cache: 2 matching series] None
@@ -776,9 +773,9 @@ explained
   stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
   stage sample_fetch [938251126df1225a] None
   stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 62e02eb33657d940
-  sent, no stage afcffadf79068eb0 "(SELECT toUInt8(3) AS arm, f"
-  sent, no stage f3d55b434d2c9ce4 "(SELECT toUInt8(3) AS arm, f"
+  stage sample_fetch [f3d55b434d2c9ce4] None
+  stage sample_fetch [afcffadf79068eb0] None
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans c120e86196e7f48f
 explain-only, 3 listed
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
@@ -786,9 +783,9 @@ explain-only, 3 listed
   stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
   stage sample_fetch [938251126df1225a] None
   stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 62e02eb33657d940
-  sent, no stage afcffadf79068eb0 "(SELECT toUInt8(3) AS arm, f"
-  sent, no stage f3d55b434d2c9ce4 "(SELECT toUInt8(3) AS arm, f"
+  stage sample_fetch [f3d55b434d2c9ce4] None
+  stage sample_fetch [afcffadf79068eb0] None
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans c120e86196e7f48f
 === a join before an instant, both failing | None | sum(rate(m[5m]) / on(job) rate(n[5m])) or max by (i) (n)
 explained Clickhouse(Server { code: 62, message: "Code: 62. DB::Exception: stub" })
 explain-only, 2 listed
@@ -1187,31 +1184,21 @@ explained
   stage series_resolution [label cache: 600 matching series] None
   stage sample_fetch [24a12f97ff50d80f] Some("(+1 more chunks like this one, 600 fingerprints total)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans de3ef75535fef23e
-  sent, no stage d8df434bb6461d1a "(SELECT toUInt8(3) AS arm, f"
 explain-only, 2 listed
   stage series_resolution [label cache: 600 matching series] None
   stage sample_fetch [24a12f97ff50d80f] Some("(+1 more chunks like this one, 600 fingerprints total)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans de3ef75535fef23e
-  sent, no stage d8df434bb6461d1a "(SELECT toUInt8(3) AS arm, f"
 === two listed reads merged | None | m + n
 explained
   stage series_resolution [label cache: 2 matching series] None
-  stage sample_fetch [9efb644fb7e4f348] None
   stage series_resolution [label cache: 2 matching series] None
-  stage sample_fetch [938251126df1225a] None
   stage combined_read [5a4f4d3cc1f5d395] Some("issue #904 part 4: 2 listed reads in one statement")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans ad75b7b6c91c71ab
-  stage sample_fetch, not sent 9efb644fb7e4f348
-  stage sample_fetch, not sent 938251126df1225a
 explain-only, 1 listed
   stage series_resolution [label cache: 2 matching series] None
-  stage sample_fetch [9efb644fb7e4f348] None
   stage series_resolution [label cache: 2 matching series] None
-  stage sample_fetch [938251126df1225a] None
   stage combined_read [5a4f4d3cc1f5d395] Some("issue #904 part 4: 2 listed reads in one statement")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans ad75b7b6c91c71ab
-  stage sample_fetch, not sent 9efb644fb7e4f348
-  stage sample_fetch, not sent 938251126df1225a
 === a fan-out | None | {__name__=~"m|n"}
 explained
   stage series_resolution [label cache: 4 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
@@ -1287,18 +1274,16 @@ explained
   stage series_resolution [label cache: 600 matching series] None
   stage series_resolution [label cache: 200 matching series] None
   stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5319210a0fc63fb6
-  sent, no stage 20682ba7da7c5bbb "(SELECT toUInt8(3) AS arm, f"
-  sent, no stage 39b7a2e97750e22b "(SELECT toUInt8(3) AS arm, f"
-  sent, no stage c90ff515f6fcf22e "(SELECT toUInt8(3) AS arm, f"
+  stage sample_fetch [c90ff515f6fcf22e] Some("(+1 more chunks like this one, 600 fingerprints total)")
+  stage sample_fetch [20682ba7da7c5bbb] None
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans f2741d72760c36a6
 explain-only, 3 listed
   stage series_resolution [label cache: 600 matching series] None
   stage series_resolution [label cache: 200 matching series] None
   stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5319210a0fc63fb6
-  sent, no stage 20682ba7da7c5bbb "(SELECT toUInt8(3) AS arm, f"
-  sent, no stage 39b7a2e97750e22b "(SELECT toUInt8(3) AS arm, f"
-  sent, no stage c90ff515f6fcf22e "(SELECT toUInt8(3) AS arm, f"
+  stage sample_fetch [c90ff515f6fcf22e] Some("(+1 more chunks like this one, 600 fingerprints total)")
+  stage sample_fetch [20682ba7da7c5bbb] None
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans f2741d72760c36a6
 === an instant over 600 | None | max by (job) (m)
 explained
   stage series_resolution [label cache: 600 matching series] None
@@ -1318,30 +1303,21 @@ explain-only, 0 listed
 === info over a list | None | info(m, {__name__="n"})
 explained
   stage series_resolution [label cache: 2 matching series] None
-  stage sample_fetch [9efb644fb7e4f348] None
   stage series_resolution [label cache: 2 matching series] None
-  stage sample_fetch [938251126df1225a] None
   stage combined_read [5a4f4d3cc1f5d395] Some("issue #904 part 4: 2 listed reads in one statement")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans ad75b7b6c91c71ab
-  stage sample_fetch, not sent 9efb644fb7e4f348
-  stage sample_fetch, not sent 938251126df1225a
 explain-only, 1 listed
   stage series_resolution [label cache: 2 matching series] None
-  stage sample_fetch [9efb644fb7e4f348] None
   stage series_resolution [label cache: 2 matching series] None
-  stage sample_fetch [938251126df1225a] None
   stage combined_read [5a4f4d3cc1f5d395] Some("issue #904 part 4: 2 listed reads in one statement")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans ad75b7b6c91c71ab
-  stage sample_fetch, not sent 9efb644fb7e4f348
-  stage sample_fetch, not sent 938251126df1225a
 === info over a lookup | None | info(m, {__name__="n"})
 explained
   stage series_resolution [3c077e0859bdc6b7] Some("OverCardinality { matched: 2, cap: 1 }; label lookup: 2 series")
   stage sample_fetch [9efb644fb7e4f348] None
-  stage series_resolution [c7051c9533f17cc9] Some("OverCardinality { matched: 2, cap: 1 }; issue #904 part 5: info() cardinality cap 100000, checked inside the sample statement; lookup inside: info()")
+  stage series_resolution [label lookup: made inside a statement below] Some("OverCardinality { matched: 2, cap: 1 }; issue #904 part 5: info() cardinality cap 100000, checked inside the sample statement; lookup inside: info()")
   stage sample_fetch [570921a56d7c140d] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans ad75b7b6c91c71ab
-  stage series_resolution, not sent c7051c9533f17cc9
 explain-only, 1 listed
   stage series_resolution [3c077e0859bdc6b7] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started false plans 5319210a0fc63fb6
@@ -1353,45 +1329,28 @@ explained
   stage pushed_aggregate [declined: Aggregation] Some("issue #579: this node is evaluated over the sample fetch")
   stage pushed_aggregate [declined: NameGrouping] Some("issue #579: this node is evaluated over the sample fetch")
   stage series_resolution [label cache: 2 matching series] None
-  stage sample_fetch [9efb644fb7e4f348] None
   stage series_resolution [label cache: 2 matching series] None
-  stage sample_fetch [ce7765a235d30178] None
   stage series_resolution [label cache: 2 matching series] None
-  stage sample_fetch [9efb644fb7e4f348] None
   stage series_resolution [label cache: 2 matching series] None
-  stage sample_fetch [f3d55b434d2c9ce4] None
   stage combined_read [4d05fcc231ec8eda] Some("issue #904 part 4: 4 listed reads in one statement")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 1f888626578784ae
-  stage sample_fetch, not sent 9efb644fb7e4f348
-  stage sample_fetch, not sent ce7765a235d30178
-  stage sample_fetch, not sent 9efb644fb7e4f348
-  stage sample_fetch, not sent f3d55b434d2c9ce4
 explain-only, 1 listed
   stage pushed_aggregate [declined: Aggregation] Some("issue #579: this node is evaluated over the sample fetch")
   stage pushed_aggregate [declined: Selector] Some("issue #579: this node is evaluated over the sample fetch")
   stage pushed_aggregate [declined: Aggregation] Some("issue #579: this node is evaluated over the sample fetch")
   stage pushed_aggregate [declined: NameGrouping] Some("issue #579: this node is evaluated over the sample fetch")
   stage series_resolution [label cache: 2 matching series] None
-  stage sample_fetch [9efb644fb7e4f348] None
   stage series_resolution [label cache: 2 matching series] None
-  stage sample_fetch [ce7765a235d30178] None
   stage series_resolution [label cache: 2 matching series] None
-  stage sample_fetch [9efb644fb7e4f348] None
   stage series_resolution [label cache: 2 matching series] None
-  stage sample_fetch [f3d55b434d2c9ce4] None
   stage combined_read [4d05fcc231ec8eda] Some("issue #904 part 4: 4 listed reads in one statement")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 1f888626578784ae
-  stage sample_fetch, not sent 9efb644fb7e4f348
-  stage sample_fetch, not sent ce7765a235d30178
-  stage sample_fetch, not sent 9efb644fb7e4f348
-  stage sample_fetch, not sent f3d55b434d2c9ce4
 === a lookup with no series | None | m{job="x"}
 explained
   stage series_resolution [92be0403a9aea19b] Some("OverCardinality { matched: 2, cap: 1 }; no series: read with the lookup inside")
-  stage series_resolution [fe858890862e72ff] Some("OverCardinality { matched: 2, cap: 1 }")
+  stage series_resolution [label lookup: made inside a statement below] Some("OverCardinality { matched: 2, cap: 1 }")
   stage sample_fetch [a140f4e7f2896913] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans de3ef75535fef23e
-  stage series_resolution, not sent fe858890862e72ff
 explain-only, 1 listed
   stage series_resolution [92be0403a9aea19b] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started false plans 5319210a0fc63fb6
@@ -1399,10 +1358,9 @@ explain-only, 1 listed
 === a lookup refused | None | m{job="x"}
 explained
   stage series_resolution [92be0403a9aea19b] Some("OverCardinality { matched: 2, cap: 1 }; lookup failed: read with the lookup inside (clickhouse: server [47]: Code: 47. DB::Exception: stub)")
-  stage series_resolution [fe858890862e72ff] Some("OverCardinality { matched: 2, cap: 1 }")
+  stage series_resolution [label lookup: made inside a statement below] Some("OverCardinality { matched: 2, cap: 1 }")
   stage sample_fetch [a140f4e7f2896913] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans de3ef75535fef23e
-  stage series_resolution, not sent fe858890862e72ff
 explain-only, 1 listed
   stage series_resolution [92be0403a9aea19b] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started false plans 5319210a0fc63fb6
@@ -1410,34 +1368,30 @@ explain-only, 1 listed
 === a lookup past its cap, answered | None | m{job="x"}
 explained
   stage series_resolution [92be0403a9aea19b] Some("OverCardinality { matched: 2, cap: 1 }; over 256 series: read with the lookup inside")
-  stage series_resolution [fe858890862e72ff] Some("OverCardinality { matched: 2, cap: 1 }")
+  stage series_resolution [label lookup: made inside a statement below] Some("OverCardinality { matched: 2, cap: 1 }")
   stage sample_fetch [a140f4e7f2896913] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans de3ef75535fef23e
-  stage series_resolution, not sent fe858890862e72ff
 explain-only, 1 listed
   stage series_resolution [92be0403a9aea19b] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started false plans 5319210a0fc63fb6
   undetermined statements after these depend on their rows
 === too many held to look up | None | m{job="x"}
 explained
-  stage series_resolution [fe858890862e72ff] Some("OverCardinality { matched: 300, cap: 1 }; lookup inside: over 256 resident in the window's hours")
+  stage series_resolution [label lookup: made inside a statement below] Some("OverCardinality { matched: 300, cap: 1 }; lookup inside: over 256 resident in the window's hours")
   stage sample_fetch [a140f4e7f2896913] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans de3ef75535fef23e
-  stage series_resolution, not sent fe858890862e72ff
 explain-only, 1 listed
-  stage series_resolution [fe858890862e72ff] Some("OverCardinality { matched: 300, cap: 1 }; lookup inside: over 256 resident in the window's hours")
+  stage series_resolution [label lookup: made inside a statement below] Some("OverCardinality { matched: 300, cap: 1 }; lookup inside: over 256 resident in the window's hours")
   stage sample_fetch [a140f4e7f2896913] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans de3ef75535fef23e
-  stage series_resolution, not sent fe858890862e72ff
 === a range declined, its read in parts | None | sum(rate(m[5m]))
 explained
   stage series_resolution [label cache: 600 matching series] None
   stage pushed_aggregate [8396892676c42059] None
   stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
-  stage sample_fetch [c90ff515f6fcf22e] None
+  stage sample_fetch [c90ff515f6fcf22e] Some("(+1 more chunks like this one, 600 fingerprints total)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
-  sent, no stage 39b7a2e97750e22b "(SELECT toUInt8(3) AS arm, f"
 explain-only, 1 listed
   stage series_resolution [label cache: 600 matching series] None
   stage pushed_aggregate [8396892676c42059] None
@@ -1445,17 +1399,15 @@ explain-only, 1 listed
   undetermined node 0: its selectors are read again if this statement's rows decline it
 === a pushed raw range, not looked up | None | sum(rate(m{job="x"}[5m]))
 explained
-  stage series_resolution [fe858890862e72ff] Some("OverCardinality { matched: 2, cap: 1 }; lookup inside: pushed raw aggregate")
+  stage series_resolution [label lookup: made inside a statement below] Some("OverCardinality { matched: 2, cap: 1 }; lookup inside: pushed raw aggregate")
   stage pushed_aggregate [77592a4617f5c9e6] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
-  stage series_resolution, not sent fe858890862e72ff
 explain-only, 1 listed
-  stage series_resolution [fe858890862e72ff] Some("OverCardinality { matched: 2, cap: 1 }; lookup inside: pushed raw aggregate")
+  stage series_resolution [label lookup: made inside a statement below] Some("OverCardinality { matched: 2, cap: 1 }; lookup inside: pushed raw aggregate")
   stage pushed_aggregate [77592a4617f5c9e6] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
-  stage series_resolution, not sent fe858890862e72ff
 === no metric of that name | None | absent_metric
 explained
   stage series_resolution [label cache: 0 matching series] None
@@ -2049,32 +2001,32 @@ explained
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
   stage series_resolution [label cache: 1 matching series] None
   stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+  stage sample_fetch [d58d65c700be8881] None
   stage rollup_piece [acd5da5e1d3bb905] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
-  metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup true started true plans 5319210a0fc63fb6
+  metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup true started true plans 4372fbb551b94b65
   undetermined selector 0: what it sends after this statement depends on its rows
-  sent, no stage d58d65c700be8881 "(SELECT toUInt8(3) AS arm, f"
 explain-only, 2 listed
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
   stage series_resolution [label cache: 1 matching series] None
   stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+  stage sample_fetch [d58d65c700be8881] None
   stage rollup_piece [acd5da5e1d3bb905] None
-  metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup false started true plans 5319210a0fc63fb6
+  metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup false started true plans 4372fbb551b94b65
   undetermined selector 0: what it sends after this statement depends on its rows
-  sent, no stage d58d65c700be8881 "(SELECT toUInt8(3) AS arm, f"
 === raw join too large, its sides' reads merged | Some("t2") | sum(rate(m[5m]) / on(job) rate(n[5m]))
 explained
   stage series_resolution [label cache: 1 matching series] None
   stage series_resolution [label cache: 1 matching series] None
   stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
   stage combined_read [fb579a743aa09017] Some("issue #904 part 4: 2 listed reads in one statement")
-  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5319210a0fc63fb6
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans f2741d72760c36a6
 explain-only, 1 listed
   stage series_resolution [label cache: 1 matching series] None
   stage series_resolution [label cache: 1 matching series] None
   stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
   stage combined_read [fb579a743aa09017] Some("issue #904 part 4: 2 listed reads in one statement")
-  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5319210a0fc63fb6
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans f2741d72760c36a6
 === level instant too large | Some("t2") | max by (job) (m)
 explained
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
@@ -2178,11 +2130,10 @@ explain-only, 1 listed
 === looked-up instant | Some("t2") | max by (job) (m)
 explained
   stage series_resolution [7739192bca6a4b36] Some("OverCardinality { matched: 2, cap: 1 }; lookup failed: read with the lookup inside (clickhouse: server [60]: Code: 60. DB::Exception: stub)")
-  stage series_resolution [1110b591aaef8520] Some("OverCardinality { matched: 2, cap: 1 }")
+  stage series_resolution [label lookup: made inside a statement below] Some("OverCardinality { matched: 2, cap: 1 }")
   stage grouped_fetch [4baf04e64d23bd91] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   undetermined node 0: a second statement follows if this statement's rows show one series a group
-  stage series_resolution, not sent 1110b591aaef8520
 explain-only, 1 listed
   stage series_resolution [7739192bca6a4b36] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started false plans 5319210a0fc63fb6
@@ -2218,17 +2169,15 @@ explain-only, 0 listed
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5319210a0fc63fb6
 === raw range looked up | Some("t2") | sum(rate(m[5m]))
 explained
-  stage series_resolution [1110b591aaef8520] Some("OverCardinality { matched: 2, cap: 1 }; lookup inside: pushed raw aggregate")
+  stage series_resolution [label lookup: made inside a statement below] Some("OverCardinality { matched: 2, cap: 1 }; lookup inside: pushed raw aggregate")
   stage pushed_aggregate [7a5dc69c04fc9e0c] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
-  stage series_resolution, not sent 1110b591aaef8520
 explain-only, 1 listed
-  stage series_resolution [1110b591aaef8520] Some("OverCardinality { matched: 2, cap: 1 }; lookup inside: pushed raw aggregate")
+  stage series_resolution [label lookup: made inside a statement below] Some("OverCardinality { matched: 2, cap: 1 }; lookup inside: pushed raw aggregate")
   stage pushed_aggregate [7a5dc69c04fc9e0c] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
-  stage series_resolution, not sent 1110b591aaef8520
 === raw join | Some("t2") | sum(rate(m[5m]) / on(job) rate(n[5m]))
 explained
   stage series_resolution [label cache: 2 matching series] None
@@ -2352,9 +2301,9 @@ explained
   stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
   stage sample_fetch [74c48e040736146c] None
   stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 62e02eb33657d940
-  sent, no stage 3a937fc2d1f5ff91 "(SELECT toUInt8(3) AS arm, f"
-  sent, no stage cc2fe40bb8bc5e3d "(SELECT toUInt8(3) AS arm, f"
+  stage sample_fetch [cc2fe40bb8bc5e3d] None
+  stage sample_fetch [3a937fc2d1f5ff91] None
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans c120e86196e7f48f
 explain-only, 3 listed
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
@@ -2362,9 +2311,9 @@ explain-only, 3 listed
   stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
   stage sample_fetch [74c48e040736146c] None
   stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 62e02eb33657d940
-  sent, no stage 3a937fc2d1f5ff91 "(SELECT toUInt8(3) AS arm, f"
-  sent, no stage cc2fe40bb8bc5e3d "(SELECT toUInt8(3) AS arm, f"
+  stage sample_fetch [cc2fe40bb8bc5e3d] None
+  stage sample_fetch [3a937fc2d1f5ff91] None
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans c120e86196e7f48f
 === a join before an instant, both failing | Some("t2") | sum(rate(m[5m]) / on(job) rate(n[5m])) or max by (i) (n)
 explained Clickhouse(Server { code: 62, message: "Code: 62. DB::Exception: stub" })
 explain-only, 2 listed
@@ -2763,31 +2712,21 @@ explained
   stage series_resolution [label cache: 600 matching series] None
   stage sample_fetch [b91f491d8fb26053] Some("(+1 more chunks like this one, 600 fingerprints total)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans de3ef75535fef23e
-  sent, no stage 77f7cdb3d8fffcee "(SELECT toUInt8(3) AS arm, f"
 explain-only, 2 listed
   stage series_resolution [label cache: 600 matching series] None
   stage sample_fetch [b91f491d8fb26053] Some("(+1 more chunks like this one, 600 fingerprints total)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans de3ef75535fef23e
-  sent, no stage 77f7cdb3d8fffcee "(SELECT toUInt8(3) AS arm, f"
 === two listed reads merged | Some("t2") | m + n
 explained
   stage series_resolution [label cache: 2 matching series] None
-  stage sample_fetch [22f4575d2b0fa801] None
   stage series_resolution [label cache: 2 matching series] None
-  stage sample_fetch [74c48e040736146c] None
   stage combined_read [f2cc68296f44935f] Some("issue #904 part 4: 2 listed reads in one statement")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans ad75b7b6c91c71ab
-  stage sample_fetch, not sent 22f4575d2b0fa801
-  stage sample_fetch, not sent 74c48e040736146c
 explain-only, 1 listed
   stage series_resolution [label cache: 2 matching series] None
-  stage sample_fetch [22f4575d2b0fa801] None
   stage series_resolution [label cache: 2 matching series] None
-  stage sample_fetch [74c48e040736146c] None
   stage combined_read [f2cc68296f44935f] Some("issue #904 part 4: 2 listed reads in one statement")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans ad75b7b6c91c71ab
-  stage sample_fetch, not sent 22f4575d2b0fa801
-  stage sample_fetch, not sent 74c48e040736146c
 === a fan-out | Some("t2") | {__name__=~"m|n"}
 explained
   stage series_resolution [label cache: 4 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
@@ -2863,18 +2802,16 @@ explained
   stage series_resolution [label cache: 600 matching series] None
   stage series_resolution [label cache: 200 matching series] None
   stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5319210a0fc63fb6
-  sent, no stage 8ad82f043633c878 "(SELECT toUInt8(3) AS arm, f"
-  sent, no stage b8b09191660c1f23 "(SELECT toUInt8(3) AS arm, f"
-  sent, no stage fc42df78df4662b9 "(SELECT toUInt8(3) AS arm, f"
+  stage sample_fetch [fc42df78df4662b9] Some("(+1 more chunks like this one, 600 fingerprints total)")
+  stage sample_fetch [8ad82f043633c878] None
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans f2741d72760c36a6
 explain-only, 3 listed
   stage series_resolution [label cache: 600 matching series] None
   stage series_resolution [label cache: 200 matching series] None
   stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5319210a0fc63fb6
-  sent, no stage 8ad82f043633c878 "(SELECT toUInt8(3) AS arm, f"
-  sent, no stage b8b09191660c1f23 "(SELECT toUInt8(3) AS arm, f"
-  sent, no stage fc42df78df4662b9 "(SELECT toUInt8(3) AS arm, f"
+  stage sample_fetch [fc42df78df4662b9] Some("(+1 more chunks like this one, 600 fingerprints total)")
+  stage sample_fetch [8ad82f043633c878] None
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans f2741d72760c36a6
 === an instant over 600 | Some("t2") | max by (job) (m)
 explained
   stage series_resolution [label cache: 600 matching series] None
@@ -2894,30 +2831,21 @@ explain-only, 0 listed
 === info over a list | Some("t2") | info(m, {__name__="n"})
 explained
   stage series_resolution [label cache: 2 matching series] None
-  stage sample_fetch [22f4575d2b0fa801] None
   stage series_resolution [label cache: 2 matching series] None
-  stage sample_fetch [74c48e040736146c] None
   stage combined_read [f2cc68296f44935f] Some("issue #904 part 4: 2 listed reads in one statement")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans ad75b7b6c91c71ab
-  stage sample_fetch, not sent 22f4575d2b0fa801
-  stage sample_fetch, not sent 74c48e040736146c
 explain-only, 1 listed
   stage series_resolution [label cache: 2 matching series] None
-  stage sample_fetch [22f4575d2b0fa801] None
   stage series_resolution [label cache: 2 matching series] None
-  stage sample_fetch [74c48e040736146c] None
   stage combined_read [f2cc68296f44935f] Some("issue #904 part 4: 2 listed reads in one statement")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans ad75b7b6c91c71ab
-  stage sample_fetch, not sent 22f4575d2b0fa801
-  stage sample_fetch, not sent 74c48e040736146c
 === info over a lookup | Some("t2") | info(m, {__name__="n"})
 explained
   stage series_resolution [7739192bca6a4b36] Some("OverCardinality { matched: 2, cap: 1 }; label lookup: 2 series")
   stage sample_fetch [22f4575d2b0fa801] None
-  stage series_resolution [7cb3aa2c2b97dcb8] Some("OverCardinality { matched: 2, cap: 1 }; issue #904 part 5: info() cardinality cap 100000, checked inside the sample statement; lookup inside: info()")
+  stage series_resolution [label lookup: made inside a statement below] Some("OverCardinality { matched: 2, cap: 1 }; issue #904 part 5: info() cardinality cap 100000, checked inside the sample statement; lookup inside: info()")
   stage sample_fetch [974cb286c2cbbf19] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans ad75b7b6c91c71ab
-  stage series_resolution, not sent 7cb3aa2c2b97dcb8
 explain-only, 1 listed
   stage series_resolution [7739192bca6a4b36] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started false plans 5319210a0fc63fb6
@@ -2929,45 +2857,28 @@ explained
   stage pushed_aggregate [declined: Aggregation] Some("issue #579: this node is evaluated over the sample fetch")
   stage pushed_aggregate [declined: NameGrouping] Some("issue #579: this node is evaluated over the sample fetch")
   stage series_resolution [label cache: 2 matching series] None
-  stage sample_fetch [22f4575d2b0fa801] None
   stage series_resolution [label cache: 2 matching series] None
-  stage sample_fetch [37f7a4b884632761] None
   stage series_resolution [label cache: 2 matching series] None
-  stage sample_fetch [22f4575d2b0fa801] None
   stage series_resolution [label cache: 2 matching series] None
-  stage sample_fetch [cc2fe40bb8bc5e3d] None
   stage combined_read [e1552db2a8464edb] Some("issue #904 part 4: 4 listed reads in one statement")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 1f888626578784ae
-  stage sample_fetch, not sent 22f4575d2b0fa801
-  stage sample_fetch, not sent 37f7a4b884632761
-  stage sample_fetch, not sent 22f4575d2b0fa801
-  stage sample_fetch, not sent cc2fe40bb8bc5e3d
 explain-only, 1 listed
   stage pushed_aggregate [declined: Aggregation] Some("issue #579: this node is evaluated over the sample fetch")
   stage pushed_aggregate [declined: Selector] Some("issue #579: this node is evaluated over the sample fetch")
   stage pushed_aggregate [declined: Aggregation] Some("issue #579: this node is evaluated over the sample fetch")
   stage pushed_aggregate [declined: NameGrouping] Some("issue #579: this node is evaluated over the sample fetch")
   stage series_resolution [label cache: 2 matching series] None
-  stage sample_fetch [22f4575d2b0fa801] None
   stage series_resolution [label cache: 2 matching series] None
-  stage sample_fetch [37f7a4b884632761] None
   stage series_resolution [label cache: 2 matching series] None
-  stage sample_fetch [22f4575d2b0fa801] None
   stage series_resolution [label cache: 2 matching series] None
-  stage sample_fetch [cc2fe40bb8bc5e3d] None
   stage combined_read [e1552db2a8464edb] Some("issue #904 part 4: 4 listed reads in one statement")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 1f888626578784ae
-  stage sample_fetch, not sent 22f4575d2b0fa801
-  stage sample_fetch, not sent 37f7a4b884632761
-  stage sample_fetch, not sent 22f4575d2b0fa801
-  stage sample_fetch, not sent cc2fe40bb8bc5e3d
 === a lookup with no series | Some("t2") | m{job="x"}
 explained
   stage series_resolution [faf17acc207274c9] Some("OverCardinality { matched: 2, cap: 1 }; no series: read with the lookup inside")
-  stage series_resolution [b7d4a2fb99635ccc] Some("OverCardinality { matched: 2, cap: 1 }")
+  stage series_resolution [label lookup: made inside a statement below] Some("OverCardinality { matched: 2, cap: 1 }")
   stage sample_fetch [d6f5366ad7f9be1a] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans de3ef75535fef23e
-  stage series_resolution, not sent b7d4a2fb99635ccc
 explain-only, 1 listed
   stage series_resolution [faf17acc207274c9] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started false plans 5319210a0fc63fb6
@@ -2975,10 +2886,9 @@ explain-only, 1 listed
 === a lookup refused | Some("t2") | m{job="x"}
 explained
   stage series_resolution [faf17acc207274c9] Some("OverCardinality { matched: 2, cap: 1 }; lookup failed: read with the lookup inside (clickhouse: server [47]: Code: 47. DB::Exception: stub)")
-  stage series_resolution [b7d4a2fb99635ccc] Some("OverCardinality { matched: 2, cap: 1 }")
+  stage series_resolution [label lookup: made inside a statement below] Some("OverCardinality { matched: 2, cap: 1 }")
   stage sample_fetch [d6f5366ad7f9be1a] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans de3ef75535fef23e
-  stage series_resolution, not sent b7d4a2fb99635ccc
 explain-only, 1 listed
   stage series_resolution [faf17acc207274c9] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started false plans 5319210a0fc63fb6
@@ -2986,34 +2896,30 @@ explain-only, 1 listed
 === a lookup past its cap, answered | Some("t2") | m{job="x"}
 explained
   stage series_resolution [faf17acc207274c9] Some("OverCardinality { matched: 2, cap: 1 }; over 256 series: read with the lookup inside")
-  stage series_resolution [b7d4a2fb99635ccc] Some("OverCardinality { matched: 2, cap: 1 }")
+  stage series_resolution [label lookup: made inside a statement below] Some("OverCardinality { matched: 2, cap: 1 }")
   stage sample_fetch [d6f5366ad7f9be1a] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans de3ef75535fef23e
-  stage series_resolution, not sent b7d4a2fb99635ccc
 explain-only, 1 listed
   stage series_resolution [faf17acc207274c9] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started false plans 5319210a0fc63fb6
   undetermined statements after these depend on their rows
 === too many held to look up | Some("t2") | m{job="x"}
 explained
-  stage series_resolution [b7d4a2fb99635ccc] Some("OverCardinality { matched: 300, cap: 1 }; lookup inside: over 256 resident in the window's hours")
+  stage series_resolution [label lookup: made inside a statement below] Some("OverCardinality { matched: 300, cap: 1 }; lookup inside: over 256 resident in the window's hours")
   stage sample_fetch [d6f5366ad7f9be1a] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans de3ef75535fef23e
-  stage series_resolution, not sent b7d4a2fb99635ccc
 explain-only, 1 listed
-  stage series_resolution [b7d4a2fb99635ccc] Some("OverCardinality { matched: 300, cap: 1 }; lookup inside: over 256 resident in the window's hours")
+  stage series_resolution [label lookup: made inside a statement below] Some("OverCardinality { matched: 300, cap: 1 }; lookup inside: over 256 resident in the window's hours")
   stage sample_fetch [d6f5366ad7f9be1a] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans de3ef75535fef23e
-  stage series_resolution, not sent b7d4a2fb99635ccc
 === a range declined, its read in parts | Some("t2") | sum(rate(m[5m]))
 explained
   stage series_resolution [label cache: 600 matching series] None
   stage pushed_aggregate [7a5dc69c04fc9e0c] None
   stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
-  stage sample_fetch [fc42df78df4662b9] None
+  stage sample_fetch [fc42df78df4662b9] Some("(+1 more chunks like this one, 600 fingerprints total)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
-  sent, no stage b8b09191660c1f23 "(SELECT toUInt8(3) AS arm, f"
 explain-only, 1 listed
   stage series_resolution [label cache: 600 matching series] None
   stage pushed_aggregate [7a5dc69c04fc9e0c] None
@@ -3021,17 +2927,15 @@ explain-only, 1 listed
   undetermined node 0: its selectors are read again if this statement's rows decline it
 === a pushed raw range, not looked up | Some("t2") | sum(rate(m{job="x"}[5m]))
 explained
-  stage series_resolution [b7d4a2fb99635ccc] Some("OverCardinality { matched: 2, cap: 1 }; lookup inside: pushed raw aggregate")
+  stage series_resolution [label lookup: made inside a statement below] Some("OverCardinality { matched: 2, cap: 1 }; lookup inside: pushed raw aggregate")
   stage pushed_aggregate [250e3b55eec26e15] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
-  stage series_resolution, not sent b7d4a2fb99635ccc
 explain-only, 1 listed
-  stage series_resolution [b7d4a2fb99635ccc] Some("OverCardinality { matched: 2, cap: 1 }; lookup inside: pushed raw aggregate")
+  stage series_resolution [label lookup: made inside a statement below] Some("OverCardinality { matched: 2, cap: 1 }; lookup inside: pushed raw aggregate")
   stage pushed_aggregate [250e3b55eec26e15] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
-  stage series_resolution, not sent b7d4a2fb99635ccc
 === no metric of that name | Some("t2") | absent_metric
 explained
   stage series_resolution [label cache: 0 matching series] None

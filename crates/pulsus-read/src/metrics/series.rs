@@ -193,7 +193,6 @@ pub(super) enum Note<'a> {
     Listed(usize),
     /// The read looks its series up inside it.
     Fallback {
-        sql: &'a str,
         reason: &'a FallbackReason,
         inside: Option<&'static str>,
     },
@@ -274,11 +273,7 @@ impl SelectorSeries<'_> {
                     Note::LookupStaged
                 }
             }
-            LabelledResolution::SqlFallback { sql, reason } => Note::Fallback {
-                sql,
-                reason,
-                inside,
-            },
+            LabelledResolution::SqlFallback { reason, .. } => Note::Fallback { reason, inside },
         }
     }
 

@@ -348,7 +348,7 @@ charge 1
   sent 5152 a46c8c4a6da2710b "WITH 1764984960000 AS grid_s"
 explained ["[(\"job\", \"x\")] [(19af1632d00, 4022000000000000), (19af16e2980, 4022000000000000), (19af1792600, 4022000000000000), (19af1842280, 4022000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [3c077e0859bdc6b7] Some("OverCardinality { matched: 2, cap: 1 }; lookup failed: read with the lookup inside (clickhouse: server [60]: Code: 60. DB::Exception: stub)")
-  stage series_resolution [c08b11fc30e12b85] Some("OverCardinality { matched: 2, cap: 1 }")
+  stage series_resolution [label lookup: made inside a statement below] Some("OverCardinality { matched: 2, cap: 1 }")
   stage grouped_fetch [d58cc934d8e204d9] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   undetermined node 0: a second statement follows if this statement's rows show one series a group
@@ -371,7 +371,7 @@ charge 1
   sent 5162 8d73a1c8ab5ecfb6 "WITH 1764984960000 AS grid_s"
 explained ["[(\"job\", \"x\")] [(19af1632d00, 4022000000000000), (19af16e2980, 4022000000000000), (19af1792600, 4022000000000000), (19af1842280, 4022000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [7739192bca6a4b36] Some("OverCardinality { matched: 2, cap: 1 }; lookup failed: read with the lookup inside (clickhouse: server [60]: Code: 60. DB::Exception: stub)")
-  stage series_resolution [1110b591aaef8520] Some("OverCardinality { matched: 2, cap: 1 }")
+  stage series_resolution [label lookup: made inside a statement below] Some("OverCardinality { matched: 2, cap: 1 }")
   stage grouped_fetch [4baf04e64d23bd91] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
   undetermined node 0: a second statement follows if this statement's rows show one series a group
@@ -510,7 +510,7 @@ charge 1
   requests (1, 0)
   sent 6639 289792b6e184fef2 "WITH 1764984960000 AS grid_s"
 explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
-  stage series_resolution [c08b11fc30e12b85] Some("OverCardinality { matched: 2, cap: 1 }; lookup inside: pushed raw aggregate")
+  stage series_resolution [label lookup: made inside a statement below] Some("OverCardinality { matched: 2, cap: 1 }; lookup inside: pushed raw aggregate")
   stage pushed_aggregate [8396892676c42059] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -520,7 +520,7 @@ budget 1: Ok(()); Ok(())
 budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
 explain-only
   listed 6639 289792b6e184fef2 "WITH 1764984960000 AS grid_s"
-  stage series_resolution [c08b11fc30e12b85] Some("OverCardinality { matched: 2, cap: 1 }; lookup inside: pushed raw aggregate")
+  stage series_resolution [label lookup: made inside a statement below] Some("OverCardinality { matched: 2, cap: 1 }; lookup inside: pushed raw aggregate")
   stage pushed_aggregate [8396892676c42059] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -532,7 +532,7 @@ charge 1
   requests (1, 0)
   sent 6657 08fdc9782475be6f "WITH 1764984960000 AS grid_s"
 explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
-  stage series_resolution [1110b591aaef8520] Some("OverCardinality { matched: 2, cap: 1 }; lookup inside: pushed raw aggregate")
+  stage series_resolution [label lookup: made inside a statement below] Some("OverCardinality { matched: 2, cap: 1 }; lookup inside: pushed raw aggregate")
   stage pushed_aggregate [7a5dc69c04fc9e0c] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -542,7 +542,7 @@ budget 1: Ok(()); Ok(())
 budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
 explain-only
   listed 6657 08fdc9782475be6f "WITH 1764984960000 AS grid_s"
-  stage series_resolution [1110b591aaef8520] Some("OverCardinality { matched: 2, cap: 1 }; lookup inside: pushed raw aggregate")
+  stage series_resolution [label lookup: made inside a statement below] Some("OverCardinality { matched: 2, cap: 1 }; lookup inside: pushed raw aggregate")
   stage pushed_aggregate [7a5dc69c04fc9e0c] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -944,7 +944,9 @@ explained [] Annotations { index: {}, items: [] }
   stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
   stage sample_fetch [938251126df1225a] None
   stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 62e02eb33657d940
+  stage sample_fetch [f3d55b434d2c9ce4] None
+  stage sample_fetch [afcffadf79068eb0] None
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans c120e86196e7f48f
   requests (3, 0)
   sent as plain: true
 budget 60: Ok(()); Ok(())
@@ -959,7 +961,9 @@ explain-only
   stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
   stage sample_fetch [938251126df1225a] None
   stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 62e02eb33657d940
+  stage sample_fetch [f3d55b434d2c9ce4] None
+  stage sample_fetch [afcffadf79068eb0] None
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans c120e86196e7f48f
   requests (0, 0)
 
 === a join before an instant, both too large | Some("t2") | sum(rate(m[5m]) / on(job) rate(n[5m])) or max by (i) (n)
@@ -976,7 +980,9 @@ explained [] Annotations { index: {}, items: [] }
   stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
   stage sample_fetch [74c48e040736146c] None
   stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 62e02eb33657d940
+  stage sample_fetch [cc2fe40bb8bc5e3d] None
+  stage sample_fetch [3a937fc2d1f5ff91] None
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans c120e86196e7f48f
   requests (3, 0)
   sent as plain: true
 budget 60: Ok(()); Ok(())
@@ -991,7 +997,9 @@ explain-only
   stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
   stage sample_fetch [74c48e040736146c] None
   stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 62e02eb33657d940
+  stage sample_fetch [cc2fe40bb8bc5e3d] None
+  stage sample_fetch [3a937fc2d1f5ff91] None
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans c120e86196e7f48f
   requests (0, 0)
 
 === a join before an instant, both failing | None | sum(rate(m[5m]) / on(job) rate(n[5m])) or max by (i) (n)

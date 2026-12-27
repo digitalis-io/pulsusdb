@@ -310,7 +310,9 @@
     stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
     stage sample_fetch [0ef72e29a04b46ee] None
     stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 62e02eb33657d940
+    stage sample_fetch [6f544ea0a8600f04] None
+    stage sample_fetch [75a50b444221faa7] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans c120e86196e7f48f
     requests, plain and explained: (3, 0) (3, 0)
     plain answers the same: true
     sent as plain: true
@@ -328,7 +330,9 @@
     stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
     stage sample_fetch [0ef72e29a04b46ee] None
     stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 62e02eb33657d940
+    stage sample_fetch [6f544ea0a8600f04] None
+    stage sample_fetch [75a50b444221faa7] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans c120e86196e7f48f
   to 2041: the modes as at its first: true
   from 2042: answers, charge 20
     2041 d2545967672eda64 "WITH CAST(['9060001', '90600"
@@ -337,10 +341,9 @@
     stage series_resolution [label cache: 20 matching series] None
     stage series_resolution [label cache: 20 matching series] None
     stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
-    stage sample_fetch [0ef72e29a04b46ee] None
     stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
     stage combined_read [d2fd82a4193a5904] Some("issue #904 part 4: 3 listed reads in one statement")
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 62e02eb33657d940
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans c120e86196e7f48f
     requests, plain and explained: (1, 0) (1, 0)
     plain answers the same: true
     sent as plain: true
@@ -354,10 +357,9 @@
     stage series_resolution [label cache: 20 matching series] None
     stage series_resolution [label cache: 20 matching series] None
     stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
-    stage sample_fetch [0ef72e29a04b46ee] None
     stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
     stage combined_read [d2fd82a4193a5904] Some("issue #904 part 4: 3 listed reads in one statement")
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 62e02eb33657d940
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans c120e86196e7f48f
   to 2805: the modes as at its first: true
   from 2806: answers, charge 41
     1542 292a86b199ce3fd1 "(SELECT toUInt8(3) AS arm, f"
@@ -369,7 +371,9 @@
     stage series_resolution [label cache: 20 matching series] None
     stage grouped_fetch [f2cdafe73134a717] None
     stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 7e2f780ca9f2e203
+    stage sample_fetch [6f544ea0a8600f04] None
+    stage sample_fetch [75a50b444221faa7] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
     requests, plain and explained: (3, 0) (3, 0)
     plain answers the same: true
     sent as plain: true
@@ -386,7 +390,9 @@
     stage series_resolution [label cache: 20 matching series] None
     stage grouped_fetch [f2cdafe73134a717] None
     stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 7e2f780ca9f2e203
+    stage sample_fetch [6f544ea0a8600f04] None
+    stage sample_fetch [75a50b444221faa7] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
   to 12154: the modes as at its first: true
   from 12155: answers, charge 2
     12154 003b4d8d2a9db2d9 "WITH 1764984960000 AS grid_s"
@@ -429,7 +435,9 @@
     stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
     stage sample_fetch [453f4f79cefda6b1] None
     stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 62e02eb33657d940
+    stage sample_fetch [dc9666efebe0a694] None
+    stage sample_fetch [922c5199f4e685a4] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans c120e86196e7f48f
     requests, plain and explained: (3, 0) (3, 0)
     plain answers the same: true
     sent as plain: true
@@ -447,7 +455,9 @@
     stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
     stage sample_fetch [453f4f79cefda6b1] None
     stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 62e02eb33657d940
+    stage sample_fetch [dc9666efebe0a694] None
+    stage sample_fetch [922c5199f4e685a4] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans c120e86196e7f48f
   to 2045: the modes as at its first: true
   from 2046: answers, charge 20
     2045 b4ef32f87befae74 "WITH CAST(['9060001', '90600"
@@ -456,10 +466,9 @@
     stage series_resolution [label cache: 20 matching series] None
     stage series_resolution [label cache: 20 matching series] None
     stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
-    stage sample_fetch [453f4f79cefda6b1] None
     stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
     stage combined_read [822fc379b2614d1e] Some("issue #904 part 4: 3 listed reads in one statement")
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 62e02eb33657d940
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans c120e86196e7f48f
     requests, plain and explained: (1, 0) (1, 0)
     plain answers the same: true
     sent as plain: true
@@ -473,10 +482,9 @@
     stage series_resolution [label cache: 20 matching series] None
     stage series_resolution [label cache: 20 matching series] None
     stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
-    stage sample_fetch [453f4f79cefda6b1] None
     stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
     stage combined_read [822fc379b2614d1e] Some("issue #904 part 4: 3 listed reads in one statement")
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 62e02eb33657d940
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans c120e86196e7f48f
   to 2809: the modes as at its first: true
   from 2810: answers, charge 41
     1546 2a952a5a357db166 "(SELECT toUInt8(3) AS arm, f"
@@ -488,7 +496,9 @@
     stage series_resolution [label cache: 20 matching series] None
     stage grouped_fetch [a6bcb9c69032419e] None
     stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 7e2f780ca9f2e203
+    stage sample_fetch [dc9666efebe0a694] None
+    stage sample_fetch [922c5199f4e685a4] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
     requests, plain and explained: (3, 0) (3, 0)
     plain answers the same: true
     sent as plain: true
@@ -505,7 +515,9 @@
     stage series_resolution [label cache: 20 matching series] None
     stage grouped_fetch [a6bcb9c69032419e] None
     stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 7e2f780ca9f2e203
+    stage sample_fetch [dc9666efebe0a694] None
+    stage sample_fetch [922c5199f4e685a4] None
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
   to 12164: the modes as at its first: true
   from 12165: answers, charge 2
     12164 989c36c095550ace "WITH 1764984960000 AS grid_s"
