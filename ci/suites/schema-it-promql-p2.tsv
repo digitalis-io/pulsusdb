@@ -3,12 +3,12 @@
 # within design r13 section 2's distances; the finer levels and raw
 # after a level; holes; the counter across the raw piece; a window
 # touching raw is raw. Reuses this job's container.
-# The tests that read the most rows (ci/suites/live_metrics_rollup.parts), then
+# The tests that cost the most (ci/suites/live_metrics_rollup.parts), then
 # pushed rate, one after another in lane `heavy`; every other rollup test runs
 # in schema-it-promql-p1.
 # CARGO_PROFILE_DEV_OPT_LEVEL=1 builds every crate of this line's test binary
 # optimized: the test decodes the rows of every raw answer itself.
-live_metrics_rollup	heavy	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123 CARGO_PROFILE_DEV_OPT_LEVEL=1	ci/suite-part.sh wide-reads -p pulsus-read --test live_metrics_rollup
+live_metrics_rollup	heavy	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123 CARGO_PROFILE_DEV_OPT_LEVEL=1	ci/suite-part.sh heavy -p pulsus-read --test live_metrics_rollup
 # Issue #579: sum/avg/count/min/max over rate/irate/increase answered
 # in the database — the issue's query, every covered shape, the float
 # edges, every named fallback, histogram samples and the time split,

@@ -4,7 +4,7 @@
 # within design r13 section 2's distances; the finer levels and raw
 # after a level; holes; the counter across the raw piece; a window
 # touching raw is raw. Reuses this job's container.
-# The tests that read the most rows run in schema-it-promql-p2, with pushed
+# The tests that cost the most run in schema-it-promql-p2, with pushed
 # rate after them (ci/suites/live_metrics_rollup.parts); read cache runs in
 # schema-it-promql-p3.
 live_metrics_rollup	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	ci/suite-part.sh rest -p pulsus-read --test live_metrics_rollup

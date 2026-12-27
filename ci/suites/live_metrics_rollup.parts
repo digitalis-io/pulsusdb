@@ -1,13 +1,29 @@
 # The parts of live_metrics_rollup (format: ci/suite-part.sh).
-# `wide-reads`: the tests that read the most rows, whose time is this process
-# decoding them; their line in schema-it-promql-p2 is built optimized. The
-# first five read B2's levels; the next four share corpus D5_8 with them, and
-# the two after share D60_8.
-wide-reads each_served_function_is_within_its_distance_at_
-wide-reads a_week_reads_two_hour_rows
-wide-reads a_raw_only_query_keeps_its_grid
-wide-reads a_pushed_aggregate_beside_a_routed_selector
-wide-reads a_cold_cache_routed_read_answers_as_the_warm_one
-wide-reads a_week_and_three_hours_fill_from_their_levels
-wide-reads a_rounded_range_is_within_its_distance
-wide-reads a_known_side_past_the_syntax_tree_limit_answers_as_in_process
+# `heavy`: the tests that cost the most, by the rows this process decodes and
+# the server's processor time; their line in schema-it-promql-p2 is built
+# optimized. Tests that share a corpus are together.
+# B2's levels, and the rest of corpus D5_8:
+heavy each_served_function_is_within_its_distance_at_
+heavy a_week_reads_two_hour_rows
+heavy a_raw_only_query_keeps_its_grid
+heavy a_pushed_aggregate_beside_a_routed_selector
+heavy a_cold_cache_routed_read_answers_as_the_warm_one
+# Corpus D60_8:
+heavy a_week_and_three_hours_fill_from_their_levels
+heavy a_rounded_range_is_within_its_distance
+# Corpus PANEL_DATA:
+heavy pushdown_on_the_request_grid_and_when_filled
+heavy a_level_rate_aggregate_answers_as_in_process
+heavy the_panel_sends_groups_not_level_rows
+heavy a_vector_match_under_an_aggregate_answers_as_in_process
+heavy unpushed_shapes_take_todays_route
+heavy a_filled_request_pushes_both_reads
+heavy a_panel_at_a_level_is_one_statement
+heavy an_in_process_routed_selector_is_one_statement
+heavy a_node_the_cache_cannot_list_is_one_statement
+heavy a_listed_and_an_unlisted_side_are_one_statement
+# Each with a corpus of its own:
+heavy a_known_side_past_the_syntax_tree_limit_answers_as_in_process
+heavy a_matched_binary_under_an_aggregate_answers_as_in_process
+heavy a_panel_reads_the_level_its_range_selects
+heavy a_day_level_fills_a_week
