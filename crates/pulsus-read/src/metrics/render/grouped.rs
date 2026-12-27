@@ -462,20 +462,17 @@ fn run_body(
         )
     };
 
-    let agg_expr = match op.fold() {
-        Some(_) => String::new(),
-        None => point_agg(op, ",\n           ", true),
-    };
-    let points = std::fmt::from_fn(|f| match op.fold() {
-        Some(fold) => write_folded_points(f, fold, None, &coverage),
-        None => write!(
-            f,
-            "\x20     SELECT gid, gi,\n\
-             \x20       {agg_expr} AS agg{agg_tail}\n\
-             {coverage}\n\
-             \x20     GROUP BY gi, gid"
-        ),
+    let projection = std::fmt::from_fn(|f| {
+        let agg = point_agg(op, ",\n           ", true);
+        write!(f, "SELECT gid, gi,\n        {agg} AS agg{agg_tail}")
     });
+    let points = PointRows {
+        op,
+        built: None,
+        coverage: &coverage,
+        projection: &projection,
+        indent: "      ",
+    };
     let body = run_assembly((outer_tail, carried), &is_new, &points, "");
     (body, flags)
 }
@@ -692,6 +689,40 @@ fn member_rank(fingerprint: &str) -> String {
 /// `avg` are not associative, so the order is part of the answer.
 const VALUES_IN_ORDER: &str = "arraySort((x, r) -> r, groupArray(v), groupArray(rank)) AS vs";
 
+/// Issue #989 step P5a: the points of a run statement, one row a group and
+/// grid index, for the raw and the level routes: the one place that chooses
+/// between a fold and an aggregate function. A route gives what is its own.
+struct PointRows<'a> {
+    op: GroupedOp,
+    /// The level node's carrier point, its value at `gi = grid_n`.
+    built: Option<&'a str>,
+    /// The `FROM` the points are read from, indented.
+    coverage: &'a dyn std::fmt::Display,
+    /// The route's `SELECT` for an op an aggregate function answers. It is
+    /// not written for a fold.
+    projection: &'a dyn std::fmt::Display,
+    /// The projection's own indent.
+    indent: &'a str,
+}
+
+impl std::fmt::Display for PointRows<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let PointRows {
+            coverage,
+            projection,
+            indent,
+            ..
+        } = self;
+        match self.op.fold() {
+            Some(fold) => write_folded_points(f, fold, self.built, coverage),
+            None => write!(
+                f,
+                "{indent}{projection}\n{coverage}\n{indent}GROUP BY gi, gid"
+            ),
+        }
+    }
+}
+
 /// Issue #989 step P5a: the points of an op whose value is a fold
 /// ([`GroupedOp::fold`]), one row a group and grid index, for the raw and
 /// the level run statements: the values gathered in member order, the
@@ -775,7 +806,7 @@ fn point_agg(op: GroupedOp, sep: &str, typed: bool) -> String {
         GroupedOp::Group if typed => "toUInt32(1)".to_string(),
         GroupedOp::Group => "1".to_string(),
         GroupedOp::Sum | GroupedOp::Avg => {
-            unreachable!("an op with a fold is written by write_folded_points")
+            unreachable!("PointRows writes an op with a fold by write_folded_points")
         }
     }
 }
@@ -892,10 +923,6 @@ pub fn level_runs_fetch(
             chart_index("ts", sep),
             chart_index("cover_end", sep)
         );
-        let agg = match op.fold() {
-            Some(_) => String::new(),
-            None => point_agg(op, ", ", false),
-        };
         let coverage = std::fmt::from_fn(|f| {
             write!(
                 f,
@@ -913,22 +940,27 @@ pub fn level_runs_fetch(
                  \x20       )"
             )
         });
-        let point_rows = std::fmt::from_fn(|f| match op.fold() {
-            Some(fold) => write_folded_points(f, fold, Some(&built), &coverage),
-            None => write!(
-                f,
-                "\x20       SELECT gid, gi, if(gi = grid_n, toFloat64({built}), toFloat64({agg})) AS agg{flags_col}\n\
-                 {coverage}\n\
-                 \x20       GROUP BY gi, gid"
-            ),
+        let projection = std::fmt::from_fn(|formatter| {
+            let agg = point_agg(op, ", ", false);
+            write!(
+                formatter,
+                "SELECT gid, gi, if(gi = grid_n, toFloat64({built}), toFloat64({agg})) AS agg{flags_col}"
+            )
         });
+        let points = PointRows {
+            op,
+            built: Some(&built),
+            coverage: &coverage,
+            projection: &projection,
+            indent: "        ",
+        };
         format!(
             "SELECT toUInt8(if(gi_start = grid_n, 0, 5)) AS arm, gid, toUInt32(gi_start) AS gi_start, \
              toUInt32(gi_end) AS gi_end, toFloat64(agg) AS agg, toUInt8({flags}) AS flags, toInt64(0) AS t\n\
              FROM (\n\
              {runs}\n\
              )",
-            runs = run_assembly((outer_flags, carried), &is_new, &point_rows, "  "),
+            runs = run_assembly((outer_flags, carried), &is_new, &points, "  "),
         )
     };
     sql_text(format_args!(
@@ -951,11 +983,9 @@ pub fn level_runs_fetch(
 /// members and their group keys, and the runs are read under the series
 /// cap. Ungrouped `count` and `group` read only the IDs (`ids_sql`).
 ///
-/// Addendum 1: always the runs route. `decide`'s threshold is a cost rule,
-/// not a correctness one, and inside one statement the raw route cost more
-/// than it saved: its branches were planned even when switched off. The
-/// ID scalar is a tuple element, so `IN (fps)` reads through a set and the
-/// primary key, never a row-by-row `has()`.
+/// Addendum 1: always the runs route. The ID scalar is a tuple element, so
+/// `IN (fps)` reads through a set and the primary key, never a row-by-row
+/// `has()`.
 #[allow(clippy::too_many_arguments)]
 pub fn grouped_fetch_by_mem(
     tenant: &Tenant,
@@ -5374,6 +5404,35 @@ mod tests {
             assert_eq!(block.contains(VALUES_IN_ORDER), folds, "{head}");
             assert!(block.contains("AS flags"), "{head}");
         }
+    }
+
+    /// **T-P5a-8**: one place chooses how a point's value is written, a fold
+    /// or an aggregate function: [`PointRows`]. The raw and the level route
+    /// each hand it their coverage and their own projection, and neither
+    /// asks which kind of op it has.
+    #[test]
+    fn t_p5a_8_one_place_chooses_how_a_point_is_written() {
+        use crate::metrics::exec::verdict_tests::homes;
+        let text = include_str!("grouped.rs");
+        let text = &text[..text.find("\nmod tests {").expect("the tests")];
+        let mut failures = Vec::new();
+        for (call, want) in [
+            // The choice, and the column a fold's coverage carries.
+            (".fold()", &["fmt", "rank_columns"][..]),
+            ("write_folded_points(", &["fmt"]),
+            // What each route gives.
+            ("= PointRows {", &["run_body", "level_runs_fetch"]),
+            ("point_agg(", &["run_body", "level_runs_fetch"]),
+            // No other function tells the folded ops apart but for a
+            // reading's own value and the flags.
+            ("GroupedOp::Sum", &["of", "per_series_runs", "point_agg"]),
+        ] {
+            let got = homes(text, call);
+            if got != want {
+                failures.push(format!("`{call}`: {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "T-P5a-8:\n{}", failures.join("\n"));
     }
 
     /// **T-P4r-3**: an instant grid keeps its one body whatever the form.
