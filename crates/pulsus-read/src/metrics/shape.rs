@@ -15,7 +15,6 @@ use super::grouped::{
 use super::labels::MetricGroups;
 use super::render::{Statement, Then};
 use super::series::{ByIndex, Naming, NamingRef, SelectorSeries, Taken};
-use crate::logql::explain::PlanExplain;
 
 /// The candidate nodes (design part 1 §4.3): `node_verdicts`' output,
 /// wrapped once, before stage S. It owns the vector the verdicts are built
@@ -59,19 +58,14 @@ impl Candidates {
         })
     }
 
-    /// Each declined node's explain stage, in verdict order; then the
-    /// declined entries are dropped, so only accepted nodes are held
-    /// through the read loop.
-    pub(super) fn push_declined(&mut self, explain: Option<&mut PlanExplain>) {
-        if let Some(e) = explain {
-            for reason in self.verdicts.iter().filter_map(|(_, v)| v.as_ref().err()) {
-                e.push(
-                    super::exec::NODE_STAGE,
-                    format!("declined: {reason:?}"),
-                    Some("issue #579: this node is evaluated over the sample fetch".to_string()),
-                );
-            }
-        }
+    /// Why each declined node is not offered, in verdict order.
+    pub(super) fn declined(&self) -> impl Iterator<Item = impl std::fmt::Debug> {
+        self.verdicts.iter().filter_map(|(_, v)| v.as_ref().err())
+    }
+
+    /// The declined entries dropped, so only accepted nodes are held through
+    /// the read loop.
+    pub(super) fn keep_accepted(&mut self) {
         self.verdicts.retain(|(_, v)| v.is_ok());
         // With no accepted node left, the allocation is released, as the
         // base released the verdicts it consumed.
@@ -352,10 +346,11 @@ impl StagedNodes {
 
 /// What a staged node's rows are read by, by the rows' kind.
 pub(super) enum StagedKind {
-    /// Shape B, its runs. P4b: over a level-routed selector, its level part.
+    /// Shape B, its runs. P4b: over a level-routed selector, its routed
+    /// read, which its level answer is kept or read again by.
     Instant {
         push: GroupedPush,
-        level: Option<Box<LevelPart>>,
+        level: Option<Box<RoutedRead>>,
     },
     /// Issue #904 part 6: a shape-B node whose statement reads statement R,
     /// so always has one: its members' count row, then its runs.
@@ -382,17 +377,6 @@ pub(super) enum StagedKind {
         /// start of those sides; `None` otherwise.
         level_lo: Option<i64>,
     },
-}
-
-/// P4b: a level node's selector, its routed read (its re-read's record,
-/// should the request turn raw) and its window's start (the point its scan observes
-/// when it sees no run row).
-pub(super) struct LevelPart {
-    pub selector: SelectorId,
-    pub fallback: Box<RoutedRead>,
-    pub lo: i64,
-    /// Under explain, the node's `grouped_fetch` stage.
-    pub stage: Option<usize>,
 }
 
 /// What `range_node` reads a range node's rows by, and the output's delayed
@@ -423,17 +407,17 @@ impl<'n> SidedForm<'n> {
     pub(super) fn push(&self) -> (RangePush, bool) {
         match self {
             SidedForm::LevelRange(r, _) => range_push(r),
-            SidedForm::Join(j) => (
+            SidedForm::Join(join) => (
                 RangePush {
-                    op: j.op,
-                    func: j.lhs.func,
-                    selector: j.lhs.selector,
-                    metric_name: Some(j.lhs.metric_name.clone()),
-                    grouping: j.grouping.clone(),
-                    grid: j.grid,
-                    range_ms: j.lhs.range_ms,
+                    op: join.op,
+                    func: join.lhs.func,
+                    selector: join.lhs.selector,
+                    metric_name: Some(join.lhs.metric_name.clone()),
+                    grouping: join.grouping.clone(),
+                    grid: join.grid,
+                    range_ms: join.lhs.range_ms,
                 },
-                j.bool_modifier,
+                join.bool_modifier,
             ),
         }
     }
@@ -441,22 +425,22 @@ impl<'n> SidedForm<'n> {
 
 /// A join side's spec: the push's sides and the verdict's (issue #989
 /// step P2) read it here.
-pub(super) fn join_spec(s: &super::grouped::JoinSide) -> SideSpec<'_> {
+pub(super) fn join_spec(side: &super::grouped::JoinSide) -> SideSpec<'_> {
     SideSpec {
-        func: s.func,
-        range_ms: s.range_ms,
-        scale: s.scale,
-        metric_name: &s.metric_name,
+        func: side.func,
+        range_ms: side.range_ms,
+        scale: side.scale,
+        metric_name: &side.metric_name,
     }
 }
 
 /// A range node's one side spec.
-fn range_spec(r: &RangeShape, scale: Option<f64>) -> SideSpec<'_> {
+fn range_spec(shape: &RangeShape, scale: Option<f64>) -> SideSpec<'_> {
     SideSpec {
-        func: r.func,
-        range_ms: r.range_ms,
+        func: shape.func,
+        range_ms: shape.range_ms,
         scale,
-        metric_name: r.metric_name.as_deref().unwrap_or(""),
+        metric_name: shape.metric_name.as_deref().unwrap_or(""),
     }
 }
 
@@ -531,6 +515,20 @@ pub(super) enum Shape<'s, 'n> {
     },
     /// A concrete name, a raw side of a pushed join.
     RawJoinSide { series: SelectorSeries<'s> },
+}
+
+impl<'n> Shape<'_, 'n> {
+    /// The selector read at a level, alone or as a node's side, and the
+    /// level.
+    pub(super) fn route(&self) -> Option<(SelectorId, &'n super::rollup::Route)> {
+        match self {
+            Shape::Routed { series, route, .. }
+            | Shape::LevelInstant { series, route, .. }
+            | Shape::LevelRange { series, route, .. }
+            | Shape::LevelJoinSide { series, route, .. } => Some((series.id(), *route)),
+            _ => None,
+        }
+    }
 }
 
 /// The kind of node an index push renders.
@@ -749,16 +747,16 @@ pub(super) struct ChoiceCount {
 /// Tests only: each selector's shape for one request, without rendering.
 #[cfg(test)]
 impl super::exec::MetricsEngine {
-    /// `expr` over `p`: compiled, stage S, then each selector taken and
+    /// `expr` over `params`: compiled, stage S, then each selector taken and
     /// its shape chosen, in selector order.
     pub(super) async fn shapes_for(
         &self,
         tenant: &pulsus_model::Tenant,
         expr: &pulsus_promql::parser::Expr,
-        p: &super::exec::MetricQueryParams,
+        params: &super::exec::MetricQueryParams,
     ) -> Result<Vec<ShapeKind>, crate::ReadError> {
         Ok(self
-            .shape_allocations_for(tenant, expr, p)
+            .shape_allocations_for(tenant, expr, params)
             .await?
             .into_iter()
             .map(|c| c.kind)
@@ -771,13 +769,19 @@ impl super::exec::MetricsEngine {
         &self,
         tenant: &pulsus_model::Tenant,
         expr: &pulsus_promql::parser::Expr,
-        p: &super::exec::MetricQueryParams,
+        params: &super::exec::MetricQueryParams,
     ) -> Result<Vec<ChoiceCount>, crate::ReadError> {
         use super::matcher::DataWindow;
         use super::promql_recent::tests::alloc_meter;
-        let whole = self.compile_whole(expr, p);
-        let front = self.compile_front(tenant, expr, &whole, p, super::compiled::MemoryMode::Off);
-        let compiled = self.compile(p, front.tenant, front.planned?);
+        let whole = self.compile_whole(expr, params);
+        let front = self.compile_front(
+            tenant,
+            expr,
+            &whole,
+            params,
+            super::compiled::MemoryMode::Off,
+        );
+        let compiled = self.compile(params, front.tenant, front.planned?);
         let (plan, route) = (&compiled.plan, &compiled.route);
         let candidates = Candidates::new(super::grouped::node_verdicts(
             plan,
@@ -786,26 +790,17 @@ impl super::exec::MetricsEngine {
             &route.arms,
         ));
         let window_of = |sel: &pulsus_promql::SelectorSpec| {
-            let (lo, hi) = super::exec::routed_window(route, sel, &plan.params, route.read_until);
+            let (lo, hi) = super::exec::routed_window(route, sel, &plan.params);
             DataWindow {
                 start_ms: lo,
                 end_ms: hi,
             }
         };
         let mut series = self.first_answers(tenant, plan, &window_of).await;
-        self.split(
-            &compiled,
-            plan,
-            &mut series,
-            &candidates,
-            &route.arms,
-            &window_of,
-            None,
-            compiled.now_ms,
-        )
-        .await?;
+        self.split(&compiled, &mut series, &candidates, &window_of, None)
+            .await?;
         let mut candidates = candidates;
-        candidates.push_declined(None);
+        candidates.keep_accepted();
         let mut out = Vec::new();
         for (id, sel) in plan.selectors.iter().enumerate() {
             let taken = self.take_series(&compiled, &mut series, id, sel, window_of(sel))?;
@@ -868,12 +863,12 @@ mod tests {
         // not a return type.
         let built: Vec<usize> = (0..exec.len())
             .filter(|&i| {
-                let l = exec[i].trim();
-                l.contains("PushSide {")
-                    && !l.contains("-> PushSide {")
-                    && !l.starts_with("struct PushSide")
-                    && !l.starts_with("pub(super) struct PushSide")
-                    && !l.starts_with("impl PushSide")
+                let line = exec[i].trim();
+                line.contains("PushSide {")
+                    && !line.contains("-> PushSide {")
+                    && !line.starts_with("struct PushSide")
+                    && !line.starts_with("pub(super) struct PushSide")
+                    && !line.starts_with("impl PushSide")
             })
             .collect();
         let inside = |name: &str, at: usize| {
@@ -894,10 +889,10 @@ mod tests {
             ));
         }
         for arm in ["Shape::RawRange {", "Shape::RawJoinSide {"] {
-            let n = find(exec, start, |l| l.starts_with(arm))
+            let times = find(exec, start, |l| l.starts_with(arm))
                 .map_or(0, |at| count(block(exec, at), "id_statement("));
-            if n != 0 {
-                failures.push(format!("`{arm}`: `id_statement(` {n}, want 0"));
+            if times != 0 {
+                failures.push(format!("`{arm}`: `id_statement(` {times}, want 0"));
             }
         }
         // Review r1, finding 2: the name drop of a node with sides is its
@@ -946,17 +941,17 @@ mod tests {
         use super::super::exec::MetricQueryParams;
         use super::super::grouped::{Arm, node_verdicts};
         use super::Candidates;
-        let p = MetricQueryParams {
+        let params = MetricQueryParams {
             // Fixture D's hour (explain_only_stub_tests' `T`).
             start_ms: 1_765_000_000_000 - 3_600_000,
             end_ms: 1_765_000_000_000,
             step_ms: 60_000,
             peer_view: None,
         };
-        let candidates_of = |q: &str| {
+        let candidates_of = |query: &str| {
             let plan = pulsus_promql::plan(
-                &pulsus_promql::parse(q).expect("parses"),
-                p.plan_params(true, 300_000),
+                &pulsus_promql::parse(query).expect("parses"),
+                params.plan_params(true, 300_000),
             )
             .expect("plans");
             let arms: std::collections::HashMap<_, _> =
@@ -964,18 +959,24 @@ mod tests {
             let candidates = Candidates::new(node_verdicts(&plan, &plan.params, true, &arms));
             (candidates, arms)
         };
-        let (c, arms) = candidates_of("sum(rate(m[5m]) / on(job) rate(n[5m]))");
-        let lhs = c.owner(0).expect("the join owns its left side");
-        assert!(c.owner(1).is_some_and(|n| std::ptr::eq(n, lhs)), "one node");
-        assert_eq!(c.nodes().count(), 1);
-        assert!(c.owns_raw_side(0, &arms) && c.owns_raw_side(1, &arms));
-        let (c, arms) = candidates_of("sum(rate(m[5m])) + sum(rate(n[5m]))");
-        assert_eq!(c.nodes().count(), 2);
-        let owned: Vec<Vec<usize>> = c.nodes().map(|n| n.selector_ids().collect()).collect();
+        let (candidates, arms) = candidates_of("sum(rate(m[5m]) / on(job) rate(n[5m]))");
+        let lhs = candidates.owner(0).expect("the join owns its left side");
+        assert!(
+            candidates.owner(1).is_some_and(|n| std::ptr::eq(n, lhs)),
+            "one node"
+        );
+        assert_eq!(candidates.nodes().count(), 1);
+        assert!(candidates.owns_raw_side(0, &arms) && candidates.owns_raw_side(1, &arms));
+        let (candidates, arms) = candidates_of("sum(rate(m[5m])) + sum(rate(n[5m]))");
+        assert_eq!(candidates.nodes().count(), 2);
+        let owned: Vec<Vec<usize>> = candidates
+            .nodes()
+            .map(|n| n.selector_ids().collect())
+            .collect();
         assert_eq!(owned, vec![vec![0], vec![1]]);
-        assert!(c.owner(0).is_some_and(|n| n.selector() == 0));
-        assert!(c.owner(1).is_some_and(|n| n.selector() == 1));
-        assert!(c.owns_raw_side(0, &arms) && c.owns_raw_side(1, &arms));
+        assert!(candidates.owner(0).is_some_and(|n| n.selector() == 0));
+        assert!(candidates.owner(1).is_some_and(|n| n.selector() == 1));
+        assert!(candidates.owns_raw_side(0, &arms) && candidates.owns_raw_side(1, &arms));
     }
 
     /// **T4-2**: the read loop decides no selector's shape itself: it calls
