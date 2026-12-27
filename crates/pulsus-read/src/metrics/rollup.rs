@@ -712,8 +712,8 @@ impl<'de> Deserialize<'de> for HistTuple {
         struct HistTupleVisitor;
         impl<'de> serde::de::Visitor<'de> for HistTupleVisitor {
             type Value = HistTuple;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a histogram sample tuple of 13 elements")
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a histogram sample tuple of 13 elements")
             }
             fn visit_seq<A: serde::de::SeqAccess<'de>>(
                 self,
@@ -755,8 +755,8 @@ impl<'de> Deserialize<'de> for LabelledHistTuple {
         struct LabelledHistVisitor;
         impl<'de> serde::de::Visitor<'de> for LabelledHistVisitor {
             type Value = LabelledHistTuple;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a histogram sample tuple of 14 elements")
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a histogram sample tuple of 14 elements")
             }
             fn visit_seq<A: serde::de::SeqAccess<'de>>(
                 self,

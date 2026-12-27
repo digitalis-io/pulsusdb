@@ -60,7 +60,7 @@
 //! [`pulsus_promql::SelectorSpec::fetch_window`] subtracts one lookback
 //! unconditionally — *"deliberately conservative (over-fetches by up to
 //! one lookback width for range-vector-only queries)"*
-//! (`crates/pulsus-promql/src/plan.rs:180-186`). The rows the statement
+//! (`crates/pulsus-promql/src/plan.rs:239-244`). The rows the statement
 //! returns are a superset of the rows the evaluator uses and the
 //! evaluator re-selects per step, so `Wider` — the evaluator MUST
 //! re-apply — is the true reading. **A pushed aggregate may therefore not

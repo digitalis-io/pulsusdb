@@ -74,12 +74,12 @@ pub fn intervals_predicate(within: &[(i64, i64)]) -> String {
         [one] => super::tenancy::sql_text(format_args!("{}", sample_window(*one))),
         many => super::tenancy::sql_text(format_args!(
             "({})",
-            std::fmt::from_fn(|f| {
+            std::fmt::from_fn(|formatter| {
                 for (place, window) in many.iter().enumerate() {
                     if place > 0 {
-                        f.write_str(" OR ")?;
+                        formatter.write_str(" OR ")?;
                     }
-                    write!(f, "({})", sample_window(*window))?;
+                    write!(formatter, "({})", sample_window(*window))?;
                 }
                 Ok(())
             })
