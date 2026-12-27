@@ -2486,15 +2486,18 @@ struct CcShared {
 
 /// [`CcShared`] at [`cc_full_anchor`]: the baseline, P3cut's `full`, T-P4e-8 and
 /// T8-C.
-static CC_FULL: CcShared = CcShared::new("pulsus_read_it_cc_full", 4);
+static CC_FULL: CcShared = CcShared::new(pulsus_testkit::TestDb::new("pulsus_read_it_cc_full"), 4);
 
 /// [`CcShared`] at [`cc_text_anchor`]: P4a and P4a2.
-static CC_FULL_TEXT: CcShared = CcShared::new("pulsus_read_it_cc_full_text", 2);
+static CC_FULL_TEXT: CcShared = CcShared::new(
+    pulsus_testkit::TestDb::new("pulsus_read_it_cc_full_text"),
+    2,
+);
 
 impl CcShared {
-    const fn new(name: &'static str, readers: usize) -> Self {
+    const fn new(name: pulsus_testkit::TestDb, readers: usize) -> Self {
         Self {
-            name: pulsus_testkit::TestDb::new(name),
+            name,
             readers,
             state: tokio::sync::Mutex::const_new((None, 0)),
         }
