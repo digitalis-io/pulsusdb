@@ -12,6 +12,8 @@
 
 #[path = "query_log_wait/mod.rs"]
 mod query_log_wait;
+#[path = "side_by_side/mod.rs"]
+mod side_by_side;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,6 +29,7 @@ use pulsus_read::{
 use pulsus_schema::RenderCtx;
 use pulsus_schema_testkit::run_init_on_nodes;
 use query_log_wait::settle_query_log;
+use side_by_side::side_by_side;
 
 const CLUSTER_NAME: &str = "pulsus_test_cluster";
 const MIN: i64 = 60_000;
@@ -3263,45 +3266,14 @@ const CC_AT_ONCE: usize = 4;
 /// the one that reads the times of its requests' statements ([`p9_record`]).
 static CC_LOAD: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
-/// `run` on each of `items`, [`CC_AT_ONCE`] at a time and each on a thread of
-/// its own, since a request's client side is as slow as its statements; the
-/// results in the items' order.
-async fn side_by_side<Item: Sync, Out: Send>(
+/// [`side_by_side`], [`CC_AT_ONCE`] at a time, beside no [`CC_LOAD`] holder
+/// that must be alone.
+async fn cc_side_by_side<Item: Sync, Out: Send>(
     items: &[Item],
     run: impl AsyncFn(&Item) -> Out + Sync,
 ) -> Vec<Out> {
     let _shared = CC_LOAD.read().await;
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let runtime = tokio::runtime::Handle::current();
-    let work = || {
-        runtime.block_on(async {
-            let mut done = Vec::new();
-            loop {
-                let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(item) = items.get(at) else {
-                    return done;
-                };
-                done.push((at, run(item).await));
-            }
-        })
-    };
-    let mut done: Vec<(usize, Out)> = tokio::task::block_in_place(|| {
-        std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..CC_AT_ONCE.min(items.len()))
-                .map(|_| scope.spawn(work))
-                .collect();
-            workers
-                .into_iter()
-                .flat_map(|worker| {
-                    worker
-                        .join()
-                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-                })
-                .collect()
-        })
-    });
-    done.sort_by_key(|(at, _)| *at);
-    done.into_iter().map(|(_, out)| out).collect()
+    side_by_side(items, CC_AT_ONCE, run).await
 }
 
 /// Each of `cases` in each tenant, in order.
@@ -3533,7 +3505,7 @@ async fn cc_baseline() -> (String, String) {
     let short = cc_cache_at(&f, HOUR, end + MIN).await;
     let wide_cache = cc_cache(&wide, 16 * 24 * HOUR).await;
     let cases = cc_cases(end);
-    let ran = side_by_side(&cc_requests(&cases), async |(case, org)| {
+    let ran = cc_side_by_side(&cc_requests(&cases), async |(case, org)| {
         let (fx, cache, slot) = if case.wide {
             (&wide, &wide_cache, &wide_slot)
         } else {
@@ -4274,7 +4246,7 @@ async fn pc_record(mode: PcMode) -> (String, String, String) {
             pc_run(f, &cache, &slot, case, org, push, scap, cap, explain).await
         };
         // T-Pcut-1.
-        let cut_ran = side_by_side(&cc_requests(&pc_cut_cases(end)), async |(case, org)| {
+        let cut_ran = cc_side_by_side(&cc_requests(&pc_cut_cases(end)), async |(case, org)| {
             let ran = |cap, out| PcRan {
                 id: case.id,
                 org,
@@ -4308,7 +4280,7 @@ async fn pc_record(mode: PcMode) -> (String, String, String) {
             };
             (case, scaps)
         });
-        let band_ran = side_by_side(&cc_requests(&band_cases), async |((case, scaps), org)| {
+        let band_ran = cc_side_by_side(&cc_requests(&band_cases), async |((case, scaps), org)| {
             let ran = |cap, out| PcRan {
                 id: case.id,
                 org,
@@ -4337,7 +4309,7 @@ async fn pc_record(mode: PcMode) -> (String, String, String) {
             p: cc_instant(end),
             tail: false,
         });
-        let instant_ran = side_by_side(&cc_requests(&instant_cases), async |(case, org)| {
+        let instant_ran = cc_side_by_side(&cc_requests(&instant_cases), async |(case, org)| {
             vec![PcRan {
                 id: case.id,
                 org,
@@ -5504,7 +5476,7 @@ async fn p3_record(mode: PcMode) -> (Vec<P3Line>, Vec<String>) {
     let mut caps = Vec::new();
     let mut cases = p3_cases(end);
     cases.retain(|case| chosen(case));
-    let ran = side_by_side(&cc_requests(&cases), async |(case, org)| {
+    let ran = cc_side_by_side(&cc_requests(&cases), async |(case, org)| {
         let (mut lines, mut caps) = (Vec::new(), Vec::new());
         let t = usize::from(!org.is_empty());
         let fx = match case.db {
@@ -6805,7 +6777,7 @@ async fn p4_record() -> std::collections::BTreeMap<String, P4Out> {
         }
     }
     let cases = p4_cases();
-    let ran = side_by_side(&cc_requests(&cases), async |(case, org)| {
+    let ran = cc_side_by_side(&cc_requests(&cases), async |(case, org)| {
         let mut runs = Vec::new();
         for budget in std::iter::once(None).chain(case.budgets.iter().copied().map(Some)) {
             let out = p4_run(&dbs, &caches, &slots, case, org, budget).await;
@@ -7493,7 +7465,7 @@ async fn p4a_runs(
     short: &Arc<LabelCache>,
     slot: &Arc<LevelSlot>,
 ) -> std::collections::BTreeMap<String, P4aOut> {
-    let ran = side_by_side(&cc_requests(cases), async |(case, org)| {
+    let ran = cc_side_by_side(&cc_requests(cases), async |(case, org)| {
         let mut runs = Vec::new();
         for budget in std::iter::once(None).chain(case.budgets.iter().copied().map(Some)) {
             let out = p4a_run(f, a, warm, short, slot, case, org, budget).await;
@@ -9107,7 +9079,7 @@ async fn p2_record() -> (i64, std::collections::BTreeMap<String, P2Out>) {
                 .map(move |budget| (case, org, budget))
         })
         .collect();
-    let ran = side_by_side(&requests, async |(case, org, budget)| {
+    let ran = cc_side_by_side(&requests, async |(case, org, budget)| {
         let cache = match case.cache {
             P2Cache::Warm => &warm,
             P2Cache::Short => &short,
@@ -9916,7 +9888,7 @@ async fn p4b_record() -> (i64, std::collections::BTreeMap<String, P4bOut>) {
             (if db == "cut" { case.cut } else { case.full })
                 && p4b_only().is_none_or(|only| only.iter().any(|id| id == case.id))
         });
-        let ran = side_by_side(&cc_requests(&cases), async |(case, org)| {
+        let ran = cc_side_by_side(&cc_requests(&cases), async |(case, org)| {
             let mut runs: Vec<(String, P4bOut, P4bComments)> = Vec::new();
             let pinned = if db == "full" {
                 p4b_pins(case.id, org)
