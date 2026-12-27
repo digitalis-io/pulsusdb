@@ -1750,6 +1750,7 @@ pub fn range_agg_expression(op: RangeAggOp) -> String {
             mean_fold()
         ),
         RangeAggOp::Count => "  toFloat64(length(vs)) AS agg".to_string(),
+        RangeAggOp::Group => String::new(),
         // The reference's replacement rule: replace when the comparison
         // says to or the accumulator is NaN, so the answer is the first
         // member holding the extremum of the non-NaN members, or the last
@@ -4071,6 +4072,7 @@ mod tests {
             "count" => RangeAggOp::Count,
             "min" => RangeAggOp::Min,
             "max" => RangeAggOp::Max,
+            "group" => RangeAggOp::Group,
             other => panic!("unknown op {other}"),
         }
     }
@@ -4105,7 +4107,7 @@ mod tests {
     /// other function and aggregation under it, then each other grouping
     /// form. Every combination's structure is
     /// `every_by_id_statement_reads_through_the_id_statement`'s.
-    const BY_IDS_SECTIONS: [&str; 9] = [
+    const BY_IDS_SECTIONS: [&str; 10] = [
         "sum rate by (mode)",
         "sum irate by (mode)",
         "sum increase by (mode)",
@@ -4113,6 +4115,7 @@ mod tests {
         "count rate by (mode)",
         "min rate by (mode)",
         "max rate by (mode)",
+        "group rate by (mode)",
         "sum rate none",
         "sum rate without (cpu)",
     ];
@@ -4233,6 +4236,7 @@ mod tests {
             RangeAggOp::Count,
             RangeAggOp::Min,
             RangeAggOp::Max,
+            RangeAggOp::Group,
         ] {
             for func in [
                 PushedRangeFn::Rate,

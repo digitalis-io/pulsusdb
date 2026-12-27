@@ -9926,6 +9926,150 @@ mod split_lookup {
                     out
                 }
 
+                /// What one query of `case` makes the engine do: each text sent
+                /// with its settings; then the charge or the error, the
+                /// explain, and what explain-only lists.
+                async fn whole(
+                    case: &Case,
+                    query: &str,
+                    org: Option<&'static str>,
+                    clustered: bool,
+                ) -> (Vec<String>, String) {
+                    let (server, cache_server) = (stub(case), StubServer::start(Mode::Code(60)));
+                    let tenant = tenant(org);
+                    let expr = pulsus_promql::parse(query).expect("parses");
+                    let grid = grid_past(case.past);
+                    let settings = |params: &[(String, String)]| {
+                        let mut kept: Vec<String> = params
+                            .iter()
+                            .filter(|(key, _)| key != "query_id" && key != "query")
+                            .map(|(key, value)| format!("{key}={value}"))
+                            .collect();
+                        kept.sort();
+                        kept.join("&")
+                    };
+                    let engine = engine_as(&server, &cache_server, case, clustered).await;
+                    let outcome = engine.query_explained(&tenant, &expr, &grid).await;
+                    let mut sent: Vec<String> = server
+                        .recorded()
+                        .iter()
+                        .map(|request| {
+                            format!("{}\n{}", request.text(), settings(&request.url_pairs()))
+                        })
+                        .collect();
+                    sent.sort();
+                    let charge = match engine.query_with_facts(&tenant, &expr, &grid).await {
+                        Ok((_, _, facts)) => facts.charged_samples.to_string(),
+                        Err(error) => format!("{error:?}"),
+                    };
+                    let explain = |explain: &crate::logql::PlanExplain| {
+                        format!(
+                            "{} {:?} {:?} {:?} {:?} {:?} {}",
+                            explain.result_type,
+                            explain.routing,
+                            explain.stages,
+                            explain.plan,
+                            explain.plans,
+                            explain.undetermined,
+                            explain.rollup
+                        )
+                        .replace("\\n", "\n")
+                    };
+                    let outcome = match outcome {
+                        Ok((_, _, explained)) => explain(&explained),
+                        Err(error) => format!("{error:?}"),
+                    };
+                    let only = engine_as(&server, &cache_server, case, clustered)
+                        .await
+                        .explain_only()
+                        .query_explain_only(&tenant, &expr, &grid, None, false)
+                        .await;
+                    let listed = match only {
+                        Ok(got) => {
+                            let texts = got.statements.iter();
+                            let texts: Vec<String> = texts
+                                .map(|one| format!("{}\n{}", one.sql, settings(&one.params)))
+                                .collect();
+                            format!("{}\n{}", texts.join("\n"), explain(&got.explain))
+                        }
+                        Err(error) => format!("{error:?}"),
+                    };
+                    (sent, format!("{charge}\n{outcome}\n{listed}"))
+                }
+
+                /// **T-P5b-2**: `group` over a range function, or over two
+                /// joined, is `count`'s request but for one expression, the
+                /// value, and the operator's name in the explain: every text
+                /// and its settings, the charge, the explain, and what
+                /// explain-only lists. Each form a range node is sent in, on
+                /// one server in the default tenant and on a cluster in `t2`.
+                #[tokio::test]
+                async fn t_p5b_2_a_group_is_a_count_with_one_expression_changed() {
+                    let mut failures = Vec::new();
+                    let mut forms = std::collections::BTreeMap::<(bool, &str), usize>::new();
+                    for (org, clustered) in ENGINES {
+                        // `sum`'s own length, less than `sum`'s text is longer
+                        // than theirs, so theirs do not fit either.
+                        let mut own = at_own_length(org, clustered).await;
+                        for case in &mut own {
+                            case.cap = case.cap.map(|cap| cap - 1_000);
+                        }
+                        let all = super::cases()
+                            .into_iter()
+                            .chain(super::s9b3::cases())
+                            .chain(super::s9b7::cases())
+                            .chain(more())
+                            .chain(own);
+                        for case in all.filter(|case| {
+                            case.query.contains("rate(") && !case.query.contains("sum(m")
+                        }) {
+                            let count = case.query.replace("sum", "count");
+                            let group = case.query.replace("sum", "group");
+                            let (sent, rest) = whole(&case, &count, org, clustered).await;
+                            let as_group = |text: &str| {
+                                text.replace(
+                                    "  toFloat64(length(vs)) AS agg",
+                                    "  toFloat64(1) AS agg",
+                                )
+                                .replace("Aggregate(count)", "Aggregate(group)")
+                            };
+                            let want = (
+                                sent.iter().map(|text| as_group(text)).collect::<Vec<_>>(),
+                                as_group(&rest),
+                            );
+                            let got = whole(&case, &group, org, clustered).await;
+                            let valued = got
+                                .0
+                                .iter()
+                                .filter(|text| text.contains("  toFloat64(1) AS agg"));
+                            for text in valued {
+                                for (form, marked) in [
+                                    (
+                                        "joined",
+                                        text.contains(") AS l\n") || text.contains("any_many"),
+                                    ),
+                                    ("level", text.contains("metric_samples_720s")),
+                                    ("looked up inside", text.contains(" AS mem")),
+                                    ("raw", !text.contains("metric_samples_720s")),
+                                    ("tables", text.contains("FROM ids_lhs")),
+                                ] {
+                                    *forms.entry((clustered, form)).or_default() +=
+                                        usize::from(marked);
+                                }
+                            }
+                            if got != want {
+                                failures.push(format!("{} {org:?}: {got:?}\n{want:?}", case.name));
+                            }
+                        }
+                    }
+                    eprintln!("T-P5b-2 {forms:?}");
+                    assert!(
+                        forms.len() == 10 && forms.values().all(|sent| *sent > 0),
+                        "{forms:?}"
+                    );
+                    assert!(failures.is_empty(), "T-P5b-2:\n{}", failures.join("\n"));
+                }
+
                 /// One case: what plain sends, whether explained sends the
                 /// same, and what explain-only lists.
                 async fn one(

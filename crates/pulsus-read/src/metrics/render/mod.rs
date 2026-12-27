@@ -2262,6 +2262,7 @@ mod tests {
                     RangeAggOp::Count,
                     RangeAggOp::Min,
                     RangeAggOp::Max,
+                    RangeAggOp::Group,
                 ] {
                     for func in [
                         PushedRangeFn::Rate,
@@ -2611,9 +2612,9 @@ mod tests {
             failures.join("\n")
         );
         // The matrix's size (plan §2.4: 2,908; P3b adds 1,056 table-form
-        // statements: 192 level ranges, 864 joins and matches), so a
-        // dimension dropped later is seen.
-        assert_eq!(count, 3_964, "T64-9: the matrix's size");
+        // statements: 192 level ranges, 864 joins and matches; P5b's `group`
+        // adds 108), so a dimension dropped later is seen.
+        assert_eq!(count, 4_072, "T64-9: the matrix's size");
     }
 
     /// **T-P3b-7** (plan-P3b §2.6): the prototype's 12j and 13p table

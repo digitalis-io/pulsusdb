@@ -1,4 +1,4 @@
-//! Issue #579: `sum`/`avg`/`count`/`min`/`max` over `rate`/`irate`/
+//! Issue #579: `sum`/`avg`/`count`/`min`/`max`/`group` over `rate`/`irate`/
 //! `increase`, answered in the database, against a live ClickHouse.
 //!
 //! Every test asks the same query of two engines over one label-cache
@@ -106,7 +106,7 @@ async fn every_covered_shape_answers_identically() {
     let mut cases: Vec<(MetricQueryParams, String)> = Vec::new();
     for p in [h.day(60_000), h.day(15_000), h.instant()] {
         for func in ["rate", "irate", "increase"] {
-            for agg in ["sum", "avg", "count", "min", "max"] {
+            for agg in ["sum", "avg", "count", "min", "max", "group"] {
                 for grouping in ["by (mode) ", "by (cpu) ", "without (cpu) ", ""] {
                     let q = format!("{agg} {grouping}({func}({CPU_METRIC}[5m]))");
                     cases.push((p.clone(), q));
@@ -123,7 +123,7 @@ async fn every_covered_shape_answers_identically() {
         .buffer_unordered(PAIRS)
         .count()
         .await;
-    assert_eq!(n, 180, "every covered shape was compared");
+    assert_eq!(n, 216, "every covered shape was compared");
     h.finish().await;
 }
 
@@ -347,7 +347,7 @@ async fn histogram_samples_fall_back() {
     let h = harness(&db, t, &histogram_corpora(t)).await;
     for metric in [MIXED_METRIC, HIST_ONLY_METRIC] {
         for p in [h.ten_minutes(15_000), h.instant()] {
-            for agg in ["sum", "avg", "max"] {
+            for agg in ["sum", "avg", "max", "group"] {
                 let q = format!("{agg}(rate({metric}[5m]))");
                 let r = h.agree(&q, &p).await;
                 assert!(
@@ -687,6 +687,7 @@ async fn twenty_thousand_series_by_and_without() {
         "max(irate(cpu_seconds[5m]))",
         "min(increase(cpu_seconds[5m]))",
         "count(rate(cpu_seconds[5m]))",
+        "group by (mode) (rate(cpu_seconds[5m]))",
     ] {
         let r = h.agree(q, &p).await;
         assert_pushed(q, p.step_ms, &r);
@@ -740,7 +741,7 @@ async fn the_sample_edges_answer_identically() {
     };
     for p in [half_hour(15_000), half_hour(60_000), h.instant()] {
         for func in ["rate", "increase", "irate"] {
-            for agg in ["sum", "avg", "count", "min", "max"] {
+            for agg in ["sum", "avg", "count", "min", "max", "group"] {
                 for grouping in ["", "by (grp) "] {
                     let q = format!("{agg} {grouping}({func}({SAMPLE_EDGE_METRIC}[5m]))");
                     let (a, b) = h.both(&q, &p).await;

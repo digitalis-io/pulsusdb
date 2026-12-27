@@ -319,6 +319,7 @@ pub enum RangeAggOp {
     Count,
     Min,
     Max,
+    Group,
 }
 
 /// Issue #579: the range functions shape A computes in the database.
@@ -2909,7 +2910,7 @@ mod tests {
         );
     }
 
-    /// Every one of the five aggregations over every one of the three
+    /// Every one of the six aggregations over every one of the three
     /// functions, under every grouping form but `by (__name__)`, is shape A.
     #[test]
     fn every_covered_shape_is_a_range_node() {
@@ -2919,6 +2920,7 @@ mod tests {
             ("count", RangeAggOp::Count),
             ("min", RangeAggOp::Min),
             ("max", RangeAggOp::Max),
+            ("group", RangeAggOp::Group),
         ] {
             for (name, func) in [
                 ("rate", PushedRangeFn::Rate),
@@ -2992,7 +2994,6 @@ mod tests {
                 "quantile by (mode) (0.5, rate(m[5m]))",
                 "topk by (mode) (3, rate(m[5m]))",
                 "bottomk by (mode) (3, rate(m[5m]))",
-                "group by (mode) (rate(m[5m]))",
                 "stddev by (mode) (m)",
                 "topk by (mode) (3, m)",
             ],
@@ -3008,6 +3009,7 @@ mod tests {
             &[
                 "sum by (mode) (delta(m[5m]))",
                 "sum by (mode) (max_over_time(m[5m]))",
+                "group by (mode) (max_over_time(m[5m]))",
                 "sum by (mode) (deriv(m[5m]))",
                 "sum by (mode) (resets(m[5m]))",
                 "sum by (mode) (quantile_over_time(0.5, m[5m]))",
@@ -3568,8 +3570,10 @@ mod tests {
                 if modifier == " bool" && !matches!(op, "==" | "!=" | ">" | "<" | ">=" | "<=") {
                     continue;
                 }
-                let query = format!("count(rate(rx[5m]) {op}{modifier} rate(tx[5m]))");
-                join_of(&query, &[]);
+                for agg in ["count", "group"] {
+                    let query = format!("{agg}(rate(rx[5m]) {op}{modifier} rate(tx[5m]))");
+                    join_of(&query, &[]);
+                }
             }
         }
         let shape = verdict_of_query("sum(rate(rx[5m]) + rate(tx[5m]))", &[]).expect("pushed");
