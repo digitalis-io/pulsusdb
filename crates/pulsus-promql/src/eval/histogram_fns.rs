@@ -20,26 +20,29 @@ use crate::math::kahan_inc;
 /// annotations' `maybeAddMetricName` suffix (`messages::
 /// native_histogram_quantile_nan_result_info`/`_skew_info`).
 pub fn histogram_quantile(
-    q: f64,
-    h: &FloatHistogram,
+    quantile: f64,
+    histogram: &FloatHistogram,
     metric_name: &str,
     pos: usize,
     annos: &mut Annotations,
 ) -> f64 {
-    if let Some(answer) = super::functions::answer_outside_quantiles(q) {
+    if let Some(answer) = super::functions::answer_outside_quantiles(quantile) {
         return answer;
     }
-    if h.count == 0.0 {
+    if histogram.count == 0.0 {
         return f64::NAN;
     }
 
     // If there are NaN observations (h.Sum is NaN) or q < 0.5, use the
     // forward iterator; otherwise the reverse iterator (`quantile.go:242-250`).
-    let use_forward = h.sum.is_nan() || q < 0.5;
+    let use_forward = histogram.sum.is_nan() || quantile < 0.5;
     let (all, mut rank) = if use_forward {
-        (h.all_buckets(), q * h.count)
+        (histogram.all_buckets(), quantile * histogram.count)
     } else {
-        (h.all_buckets_reverse(), (1.0 - q) * h.count)
+        (
+            histogram.all_buckets_reverse(),
+            (1.0 - quantile) * histogram.count,
+        )
     };
 
     // `bucket = it.At()` is assigned UNCONDITIONALLY every iteration in the
@@ -65,28 +68,28 @@ pub fn histogram_quantile(
         index: 0,
     };
     while idx < all.len() {
-        let b = all[idx];
+        let current = all[idx];
         idx += 1;
-        bucket = b;
-        if b.count == 0.0 {
+        bucket = current;
+        if current.count == 0.0 {
             continue;
         }
-        count += b.count;
+        count += current.count;
         if count >= rank {
             break;
         }
     }
 
-    if !h.uses_custom_buckets() && bucket.lower < 0.0 && bucket.upper > 0.0 {
-        if h.negative_buckets.is_empty() && !h.positive_buckets.is_empty() {
+    if !histogram.uses_custom_buckets() && bucket.lower < 0.0 && bucket.upper > 0.0 {
+        if histogram.negative_buckets.is_empty() && !histogram.positive_buckets.is_empty() {
             // The result is in the zero bucket and the histogram has only
             // positive buckets: consider 0 the lower bound.
             bucket.lower = 0.0;
-        } else if h.positive_buckets.is_empty() && !h.negative_buckets.is_empty() {
+        } else if histogram.positive_buckets.is_empty() && !histogram.negative_buckets.is_empty() {
             // Only negative buckets: consider 0 the upper bound.
             bucket.upper = 0.0;
         }
-    } else if h.uses_custom_buckets() {
+    } else if histogram.uses_custom_buckets() {
         if bucket.lower == f64::NEG_INFINITY {
             // First bucket, lower bound -Inf.
             if bucket.upper <= 0.0 {
@@ -100,13 +103,13 @@ pub fn histogram_quantile(
     }
 
     // Numerical inaccuracies must never push count above h.Count.
-    if count > h.count {
-        count = h.count;
+    if count > histogram.count {
+        count = histogram.count;
     }
     // Hit the highest bucket without reaching rank — only possible with NaN
     // observations (Sum is then also NaN).
     if count < rank {
-        if h.sum.is_nan() {
+        if histogram.sum.is_nan() {
             // Issue #128: the caller's args[0] position
             // (`HistogramQuantile(q, …, args[0].PositionRange())`,
             // functions.go:2098/2180).
@@ -121,17 +124,17 @@ pub fn histogram_quantile(
 
     // NaN observations increase h.Count but not the buckets' total, so the
     // forward iterator is used to find percentiles when Sum is NaN.
-    if h.sum.is_nan() || q < 0.5 {
+    if histogram.sum.is_nan() || quantile < 0.5 {
         rank -= count - bucket.count;
     } else {
         rank = count - rank;
     }
     // Detect if h.Count is greater than the sum of buckets (NaN skew).
-    if h.sum.is_nan() {
+    if histogram.sum.is_nan() {
         for b in &all[idx..] {
             count += b.count;
         }
-        if count < h.count {
+        if count < histogram.count {
             annos.info_at(
                 pos,
                 messages::native_histogram_quantile_nan_skew_info(metric_name),
@@ -143,7 +146,7 @@ pub fn histogram_quantile(
 
     // Linear interpolation for custom buckets and for quantiles landing in
     // the zero bucket.
-    if h.uses_custom_buckets() || (bucket.lower <= 0.0 && bucket.upper >= 0.0) {
+    if histogram.uses_custom_buckets() || (bucket.lower <= 0.0 && bucket.upper >= 0.0) {
         return bucket.lower + (bucket.upper - bucket.lower) * fraction;
     }
 
@@ -160,29 +163,29 @@ pub fn histogram_quantile(
 /// `interpolateLinearly` — shared by [`histogram_fraction`] (used for
 /// custom-bucket histograms and the zero bucket); a free function (not a
 /// closure) because [`FloatBucket`] is `Copy` and this avoids the
-/// simultaneous-borrow conflict a closure capturing `b`/`rank` by
+/// simultaneous-borrow conflict a closure capturing `bucket`/`rank` by
 /// reference would hit against the loop's own `rank += b.count` mutation
 /// (`quantile.go:417-427`).
-fn interpolate_linearly(b: FloatBucket, rank: f64, v: f64) -> f64 {
-    if b.lower == f64::NEG_INFINITY {
-        b.count
+fn interpolate_linearly(bucket: FloatBucket, rank: f64, value: f64) -> f64 {
+    if bucket.lower == f64::NEG_INFINITY {
+        bucket.count
     } else {
-        rank + b.count * (v - b.lower) / (b.upper - b.lower)
+        rank + bucket.count * (value - bucket.lower) / (bucket.upper - bucket.lower)
     }
 }
 
 /// `interpolateExponentially` — the logarithmic-scale counterpart used for
 /// standard exponential buckets (`quantile.go:430-441`).
-fn interpolate_exponentially(b: FloatBucket, rank: f64, v: f64) -> f64 {
-    let log_lower = b.lower.abs().log2();
-    let log_upper = b.upper.abs().log2();
-    let log_v = v.abs().log2();
-    let fraction = if v > 0.0 {
+fn interpolate_exponentially(bucket: FloatBucket, rank: f64, value: f64) -> f64 {
+    let log_lower = bucket.lower.abs().log2();
+    let log_upper = bucket.upper.abs().log2();
+    let log_v = value.abs().log2();
+    let fraction = if value > 0.0 {
         (log_v - log_lower) / (log_upper - log_lower)
     } else {
         1.0 - ((log_v - log_upper) / (log_lower - log_upper))
     };
-    rank + b.count * fraction
+    rank + bucket.count * fraction
 }
 
 /// `histogram_fraction(lower, upper, h)` over a native histogram — ports
@@ -194,19 +197,19 @@ fn interpolate_exponentially(b: FloatBucket, rank: f64, v: f64) -> f64 {
 pub fn histogram_fraction(
     lower: f64,
     upper: f64,
-    h: &FloatHistogram,
+    histogram: &FloatHistogram,
     metric_name: &str,
     pos: usize,
     annos: &mut Annotations,
 ) -> f64 {
-    if h.count == 0.0 || lower.is_nan() || upper.is_nan() {
+    if histogram.count == 0.0 || lower.is_nan() || upper.is_nan() {
         return f64::NAN;
     }
     if lower >= upper {
         return 0.0;
     }
 
-    let all = h.all_buckets();
+    let all = histogram.all_buckets();
     let mut count = 0.0f64;
     let mut rank = 0.0f64;
     let mut lower_rank = 0.0f64;
@@ -216,60 +219,62 @@ pub fn histogram_fraction(
     let mut idx = 0usize;
 
     while idx < all.len() {
-        let mut b = all[idx];
+        let mut bucket = all[idx];
         idx += 1;
-        count += b.count;
+        count += bucket.count;
         let mut zero_bucket = false;
 
-        if b.lower <= 0.0 && b.upper >= 0.0 {
+        if bucket.lower <= 0.0 && bucket.upper >= 0.0 {
             zero_bucket = true;
-            if h.negative_buckets.is_empty() && !h.positive_buckets.is_empty() {
-                b.lower = 0.0;
-            } else if h.positive_buckets.is_empty() && !h.negative_buckets.is_empty() {
-                b.upper = 0.0;
+            if histogram.negative_buckets.is_empty() && !histogram.positive_buckets.is_empty() {
+                bucket.lower = 0.0;
+            } else if histogram.positive_buckets.is_empty()
+                && !histogram.negative_buckets.is_empty()
+            {
+                bucket.upper = 0.0;
             }
         }
 
-        if !lower_set && b.lower >= lower {
+        if !lower_set && bucket.lower >= lower {
             lower_rank = rank;
             lower_set = true;
         }
-        if !upper_set && b.lower >= upper {
+        if !upper_set && bucket.lower >= upper {
             upper_rank = rank;
             upper_set = true;
         }
         if lower_set && upper_set {
             break;
         }
-        if !lower_set && b.lower < lower && b.upper > lower {
-            lower_rank = if h.uses_custom_buckets() || zero_bucket {
-                interpolate_linearly(b, rank, lower)
+        if !lower_set && bucket.lower < lower && bucket.upper > lower {
+            lower_rank = if histogram.uses_custom_buckets() || zero_bucket {
+                interpolate_linearly(bucket, rank, lower)
             } else {
-                interpolate_exponentially(b, rank, lower)
+                interpolate_exponentially(bucket, rank, lower)
             };
             lower_set = true;
         }
-        if !upper_set && b.lower < upper && b.upper > upper {
-            upper_rank = if h.uses_custom_buckets() || zero_bucket {
-                interpolate_linearly(b, rank, upper)
+        if !upper_set && bucket.lower < upper && bucket.upper > upper {
+            upper_rank = if histogram.uses_custom_buckets() || zero_bucket {
+                interpolate_linearly(bucket, rank, upper)
             } else {
-                interpolate_exponentially(b, rank, upper)
+                interpolate_exponentially(bucket, rank, upper)
             };
             upper_set = true;
         }
         if lower_set && upper_set {
             break;
         }
-        rank += b.count;
+        rank += bucket.count;
     }
 
-    if h.sum.is_nan() {
+    if histogram.sum.is_nan() {
         // Possible NaN observations: adjust `count` to include only
         // non-NaN observations by draining the rest of the buckets.
         for b in &all[idx..] {
             count += b.count;
         }
-        if count < h.count {
+        if count < histogram.count {
             // Issue #128: args[0]'s (lower's) position
             // (functions.go:2047).
             annos.info_at(
@@ -278,7 +283,7 @@ pub fn histogram_fraction(
             );
         }
     } else {
-        count = h.count;
+        count = histogram.count;
     }
 
     if !lower_set || lower_rank > count {
@@ -288,25 +293,25 @@ pub fn histogram_fraction(
         upper_rank = count;
     }
 
-    (upper_rank - lower_rank) / h.count
+    (upper_rank - lower_rank) / histogram.count
 }
 
 /// `histogram_count(h)` — `functions.go` `funcHistogramCount` via
 /// `simpleHistogramFunc` (`:2017`).
-pub fn histogram_count(h: &FloatHistogram) -> f64 {
-    h.count
+pub fn histogram_count(histogram: &FloatHistogram) -> f64 {
+    histogram.count
 }
 
 /// `histogram_sum(h)` — `functions.go` `funcHistogramSum`.
-pub fn histogram_sum(h: &FloatHistogram) -> f64 {
-    h.sum
+pub fn histogram_sum(histogram: &FloatHistogram) -> f64 {
+    histogram.sum
 }
 
 /// `histogram_avg(h)` — `functions.go` `funcHistogramAvg`: `h.Sum / h.Count`
 /// verbatim (never `histogram_sum`/`histogram_count`'s separately-rounded
 /// composition).
-pub fn histogram_avg(h: &FloatHistogram) -> f64 {
-    h.sum / h.count
+pub fn histogram_avg(histogram: &FloatHistogram) -> f64 {
+    histogram.sum / histogram.count
 }
 
 /// `histogramVariance` (`functions.go:1978-2016`): per-bucket
@@ -314,39 +319,39 @@ pub fn histogram_avg(h: &FloatHistogram) -> f64 {
 /// or the zero bucket) squared-deviation, Kahan-compensated
 /// (`util/kahansum.Inc`, [`kahan_inc`]). Shared by [`histogram_stddev`]
 /// (`sqrt`) and [`histogram_stdvar`] (identity).
-fn histogram_variance(h: &FloatHistogram) -> f64 {
-    let mean = h.sum / h.count;
+fn histogram_variance(histogram: &FloatHistogram) -> f64 {
+    let mean = histogram.sum / histogram.count;
     let mut variance = 0.0f64;
     let mut c_variance = 0.0f64;
-    for b in h.all_buckets() {
-        if b.count == 0.0 {
+    for bucket in histogram.all_buckets() {
+        if bucket.count == 0.0 {
             continue;
         }
-        let val = if h.uses_custom_buckets() {
-            (b.upper + b.lower) / 2.0
-        } else if b.lower <= 0.0 && b.upper >= 0.0 {
+        let val = if histogram.uses_custom_buckets() {
+            (bucket.upper + bucket.lower) / 2.0
+        } else if bucket.lower <= 0.0 && bucket.upper >= 0.0 {
             0.0
         } else {
-            let v = (b.upper * b.lower).sqrt();
-            if b.upper < 0.0 { -v } else { v }
+            let middle = (bucket.upper * bucket.lower).sqrt();
+            if bucket.upper < 0.0 { -middle } else { middle }
         };
         let delta = val - mean;
-        let (new_variance, new_c) = kahan_inc(b.count * delta * delta, variance, c_variance);
+        let (new_variance, new_c) = kahan_inc(bucket.count * delta * delta, variance, c_variance);
         variance = new_variance;
         c_variance = new_c;
     }
     variance += c_variance;
-    variance / h.count
+    variance / histogram.count
 }
 
 /// `histogram_stddev(h)` — `functions.go` `funcHistogramStdDev`.
-pub fn histogram_stddev(h: &FloatHistogram) -> f64 {
-    histogram_variance(h).sqrt()
+pub fn histogram_stddev(histogram: &FloatHistogram) -> f64 {
+    histogram_variance(histogram).sqrt()
 }
 
 /// `histogram_stdvar(h)` — `functions.go` `funcHistogramStdVar`.
-pub fn histogram_stdvar(h: &FloatHistogram) -> f64 {
-    histogram_variance(h)
+pub fn histogram_stdvar(histogram: &FloatHistogram) -> f64 {
+    histogram_variance(histogram)
 }
 
 #[cfg(test)]
@@ -430,10 +435,10 @@ mod tests {
 
     #[test]
     fn quantile_of_a_zero_count_histogram_is_nan() {
-        let mut h = single_histogram();
-        h.count = 0.0;
+        let mut histogram = single_histogram();
+        histogram.count = 0.0;
         let mut annos = Annotations::new();
-        assert!(histogram_quantile(0.5, &h, "", 0, &mut annos).is_nan());
+        assert!(histogram_quantile(0.5, &histogram, "", 0, &mut annos).is_nan());
     }
 
     #[test]
@@ -444,8 +449,11 @@ mod tests {
         // Positive bucket exponential interp: 2^(log2(1)+(log2(2)-log2(1))*0.5)
         // = 2^0.5.
         let mut annos = Annotations::new();
-        let v = histogram_quantile(0.5, &single_histogram(), "", 0, &mut annos);
-        assert!((v - std::f64::consts::SQRT_2).abs() < 1e-12, "got {v}");
+        let answer = histogram_quantile(0.5, &single_histogram(), "", 0, &mut annos);
+        assert!(
+            (answer - std::f64::consts::SQRT_2).abs() < 1e-12,
+            "got {answer}"
+        );
         assert!(annos.is_empty());
     }
 
@@ -458,8 +466,8 @@ mod tests {
         // (count=3>=2), bucket=(5,10], rank=count-rank=3-2=1, fraction=0.5,
         // linear: 5 + (10-5)*0.5 = 7.5.
         let mut annos = Annotations::new();
-        let v = histogram_quantile(0.5, &custom_buckets_histogram(), "req", 0, &mut annos);
-        assert!((v - 7.5).abs() < 1e-12, "got {v}");
+        let answer = histogram_quantile(0.5, &custom_buckets_histogram(), "req", 0, &mut annos);
+        assert!((answer - 7.5).abs() < 1e-12, "got {answer}");
     }
 
     #[test]
@@ -469,7 +477,7 @@ mod tests {
         // check is on array *presence* (`len(h.PositiveBuckets) > 0`), not
         // on any bucket's count — so the zero bucket's Lower clamps to 0
         // rather than -zero_threshold.
-        let h = NativeHistogram {
+        let histogram = NativeHistogram {
             counter_reset_hint: pulsus_model::CounterResetHint::Unknown,
             schema: 0,
             zero_threshold: 0.5,
@@ -489,20 +497,20 @@ mod tests {
         let mut annos = Annotations::new();
         // Force the forward iterator deterministically (q < 0.5):
         // rank = 0.1*10 = 1.
-        let v = histogram_quantile(0.1, &h, "", 0, &mut annos);
+        let answer = histogram_quantile(0.1, &histogram, "", 0, &mut annos);
         // Only the zero bucket has observations; fraction = rank/count =
         // 1/10 = 0.1; clamped lower=0, upper=0.5: 0 + 0.5*0.1 = 0.05.
-        assert!((v - 0.05).abs() < 1e-12, "got {v}");
+        assert!((answer - 0.05).abs() < 1e-12, "got {answer}");
     }
 
     // -- AC i-4: histogram_fraction --
 
     #[test]
     fn fraction_of_a_zero_count_histogram_is_nan() {
-        let mut h = single_histogram();
-        h.count = 0.0;
+        let mut histogram = single_histogram();
+        histogram.count = 0.0;
         let mut annos = Annotations::new();
-        assert!(histogram_fraction(0.0, 1.0, &h, "", 0, &mut annos).is_nan());
+        assert!(histogram_fraction(0.0, 1.0, &histogram, "", 0, &mut annos).is_nan());
     }
 
     #[test]
@@ -528,7 +536,7 @@ mod tests {
     #[test]
     fn fraction_full_range_is_one() {
         let mut annos = Annotations::new();
-        let v = histogram_fraction(
+        let answer = histogram_fraction(
             f64::NEG_INFINITY,
             f64::INFINITY,
             &single_histogram(),
@@ -536,16 +544,19 @@ mod tests {
             0,
             &mut annos,
         );
-        assert!((v - 1.0).abs() < 1e-12, "got {v}");
+        assert!((answer - 1.0).abs() < 1e-12, "got {answer}");
     }
 
     #[test]
     fn fraction_is_inverse_of_quantile_at_the_same_point() {
-        let h = single_histogram();
+        let histogram = single_histogram();
         let mut annos = Annotations::new();
-        let q = histogram_quantile(0.5, &h, "", 0, &mut annos);
-        let f = histogram_fraction(f64::NEG_INFINITY, q, &h, "", 0, &mut annos);
-        assert!((f - 0.5).abs() < 1e-9, "got quantile={q} fraction={f}");
+        let median = histogram_quantile(0.5, &histogram, "", 0, &mut annos);
+        let fraction = histogram_fraction(f64::NEG_INFINITY, median, &histogram, "", 0, &mut annos);
+        assert!(
+            (fraction - 0.5).abs() < 1e-9,
+            "got quantile={median} fraction={fraction}"
+        );
     }
 
     #[test]
@@ -553,11 +564,18 @@ mod tests {
         // NaN sum with fewer bucket observations than h.Count signals NaN
         // observations excluded from every fraction (residual B: range-
         // independent trigger).
-        let mut h = single_histogram();
-        h.sum = f64::NAN;
-        h.count = 5.0; // buckets sum to 4 < 5 -> NaN observations present.
+        let mut histogram = single_histogram();
+        histogram.sum = f64::NAN;
+        histogram.count = 5.0; // buckets sum to 4 < 5 -> NaN observations present.
         let mut annos = Annotations::new();
-        let _ = histogram_fraction(f64::NEG_INFINITY, f64::INFINITY, &h, "m", 0, &mut annos);
+        let _ = histogram_fraction(
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            &histogram,
+            "m",
+            0,
+            &mut annos,
+        );
         let (_, infos) = annos.as_strings("", 0, 0);
         assert_eq!(infos.len(), 1);
         assert!(infos[0].contains("histogram_fraction") && infos[0].contains("NaN"));
@@ -565,11 +583,18 @@ mod tests {
 
     #[test]
     fn fraction_nans_info_does_not_fire_when_bucket_total_matches_count() {
-        let mut h = single_histogram();
-        h.sum = f64::NAN;
+        let mut histogram = single_histogram();
+        histogram.sum = f64::NAN;
         // count already equals the bucket total (4) -- no NaN observations.
         let mut annos = Annotations::new();
-        let _ = histogram_fraction(f64::NEG_INFINITY, f64::INFINITY, &h, "m", 0, &mut annos);
+        let _ = histogram_fraction(
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            &histogram,
+            "m",
+            0,
+            &mut annos,
+        );
         assert!(annos.is_empty());
     }
 
@@ -577,17 +602,17 @@ mod tests {
 
     #[test]
     fn accessors_read_count_sum_avg_directly() {
-        let h = single_histogram();
-        assert_eq!(histogram_count(&h), 4.0);
-        assert_eq!(histogram_sum(&h), 5.0);
-        assert_eq!(histogram_avg(&h), 1.25);
+        let histogram = single_histogram();
+        assert_eq!(histogram_count(&histogram), 4.0);
+        assert_eq!(histogram_sum(&histogram), 5.0);
+        assert_eq!(histogram_avg(&histogram), 1.25);
     }
 
     #[test]
     fn stdvar_is_stddev_squared() {
-        let h = single_histogram();
-        let stddev = histogram_stddev(&h);
-        let stdvar = histogram_stdvar(&h);
+        let histogram = single_histogram();
+        let stddev = histogram_stddev(&histogram);
+        let stdvar = histogram_stdvar(&histogram);
         assert!(
             (stddev * stddev - stdvar).abs() < 1e-9,
             "{stddev} vs {stdvar}"
@@ -602,17 +627,17 @@ mod tests {
         // open-ended first/last NHCB buckets ((-Inf,5], (10,+Inf]) produce
         // a non-finite representative value, same as upstream's own
         // `histogramVariance` would for this fixture.
-        let h = custom_buckets_histogram();
-        let v = histogram_stdvar(&h);
+        let histogram = custom_buckets_histogram();
+        let answer = histogram_stdvar(&histogram);
         assert!(
-            !v.is_finite(),
-            "open-ended NHCB buckets make variance non-finite, got {v}"
+            !answer.is_finite(),
+            "open-ended NHCB buckets make variance non-finite, got {answer}"
         );
     }
 
     #[test]
     fn variance_zero_bucket_uses_zero_as_the_representative_value() {
-        let h = NativeHistogram {
+        let histogram = NativeHistogram {
             counter_reset_hint: pulsus_model::CounterResetHint::Unknown,
             schema: 0,
             zero_threshold: 0.5,
@@ -628,6 +653,6 @@ mod tests {
         .to_float();
         // Every observation falls in the zero bucket, representative value
         // 0; mean = 0/10 = 0, so variance is exactly 0.
-        assert_eq!(histogram_stdvar(&h), 0.0);
+        assert_eq!(histogram_stdvar(&histogram), 0.0);
     }
 }

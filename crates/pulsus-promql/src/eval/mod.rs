@@ -12546,12 +12546,12 @@ mod tests {
             let series = values
                 .iter()
                 .enumerate()
-                .map(|(i, &v)| {
+                .map(|(i, &value)| {
                     let job = format!("j{i}");
                     series(
                         i as u64 + 1,
                         &[("job", job.as_str())],
-                        vec![float_at(60_000, v)],
+                        vec![float_at(60_000, value)],
                     )
                 })
                 .collect();
