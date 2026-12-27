@@ -11,12 +11,10 @@ use pulsus_promql::{QueryPlan, SelectorId, SelectorSpec};
 
 use super::compiled::CompiledQuery;
 use super::exec::MetricsEngine;
-use super::grouped::Arm;
 use super::labels::{FallbackReason, LabelledResolution, MetricGroups, MultiMetricResolution};
 use super::matcher::{DataWindow, LabelMatcher};
 use super::shape::Candidates;
 use crate::logql::error::{ReadError, TooBroadReason};
-use crate::logql::explain::PlanExplain;
 
 /// The concrete-name selectors' series for one read pass (design part 1
 /// §4.1), by selector.
@@ -152,6 +150,40 @@ pub(super) enum NamingRef<'a> {
     Lookup,
 }
 
+/// What statement 1 found of a selector's series (issue #980 part 2): judged
+/// once, for the read and for its explain note.
+pub(super) enum Found {
+    /// It failed, or listed nothing or more than the most it may: the
+    /// selector keeps its miss.
+    Failed(ReadError),
+    Nothing,
+    Over(u64),
+    /// Its series, read as a cache hit's are.
+    Listed(Vec<(Fingerprint, LabelSet)>),
+}
+
+impl Found {
+    fn of(rows: Result<Vec<super::rows::SeriesRow>, ReadError>) -> Self {
+        match rows {
+            Err(e) => Found::Failed(e),
+            Ok(rows) if rows.is_empty() => Found::Nothing,
+            Ok(rows) if rows.len() as u64 > SPLIT_LOOKUP_MAX_SERIES => {
+                Found::Over(SPLIT_LOOKUP_MAX_SERIES)
+            }
+            Ok(rows) => Found::Listed(
+                rows.into_iter()
+                    .map(|row| {
+                        (
+                            row.fingerprint,
+                            crate::canonical_labels::parse_canonical_label_set(&row.labels),
+                        )
+                    })
+                    .collect(),
+            ),
+        }
+    }
+}
+
 /// What a selector's explain stage says (issue #980 part 2).
 #[derive(Debug, PartialEq)]
 pub(super) enum Note<'a> {
@@ -196,6 +228,11 @@ impl SeriesPlans {
 }
 
 impl SelectorSeries<'_> {
+    /// Whose series they are.
+    pub(super) fn id(&self) -> SelectorId {
+        self.id
+    }
+
     /// Issue #989 steps P4a and P4a2: what the naming names, borrowed: a
     /// shape B push's members, or that a statement looks them up.
     pub(super) fn naming_ref(&self) -> NamingRef<'_> {
@@ -255,8 +292,8 @@ impl SelectorSeries<'_> {
 }
 
 /// A resolution's list, or `None` for a miss.
-fn listed(r: &LabelledResolution) -> Option<&[(Fingerprint, LabelSet)]> {
-    match r {
+fn listed(resolution: &LabelledResolution) -> Option<&[(Fingerprint, LabelSet)]> {
+    match resolution {
         LabelledResolution::Series { pairs, .. } => Some(pairs),
         LabelledResolution::SqlFallback { .. } => None,
     }
@@ -316,8 +353,10 @@ pub(super) enum MultiAnswer {
 
 /// The one mapping of a name-less cache walk's breach to its refusal (the
 /// query path and discovery).
-pub(super) fn multi_answer(r: MultiMetricResolution) -> Result<MultiAnswer, TooBroadReason> {
-    match r {
+pub(super) fn multi_answer(
+    resolution: MultiMetricResolution,
+) -> Result<MultiAnswer, TooBroadReason> {
+    match resolution {
         MultiMetricResolution::Groups(groups) => Ok(MultiAnswer::Groups(groups)),
         MultiMetricResolution::Unresolvable { reason } => Ok(MultiAnswer::Unresolvable(reason)),
         MultiMetricResolution::FanoutExceeded { matched, cap } => {
@@ -541,20 +580,16 @@ impl MetricsEngine {
     /// [`SPLIT_LOOKUP_MAX_HELD`] series for. The statements go out
     /// together. Each miss replaced is kept in `series.replaced`, and why each
     /// other miss keeps the lookup inside its read in `series.inside`.
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn split(
         &self,
         cq: &CompiledQuery<'_>,
-        plan: &QueryPlan,
         series: &mut SeriesPlans,
         candidates: &Candidates,
-        arms: &HashMap<SelectorId, Arm>,
         window_of: impl Fn(&SelectorSpec) -> DataWindow,
-        mut explain: Option<&mut PlanExplain>,
-        now_ms: i64,
+        mut explain: Option<&mut super::explain::Trace>,
     ) -> Result<(), ReadError> {
-        // (selector, statement 1, its stage)
-        let mut lookups: Vec<(SelectorId, super::render::Statement, Option<usize>)> = Vec::new();
+        let (plan, arms, now_ms) = (&cq.plan, &cq.route.arms, cq.now_ms);
+        let mut lookups: Vec<(SelectorId, super::render::Statement)> = Vec::new();
         for (id, sel) in plan.selectors.iter().enumerate() {
             let Some(LabelledResolution::SqlFallback { .. }) = series.concrete(id) else {
                 continue;
@@ -599,15 +634,8 @@ impl MetricsEngine {
                     .unwrap_or(usize::MAX),
                 )
             {
-                if let Some(e) = explain.as_mut() {
-                    e.push(
-                        "series_resolution",
-                        format!(
-                            "label cache: {} matching series (end after now)",
-                            pairs.len()
-                        ),
-                        None,
-                    );
+                if let Some(trace) = explain.as_mut() {
+                    trace.listed_as_of_now(pairs.len());
                 }
                 series.list_in_place(id, pairs);
                 continue;
@@ -655,70 +683,49 @@ impl MetricsEngine {
             );
             // Issue #914 (D8): the stage, with its statement, before the
             // statement is sent; its note, which the rows decide, after.
-            let stage = explain.as_mut().map(|e| {
-                e.push("series_resolution", stmt.sql().to_string(), None);
-                e.stages.len() - 1
-            });
-            lookups.push((id, stmt, stage));
+            if let Some(trace) = explain.as_mut() {
+                trace.lookup(id, &stmt);
+            }
+            lookups.push((id, stmt));
         }
         if lookups.is_empty() {
             return Ok(());
         }
         // Issue #989 step 6.4a: the lookup phase, checked before any of it
         // is sent.
-        super::render::check::phase(lookups.iter().map(|(_, stmt, _)| stmt), cq)?;
+        super::render::check::phase(lookups.iter().map(|(_, stmt)| stmt), cq)?;
         // Issue #914: statement 1's rows decide what each selector sends.
         self.lead();
         let answers = join_all(
             lookups
                 .iter()
-                .map(|(_, stmt, _)| self.fetch_lookup::<super::rows::SeriesRow>(stmt)),
+                .map(|(_, stmt)| self.fetch_lookup::<super::rows::SeriesRow>(stmt)),
         )
         .await;
         // An explain-only run stops at the lookups. A lookup that fails, or
         // finds no series, keeps the miss: the read then fails, charges and
         // refuses as before the lookup, in selector order.
         let mut listed = Vec::with_capacity(lookups.len());
-        for ((id, _, stage), rows) in lookups.into_iter().zip(answers) {
+        for ((id, _), rows) in lookups.into_iter().zip(answers) {
             match rows {
                 Err(ReadError::Clickhouse(ChError::NotSent)) => {
                     return Err(ReadError::Clickhouse(ChError::NotSent));
                 }
-                rows => listed.push((id, stage, rows)),
+                rows => listed.push((id, rows)),
             }
         }
-        for (id, stage, rows) in listed {
-            // The note, under explain only, leads with why the cache could
-            // not list it.
-            let why = match (&explain, series.concrete(id)) {
-                (Some(_), Some(LabelledResolution::SqlFallback { reason, .. })) => {
-                    format!("{reason:?}; ")
-                }
-                _ => String::new(),
-            };
-            let note = match rows {
-                Err(e) => format!("lookup failed: read with the lookup inside ({e})"),
-                Ok(rows) if rows.is_empty() => "no series: read with the lookup inside".to_string(),
-                Ok(rows) if rows.len() as u64 > SPLIT_LOOKUP_MAX_SERIES => {
-                    format!("over {SPLIT_LOOKUP_MAX_SERIES} series: read with the lookup inside")
-                }
-                Ok(rows) => {
-                    let n = rows.len();
-                    let pairs: Vec<(Fingerprint, LabelSet)> = rows
-                        .into_iter()
-                        .map(|row| {
-                            (
-                                row.fingerprint,
-                                crate::canonical_labels::parse_canonical_label_set(&row.labels),
-                            )
-                        })
-                        .collect();
-                    series.list_in_place(id, pairs);
-                    format!("label lookup: {n} series")
-                }
-            };
-            if let (Some(e), Some(i)) = (explain.as_mut(), stage) {
-                e.stages[i].note = Some(format!("{why}{note}"));
+        // What each found is judged once every lookup's statement is dropped.
+        for (id, rows) in listed {
+            let found = Found::of(rows);
+            if let Some(trace) = explain.as_mut() {
+                let Some(LabelledResolution::SqlFallback { reason, .. }) = series.concrete(id)
+                else {
+                    unreachable!("a selector is looked up in place of a miss");
+                };
+                trace.looked_up(id, reason, &found);
+            }
+            if let Found::Listed(pairs) = found {
+                series.list_in_place(id, pairs);
             }
         }
         Ok(())
@@ -728,15 +735,15 @@ impl MetricsEngine {
 /// Tests only: stage S of one request, as its read runs it.
 #[cfg(test)]
 impl MetricsEngine {
-    /// `expr` over `p`, compiled, then stage S's two calls over the
+    /// `expr` over `params`, compiled, then stage S's two calls over the
     /// compiled plan and route.
     pub(super) async fn series_for(
         &self,
         tenant: &Tenant,
         expr: &pulsus_promql::parser::Expr,
-        p: &super::exec::MetricQueryParams,
+        params: &super::exec::MetricQueryParams,
     ) -> Result<SeriesPlans, ReadError> {
-        Ok(self.series_for_plan(tenant, expr, p).await?.1)
+        Ok(self.series_for_plan(tenant, expr, params).await?.1)
     }
 
     /// [`Self::series_for`], with the compiled plan its selectors are read
@@ -745,11 +752,17 @@ impl MetricsEngine {
         &self,
         tenant: &Tenant,
         expr: &pulsus_promql::parser::Expr,
-        p: &super::exec::MetricQueryParams,
+        params: &super::exec::MetricQueryParams,
     ) -> Result<(QueryPlan, SeriesPlans), ReadError> {
-        let whole = self.compile_whole(expr, p);
-        let front = self.compile_front(tenant, expr, &whole, p, super::compiled::MemoryMode::Off);
-        let compiled = self.compile(p, tenant, front.planned?);
+        let whole = self.compile_whole(expr, params);
+        let front = self.compile_front(
+            tenant,
+            expr,
+            &whole,
+            params,
+            super::compiled::MemoryMode::Off,
+        );
+        let compiled = self.compile(params, tenant, front.planned?);
         let (plan, route) = (&compiled.plan, &compiled.route);
         let candidates = Candidates::new(super::grouped::node_verdicts(
             plan,
@@ -758,24 +771,15 @@ impl MetricsEngine {
             &route.arms,
         ));
         let window_of = |sel: &SelectorSpec| {
-            let (lo, hi) = super::exec::routed_window(route, sel, &plan.params, route.read_until);
+            let (lo, hi) = super::exec::routed_window(route, sel, &plan.params);
             DataWindow {
                 start_ms: lo,
                 end_ms: hi,
             }
         };
         let mut series = self.first_answers(tenant, plan, &window_of).await;
-        self.split(
-            &compiled,
-            plan,
-            &mut series,
-            &candidates,
-            &route.arms,
-            &window_of,
-            None,
-            compiled.now_ms,
-        )
-        .await?;
+        self.split(&compiled, &mut series, &candidates, &window_of, None)
+            .await?;
         Ok((compiled.plan, series))
     }
 }
@@ -788,12 +792,12 @@ pub(crate) mod tests {
         let mut out = String::new();
         let mut prev = "";
         for line in src.lines() {
-            let t = line.trim_start();
-            if prev.starts_with("#[cfg(test)]") && t.starts_with("mod ") {
+            let trimmed = line.trim_start();
+            if prev.starts_with("#[cfg(test)]") && trimmed.starts_with("mod ") {
                 break;
             }
-            prev = t;
-            if !t.starts_with("//") {
+            prev = trimmed;
+            if !trimmed.starts_with("//") {
                 out.push_str(line);
                 out.push('\n');
             }
@@ -812,7 +816,7 @@ pub(crate) mod tests {
         // and its parenthesis depth (a signature's parameters end in `,`).
         let (mut depth, mut opened, mut parens) = (0i64, false, 0i64);
         for line in src.lines() {
-            let t = line.trim();
+            let trimmed = line.trim();
             if skipping {
                 let count = |c: char| line.matches(c).count() as i64;
                 opened |= count('{') > 0;
@@ -821,17 +825,18 @@ pub(crate) mod tests {
                 let braced_end = opened && depth <= 0;
                 // A field, a struct literal's entry or a statement ends at
                 // its `,` or `;` when no brace opened.
-                let line_end = !opened && parens <= 0 && (t.ends_with(';') || t.ends_with(','));
+                let line_end =
+                    !opened && parens <= 0 && (trimmed.ends_with(';') || trimmed.ends_with(','));
                 if braced_end || line_end {
                     skipping = false;
                 }
                 continue;
             }
-            if t.starts_with("#[cfg(test)]") {
+            if trimmed.starts_with("#[cfg(test)]") {
                 (skipping, depth, opened, parens) = (true, 0, false, 0);
                 continue;
             }
-            if !t.starts_with("//") {
+            if !trimmed.starts_with("//") {
                 out.push(line.to_string());
             }
         }
@@ -875,12 +880,12 @@ mod tests {
     pub(crate) fn block(lines: &[String], at: usize) -> &[String] {
         let (mut depth, mut opened) = (0i64, false);
         for (i, line) in lines.iter().enumerate().skip(at) {
-            let (o, c) = (
+            let (opens, closes) = (
                 line.matches('{').count() as i64,
                 line.matches('}').count() as i64,
             );
-            opened |= o > 0;
-            depth += o - c;
+            opened |= opens > 0;
+            depth += opens - closes;
             if opened && depth <= 0 {
                 return &lines[at..=i];
             }
@@ -906,16 +911,16 @@ mod tests {
         let mut test_mods = Vec::new();
         let mut cfg_test = false;
         for line in modrs.lines() {
-            let t = line.trim();
-            if t.starts_with("#[cfg(test)]") {
+            let trimmed = line.trim();
+            if trimmed.starts_with("#[cfg(test)]") {
                 cfg_test = true;
-            } else if cfg_test && t.starts_with("#[") {
+            } else if cfg_test && trimmed.starts_with("#[") {
                 // another attribute on the same item
             } else {
                 if cfg_test
-                    && let Some(name) = t
+                    && let Some(name) = trimmed
                         .strip_prefix("mod ")
-                        .or_else(|| t.strip_prefix("pub(crate) mod "))
+                        .or_else(|| trimmed.strip_prefix("pub(crate) mod "))
                 {
                     test_mods.push(format!("{}.rs", name.trim_end_matches(';')));
                 }
@@ -970,9 +975,10 @@ mod tests {
             |name: &str| -> &Vec<String> { &files.iter().find(|(n, _)| n == name).expect(name).1 };
         let mut failures = Vec::new();
         for (name, lines) in &files {
-            let n = count(lines, "LabelledResolution::");
-            if n > 0 && !["series.rs", "labels.rs", "promql_recent.rs"].contains(&name.as_str()) {
-                failures.push(format!("{name}: `LabelledResolution::` {n}"));
+            let times = count(lines, "LabelledResolution::");
+            if times > 0 && !["series.rs", "labels.rs", "promql_recent.rs"].contains(&name.as_str())
+            {
+                failures.push(format!("{name}: `LabelledResolution::` {times}"));
             }
         }
         // series.rs: the two choices, each written once, and every accessor
@@ -1040,11 +1046,12 @@ mod tests {
             }
         }
         // Each consumer's block calls its own accessor once and no other
-        // (step 4.1: the consumers sit in `series_note`, `choose`,
+        // (step 4.1: the consumers sit in `Trace::series`, `choose`,
         // `level_side` and the read loop's `Shape` arms; step 4.2: the raw
         // range and join arms read through `concrete_raw_side`, and call no
         // accessor themselves).
         let shape = file("shape.rs");
+        let explain = file("explain.rs");
         let start =
             find(exec, 0, |l| l.starts_with("async fn read_selectors(")).expect("read_selectors");
         let in_exec =
@@ -1059,7 +1066,8 @@ mod tests {
             ),
             (
                 "explain",
-                find(exec, 0, |l| l.starts_with("fn series_note(")).map(|at| (exec, at)),
+                find(explain, 0, |l| l.starts_with("pub(super) fn series("))
+                    .map(|at| (explain, at)),
                 &[".note("],
             ),
             (
@@ -1171,9 +1179,9 @@ mod tests {
             }
         }
         for (name, lines) in &files {
-            let n = count(lines, "MultiMetricResolution::");
-            if n > 0 && !["series.rs", "labels.rs"].contains(&name.as_str()) {
-                failures.push(format!("{name}: `MultiMetricResolution::` {n}"));
+            let times = count(lines, "MultiMetricResolution::");
+            if times > 0 && !["series.rs", "labels.rs"].contains(&name.as_str()) {
+                failures.push(format!("{name}: `MultiMetricResolution::` {times}"));
             }
         }
         assert!(failures.is_empty(), "S3-11:\n{}", failures.join("\n"));
@@ -1241,17 +1249,17 @@ mod tests {
             "resident_count_upto(",
             "resident_count_in_hours(",
         ] {
-            let (e, s) = (exec.matches(call).count(), series.matches(call).count());
-            if (e, s) != (0, 1) {
+            let (in_exec, in_series) = (exec.matches(call).count(), series.matches(call).count());
+            if (in_exec, in_series) != (0, 1) {
                 failures.push(format!(
-                    "`{call}`: exec.rs {e}, series.rs {s}; want 0 and 1"
+                    "`{call}`: exec.rs {in_exec}, series.rs {in_series}; want 0 and 1"
                 ));
             }
         }
         for token in ["fn split_lookups", "originals"] {
-            let e = exec.matches(token).count();
-            if e != 0 {
-                failures.push(format!("exec.rs: `{token}` {e}, want 0"));
+            let in_exec = exec.matches(token).count();
+            if in_exec != 0 {
+                failures.push(format!("exec.rs: `{token}` {in_exec}, want 0"));
             }
         }
         assert!(failures.is_empty(), "S3-2:\n{}", failures.join("\n"));

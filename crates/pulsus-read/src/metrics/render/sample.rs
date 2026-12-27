@@ -12,8 +12,7 @@
 //! **No metric name reaches a sample statement** (issue #623): the sample
 //! tables are keyed `(org_id, fingerprint, unix_milli)`, no name in it,
 //! so every read is an exact ID list (or the fallback's ID sub-query) and
-//! a time range. The one string literal here is [`names_predicate`]'s, for
-//! the explained read. Fingerprints enter as [`FpLiteral`]s and render as
+//! a time range. Fingerprints enter as [`FpLiteral`]s and render as
 //! `'<decimal>'` set elements (issue #399; no escaping surface — they come from
 //! [`super::super::labels::Resolution::Fingerprints`] or a resolved
 //! `SqlFallback`, never from unescaped user text). No function in this
@@ -34,34 +33,18 @@ use super::super::compiled::CompiledQuery;
 use super::Statement;
 use super::names::{Col, Set, has, has_decl, member};
 use super::tenancy::{TenantLit, sql_text, table_read};
-use crate::logql::escape::ch_string;
 
 // ---------------------------------------------------------------------
 // The predicate fragments (issue #548)
 // ---------------------------------------------------------------------
 //
-// One producer per fragment, used by the statement builders below AND by
-// `super::super::compile::selector_pred`, which expresses the same read in the
-// compile core's predicate lattice. Two producers for one predicate is
-// how a plan comes to describe a statement the engine does not send.
+// One producer per fragment, used by the statement builders below.
 //
 // **No fragment carries statement layout.** Each renders one clause's
 // text and nothing else: the newlines, the `WHERE` keyword
 // and the two-space continuation are the builders' business, which is
 // what keeps the rendered statements byte-identical to the ones this
 // module rendered before the fragments existed (issue #548 criterion 1).
-
-/// `metric_name IN ('a', 'b')` — the fan-out's metric names, which its
-/// explained read states beside the sample predicates (issue #548); no
-/// sample statement carries it (issue #623).
-pub fn names_predicate(metric_names: &[String]) -> String {
-    let name_list = metric_names
-        .iter()
-        .map(|n| ch_string(n))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("metric_name IN ({name_list})")
-}
 
 /// `unix_milli > A AND unix_milli <= B` — left-open right-closed, always.
 /// At its exact length.
@@ -91,12 +74,12 @@ pub fn intervals_predicate(within: &[(i64, i64)]) -> String {
         [one] => super::tenancy::sql_text(format_args!("{}", sample_window(*one))),
         many => super::tenancy::sql_text(format_args!(
             "({})",
-            std::fmt::from_fn(|f| {
-                for (k, w) in many.iter().enumerate() {
-                    if k > 0 {
-                        f.write_str(" OR ")?;
+            std::fmt::from_fn(|formatter| {
+                for (place, window) in many.iter().enumerate() {
+                    if place > 0 {
+                        formatter.write_str(" OR ")?;
                     }
-                    write!(f, "({})", sample_window(*w))?;
+                    write!(formatter, "({})", sample_window(*window))?;
                 }
                 Ok(())
             })
@@ -134,11 +117,11 @@ fn sample_text(
     order: &str,
 ) -> String {
     let lit = TenantLit::of(tenant);
-    let r = table_read(table, None, &lit);
+    let read = table_read(table, None, &lit);
     sql_text(format_args!(
         "SELECT fingerprint, unix_milli, {columns}\nFROM {}\nWHERE {} AND {window}\n  AND {series}\n{order}",
-        r.from(),
-        r.org()
+        read.from(),
+        read.org()
     ))
 }
 
@@ -426,10 +409,10 @@ pub fn paired_fetch_merged(
         .map(|c| format!("hs.{}", c.trim()))
         .collect::<Vec<_>>()
         .join(", ");
-    // Each window and the reads of it, by series: bit `k` for read `k`;
+    // Each window and the reads of it, by series: bit `read` for each;
     // only the keys, each window's series, reach the statement.
     let mut windows: Vec<((i64, i64), BTreeMap<FpLiteral, u64>)> = Vec::new();
-    for (k, part) in parts.iter().enumerate() {
+    for (read, part) in parts.iter().enumerate() {
         let window = (part.lower_excl_ms, part.upper_incl_ms);
         let at = match windows.iter().position(|(w, _)| *w == window) {
             Some(at) => at,
@@ -439,7 +422,7 @@ pub fn paired_fetch_merged(
             }
         };
         for lit in part.fps {
-            *windows[at].1.entry(*lit).or_default() |= 1u64 << k;
+            *windows[at].1.entry(*lit).or_default() |= 1u64 << read;
         }
     }
     let ids = |series: &BTreeMap<FpLiteral, u64>| {
@@ -451,7 +434,10 @@ pub fn paired_fetch_merged(
         windows
             .iter()
             .enumerate()
-            .map(|(w, (_, series))| sql_text(format_args!("{}", has_decl(w, &ids(series)))))
+            .map(|(window_index, (_, series))| sql_text(format_args!(
+                "{}",
+                has_decl(window_index, &ids(series))
+            )))
             .collect::<Vec<_>>()
             .join(", ")
     );
@@ -461,11 +447,11 @@ pub fn paired_fetch_merged(
         let or = windows
             .iter()
             .enumerate()
-            .map(|(w, (window, _))| {
+            .map(|(window_index, (window, _))| {
                 sql_text(format_args!(
                     "({} AND {})",
                     window_over(time, *window),
-                    has(w, col)
+                    has(window_index, col)
                 ))
             })
             .collect::<Vec<_>>()
@@ -669,13 +655,16 @@ pub(in crate::metrics) fn listed_statements(
         .collect()
 }
 
-/// #835 addendum: the multi-name read's statements.
+/// #835 addendum: the multi-name read's statements, each held by what it is
+/// for: given here, once, and read by name where they are checked, told and
+/// sent.
 #[derive(Debug, PartialEq, Eq)]
-pub(in crate::metrics) enum MultiSql {
-    /// One paired statement.
-    One(Statement),
-    /// Today's two, past the text limit.
-    Two { sql: Statement, hist_sql: Statement },
+pub(in crate::metrics) struct MultiSql {
+    /// The samples; the native histograms too, in one paired statement,
+    /// unless they have their own.
+    pub samples: Statement,
+    /// The native histograms' own, past the text limit.
+    pub histograms: Option<Statement>,
 }
 
 /// #835 addendum: the multi-name read's statements: one paired statement
@@ -698,11 +687,20 @@ pub(in crate::metrics) fn multi_statements(
         upper_incl_ms,
     );
     if super::super::exec::fits_text(one.sql(), text_cap) {
-        return MultiSql::One(one);
+        return MultiSql {
+            samples: one,
+            histograms: None,
+        };
     }
-    MultiSql::Two {
-        sql: super::multi_floats(cq, samples_table, fps, lower_excl_ms, upper_incl_ms),
-        hist_sql: super::multi_hists(cq, hist_samples_table, fps, lower_excl_ms, upper_incl_ms),
+    MultiSql {
+        samples: super::multi_floats(cq, samples_table, fps, lower_excl_ms, upper_incl_ms),
+        histograms: Some(super::multi_hists(
+            cq,
+            hist_samples_table,
+            fps,
+            lower_excl_ms,
+            upper_incl_ms,
+        )),
     }
 }
 
@@ -715,13 +713,13 @@ pub(crate) fn preflight_sets() -> [Vec<FpLiteral>; 4] {
     let max = Fingerprint::from_raw(u128::MAX).sql_literal();
     let d38 = Fingerprint::from_raw(10u128.pow(37)).sql_literal();
     let d37 = Fingerprint::from_raw(10u128.pow(36)).sql_literal();
-    let a = vec![max; 195_084];
-    let mut b = vec![max; 195_082];
-    b.extend([d38, d38]);
-    let mut c = vec![max; 195_082];
-    c.extend([d38, d37]);
-    let d = vec![max; 195_000];
-    [a, b, c, d]
+    let over_limit = vec![max; 195_084];
+    let mut at_limit = vec![max; 195_082];
+    at_limit.extend([d38, d38]);
+    let mut one_under = vec![max; 195_082];
+    one_under.extend([d38, d37]);
+    let well_under = vec![max; 195_000];
+    [over_limit, at_limit, one_under, well_under]
 }
 
 #[cfg(test)]
@@ -737,8 +735,8 @@ mod tests {
 
     /// A minted literal from a small decimal, so these tests keep reading
     /// as `&[fp(101), fp(205)]` after the identity widened (issue #498).
-    fn fp(v: u128) -> FpLiteral {
-        Fingerprint::from_raw(v).sql_literal()
+    fn fp(value: u128) -> FpLiteral {
+        Fingerprint::from_raw(value).sql_literal()
     }
 
     /// The four values where a bare decimal and the exact call form first
@@ -1150,28 +1148,28 @@ mod tests {
     #[test]
     fn a_multi_fetch_list_at_the_text_limit_is_refused_before_it_is_built() {
         use crate::logql::TooBroadReason;
-        let [a, b, c, d] = preflight_sets();
+        let [over_limit, at_limit, one_under, well_under] = preflight_sets();
         let cap = crate::querytext::MAX_QUERY_TEXT_BYTES;
         assert_eq!(
-            sample_fetch_multi(&no_tenant(), "metric_samples", &a, 0, 100).err(),
+            sample_fetch_multi(&no_tenant(), "metric_samples", &over_limit, 0, 100).err(),
             Some(TooBroadReason::QueryTextBytes {
                 rendered_bytes: 8_388_610,
                 cap
             })
         );
         assert_eq!(
-            sample_fetch_multi(&no_tenant(), "metric_samples", &b, 0, 100).err(),
+            sample_fetch_multi(&no_tenant(), "metric_samples", &at_limit, 0, 100).err(),
             Some(TooBroadReason::QueryTextBytes {
                 rendered_bytes: 8_388_608,
                 cap
             })
         );
-        assert!(sample_fetch_multi(&no_tenant(), "metric_samples", &c, 0, 100).is_ok());
-        assert!(sample_fetch_multi(&no_tenant(), "metric_samples", &d, 0, 100).is_ok());
-        for (set, want) in [(&b, 8_388_608usize), (&c, 8_388_607)] {
-            let s = pulsus_model::FpSet(set);
-            assert_eq!(s.rendered_len(), want);
-            assert_eq!(s.rendered_len(), s.to_string().len());
+        assert!(sample_fetch_multi(&no_tenant(), "metric_samples", &one_under, 0, 100).is_ok());
+        assert!(sample_fetch_multi(&no_tenant(), "metric_samples", &well_under, 0, 100).is_ok());
+        for (set, want) in [(&at_limit, 8_388_608usize), (&one_under, 8_388_607)] {
+            let fp_set = pulsus_model::FpSet(set);
+            assert_eq!(fp_set.rendered_len(), want);
+            assert_eq!(fp_set.rendered_len(), fp_set.to_string().len());
         }
         let two = [
             pulsus_model::Fingerprint::from_raw(u128::MAX).sql_literal(),
@@ -1192,21 +1190,21 @@ mod tests {
     #[test]
     fn listed_reads_render_one_statement() {
         use super::super::routed::HIST_TUPLE;
-        let t = no_tenant();
-        let (a, b, c) = ([fp(205), fp(101)], [fp(205), fp(990)], [fp(101)]);
+        let tenant = no_tenant();
+        let (first, second, third) = ([fp(205), fp(101)], [fp(205), fp(990)], [fp(101)]);
         let parts = [
             PairedPart {
-                fps: &a,
+                fps: &first,
                 lower_excl_ms: 1000,
                 upper_incl_ms: 301000,
             },
             PairedPart {
-                fps: &b,
+                fps: &second,
                 lower_excl_ms: 1000,
                 upper_incl_ms: 301000,
             },
             PairedPart {
-                fps: &c,
+                fps: &third,
                 lower_excl_ms: 1000,
                 upper_incl_ms: 601000,
             },
@@ -1226,20 +1224,20 @@ WHERE hs.org_id = '' AND ((hs.unix_milli > 1000 AND hs.unix_milli <= 301000 AND 
 ORDER BY hs.fingerprint, hs.unix_milli)"
         );
         assert_eq!(
-            paired_fetch_merged(&t, "metric_samples", "metric_hist_samples", &parts),
+            paired_fetch_merged(&tenant, "metric_samples", "metric_hist_samples", &parts),
             want,
             "two windows"
         );
 
-        let (d, e) = ([fp(101), fp(205)], [fp(990)]);
+        let (fourth, fifth) = ([fp(101), fp(205)], [fp(990)]);
         let parts = [
             PairedPart {
-                fps: &d,
+                fps: &fourth,
                 lower_excl_ms: 1000,
                 upper_incl_ms: 301000,
             },
             PairedPart {
-                fps: &e,
+                fps: &fifth,
                 lower_excl_ms: 1000,
                 upper_incl_ms: 301000,
             },
@@ -1258,7 +1256,7 @@ WHERE hs.org_id = '' AND (hs.unix_milli > 1000 AND hs.unix_milli <= 301000 AND h
 ORDER BY hs.fingerprint, hs.unix_milli)"
         );
         assert_eq!(
-            paired_fetch_merged(&t, "metric_samples", "metric_hist_samples", &parts),
+            paired_fetch_merged(&tenant, "metric_samples", "metric_hist_samples", &parts),
             want,
             "one window"
         );
@@ -1273,10 +1271,10 @@ ORDER BY hs.fingerprint, hs.unix_milli)"
     fn a_read_and_its_labels_render_one_statement() {
         use super::super::routed::HIST_TUPLE;
         let tl = format!("{}, String)", &HIST_TUPLE[..HIST_TUPLE.len() - 1]);
-        let t = no_tenant();
+        let tenant = no_tenant();
         let render = |label_text: &str, guard: Option<u64>| {
             labelled_paired_fetch(
-                &t,
+                &tenant,
                 "metric_samples",
                 "metric_hist_samples",
                 "SELECT fingerprint FROM i",
@@ -1345,7 +1343,7 @@ SELECT DISTINCT fingerprint\nFROM (\nSELECT fingerprint FROM i\n)\nORDER BY fing
     fn t62_5_the_merged_read_brackets_as_the_base() {
         use crate::metrics::t6_4::{check, t2};
         let t2 = t2();
-        let (a, b) = (
+        let (one_id, two_ids) = (
             [Fingerprint::from_raw(101).sql_literal()],
             [
                 Fingerprint::from_raw(101).sql_literal(),
@@ -1353,18 +1351,18 @@ SELECT DISTINCT fingerprint\nFROM (\nSELECT fingerprint FROM i\n)\nORDER BY fing
             ],
         );
         let one = [PairedPart {
-            fps: &b,
+            fps: &two_ids,
             lower_excl_ms: 1,
             upper_incl_ms: 2,
         }];
         let two = [
             PairedPart {
-                fps: &a,
+                fps: &one_id,
                 lower_excl_ms: 1,
                 upper_incl_ms: 2,
             },
             PairedPart {
-                fps: &b,
+                fps: &two_ids,
                 lower_excl_ms: 3,
                 upper_incl_ms: 4,
             },
