@@ -219,27 +219,27 @@ pub(crate) fn one_table_per_access(sql: &str, supplied: &[Option<&str>]) -> bool
     let mut depth = 0usize;
     let mut in_at: Option<usize> = None;
     let mut after_in = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        let byte = bytes[i];
+    let mut at = 0;
+    while at < bytes.len() {
+        let byte = bytes[at];
         if byte == b'\'' || byte == b'"' || byte == b'`' {
             // A quoted literal or identifier: `\x` and a doubled quote
             // stay inside it.
-            i += 1;
+            at += 1;
             loop {
-                match bytes.get(i) {
+                match bytes.get(at) {
                     None => return false,
-                    Some(b'\\') => i += 2,
-                    Some(&q) if q == byte && bytes.get(i + 1) == Some(&byte) => i += 2,
+                    Some(b'\\') => at += 2,
+                    Some(&q) if q == byte && bytes.get(at + 1) == Some(&byte) => at += 2,
                     Some(&q) if q == byte => break,
-                    Some(_) => i += 1,
+                    Some(_) => at += 1,
                 }
             }
-            i += 1;
+            at += 1;
             continue;
         }
         if byte.is_ascii_whitespace() {
-            i += 1;
+            at += 1;
             continue;
         }
         if after_in && byte != b'(' {
@@ -260,34 +260,34 @@ pub(crate) fn one_table_per_access(sql: &str, supplied: &[Option<&str>]) -> bool
             }
             depth -= 1;
         } else if byte.is_ascii_alphanumeric() || byte == b'_' {
-            let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
+            let start = at;
+            while at < bytes.len() && (bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_') {
+                at += 1;
             }
-            let word = &sql[start..i];
+            let word = &sql[start..at];
             if word.eq_ignore_ascii_case("IN") {
                 after_in = true;
             } else if word.eq_ignore_ascii_case("FROM") && in_at.is_some() {
                 // P3b: `FROM` a table sent with the request is no table
                 // access.
-                let mut j = i;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
+                let mut end = at;
+                while end < bytes.len() && bytes[end].is_ascii_whitespace() {
+                    end += 1;
                 }
-                let mut name_end = j;
+                let mut name_end = end;
                 while name_end < bytes.len()
                     && (bytes[name_end].is_ascii_alphanumeric() || bytes[name_end] == b'_')
                 {
                     name_end += 1;
                 }
-                if !supplied.contains(&Some(&sql[j..name_end])) {
+                if !supplied.contains(&Some(&sql[end..name_end])) {
                     return false;
                 }
-                i = name_end;
+                at = name_end;
             }
             continue;
         }
-        i += 1;
+        at += 1;
     }
     !after_in && depth == 0
 }
@@ -907,9 +907,9 @@ mod tests {
         // A histogram sentinel's key is empty; the series sentinel's
         // `series`.
         let hist = || {
-            let mut r = range_row("", 2.0);
-            r.gid = vec![(String::new(), String::new())];
-            r
+            let mut sentinel = range_row("", 2.0);
+            sentinel.gid = vec![(String::new(), String::new())];
+            sentinel
         };
         let cases: [(&str, Vec<super::super::grouped_rows::RangeAggRow>); 3] = [
             (

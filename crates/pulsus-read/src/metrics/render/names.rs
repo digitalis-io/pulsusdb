@@ -33,7 +33,7 @@ pub enum Col {
     /// `hs.fingerprint`, the paired read's histogram table.
     Hs,
     /// `s.fingerprint`, the mem push's samples.
-    S,
+    Series,
 }
 
 impl Col {
@@ -41,7 +41,7 @@ impl Col {
         match self {
             Col::Fp => "fingerprint",
             Col::Hs => "hs.fingerprint",
-            Col::S => "s.fingerprint",
+            Col::Series => "s.fingerprint",
         }
     }
 }
@@ -82,9 +82,9 @@ impl TableName {
         }
     }
 
-    /// The table of side `i` in written order.
-    pub fn of_side(i: usize) -> Self {
-        if i == 0 {
+    /// The table of side `side` in written order.
+    pub fn of_side(side: usize) -> Self {
+        if side == 0 {
             TableName::Lhs
         } else {
             TableName::Rhs
@@ -93,10 +93,10 @@ impl TableName {
 }
 
 /// P3b: a table side's members, read from its table.
-pub fn members_from(t: TableName) -> String {
+pub fn members_from(table: TableName) -> String {
     format!(
         "SELECT fp AS fingerprint, rank, JSONExtractKeysAndValues(labels, 'String') AS kv\nFROM {}",
-        t.as_str()
+        table.as_str()
     )
 }
 
@@ -288,24 +288,24 @@ pub fn series_ids_decl(from: IdsFrom<'_>) -> impl fmt::Display + '_ {
             f,
             "(SELECT groupUniqArray(fingerprint) FROM (\n{q}\n)) AS {SERIES_IDS}"
         ),
-        IdsFrom::Table(t) => {
+        IdsFrom::Table(table) => {
             write!(
                 f,
                 "(SELECT groupArray(fp) FROM {}) AS {SERIES_IDS}",
-                t.as_str()
+                table.as_str()
             )
         }
     })
 }
 
-/// `has(ids{w}, {col})`, the merged read's test of window `w`.
-pub fn has(w: usize, col: Col) -> impl fmt::Display {
-    fmt::from_fn(move |f| write!(f, "has(ids{w}, {})", col.name()))
+/// `has(ids{window}, {col})`, the merged read's test of that window.
+pub fn has(window: usize, col: Col) -> impl fmt::Display {
+    fmt::from_fn(move |f| write!(f, "has(ids{window}, {})", col.name()))
 }
 
-/// `{array} AS ids{w}`, the merged read's declaration of window `w`.
-pub fn has_decl(w: usize, array: &str) -> impl fmt::Display + '_ {
-    fmt::from_fn(move |f| write!(f, "{array} AS ids{w}"))
+/// `{array} AS ids{window}`, the merged read's declaration of that window.
+pub fn has_decl(window: usize, array: &str) -> impl fmt::Display + '_ {
+    fmt::from_fn(move |f| write!(f, "{array} AS ids{window}"))
 }
 
 /// What a pushed side's builder already knows about it (step 4.1's shape,
@@ -389,8 +389,8 @@ pub fn side_form(role: SideRole, listed: Option<usize>) -> FormKind {
         // longer than the statement's.
         // Step P2: a verdict's side names its fallback's list whatever its
         // text, so the verdict reads the series the fallback reads.
-        (role @ (SideRole::RawJoin { .. } | SideRole::Verdict), Some(n))
-            if n <= RAW_JOIN_LISTED_AT_MOST
+        (role @ (SideRole::RawJoin { .. } | SideRole::Verdict), Some(count))
+            if count <= RAW_JOIN_LISTED_AT_MOST
                 && match role {
                     SideRole::RawJoin {
                         whole,
@@ -733,7 +733,7 @@ mod tests {
             ),
             (
                 "s array",
-                member(Col::S, Set::List("fps")).to_string(),
+                member(Col::Series, Set::List("fps")).to_string(),
                 "s.fingerprint IN (fps)",
             ),
             (
@@ -795,19 +795,23 @@ mod tests {
             member(Col::Fp, Set::Lookup("SELECT 1")).close("  "),
             member(Col::Hs, Set::List("'1'")),
             member(Col::Fp, Set::SeriesIds),
-            member(Col::S, Set::List("fps")).global(),
+            member(Col::Series, Set::List("fps")).global(),
             // P3b: the table set, both names, `global()` ignored, another column.
             member(Col::Fp, Set::Table(TableName::Lhs)),
             member(Col::Fp, Set::Table(TableName::Rhs)).global(),
             member(Col::Hs, Set::Table(TableName::Lhs)),
         ];
-        for m in members {
-            let (text, shown) = (m.text(), m.to_string());
+        for member_text in members {
+            let (text, shown) = (member_text.text(), member_text.to_string());
             if text != shown || text.is_empty() {
                 failures.push(format!("text {text:?}, display {shown:?}"));
             }
-            if m.len() != shown.len() {
-                failures.push(format!("{shown:?}: len {}, want {}", m.len(), shown.len()));
+            if member_text.len() != shown.len() {
+                failures.push(format!(
+                    "{shown:?}: len {}, want {}",
+                    member_text.len(),
+                    shown.len()
+                ));
             }
             if text.capacity() != text.len() {
                 failures.push(format!(
@@ -864,16 +868,16 @@ mod tests {
         }
         // Each table member's computed length, its text's length and its
         // text's capacity.
-        for (m, want) in [
+        for (member_text, want) in [
             (member(Col::Fp, Set::Table(TableName::Lhs)), 39),
             (member(Col::Fp, Set::Table(TableName::Rhs)).global(), 39),
             (member(Col::Hs, Set::Table(TableName::Lhs)), 42),
         ] {
-            let text = m.text();
-            if (m.len(), text.len(), text.capacity()) != (want, want, want) {
+            let text = member_text.text();
+            if (member_text.len(), text.len(), text.capacity()) != (want, want, want) {
                 failures.push(format!(
                     "{text:?}: len {}, text {}, capacity {}, want {want}",
-                    m.len(),
+                    member_text.len(),
                     text.len(),
                     text.capacity()
                 ));
@@ -949,13 +953,14 @@ mod tests {
             labels: vec!["i".to_string()],
         };
         let keep = by.labels.as_slice();
-        let a = pulsus_model::LabelSet::from_verbatim([
+        let label_set = pulsus_model::LabelSet::from_verbatim([
             ("__name__".to_string(), "m".to_string()),
             ("i".to_string(), "a".to_string()),
             ("job".to_string(), "x".to_string()),
         ]);
         let lits = lits();
-        let pairs: Vec<(FpLiteral, &pulsus_model::LabelSet)> = vec![(lits[0], &a), (lits[1], &a)];
+        let pairs: Vec<(FpLiteral, &pulsus_model::LabelSet)> =
+            vec![(lits[0], &label_set), (lits[1], &label_set)];
         use crate::metrics::render::grouped::{listed_members, members_known, members_known_for};
         // `(kind, grouping, level)`: the projection and the members text.
         // Issue #989 step 7: a raw range statement (`level` false) carries
@@ -1100,8 +1105,8 @@ mod tests {
                 }
             }
             if name == "render/grouped.rs" {
-                for (a, b) in fn_spans(&text, "range_aggregate_text") {
-                    let body = &text[a..b];
+                for (from, until) in fn_spans(&text, "range_aggregate_text") {
+                    let body = &text[from..until];
                     if body.contains("ListedOnce { list") || !body.contains("form.series_ids()") {
                         failures.push(
                             "range_aggregate_text decides the declaration itself".to_string(),
@@ -1444,12 +1449,12 @@ mod tests {
     #[test]
     fn t62_4_no_consumer_re_derives_the_form() {
         let files = product();
-        let file = |n: &str| {
+        let file = |file_name: &str| {
             files
                 .iter()
-                .find(|(name, _)| name == n)
+                .find(|(name, _)| name == file_name)
                 .map(|(_, t)| t.as_str())
-                .unwrap_or_else(|| panic!("no {n}"))
+                .unwrap_or_else(|| panic!("no {file_name}"))
         };
         let mut failures = Vec::new();
         for (name, token) in [
@@ -1471,9 +1476,9 @@ mod tests {
             ("render/series.rs", "sql_series("),
             ("render/series.rs", "SERIES_IDS_KNOWN_ABOVE"),
         ] {
-            let n = file(name).matches(token).count();
-            if n != 0 {
-                failures.push(format!("{name}: `{token}` {n}"));
+            let found = file(name).matches(token).count();
+            if found != 0 {
+                failures.push(format!("{name}: `{token}` {found}"));
             }
         }
         // Review r3 note 1: and exec.rs's `shard_expr`, now in

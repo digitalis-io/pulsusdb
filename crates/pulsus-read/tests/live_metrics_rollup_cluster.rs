@@ -1095,38 +1095,41 @@ async fn t_p5a_10_a_pushed_instant_selector_skips_a_lagging_replica() {
     if skipping() {
         return;
     }
-    let f = fixture(
+    let fixture = fixture(
         pulsus_testkit::test_db("pulsus_read_it_rollup_cluster_p5a10"),
         &[("m", 0)],
         true,
     )
     .await;
-    let cache = cold_cache(&f).await;
+    let cache = cold_cache(&fixture).await;
     cache.refresh().await.expect("refresh");
-    let table = format!("{}.metric_samples", f.db);
-    exec(&f.shard1, &format!("SYSTEM STOP FETCHES {table}")).await;
+    let table = format!("{}.metric_samples", fixture.db);
+    exec(&fixture.shard1, &format!("SYSTEM STOP FETCHES {table}")).await;
     exec(
-        &f.shard1b,
+        &fixture.shard1b,
         &format!(
             "INSERT INTO {}.metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
              SETTINGS insert_distributed_sync = 1 \
              SELECT '', toInt64(toUnixTimestamp64Milli(now64(3))), 0, 'm', {}, \
                     toInt64({}) + toInt64(i) * 15000 + 2000, toFloat64(1000 + s) \
              FROM (SELECT toUInt32(a.number) AS s, b.number AS i FROM numbers(40) AS a, numbers(40) AS b)",
-            f.db,
+            fixture.db,
             fp_of(0),
-            f.hi
+            fixture.hi
         ),
     )
     .await;
     let delay_sql = format!(
         "SELECT toString(absolute_delay) AS t FROM system.replicas \
          WHERE database = '{}' AND table = 'metric_samples'",
-        f.db
+        fixture.db
     );
     let mut lag = 0u64;
     for _ in 0..60 {
-        lag = text_on(&f.shard1, &delay_sql).await.parse().unwrap_or(0);
+        lag = text_on(&fixture.shard1, &delay_sql)
+            .await
+            .parse()
+            .unwrap_or(0);
         if lag >= 5 {
             break;
         }
@@ -1134,13 +1137,13 @@ async fn t_p5a_10_a_pushed_instant_selector_skips_a_lagging_replica() {
     }
     assert!(lag >= 5, "shard1 lags {lag} s after a minute");
     let (lagging, current) = (
-        text_on(&f.shard1, "SELECT hostName() AS t").await,
-        text_on(&f.shard1b, "SELECT hostName() AS t").await,
+        text_on(&fixture.shard1, "SELECT hostName() AS t").await,
+        text_on(&fixture.shard1b, "SELECT hostName() AS t").await,
     );
     let tenant = Tenant::from_header(None, false).expect("the empty tenant");
     let range = MetricQueryParams {
-        start_ms: f.hi - 10 * MIN,
-        end_ms: f.hi + 9 * MIN,
+        start_ms: fixture.hi - 10 * MIN,
+        end_ms: fixture.hi + 9 * MIN,
         step_ms: MIN,
         peer_view: None,
     };
@@ -1163,15 +1166,17 @@ async fn t_p5a_10_a_pushed_instant_selector_skips_a_lagging_replica() {
         ("max(m)", &instant),
     ] {
         let expr = parse(query).expect("parse");
-        let comment = format!("{}_p5a10_{}", f.db, uuid::Uuid::new_v4().simple());
+        let comment = format!("{}_p5a10_{}", fixture.db, uuid::Uuid::new_v4().simple());
         let mut answers = Vec::new();
         for push in [true, false] {
             let engine = MetricsEngine::new(
-                ChClient::new(shard1_config(&f.db)).await.expect("connect"),
+                ChClient::new(shard1_config(&fixture.db))
+                    .await
+                    .expect("connect"),
                 Arc::clone(&cache),
                 MetricsConfig {
                     max_replica_delay_secs: 5,
-                    ..engine_config(&f.db)
+                    ..engine_config(&fixture.db)
                 },
             );
             let engine = if push {
@@ -1185,19 +1190,19 @@ async fn t_p5a_10_a_pushed_instant_selector_skips_a_lagging_replica() {
         if answers[0] != answers[1] {
             failures.push(format!("{query}: the pushed answer is another"));
         }
-        let hosts = hosts_reading_local(&f, &comment, &table).await;
+        let hosts = hosts_reading_local(&fixture, &comment, &table).await;
         if hosts.contains(&lagging) || !hosts.contains(&current) {
             failures.push(format!(
                 "{query}: {hosts:?} read it; {lagging} lags, {current} does not"
             ));
         }
-        let pushed = statements(&f.shard1, &comment).await;
+        let pushed = statements(&fixture.shard1, &comment).await;
         if !matches!(&pushed[..], [one] if one.contains(" AS grid_start")) {
             failures.push(format!("{query}: sent {pushed:#?}"));
         }
     }
-    exec(&f.shard1, &format!("SYSTEM START FETCHES {table}")).await;
-    drop_database(&f.bootstrap, &f.db).await;
+    exec(&fixture.shard1, &format!("SYSTEM START FETCHES {table}")).await;
+    drop_database(&fixture.bootstrap, &fixture.db).await;
     assert!(failures.is_empty(), "T-P5a-10:\n{}", failures.join("\n"));
 }
 
