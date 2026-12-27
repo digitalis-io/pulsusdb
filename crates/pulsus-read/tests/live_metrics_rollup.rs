@@ -6485,7 +6485,8 @@ static DB_E3: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_
 /// `T - 8 h - 2 min`, the first level built to `W = T - 4 min`; instant
 /// `max_over_time(g[8h])` at `T`. The spike is inside the window ending at
 /// `W` and outside the one ending at `T`: the answer is the routing-off
-/// value at `W`, 100, with the request's time; one statement.
+/// value at `W`, 100, with the request's time; one statement. Beside a
+/// pushed aggregate, whose answer is at `T`, the query is answered at `T`.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_instant_query_reads_the_level_as_of_its_built_bucket() {
     skip_unless_live!();
@@ -6530,8 +6531,30 @@ async fn an_instant_query_reads_the_level_as_of_its_built_bucket() {
         .await
         .points();
     let at_t = ask(&off, &tenant, query, &instant(at)).await.points();
-    built.finish().await;
     let mut failures = Vec::new();
+    // Beside an aggregate the database answers at `T`, the other selector is
+    // read as of `T` too: the spike is outside.
+    let pushed = built.pushed_engine(None).await;
+    for (query, value) in [
+        ("sum(rate(g[8h])) + scalar(max_over_time(g[8h]))", 1.0),
+        ("max(increase(g[8h])) + scalar(max_over_time(g[8h]))", 1.0),
+        ("count(rate(g[8h])) / avg(avg_over_time(g[8h]))", 1.0),
+        ("count(rate(g[3h])) / avg(avg_over_time(g[3h]))", 1.0),
+        (
+            "count(rate(g[8h]) == rate(g[8h])) + scalar(max_over_time(g[8h]))",
+            2.0,
+        ),
+    ] {
+        let got = pushed
+            .query(&tenant, &parse(query).expect("parse"), &instant(at))
+            .await;
+        let answered = matches!(&got, Ok((QueryResult::Vector(samples), notes))
+            if notes.is_empty() && samples.len() == 1 && samples[0].value == value);
+        if !answered {
+            failures.push(format!("{query}: {got:?}, want {value}"));
+        }
+    }
+    built.finish().await;
     if !matches!(on_answer.result, QueryResult::Vector(_)) {
         failures.push(format!(
             "not an instant vector, answered at the request's time: {:?}",

@@ -337,6 +337,12 @@ impl SeriesData {
         self.pushed.insert(self_pos, node);
     }
 
+    /// Whether the database answered any `Aggregate` node: its answer stands
+    /// at the request's own steps alone.
+    pub fn has_pushed(&self) -> bool {
+        !self.pushed.is_empty()
+    }
+
     /// The pushed answer of the `Aggregate` node at `self_pos` for the step
     /// at `t_ms`, if any: the second read's from the time its steps start
     /// (issue #18 part 2b), the first read's before it.
