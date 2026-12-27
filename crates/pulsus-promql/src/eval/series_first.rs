@@ -96,8 +96,9 @@ fn plain_selector<'s>(
         && sel.fill.is_none()
         && sel.at_ms.is_none()
         && !sel.histogram_stats
-        && sel.range_ms.is_some()
-        && sel.written_range_ms.is_none_or(|w| Some(w) == sel.range_ms))
+        && sel
+            .range_ms
+            .is_some_and(|read_ms| sel.written_from(read_ms).is_none()))
     .then_some(sel)
 }
 

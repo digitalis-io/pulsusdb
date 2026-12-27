@@ -2888,15 +2888,6 @@ fn selector_range(
     Ok(out)
 }
 
-/// Issue #18: `written / read` when a selector's range was read wider than
-/// written, `read` being the range of the read in use.
-fn widened_scale(sel: &SelectorSpec, read: i64) -> Option<f64> {
-    match sel.written_range_ms {
-        Some(w) if w != read && read > 0 => Some(w as f64 / read as f64),
-        _ => None,
-    }
-}
-
 /// A range source resolved at one evaluation step: the `(lower_excl,
 /// upper_incl]` window (`upper_incl` = the effective evaluation time) and
 /// every series' windowed, non-stale samples — the shared input for all
@@ -3671,7 +3662,7 @@ fn eval_step<N: Nodes>(
             // the one of the read in use.
             let scale = match (func, source) {
                 (crate::plan::RangeFn::Increase, RangeSource::Selector(id)) => {
-                    widened_scale(&selectors[*id], src.range_ms)
+                    selectors[*id].written_scale(src.range_ms)
                 }
                 _ => None,
             };
@@ -3773,7 +3764,7 @@ fn eval_step<N: Nodes>(
             // wider than written is scaled back to the range asked.
             let sum_scale = match (func, source) {
                 (OverTimeFn::Sum, RangeSource::Selector(id)) => {
-                    widened_scale(&selectors[*id], src.range_ms)
+                    selectors[*id].written_scale(src.range_ms)
                 }
                 _ => None,
             };

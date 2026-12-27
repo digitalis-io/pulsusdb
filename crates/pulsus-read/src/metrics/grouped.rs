@@ -869,11 +869,11 @@ fn arm_of(arms: &HashMap<SelectorId, Arm>, id: SelectorId) -> Arm {
 }
 
 /// A rounded `increase`'s factor, `asked / read`: the evaluator's own
-/// (`eval/mod.rs`, the `scale` of `RangeFn`). `None` for every other
+/// ([`pulsus_promql::SelectorSpec::written_scale`]). `None` for every other
 /// function and an unrounded range.
 pub fn increase_scale(func: PushedRangeFn, sel: &pulsus_promql::SelectorSpec) -> Option<f64> {
-    match (func, sel.written_range_ms, sel.range_ms) {
-        (PushedRangeFn::Increase, Some(w), Some(r)) if w != r && r > 0 => Some(w as f64 / r as f64),
+    match func {
+        PushedRangeFn::Increase => sel.range_ms.and_then(|read_ms| sel.written_scale(read_ms)),
         _ => None,
     }
 }

@@ -156,9 +156,8 @@ pub struct SelectorSpec {
     pub in_subquery: bool,
     /// Issue #18: the range as written, before the reader rounds a
     /// `rate` or `increase` range up to whole level buckets; `None` for an
-    /// instant selector. The evaluator scales a rounded `increase` back to
-    /// it, and explain names it.
-    pub written_range_ms: Option<i64>,
+    /// instant selector. Read through [`SelectorSpec::written_from`].
+    pub(crate) written_range_ms: Option<i64>,
     /// Issue #18: set by the reader on a range query read at a rollup
     /// level's bucket ends; `None` evaluates the selector at each step's
     /// own time.
@@ -217,6 +216,20 @@ pub struct FetchExtent {
 }
 
 impl SelectorSpec {
+    /// The range as written, when `read_ms`, the range of the read in use,
+    /// is another: the one test of a rounded range.
+    pub fn written_from(&self, read_ms: i64) -> Option<i64> {
+        self.written_range_ms.filter(|written| *written != read_ms)
+    }
+
+    /// `written / read`, which scales a sum or an `increase` read over
+    /// `read_ms` back to the range written. `None` when they are the same.
+    pub fn written_scale(&self, read_ms: i64) -> Option<f64> {
+        self.written_from(read_ms)
+            .filter(|_| read_ms > 0)
+            .map(|written| written as f64 / read_ms as f64)
+    }
+
     /// Fetch bounds for the whole eval span (every step of a range query,
     /// or the single step of an instant query). Left-open right-closed.
     /// With no governing `@`: `lower_excl = start − range − extra_range −
@@ -5786,6 +5799,32 @@ mod tests {
         for q in ["x", "rate(x[5m])", "hour(x)", "vector(1)"] {
             assert!(!reads(q), "{q} does not read the evaluation time");
         }
+    }
+
+    /// **U10-2** (issue #989 step 10): whether a range was rounded, and the
+    /// factor back to the range written, are worked out in
+    /// [`SelectorSpec::written_from`] and [`SelectorSpec::written_scale`]
+    /// alone.
+    #[test]
+    fn u10_2_a_rounded_range_is_told_in_one_place() {
+        let planned = plan(&parse("increase(x[135s])").unwrap(), params()).unwrap();
+        let selector = &planned.selectors[0];
+        let told = |read_ms| {
+            let scale = selector.written_scale(read_ms).map(f64::to_bits);
+            (selector.written_from(read_ms), scale)
+        };
+        assert_eq!(told(135_000), (None, None), "read as written");
+        assert_eq!(told(300_000), (Some(135_000), Some(0.45f64.to_bits())));
+        assert_eq!(told(60_000), (Some(135_000), Some(2.25f64.to_bits())));
+        assert_eq!(told(0), (Some(135_000), None), "no range to scale by");
+        let instant = plan(&parse("x").unwrap(), params()).unwrap();
+        assert_eq!(instant.selectors[0].written_from(300_000), None);
+
+        let product = |text: &'static str| text.split("\nmod tests {").next().unwrap_or(text);
+        let reads = |text| product(text).matches(".written_range_ms").count();
+        assert_eq!(reads(include_str!("plan.rs")), 1);
+        assert_eq!(reads(include_str!("eval/mod.rs")), 0);
+        assert_eq!(reads(include_str!("eval/series_first.rs")), 0);
     }
 
     #[test]

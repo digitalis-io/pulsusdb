@@ -639,19 +639,12 @@ fn routing_decision(route: &Routing) -> RoutingDecision {
     }
 }
 
-/// The range a selector was written with, when it is read with another
-/// (D8). A selector is planned with both the same.
-fn rounded_from(sel: &SelectorSpec) -> Option<i64> {
-    sel.written_range_ms
-        .filter(|written| Some(*written) != sel.range_ms)
-}
-
 /// Issue #18 part B: a routed selector's `rollup_route` note.
 fn route_note(sel: &SelectorSpec, route: &Route, params: &PlanParams) -> String {
     let mut range = sel
         .range_ms
         .map_or_else(|| "none".to_string(), super::rollup::duration_text);
-    if let Some(written) = rounded_from(sel) {
+    if let Some(written) = sel.range_ms.and_then(|read_ms| sel.written_from(read_ms)) {
         range = format!(
             "{range} (asked {})",
             super::rollup::promql_duration_text(written)
@@ -763,7 +756,7 @@ mod tests {
             (explain, "accepted.until_ms", &[]),
             (exec, "table_lists(", &["node_tables"]),
             (explain, "table_lists(", &["tables_note"]),
-            (explain, "sel.written_range_ms", &["rounded_from"]),
+            (explain, "sel.written_from(", &["route_note"]),
             (explain, "Arm::Level(", &["served_note"]),
             (explain, "level_routes(", &["routing_decision"]),
             (explain, "route.routed", &["routing_decision"]),
