@@ -280,17 +280,20 @@ pub enum IdsFrom<'a> {
 
 /// The `AS series_ids` declaration.
 pub fn series_ids_decl(from: IdsFrom<'_>) -> impl fmt::Display + '_ {
-    fmt::from_fn(move |f| match from {
+    fmt::from_fn(move |formatter| match from {
         IdsFrom::List(list) => {
-            write!(f, "CAST([{list}], 'Array(UInt128)') AS {SERIES_IDS}")
+            write!(
+                formatter,
+                "CAST([{list}], 'Array(UInt128)') AS {SERIES_IDS}"
+            )
         }
         IdsFrom::Lookup(q) => write!(
-            f,
+            formatter,
             "(SELECT groupUniqArray(fingerprint) FROM (\n{q}\n)) AS {SERIES_IDS}"
         ),
         IdsFrom::Table(table) => {
             write!(
-                f,
+                formatter,
                 "(SELECT groupArray(fp) FROM {}) AS {SERIES_IDS}",
                 table.as_str()
             )

@@ -462,9 +462,9 @@ fn run_body(
         )
     };
 
-    let projection = std::fmt::from_fn(|f| {
+    let projection = std::fmt::from_fn(|formatter| {
         let agg = point_agg(op, ",\n           ", true);
-        write!(f, "SELECT gid, gi,\n        {agg} AS agg{agg_tail}")
+        write!(formatter, "SELECT gid, gi,\n        {agg} AS agg{agg_tail}")
     });
     let points = PointRows {
         op,
@@ -486,9 +486,9 @@ fn per_series_body(samples: &str, op: GroupedOp, upper_incl_ms: i64) -> String {
     let runs = per_series_runs(op);
     let out = runs.out;
     let zip = runs.zip;
-    let head = std::fmt::from_fn(|f| {
+    let head = std::fmt::from_fn(|formatter| {
         write!(
-            f,
+            formatter,
             "SELECT gid, run.1 AS gi_start, run.2 AS gi_end, run.3 AS agg{out}"
         )
     });
@@ -580,9 +580,9 @@ impl PerSeriesRuns {
     /// the caller's statement.
     fn merge(&self) -> impl std::fmt::Display + '_ {
         let same = &self.same;
-        std::fmt::from_fn(move |f| {
+        std::fmt::from_fn(move |formatter| {
             write!(
-                f,
+                formatter,
                 "\x20   arrayMap(x -> x.1, s) AS starts, arrayMap(x -> x.2, s) AS ends, \
                  arrayMap(x -> x.3, s) AS vals, arrayMap(x -> x.4, s) AS kinds,\n\
                  \x20   arrayMap((k, pe, a, pa, f, pf) -> toUInt8(k != pe + 1 OR NOT ({same}) OR f != pf),\n\
@@ -634,9 +634,9 @@ const RUN_FRAME: &str =
 /// layout.
 fn run_start(policy: &RunPolicy, lead: &str, sep: &str) -> String {
     let with_flags = policy.flags;
-    let flags = std::fmt::from_fn(|f| {
+    let flags = std::fmt::from_fn(|formatter| {
         if with_flags {
-            write!(f, "{sep}OR flags != lagInFrame(flags) OVER w")
+            write!(formatter, "{sep}OR flags != lagInFrame(flags) OVER w")
         } else {
             Ok(())
         }
@@ -731,7 +731,7 @@ impl std::fmt::Display for PointRows<'_> {
 /// `coverage` gives `gid, rank, gi, v, is_hist`. `built` is the level
 /// node's carrier point, its value at `gi = grid_n`.
 fn write_folded_points(
-    f: &mut std::fmt::Formatter<'_>,
+    formatter: &mut std::fmt::Formatter<'_>,
     fold: RangeAggOp,
     built: Option<&str>,
     coverage: &dyn std::fmt::Display,
@@ -743,7 +743,7 @@ fn write_folded_points(
         None => ("agg", ""),
     };
     write!(
-        f,
+        formatter,
         "\x20       SELECT gid, gi, {agg}, flags\n\
          \x20       FROM (\n\
          \x20         SELECT gid, gi, {carried}flags,\n\
@@ -752,10 +752,10 @@ fn write_folded_points(
          \x20           SELECT gid, gi, "
     )?;
     if let Some(built) = built {
-        write!(f, "toFloat64({built}) AS built, ")?;
+        write!(formatter, "toFloat64({built}) AS built, ")?;
     }
     write!(
-        f,
+        formatter,
         "{flags} AS flags,\n\
          \x20             {VALUES_IN_ORDER}\n\
          {coverage}\n\
@@ -877,16 +877,16 @@ pub fn level_runs_fetch(
             "toUInt8(0)"
         };
         let zip = runs.zip;
-        let head = std::fmt::from_fn(|f| {
+        let head = std::fmt::from_fn(|formatter| {
             write!(
-                f,
+                formatter,
                 "SELECT toUInt8(if(c, 0, 5)) AS arm, gid, toUInt32(run.1) AS gi_start, toUInt32(run.2) AS gi_end, \
                  toFloat64(run.3) AS agg, toUInt8({flags}) AS flags, toInt64(0) AS t"
             )
         });
-        let run = std::fmt::from_fn(|f| {
+        let run = std::fmt::from_fn(|formatter| {
             write!(
-                f,
+                formatter,
                 "arrayJoin(if(c, [(toUInt32(grid_n), toUInt32(grid_n), toFloat64({built}), {carrier_flag})], {zip}))"
             )
         });
@@ -923,9 +923,9 @@ pub fn level_runs_fetch(
             chart_index("ts", sep),
             chart_index("cover_end", sep)
         );
-        let coverage = std::fmt::from_fn(|f| {
+        let coverage = std::fmt::from_fn(|formatter| {
             write!(
-                f,
+                formatter,
                 "\x20       FROM (\n\
                  \x20         SELECT gid, {rank_passed}fingerprint, v, is_hist, shard, ts,\n\
                  \x20           arrayJoin(if(fingerprint = 0, [toUInt32(grid_n)], {range})) AS gi\n\
@@ -1443,9 +1443,9 @@ fn range_aggregate_text(
         ),
     };
     let (series_set, series_cap) = series_in;
-    let series_in = std::fmt::from_fn(|f| match series_cap {
-        Some(cap) => write!(f, "{series_set} AND series_n <= {cap}"),
-        None => write!(f, "{series_set}"),
+    let series_in = std::fmt::from_fn(|formatter| match series_cap {
+        Some(cap) => write!(formatter, "{series_set} AND series_n <= {cap}"),
+        None => write!(formatter, "{series_set}"),
     });
     let gather = {
         let lit = TenantLit::of(tenant);
@@ -1844,7 +1844,7 @@ fn pick<'a>(
 fn carrier_point<'a>(
     sides: [(&'a SideSql<'a>, &'a str, &'a str); 2],
 ) -> impl std::fmt::Display + 'a {
-    std::fmt::from_fn(move |f| {
+    std::fmt::from_fn(move |formatter| {
         let mut terms =
             sides
                 .iter()
@@ -1857,13 +1857,13 @@ fn carrier_point<'a>(
         };
         match (terms.next(), terms.next()) {
             (Some(value_text), Some(time_text)) => {
-                f.write_str("least(")?;
-                term(f, value_text)?;
-                f.write_str(", ")?;
-                term(f, time_text)?;
-                f.write_str(")")
+                formatter.write_str("least(")?;
+                term(formatter, value_text)?;
+                formatter.write_str(", ")?;
+                term(formatter, time_text)?;
+                formatter.write_str(")")
             }
-            (Some(x), None) => term(f, x),
+            (Some(x), None) => term(formatter, x),
             _ => Ok(()),
         }
     })
@@ -1878,11 +1878,11 @@ const JOIN_CARRIER: &str = "(l.gi = grid_n OR r.gi = grid_n)";
 /// P3-cut: a member join's group key, or the carrier's key on the carrier
 /// row.
 fn carrier_key(key: &str, carrier: bool) -> impl std::fmt::Display + '_ {
-    std::fmt::from_fn(move |f| {
+    std::fmt::from_fn(move |formatter| {
         if carrier {
-            write!(f, "if(s.{CARRIER_GI}, {BUILT_SENTINEL_KEY}, {key})")
+            write!(formatter, "if(s.{CARRIER_GI}, {BUILT_SENTINEL_KEY}, {key})")
         } else {
-            f.write_str(key)
+            formatter.write_str(key)
         }
     })
 }
@@ -1891,15 +1891,15 @@ fn carrier_key(key: &str, carrier: bool) -> impl std::fmt::Display + '_ {
 /// the carrier row unmatched and no other (every member's rank is at least
 /// 1); otherwise the inner join.
 fn members_join<'a>(members: &'a str, carrier: bool, pad: &'a str) -> impl std::fmt::Display + 'a {
-    std::fmt::from_fn(move |f| {
+    std::fmt::from_fn(move |formatter| {
         if carrier {
             write!(
-                f,
+                formatter,
                 "LEFT JOIN (\n{members}\n{pad}) AS m USING (fingerprint)\n{pad}WHERE s.{CARRIER_GI} OR m.rank != 0"
             )
         } else {
             write!(
-                f,
+                formatter,
                 "INNER JOIN (\n{members}\n{pad}) AS m USING (fingerprint)"
             )
         }
@@ -2199,14 +2199,14 @@ fn level_steps(side: &SideSql<'_>, level: &LevelRead<'_>) -> String {
         arrayConcat(arrayWithConstant(e.5[1], (toUInt32(0), toInt64(0), 0.)),
                     arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), lt, e.5, arrayPushBack(arrayPopFront(e.5), toUInt32(grid_n))))),
         range(grid_n)))";
-    let st = std::fmt::from_fn(|f| {
+    let st = std::fmt::from_fn(|formatter| {
         if carry {
             write!(
-                f,
+                formatter,
                 "if(fingerprint = 0, [((toUInt32(0), toInt64(0), 0.), (toUInt32(0), toInt64(0), 0.), grid_n)], {zip})"
             )
         } else {
-            f.write_str(zip)
+            formatter.write_str(zip)
         }
     });
     format!(
@@ -2707,15 +2707,15 @@ fn keyed_level_fetch(
     let agg = agg_with_carrier(op, carrier);
     // P3-cut: the carrier's group is read as a sentinel, arm 1, its key
     // the carrier's.
-    let cells = std::fmt::from_fn(|f| {
+    let cells = std::fmt::from_fn(|formatter| {
         const NO_KEY: &str = "CAST([], 'Array(Tuple(String, String))')";
         if carrier {
             write!(
-                f,
+                formatter,
                 "toUInt8({CARRIER_GI}) AS arm, gx, if({CARRIER_GI}, {BUILT_SENTINEL_KEY}, {NO_KEY}) AS gid"
             )
         } else {
-            write!(f, "toUInt8(0) AS arm, gx, {NO_KEY} AS gid")
+            write!(formatter, "toUInt8(0) AS arm, gx, {NO_KEY} AS gid")
         }
     });
     let mut with = format!(
@@ -2797,19 +2797,19 @@ pub fn match_aggregate_fetch(
         (many, "notEmpty(many)", "many[1].2"),
         (one, "notEmpty(one)", "one[1].2"),
     ]);
-    let pairs = std::fmt::from_fn(|f| {
+    let pairs = std::fmt::from_fn(|formatter| {
         if carrier {
             write!(
-                f,
+                formatter,
                 "if({CARRIER_GI}, [({BUILT_SENTINEL_KEY}, toUInt64(0), {point})], "
             )?;
         }
         write!(
-            f,
+            formatter,
             "if(bad, [({MATCH_SENTINEL_KEY}, toUInt64(0), nan)], {out})"
         )?;
         if carrier {
-            f.write_str(")")?;
+            formatter.write_str(")")?;
         }
         Ok(())
     });
@@ -3012,13 +3012,13 @@ fn match_relation<'a>(
             members(side),
         )
     });
-    std::fmt::from_fn(move |f| {
+    std::fmt::from_fn(move |formatter| {
         let side_rows = |side_index: usize| {
             let (side, sig, steps, members) = &parts[side_index];
             let carried = carries(side);
-            std::fmt::from_fn(move |f| {
+            std::fmt::from_fn(move |formatter| {
                 write!(
-                    f,
+                    formatter,
                     "            SELECT toUInt8({side_index}) AS side, s.gi AS gi, m.rank AS rank, s.v AS v, m.kv AS kv, {} AS sig
             FROM (
 {steps}
@@ -3031,7 +3031,7 @@ fn match_relation<'a>(
         };
         let bad = &texts.bad;
         write!(
-            f,
+            formatter,
             "      SELECT gi, sig, many, one, any_many, {bad} AS bad
       FROM (
         SELECT sig, gi, many, one, max(notEmpty(many)) OVER (PARTITION BY gi) AS any_many
@@ -3134,9 +3134,9 @@ pub fn join_aggregate_fetch(
     let inner = {
         let (lhs_steps, rhs_steps) = (series_steps(lhs, grid), series_steps(rhs, grid));
         let (gkey, lm, rm) = (group_key_over(grouping, outkv), members(lhs), members(rhs));
-        let pairs = std::fmt::from_fn(|f| {
+        let pairs = std::fmt::from_fn(|formatter| {
             write!(
-                f,
+                formatter,
                 "      SELECT lm.fingerprint AS lfp, rm.fingerprint AS rfp, lm.rank AS rank, {gkey} AS gkey
       FROM (
 {lm}
@@ -3146,10 +3146,10 @@ pub fn join_aggregate_fetch(
       ) AS rm ON lm.kv = rm.kv"
             )
         });
-        let joins = std::fmt::from_fn(|f| {
+        let joins = std::fmt::from_fn(|formatter| {
             if !carrier {
                 write!(
-                    f,
+                    formatter,
                     "    FROM (
 {lhs_steps}
     ) AS l
@@ -3161,7 +3161,7 @@ pub fn join_aggregate_fetch(
     ) AS r ON r.fingerprint = p.rfp AND r.gi = l.gi"
                 )?;
                 return match &keep {
-                    Some(k) => write!(f, "\n    WHERE {k}"),
+                    Some(k) => write!(formatter, "\n    WHERE {k}"),
                     None => Ok(()),
                 };
             }
@@ -3172,7 +3172,7 @@ pub fn join_aggregate_fetch(
                 ("r", &rhs_steps, "l", &lhs_steps)
             };
             write!(
-                f,
+                formatter,
                 "    FROM (
 {a_steps}
     ) AS {first}
@@ -3185,19 +3185,22 @@ pub fn join_aggregate_fetch(
     WHERE {JOIN_CARRIER} OR p.rank != 0 AND {second}.fingerprint = p.{second}fp"
             )?;
             match &keep {
-                Some(k) => write!(f, " AND {k}"),
+                Some(k) => write!(formatter, " AND {k}"),
                 None => Ok(()),
             }
         });
         // The carrier's value: each carrying side's point, the least of them.
         let point = carrier_point([(lhs, "l.gi = grid_n", "l.v"), (rhs, "r.gi = grid_n", "r.v")]);
         let carried = carrier.then(|| pick(&val, point, JOIN_CARRIER));
-        let head = std::fmt::from_fn(|f| match &carried {
+        let head = std::fmt::from_fn(|formatter| match &carried {
             Some(v) => write!(
-                f,
+                formatter,
                 "if({JOIN_CARRIER}, {BUILT_SENTINEL_KEY}, p.gkey) AS gid, p.rank AS rank, if({JOIN_CARRIER}, grid_n, l.gi) AS gi, {v} AS v"
             ),
-            None => write!(f, "p.gkey AS gid, p.rank AS rank, l.gi AS gi, {val} AS v"),
+            None => write!(
+                formatter,
+                "p.gkey AS gid, p.rank AS rank, l.gi AS gi, {val} AS v"
+            ),
         });
         sql_text(format_args!("    SELECT {head}\n{joins}"))
     };
