@@ -1581,8 +1581,9 @@ explained ["[] [(19af21df180, 3f3b2bbcd912d9a5), (19af228ee00, 3f3b2bbcd912d9a5)
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
   stage series_resolution [label cache: 1 matching series] None
   stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+  stage sample_fetch [9723a0ee5c3d3446] None
   stage rollup_piece [d3c9483a9db04c1a] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
-  metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup true started true plans 5319210a0fc63fb6
+  metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup true started true plans 4372fbb551b94b65
   undetermined selector 0: what it sends after this statement depends on its rows
   requests (2, 0)
   sent as plain: true
@@ -1595,8 +1596,9 @@ explain-only
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
   stage series_resolution [label cache: 1 matching series] None
   stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+  stage sample_fetch [9723a0ee5c3d3446] None
   stage rollup_piece [d3c9483a9db04c1a] None
-  metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup false started true plans 5319210a0fc63fb6
+  metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup false started true plans 4372fbb551b94b65
   undetermined selector 0: what it sends after this statement depends on its rows
   requests (0, 0)
 
@@ -1611,8 +1613,9 @@ explained ["[] [(19af21df180, 3f3b2bbcd912d9a5), (19af228ee00, 3f3b2bbcd912d9a5)
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
   stage series_resolution [label cache: 1 matching series] None
   stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+  stage sample_fetch [d58d65c700be8881] None
   stage rollup_piece [24c5f3e80d5429a3] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
-  metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup true started true plans 5319210a0fc63fb6
+  metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup true started true plans 4372fbb551b94b65
   undetermined selector 0: what it sends after this statement depends on its rows
   requests (2, 0)
   sent as plain: true
@@ -1625,8 +1628,9 @@ explain-only
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
   stage series_resolution [label cache: 1 matching series] None
   stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+  stage sample_fetch [d58d65c700be8881] None
   stage rollup_piece [24c5f3e80d5429a3] None
-  metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup false started true plans 5319210a0fc63fb6
+  metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup false started true plans 4372fbb551b94b65
   undetermined selector 0: what it sends after this statement depends on its rows
   requests (0, 0)
 
@@ -1640,7 +1644,7 @@ explained ["[] [(19af21df180, 3f7460cbc7f5cf9a), (19af228ee00, 3f7460cbc7f5cf9a)
   stage series_resolution [label cache: 1 matching series] None
   stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
   stage combined_read [d1a505d03957d591] Some("issue #904 part 4: 2 listed reads in one statement")
-  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5319210a0fc63fb6
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans f2741d72760c36a6
   requests (1, 0)
   sent as plain: true
 budget 40: Ok(()); Ok(())
@@ -1651,7 +1655,7 @@ explain-only
   stage series_resolution [label cache: 1 matching series] None
   stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
   stage combined_read [d1a505d03957d591] Some("issue #904 part 4: 2 listed reads in one statement")
-  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5319210a0fc63fb6
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans f2741d72760c36a6
   requests (0, 0)
 
 === raw join too large, its sides' reads merged | Some("t2") | sum(rate(m[5m]) / on(job) rate(n[5m]))
@@ -1664,7 +1668,7 @@ explained ["[] [(19af21df180, 3f7460cbc7f5cf9a), (19af228ee00, 3f7460cbc7f5cf9a)
   stage series_resolution [label cache: 1 matching series] None
   stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
   stage combined_read [fb579a743aa09017] Some("issue #904 part 4: 2 listed reads in one statement")
-  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5319210a0fc63fb6
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans f2741d72760c36a6
   requests (1, 0)
   sent as plain: true
 budget 40: Ok(()); Ok(())
@@ -1675,7 +1679,7 @@ explain-only
   stage series_resolution [label cache: 1 matching series] None
   stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
   stage combined_read [fb579a743aa09017] Some("issue #904 part 4: 2 listed reads in one statement")
-  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5319210a0fc63fb6
+  metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans f2741d72760c36a6
   requests (0, 0)
 
 === level instant too large | None | max by (job) (m)
