@@ -156,12 +156,12 @@ const NEEDLE_COUNT: u64 = 4;
 /// `xtask/src/ch_bench/rows.rs`) used only for realistic byte-length
 /// jitter in generated bodies, not for anything load-bearing to the
 /// assertions below.
-fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    let mut z = x;
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
+fn splitmix64(mut seed: u64) -> u64 {
+    seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut mixed = seed;
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    mixed ^ (mixed >> 31)
 }
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
@@ -887,12 +887,12 @@ async fn fetch_until_limit_pages_issue_strictly_decrementing_positive_scan_caps(
     // page that scanned rows has `read_i > 0`, so caps strictly shrink. A
     // duplicated coordinator/remote row for the same page would repeat a cap
     // and break this — so the property also guards one-row-per-page.
-    for w in pages.windows(2) {
+    for pair in pages.windows(2) {
         assert!(
-            w[1].cap < w[0].cap,
+            pair[1].cap < pair[0].cap,
             "per-page caps must strictly decrease (got {} then {})",
-            w[0].cap,
-            w[1].cap
+            pair[0].cap,
+            pair[1].cap
         );
     }
     // Decrementing-cap identity: `cap_i == budget − Σ_{j<i} read_j`. Holds
@@ -900,15 +900,15 @@ async fn fetch_until_limit_pages_issue_strictly_decrementing_positive_scan_caps(
     // read_bytes is never folded into a later cap). Also detects accidental
     // page duplication (a repeated cap breaks the running sum).
     let mut running: u64 = 0;
-    for (i, p) in pages.iter().enumerate() {
+    for (i, sent_page) in pages.iter().enumerate() {
         assert_eq!(
-            p.cap,
+            sent_page.cap,
             budget - running,
             "page {i} cap ({}) must equal budget − Σ prior read_bytes ({})",
-            p.cap,
+            sent_page.cap,
             budget - running
         );
-        running += p.read;
+        running += sent_page.read;
     }
 
     // Review round 5: this test returned without dropping its run
@@ -1280,15 +1280,15 @@ async fn detected_labels_fan_in_is_one_row_per_key_at_any_cardinality() {
     let month_window = |month: &str| -> (i64, i64) {
         // `'YYYY-MM-01'` (quoted) → the month's [start, start + 28d] in ns.
         let date = month.trim_matches('\'');
-        let y: i64 = date[0..4].parse().expect("year");
-        let m: i64 = date[5..7].parse().expect("month");
+        let year: i64 = date[0..4].parse().expect("year");
+        let month_number: i64 = date[5..7].parse().expect("month");
         // Days from the Unix epoch to `y-m-01`, civil-calendar algorithm
         // (Howard Hinnant's `days_from_civil`) — no chrono dependency in
         // this suite.
-        let yy = if m <= 2 { y - 1 } else { y };
+        let yy = if month_number <= 2 { year - 1 } else { year };
         let era = yy.div_euclid(400);
         let yoe = yy - era * 400;
-        let mp = (m + 9) % 12;
+        let mp = (month_number + 9) % 12;
         let doy = (153 * mp + 2) / 5;
         let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
         let days = era * 146_097 + doe - 719_468;
@@ -1296,13 +1296,13 @@ async fn detected_labels_fan_in_is_one_row_per_key_at_any_cardinality() {
         (start, start + 28 * 86_400 * 1_000_000_000)
     };
     let cases = [("'2026-06-01'", LOW), ("'2026-07-01'", HIGH)];
-    for (month, n) in cases {
+    for (month, series_count) in cases {
         let (start_ns, _) = month_window(month);
         client
             .execute(
                 &format!(
                     "INSERT INTO {db}.log_metrics_5s (fingerprint, bucket_ns, count, bytes) \
-                     SELECT number, {start_ns} + 5000000000, 1, 10 FROM numbers({n})"
+                     SELECT number, {start_ns} + 5000000000, 1, 10 FROM numbers({series_count})"
                 ),
                 &QuerySettings::new(),
                 Idempotency::Idempotent,
@@ -1314,14 +1314,14 @@ async fn detected_labels_fan_in_is_one_row_per_key_at_any_cardinality() {
                 &format!(
                     "INSERT INTO {db}.log_streams_idx (month, key, val, fingerprint) \
                      SELECT toDate({month}), 'pod', concat('pod-', toString(number)), number \
-                     FROM numbers({n})"
+                     FROM numbers({series_count})"
                 ),
                 &QuerySettings::new(),
                 Idempotency::Idempotent,
             )
             .await
             .expect("seed pod values");
-        // Two more keys, at a cardinality that does NOT scale with `n` —
+        // Two more keys, at a cardinality that does NOT scale with `series_count` —
         // the key set is identical in both cases, which is what makes the
         // two `result_rows` comparable.
         for (key, distinct) in [("namespace", 3u64), ("service_name", 5)] {
@@ -1331,7 +1331,7 @@ async fn detected_labels_fan_in_is_one_row_per_key_at_any_cardinality() {
                         "INSERT INTO {db}.log_streams_idx (month, key, val, fingerprint) \
                          SELECT toDate({month}), '{key}', \
                          concat('{key}-', toString(number % {distinct})), number \
-                         FROM numbers({n})"
+                         FROM numbers({series_count})"
                     ),
                     &QuerySettings::new(),
                     Idempotency::Idempotent,
@@ -1343,7 +1343,7 @@ async fn detected_labels_fan_in_is_one_row_per_key_at_any_cardinality() {
     const DISTINCT_KEYS: u64 = 3;
 
     let mut fan_in = Vec::new();
-    for (i, (month, n)) in cases.iter().enumerate() {
+    for (i, (month, series_count)) in cases.iter().enumerate() {
         let (start_ns, end_ns) = month_window(month);
         // Issue #399: the activity read is a `GLOBAL IN` subquery of this
         // one statement, which is what production issues.
@@ -1369,21 +1369,21 @@ async fn detected_labels_fan_in_is_one_row_per_key_at_any_cardinality() {
             run_detected_labels(&client, &sql.replace('?', "??"), &query_id).await;
         assert_eq!(
             returned, DISTINCT_KEYS,
-            "the aggregate must stream one row per distinct key at n = {n}"
+            "the aggregate must stream one row per distinct key at n = {series_count}"
         );
         assert_eq!(
             evidence.result_rows, returned,
             "the server's own view of the result size must match what the client \
-             decoded at n = {n}"
+             decoded at n = {series_count}"
         );
         assert_eq!(
             evidence.result_rows, DISTINCT_KEYS,
-            "coordinator fan-in at n = {n} must be one row per distinct KEY, not \
+            "coordinator fan-in at n = {series_count} must be one row per distinct KEY, not \
              one per distinct value (issue #261)"
         );
         assert!(
-            evidence.read_rows >= *n,
-            "sanity: the scan at n = {n} must actually have read the seeded rows \
+            evidence.read_rows >= *series_count,
+            "sanity: the scan at n = {series_count} must actually have read the seeded rows \
              (read {})",
             evidence.read_rows
         );
@@ -1497,7 +1497,8 @@ struct MemCeilingRow {
     /// The setting's value, `0` when absent.
     ceiling: u64,
     /// First 120 chars of the SQL — for the failure message only.
-    q: String,
+    #[serde(rename = "q")]
+    query_text: String,
 }
 
 /// A ClickHouse-side timestamp marker, taken AFTER schema init and corpus
@@ -1510,7 +1511,8 @@ struct MemCeilingRow {
 async fn query_log_marker(admin: &ChClient) -> String {
     #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
     struct NowRow {
-        t: String,
+        #[serde(rename = "t")]
+        now: String,
     }
     let mut stream = admin
         .query_stream::<NowRow>("SELECT toString(now64(6)) AS t", &QuerySettings::new())
@@ -1518,7 +1520,7 @@ async fn query_log_marker(admin: &ChClient) -> String {
         .expect("read server clock");
     let mut out = String::new();
     while let Some(row) = stream.next().await {
-        out = row.expect("decode now row").t;
+        out = row.expect("decode now row").now;
     }
     assert!(!out.is_empty(), "server clock marker must be non-empty");
     out
@@ -1609,10 +1611,10 @@ fn assert_every_row_carries_the_ceiling(rows: &[MemCeilingRow], what: &str) {
     let bare: Vec<String> = rows
         .iter()
         .filter(|r| r.has_ceiling != 1 || r.ceiling != MEM_CEILING)
-        .map(|r| {
+        .map(|row| {
             format!(
                 "has_ceiling={} ceiling={} :: {}",
-                r.has_ceiling, r.ceiling, r.q
+                row.has_ceiling, row.ceiling, row.query_text
             )
         })
         .collect();
@@ -1797,14 +1799,16 @@ async fn a_scoped_discovery_request_is_one_statement() {
             1,
             "{phase}: exactly one statement\n{}",
             rows.iter()
-                .map(|r| r.q.clone())
+                .map(|r| r.query_text.clone())
                 .collect::<Vec<_>>()
                 .join("\n")
         );
         assert!(
-            rows[0].q.starts_with("SELECT DISTINCT val AS value"),
+            rows[0]
+                .query_text
+                .starts_with("SELECT DISTINCT val AS value"),
             "{phase}: the one statement must be the label_values scan, got {:?}",
-            rows[0].q
+            rows[0].query_text
         );
     }
 
@@ -2442,7 +2446,8 @@ fn unnarrowed_values_request() -> pulsus_read::TagValuesRequest<'static> {
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct BucketRow {
     label: String,
-    t: i64,
+    #[serde(rename = "t")]
+    timestamp_ns: i64,
     got: i64,
     expected: i64,
 }
@@ -2475,22 +2480,27 @@ async fn the_anchored_bucket_expression_is_the_grid_the_window_implies() {
     // literal row set, so there is nothing to seed and nothing to drop.
     let client = ChClient::new(test_config()).await.expect("connect");
 
-    const G: i64 = 1_700_000_000_000_000_000;
+    const GRID_NS: i64 = 1_700_000_000_000_000_000;
     const STEP: i64 = 60_000_000_000;
-    let lo = G - STEP;
+    let lo = GRID_NS - STEP;
 
     // The renderer's own text, minted through the sealed fragment.
-    let bucket =
-        pulsus_read::logql::predicate::bucket_expr("timestamp_ns", lo, STEP, lo, G + 10 * STEP)
-            .expect("a renderable grid");
+    let bucket = pulsus_read::logql::predicate::bucket_expr(
+        "timestamp_ns",
+        lo,
+        STEP,
+        lo,
+        GRID_NS + 10 * STEP,
+    )
+    .expect("a renderable grid");
 
     let cases: [(&str, i64, i64); 6] = [
-        ("G - 59.999999999s", G - 59_999_999_999, G),
-        ("G", G, G),
-        ("G + 1ns", G + 1, G + STEP),
-        ("G + 30s", G + 30_000_000_000, G + STEP),
-        ("G + 60s", G + STEP, G + STEP),
-        ("G + 60s + 1ns", G + STEP + 1, G + 2 * STEP),
+        ("G - 59.999999999s", GRID_NS - 59_999_999_999, GRID_NS),
+        ("G", GRID_NS, GRID_NS),
+        ("G + 1ns", GRID_NS + 1, GRID_NS + STEP),
+        ("G + 30s", GRID_NS + 30_000_000_000, GRID_NS + STEP),
+        ("G + 60s", GRID_NS + STEP, GRID_NS + STEP),
+        ("G + 60s + 1ns", GRID_NS + STEP + 1, GRID_NS + 2 * STEP),
     ];
     let rows_sql = cases
         .iter()
@@ -2518,19 +2528,19 @@ async fn the_anchored_bucket_expression_is_the_grid_the_window_implies() {
         assert_eq!(
             row.got, row.expected,
             "`{}` at {} must bucket to {}, got {}",
-            row.label, row.t, row.expected, row.got
+            row.label, row.timestamp_ns, row.expected, row.got
         );
         // The grid point is on the query's grid, which the floor form's
         // answer need not be.
         assert_eq!(
-            (row.got - G).rem_euclid(STEP),
+            (row.got - GRID_NS).rem_euclid(STEP),
             0,
             "`{}` must bucket to a point of the query's own grid",
             row.label
         );
         // The expression this replaces gives a different answer here, so a
         // build that kept it fails this test rather than passing it.
-        let floored = row.t.div_euclid(STEP) * STEP;
+        let floored = row.timestamp_ns.div_euclid(STEP) * STEP;
         assert_ne!(
             floored, row.got,
             "`{}`: the epoch-anchored floor must not agree, or this test cannot reject it",
@@ -2580,10 +2590,12 @@ async fn a_pushed_parsed_name_filter_never_drops_a_row_the_evaluator_keeps() {
         if line.starts_with('#') || line.trim().is_empty() || line.starts_with("form\t") {
             continue;
         }
-        let f: Vec<&str> = line.split('\t').collect();
-        assert_eq!(f.len(), 7, "seven columns: {line:?}");
-        let (form, parser_name, arg, name, value, body) = (f[0], f[1], f[2], f[3], f[4], f[5]);
-        let evaluator_keeps = f[6] == "1";
+        let fields: Vec<&str> = line.split('\t').collect();
+        assert_eq!(fields.len(), 7, "seven columns: {line:?}");
+        let (form, parser_name, arg, name, value, body) = (
+            fields[0], fields[1], fields[2], fields[3], fields[4], fields[5],
+        );
+        let evaluator_keeps = fields[6] == "1";
 
         let parser = match parser_name {
             "json" => pulsus_logql::ParserStage::Json {
@@ -2735,7 +2747,7 @@ async fn seed_bucketed_corpus() -> (ChClient, String, i64) {
 
     // A grid point on a round multiple of the step, an hour back, so the
     // whole fixture sits inside one partition and one retention window.
-    let t = ((now_ns() - 3_600_000_000_000) / STEP) * STEP;
+    let base_ns = ((now_ns() - 3_600_000_000_000) / STEP) * STEP;
     let service = "c507bucket";
     for (fp, labels) in [
         (
@@ -2751,7 +2763,7 @@ async fn seed_bucketed_corpus() -> (ChClient, String, i64) {
             .execute(
                 &format!(
                     "INSERT INTO {db}.log_streams (month, fingerprint, service, labels, \
-                     updated_ns) VALUES (toStartOfMonth(fromUnixTimestamp64Nano(toInt64({t}))), \
+                     updated_ns) VALUES (toStartOfMonth(fromUnixTimestamp64Nano(toInt64({base_ns}))), \
                      {fp}, '{service}', '{labels}', 0)"
                 ),
                 &QuerySettings::new(),
@@ -2774,23 +2786,23 @@ async fn seed_bucketed_corpus() -> (ChClient, String, i64) {
     let info = r#"{"lvl":"info"}"#;
     let rows = vec![
         // Grid point T, window (T-60s, T].
-        row(111, t - 30_000_000_000, "a", info),
-        row(111, t - 20_000_000_000, "b", info),
-        row(111, t - 25_000_000_000, "c", r#"{"lvl":"warn"}"#),
-        row(111, t - 10_000_000_000, "d", ""),
+        row(111, base_ns - 30_000_000_000, "a", info),
+        row(111, base_ns - 20_000_000_000, "b", info),
+        row(111, base_ns - 25_000_000_000, "c", r#"{"lvl":"warn"}"#),
+        row(111, base_ns - 10_000_000_000, "d", ""),
         // Grid point T+120s: fp 222 only — the point fp 111 has a gap at.
-        row(222, t + 90_000_000_000, "e", ""),
-        row(222, t + 95_000_000_000, "f", ""),
-        row(222, t + 100_000_000_000, "g", ""),
+        row(222, base_ns + 90_000_000_000, "e", ""),
+        row(222, base_ns + 95_000_000_000, "f", ""),
+        row(222, base_ns + 100_000_000_000, "g", ""),
         // Grid point T+180s: fp 111 only.
-        row(111, t + 150_000_000_000, "h", info),
+        row(111, base_ns + 150_000_000_000, "h", info),
     ];
     client
         .insert_block("log_samples", &rows)
         .await
         .expect("insert the bucketed fixture");
     land_seeded_lines(&client, &db).await;
-    (admin, db, t)
+    (admin, db, base_ns)
 }
 
 /// **The lowered answer is the client answer, bit for bit — and the two
@@ -2814,13 +2826,13 @@ async fn seed_bucketed_corpus() -> (ChClient, String, i64) {
 async fn a_bucketed_range_read_answers_exactly_what_the_client_path_answers() {
     skip_unless_live!();
     const STEP: i64 = 60_000_000_000;
-    let (admin, db, t) = seed_bucketed_corpus().await;
+    let (admin, db, base_ns) = seed_bucketed_corpus().await;
     let service = "c507bucket";
 
     let params = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t,
-            end_ns: t + 4 * STEP,
+            start_ns: base_ns,
+            end_ns: base_ns + 4 * STEP,
             step_ns: STEP as u64,
         },
         limit: 100,
@@ -2865,12 +2877,13 @@ async fn a_bucketed_range_read_answers_exactly_what_the_client_path_answers() {
             };
             let mut out: Vec<AnswerSeries> = series
                 .into_iter()
-                .map(|s| {
-                    let mut labels = s.labels;
+                .map(|one_series| {
+                    let mut labels = one_series.labels;
                     labels.sort();
                     (
                         labels,
-                        s.points
+                        one_series
+                            .points
                             .into_iter()
                             .map(|(ts, v)| (ts, v.to_bits()))
                             .collect(),
@@ -2900,9 +2913,9 @@ async fn a_bucketed_range_read_answers_exactly_what_the_client_path_answers() {
     assert_eq!(
         folded.1,
         vec![
-            (t, 2.0f64.to_bits()),
-            (t + 2 * STEP, 3.0f64.to_bits()),
-            (t + 3 * STEP, 1.0f64.to_bits()),
+            (base_ns, 2.0f64.to_bits()),
+            (base_ns + 2 * STEP, 3.0f64.to_bits()),
+            (base_ns + 3 * STEP, 1.0f64.to_bits()),
         ],
         "a grid point with no contributing row is not emitted at all"
     );
@@ -2933,14 +2946,14 @@ async fn a_bucketed_range_read_answers_exactly_what_the_client_path_answers() {
 #[tokio::test]
 async fn an_over_cap_grid_is_refused_on_the_bucketed_path_as_on_the_client_path() {
     skip_unless_live!();
-    let (admin, db, t) = seed_bucketed_corpus().await;
+    let (admin, db, base_ns) = seed_bucketed_corpus().await;
     let service = "c507bucket";
 
     // 4 hours at a 1s step: 14 400 intervals, against MAX_CLIENT_AGG_BUCKETS.
     let params = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t,
-            end_ns: t + 14_400_000_000_000,
+            start_ns: base_ns,
+            end_ns: base_ns + 14_400_000_000_000,
             step_ns: 1_000_000_000,
         },
         limit: 100,
@@ -3008,13 +3021,13 @@ async fn an_over_cap_grid_is_refused_on_the_bucketed_path_as_on_the_client_path(
 async fn the_explain_seam_reports_the_bucketed_statement_the_reader_issues() {
     skip_unless_live!();
     const STEP: i64 = 60_000_000_000;
-    let (admin, db, t) = seed_bucketed_corpus().await;
+    let (admin, db, base_ns) = seed_bucketed_corpus().await;
     let service = "c507bucket";
 
     let params = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t,
-            end_ns: t + 4 * STEP,
+            start_ns: base_ns,
+            end_ns: base_ns + 4 * STEP,
             step_ns: STEP as u64,
         },
         limit: 100,
@@ -3080,15 +3093,16 @@ async fn the_explain_seam_reports_the_bucketed_statement_the_reader_issues() {
 struct SlidingRow {
     fingerprint: u128,
     bucket_ns: i64,
-    n: u64,
+    #[serde(rename = "n")]
+    count: u64,
     structured_metadata: String,
 }
 
 /// One `(start, end, step, range)` the sliding statement is checked at.
 #[derive(Debug, Clone, Copy)]
 struct SlidingCase {
-    s: i64,
-    e: i64,
+    start: i64,
+    end: i64,
     step: i64,
     range: i64,
 }
@@ -3144,9 +3158,9 @@ async fn the_sliding_statement_is_the_window_definition_at_every_range_and_step(
     let mut rows = Vec::new();
     for i in 0..400i64 {
         let point = t0 + i * 9 * SEC + i * 7;
-        for d in [-1i64, 0, 1] {
-            let n = rows.len();
-            let body = if n % 3 == 0 {
+        for offset in [-1i64, 0, 1] {
+            let row_index = rows.len();
+            let body = if row_index % 3 == 0 {
                 String::new()
             } else {
                 "x".repeat(1 + (next() % 40) as usize)
@@ -3155,7 +3169,7 @@ async fn the_sliding_statement_is_the_window_definition_at_every_range_and_step(
                 org_id: String::new(),
                 service: service.to_string(),
                 fingerprint: fps[(next() % 3) as usize],
-                timestamp_ns: point + d,
+                timestamp_ns: point + offset,
                 severity: 0,
                 body,
                 structured_metadata: metadata[(next() % 3) as usize].to_string(),
@@ -3183,10 +3197,15 @@ async fn the_sliding_statement_is_the_window_definition_at_every_range_and_step(
             5 => 20 * step,
             _ => 1 + (next() % (30 * step as u64)) as i64,
         };
-        let s = t0 + (next() % span as u64) as i64 - range / 2;
+        let start = t0 + (next() % span as u64) as i64 - range / 2;
         let points = 1 + (next() % (span / step + 2).min(150) as u64) as i64;
-        let e = s + (points - 1) * step + (next() % step as u64) as i64;
-        cases.push(SlidingCase { s, e, step, range });
+        let end = start + (points - 1) * step + (next() % step as u64) as i64;
+        cases.push(SlidingCase {
+            start,
+            end,
+            step,
+            range,
+        });
     }
 
     let fp_literals: Vec<_> = fps
@@ -3202,7 +3221,7 @@ async fn the_sliding_statement_is_the_window_definition_at_every_range_and_step(
             std::cmp::Ordering::Equal => equal += 1,
             std::cmp::Ordering::Greater => above += 1,
         }
-        let kmax = (case.e - case.s).div_euclid(case.step);
+        let kmax = (case.end - case.start).div_euclid(case.step);
         for shape in [sql::MetricShape::RawCount, sql::MetricShape::RawBytes] {
             let is_bytes = shape == sql::MetricShape::RawBytes;
             let statement = sql::metric_range_sliding(
@@ -3212,11 +3231,11 @@ async fn the_sliding_statement_is_the_window_definition_at_every_range_and_step(
                 &fp_literals,
                 sql::SlidingScan {
                     window: TimeWindow {
-                        start_ns: case.s - case.range,
-                        end_ns: case.e,
+                        start_ns: case.start - case.range,
+                        end_ns: case.end,
                     },
                     lower: sql::ScanLowerBound::Exclusive,
-                    grid_start_ns: case.s,
+                    grid_start_ns: case.start,
                     step_ns: case.step,
                     range_ns: case.range,
                 },
@@ -3234,22 +3253,22 @@ async fn the_sliding_statement_is_the_window_definition_at_every_range_and_step(
                 let row = row.expect("decode a sliding row");
                 let prior = got.insert(
                     (row.fingerprint, row.structured_metadata, row.bucket_ns),
-                    row.n,
+                    row.count,
                 );
                 assert!(prior.is_none(), "{case:?}: a cell returned twice");
             }
             drop(stream);
 
             let mut want: std::collections::BTreeMap<SlidingCell, u64> = Default::default();
-            for k in 0..=kmax {
-                let g = case.s + k * case.step;
+            for step_index in 0..=kmax {
+                let grid_ns = case.start + step_index * case.step;
                 cells += fps.len() * metadata.len();
                 for line in &rows {
-                    if g - case.range < line.timestamp_ns && line.timestamp_ns <= g {
-                        let v = if is_bytes { line.body.len() as u64 } else { 1 };
+                    if grid_ns - case.range < line.timestamp_ns && line.timestamp_ns <= grid_ns {
+                        let weight = if is_bytes { line.body.len() as u64 } else { 1 };
                         *want
-                            .entry((line.fingerprint, line.structured_metadata.clone(), g))
-                            .or_insert(0) += v;
+                            .entry((line.fingerprint, line.structured_metadata.clone(), grid_ns))
+                            .or_insert(0) += weight;
                     }
                 }
             }
@@ -3304,12 +3323,13 @@ async fn sliding_answer(
     };
     let mut out: Vec<AnswerSeries> = series
         .into_iter()
-        .map(|s| {
-            let mut labels = s.labels;
+        .map(|one_series| {
+            let mut labels = one_series.labels;
             labels.sort();
             (
                 labels,
-                s.points
+                one_series
+                    .points
                     .into_iter()
                     .map(|(ts, v)| (ts, v.to_bits()))
                     .collect(),
@@ -3334,20 +3354,23 @@ fn fixture_series(lvl: Option<&str>) -> Vec<(String, String)> {
 }
 
 /// A series' expected points from `(seconds after T, count)`.
-fn fixture_points(t: i64, points: &[(i64, f64)]) -> Vec<(i64, u64)> {
+fn fixture_points(base_ns: i64, points: &[(i64, f64)]) -> Vec<(i64, u64)> {
     points
         .iter()
-        .map(|(sec, v)| (t + sec * 1_000_000_000, v.to_bits()))
+        .map(|(sec, v)| (base_ns + sec * 1_000_000_000, v.to_bits()))
         .collect()
 }
 
 /// The `[150s]` count answer over `T..T+240s` at 60 s, shifted by `shift`
 /// seconds.
-fn fixture_150s(t: i64, shift: i64) -> Vec<AnswerSeries> {
-    let at = |p: &[(i64, f64)]| {
+fn fixture_150s(base_ns: i64, shift: i64) -> Vec<AnswerSeries> {
+    let at = |points: &[(i64, f64)]| {
         fixture_points(
-            t,
-            &p.iter().map(|(s, v)| (s + shift, *v)).collect::<Vec<_>>(),
+            base_ns,
+            &points
+                .iter()
+                .map(|(s, v)| (s + shift, *v))
+                .collect::<Vec<_>>(),
         )
     };
     let mut out = vec![
@@ -3382,7 +3405,7 @@ fn fixture_150s(t: i64, shift: i64) -> Vec<AnswerSeries> {
 async fn a_range_unequal_to_the_step_is_counted_in_the_database_and_answers_todays_answer() {
     skip_unless_live!();
     const STEP: i64 = 60_000_000_000;
-    let (admin, db, t) = seed_bucketed_corpus().await;
+    let (admin, db, base_ns) = seed_bucketed_corpus().await;
     let selector = r#"{service_name="c507bucket"}"#;
     let params = |from: i64| QueryParams {
         spec: QuerySpec::Range {
@@ -3393,7 +3416,7 @@ async fn a_range_unequal_to_the_step_is_counted_in_the_database_and_answers_toda
         limit: 100,
         direction: Direction::Backward,
     };
-    let at_t = params(t);
+    let at_t = params(base_ns);
 
     // (i) the two routes, asserted to BE two routes.
     let shape = |query: &str| match plan(&parse(query).expect("parse"), &at_t, &plan_ctx(&db))
@@ -3451,27 +3474,37 @@ async fn a_range_unequal_to_the_step_is_counted_in_the_database_and_answers_toda
     }
 
     // (iii) the fixture's own expectation.
-    assert_eq!(answers[&("count_over_time", "150s")], fixture_150s(t, 0));
+    assert_eq!(
+        answers[&("count_over_time", "150s")],
+        fixture_150s(base_ns, 0)
+    );
     let mut want_30s = vec![
         (
             fixture_series(Some("info")),
-            fixture_points(t, &[(0, 1.0), (120, 2.0)]),
+            fixture_points(base_ns, &[(0, 1.0), (120, 2.0)]),
         ),
-        (fixture_series(Some("warn")), fixture_points(t, &[(0, 1.0)])),
-        (fixture_series(None), fixture_points(t, &[(0, 1.0)])),
+        (
+            fixture_series(Some("warn")),
+            fixture_points(base_ns, &[(0, 1.0)]),
+        ),
+        (fixture_series(None), fixture_points(base_ns, &[(0, 1.0)])),
     ];
     want_30s.sort();
     assert_eq!(answers[&("count_over_time", "30s")], want_30s);
 
     // (iv) an offset: the same windows, reported 60 s later.
-    let later = params(t + STEP);
+    let later = params(base_ns + STEP);
     let offset = sliding_answer(
         &engine,
         &format!("count_over_time({selector}[150s] offset 60s)"),
         &later,
     )
     .await;
-    assert_eq!(offset, fixture_150s(t, 60), "the offset is added back");
+    assert_eq!(
+        offset,
+        fixture_150s(base_ns, 60),
+        "the offset is added back"
+    );
     let control = sliding_answer(
         &engine,
         &format!(
@@ -3512,7 +3545,7 @@ struct CommentedStatementRow {
 async fn a_bucketed_statement_that_fails_for_memory_is_answered_by_todays_route() {
     skip_unless_live!();
     const STEP: i64 = 60_000_000_000;
-    let (admin, db, t) = seed_bucketed_corpus().await;
+    let (admin, db, base_ns) = seed_bucketed_corpus().await;
     let comment = format!("c624-memory-{}", uuid::Uuid::new_v4().simple());
     let engine = LogQlEngine::new(
         data_client(&db).await,
@@ -3526,8 +3559,8 @@ async fn a_bucketed_statement_that_fails_for_memory_is_answered_by_todays_route(
     .with_query_log_comment(comment.clone());
     let params = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t,
-            end_ns: t + 4 * STEP,
+            start_ns: base_ns,
+            end_ns: base_ns + 4 * STEP,
             step_ns: STEP as u64,
         },
         limit: 100,
@@ -3539,7 +3572,7 @@ async fn a_bucketed_statement_that_fails_for_memory_is_answered_by_todays_route(
         &params,
     )
     .await;
-    assert_eq!(got, fixture_150s(t, 0), "today's route answers");
+    assert_eq!(got, fixture_150s(base_ns, 0), "today's route answers");
 
     // The failed statement, from the query log. `SYSTEM FLUSH LOGS` does not
     // guarantee the row is there, so this waits for it.
@@ -3618,12 +3651,12 @@ async fn seed_cap_corpus(streams: u64) -> (ChClient, String, i64) {
     }
     run_init(&admin, &test_ctx(&db)).await.expect("run_init");
     let client = data_client(&db).await;
-    let t = ((now_ns() - 4 * 3_600_000_000_000) / 1_000_000_000) * 1_000_000_000;
+    let base_ns = ((now_ns() - 4 * 3_600_000_000_000) / 1_000_000_000) * 1_000_000_000;
     client
         .execute(
             &format!(
                 "INSERT INTO {db}.log_streams (month, fingerprint, service, labels, updated_ns) \
-                 SELECT toStartOfMonth(fromUnixTimestamp64Nano(toInt64({t}))), 6240000 + number, \
+                 SELECT toStartOfMonth(fromUnixTimestamp64Nano(toInt64({base_ns}))), 6240000 + number, \
                  'c624cap', concat('{{\"pod\":\"p', toString(number), \
                  '\",\"service_name\":\"c624cap\"}}'), 0 FROM numbers({streams})"
             ),
@@ -3638,7 +3671,7 @@ async fn seed_cap_corpus(streams: u64) -> (ChClient, String, i64) {
             org_id: String::new(),
             service: "c624cap".to_string(),
             fingerprint: u128::from(6_240_000 + i),
-            timestamp_ns: t + 100_000_000_000,
+            timestamp_ns: base_ns + 100_000_000_000,
             severity: 0,
             body: "x".to_string(),
             structured_metadata: String::new(),
@@ -3649,7 +3682,7 @@ async fn seed_cap_corpus(streams: u64) -> (ChClient, String, i64) {
         .await
         .expect("insert the cap fixture");
     land_seeded_lines(&client, &db).await;
-    (admin, db, t)
+    (admin, db, base_ns)
 }
 
 /// **At a range equal to the step, a reducing aggregation over many sparse
@@ -3665,11 +3698,11 @@ async fn a_reducing_aggregation_over_sparse_series_at_range_equal_to_step_is_ans
     skip_unless_live!();
     const GRID: u64 = 11_001;
     let streams = pulsus_read::logql::MAX_METRIC_RESULT_POINTS / GRID + 1;
-    let (admin, db, t) = seed_cap_corpus(streams).await;
+    let (admin, db, base_ns) = seed_cap_corpus(streams).await;
     let params = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t,
-            end_ns: t + 11_000_000_000_000,
+            start_ns: base_ns,
+            end_ns: base_ns + 11_000_000_000_000,
             step_ns: 1_000_000_000,
         },
         limit: 100,
@@ -3680,7 +3713,7 @@ async fn a_reducing_aggregation_over_sparse_series_at_range_equal_to_step_is_ans
         engine_config(&db, 64 * 1024 * 1024),
         pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
     );
-    let at = t + 100_000_000_000;
+    let at = base_ns + 100_000_000_000;
     let sel = r#"{service_name=~".+"}"#;
     let by_service = vec![("service_name".to_string(), "c624cap".to_string())];
     for (query, labels, value) in [
@@ -3774,12 +3807,13 @@ async fn run_624(
     };
     let mut out: Vec<AnswerSeries> = series
         .into_iter()
-        .map(|s| {
-            let mut labels = s.labels;
+        .map(|one_series| {
+            let mut labels = one_series.labels;
             labels.sort();
             (
                 labels,
-                s.points
+                one_series
+                    .points
                     .into_iter()
                     .map(|(ts, v)| (ts, v.to_bits()))
                     .collect(),
@@ -3910,7 +3944,14 @@ async fn drop_db_624(admin: &ChClient, db: &str) {
 }
 
 /// Lands one stream through the landing table.
-async fn land_stream_624(admin: &ChClient, db: &str, t: i64, fp: u64, service: &str, labels: &str) {
+async fn land_stream_624(
+    admin: &ChClient,
+    db: &str,
+    base_ns: i64,
+    fp: u64,
+    service: &str,
+    labels: &str,
+) {
     exec_624(
         admin,
         &format!(
@@ -3918,7 +3959,7 @@ async fn land_stream_624(admin: &ChClient, db: &str, t: i64, fp: u64, service: &
              severity, body, structured_metadata, month, labels, updated_ns, pattern, \
              pattern_count) SELECT toUnixTimestamp64Milli(now64(3)), 1, '{service}', \
              toUInt128({fp}), 0, 0, '', '', \
-             toStartOfMonth(toDate(fromUnixTimestamp64Nano(toInt64({t})))), '{labels}', 0, '', 0"
+             toStartOfMonth(toDate(fromUnixTimestamp64Nano(toInt64({base_ns})))), '{labels}', 0, '', 0"
         ),
     )
     .await;
@@ -3953,12 +3994,12 @@ async fn land_line_624(
 /// convert. Every added row sits inside a window at `[30s]`, `[60s]` and
 /// `[150s]` on the 60 s grid from `T`.
 async fn seed_staged_corpus() -> (ChClient, String, i64) {
-    let (admin, db, t) = seed_bucketed_corpus().await;
+    let (admin, db, base_ns) = seed_bucketed_corpus().await;
     let svc = "c507bucket";
     land_stream_624(
         &admin,
         &db,
-        t,
+        base_ns,
         333,
         svc,
         r#"{"app":"c","service_name":"c507bucket"}"#,
@@ -3972,7 +4013,7 @@ async fn seed_staged_corpus() -> (ChClient, String, i64) {
         &db,
         333,
         svc,
-        t + 50 * sec,
+        base_ns + 50 * sec,
         "\u{1b}[31mred\u{1b}[0m",
         good,
     )
@@ -3982,24 +4023,24 @@ async fn seed_staged_corpus() -> (ChClient, String, i64) {
         &db,
         333,
         svc,
-        t + 110 * sec,
+        base_ns + 110 * sec,
         "\u{1b}[32mgreen\u{1b}[0m",
         good,
     )
     .await;
-    land_line_624(&admin, &db, 111, svc, t + 55 * sec, "plain", other).await;
-    land_line_624(&admin, &db, 111, svc, t + 170 * sec, "plain", good).await;
+    land_line_624(&admin, &db, 111, svc, base_ns + 55 * sec, "plain", other).await;
+    land_line_624(&admin, &db, 111, svc, base_ns + 170 * sec, "plain", good).await;
     land_line_624(
         &admin,
         &db,
         222,
         svc,
-        t + 115 * sec,
+        base_ns + 115 * sec,
         "malformed",
         r#"{"b":"bad","d":"bad","n":"bad"}"#,
     )
     .await;
-    (admin, db, t)
+    (admin, db, base_ns)
 }
 
 /// The pipelines `label_only_pipeline` admits that this part stages: the
@@ -4031,12 +4072,12 @@ const STAGED_PIPELINES_624: &[&str] = &[
 #[tokio::test]
 async fn label_stages_answer_as_todays_route() {
     skip_unless_live!();
-    let (admin, db, t) = seed_staged_corpus().await;
+    let (admin, db, base_ns) = seed_staged_corpus().await;
     let sel = r#"{service_name="c507bucket"}"#;
     let params = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t,
-            end_ns: t + 240_000_000_000,
+            start_ns: base_ns,
+            end_ns: base_ns + 240_000_000_000,
             step_ns: 60_000_000_000,
         },
         limit: 100,
@@ -4054,10 +4095,10 @@ async fn label_stages_answer_as_todays_route() {
         inner.push(format!("absent_over_time({sel} [{range}])"));
         inner.push(format!(r#"absent_over_time({sel} | x="y" [{range}])"#));
         inner.push(format!(r#"absent_over_time({sel} | x=~"zzz" [{range}])"#));
-        for q in inner {
-            queries.push(format!("sum by (lvl) ({q})"));
-            queries.push(format!("sum({q})"));
-            queries.push(q);
+        for inner_query in inner {
+            queries.push(format!("sum by (lvl) ({inner_query})"));
+            queries.push(format!("sum({inner_query})"));
+            queries.push(inner_query);
         }
     }
 
@@ -4179,11 +4220,11 @@ async fn label_stages_answer_as_todays_route() {
 #[tokio::test]
 async fn the_logs_volume_query_is_counted_in_the_database() {
     skip_unless_live!();
-    let (admin, db, t) = seed_staged_corpus().await;
+    let (admin, db, base_ns) = seed_staged_corpus().await;
     let params = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t,
-            end_ns: t + 240_000_000_000,
+            start_ns: base_ns,
+            end_ns: base_ns + 240_000_000_000,
             step_ns: 60_000_000_000,
         },
         limit: 100,
@@ -4228,11 +4269,11 @@ async fn the_logs_volume_query_is_counted_in_the_database() {
 #[tokio::test]
 async fn a_staged_query_out_of_memory_answers_on_todays_route() {
     skip_unless_live!();
-    let (admin, db, t) = seed_staged_corpus().await;
+    let (admin, db, base_ns) = seed_staged_corpus().await;
     let params = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t,
-            end_ns: t + 240_000_000_000,
+            start_ns: base_ns,
+            end_ns: base_ns + 240_000_000_000,
             step_ns: 60_000_000_000,
         },
         limit: 100,
@@ -4282,32 +4323,50 @@ async fn absent_over_time_answers_on_todays_route() {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 4 * 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let base_ns = ((now_ns() - 4 * 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
     let sec = 1_000_000_000i64;
     land_stream_624(
         &admin,
         &db,
-        t,
+        base_ns,
         7_400_000,
         "c624abs",
         r#"{"service_name":"c624abs"}"#,
     )
     .await;
-    land_line_624(&admin, &db, 7_400_000, "c624abs", t + 30 * sec, "x", "").await;
+    land_line_624(
+        &admin,
+        &db,
+        7_400_000,
+        "c624abs",
+        base_ns + 30 * sec,
+        "x",
+        "",
+    )
+    .await;
     land_stream_624(
         &admin,
         &db,
-        t,
+        base_ns,
         7_400_001,
         "c624abs",
         r#"{"pod":"p","service_name":"c624abs"}"#,
     )
     .await;
-    land_line_624(&admin, &db, 7_400_001, "c624abs", t + 150 * sec, "y", "").await;
+    land_line_624(
+        &admin,
+        &db,
+        7_400_001,
+        "c624abs",
+        base_ns + 150 * sec,
+        "y",
+        "",
+    )
+    .await;
     let params = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t,
-            end_ns: t + 240 * sec,
+            start_ns: base_ns,
+            end_ns: base_ns + 240 * sec,
             step_ns: 60_000_000_000,
         },
         limit: 100,
@@ -4321,7 +4380,7 @@ async fn absent_over_time_answers_on_todays_route() {
             labels.clone(),
             empty
                 .iter()
-                .map(|s| (t + s * sec, 1.0f64.to_bits()))
+                .map(|s| (base_ns + s * sec, 1.0f64.to_bits()))
                 .collect(),
         )];
         assert_eq!(got.as_ref().ok(), Some(&want), "{query}: {got:?}");
@@ -4331,7 +4390,7 @@ async fn absent_over_time_answers_on_todays_route() {
 
 /// The cap corpus of T5 and T10: `main` streams of service `c624cap`,
 /// labels `{app: a0|a1, pod}`, one line a second from `T+1s` to `T+600s`.
-async fn seed_cap_streams_624(admin: &ChClient, db: &str, t: i64, main: u64) {
+async fn seed_cap_streams_624(admin: &ChClient, db: &str, base_ns: i64, main: u64) {
     exec_624(
         admin,
         &format!(
@@ -4339,7 +4398,7 @@ async fn seed_cap_streams_624(admin: &ChClient, db: &str, t: i64, main: u64) {
              severity, body, structured_metadata, month, labels, updated_ns, pattern, \
              pattern_count) SELECT toUnixTimestamp64Milli(now64(3)), 1, 'c624cap', \
              toUInt128(7000000 + number), 0, 0, '', '', \
-             toStartOfMonth(toDate(fromUnixTimestamp64Nano(toInt64({t})))), \
+             toStartOfMonth(toDate(fromUnixTimestamp64Nano(toInt64({base_ns})))), \
              concat('{{\"app\":\"a', toString(number % 2), '\",\"pod\":\"p', toString(number), \
              '\",\"service_name\":\"c624cap\"}}'), 0, '', 0 FROM numbers({main})"
         ),
@@ -4352,7 +4411,7 @@ async fn seed_cap_streams_624(admin: &ChClient, db: &str, t: i64, main: u64) {
              severity, body, structured_metadata, month, labels, updated_ns, pattern, \
              pattern_count) SELECT toUnixTimestamp64Milli(now64(3)), 0, 'c624cap', \
              toUInt128(7000000 + number % {main}), \
-             toInt64({t}) + toInt64(intDiv(number, {main}) + 1) * 1000000000, 0, 'x', '', \
+             toInt64({base_ns}) + toInt64(intDiv(number, {main}) + 1) * 1000000000, 0, 'x', '', \
              toDate(0), '', 0, '', 0 FROM numbers({main} * 600)"
         ),
     )
@@ -4401,16 +4460,16 @@ async fn min_cap_624(
     lo
 }
 
-fn cap_refusal_624(cap: Cap624, e: &ReadError) -> bool {
+fn cap_refusal_624(cap: Cap624, error: &ReadError) -> bool {
     match cap {
         Cap624::GroupBytes => matches!(
-            e,
+            error,
             ReadError::QueryTooBroad(
                 pulsus_read::logql::TooBroadReason::MetricGroupLabelBytes { .. }
             )
         ),
         Cap624::ResultPoints => matches!(
-            e,
+            error,
             ReadError::QueryTooBroad(pulsus_read::logql::TooBroadReason::MetricResultPoints { .. })
         ),
     }
@@ -4431,12 +4490,12 @@ async fn a_reducing_aggregation_answers_wherever_todays_route_answers() {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 4 * 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
-    seed_cap_streams_624(&admin, &db, t, 200).await;
+    let base_ns = ((now_ns() - 4 * 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    seed_cap_streams_624(&admin, &db, base_ns, 200).await;
     let params = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t,
-            end_ns: t + 600_000_000_000,
+            start_ns: base_ns,
+            end_ns: base_ns + 600_000_000_000,
             step_ns: 60_000_000_000,
         },
         limit: 100,
@@ -4508,7 +4567,7 @@ async fn a_reducing_aggregation_answers_wherever_todays_route_answers() {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    seed_cap_streams_624(&admin, &db, t, 200).await;
+    seed_cap_streams_624(&admin, &db, base_ns, 200).await;
     exec_624(
         &admin,
         &format!(
@@ -4516,7 +4575,7 @@ async fn a_reducing_aggregation_answers_wherever_todays_route_answers() {
              severity, body, structured_metadata, month, labels, updated_ns, pattern, \
              pattern_count) SELECT toUnixTimestamp64Milli(now64(3)), 1, 'c624cap', \
              toUInt128(7100000 + number), 0, 0, '', '', \
-             toStartOfMonth(toDate(fromUnixTimestamp64Nano(toInt64({t})))), \
+             toStartOfMonth(toDate(fromUnixTimestamp64Nano(toInt64({base_ns})))), \
              concat('{{\"app\":\"a', toString(number % 2), '\",\"pod\":\"g', toString(number), \
              '\",\"service_name\":\"c624cap\"}}'), 0, '', 0 FROM numbers(100)"
         ),
@@ -4529,7 +4588,7 @@ async fn a_reducing_aggregation_answers_wherever_todays_route_answers() {
              severity, body, structured_metadata, month, labels, updated_ns, pattern, \
              pattern_count) SELECT toUnixTimestamp64Milli(now64(3)), 0, 'c624cap', \
              toUInt128(7100000 + number % 100), \
-             toInt64({t}) + toInt64(intDiv(number, 100)) * 60000000000 + 15000000000, 0, 'x', '', \
+             toInt64({base_ns}) + toInt64(intDiv(number, 100)) * 60000000000 + 15000000000, 0, 'x', '', \
              toDate(0), '', 0, '', 0 FROM numbers(100 * 10)"
         ),
     )
@@ -4572,7 +4631,7 @@ async fn a_reducing_aggregation_answers_wherever_todays_route_answers() {
 #[tokio::test]
 async fn fingerprints_that_return_no_group_charge_nothing() {
     skip_unless_live!();
-    let t = ((now_ns() - 4 * 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let base_ns = ((now_ns() - 4 * 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
     let sec = 1_000_000_000i64;
     for placement in ["gaps", "tail", "none"] {
         let (admin, db) = fresh_db_624(pulsus_testkit::test_db(&format!(
@@ -4580,11 +4639,11 @@ async fn fingerprints_that_return_no_group_charge_nothing() {
             uuid::Uuid::new_v4().simple()
         )))
         .await;
-        seed_cap_streams_624(&admin, &db, t, 200).await;
+        seed_cap_streams_624(&admin, &db, base_ns, 200).await;
         land_stream_624(
             &admin,
             &db,
-            t,
+            base_ns,
             7_200_000,
             "c624cap",
             r#"{"app":"solo","extra":"1","pod":"px","service_name":"c624cap"}"#,
@@ -4593,22 +4652,26 @@ async fn fingerprints_that_return_no_group_charge_nothing() {
         let (range, end, lines): (&str, i64, Vec<i64>) = match placement {
             "gaps" => (
                 "30s",
-                t + 600 * sec,
-                (0..10).map(|k| t + k * 60 * sec + 15 * sec).collect(),
+                base_ns + 600 * sec,
+                (0..10).map(|k| base_ns + k * 60 * sec + 15 * sec).collect(),
             ),
             "tail" => (
                 "60s",
-                t + 630 * sec,
-                vec![t + 610 * sec, t + 620 * sec, t + 630 * sec],
+                base_ns + 630 * sec,
+                vec![
+                    base_ns + 610 * sec,
+                    base_ns + 620 * sec,
+                    base_ns + 630 * sec,
+                ],
             ),
-            _ => ("60s", t + 600 * sec, vec![t - 86_400 * sec]),
+            _ => ("60s", base_ns + 600 * sec, vec![base_ns - 86_400 * sec]),
         };
         for ts in lines {
             land_line_624(&admin, &db, 7_200_000, "c624cap", ts, "x", "").await;
         }
         let params = QueryParams {
             spec: QuerySpec::Range {
-                start_ns: t,
+                start_ns: base_ns,
                 end_ns: end,
                 step_ns: 60_000_000_000,
             },
@@ -4689,7 +4752,7 @@ async fn fingerprints_that_return_no_group_charge_nothing() {
 #[tokio::test]
 async fn a_row_no_window_holds_neither_fails_nor_counts() {
     skip_unless_live!();
-    let t = ((now_ns() - 4 * 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let base_ns = ((now_ns() - 4 * 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
     let sec = 1_000_000_000i64;
     let query =
         |range: &str| format!(r#"count_over_time({{service_name="c624gap"}} | n > 5 [{range}])"#);
@@ -4700,9 +4763,9 @@ async fn a_row_no_window_holds_neither_fails_nor_counts() {
     // (B's line, range, end, the answer A gives at each grid point, or the
     // error case).
     for (b_at, range, end, per_point) in [
-        (t + 75 * sec, "30s", t + 240 * sec, Some(3.0f64)),
-        (t + 250 * sec, "60s", t + 270 * sec, Some(6.0)),
-        (t + 75 * sec, "60s", t + 240 * sec, None),
+        (base_ns + 75 * sec, "30s", base_ns + 240 * sec, Some(3.0f64)),
+        (base_ns + 250 * sec, "60s", base_ns + 270 * sec, Some(6.0)),
+        (base_ns + 75 * sec, "60s", base_ns + 240 * sec, None),
     ] {
         let (admin, db) = fresh_db_624(pulsus_testkit::test_db(&format!(
             "pulsus_read_it_qlg_t9_{}",
@@ -4712,7 +4775,7 @@ async fn a_row_no_window_holds_neither_fails_nor_counts() {
         land_stream_624(
             &admin,
             &db,
-            t,
+            base_ns,
             7_300_000,
             "c624gap",
             r#"{"n":"7","service_name":"c624gap"}"#,
@@ -4721,19 +4784,28 @@ async fn a_row_no_window_holds_neither_fails_nor_counts() {
         land_stream_624(
             &admin,
             &db,
-            t,
+            base_ns,
             7_300_001,
             "c624gap",
             r#"{"n":"bad","service_name":"c624gap"}"#,
         )
         .await;
-        for k in -6..=27 {
-            land_line_624(&admin, &db, 7_300_000, "c624gap", t + k * 10 * sec, "a", "").await;
+        for step_index in -6..=27 {
+            land_line_624(
+                &admin,
+                &db,
+                7_300_000,
+                "c624gap",
+                base_ns + step_index * 10 * sec,
+                "a",
+                "",
+            )
+            .await;
         }
         land_line_624(&admin, &db, 7_300_001, "c624gap", b_at, "b", "").await;
         let params = QueryParams {
             spec: QuerySpec::Range {
-                start_ns: t,
+                start_ns: base_ns,
                 end_ns: end,
                 step_ns: 60_000_000_000,
             },
@@ -4750,10 +4822,12 @@ async fn a_row_no_window_holds_neither_fails_nor_counts() {
         )
         .await;
         match per_point {
-            Some(v) => {
+            Some(value) => {
                 let want: Vec<AnswerSeries> = vec![(
                     a_labels.clone(),
-                    (0..5).map(|k| (t + k * 60 * sec, v.to_bits())).collect(),
+                    (0..5)
+                        .map(|k| (base_ns + k * 60 * sec, value.to_bits()))
+                        .collect(),
                 )];
                 assert_eq!(
                     got.as_ref().ok(),
@@ -4792,7 +4866,9 @@ async fn a_row_no_window_holds_neither_fails_nor_counts() {
                 lf_labels.sort();
                 let lf_want: Vec<AnswerSeries> = vec![(
                     lf_labels,
-                    (0..5).map(|k| (t + k * 60 * sec, v.to_bits())).collect(),
+                    (0..5)
+                        .map(|k| (base_ns + k * 60 * sec, value.to_bits()))
+                        .collect(),
                 )];
                 assert_eq!(
                     lf_got.as_ref().ok(),
@@ -4883,16 +4959,16 @@ struct UnwrapLandingRow {
 
 fn unwrap_landing_rows(received_ms: i64, rows: &[UnwrapSeedRow]) -> Vec<UnwrapLandingRow> {
     rows.iter()
-        .map(|r| UnwrapLandingRow {
+        .map(|row| UnwrapLandingRow {
             org_id: String::new(),
             received_ms,
             kind: 0,
-            service: r.service.clone(),
-            fingerprint: r.fingerprint,
-            timestamp_ns: r.timestamp_ns,
-            severity: r.severity,
-            body: r.body.clone(),
-            structured_metadata: r.structured_metadata.clone(),
+            service: row.service.clone(),
+            fingerprint: row.fingerprint,
+            timestamp_ns: row.timestamp_ns,
+            severity: row.severity,
+            body: row.body.clone(),
+            structured_metadata: row.structured_metadata.clone(),
             month: 0,
             labels: String::new(),
             updated_ns: 0,
@@ -4905,12 +4981,15 @@ fn unwrap_landing_rows(received_ms: i64, rows: &[UnwrapSeedRow]) -> Vec<UnwrapLa
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct SumRow {
-    s: f64,
+    #[serde(rename = "s")]
+    sum: f64,
     /// XOR of every extracted value's bit pattern — order-independent, so
     /// it compares the VALUE SET and cannot be confused with a summation
     /// order difference.
-    x: u64,
-    n: u64,
+    #[serde(rename = "x")]
+    bits_xor: u64,
+    #[serde(rename = "n")]
+    count: u64,
 }
 
 /// **The claim the group key read's exact comparison rested on, measured
@@ -4992,14 +5071,14 @@ async fn the_database_sum_is_not_the_evaluators_order_but_stays_inside_the_bound
     let client = data_client(&db).await;
 
     let mut results: Vec<(u64, f64, f64, f64, f64)> = Vec::new();
-    for (n, fp) in [(1_000u64, 901u64), (100_000, 902), (1_000_000, 903)] {
+    for (row_count, fp) in [(1_000u64, 901u64), (100_000, 902), (1_000_000, 903)] {
         // Mixed magnitude and sign, deterministic (the splitmix64 pattern).
-        let values: Vec<f64> = (0..n)
+        let values: Vec<f64> = (0..row_count)
             .map(|i| {
-                let r = splitmix64(i);
-                let mag = 10f64.powi(((r >> 40) % 13) as i32 - 6);
-                let frac = ((r & 0xFFFF_FFFF) as f64) / (u32::MAX as f64);
-                let sign = if r & 1 == 0 { 1.0 } else { -1.0 };
+                let random = splitmix64(i);
+                let mag = 10f64.powi(((random >> 40) % 13) as i32 - 6);
+                let frac = ((random & 0xFFFF_FFFF) as f64) / (u32::MAX as f64);
+                let sign = if random & 1 == 0 { 1.0 } else { -1.0 };
                 sign * mag * (1.0 + frac)
             })
             .collect();
@@ -5012,13 +5091,13 @@ async fn the_database_sum_is_not_the_evaluators_order_but_stays_inside_the_bound
         let rows: Vec<UnwrapSeedRow> = values
             .iter()
             .enumerate()
-            .map(|(i, v)| UnwrapSeedRow {
+            .map(|(i, seeded)| UnwrapSeedRow {
                 org_id: String::new(),
                 service: "w4".to_string(),
                 fingerprint: u128::from(fp),
                 timestamp_ns: t0 + i as i64,
                 severity: 0,
-                body: format!(r#"{{"v":{v:?}}}"#),
+                body: format!(r#"{{"v":{seeded:?}}}"#),
                 structured_metadata: String::new(),
             })
             .collect();
@@ -5030,8 +5109,8 @@ async fn the_database_sum_is_not_the_evaluators_order_but_stays_inside_the_bound
 
         // Left to right, in timestamp order — the evaluator's accumulation.
         let mut ours = 0.0f64;
-        for v in &values {
-            ours += *v;
+        for addend in &values {
+            ours += *addend;
         }
 
         let sql = format!(
@@ -5053,25 +5132,28 @@ async fn the_database_sum_is_not_the_evaluators_order_but_stays_inside_the_bound
         // for a reason that has nothing to do with order. The XOR of the
         // bit patterns is order-independent, so it compares the value SET.
         let our_xor = values.iter().fold(0u64, |a, v| a ^ v.to_bits());
-        assert_eq!(row.n, n, "N={n}: every row must be present");
         assert_eq!(
-            row.x, our_xor,
-            "N={n}: the database decoded a different value set, so nothing \
+            row.count, row_count,
+            "N={row_count}: every row must be present"
+        );
+        assert_eq!(
+            row.bits_xor, our_xor,
+            "N={row_count}: the database decoded a different value set, so nothing \
              about summation order can be read from the sums"
         );
 
-        let theirs = row.s;
+        let theirs = row.sum;
         let sum_abs: f64 = values.iter().map(|v| v.abs()).sum();
-        let bound = 2.0 * ((n - 1) as f64) * (f64::EPSILON / 2.0) * sum_abs;
+        let bound = 2.0 * ((row_count - 1) as f64) * (f64::EPSILON / 2.0) * sum_abs;
         let ulps = (ours.to_bits() as i64 - theirs.to_bits() as i64).abs();
         eprintln!(
-            "N={n}: ours={ours:?} ({:#018x})  theirs={theirs:?} ({:#018x})  \
+            "N={row_count}: ours={ours:?} ({:#018x})  theirs={theirs:?} ({:#018x})  \
              ulps={ulps}  diff={:e}  bound={bound:e}  sum|v|={sum_abs:e}",
             ours.to_bits(),
             theirs.to_bits(),
             (ours - theirs).abs()
         );
-        results.push((n, ours, theirs, sum_abs, bound));
+        results.push((row_count, ours, theirs, sum_abs, bound));
     }
 
     admin
@@ -5083,9 +5165,9 @@ async fn the_database_sum_is_not_the_evaluators_order_but_stays_inside_the_bound
         .await
         .expect("drop");
 
-    for (n, ours, theirs, sum_abs, bound) in &results {
+    for (row_count, ours, theirs, sum_abs, bound) in &results {
         eprintln!(
-            "N={n}: agree={}  |diff|={:e}  bound={:e}  sum|v|={:e}",
+            "N={row_count}: agree={}  |diff|={:e}  bound={:e}  sum|v|={:e}",
             ours.to_bits() == theirs.to_bits(),
             (ours - theirs).abs(),
             bound,
@@ -5093,11 +5175,11 @@ async fn the_database_sum_is_not_the_evaluators_order_but_stays_inside_the_bound
         );
     }
     // The property that holds, and the one a reader can rely on.
-    for (n, ours, theirs, _sum_abs, bound) in &results {
+    for (row_count, ours, theirs, _sum_abs, bound) in &results {
         let diff = (ours - theirs).abs();
         assert!(
             diff <= *bound,
-            "N={n}: two evaluation orders of the same {n} values may differ by \
+            "N={row_count}: two evaluation orders of the same {row_count} values may differ by \
              at most 2(n-1)*u*sum|v| = {bound:e}, got {diff:e}"
         );
     }
@@ -5122,7 +5204,8 @@ async fn the_database_sum_is_not_the_evaluators_order_but_stays_inside_the_bound
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct PartCountRow {
-    n: u64,
+    #[serde(rename = "n")]
+    count: u64,
 }
 
 /// One database name, for [`sweep_leftovers`].
@@ -5254,21 +5337,21 @@ fn a_sweep_stem_the_prefix_did_not_compose_is_refused() {
     let _ = leftover_stem(Some("wt3"), "sweep_fixture_stem_");
 }
 
-/// The unwrapped-value corpus both gates read: `n` deterministic values
+/// The unwrapped-value corpus both gates read: `count` deterministic values
 /// of mixed magnitude and sign, one fingerprint, one JSON body each.
 ///
 /// Returns the values in timestamp order. **The caller asserts the row
-/// count against `n` before measuring anything** — the standing rule this
+/// count against `count` before measuring anything** — the standing rule this
 /// issue adopted after an insert that reported success and left zero rows
 /// (a fixed 2023 timestamp against the table's retention rule, which drops
 /// whole parts).
-fn unwrap_values(n: u64) -> Vec<f64> {
-    (0..n)
+fn unwrap_values(count: u64) -> Vec<f64> {
+    (0..count)
         .map(|i| {
-            let r = splitmix64(i);
-            let mag = 10f64.powi(((r >> 40) % 13) as i32 - 6);
-            let frac = ((r & 0xFFFF_FFFF) as f64) / (u32::MAX as f64);
-            let sign = if r & 1 == 0 { 1.0 } else { -1.0 };
+            let random = splitmix64(i);
+            let mag = 10f64.powi(((random >> 40) % 13) as i32 - 6);
+            let frac = ((random & 0xFFFF_FFFF) as f64) / (u32::MAX as f64);
+            let sign = if random & 1 == 0 { 1.0 } else { -1.0 };
             sign * mag * (1.0 + frac)
         })
         .collect()
@@ -5278,13 +5361,13 @@ fn unwrap_rows(fp: u64, t0: i64, values: &[f64]) -> Vec<UnwrapSeedRow> {
     values
         .iter()
         .enumerate()
-        .map(|(i, v)| UnwrapSeedRow {
+        .map(|(i, value)| UnwrapSeedRow {
             org_id: String::new(),
             service: "w4".to_string(),
             fingerprint: u128::from(fp),
             timestamp_ns: t0 + i as i64,
             severity: 0,
-            body: format!(r#"{{"v":{v:?}}}"#),
+            body: format!(r#"{{"v":{value:?}}}"#),
             structured_metadata: String::new(),
         })
         .collect()
@@ -5311,7 +5394,7 @@ fn summation_spread_bound(values: &[f64]) -> f64 {
 #[tokio::test]
 async fn the_thread_count_spread_stays_inside_the_summation_bound() {
     skip_unless_live!();
-    const N: u64 = 1_000_000;
+    const ROWS: u64 = 1_000_000;
     let admin = ChClient::new(test_config()).await.expect("connect admin");
     sweep_leftovers(
         &admin,
@@ -5341,7 +5424,7 @@ async fn the_thread_count_spread_stays_inside_the_summation_bound() {
     run_init(&admin, &test_ctx(&db)).await.expect("run_init");
     let client = data_client(&db).await;
 
-    let values = unwrap_values(N);
+    let values = unwrap_values(ROWS);
     let rows = unwrap_rows(1, now_ns() - 3_600_000_000_000, &values);
     client
         .insert_block("log_samples", &rows)
@@ -5369,22 +5452,25 @@ async fn the_thread_count_spread_stays_inside_the_summation_bound() {
             // The standing rule: the input is asserted present, and the
             // same values, before the result is read for anything.
             assert_eq!(
-                row.n, N,
+                row.count, ROWS,
                 "max_threads={threads}: the corpus must be present"
             );
-            assert_eq!(row.x, our_xor, "max_threads={threads}: the same value set");
-            answers.push((threads, row.s));
+            assert_eq!(
+                row.bits_xor, our_xor,
+                "max_threads={threads}: the same value set"
+            );
+            answers.push((threads, row.sum));
         }
     }
 
     let bound = summation_spread_bound(&values);
-    for (ta, a) in &answers {
-        for (tb, b) in &answers {
-            let diff = (a - b).abs();
+    for (ta, left) in &answers {
+        for (tb, right) in &answers {
+            let diff = (left - right).abs();
             assert!(
                 diff <= bound,
-                "max_threads={ta} answered {a:?} and max_threads={tb} answered {b:?}: two \
-                 evaluation orders of the same {N} values may differ by at most \
+                "max_threads={ta} answered {left:?} and max_threads={tb} answered {right:?}: two \
+                 evaluation orders of the same {ROWS} values may differ by at most \
                  2(n-1)*u*sum|v| = {bound:e}, got {diff:e} — the accepted divergence has \
                  stopped being a rounding difference"
             );
@@ -5461,7 +5547,7 @@ async fn the_thread_count_spread_stays_inside_the_summation_bound() {
 #[tokio::test]
 async fn repeated_executions_agree_bit_for_bit_at_a_fixed_layout() {
     skip_unless_live!();
-    const N: u64 = 1_000_000;
+    const ROWS: u64 = 1_000_000;
     const THREADS: u64 = 1;
     let admin = ChClient::new(test_config()).await.expect("connect admin");
     sweep_leftovers(
@@ -5500,14 +5586,14 @@ async fn repeated_executions_agree_bit_for_bit_at_a_fixed_layout() {
         .await
         .expect("stop merges");
 
-    let values = unwrap_values(N);
+    let values = unwrap_values(ROWS);
     let t0 = now_ns() - 3_600_000_000_000;
     let mut per_layout: Vec<(usize, u64)> = Vec::new();
     for (parts, fp) in [(1usize, 11u64), (2, 12), (8, 13)] {
         let chunk = values.len() / parts;
-        for c in 0..parts {
-            let lo = c * chunk;
-            let hi = if c + 1 == parts {
+        for part_index in 0..parts {
+            let lo = part_index * chunk;
+            let hi = if part_index + 1 == parts {
                 values.len()
             } else {
                 lo + chunk
@@ -5534,9 +5620,9 @@ async fn repeated_executions_agree_bit_for_bit_at_a_fixed_layout() {
                 .expect("execute");
             let row = stream.next().await.expect("one row").expect("decode");
             drop(stream);
-            assert_eq!(row.n, N, "parts={parts}: the corpus must be present");
-            assert_eq!(row.x, our_xor, "parts={parts}: the same value set");
-            seen.push(row.s.to_bits());
+            assert_eq!(row.count, ROWS, "parts={parts}: the corpus must be present");
+            assert_eq!(row.bits_xor, our_xor, "parts={parts}: the same value set");
+            seen.push(row.sum.to_bits());
             assert_eq!(
                 seen[0], seen[rep],
                 "parts={parts}, max_threads={THREADS}: repetition {rep} answered different \
@@ -5553,7 +5639,7 @@ async fn repeated_executions_agree_bit_for_bit_at_a_fixed_layout() {
             .query_stream::<PartCountRow>(&layout_sql, &QuerySettings::new())
             .await
             .expect("read the part layout");
-        let observed = stream.next().await.expect("one row").expect("decode").n;
+        let observed = stream.next().await.expect("one row").expect("decode").count;
         drop(stream);
         per_layout.push((parts, seen[0]));
         assert!(
@@ -5624,13 +5710,13 @@ async fn the_spread_reducers_are_lowered_and_answer_the_evaluators_value() {
     run_init(&admin, &test_ctx(&db)).await.expect("run_init");
     let client = data_client(&db).await;
 
-    let t = ((now_ns() - 3_600_000_000_000) / STEP) * STEP;
+    let base_ns = ((now_ns() - 3_600_000_000_000) / STEP) * STEP;
     let service = "c507spread";
     client
         .execute(
             &format!(
                 "INSERT INTO {db}.log_streams (month, fingerprint, service, labels, updated_ns) \
-                 VALUES (toStartOfMonth(fromUnixTimestamp64Nano(toInt64({t}))), 301, \
+                 VALUES (toStartOfMonth(fromUnixTimestamp64Nano(toInt64({base_ns}))), 301, \
                  '{service}', '{{\"service_name\":\"{service}\"}}', 0)"
             ),
             &QuerySettings::new(),
@@ -5643,13 +5729,13 @@ async fn the_spread_reducers_are_lowered_and_answer_the_evaluators_value() {
     let rows: Vec<BucketedSeedRow> = offsets
         .iter()
         .enumerate()
-        .map(|(i, d)| BucketedSeedRow {
+        .map(|(i, offset)| BucketedSeedRow {
             org_id: String::new(),
             service: service.to_string(),
             fingerprint: 301,
-            timestamp_ns: t - 30_000_000_000 + i as i64,
+            timestamp_ns: base_ns - 30_000_000_000 + i as i64,
             severity: 0,
-            body: format!(r#"{{"latency":{:?}}}"#, 1e16f64 + d),
+            body: format!(r#"{{"latency":{:?}}}"#, 1e16f64 + offset),
             structured_metadata: String::new(),
         })
         .collect();
@@ -5665,14 +5751,14 @@ async fn the_spread_reducers_are_lowered_and_answer_the_evaluators_value() {
         )
         .await
         .expect("count the corpus");
-    let n = seeded.next().await.expect("one row").expect("decode").n;
+    let count = seeded.next().await.expect("one row").expect("decode").count;
     drop(seeded);
-    assert_eq!(n, offsets.len() as u64, "the corpus must be present");
+    assert_eq!(count, offsets.len() as u64, "the corpus must be present");
 
     let params = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t,
-            end_ns: t,
+            start_ns: base_ns,
+            end_ns: base_ns,
             step_ns: STEP as u64,
         },
         limit: 100,
@@ -5691,23 +5777,23 @@ async fn the_spread_reducers_are_lowered_and_answer_the_evaluators_value() {
         ("stdvar_over_time", 31.2f64),
         ("stddev_over_time", 5.585696017507576f64),
     ] {
-        let q = format!(
+        let query = format!(
             r#"{op}({{service_name="{service}"}} | json latency="latency" | unwrap latency [1m])"#
         );
-        match plan(&parse(&q).expect("parse"), &params, &plan_ctx(&db)) {
+        match plan(&parse(&query).expect("parse"), &params, &plan_ctx(&db)) {
             Ok(Plan::Metric(mp)) => assert!(
                 mp.client.is_none() && matches!(mp.value, sql::MetricValue::Reduced(_)),
                 "{op} lowers to the reduced statement: {:?}",
                 mp.value
             ),
-            other => panic!("{q}: {other:?}"),
+            other => panic!("{query}: {other:?}"),
         }
         let (result, _w, explain) = engine
-            .query_explained(&parse(&q).expect("parse"), &params)
+            .query_explained(&parse(&query).expect("parse"), &params)
             .await
-            .unwrap_or_else(|e| panic!("{q}: {e}"));
+            .unwrap_or_else(|e| panic!("{query}: {e}"));
         let QueryResult::Matrix(series) = result else {
-            panic!("{q}: expected a matrix");
+            panic!("{query}: expected a matrix");
         };
         let read = explain
             .stages
@@ -5726,7 +5812,7 @@ async fn the_spread_reducers_are_lowered_and_answer_the_evaluators_value() {
             .collect();
         assert_eq!(
             points,
-            vec![(t, want.to_bits())],
+            vec![(base_ns, want.to_bits())],
             "{op}: the evaluator's value, bit for bit"
         );
     }
@@ -5758,10 +5844,10 @@ struct GroupKeyCase {
     expected: String,
 }
 
-fn unhex_utf8(h: &str) -> String {
-    let bytes: Vec<u8> = (0..h.len())
+fn unhex_utf8(hex: &str) -> String {
+    let bytes: Vec<u8> = (0..hex.len())
         .step_by(2)
-        .map(|i| u8::from_str_radix(&h[i..i + 2], 16).expect("hex"))
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex"))
         .collect();
     String::from_utf8(bytes).expect("utf-8 fixture")
 }
@@ -5771,43 +5857,43 @@ fn load_group_key_cases(path: &str) -> Vec<GroupKeyCase> {
         .expect("read the fixture");
     text.lines()
         .filter(|l| !l.starts_with('#') && !l.is_empty())
-        .map(|l| {
-            let f: Vec<&str> = l.split('\t').collect();
-            assert_eq!(f.len(), 5, "a fixture row has 5 fields: {l}");
-            let stream = if f[1].is_empty() {
+        .map(|line| {
+            let fields: Vec<&str> = line.split('\t').collect();
+            assert_eq!(fields.len(), 5, "a fixture row has 5 fields: {line}");
+            let stream = if fields[1].is_empty() {
                 std::collections::BTreeMap::new()
             } else {
-                serde_json::from_str(f[1]).expect("stream labels")
+                serde_json::from_str(fields[1]).expect("stream labels")
             };
-            let entries = f[2]
+            let entries = fields[2]
                 .split(',')
                 .map(|e| {
-                    let (b, sm) = e.split_once(':').expect("body:metadata");
-                    (unhex_utf8(b), unhex_utf8(sm))
+                    let (body, sm) = e.split_once(':').expect("body:metadata");
+                    (unhex_utf8(body), unhex_utf8(sm))
                 })
                 .collect();
             GroupKeyCase {
-                id: f[0].to_string(),
+                id: fields[0].to_string(),
                 stream,
                 entries,
-                query: f[3].to_string(),
-                expected: f[4].to_string(),
+                query: fields[3].to_string(),
+                expected: fields[4].to_string(),
             }
         })
         .collect()
 }
 
 /// Seeds each case as its own stream `{service_name="<id>", …}` at
-/// fingerprint `fp_base + index`, its rows 50 s before `t`.
+/// fingerprint `fp_base + index`, its rows 50 s before `base_ns`.
 async fn seed_group_key_cases(
     admin: &ChClient,
     client: &ChClient,
     db: &str,
-    t: i64,
+    base_ns: i64,
     fp_base: u64,
     cases: &[GroupKeyCase],
 ) {
-    let month = format!("toStartOfMonth(fromUnixTimestamp64Nano(toInt64({t})))");
+    let month = format!("toStartOfMonth(fromUnixTimestamp64Nano(toInt64({base_ns})))");
     let mut rows = Vec::new();
     let mut streams = Vec::new();
     let mut idx = Vec::new();
@@ -5821,11 +5907,11 @@ async fn seed_group_key_cases(
             literal(&case.id).as_sql(),
             literal(&labels_json).as_sql()
         ));
-        for (k, v) in &labels {
+        for (label_name, label_value) in &labels {
             idx.push(format!(
                 "({month}, {}, {}, {fp})",
-                literal(k).as_sql(),
-                literal(v).as_sql()
+                literal(label_name).as_sql(),
+                literal(label_value).as_sql()
             ));
         }
         for (j, (body, sm)) in case.entries.iter().enumerate() {
@@ -5833,7 +5919,7 @@ async fn seed_group_key_cases(
                 org_id: String::new(),
                 service: case.id.clone(),
                 fingerprint: u128::from(fp),
-                timestamp_ns: t - 50_000_000_000 + j as i64,
+                timestamp_ns: base_ns - 50_000_000_000 + j as i64,
                 severity: 0,
                 body: body.clone(),
                 structured_metadata: sm.clone(),
@@ -5870,10 +5956,10 @@ async fn seed_group_key_cases(
 }
 
 /// A case's query with its selector, and the request it runs as: a range
-/// query at one grid point `t` whose step is the query's range; `[2m]`
+/// query at one grid point `base_ns` whose step is the query's range; `[2m]`
 /// keeps a one-minute step, which is the point of that case. A log query
-/// reads the five minutes before `t`.
-fn group_key_request(case: &GroupKeyCase, t: i64) -> (String, QueryParams) {
+/// reads the five minutes before `base_ns`.
+fn group_key_request(case: &GroupKeyCase, base_ns: i64) -> (String, QueryParams) {
     let query = case
         .query
         .replace("SEL", &format!("{{service_name={:?}}}", case.id));
@@ -5886,8 +5972,8 @@ fn group_key_request(case: &GroupKeyCase, t: i64) -> (String, QueryParams) {
         };
         QueryParams {
             spec: QuerySpec::Range {
-                start_ns: t,
-                end_ns: t,
+                start_ns: base_ns,
+                end_ns: base_ns,
                 step_ns: step,
             },
             limit: 100,
@@ -5896,8 +5982,8 @@ fn group_key_request(case: &GroupKeyCase, t: i64) -> (String, QueryParams) {
     } else {
         QueryParams {
             spec: QuerySpec::Range {
-                start_ns: t - 300_000_000_000,
-                end_ns: t,
+                start_ns: base_ns - 300_000_000_000,
+                end_ns: base_ns,
                 step_ns: 60_000_000_000,
             },
             limit: 10,
@@ -5908,12 +5994,13 @@ fn group_key_request(case: &GroupKeyCase, t: i64) -> (String, QueryParams) {
 }
 
 fn group_key_labels(labels: &[(String, String)]) -> String {
-    let mut l: Vec<&(String, String)> =
+    let mut pairs: Vec<&(String, String)> =
         labels.iter().filter(|(k, _)| k != "service_name").collect();
-    l.sort();
+    pairs.sort();
     format!(
         "{{{}}}",
-        l.iter()
+        pairs
+            .iter()
             .map(|(k, v)| format!("{k}={v:?}"))
             .collect::<Vec<_>>()
             .join(", ")
@@ -5927,37 +6014,37 @@ fn group_key_answer(res: Result<(QueryResult, pulsus_read::Warnings), ReadError>
     match res {
         Ok((QueryResult::Vector(v), _)) if v.is_empty() => "no series".to_string(),
         Ok((QueryResult::Matrix(m), _)) if m.is_empty() => "no series".to_string(),
-        Ok((QueryResult::Vector(v), _)) => {
-            let mut s: Vec<String> = v
+        Ok((QueryResult::Vector(samples), _)) => {
+            let mut lines: Vec<String> = samples
                 .iter()
                 .map(|x| format!("{} {:?}", group_key_labels(&x.labels), x.value))
                 .collect();
-            s.sort();
-            s.join("; ")
+            lines.sort();
+            lines.join("; ")
         }
-        Ok((QueryResult::Matrix(m), _)) => {
-            let mut s: Vec<String> = m
+        Ok((QueryResult::Matrix(series_list), _)) => {
+            let mut lines: Vec<String> = series_list
                 .iter()
                 .map(|x| {
                     let pts: Vec<String> = x.points.iter().map(|(_, v)| format!("{v:?}")).collect();
                     format!("{} {}", group_key_labels(&x.labels), pts.join(","))
                 })
                 .collect();
-            s.sort();
-            s.join("; ")
+            lines.sort();
+            lines.join("; ")
         }
         Ok((QueryResult::Streams { items, .. }, _)) if items.is_empty() => "no series".to_string(),
         Ok((QueryResult::Streams { items, .. }, _)) => {
-            let mut s: Vec<String> = items
+            let mut lines: Vec<String> = items
                 .iter()
                 .map(|x| {
-                    let m: std::collections::BTreeMap<String, String> =
+                    let sorted_labels: std::collections::BTreeMap<String, String> =
                         serde_json::from_str(&x.labels_json).expect("stream labels json");
-                    group_key_labels(&m.into_iter().collect::<Vec<_>>())
+                    group_key_labels(&sorted_labels.into_iter().collect::<Vec<_>>())
                 })
                 .collect();
-            s.sort();
-            format!("streams {}", s.join("; "))
+            lines.sort();
+            format!("streams {}", lines.join("; "))
         }
         Ok((other, _)) => format!("unexpected {other:?}"),
         Err(ReadError::MetricPipelineError { error_type, .. }) => {
@@ -5989,8 +6076,8 @@ enum GroupKeyStatement {
 /// `system.query_log` that reads `uw_r` is a difference too.
 async fn check_group_key_cases(stem: &str, fp_base: u64, cases: &[GroupKeyCase]) -> Vec<String> {
     let (admin, client, db) = group_key_db(stem).await;
-    let t = ((now_ns() - 3_600_000_000_000) / 300_000_000_000) * 300_000_000_000;
-    seed_group_key_cases(&admin, &client, &db, t, fp_base, cases).await;
+    let base_ns = ((now_ns() - 3_600_000_000_000) / 300_000_000_000) * 300_000_000_000;
+    seed_group_key_cases(&admin, &client, &db, base_ns, fp_base, cases).await;
     let engine = LogQlEngine::new(
         data_client(&db).await,
         engine_config(&db, 50 * 1024 * 1024 * 1024),
@@ -5999,7 +6086,7 @@ async fn check_group_key_cases(stem: &str, fp_base: u64, cases: &[GroupKeyCase])
     let mut wrong = Vec::new();
     let mut planned = 0usize;
     for case in cases {
-        let (query, params) = group_key_request(case, t);
+        let (query, params) = group_key_request(case, base_ns);
         let answer = match parse(&query) {
             Ok(expr) => {
                 if plan(&expr, &params, &plan_ctx(&db)).is_ok() {
@@ -6035,7 +6122,7 @@ async fn check_group_key_cases(stem: &str, fp_base: u64, cases: &[GroupKeyCase])
 /// waits until at least `want` are logged.
 async fn statements_over_samples(admin: &ChClient, db: &str, want: usize) -> Vec<String> {
     #[derive(Row, serde::Serialize, serde::Deserialize, Debug)]
-    struct Q {
+    struct QueryRow {
         query: String,
     }
     let mut out = Vec::new();
@@ -6055,7 +6142,7 @@ async fn statements_over_samples(admin: &ChClient, db: &str, want: usize) -> Vec
              ORDER BY event_time_microseconds ASC"
         );
         let mut stream = admin
-            .query_stream::<Q>(&sql, &QuerySettings::new())
+            .query_stream::<QueryRow>(&sql, &QuerySettings::new())
             .await
             .expect("read system.query_log");
         out.clear();
@@ -6137,7 +6224,7 @@ async fn reserved_names_answer_as_the_reference_on_every_metric_route() {
     }
     run_init(&admin, &test_ctx(&db)).await.expect("run_init");
     let client = data_client(&db).await;
-    let t = ((now_ns() - 3_600_000_000_000) / STEP) * STEP;
+    let base_ns = ((now_ns() - 3_600_000_000_000) / STEP) * STEP;
     let streams = [
         (
             901u64,
@@ -6182,7 +6269,7 @@ async fn reserved_names_answer_as_the_reference_on_every_metric_route() {
             .execute(
                 &format!(
                     "INSERT INTO {db}.log_streams (month, fingerprint, service, labels, updated_ns) \
-                     VALUES (toStartOfMonth(fromUnixTimestamp64Nano(toInt64({t}))), {fp}, '{service}', '{labels}', 0)"
+                     VALUES (toStartOfMonth(fromUnixTimestamp64Nano(toInt64({base_ns}))), {fp}, '{service}', '{labels}', 0)"
                 ),
                 &QuerySettings::new(),
                 Idempotency::Idempotent,
@@ -6194,7 +6281,7 @@ async fn reserved_names_answer_as_the_reference_on_every_metric_route() {
             .execute(
                 &format!(
                     "INSERT INTO {db}.log_streams_idx (month, key, val, fingerprint) VALUES \
-                     (toStartOfMonth(fromUnixTimestamp64Nano(toInt64({t}))), 'service_name', '{service}', {fp})"
+                     (toStartOfMonth(fromUnixTimestamp64Nano(toInt64({base_ns}))), 'service_name', '{service}', {fp})"
                 ),
                 &QuerySettings::new(),
                 Idempotency::Idempotent,
@@ -6206,7 +6293,7 @@ async fn reserved_names_answer_as_the_reference_on_every_metric_route() {
             org_id: String::new(),
             service: service.to_string(),
             fingerprint: u128::from(fp),
-            timestamp_ns: t - 10_000_000_000,
+            timestamp_ns: base_ns - 10_000_000_000,
             severity: 0,
             body: body.to_string(),
             structured_metadata: sm.to_string(),
@@ -6219,14 +6306,14 @@ async fn reserved_names_answer_as_the_reference_on_every_metric_route() {
     land_seeded_lines(&client, &db).await;
 
     let instant = QueryParams {
-        spec: QuerySpec::Instant { at_ns: t },
+        spec: QuerySpec::Instant { at_ns: base_ns },
         limit: 100,
         direction: Direction::Backward,
     };
     let range = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t,
-            end_ns: t,
+            start_ns: base_ns,
+            end_ns: base_ns,
             step_ns: STEP as u64,
         },
         limit: 100,
@@ -6254,11 +6341,12 @@ async fn reserved_names_answer_as_the_reference_on_every_metric_route() {
         pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
     );
     let render = |labels: &[(String, String)]| {
-        let mut l = labels.to_vec();
-        l.sort();
+        let mut sorted_labels = labels.to_vec();
+        sorted_labels.sort();
         format!(
             "{{{}}}",
-            l.iter()
+            sorted_labels
+                .iter()
                 .map(|(k, v)| format!("{k}={v:?}"))
                 .collect::<Vec<_>>()
                 .join(", ")
@@ -6351,13 +6439,14 @@ async fn reserved_names_answer_as_the_reference_on_every_metric_route() {
                 .map(|s| format!("{} {}", render(&s.labels), s.value))
                 .collect::<Vec<_>>()
                 .join("; "),
-            Ok((QueryResult::Matrix(m), _)) => m
+            Ok((QueryResult::Matrix(series_list), _)) => series_list
                 .iter()
-                .map(|s| {
+                .map(|one_series| {
                     format!(
                         "{} {}",
-                        render(&s.labels),
-                        s.points
+                        render(&one_series.labels),
+                        one_series
+                            .points
                             .iter()
                             .map(|(_, v)| v.to_string())
                             .collect::<Vec<_>>()
@@ -6444,16 +6533,16 @@ async fn drop_group_key_db(admin: &ChClient, db: &str) {
 /// The server's clock, in microseconds: a marker between two queries'
 /// `system.query_log` rows.
 async fn server_micros(admin: &ChClient) -> u64 {
-    let mut s = admin
+    let mut stream = admin
         .query_stream::<PartCountRow>(
             "SELECT toUInt64(toUnixTimestamp64Micro(now64(6))) AS n",
             &QuerySettings::new(),
         )
         .await
         .expect("now64");
-    let n = s.next().await.expect("one row").expect("decode").n;
-    drop(s);
-    n
+    let micros = stream.next().await.expect("one row").expect("decode").count;
+    drop(stream);
+    micros
 }
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
@@ -6586,13 +6675,13 @@ async fn seed_realistic_corpus_into(
 async fn seed_one_stream(
     admin: &ChClient,
     db: &str,
-    t: i64,
+    base_ns: i64,
     fp: u64,
     service: &str,
     pod: &str,
     rows_sql: &str,
 ) {
-    let month = format!("toStartOfMonth(fromUnixTimestamp64Nano(toInt64({t})))");
+    let month = format!("toStartOfMonth(fromUnixTimestamp64Nano(toInt64({base_ns})))");
     let (labels, idx) = if pod.is_empty() {
         (
             format!("{{\"service_name\":\"{service}\"}}"),
@@ -6746,9 +6835,9 @@ async fn every_refusal_lands_as_the_table_says() {
         limit: 100,
         direction: Direction::Backward,
     };
-    let is_reduced = |q: &str, p: &QueryParams| {
+    let is_reduced = |query: &str, request: &QueryParams| {
         matches!(
-            plan(&parse(q).expect("parse"), p, &plan_ctx(&db)).expect("plan"),
+            plan(&parse(query).expect("parse"), request, &plan_ctx(&db)).expect("plan"),
             Plan::Metric(mp) if matches!(mp.value, sql::MetricValue::Reduced(_))
         )
     };
@@ -6764,7 +6853,7 @@ async fn every_refusal_lands_as_the_table_says() {
                 format!("422 {}", name.split([' ', '{', '(']).next().unwrap_or(""))
             }
             Err(e) => format!("error {e}"),
-            Ok((QueryResult::Matrix(m), _)) => m
+            Ok((QueryResult::Matrix(series_list), _)) => series_list
                 .iter()
                 .map(|s| {
                     let vals: Vec<String> =
@@ -6824,13 +6913,17 @@ async fn every_refusal_lands_as_the_table_says() {
         let key_q = sum_by("r3", "", "1s");
         let today_q = sum_by("r3", r#" | zzz="""#, "1s");
         assert!(is_reduced(&key_q, &params), "R3: the reduced route");
-        for (route, q) in [("today's route", &today_q), ("the reduced route", &key_q)] {
-            match wide.query(&parse(q).expect("parse"), &params).await {
-                Ok((QueryResult::Matrix(m), _)) => {
-                    assert_eq!(m.len(), 1, "R3, {route}: one series");
-                    assert_eq!(m[0].points.len(), 3400, "R3, {route}: 3,400 points");
+        for (route, query) in [("today's route", &today_q), ("the reduced route", &key_q)] {
+            match wide.query(&parse(query).expect("parse"), &params).await {
+                Ok((QueryResult::Matrix(series_list), _)) => {
+                    assert_eq!(series_list.len(), 1, "R3, {route}: one series");
+                    assert_eq!(
+                        series_list[0].points.len(),
+                        3400,
+                        "R3, {route}: 3,400 points"
+                    );
                     assert!(
-                        m[0].points.iter().all(|(_, v)| *v == 1.0),
+                        series_list[0].points.iter().all(|(_, v)| *v == 1.0),
                         "R3, {route}: each 1"
                     );
                 }
@@ -6845,16 +6938,16 @@ async fn every_refusal_lands_as_the_table_says() {
         let key_q = sum_by("checkout", "", "1m");
         let today_q = sum_by("checkout", r#" | zzz="""#, "1m");
         assert!(is_reduced(&key_q, &params), "R4: the reduced route");
-        for (route, q) in [("today's route", &today_q), ("the reduced route", &key_q)] {
-            match wide.query(&parse(q).expect("parse"), &params).await {
-                Ok((QueryResult::Matrix(m), _)) => {
-                    assert_eq!(m.len(), 1, "R4, {route}: one series");
-                    let got: Vec<f64> = m[0].points.iter().map(|(_, v)| *v).collect();
+        for (route, query) in [("today's route", &today_q), ("the reduced route", &key_q)] {
+            match wide.query(&parse(query).expect("parse"), &params).await {
+                Ok((QueryResult::Matrix(series_list), _)) => {
+                    assert_eq!(series_list.len(), 1, "R4, {route}: one series");
+                    let got: Vec<f64> = series_list[0].points.iter().map(|(_, v)| *v).collect();
                     let want = [14_999_019.46, 14_998_940.27, 15_001_940.27];
                     assert_eq!(got.len(), 3, "R4, {route}: three points: {got:?}");
-                    for (g, w) in got.iter().zip(want) {
+                    for (got_line, want_line) in got.iter().zip(want) {
                         assert!(
-                            (g - w).abs() < 0.005,
+                            (got_line - want_line).abs() < 0.005,
                             "R4, {route}: {got:?} against the plan's {want:?}"
                         );
                     }
@@ -7097,15 +7190,15 @@ fn selection_routes() -> Vec<(&'static str, String, QueryParams, Vec<String>)> {
         ]
     };
     let first = |sel: &str, second: &str| {
-        let mut v = outer(sel, second);
-        v.push(middle(sel));
-        v
+        let mut statements = outer(sel, second);
+        statements.push(middle(sel));
+        statements
     };
     let seven = |sel: &str, second: &str| {
-        let mut v = outer(sel, second);
-        v.extend(innermost(sel));
-        v.push(middle(sel));
-        v
+        let mut statements = outer(sel, second);
+        statements.extend(innermost(sel));
+        statements.push(middle(sel));
+        statements
     };
     vec![
         (
@@ -7226,8 +7319,8 @@ fn sort_fingerprint_lists(sql: &str) -> String {
         // sub-query form.
         let mut depth = 1usize;
         let mut close = None;
-        for (i, c) in tail.char_indices() {
-            match c {
+        for (i, character) in tail.char_indices() {
+            match character {
                 '(' => depth += 1,
                 ')' => {
                     depth -= 1;
@@ -7247,14 +7340,14 @@ fn sort_fingerprint_lists(sql: &str) -> String {
             Some(close) => {
                 let mut ids: Vec<u128> = tail[..close]
                     .split(',')
-                    .filter_map(|t| {
-                        let t = t.trim();
+                    .filter_map(|item| {
+                        let item = item.trim();
                         // `'123'` or, on a sub-query form, text that is
                         // not an element at all.
-                        let inner = t
+                        let inner = item
                             .strip_prefix('\'')
                             .and_then(|r| r.strip_suffix('\''))
-                            .unwrap_or(t);
+                            .unwrap_or(item);
                         inner.parse().ok()
                     })
                     .collect();
@@ -7321,11 +7414,11 @@ fn selection_clause(sql: &str) -> Option<String> {
 fn render_selection_golden(blocks: &[SelectionBlock]) -> String {
     let mut out = String::new();
     out.push_str(SELECTION_GOLDEN_HEADER);
-    for b in blocks {
-        out.push_str(&format!("\n=== route: {}\n", b.route));
-        out.push_str(&format!("--- query\n{}\n", b.query));
-        out.push_str(&format!("--- request\n{}\n", b.request));
-        for (i, (name, sql)) in b.statements.iter().enumerate() {
+    for block in blocks {
+        out.push_str(&format!("\n=== route: {}\n", block.route));
+        out.push_str(&format!("--- query\n{}\n", block.query));
+        out.push_str(&format!("--- request\n{}\n", block.request));
+        for (i, (name, sql)) in block.statements.iter().enumerate() {
             out.push_str(&format!("--- statement {} {name}\n{sql}\n", i + 1));
         }
     }
@@ -7364,11 +7457,11 @@ fn parse_selection_golden(text: &str) -> Vec<SelectionBlock> {
         let text = body.join("\n");
         body.clear();
         let Some((kind, arg)) = section else { return };
-        let b = blocks.last_mut().expect("a section before any route");
+        let block = blocks.last_mut().expect("a section before any route");
         match kind.as_str() {
-            "query" => b.query = text,
-            "request" => b.request = text,
-            "statement" => b.statements.push((arg.clone(), text)),
+            "query" => block.query = text,
+            "request" => block.request = text,
+            "statement" => block.statements.push((arg.clone(), text)),
             other => panic!("{SELECTION_GOLDEN}: unknown section {other:?}"),
         }
     };
@@ -7411,9 +7504,13 @@ fn parse_selection_golden(text: &str) -> Vec<SelectionBlock> {
 
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(bytes);
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn repo_file(rel: &str) -> String {
@@ -7428,16 +7525,16 @@ fn repo_file(rel: &str) -> String {
 fn table_cells(line: &str) -> Vec<String> {
     let mut cells = vec![String::new()];
     let mut escaped = false;
-    for c in line.chars() {
-        match c {
+    for character in line.chars() {
+        match character {
             '\\' if !escaped => {
                 escaped = true;
-                cells.last_mut().expect("a cell").push(c);
+                cells.last_mut().expect("a cell").push(character);
             }
             '|' if !escaped => cells.push(String::new()),
             _ => {
                 escaped = false;
-                cells.last_mut().expect("a cell").push(c);
+                cells.last_mut().expect("a cell").push(character);
             }
         }
     }
@@ -7623,7 +7720,7 @@ async fn observed_selection_blocks(db: &str) -> Vec<(SelectionBlock, Vec<Selecti
             request: selection_request_line(&params),
             statements: Vec::new(),
         };
-        for (n, query) in std::iter::once(base.clone())
+        for (query_index, query) in std::iter::once(base.clone())
             .chain(wrappings.iter().cloned())
             .enumerate()
         {
@@ -7637,7 +7734,7 @@ async fn observed_selection_blocks(db: &str) -> Vec<(SelectionBlock, Vec<Selecti
                 .iter()
                 .map(|s| (s.name.to_string(), sort_fingerprint_lists(&s.sql)))
                 .collect();
-            if n == 0 {
+            if query_index == 0 {
                 block.statements = statements.clone();
                 block.request = format!(
                     "{} routing={}",
@@ -7698,9 +7795,9 @@ fn answer_values(result: &QueryResult) -> Vec<f64> {
     }
 }
 
-fn sorted(mut v: Vec<String>) -> Vec<String> {
-    v.sort();
-    v
+fn sorted(mut values: Vec<String>) -> Vec<String> {
+    values.sort();
+    values
 }
 
 /// **`docs/query-to-sql.md` §1.3's selection row, checked against the
@@ -8007,9 +8104,9 @@ async fn land_seeded_streams(client: &ChClient, db: &str) {
         client
             .execute(&sql, &QuerySettings::new(), Idempotency::Idempotent)
             .await
-            .unwrap_or_else(|e| {
+            .unwrap_or_else(|error| {
                 panic!(
-                    "land seeded streams failed: {e}
+                    "land seeded streams failed: {error}
 SQL:
 {sql}"
                 )
@@ -8047,9 +8144,9 @@ async fn land_seeded_lines(client: &ChClient, db: &str) {
         client
             .execute(&sql, &QuerySettings::new(), Idempotency::Idempotent)
             .await
-            .unwrap_or_else(|e| {
+            .unwrap_or_else(|error| {
                 panic!(
-                    "land seeded lines failed: {e}
+                    "land seeded lines failed: {error}
 SQL:
 {sql}"
                 )
@@ -8111,11 +8208,11 @@ fn eq_matcher(key: &str, value: &str) -> pulsus_read::metrics::LabelMatcher {
     }
 }
 
-/// The series ID of series `s` of `name`, through the writers' own
+/// The series ID of series `series_index` of `name`, through the writers' own
 /// function.
-fn series_id_623(name: &str, s: u32) -> Fingerprint {
+fn series_id_623(name: &str, series_index: u32) -> Fingerprint {
     let (labels, _) = pulsus_model::LabelSet::from_normalized([
-        ("instance".to_string(), format!("i-{s}")),
+        ("instance".to_string(), format!("i-{series_index}")),
         ("job".to_string(), "api".to_string()),
     ]);
     pulsus_model::series_fingerprint(name, &labels)
@@ -8259,7 +8356,8 @@ async fn a_named_read_reads_its_metric() {
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct CountRow623 {
-    n: u64,
+    #[serde(rename = "n")]
+    count: u64,
 }
 
 async fn count_623(client: &ChClient, sql: &str) -> u64 {
@@ -8272,7 +8370,7 @@ async fn count_623(client: &ChClient, sql: &str) -> u64 {
         .await
         .expect("one row")
         .unwrap_or_else(|e| panic!("{e}\n{sql}"))
-        .n
+        .count
 }
 
 /// **F6 (issue #623): a metric's samples are one key range.** 200,000
@@ -8348,14 +8446,14 @@ async fn a_metrics_samples_are_one_key_range() {
 async fn the_cpu_query_sends_groups_not_samples() {
     skip_unless_live!();
     use pushed_rate_corpus::{ISSUE_QUERY, anchor, cpu_corpus, harness, statements_since};
-    let t = anchor();
+    let base_ns = anchor();
     let db = pulsus_testkit::test_db("pulsus_read_it_qlog_cpu_query");
-    let h = harness(&db, t, &cpu_corpus(t)).await;
-    let p = h.day(60_000);
-    let marker = pushed_rate_corpus::server_marker(&h.admin).await;
-    let r = pushed_rate_corpus::Harness::run(&h.pushed, ISSUE_QUERY, &p).await;
-    assert!(!r.answer.is_empty());
-    let sent = statements_since(&h.admin, &h.db, &marker).await;
+    let harness = harness(&db, base_ns, &cpu_corpus(base_ns)).await;
+    let params = harness.day(60_000);
+    let marker = pushed_rate_corpus::server_marker(&harness.admin).await;
+    let result = pushed_rate_corpus::Harness::run(&harness.pushed, ISSUE_QUERY, &params).await;
+    assert!(!result.answer.is_empty());
+    let sent = statements_since(&harness.admin, &harness.db, &marker).await;
     let summary: Vec<(u64, String)> = sent
         .iter()
         .map(|s| (s.result_rows, s.query.chars().take(160).collect()))
@@ -8385,7 +8483,7 @@ async fn the_cpu_query_sends_groups_not_samples() {
             .all(|s| !s.query.contains("SELECT fingerprint, unix_milli, value")),
         "a statement selects the raw samples: {summary:?}"
     );
-    h.finish().await;
+    harness.finish().await;
 }
 
 /// Issue #579 part 2, T2: the Series panel over the last 6 h at 15 s sends
@@ -8395,19 +8493,21 @@ async fn the_cpu_query_sends_groups_not_samples() {
 async fn the_series_panel_sends_runs_not_samples() {
     skip_unless_live!();
     use pushed_rate_corpus::{anchor, harness, statements_since};
-    let t = anchor();
+    let base_ns = anchor();
     let db = pulsus_testkit::test_db("pulsus_read_it_qlog_series_panel");
-    let h = harness(&db, t, &multi_name_corpus::multi_name_corpus(t)).await;
-    let p = pulsus_read::MetricQueryParams {
-        start_ms: t - 6 * multi_name_corpus::HOUR_MS,
-        end_ms: t,
+    let harness = harness(&db, base_ns, &multi_name_corpus::multi_name_corpus(base_ns)).await;
+    let params = pulsus_read::MetricQueryParams {
+        start_ms: base_ns - 6 * multi_name_corpus::HOUR_MS,
+        end_ms: base_ns,
         step_ms: 15_000,
         peer_view: None,
     };
-    let marker = pushed_rate_corpus::server_marker(&h.admin).await;
-    let r = pushed_rate_corpus::Harness::run(&h.pushed, multi_name_corpus::SERIES_PANEL, &p).await;
-    assert!(!r.answer.is_empty());
-    let sent = statements_since(&h.admin, &h.db, &marker).await;
+    let marker = pushed_rate_corpus::server_marker(&harness.admin).await;
+    let result =
+        pushed_rate_corpus::Harness::run(&harness.pushed, multi_name_corpus::SERIES_PANEL, &params)
+            .await;
+    assert!(!result.answer.is_empty());
+    let sent = statements_since(&harness.admin, &harness.db, &marker).await;
     let summary: Vec<(u64, String)> = sent
         .iter()
         .map(|s| (s.result_rows, s.query.chars().take(160).collect()))
@@ -8425,7 +8525,7 @@ async fn the_series_panel_sends_runs_not_samples() {
     );
     let rows: u64 = sent.iter().map(|s| s.result_rows).sum();
     assert!(rows < 1_000, "{rows} rows sent: {summary:?}");
-    h.finish().await;
+    harness.finish().await;
 }
 
 /// Issue #579 part 2, T3: `sum(rate({__name__=~"node_.+"}[5m]))` sends one
@@ -8436,21 +8536,21 @@ async fn the_series_panel_sends_runs_not_samples() {
 async fn multi_name_rate_is_one_statement() {
     skip_unless_live!();
     use pushed_rate_corpus::{anchor, harness, statements_since};
-    let t = anchor();
+    let base_ns = anchor();
     let db = pulsus_testkit::test_db("pulsus_read_it_qlog_multi_rate");
-    let fx = multi_name_corpus::multi_name_corpus(t);
-    let h = harness(&db, t, &fx).await;
-    let p = pulsus_read::MetricQueryParams {
-        start_ms: t - 6 * multi_name_corpus::HOUR_MS,
-        end_ms: t,
+    let fx = multi_name_corpus::multi_name_corpus(base_ns);
+    let harness = harness(&db, base_ns, &fx).await;
+    let params = pulsus_read::MetricQueryParams {
+        start_ms: base_ns - 6 * multi_name_corpus::HOUR_MS,
+        end_ms: base_ns,
         step_ms: 15_000,
         peer_view: None,
     };
-    let marker = pushed_rate_corpus::server_marker(&h.admin).await;
-    let q = "sum(rate({__name__=~\"node_.+\"}[5m]))";
-    let r = pushed_rate_corpus::Harness::run(&h.pushed, q, &p).await;
-    assert!(!r.answer.is_empty());
-    let sent = statements_since(&h.admin, &h.db, &marker).await;
+    let marker = pushed_rate_corpus::server_marker(&harness.admin).await;
+    let query = "sum(rate({__name__=~\"node_.+\"}[5m]))";
+    let result = pushed_rate_corpus::Harness::run(&harness.pushed, query, &params).await;
+    assert!(!result.answer.is_empty());
+    let sent = statements_since(&harness.admin, &harness.db, &marker).await;
     let summary: Vec<(u64, String)> = sent
         .iter()
         .map(|s| (s.result_rows, s.query.chars().take(160).collect()))
@@ -8460,7 +8560,7 @@ async fn multi_name_rate_is_one_statement() {
         sent.iter().all(|s| s.query.contains("AS range_ms")),
         "the statement is shape A: {summary:?}"
     );
-    h.finish().await;
+    harness.finish().await;
 }
 
 /// Issue #579 part 3, T2: at 100,000 series, above the label cache's cap,
@@ -8471,52 +8571,52 @@ async fn multi_name_rate_is_one_statement() {
 async fn shape_a_sends_no_id_list() {
     skip_unless_live!();
     use pushed_rate_corpus::{anchor, harness_sql, scale_corpus_sql, statements_since};
-    let t = anchor();
+    let base_ns = anchor();
     let db = pulsus_testkit::test_db("pulsus_read_it_qlog_p3_no_id_list");
-    let h = harness_sql(&db, t, &scale_corpus_sql(t, 100_000, false)).await;
-    let p = h.ten_minutes(60_000);
-    for q in [
+    let harness = harness_sql(&db, base_ns, &scale_corpus_sql(base_ns, 100_000, false)).await;
+    let params = harness.ten_minutes(60_000);
+    for query in [
         "sum(rate(cpu_seconds[5m]))",
         "sum by (mode) (rate(cpu_seconds[5m]))",
     ] {
-        let marker = pushed_rate_corpus::server_marker(&h.admin).await;
-        let r = pushed_rate_corpus::Harness::run(&h.pushed, q, &p).await;
-        assert!(!r.answer.is_empty(), "{q}");
-        let sent = statements_since(&h.admin, &h.db, &marker).await;
+        let marker = pushed_rate_corpus::server_marker(&harness.admin).await;
+        let result = pushed_rate_corpus::Harness::run(&harness.pushed, query, &params).await;
+        assert!(!result.answer.is_empty(), "{query}");
+        let sent = statements_since(&harness.admin, &harness.db, &marker).await;
         let summary: Vec<(u64, usize, String)> = sent
             .iter()
-            .map(|s| {
+            .map(|statement| {
                 (
-                    s.result_rows,
-                    s.query.len(),
-                    s.query.chars().take(120).collect(),
+                    statement.result_rows,
+                    statement.query.len(),
+                    statement.query.chars().take(120).collect(),
                 )
             })
             .collect();
         assert_eq!(
             sent.len(),
             1,
-            "{q}: 100,000 series x 11 steps is one statement: {summary:?}"
+            "{query}: 100,000 series x 11 steps is one statement: {summary:?}"
         );
         assert!(
             sent[0].query.contains("AS range_ms"),
-            "{q}: the statement is shape A: {summary:?}"
+            "{query}: the statement is shape A: {summary:?}"
         );
-        for s in &sent {
+        for statement in &sent {
             assert!(
-                !s.query.contains("toUInt128(")
-                    && !s.query.contains("fingerprint IN ('")
-                    && !s.query.contains("'Array(UInt128)')"),
-                "{q}: an ID literal in a shape-A statement: {summary:?}"
+                !statement.query.contains("toUInt128(")
+                    && !statement.query.contains("fingerprint IN ('")
+                    && !statement.query.contains("'Array(UInt128)')"),
+                "{query}: an ID literal in a shape-A statement: {summary:?}"
             );
             assert!(
-                s.query.len() < 64 * 1024,
-                "{q}: a shape-A statement of {} bytes",
-                s.query.len()
+                statement.query.len() < 64 * 1024,
+                "{query}: a shape-A statement of {} bytes",
+                statement.query.len()
             );
         }
     }
-    h.finish().await;
+    harness.finish().await;
 }
 
 /// Issue #904 part 3, T2: a listed node of 40,000 series x 31 steps
@@ -8526,24 +8626,24 @@ async fn shape_a_sends_no_id_list() {
 async fn a_listed_rate_node_is_one_statement_at_any_size() {
     skip_unless_live!();
     use pushed_rate_corpus::{anchor, harness_sql, scale_corpus_sql, statements_since};
-    let t = anchor();
+    let base_ns = anchor();
     let db = pulsus_testkit::test_db("pulsus_read_it_qlog_p3_listed_one");
-    let h = harness_sql(&db, t, &scale_corpus_sql(t, 40_000, false)).await;
-    let p = pulsus_read::MetricQueryParams {
-        start_ms: t - 1_800_000,
-        end_ms: t,
+    let harness = harness_sql(&db, base_ns, &scale_corpus_sql(base_ns, 40_000, false)).await;
+    let params = pulsus_read::MetricQueryParams {
+        start_ms: base_ns - 1_800_000,
+        end_ms: base_ns,
         step_ms: 60_000,
         peer_view: None,
     };
-    for q in [
+    for query in [
         "sum(rate(cpu_seconds[5m]))",
         "count by (mode) (rate(cpu_seconds[5m]))",
     ] {
         // The pushed engine alone between the marker and the read of the
         // log, so every statement counted is the pushed node's.
-        let marker = pushed_rate_corpus::server_marker(&h.admin).await;
-        let pushed = pushed_rate_corpus::Harness::run(&h.pushed, q, &p).await;
-        let sent = statements_since(&h.admin, &h.db, &marker).await;
+        let marker = pushed_rate_corpus::server_marker(&harness.admin).await;
+        let pushed = pushed_rate_corpus::Harness::run(&harness.pushed, query, &params).await;
+        let sent = statements_since(&harness.admin, &harness.db, &marker).await;
         let summary: Vec<(u64, String)> = sent
             .iter()
             .map(|s| (s.result_rows, s.query.chars().take(120).collect()))
@@ -8551,35 +8651,35 @@ async fn a_listed_rate_node_is_one_statement_at_any_size() {
         assert_eq!(
             sent.len(),
             1,
-            "{q}: 40,000 series x 31 steps is one statement: {summary:?}"
+            "{query}: 40,000 series x 31 steps is one statement: {summary:?}"
         );
         assert!(
             sent[0].query.contains("AS range_ms"),
-            "{q}: the statement is shape A: {summary:?}"
+            "{query}: the statement is shape A: {summary:?}"
         );
-        let unpushed = pushed_rate_corpus::Harness::run(&h.unpushed, q, &p).await;
-        assert!(!pushed.answer.is_empty(), "{q}");
+        let unpushed = pushed_rate_corpus::Harness::run(&harness.unpushed, query, &params).await;
+        assert!(!pushed.answer.is_empty(), "{query}");
         assert_eq!(
             pushed.answer, unpushed.answer,
-            "{q}: the pushed answer differs from the in-process one"
+            "{query}: the pushed answer differs from the in-process one"
         );
-        if q.starts_with("count by (mode)") {
+        if query.starts_with("count by (mode)") {
             // 40,000 series over 8 modes, 5,000 each, every one with two
             // samples or more in each 5 m window from t - 15 m to t - 2 m.
-            assert_eq!(pushed.answer.len(), 8, "{q}: {:?}", pushed.answer);
+            assert_eq!(pushed.answer.len(), 8, "{query}: {:?}", pushed.answer);
             let five_thousand = format!("{:016x}", 5000f64.to_bits());
             for line in &pushed.answer {
-                for ts in (t - 900_000..=t - 120_000).step_by(60_000) {
+                for ts in (base_ns - 900_000..=base_ns - 120_000).step_by(60_000) {
                     let cell = format!("{ts}:{five_thousand}");
                     assert!(
                         line.split(' ').any(|w| w.split(',').any(|c| c == cell)),
-                        "{q}: no {cell} in {line}"
+                        "{query}: no {cell} in {line}"
                     );
                 }
             }
         }
     }
-    h.finish().await;
+    harness.finish().await;
 }
 
 /// The single-tenant deployment's tenant: no `X-Scope-OrgID`.
@@ -8610,9 +8710,12 @@ fn rendered_pattern_624p3(pattern: &str) -> String {
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct RegexProbeRow624p3 {
-    i: u64,
-    m: u8,
-    g: Vec<String>,
+    #[serde(rename = "i")]
+    id: u64,
+    #[serde(rename = "m")]
+    matched: u8,
+    #[serde(rename = "g")]
+    groups: Vec<String>,
 }
 
 /// **T4 (issue #624, part 3a, D7): a regex that runs in PulsusDB reads as
@@ -8719,13 +8822,13 @@ async fn in_process_regexes_read_as_the_database() {
             .unwrap_or_else(|e| panic!("{pattern}: {e}"));
         let groups = re.captures_len() > 1;
         let lit = rendered_pattern_624p3(pattern);
-        let g = if groups {
+        let groups_sql = if groups {
             format!("extractGroups(bs[i], {lit})")
         } else {
             "CAST([], 'Array(String)')".to_string()
         };
         let sql = format!(
-            "SELECT toUInt64(i) AS i, toUInt8(match(bs[i], {lit})) AS m, {g} AS g \
+            "SELECT toUInt64(i) AS i, toUInt8(match(bs[i], {lit})) AS m, {groups_sql} AS g \
              FROM (SELECT [{list}] AS bs) ARRAY JOIN arrayEnumerate(bs) AS i ORDER BY i"
         );
         let mut stream = admin
@@ -8743,12 +8846,12 @@ async fn in_process_regexes_read_as_the_database() {
                 continue;
             }
             let ours = re.is_match(body);
-            if ours != (row.m == 1) {
+            if ours != (row.matched == 1) {
                 match_diffs += 1;
                 if shown.len() < 40 {
                     shown.push(format!(
                         "match {pattern:?} {body:?}: ours {ours}, database {}",
-                        row.m
+                        row.matched
                     ));
                 }
             }
@@ -8760,12 +8863,12 @@ async fn in_process_regexes_read_as_the_database() {
                         .collect(),
                     None => Vec::new(),
                 };
-                if caps != row.g {
+                if caps != row.groups {
                     capture_diffs += 1;
                     if shown.len() < 40 {
                         shown.push(format!(
                             "captures {pattern:?} {body:?}: ours {caps:?}, database {:?}",
-                            row.g
+                            row.groups
                         ));
                     }
                 }
@@ -8790,12 +8893,12 @@ async fn in_process_regexes_read_as_the_database() {
 /// captures on each stream. Every line sits inside a window at `[30s]`,
 /// `[60s]` and `[150s]` on the 60 s grid from `T`.
 async fn seed_regexp_corpus_624p3() -> (ChClient, String, i64) {
-    let (admin, db, t) = seed_bucketed_corpus().await;
+    let (admin, db, base_ns) = seed_bucketed_corpus().await;
     let svc = "c507bucket";
     land_stream_624(
         &admin,
         &db,
-        t,
+        base_ns,
         444,
         svc,
         r#"{"app":"d","proc":"p0","service_name":"c507bucket"}"#,
@@ -8814,9 +8917,9 @@ async fn seed_regexp_corpus_624p3() -> (ChClient, String, i64) {
         (444, 175, "plain é line"),
         (444, 235, "polkitd[3]: auth"),
     ] {
-        land_line_624(&admin, &db, fp, svc, t + at * sec, body, "").await;
+        land_line_624(&admin, &db, fp, svc, base_ns + at * sec, body, "").await;
     }
-    (admin, db, t)
+    (admin, db, base_ns)
 }
 
 /// T1's lowered queries over `sel` at `range`.
@@ -8843,10 +8946,10 @@ fn regexp_lowered_queries_624p3(sel: &str, range: &str) -> Vec<String> {
         ));
     }
     let mut out: Vec<String> = Vec::new();
-    for q in &inner {
-        out.push(format!("sum by (proc) ({q})"));
-        out.push(format!("topk(10, sum by (proc) ({q}))"));
-        out.push(format!("count by (proc) ({q})"));
+    for query in &inner {
+        out.push(format!("sum by (proc) ({query})"));
+        out.push(format!("topk(10, sum by (proc) ({query}))"));
+        out.push(format!("count by (proc) ({query})"));
     }
     out.push(format!(
         r#"topk(10, sum by (proc) (count_over_time({sel} | regexp `(?P<proc>[a-zA-Z0-9_.-]+)\[[0-9]+\]` | proc != "" [{range}])))"#
@@ -8862,12 +8965,12 @@ fn regexp_lowered_queries_624p3(sel: &str, range: &str) -> Vec<String> {
 #[tokio::test]
 async fn a_regexp_count_answers_as_todays_route() {
     skip_unless_live!();
-    let (admin, db, t) = seed_regexp_corpus_624p3().await;
+    let (admin, db, base_ns) = seed_regexp_corpus_624p3().await;
     let sel = r#"{service_name="c507bucket"}"#;
     let params = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t,
-            end_ns: t + 240_000_000_000,
+            start_ns: base_ns,
+            end_ns: base_ns + 240_000_000_000,
             step_ns: 60_000_000_000,
         },
         limit: 100,
@@ -8931,23 +9034,41 @@ async fn a_parent_count_keeps_every_capture() {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 4 * 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let base_ns = ((now_ns() - 4 * 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
     let sec = 1_000_000_000i64;
     land_stream_624(
         &admin,
         &db,
-        t,
+        base_ns,
         7_600_000,
         "c624t6",
         r#"{"service_name":"c624t6"}"#,
     )
     .await;
-    land_line_624(&admin, &db, 7_600_000, "c624t6", t + 10 * sec, "x1", "").await;
-    land_line_624(&admin, &db, 7_600_000, "c624t6", t + 20 * sec, "x2", "").await;
+    land_line_624(
+        &admin,
+        &db,
+        7_600_000,
+        "c624t6",
+        base_ns + 10 * sec,
+        "x1",
+        "",
+    )
+    .await;
+    land_line_624(
+        &admin,
+        &db,
+        7_600_000,
+        "c624t6",
+        base_ns + 20 * sec,
+        "x2",
+        "",
+    )
+    .await;
     let params = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t + 60 * sec,
-            end_ns: t + 60 * sec,
+            start_ns: base_ns + 60 * sec,
+            end_ns: base_ns + 60 * sec,
             step_ns: 60_000_000_000,
         },
         limit: 100,
@@ -8967,7 +9088,7 @@ async fn a_parent_count_keeps_every_capture() {
     same_outcome_624(query, &lowered, &todays);
     let want: Vec<AnswerSeries> = vec![(
         vec![("a".to_string(), "x".to_string())],
-        vec![(t + 60 * sec, 2.0f64.to_bits())],
+        vec![(base_ns + 60 * sec, 2.0f64.to_bits())],
     )];
     assert_eq!(lowered.as_ref().ok(), Some(&want), "{lowered:?}");
     let logged = logged_624(&admin, std::slice::from_ref(&comment)).await;
@@ -8995,25 +9116,34 @@ async fn a_regexp_count_answers_wherever_todays_route_answers() {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 4 * 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let base_ns = ((now_ns() - 4 * 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
     let sec = 1_000_000_000i64;
-    seed_cap_streams_624(&admin, &db, t, 200).await;
+    seed_cap_streams_624(&admin, &db, base_ns, 200).await;
     land_stream_624(
         &admin,
         &db,
-        t,
+        base_ns,
         7_200_000,
         "c624cap",
         r#"{"app":"solo","extra":"1","pod":"px","service_name":"c624cap"}"#,
     )
     .await;
     for at in [610i64, 620, 630] {
-        land_line_624(&admin, &db, 7_200_000, "c624cap", t + at * sec, "x", "").await;
+        land_line_624(
+            &admin,
+            &db,
+            7_200_000,
+            "c624cap",
+            base_ns + at * sec,
+            "x",
+            "",
+        )
+        .await;
     }
     let params = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t,
-            end_ns: t + 630 * sec,
+            start_ns: base_ns,
+            end_ns: base_ns + 630 * sec,
             step_ns: 60_000_000_000,
         },
         limit: 100,
@@ -9076,11 +9206,11 @@ async fn a_regexp_count_answers_wherever_todays_route_answers() {
 #[tokio::test]
 async fn a_regexp_count_out_of_memory_answers_on_todays_route() {
     skip_unless_live!();
-    let (admin, db, t) = seed_regexp_corpus_624p3().await;
+    let (admin, db, base_ns) = seed_regexp_corpus_624p3().await;
     let params = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t,
-            end_ns: t + 240_000_000_000,
+            start_ns: base_ns,
+            end_ns: base_ns + 240_000_000_000,
             step_ns: 60_000_000_000,
         },
         limit: 100,
@@ -9126,20 +9256,38 @@ async fn seed_u_624p3() -> (ChClient, String, i64) {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 4 * 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let base_ns = ((now_ns() - 4 * 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
     let sec = 1_000_000_000i64;
     land_stream_624(
         &admin,
         &db,
-        t,
+        base_ns,
         7_700_000,
         "c624u",
         r#"{"s":"u","service_name":"c624u"}"#,
     )
     .await;
-    land_line_624(&admin, &db, 7_700_000, "c624u", t + 10 * sec, "café 12", "").await;
-    land_line_624(&admin, &db, 7_700_000, "c624u", t + 20 * sec, "x 1", "").await;
-    (admin, db, t)
+    land_line_624(
+        &admin,
+        &db,
+        7_700_000,
+        "c624u",
+        base_ns + 10 * sec,
+        "café 12",
+        "",
+    )
+    .await;
+    land_line_624(
+        &admin,
+        &db,
+        7_700_000,
+        "c624u",
+        base_ns + 20 * sec,
+        "x 1",
+        "",
+    )
+    .await;
+    (admin, db, base_ns)
 }
 
 /// The values of label `name` across a log query's streams, sorted.
@@ -9165,12 +9313,12 @@ fn label_values_624p3(streams: &[pulsus_read::logql::StreamResult], name: &str) 
 #[tokio::test]
 async fn a_logql_regex_answers_the_same_on_every_route() {
     skip_unless_live!();
-    let (admin, db, t) = seed_u_624p3().await;
+    let (admin, db, base_ns) = seed_u_624p3().await;
     let sec = 1_000_000_000i64;
     let range = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t + 60 * sec,
-            end_ns: t + 60 * sec,
+            start_ns: base_ns + 60 * sec,
+            end_ns: base_ns + 60 * sec,
             step_ns: 60_000_000_000,
         },
         limit: 100,
@@ -9192,8 +9340,8 @@ async fn a_logql_regex_answers_the_same_on_every_route() {
 
     let logs = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t,
-            end_ns: t + 60 * sec,
+            start_ns: base_ns,
+            end_ns: base_ns + 60 * sec,
             step_ns: 60_000_000_000,
         },
         limit: 100,
@@ -9246,8 +9394,8 @@ async fn a_logql_regex_answers_the_same_on_every_route() {
         let page = engine
             .tail_poll(
                 &mut setup,
-                pulsus_read::logql::exec::TailLower::Start { start_ns: t },
-                t + 60 * sec,
+                pulsus_read::logql::exec::TailLower::Start { start_ns: base_ns },
+                base_ns + 60 * sec,
                 100,
             )
             .await
@@ -9347,25 +9495,34 @@ async fn a_word_filter_answers_on_every_route() {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 4 * 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let base_ns = ((now_ns() - 4 * 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
     let sec = 1_000_000_000i64;
     land_stream_624(
         &admin,
         &db,
-        t,
+        base_ns,
         7_570_000,
         "w757",
         r#"{"service_name":"w757","s":"w"}"#,
     )
     .await;
     for (i, line) in WORD_LINES_757.iter().enumerate() {
-        let i = i64::try_from(i).expect("fits");
-        land_line_624(&admin, &db, 7_570_000, "w757", t + (i + 1) * sec, line, "").await;
+        let row_id = i64::try_from(i).expect("fits");
+        land_line_624(
+            &admin,
+            &db,
+            7_570_000,
+            "w757",
+            base_ns + (row_id + 1) * sec,
+            line,
+            "",
+        )
+        .await;
     }
     let logs = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t,
-            end_ns: t + 60 * sec,
+            start_ns: base_ns,
+            end_ns: base_ns + 60 * sec,
             step_ns: 60_000_000_000,
         },
         limit: 100,
@@ -9373,8 +9530,8 @@ async fn a_word_filter_answers_on_every_route() {
     };
     let range = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t + 60 * sec,
-            end_ns: t + 60 * sec,
+            start_ns: base_ns + 60 * sec,
+            end_ns: base_ns + 60 * sec,
             step_ns: 60_000_000_000,
         },
         limit: 100,
@@ -9416,8 +9573,8 @@ async fn a_word_filter_answers_on_every_route() {
         let page = engine
             .tail_poll(
                 &mut setup,
-                pulsus_read::logql::exec::TailLower::Start { start_ns: t },
-                t + 60 * sec,
+                pulsus_read::logql::exec::TailLower::Start { start_ns: base_ns },
+                base_ns + 60 * sec,
                 100,
             )
             .await
@@ -9435,8 +9592,8 @@ async fn a_word_filter_answers_on_every_route() {
             .stats(
                 &parse(query).expect("parse"),
                 pulsus_read::logql::TimeBounds {
-                    start_ns: t,
-                    end_ns: t + 60 * sec,
+                    start_ns: base_ns,
+                    end_ns: base_ns + 60 * sec,
                 },
             )
             .await
@@ -9515,7 +9672,8 @@ async fn a_word_filter_answers_on_every_route() {
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct CountRow624p3 {
-    n: u64,
+    #[serde(rename = "n")]
+    count: u64,
 }
 
 /// One `count()` over `db.table` under `predicate`, with the skip indexes on
@@ -9536,7 +9694,7 @@ async fn count_where_624p3(admin: &ChClient, table: &str, predicate: &str, index
         .await
         .expect("one row")
         .unwrap_or_else(|e| panic!("{e}\n{sql}"));
-    row.n
+    row.count
 }
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
@@ -9563,12 +9721,12 @@ async fn pushed_line_filters_equal_the_unindexed_answer() {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 4 * 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let base_ns = ((now_ns() - 4 * 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
     let sec = 1_000_000_000i64;
     land_stream_624(
         &admin,
         &db,
-        t,
+        base_ns,
         7_800_000,
         "c624f2",
         r#"{"service_name":"c624f2"}"#,
@@ -9579,15 +9737,15 @@ async fn pushed_line_filters_equal_the_unindexed_answer() {
         &db,
         7_800_000,
         "c624f2",
-        t + 10 * sec,
+        base_ns + 10 * sec,
         "audit DENIED open",
         "",
     )
     .await;
     let range = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t + 60 * sec,
-            end_ns: t + 60 * sec,
+            start_ns: base_ns + 60 * sec,
+            end_ns: base_ns + 60 * sec,
             step_ns: 60_000_000_000,
         },
         limit: 100,
@@ -9928,19 +10086,37 @@ async fn two_regexp_stages_read_two_columns() {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 4 * 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let base_ns = ((now_ns() - 4 * 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
     let sec = 1_000_000_000i64;
     land_stream_624(
         &admin,
         &db,
-        t,
+        base_ns,
         7_900_000,
         "c624v",
         r#"{"s":"v","service_name":"c624v"}"#,
     )
     .await;
-    land_line_624(&admin, &db, 7_900_000, "c624v", t + 10 * sec, "ab 12", "").await;
-    land_line_624(&admin, &db, 7_900_000, "c624v", t + 20 * sec, "cd 34", "").await;
+    land_line_624(
+        &admin,
+        &db,
+        7_900_000,
+        "c624v",
+        base_ns + 10 * sec,
+        "ab 12",
+        "",
+    )
+    .await;
+    land_line_624(
+        &admin,
+        &db,
+        7_900_000,
+        "c624v",
+        base_ns + 20 * sec,
+        "cd 34",
+        "",
+    )
+    .await;
     let column =
         r"[extractGroups(body, '(?P<a>[a-z]+)'), extractGroups(body, '(?P<b>[0-9]+)')] AS rx";
     let stages = r#"| regexp "(?P<a>[a-z]+)" | regexp "(?P<b>[0-9]+)""#;
@@ -9954,8 +10130,8 @@ async fn two_regexp_stages_read_two_columns() {
     .with_query_log_comment(log_comment.clone());
     let logs = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t,
-            end_ns: t + 60 * sec,
+            start_ns: base_ns,
+            end_ns: base_ns + 60 * sec,
             step_ns: 60_000_000_000,
         },
         limit: 100,
@@ -9989,8 +10165,8 @@ async fn two_regexp_stages_read_two_columns() {
     let count_comment = format!("c624p3t14-{}", uuid::Uuid::new_v4().simple());
     let range = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t + 60 * sec,
-            end_ns: t + 60 * sec,
+            start_ns: base_ns + 60 * sec,
+            end_ns: base_ns + 60 * sec,
             step_ns: 60_000_000_000,
         },
         limit: 100,
@@ -10013,11 +10189,11 @@ async fn two_regexp_stages_read_two_columns() {
         vec![
             (
                 vec![pair("a", "ab"), pair("b", "12")],
-                vec![(t + 60 * sec, one)]
+                vec![(base_ns + 60 * sec, one)]
             ),
             (
                 vec![pair("a", "cd"), pair("b", "34")],
-                vec![(t + 60 * sec, one)]
+                vec![(base_ns + 60 * sec, one)]
             ),
         ]
     );
@@ -10039,7 +10215,7 @@ async fn two_regexp_stages_read_two_columns() {
 #[tokio::test]
 async fn an_instant_regexp_count_reads_captures_from_the_database() {
     skip_unless_live!();
-    let (admin, db, t) = seed_u_624p3().await;
+    let (admin, db, base_ns) = seed_u_624p3().await;
     let comment = format!("c624p3t15-{}", uuid::Uuid::new_v4().simple());
     let engine = LogQlEngine::new(
         data_client(&db).await,
@@ -10049,7 +10225,7 @@ async fn an_instant_regexp_count_reads_captures_from_the_database() {
     .with_query_log_comment(comment.clone());
     let params = QueryParams {
         spec: QuerySpec::Instant {
-            at_ns: t + 60_000_000_000,
+            at_ns: base_ns + 60_000_000_000,
         },
         limit: 100,
         direction: Direction::Backward,
@@ -10080,7 +10256,7 @@ async fn an_instant_regexp_count_reads_captures_from_the_database() {
         hooks_624(true, None, None),
         Some(&todays_comment),
         query,
-        t + 60_000_000_000,
+        base_ns + 60_000_000_000,
     )
     .await
     .expect("today's route answers");
@@ -10115,13 +10291,13 @@ async fn an_instant_regexp_count_reads_captures_from_the_database() {
 #[tokio::test]
 async fn a_variant_tail_regexp_reads_captures_from_the_database() {
     skip_unless_live!();
-    let (admin, db, t) = seed_u_624p3().await;
+    let (admin, db, base_ns) = seed_u_624p3().await;
     let sec = 1_000_000_000i64;
     let comment = format!("c624p3t16-{}", uuid::Uuid::new_v4().simple());
     let range = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t + 60 * sec,
-            end_ns: t + 60 * sec,
+            start_ns: base_ns + 60 * sec,
+            end_ns: base_ns + 60 * sec,
             step_ns: 60_000_000_000,
         },
         limit: 100,
@@ -10178,24 +10354,33 @@ async fn a_brace_pattern_answers_on_every_database_route() {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 4 * 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let base_ns = ((now_ns() - 4 * 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
     let sec = 1_000_000_000i64;
     land_stream_624(
         &admin,
         &db,
-        t,
+        base_ns,
         7_950_000,
         "c624br",
         r#"{"s":"br","service_name":"c624br"}"#,
     )
     .await;
     for (at, body) in [(10i64, "a{bbb}c"), (20, "a{,5}"), (30, "a{}"), (40, "abc")] {
-        land_line_624(&admin, &db, 7_950_000, "c624br", t + at * sec, body, "").await;
+        land_line_624(
+            &admin,
+            &db,
+            7_950_000,
+            "c624br",
+            base_ns + at * sec,
+            body,
+            "",
+        )
+        .await;
     }
     let logs = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t,
-            end_ns: t + 60 * sec,
+            start_ns: base_ns,
+            end_ns: base_ns + 60 * sec,
             step_ns: 60_000_000_000,
         },
         limit: 100,
@@ -10203,8 +10388,8 @@ async fn a_brace_pattern_answers_on_every_database_route() {
     };
     let range = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t + 60 * sec,
-            end_ns: t + 60 * sec,
+            start_ns: base_ns + 60 * sec,
+            end_ns: base_ns + 60 * sec,
             step_ns: 60_000_000_000,
         },
         limit: 100,
@@ -10250,7 +10435,7 @@ async fn a_brace_pattern_answers_on_every_database_route() {
             let pair = ("x".to_string(), literal_text.to_string());
             assert_eq!(
                 got,
-                vec![(vec![pair], vec![(t + 60 * sec, 1.0f64.to_bits())])],
+                vec![(vec![pair], vec![(base_ns + 60 * sec, 1.0f64.to_bits())])],
                 "{count}, today's route {todays}"
             );
             let lowered =
@@ -10296,8 +10481,8 @@ async fn seed_condition_cache_corpus_624p3b() -> (ChClient, String, i64) {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
-    let month = format!("toStartOfMonth(fromUnixTimestamp64Nano(toInt64({t})))");
+    let base_ns = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let month = format!("toStartOfMonth(fromUnixTimestamp64Nano(toInt64({base_ns})))");
     for sql in [
         format!(
             "INSERT INTO {db}.log_streams (month, fingerprint, service, labels, updated_ns) \
@@ -10309,14 +10494,14 @@ async fn seed_condition_cache_corpus_624p3b() -> (ChClient, String, i64) {
         ),
         format!(
             "INSERT INTO {db}.log_samples (service, fingerprint, timestamp_ns, severity, body, \
-             structured_metadata) SELECT 'c3s', 931, {t} + 1 + number * 1000000, 0, \
+             structured_metadata) SELECT 'c3s', 931, {base_ns} + 1 + number * 1000000, 0, \
              if(number BETWEEN 150000 AND 150099, 'x panic: rare y', 'hay'), '' \
              FROM numbers(300000)"
         ),
     ] {
         exec_624(&admin, &sql).await;
     }
-    (admin, db, t)
+    (admin, db, base_ns)
 }
 
 /// **S-T3 (issue #624, part 3b; issue #757): a line filter leaves the next
@@ -10332,7 +10517,7 @@ async fn seed_condition_cache_corpus_624p3b() -> (ChClient, String, i64) {
 #[tokio::test]
 async fn a_line_filter_leaves_the_next_count_intact() {
     skip_unless_live!();
-    let (admin, db, t) = seed_condition_cache_corpus_624p3b().await;
+    let (admin, db, base_ns) = seed_condition_cache_corpus_624p3b().await;
     exec_624(&admin, "SYSTEM DROP QUERY CONDITION CACHE").await;
     let engine = LogQlEngine::new(
         data_client(&db).await,
@@ -10341,8 +10526,8 @@ async fn a_line_filter_leaves_the_next_count_intact() {
     );
     let logs = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t,
-            end_ns: t + 600_000_000_000,
+            start_ns: base_ns,
+            end_ns: base_ns + 600_000_000_000,
             step_ns: 60_000_000_000,
         },
         limit: 1000,
@@ -10350,7 +10535,7 @@ async fn a_line_filter_leaves_the_next_count_intact() {
     };
     let at = QueryParams {
         spec: QuerySpec::Instant {
-            at_ns: t + 600_000_000_000,
+            at_ns: base_ns + 600_000_000_000,
         },
         limit: 100,
         direction: Direction::Backward,
@@ -10397,14 +10582,14 @@ async fn seed_json_corpus_624p3b() -> (ChClient, String, i64) {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let base_ns = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
     let svc = "p3bj";
     for (fp, labels) in [
         (601u64, r#"{"app":"j","service_name":"p3bj"}"#),
         (602, r#"{"app":"j","level":"stream","service_name":"p3bj"}"#),
         (603, r#"{"app":"k","service_name":"p3bj"}"#),
     ] {
-        land_stream_624(&admin, &db, t, fp, svc, labels).await;
+        land_stream_624(&admin, &db, base_ns, fp, svc, labels).await;
     }
     let sec = 1_000_000_000i64;
     for (fp, at, body, sm) in [
@@ -10486,9 +10671,9 @@ async fn seed_json_corpus_624p3b() -> (ChClient, String, i64) {
             "",
         ),
     ] {
-        land_line_624(&admin, &db, fp, svc, t + at * sec, body, sm).await;
+        land_line_624(&admin, &db, fp, svc, base_ns + at * sec, body, sm).await;
     }
-    (admin, db, t)
+    (admin, db, base_ns)
 }
 
 /// T3's lowered queries over `sel` at `range`.
@@ -10522,12 +10707,12 @@ fn json_lowered_queries_624p3b(sel: &str, range: &str) -> Vec<String> {
 #[tokio::test]
 async fn a_json_count_answers_as_todays_route() {
     skip_unless_live!();
-    let (admin, db, t) = seed_json_corpus_624p3b().await;
+    let (admin, db, base_ns) = seed_json_corpus_624p3b().await;
     let sel = r#"{service_name="p3bj"}"#;
     let params = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t,
-            end_ns: t + 240_000_000_000,
+            start_ns: base_ns,
+            end_ns: base_ns + 240_000_000_000,
             step_ns: 60_000_000_000,
         },
         limit: 100,
@@ -10540,12 +10725,12 @@ async fn a_json_count_answers_as_todays_route() {
             .into_iter()
             .map(|q| (q, true))
             .collect();
-        for q in [
+        for inner_query in [
             format!("count_over_time({sel} | json [{range}])"),
             format!("count by (level) (count_over_time({sel} | json [{range}]))"),
             format!(r#"count_over_time({sel} | json a="level.x" [{range}])"#),
         ] {
-            queries.push((q, false));
+            queries.push((inner_query, false));
         }
         for (query, lowers) in &queries {
             let comment = format!("c624p3bt3-{}", uuid::Uuid::new_v4().simple());
@@ -10601,7 +10786,7 @@ async fn an_undecided_json_row_answers_on_todays_route() {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let base_ns = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
     let sec = 1_000_000_000i64;
     let cases: [(&str, &str, &str); 11] = [
         ("u10", r#"{"level":18446744073709551616}"#, "bare"),
@@ -10622,7 +10807,7 @@ async fn an_undecided_json_row_answers_on_todays_route() {
         land_stream_624(
             &admin,
             &db,
-            t,
+            base_ns,
             fp,
             &svc,
             &format!(r#"{{"app":"u","service_name":"{svc}"}}"#),
@@ -10633,17 +10818,17 @@ async fn an_undecided_json_row_answers_on_todays_route() {
             &db,
             fp,
             &svc,
-            t + 10 * sec,
+            base_ns + 10 * sec,
             r#"{"level":"info"}"#,
             "",
         )
         .await;
-        land_line_624(&admin, &db, fp, &svc, t + 20 * sec, body, "").await;
+        land_line_624(&admin, &db, fp, &svc, base_ns + 20 * sec, body, "").await;
     }
     let params = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t + 60 * sec,
-            end_ns: t + 120 * sec,
+            start_ns: base_ns + 60 * sec,
+            end_ns: base_ns + 120 * sec,
             step_ns: 60_000_000_000,
         },
         limit: 100,
@@ -10695,12 +10880,12 @@ async fn an_undecided_json_row_answers_on_todays_route() {
 #[tokio::test]
 async fn a_json_count_out_of_memory_answers_on_todays_route() {
     skip_unless_live!();
-    let (admin, db, t) = seed_json_corpus_624p3b().await;
+    let (admin, db, base_ns) = seed_json_corpus_624p3b().await;
     let query = r#"sum by (level) (count_over_time({service_name="p3bj"} | json [150s]))"#;
     let params = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t,
-            end_ns: t + 240_000_000_000,
+            start_ns: base_ns,
+            end_ns: base_ns + 240_000_000_000,
             step_ns: 60_000_000_000,
         },
         limit: 100,
@@ -10774,28 +10959,28 @@ async fn a_rate_under_a_sum_divides_once_per_group() {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let base_ns = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
     let sec = 1_000_000_000i64;
     let svc = "p3brate";
-    for (fp, n) in [(811u64, 7i64), (812, 3)] {
+    for (fp, line_count) in [(811u64, 7i64), (812, 3)] {
         land_stream_624(
             &admin,
             &db,
-            t,
+            base_ns,
             fp,
             svc,
             &format!(r#"{{"app":"r{fp}","service_name":"{svc}"}}"#),
         )
         .await;
-        for i in 0..n {
-            land_line_624(&admin, &db, fp, svc, t + (10 + i) * sec, "{}", "").await;
+        for i in 0..line_count {
+            land_line_624(&admin, &db, fp, svc, base_ns + (10 + i) * sec, "{}", "").await;
         }
     }
     let sel = r#"{service_name="p3brate"}"#;
     let range = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t,
-            end_ns: t + 120 * sec,
+            start_ns: base_ns,
+            end_ns: base_ns + 120 * sec,
             step_ns: 60_000_000_000,
         },
         limit: 100,
@@ -10803,7 +10988,7 @@ async fn a_rate_under_a_sum_divides_once_per_group() {
     };
     let instant = QueryParams {
         spec: QuerySpec::Instant {
-            at_ns: t + 60 * sec,
+            at_ns: base_ns + 60 * sec,
         },
         limit: 100,
         direction: Direction::Backward,
@@ -10816,11 +11001,11 @@ async fn a_rate_under_a_sum_divides_once_per_group() {
         for parent in PARENTS {
             for pipeline in PIPELINES {
                 for route in ROUTES {
-                    let (r, secs) = match route {
+                    let (range_text, secs) = match route {
                         Route7::RangeLowered(r, s) | Route7::RangeTodays(r, s) => (r, s),
                         Route7::Instant => ("60s", 60.0),
                     };
-                    let query = format!("{parent} ({op}({sel}{pipeline} [{r}]))");
+                    let query = format!("{parent} ({op}({sel}{pipeline} [{range_text}]))");
                     let want = (total / secs).to_bits();
                     let comment = format!("c624p3bt7-{}", uuid::Uuid::new_v4().simple());
                     let hooks = match route {
@@ -10944,7 +11129,7 @@ async fn a_decided_row_error_fails_the_lowered_json_count() {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let base_ns = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
     let sec = 1_000_000_000i64;
     for (fp, svc, lines) in [
         (
@@ -10970,20 +11155,29 @@ async fn a_decided_row_error_fails_the_lowered_json_count() {
         land_stream_624(
             &admin,
             &db,
-            t,
+            base_ns,
             fp,
             svc,
             &format!(r#"{{"app":"e","service_name":"{svc}"}}"#),
         )
         .await;
         for (i, (body, sm)) in lines.iter().enumerate() {
-            land_line_624(&admin, &db, fp, svc, t + (10 + i as i64) * sec, body, sm).await;
+            land_line_624(
+                &admin,
+                &db,
+                fp,
+                svc,
+                base_ns + (10 + i as i64) * sec,
+                body,
+                sm,
+            )
+            .await;
         }
     }
     let params = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t,
-            end_ns: t + 120 * sec,
+            start_ns: base_ns,
+            end_ns: base_ns + 120 * sec,
             step_ns: 60_000_000_000,
         },
         limit: 100,
@@ -11142,8 +11336,8 @@ async fn the_database_pattern_matches_the_reference_and_the_walk() {
         include_str!("fixtures/pattern_matcher/reference_fixtures.tsv")
             .lines()
             .filter(|l| !l.starts_with('#') && !l.is_empty())
-            .map(|l| {
-                let cols: Vec<&str> = l.split('\t').collect();
+            .map(|row_text| {
+                let cols: Vec<&str> = row_text.split('\t').collect();
                 (
                     serde_json::from_str(cols[0]).expect("pattern"),
                     serde_json::from_str(cols[1]).expect("line"),
@@ -11172,10 +11366,10 @@ async fn the_database_pattern_matches_the_reference_and_the_walk() {
     let values = LINES_624P3C
         .iter()
         .enumerate()
-        .map(|(i, b)| {
+        .map(|(i, body)| {
             format!(
                 "({i}, {})",
-                pulsus_read::logql::predicate::literal(b).as_sql()
+                pulsus_read::logql::predicate::literal(body).as_sql()
             )
         })
         .collect::<Vec<_>>()
@@ -11225,7 +11419,7 @@ async fn seed_pattern_corpus_624p3c() -> (ChClient, String, i64) {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let base_ns = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
     let svc = "c624p3c";
     for (fp, labels) in [
         (911u64, r#"{"app":"a","service_name":"c624p3c"}"#),
@@ -11235,7 +11429,7 @@ async fn seed_pattern_corpus_624p3c() -> (ChClient, String, i64) {
         ),
         (913, r#"{"app":"b","service_name":"c624p3c"}"#),
     ] {
-        land_stream_624(&admin, &db, t, fp, svc, labels).await;
+        land_stream_624(&admin, &db, base_ns, fp, svc, labels).await;
     }
     let sec = 1_000_000_000i64;
     for (fp, at, body, sm) in [
@@ -11255,9 +11449,9 @@ async fn seed_pattern_corpus_624p3c() -> (ChClient, String, i64) {
         (912, 105, "host-1 sshd[46", ""),
         (913, 235, "host-4 cron[9]: ", ""),
     ] {
-        land_line_624(&admin, &db, fp, svc, t + at * sec, body, sm).await;
+        land_line_624(&admin, &db, fp, svc, base_ns + at * sec, body, sm).await;
     }
-    (admin, db, t)
+    (admin, db, base_ns)
 }
 
 /// T5's lowered queries over `sel` at `range`.
@@ -11284,11 +11478,11 @@ fn pattern_lowered_queries_624p3c(sel: &str, range: &str) -> Vec<String> {
         ));
     }
     let mut out: Vec<String> = Vec::new();
-    for q in &inner {
-        out.push(format!("sum by (proc) ({q})"));
-        out.push(format!("topk(10, sum by (proc, pid) ({q}))"));
-        out.push(format!("count by (proc) ({q})"));
-        out.push(q.clone());
+    for query in &inner {
+        out.push(format!("sum by (proc) ({query})"));
+        out.push(format!("topk(10, sum by (proc, pid) ({query}))"));
+        out.push(format!("count by (proc) ({query})"));
+        out.push(query.clone());
     }
     out
 }
@@ -11301,12 +11495,12 @@ fn pattern_lowered_queries_624p3c(sel: &str, range: &str) -> Vec<String> {
 #[tokio::test]
 async fn a_pattern_count_answers_as_todays_route() {
     skip_unless_live!();
-    let (admin, db, t) = seed_pattern_corpus_624p3c().await;
+    let (admin, db, base_ns) = seed_pattern_corpus_624p3c().await;
     let sel = r#"{service_name="c624p3c"}"#;
     let params = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t,
-            end_ns: t + 240_000_000_000,
+            start_ns: base_ns,
+            end_ns: base_ns + 240_000_000_000,
             step_ns: 60_000_000_000,
         },
         limit: 100,
@@ -11374,24 +11568,24 @@ async fn a_partial_pattern_line_sets_its_prefix_on_every_route() {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let base_ns = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
     let sec = 1_000_000_000i64;
     land_stream_624(
         &admin,
         &db,
-        t,
+        base_ns,
         931,
         "c624pc",
         r#"{"s":"pc","service_name":"c624pc"}"#,
     )
     .await;
-    land_line_624(&admin, &db, 931, "c624pc", t + 10 * sec, "p q r", "").await;
-    land_line_624(&admin, &db, 931, "c624pc", t + 20 * sec, "x", "").await;
+    land_line_624(&admin, &db, 931, "c624pc", base_ns + 10 * sec, "p q r", "").await;
+    land_line_624(&admin, &db, 931, "c624pc", base_ns + 20 * sec, "x", "").await;
     let want = vec!["p".to_string(), "x".to_string()];
     let logs = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t,
-            end_ns: t + 60 * sec,
+            start_ns: base_ns,
+            end_ns: base_ns + 60 * sec,
             step_ns: 60_000_000_000,
         },
         limit: 100,
@@ -11450,8 +11644,8 @@ async fn a_partial_pattern_line_sets_its_prefix_on_every_route() {
         let page = engine
             .tail_poll(
                 &mut setup,
-                pulsus_read::logql::exec::TailLower::Start { start_ns: t },
-                t + 60 * sec,
+                pulsus_read::logql::exec::TailLower::Start { start_ns: base_ns },
+                base_ns + 60 * sec,
                 100,
             )
             .await
@@ -11465,8 +11659,8 @@ async fn a_partial_pattern_line_sets_its_prefix_on_every_route() {
     }
     let range = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t + 60 * sec,
-            end_ns: t + 60 * sec,
+            start_ns: base_ns + 60 * sec,
+            end_ns: base_ns + 60 * sec,
             step_ns: 60_000_000_000,
         },
         limit: 100,
@@ -11484,12 +11678,12 @@ async fn a_partial_pattern_line_sets_its_prefix_on_every_route() {
         )
         .await
         .unwrap_or_else(|e| panic!("{count}: {e}"));
-        let mut a: Vec<String> = got
+        let mut captured: Vec<String> = got
             .iter()
             .filter_map(|(l, _)| l.iter().find(|(k, _)| k == "a").map(|(_, v)| v.clone()))
             .collect();
-        a.sort();
-        assert_eq!(a, want, "{count}, today's route {todays}");
+        captured.sort();
+        assert_eq!(captured, want, "{count}, today's route {todays}");
         database_routes.push((
             comment,
             if todays {
@@ -11506,7 +11700,7 @@ async fn a_partial_pattern_line_sets_its_prefix_on_every_route() {
     ] {
         let comment = format!("c624p3ct6-{}", uuid::Uuid::new_v4().simple());
         let instant = QueryParams {
-            spec: QuerySpec::Instant { at_ns: t + 60 * sec },
+            spec: QuerySpec::Instant { at_ns: base_ns + 60 * sec },
             limit: 100,
             direction: Direction::Backward,
         };
@@ -11518,12 +11712,12 @@ async fn a_partial_pattern_line_sets_its_prefix_on_every_route() {
         let QueryResult::Vector(samples) = result else {
             panic!("{query}: an instant query answers a vector");
         };
-        let mut a: Vec<String> = samples
+        let mut captured: Vec<String> = samples
             .iter()
             .filter_map(|s| s.labels.iter().find(|(k, _)| k == "a").map(|(_, v)| v.clone()))
             .collect();
-        a.sort();
-        assert_eq!(a, want, "{query}: instant");
+        captured.sort();
+        assert_eq!(captured, want, "{query}: instant");
         database_routes.push((comment, "an instant query"));
     }
     let comments: Vec<String> = database_routes.iter().map(|(c, _)| c.clone()).collect();
@@ -11547,12 +11741,12 @@ async fn a_partial_pattern_line_sets_its_prefix_on_every_route() {
 #[tokio::test]
 async fn a_pattern_count_out_of_memory_answers_on_todays_route() {
     skip_unless_live!();
-    let (admin, db, t) = seed_pattern_corpus_624p3c().await;
+    let (admin, db, base_ns) = seed_pattern_corpus_624p3c().await;
     let query = r#"sum by (proc) (count_over_time({service_name="c624p3c"} | pattern "<_> <proc>[<pid>]: <msg>" [150s]))"#;
     let params = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t,
-            end_ns: t + 240_000_000_000,
+            start_ns: base_ns,
+            end_ns: base_ns + 240_000_000_000,
             step_ns: 60_000_000_000,
         },
         limit: 100,
@@ -11605,12 +11799,12 @@ async fn an_absent_pattern_count_extracts_only_what_a_stage_reads() {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let base_ns = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
     let sec = 1_000_000_000i64;
     land_stream_624(
         &admin,
         &db,
-        t,
+        base_ns,
         941,
         "c624ab",
         r#"{"s":"x","service_name":"c624ab"}"#,
@@ -11622,12 +11816,12 @@ async fn an_absent_pattern_count_extracts_only_what_a_stage_reads() {
         (70, "miss y"),
         (190, "hit z"),
     ] {
-        land_line_624(&admin, &db, 941, "c624ab", t + at * sec, body, "").await;
+        land_line_624(&admin, &db, 941, "c624ab", base_ns + at * sec, body, "").await;
     }
     let range = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t,
-            end_ns: t + 240 * sec,
+            start_ns: base_ns,
+            end_ns: base_ns + 240 * sec,
             step_ns: 60_000_000_000,
         },
         limit: 100,
@@ -11658,7 +11852,7 @@ async fn an_absent_pattern_count_extracts_only_what_a_stage_reads() {
     for (query, absent_at, caps) in cases {
         let want: Vec<AnswerSeries> = vec![(
             labels.clone(),
-            absent_at.iter().map(|s| (t + s * sec, one)).collect(),
+            absent_at.iter().map(|s| (base_ns + s * sec, one)).collect(),
         )];
         for hooks in [
             hooks_624(false, None, None),
@@ -11682,7 +11876,7 @@ async fn an_absent_pattern_count_extracts_only_what_a_stage_reads() {
             );
             let instant = QueryParams {
                 spec: QuerySpec::Instant {
-                    at_ns: t + at * sec,
+                    at_ns: base_ns + at * sec,
                 },
                 limit: 100,
                 direction: Direction::Backward,
@@ -11807,26 +12001,26 @@ async fn a_query_that_needs_no_labels_skips_the_parsers() {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let base_ns = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
     let sec = 1_000_000_000i64;
     for (i, (svc, _, good, bad, _)) in PARSERS.iter().enumerate() {
         let fp = 960 + i as u64;
         land_stream_624(
             &admin,
             &db,
-            t,
+            base_ns,
             fp,
             svc,
             &format!(r#"{{"s":"{svc}","service_name":"{svc}"}}"#),
         )
         .await;
-        land_line_624(&admin, &db, fp, svc, t + 10 * sec, good, "").await;
-        land_line_624(&admin, &db, fp, svc, t + 20 * sec, bad, "").await;
+        land_line_624(&admin, &db, fp, svc, base_ns + 10 * sec, good, "").await;
+        land_line_624(&admin, &db, fp, svc, base_ns + 20 * sec, bad, "").await;
     }
     let range = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t + 60 * sec,
-            end_ns: t + 60 * sec,
+            start_ns: base_ns + 60 * sec,
+            end_ns: base_ns + 60 * sec,
             step_ns: 60_000_000_000,
         },
         limit: 100,
@@ -11834,7 +12028,7 @@ async fn a_query_that_needs_no_labels_skips_the_parsers() {
     };
     let instant = QueryParams {
         spec: QuerySpec::Instant {
-            at_ns: t + 60 * sec,
+            at_ns: base_ns + 60 * sec,
         },
         limit: 100,
         direction: Direction::Backward,
@@ -11960,14 +12154,14 @@ async fn a_query_that_needs_no_labels_skips_the_parsers() {
     land_stream_624(
         &admin,
         &db,
-        t,
+        base_ns,
         970,
         "t10r",
         r#"{"s":"t10r","service_name":"t10r"}"#,
     )
     .await;
-    land_line_624(&admin, &db, 970, "t10r", t + 10 * sec, "bad x", "").await;
-    land_line_624(&admin, &db, 970, "t10r", t + 20 * sec, "ok y", "").await;
+    land_line_624(&admin, &db, 970, "t10r", base_ns + 10 * sec, "bad x", "").await;
+    land_line_624(&admin, &db, 970, "t10r", base_ns + 20 * sec, "ok y", "").await;
     const R_ROUTES: [Route10; 4] = [
         Route10::Lowered,
         Route10::TodaysOnly,
@@ -12024,14 +12218,14 @@ async fn a_query_that_needs_no_labels_skips_the_parsers() {
     land_stream_624(
         &admin,
         &db,
-        t,
+        base_ns,
         971,
         "t10v",
         r#"{"s":"t10v","service_name":"t10v"}"#,
     )
     .await;
-    land_line_624(&admin, &db, 971, "t10v", t + 10 * sec, "x y", "").await;
-    land_line_624(&admin, &db, 971, "t10v", t + 20 * sec, "z", "").await;
+    land_line_624(&admin, &db, 971, "t10v", base_ns + 10 * sec, "x y", "").await;
+    land_line_624(&admin, &db, 971, "t10v", base_ns + 20 * sec, "z", "").await;
     let v_query = r#"variants(sum(bytes_over_time({s="t10v"} | pattern "<a> <_>" [1m])), sum by (a) (bytes_over_time({s="t10v"} | pattern "<a> <_>" [1m]))) of ({s="t10v"} [1m])"#;
     for params in [&range, &instant] {
         let engine = LogQlEngine::new(
@@ -12047,14 +12241,15 @@ async fn a_query_that_needs_no_labels_skips_the_parsers() {
             QueryResult::Matrix(series) => series
                 .iter()
                 .map(|s| (s.labels.clone(), s.points.iter().map(|p| p.1).sum::<f64>()))
-                .map(|(l, v)| {
-                    let get = |k: &str| {
-                        l.iter()
-                            .find(|(n, _)| n == k)
+                .map(|(sample_labels, sample_value)| {
+                    let get = |name: &str| {
+                        sample_labels
+                            .iter()
+                            .find(|(n, _)| n == name)
                             .map(|(_, x)| format!("{x:?}"))
                     };
                     format!(
-                        "{}/{}:{v}",
+                        "{}/{}:{sample_value}",
                         get("__variant__").unwrap_or_default(),
                         get("a").unwrap_or_else(|| "<absent>".to_string())
                     )
@@ -12062,18 +12257,19 @@ async fn a_query_that_needs_no_labels_skips_the_parsers() {
                 .collect(),
             QueryResult::Vector(samples) => samples
                 .iter()
-                .map(|s| {
-                    let get = |k: &str| {
-                        s.labels
+                .map(|one_series| {
+                    let get = |name: &str| {
+                        one_series
+                            .labels
                             .iter()
-                            .find(|(n, _)| n == k)
+                            .find(|(n, _)| n == name)
                             .map(|(_, x)| format!("{x:?}"))
                     };
                     format!(
                         "{}/{}:{}",
                         get("__variant__").unwrap_or_default(),
                         get("a").unwrap_or_else(|| "<absent>".to_string()),
-                        s.value
+                        one_series.value
                     )
                 })
                 .collect(),
@@ -12159,16 +12355,16 @@ const FORMS_624P3D: [&str; 15] = [
 fn answer_624p3d<W>(got: &Result<(QueryResult, W), ReadError>) -> String {
     match got {
         Ok((QueryResult::Matrix(series), _)) => {
-            let mut s: Vec<String> = series
+            let mut series_texts: Vec<String> = series
                 .iter()
                 .map(|s| {
-                    let mut l = s.labels.clone();
-                    l.sort();
-                    format!("{l:?}={}", s.points.iter().map(|p| p.1).sum::<f64>())
+                    let mut labels = s.labels.clone();
+                    labels.sort();
+                    format!("{labels:?}={}", s.points.iter().map(|p| p.1).sum::<f64>())
                 })
                 .collect();
-            s.sort();
-            s.join(" ")
+            series_texts.sort();
+            series_texts.join(" ")
         }
         Ok(_) => "another result".to_string(),
         Err(ReadError::MetricPipelineError { error_type, .. }) => format!("error {error_type}"),
@@ -12190,7 +12386,7 @@ async fn a_logfmt_count_answers_as_todays_route() {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let base_ns = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
     let sec = 1_000_000_000i64;
     let cols = "(received_ms, kind, service, fingerprint, timestamp_ns, severity, body, \
                 structured_metadata, month, labels, updated_ns, pattern, pattern_count)";
@@ -12199,7 +12395,7 @@ async fn a_logfmt_count_answers_as_todays_route() {
     let mut stream = |svc: &str, fp: u64, extra: &str| {
         streams.push(format!(
             "(toUnixTimestamp64Milli(now64(3)), 1, '{svc}', toUInt128({fp}), 0, 0, '', '', \
-             toStartOfMonth(toDate(fromUnixTimestamp64Nano(toInt64({t})))), \
+             toStartOfMonth(toDate(fromUnixTimestamp64Nano(toInt64({base_ns})))), \
              '{{\"s\":\"{svc}\",\"service_name\":\"{svc}\"{extra}}}', 0, '', 0)"
         ));
     };
@@ -12211,16 +12407,26 @@ async fn a_logfmt_count_answers_as_todays_route() {
         ));
     };
     for (i, (body, _)) in LINES_624P3D.iter().enumerate() {
-        for (b, extra) in [(0u64, ""), (1, r#","level":"stream""#)] {
-            let svc = format!("p3d{b}x{i}");
-            stream(&svc, 2000 + 2 * i as u64 + b, extra);
-            line(&svc, 2000 + 2 * i as u64 + b, t + 10 * sec, body);
+        for (with_level, extra) in [(0u64, ""), (1, r#","level":"stream""#)] {
+            let svc = format!("p3d{with_level}x{i}");
+            stream(&svc, 2000 + 2 * i as u64 + with_level, extra);
+            line(
+                &svc,
+                2000 + 2 * i as u64 + with_level,
+                base_ns + 10 * sec,
+                body,
+            );
         }
     }
     stream("p3dall", 1999, "");
     for (i, (body, decided)) in LINES_624P3D.iter().enumerate() {
         if *decided {
-            line("p3dall", 1999, t + sec + i as i64 * 1_000_000_000, body);
+            line(
+                "p3dall",
+                1999,
+                base_ns + sec + i as i64 * 1_000_000_000,
+                body,
+            );
         }
     }
     for chunk in [streams, rows] {
@@ -12235,8 +12441,8 @@ async fn a_logfmt_count_answers_as_todays_route() {
     }
     let range = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t + 60 * sec,
-            end_ns: t + 60 * sec,
+            start_ns: base_ns + 60 * sec,
+            end_ns: base_ns + 60 * sec,
             step_ns: 60_000_000_000,
         },
         limit: 100,
@@ -12271,8 +12477,8 @@ async fn a_logfmt_count_answers_as_todays_route() {
     };
     for form in FORMS_624P3D {
         for (i, (_, decided)) in LINES_624P3D.iter().enumerate() {
-            for b in 0..2 {
-                let query = form.replace("{S}", &format!(r#"{{s="p3d{b}x{i}"}}"#));
+            for with_level in 0..2 {
+                let query = form.replace("{S}", &format!(r#"{{s="p3d{with_level}x{i}"}}"#));
                 cells.push(ask(query, *decided, false).await);
             }
         }
@@ -12343,12 +12549,12 @@ async fn a_targeted_logfmt_count_groups_only_on_the_fields_it_reads() {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let base_ns = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
     let sec = 1_000_000_000i64;
     land_stream_624(
         &admin,
         &db,
-        t,
+        base_ns,
         2500,
         "p3did",
         r#"{"s":"p3did","service_name":"p3did"}"#,
@@ -12359,7 +12565,7 @@ async fn a_targeted_logfmt_count_groups_only_on_the_fields_it_reads() {
             format!(
                 "(toUnixTimestamp64Milli(now64(3)), 0, 'p3did', toUInt128(2500), toInt64({}), 0, \
                  {}, '', toDate(0), '', 0, '', 0)",
-                t + sec + i * 100_000_000,
+                base_ns + sec + i * 100_000_000,
                 literal(&format!("id={i} level=info")).as_sql()
             )
         })
@@ -12376,8 +12582,8 @@ async fn a_targeted_logfmt_count_groups_only_on_the_fields_it_reads() {
     .await;
     let range = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t + 60 * sec,
-            end_ns: t + 60 * sec,
+            start_ns: base_ns + 60 * sec,
+            end_ns: base_ns + 60 * sec,
             step_ns: 60_000_000_000,
         },
         limit: 100,
@@ -12424,7 +12630,8 @@ async fn the_database_logfmt_fields_are_the_reference_decoders() {
     skip_unless_live!();
     #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
     struct FieldsRow {
-        i: u32,
+        #[serde(rename = "i")]
+        id: u32,
         decided: u8,
         fields: String,
     }
@@ -12441,10 +12648,18 @@ async fn the_database_logfmt_fields_are_the_reference_decoders() {
     let rows: Vec<(String, bool, [String; 3])> = text
         .lines()
         .filter(|l| !l.starts_with('#') && !l.starts_with("line\t"))
-        .map(|l| {
-            let c: Vec<&str> = l.split('\t').collect();
-            let s = |x: &str| serde_json::from_str::<String>(x).expect("a JSON string");
-            (s(c[0]), c[1] == "1", [s(c[2]), s(c[3]), s(c[4])])
+        .map(|row_text| {
+            let columns: Vec<&str> = row_text.split('\t').collect();
+            let unquoted = |x: &str| serde_json::from_str::<String>(x).expect("a JSON string");
+            (
+                unquoted(columns[0]),
+                columns[1] == "1",
+                [
+                    unquoted(columns[2]),
+                    unquoted(columns[3]),
+                    unquoted(columns[4]),
+                ],
+            )
         })
         .collect();
     assert_eq!(rows.len(), 650);
@@ -12471,7 +12686,7 @@ async fn the_database_logfmt_fields_are_the_reference_decoders() {
     let client = data_client(&db).await;
     let mut cells = 0usize;
     let mut wrong: Vec<String> = Vec::new();
-    for (n, set) in SETS.iter().enumerate() {
+    for (set_index, set) in SETS.iter().enumerate() {
         let names: Vec<String> = set.iter().map(|s| s.to_string()).collect();
         let [decided, fields] = sql::logfmt_count_columns(&names);
         let query = format!("SELECT i, {decided}, {fields} FROM lf ORDER BY i").replace('?', "??");
@@ -12481,12 +12696,12 @@ async fn the_database_logfmt_fields_are_the_reference_decoders() {
             .unwrap_or_else(|e| panic!("{e}\n{query}"));
         while let Some(row) = stream.next().await {
             let row = row.expect("a row");
-            let (line, ok, want) = &rows[row.i as usize];
+            let (line, ok, want) = &rows[row.id as usize];
             cells += 1;
-            if (row.decided == 1) != *ok || (*ok && row.fields != want[n]) {
+            if (row.decided == 1) != *ok || (*ok && row.fields != want[set_index]) {
                 wrong.push(format!(
-                    "set {n} {line:?}: decided {} fields {:?}, want {ok} {:?}",
-                    row.decided, row.fields, want[n]
+                    "set {set_index} {line:?}: decided {} fields {:?}, want {ok} {:?}",
+                    row.decided, row.fields, want[set_index]
                 ));
             }
         }
@@ -12516,7 +12731,7 @@ async fn a_filter_after_a_targeted_parser_returns_what_the_evaluator_returns() {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let base_ns = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
     let sec = 1_000_000_000i64;
     const BASE: &str = r#","status":"base""#;
     const GUARD: &str = "(fingerprint IN ('";
@@ -12641,28 +12856,28 @@ async fn a_filter_after_a_targeted_parser_returns_what_the_evaluator_returns() {
         land_stream_624(
             &admin,
             &db,
-            t,
+            base_ns,
             fp,
             "d33",
             &format!(r#"{{"s":"d33k{i}","service_name":"d33"{extra}}}"#),
         )
         .await;
-        land_line_624(&admin, &db, fp, "d33", t + sec, line, "").await;
+        land_line_624(&admin, &db, fp, "d33", base_ns + sec, line, "").await;
     }
     let params = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t,
-            end_ns: t + 120 * sec,
+            start_ns: base_ns,
+            end_ns: base_ns + 120 * sec,
             step_ns: 60_000_000_000,
         },
         limit: 100,
         direction: Direction::Backward,
     };
-    let lines = |result: Result<(QueryResult, _), ReadError>, q: &str| match result {
+    let lines = |result: Result<(QueryResult, _), ReadError>, query: &str| match result {
         Ok((QueryResult::Streams { items, .. }, _)) => {
             items.iter().map(|s| s.entries.len()).sum::<usize>()
         }
-        other => panic!("{q}: {:?}", other.map(|_| ())),
+        other => panic!("{query}: {:?}", other.map(|_| ())),
     };
     let mut wrong: Vec<String> = Vec::new();
     let mut comments: Vec<(String, usize)> = Vec::new();
@@ -12674,8 +12889,11 @@ async fn a_filter_after_a_targeted_parser_returns_what_the_evaluator_returns() {
             pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         )
         .with_query_log_comment(comment.clone());
-        let q = format!(r#"{{s="d33k{i}"}} {pushed}"#);
-        let got = lines(engine.query(&parse(&q).expect("parse"), &params).await, &q);
+        let query = format!(r#"{{s="d33k{i}"}} {pushed}"#);
+        let got = lines(
+            engine.query(&parse(&query).expect("parse"), &params).await,
+            &query,
+        );
         let cq = format!(r#"{{s="d33k{i}"}} {control}"#);
         let engine = LogQlEngine::new(
             data_client(&db).await,
@@ -12688,7 +12906,7 @@ async fn a_filter_after_a_targeted_parser_returns_what_the_evaluator_returns() {
         );
         if got != *want || not_pushed != *want {
             wrong.push(format!(
-                "{q}: {got} lines, not pushed {not_pushed}, want {want}"
+                "{query}: {got} lines, not pushed {not_pushed}, want {want}"
             ));
         }
         comments.push((comment, i));
@@ -12834,8 +13052,8 @@ async fn seed_reduced_corpus_624p4() -> (ChClient, String, i64) {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
-    let month = format!("toStartOfMonth(toDate(fromUnixTimestamp64Nano(toInt64({t}))))");
+    let base_ns = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let month = format!("toStartOfMonth(toDate(fromUnixTimestamp64Nano(toInt64({base_ns}))))");
     exec_624(
         &admin,
         &format!(
@@ -12858,21 +13076,21 @@ async fn seed_reduced_corpus_624p4() -> (ChClient, String, i64) {
         ),
     )
     .await;
-    // `s` the stream, `i` the second, `k` the value seed; `tie` adds the
+    // `s` the stream, `i` the second, `seed_sql` the value seed; `tie` adds the
     // second line of a same-stream tie.
-    let values = |k: &str, fail: &str| {
+    let values = |seed_sql: &str, fail: &str| {
         format!(
-            "if({fail} = 0, 'n/a', concat(toString({k} % 997), '.', toString({k} % 10))) AS dur, \
-             if({fail} = 1, 'abc', multiIf({k} % 3 = 0, concat(toString({k} % 900), 'ms'), \
-               {k} % 3 = 1, concat(toString({k} % 50), '.', toString({k} % 7), 's'), \
-               concat(toString({k} % 5), 'm', toString({k} % 60), 's'))) AS lat, \
-             if({fail} = 2, 'kb', multiIf({k} % 3 = 0, concat(toString({k} % 900), 'KB'), \
-               {k} % 3 = 1, concat(toString({k} % 50), ' MiB'), \
-               concat(toString({k} % 10000), 'b'))) AS size"
+            "if({fail} = 0, 'n/a', concat(toString({seed_sql} % 997), '.', toString({seed_sql} % 10))) AS dur, \
+             if({fail} = 1, 'abc', multiIf({seed_sql} % 3 = 0, concat(toString({seed_sql} % 900), 'ms'), \
+               {seed_sql} % 3 = 1, concat(toString({seed_sql} % 50), '.', toString({seed_sql} % 7), 's'), \
+               concat(toString({seed_sql} % 5), 'm', toString({seed_sql} % 60), 's'))) AS lat, \
+             if({fail} = 2, 'kb', multiIf({seed_sql} % 3 = 0, concat(toString({seed_sql} % 900), 'KB'), \
+               {seed_sql} % 3 = 1, concat(toString({seed_sql} % 50), ' MiB'), \
+               concat(toString({seed_sql} % 10000), 'b'))) AS size"
         )
     };
     for tie in [false, true] {
-        let (k, filter) = if tie {
+        let (value_seed, filter) = if tie {
             ("(i * 7 + s * 13 + 5)", "WHERE i % 37 = 0")
         } else {
             ("(i * 7 + s * 13)", "")
@@ -12882,7 +13100,7 @@ async fn seed_reduced_corpus_624p4() -> (ChClient, String, i64) {
             &format!(
                 "INSERT INTO {db}.log_landing {LANDING_624P4} \
                  SELECT toUnixTimestamp64Milli(now64(3)), 0, 'c624p4', toUInt128(6240400 + s), \
-                 toInt64({t}) + toInt64(i) * 1000000000, 0, concat('x', toString({k})), \
+                 toInt64({base_ns}) + toInt64(i) * 1000000000, 0, concat('x', toString({value_seed})), \
                  concat('{{\"dur\":', toJSONString(dur), ',\"lat\":', toJSONString(lat), \
                    ',\"level\":', toJSONString(level), ',\"route\":', toJSONString(route), \
                    ',\"size\":', toJSONString(size), ',\"trace_id\":', toJSONString(trace), '}}'), \
@@ -12890,9 +13108,9 @@ async fn seed_reduced_corpus_624p4() -> (ChClient, String, i64) {
                  FROM (SELECT intDiv(number, 600) AS s, number % 600 + 1 AS i, \
                        {}, ['info', 'warn', 'error'][i % 3 + 1] AS level, \
                        ['ra', 'rb', 'r\"q\\\\z', 'rd'][(i + s) % 4 + 1] AS route, \
-                       hex({k} * 1000 + s) AS trace \
+                       hex({value_seed} * 1000 + s) AS trace \
                        FROM numbers(20 * 600) {filter})",
-                values(k, "((i + s) % 100)")
+                values(value_seed, "((i + s) % 100)")
             ),
         )
         .await;
@@ -12902,7 +13120,7 @@ async fn seed_reduced_corpus_624p4() -> (ChClient, String, i64) {
         &format!(
             "INSERT INTO {db}.log_landing {LANDING_624P4} \
              SELECT toUnixTimestamp64Milli(now64(3)), 0, 'c624p4lean', toUInt128(6240500 + s), \
-             toInt64({t}) + toInt64(i) * 1000000000, 0, 'y', \
+             toInt64({base_ns}) + toInt64(i) * 1000000000, 0, 'y', \
              concat('{{\"dur\":', toJSONString(dur), ',\"lat\":', toJSONString(lat), \
                ',\"route\":', toJSONString(route), ',\"size\":', toJSONString(size), '}}'), \
              toDate(0), '', 0, '', 0 \
@@ -12912,27 +13130,28 @@ async fn seed_reduced_corpus_624p4() -> (ChClient, String, i64) {
         ),
     )
     .await;
-    (admin, db, t)
+    (admin, db, base_ns)
 }
 
 /// One count off `db`'s lines.
 async fn count_624p4(admin: &ChClient, sql: &str) -> u64 {
     #[derive(Row, serde::Serialize, serde::Deserialize, Debug)]
-    struct N {
-        n: u64,
+    struct Count {
+        #[serde(rename = "n")]
+        count: u64,
     }
     let mut stream = admin
-        .query_stream::<N>(sql, &QuerySettings::new())
+        .query_stream::<Count>(sql, &QuerySettings::new())
         .await
         .unwrap_or_else(|e| panic!("{e}\n{sql}"));
-    let n = stream
+    let count = stream
         .next()
         .await
         .expect("one row")
         .expect("decode the count")
-        .n;
+        .count;
     drop(stream);
-    n
+    count
 }
 
 /// T4's queries at `range`: `(query, lowers)`.
@@ -12988,7 +13207,7 @@ fn reduced_queries_624p4(range: &str) -> Vec<String> {
 #[tokio::test]
 async fn unwrap_reducers_answer_as_todays_route() {
     skip_unless_live!();
-    let (admin, db, t) = seed_reduced_corpus_624p4().await;
+    let (admin, db, base_ns) = seed_reduced_corpus_624p4().await;
     // Non-vacuous: both kinds of tie, each between two values.
     let same_stream = count_624p4(
         &admin,
@@ -13014,7 +13233,7 @@ async fn unwrap_reducers_answer_as_todays_route() {
     .await;
     assert!(cross_stream >= 100, "cross-stream ties: {cross_stream}");
 
-    let params = grid_624p4(t, t + 600_000_000_000);
+    let params = grid_624p4(base_ns, base_ns + 600_000_000_000);
     let mut comments: Vec<(String, bool)> = Vec::new();
     let mut nonempty = 0usize;
     let mut total = 0usize;
@@ -13084,8 +13303,8 @@ async fn unwrap_reducers_answer_as_todays_route() {
 #[tokio::test]
 async fn a_reduced_query_out_of_memory_answers_on_todays_route() {
     skip_unless_live!();
-    let (admin, db, t) = seed_reduced_corpus_624p4().await;
-    let params = grid_624p4(t, t + 600_000_000_000);
+    let (admin, db, base_ns) = seed_reduced_corpus_624p4().await;
+    let params = grid_624p4(base_ns, base_ns + 600_000_000_000);
     let query =
         r#"avg_over_time({service_name="c624p4"} | unwrap dur | __error__="" [150s]) by (route)"#;
     let comment = format!("c624p4t8-{}", uuid::Uuid::new_v4().simple());
@@ -13180,18 +13399,18 @@ async fn unwrap_reducers_answer_the_references_values() {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let base_ns = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
     let sec = 1_000_000_000i64;
     land_stream_624(
         &admin,
         &db,
-        t,
+        base_ns,
         6_240_600,
         "c624p4ref",
         r#"{"service_name":"c624p4ref"}"#,
     )
     .await;
-    for (at, body, v) in [
+    for (at, body, value) in [
         (10, "a", "0.7"),
         (10, "b", "0.2"),
         (20, "b", "0.1"),
@@ -13210,13 +13429,13 @@ async fn unwrap_reducers_answer_the_references_values() {
             &db,
             6_240_600,
             "c624p4ref",
-            t + at * sec,
+            base_ns + at * sec,
             body,
-            &format!(r#"{{"v":"{v}"}}"#),
+            &format!(r#"{{"v":"{value}"}}"#),
         )
         .await;
     }
-    let params = grid_624p4(t + 60 * sec, t + 120 * sec);
+    let params = grid_624p4(base_ns + 60 * sec, base_ns + 120 * sec);
     let mut wrong: Vec<String> = Vec::new();
     for (op, [w1, w2, instant]) in T5_EXPECTED_624P4 {
         let param = if op == "quantile_over_time" {
@@ -13230,7 +13449,7 @@ async fn unwrap_reducers_answer_the_references_values() {
                 .await
                 .unwrap_or_else(|e| panic!("{query}: {e}"));
             let points: Vec<(i64, u64)> = got.iter().flat_map(|(_, p)| p.clone()).collect();
-            let want = vec![(t + 60 * sec, w1), (t + 120 * sec, w2)];
+            let want = vec![(base_ns + 60 * sec, w1), (base_ns + 120 * sec, w2)];
             if got.len() != 1 || points != want {
                 wrong.push(format!(
                     "{query} (today's {todays}): {points:x?}, want {want:x?}"
@@ -13242,7 +13461,7 @@ async fn unwrap_reducers_answer_the_references_values() {
                 hooks_624(todays, None, None),
                 None,
                 &query,
-                t + 120 * sec,
+                base_ns + 120 * sec,
             )
             .await
             .unwrap_or_else(|e| panic!("{query}: {e}"));
@@ -13269,20 +13488,20 @@ async fn a_parent_sum_reduces_the_merged_series() {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let base_ns = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
     let sec = 1_000_000_000i64;
     for (fp, pod) in [(6_240_610u64, "a"), (6_240_611, "b")] {
         land_stream_624(
             &admin,
             &db,
-            t,
+            base_ns,
             fp,
             "c624p4inj",
             &format!(r#"{{"pod":"{pod}","service_name":"c624p4inj"}}"#),
         )
         .await;
     }
-    for (fp, at, v) in [
+    for (fp, at, value) in [
         (6_240_610u64, 10, "0.1"),
         (6_240_610, 30, "1.1"),
         (6_240_611, 20, "0.1"),
@@ -13292,13 +13511,13 @@ async fn a_parent_sum_reduces_the_merged_series() {
             &db,
             fp,
             "c624p4inj",
-            t + at * sec,
+            base_ns + at * sec,
             "x",
-            &format!(r#"{{"route":"r","v":"{v}"}}"#),
+            &format!(r#"{{"route":"r","v":"{value}"}}"#),
         )
         .await;
     }
-    let params = grid_624p4(t + 60 * sec, t + 60 * sec);
+    let params = grid_624p4(base_ns + 60 * sec, base_ns + 60 * sec);
     for (op, bits) in [
         ("sum_over_time", 0x3ff4cccccccccccdu64),
         ("rate", 0x3f962fc962fc9630),
@@ -13313,7 +13532,7 @@ async fn a_parent_sum_reduces_the_merged_series() {
                 got,
                 vec![(
                     vec![("route".to_string(), "r".to_string())],
-                    vec![(t + 60 * sec, bits)]
+                    vec![(base_ns + 60 * sec, bits)]
                 )],
                 "{query} (today's {todays})"
             );
@@ -13332,7 +13551,7 @@ async fn failed_and_undecided_values() {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let base_ns = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
     let sec = 1_000_000_000i64;
     // (service, fingerprint, the odd line's second and metadata)
     for (svc, fp, at, sm) in [
@@ -13348,27 +13567,27 @@ async fn failed_and_undecided_values() {
         land_stream_624(
             &admin,
             &db,
-            t,
+            base_ns,
             fp,
             svc,
             &format!(r#"{{"service_name":"{svc}"}}"#),
         )
         .await;
-        for s in [50, 110, 170] {
+        for at_s in [50, 110, 170] {
             land_line_624(
                 &admin,
                 &db,
                 fp,
                 svc,
-                t + s * sec,
+                base_ns + at_s * sec,
                 "x",
                 r#"{"lat":"2s","size":"3KB"}"#,
             )
             .await;
         }
-        land_line_624(&admin, &db, fp, svc, t + at * sec, "y", sm).await;
+        land_line_624(&admin, &db, fp, svc, base_ns + at * sec, "y", sm).await;
     }
-    let params = grid_624p4(t + 60 * sec, t + 180 * sec);
+    let params = grid_624p4(base_ns + 60 * sec, base_ns + 180 * sec);
     // (query, the reduced statement's code, today's route reads, the answer
     // is an error)
     let cases: [(&str, i32, bool, bool); 4] = [
@@ -13449,7 +13668,7 @@ async fn an_overflowing_compound_duration_fails_its_conversion() {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let base_ns = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
     let sec = 1_000_000_000i64;
     for (fp, svc, lat) in [
         (
@@ -13466,24 +13685,33 @@ async fn an_overflowing_compound_duration_fails_its_conversion() {
         land_stream_624(
             &admin,
             &db,
-            t,
+            base_ns,
             fp,
             svc,
             &format!(r#"{{"service_name":"{svc}"}}"#),
         )
         .await;
-        land_line_624(&admin, &db, fp, svc, t + 20 * sec, "x", r#"{"lat":"2s"}"#).await;
         land_line_624(
             &admin,
             &db,
             fp,
             svc,
-            t + 30 * sec,
+            base_ns + 20 * sec,
+            "x",
+            r#"{"lat":"2s"}"#,
+        )
+        .await;
+        land_line_624(
+            &admin,
+            &db,
+            fp,
+            svc,
+            base_ns + 30 * sec,
             "y",
             &format!(r#"{{"lat":"{lat}"}}"#),
         )
         .await;
-        let params = grid_624p4(t + 60 * sec, t + 60 * sec);
+        let params = grid_624p4(base_ns + 60 * sec, base_ns + 60 * sec);
         for todays in [false, true] {
             let query =
                 format!(r#"max_over_time({{service_name="{svc}"}} | unwrap duration(lat) [60s])"#);
@@ -13504,7 +13732,7 @@ async fn an_overflowing_compound_duration_fails_its_conversion() {
             let points: Vec<(i64, u64)> = got.iter().flat_map(|(_, p)| p.clone()).collect();
             assert_eq!(
                 points,
-                vec![(t + 60 * sec, 2f64.to_bits())],
+                vec![(base_ns + 60 * sec, 2f64.to_bits())],
                 "{query} (today's {todays}): the overflowing line is no sample"
             );
         }
@@ -13523,12 +13751,12 @@ async fn without_keeps_the_metadata_name_a_stream_label_shadows() {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let base_ns = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
     let sec = 1_000_000_000i64;
     land_stream_624(
         &admin,
         &db,
-        t,
+        base_ns,
         6_240_630,
         "c624p4zone",
         r#"{"service_name":"c624p4zone","zone":"a"}"#,
@@ -13537,7 +13765,7 @@ async fn without_keeps_the_metadata_name_a_stream_label_shadows() {
     land_stream_624(
         &admin,
         &db,
-        t,
+        base_ns,
         6_240_631,
         "c624p4zone",
         r#"{"service_name":"c624p4zone"}"#,
@@ -13548,7 +13776,7 @@ async fn without_keeps_the_metadata_name_a_stream_label_shadows() {
         &db,
         6_240_630,
         "c624p4zone",
-        t + 20 * sec,
+        base_ns + 20 * sec,
         "x",
         r#"{"v":"3","zone":"m"}"#,
     )
@@ -13558,12 +13786,12 @@ async fn without_keeps_the_metadata_name_a_stream_label_shadows() {
         &db,
         6_240_631,
         "c624p4zone",
-        t + 30 * sec,
+        base_ns + 30 * sec,
         "x",
         r#"{"v":"4","zone":"n"}"#,
     )
     .await;
-    let params = grid_624p4(t + 60 * sec, t + 60 * sec);
+    let params = grid_624p4(base_ns + 60 * sec, base_ns + 60 * sec);
     let query = r#"max_over_time({service_name="c624p4zone"} | unwrap v [60s]) without (zone)"#;
     let comment = format!("c624p4t14-{}", uuid::Uuid::new_v4().simple());
     let got = run_624(
@@ -13583,10 +13811,13 @@ async fn without_keeps_the_metadata_name_a_stream_label_shadows() {
     assert_eq!(
         got,
         vec![
-            (vec![svc.clone()], vec![(t + 60 * sec, 4f64.to_bits())]),
+            (
+                vec![svc.clone()],
+                vec![(base_ns + 60 * sec, 4f64.to_bits())]
+            ),
             (
                 vec![svc, ("zone_extracted".to_string(), "m".to_string())],
-                vec![(t + 60 * sec, 3f64.to_bits())]
+                vec![(base_ns + 60 * sec, 3f64.to_bits())]
             ),
         ]
     );
@@ -13629,12 +13860,12 @@ async fn an_empty_window_emits_no_point_for_any_reducer() {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let base_ns = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
     let sec = 1_000_000_000i64;
     land_stream_624(
         &admin,
         &db,
-        t,
+        base_ns,
         6_240_640,
         "c624p4gap",
         r#"{"service_name":"c624p4gap"}"#,
@@ -13646,13 +13877,13 @@ async fn an_empty_window_emits_no_point_for_any_reducer() {
             &db,
             6_240_640,
             "c624p4gap",
-            t + at * sec,
+            base_ns + at * sec,
             "x",
             r#"{"v":"2"}"#,
         )
         .await;
     }
-    let params = grid_624p4(t + 60 * sec, t + 180 * sec);
+    let params = grid_624p4(base_ns + 60 * sec, base_ns + 180 * sec);
     let mut comments: Vec<String> = Vec::new();
     for op in REDUCERS_624P4 {
         let query = format!(r#"{op}{{service_name="c624p4gap"}} | unwrap v [60s])"#);
@@ -13674,7 +13905,7 @@ async fn an_empty_window_emits_no_point_for_any_reducer() {
                 .collect();
             assert_eq!(
                 at,
-                vec![t + 60 * sec, t + 180 * sec],
+                vec![base_ns + 60 * sec, base_ns + 180 * sec],
                 "{query} (today's {todays})"
             );
             let comment = (!todays).then(|| format!("c624p4t15-{}", uuid::Uuid::new_v4().simple()));
@@ -13683,7 +13914,7 @@ async fn an_empty_window_emits_no_point_for_any_reducer() {
                 hooks_624(todays, None, None),
                 comment.as_deref(),
                 &query,
-                t + 120 * sec,
+                base_ns + 120 * sec,
             )
             .await
             .unwrap_or_else(|e| panic!("{query}: {e}"));
@@ -13718,7 +13949,7 @@ async fn a_single_sample_counter_window_is_zero() {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let base_ns = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
     let sec = 1_000_000_000i64;
     for (fp, svc, lines) in [
         (6_240_650u64, "c624p4one", vec![(10, "42")]),
@@ -13727,26 +13958,26 @@ async fn a_single_sample_counter_window_is_zero() {
         land_stream_624(
             &admin,
             &db,
-            t,
+            base_ns,
             fp,
             svc,
             &format!(r#"{{"service_name":"{svc}"}}"#),
         )
         .await;
-        for (at, c) in lines {
+        for (at, counter) in lines {
             land_line_624(
                 &admin,
                 &db,
                 fp,
                 svc,
-                t + at * sec,
+                base_ns + at * sec,
                 "x",
-                &format!(r#"{{"c":"{c}"}}"#),
+                &format!(r#"{{"c":"{counter}"}}"#),
             )
             .await;
         }
     }
-    let params = grid_624p4(t + 60 * sec, t + 60 * sec);
+    let params = grid_624p4(base_ns + 60 * sec, base_ns + 60 * sec);
     for (svc, want) in [("c624p4one", 0.0f64), ("c624p4two", 2.0)] {
         let query = format!(r#"rate_counter({{service_name="{svc}"}} | unwrap c [60s])"#);
         for todays in [false, true] {
@@ -13756,7 +13987,7 @@ async fn a_single_sample_counter_window_is_zero() {
             let points: Vec<(i64, u64)> = got.iter().flat_map(|(_, p)| p.clone()).collect();
             assert_eq!(
                 points,
-                vec![(t + 60 * sec, want.to_bits())],
+                vec![(base_ns + 60 * sec, want.to_bits())],
                 "{query} (today's {todays})"
             );
         }
@@ -13776,8 +14007,8 @@ async fn a_reduced_query_answers_wherever_todays_route_answers() {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 4 * 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
-    seed_cap_streams_624(&admin, &db, t, 200).await;
+    let base_ns = ((now_ns() - 4 * 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    seed_cap_streams_624(&admin, &db, base_ns, 200).await;
     exec_624(
         &admin,
         &format!(
@@ -13787,7 +14018,7 @@ async fn a_reduced_query_answers_wherever_todays_route_answers() {
         ),
     )
     .await;
-    let params = grid_624p4(t, t + 600_000_000_000);
+    let params = grid_624p4(base_ns, base_ns + 600_000_000_000);
     let sel = r#"{service_name="c624cap"}"#;
     for range in ["60s", "150s"] {
         for query in [
@@ -13906,11 +14137,11 @@ async fn instant_queries_with_a_pipeline_are_answered_in_the_database() {
             uuid::Uuid::new_v4().simple()
         )))
         .await;
-        let t = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+        let base_ns = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
         land_stream_624(
             &admin,
             &db,
-            t,
+            base_ns,
             6_240_660,
             "c624p5lf",
             r#"{"service_name":"c624p5lf"}"#,
@@ -13923,7 +14154,7 @@ async fn instant_queries_with_a_pipeline_are_answered_in_the_database() {
                     &db,
                     6_240_660,
                     "c624p5lf",
-                    t + (i as i64 + 1) * 1_000_000_000,
+                    base_ns + (i as i64 + 1) * 1_000_000_000,
                     body,
                     "",
                 )
@@ -14038,26 +14269,32 @@ fn conversion_texts_624p4(count: usize) -> Vec<String> {
     };
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
-        let i = next() % 100_000;
-        let f = next() % 1_000;
-        let x = next() % 40;
-        let u = DURATION_UNITS[(next() % 8) as usize];
-        let mut b = BYTES_UNITS[(next() % 25) as usize].to_string();
+        let whole = next() % 100_000;
+        let fraction = next() % 1_000;
+        let small = next() % 40;
+        let unit = DURATION_UNITS[(next() % 8) as usize];
+        let mut bytes_unit = BYTES_UNITS[(next() % 25) as usize].to_string();
         if next() % 2 == 0 {
-            b = b.to_uppercase();
+            bytes_unit = bytes_unit.to_uppercase();
         }
         let text = match next() % 11 {
-            0 => format!("{i}"),
-            1 => format!("{i}.{f}"),
-            2 => format!("-{i}.{f}"),
-            3 => format!("{i}e{}", x as i64 - 20),
-            4 => format!(".{f}"),
-            5 => format!("{i}{u}"),
-            6 => format!("{i}.{f}{u}"),
-            7 => format!("{}h{}m{}.{}s", i % 100, f % 60, x, next() % 1000),
-            8 => format!("{i}{b}"),
-            9 => format!("{i} {b}"),
-            _ => format!("{i}.{f}{b}"),
+            0 => format!("{whole}"),
+            1 => format!("{whole}.{fraction}"),
+            2 => format!("-{whole}.{fraction}"),
+            3 => format!("{whole}e{}", small as i64 - 20),
+            4 => format!(".{fraction}"),
+            5 => format!("{whole}{unit}"),
+            6 => format!("{whole}.{fraction}{unit}"),
+            7 => format!(
+                "{}h{}m{}.{}s",
+                whole % 100,
+                fraction % 60,
+                small,
+                next() % 1000
+            ),
+            8 => format!("{whole}{bytes_unit}"),
+            9 => format!("{whole} {bytes_unit}"),
+            _ => format!("{whole}.{fraction}{bytes_unit}"),
         };
         out.push(text);
     }
@@ -14075,7 +14312,8 @@ async fn the_database_conversions_are_todays_routes_where_they_decide() {
     use pulsus_read::logql::sql::{UnwrapConversion, reduced_conversion_columns};
     #[derive(Row, serde::Serialize, serde::Deserialize, Debug)]
     struct Decided {
-        i: u32,
+        #[serde(rename = "i")]
+        id: u32,
         ut: String,
         us: u8,
         uv: f64,
@@ -14166,7 +14404,7 @@ async fn the_database_conversions_are_todays_routes_where_they_decide() {
                     }
                     _ => {}
                 }
-                if row.us <= 1 && (row.i as usize) < generated.len() {
+                if row.us <= 1 && (row.id as usize) < generated.len() {
                     decided_generated += 1;
                 }
             }
@@ -14338,13 +14576,13 @@ fn reference_route_624p4b(text: &str) -> Option<String> {
     }
     let mut out = String::new();
     let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
+    while let Some(character) = chars.next() {
+        if character == '\\' {
             if let Some(n) = chars.next() {
                 out.push(n);
             }
         } else {
-            out.push(c);
+            out.push(character);
         }
     }
     Some(out)
@@ -14374,7 +14612,8 @@ async fn the_value_readers_are_the_references_extraction() {
         st: u8,
         pu: u8,
         ut: String,
-        v: f64,
+        #[serde(rename = "v")]
+        value: f64,
         pk: Vec<(String, String)>,
     }
     let lines = fixture_rows_624p4b(&unwrap_parsers_fixture_624p4b("lines.tsv"));
@@ -14383,10 +14622,10 @@ async fn the_value_readers_are_the_references_extraction() {
     let undecided: std::collections::BTreeSet<(u32, u32)> =
         fixture_rows_624p4b(&unwrap_parsers_fixture_624p4b("undecided.tsv"))
             .iter()
-            .map(|f| {
+            .map(|cells| {
                 (
-                    f[0].parse().expect("query id"),
-                    f[1].parse().expect("line id"),
+                    cells[0].parse().expect("query id"),
+                    cells[1].parse().expect("line id"),
                 )
             })
             .collect();
@@ -14412,11 +14651,11 @@ async fn the_value_readers_are_the_references_extraction() {
     for chunk in lines.chunks(500) {
         let values = chunk
             .iter()
-            .map(|f| {
+            .map(|cells| {
                 format!(
                     "({}, {})",
-                    f[0],
-                    literal(&reference_line_624p4b(&f[2])).as_sql()
+                    cells[0],
+                    literal(&reference_line_624p4b(&cells[2])).as_sql()
                 )
             })
             .collect::<Vec<_>>()
@@ -14442,12 +14681,12 @@ async fn the_value_readers_are_the_references_extraction() {
         })
         .expect("compile | logfmt");
     let mut ours: std::collections::HashMap<(u32, u32), Decided> = std::collections::HashMap::new();
-    for q in &queries {
-        let qid: u32 = q[0].parse().expect("query id");
-        let value = fixture_value_624p4b(&q[2]);
+    for probe in &queries {
+        let qid: u32 = probe[0].parse().expect("query id");
+        let value = fixture_value_624p4b(&probe[2]);
         let columns =
             reduced_parser_columns(&value, &ReducedKeyColumns::default(), value.conversion)
-                .unwrap_or_else(|e| panic!("{}: {e:?}", q[2]));
+                .unwrap_or_else(|e| panic!("{}: {e:?}", probe[2]));
         let sql = format!(
             "SELECT id, st, pu, ut, v, pk FROM (WITH {columns} SELECT id, st, pu, ut, v, pk \
              FROM (SELECT id, body, '' AS structured_metadata, toUInt128(0) AS fingerprint \
@@ -14459,9 +14698,9 @@ async fn the_value_readers_are_the_references_extraction() {
         let mut stream = admin
             .query_stream::<Decided>(&sql, &QuerySettings::new())
             .await
-            .unwrap_or_else(|e| panic!("{}: {e}\n{sql}", q[2]));
+            .unwrap_or_else(|e| panic!("{}: {e}\n{sql}", probe[2]));
         while let Some(row) = stream.next().await {
-            let row = row.unwrap_or_else(|e| panic!("{}: {e}", q[2]));
+            let row = row.unwrap_or_else(|e| panic!("{}: {e}", probe[2]));
             ours.insert((qid, row.id), row);
         }
         drop(stream);
@@ -14470,10 +14709,10 @@ async fn the_value_readers_are_the_references_extraction() {
     let mut left: std::collections::BTreeSet<(u32, u32)> = std::collections::BTreeSet::new();
     let mut wrong: Vec<String> = Vec::new();
     let mut decided: std::collections::BTreeMap<u32, usize> = std::collections::BTreeMap::new();
-    for o in &outcomes {
+    for reference_row in &outcomes {
         let key: (u32, u32) = (
-            o[0].parse().expect("query id"),
-            o[1].parse().expect("line id"),
+            reference_row[0].parse().expect("query id"),
+            reference_row[1].parse().expect("line id"),
         );
         let row = ours
             .get(&key)
@@ -14493,8 +14732,8 @@ async fn the_value_readers_are_the_references_extraction() {
                 Some(ReducedParser::Logfmt { .. }) => {
                     let fields = row.pk.first().map(|(_, f)| f.as_str()).unwrap_or("");
                     let out = logfmt.run(fields, &[], 0).expect("run | logfmt");
-                    out.and_then(|o| {
-                        o.labels
+                    out.and_then(|kept| {
+                        kept.labels
                             .iter()
                             .find(|(k, _)| k.as_ref() == "route")
                             .map(|(_, v)| v.to_string())
@@ -14507,11 +14746,11 @@ async fn the_value_readers_are_the_references_extraction() {
                     .map(|(_, v)| v.clone()),
             }
             .filter(|r| !r.is_empty());
-            format!("{:016x} {route:?}", row.v.to_bits())
+            format!("{:016x} {route:?}", row.value.to_bits())
         };
-        let reference = match o[2].split_once(' ') {
+        let reference = match reference_row[2].split_once(' ') {
             Some((bits, route)) => format!("{bits} {:?}", reference_route_624p4b(route)),
-            None => o[2].clone(),
+            None => reference_row[2].clone(),
         };
         if ours_outcome != reference {
             wrong.push(format!(
@@ -14565,8 +14804,8 @@ async fn seed_parser_corpus_624p4b() -> (ChClient, String, i64) {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
-    let month = format!("toStartOfMonth(toDate(fromUnixTimestamp64Nano(toInt64({t}))))");
+    let base_ns = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let month = format!("toStartOfMonth(toDate(fromUnixTimestamp64Nano(toInt64({base_ns}))))");
     exec_624(
         &admin,
         &format!(
@@ -14578,9 +14817,9 @@ async fn seed_parser_corpus_624p4b() -> (ChClient, String, i64) {
         ),
     )
     .await;
-    // `s` the stream, `i` the second, `k` the value seed.
+    // `s` the stream, `i` the second, `value_seed` the value seed.
     for tie in [false, true] {
-        let (k, filter) = if tie {
+        let (value_seed, filter) = if tie {
             ("(i * 7 + s * 13 + 5)", "WHERE i % 37 = 0")
         } else {
             ("(i * 7 + s * 13)", "")
@@ -14590,7 +14829,7 @@ async fn seed_parser_corpus_624p4b() -> (ChClient, String, i64) {
             &format!(
                 "INSERT INTO {db}.log_landing {LANDING_624P4} \
                  SELECT toUnixTimestamp64Milli(now64(3)), 0, if(s < 10, 'c624p4bj', 'c624p4bl'), \
-                 toUInt128(6240600 + s), toInt64({t}) + toInt64(i) * 1000000000, 0, \
+                 toUInt128(6240600 + s), toInt64({base_ns}) + toInt64(i) * 1000000000, 0, \
                  if(s < 10, \
                    concat('{{\"request_id\":\"', rid, '\",\"status\":', toString(status), \
                      ',\"route\":\"', route, '\",\"latency\":', \
@@ -14599,27 +14838,27 @@ async fn seed_parser_corpus_624p4b() -> (ChClient, String, i64) {
                      ' latency=', lat)), \
                  '', toDate(0), '', 0, '', 0 \
                  FROM (SELECT intDiv(number, 600) AS s, number % 600 + 1 AS i, \
-                       {k} % 5 AS kind, \
-                       multiIf(kind = 0, toString({k} % 997 + 1), \
-                               kind = 1, concat(toString({k} % 50 + 1), '.', toString({k} % 9 + 1)), \
-                               kind = 2, multiIf({k} % 3 = 0, concat(toString({k} % 900 + 1), 'ms'), \
-                                                 {k} % 3 = 1, concat(toString({k} % 50 + 1), '.5s'), \
-                                                 concat(toString({k} % 5 + 1), 'm')), \
-                               kind = 3, multiIf({k} % 3 = 0, concat(toString({k} % 900 + 1), 'KB'), \
-                                                 {k} % 3 = 1, concat(toString({k} % 50 + 1), 'MiB'), \
-                                                 concat(toString({k} % 10000 + 1), 'b')), \
-                               toString({k} % 400 + 1)) AS lat, \
-                       if({k} % 2 = 0, toString({k} % 999 + 1), \
-                          concat(toString({k} % 99 + 1), '.', leftPad(toString({k} % 100), 2, '0'))) AS ab, \
+                       {value_seed} % 5 AS kind, \
+                       multiIf(kind = 0, toString({value_seed} % 997 + 1), \
+                               kind = 1, concat(toString({value_seed} % 50 + 1), '.', toString({value_seed} % 9 + 1)), \
+                               kind = 2, multiIf({value_seed} % 3 = 0, concat(toString({value_seed} % 900 + 1), 'ms'), \
+                                                 {value_seed} % 3 = 1, concat(toString({value_seed} % 50 + 1), '.5s'), \
+                                                 concat(toString({value_seed} % 5 + 1), 'm')), \
+                               kind = 3, multiIf({value_seed} % 3 = 0, concat(toString({value_seed} % 900 + 1), 'KB'), \
+                                                 {value_seed} % 3 = 1, concat(toString({value_seed} % 50 + 1), 'MiB'), \
+                                                 concat(toString({value_seed} % 10000 + 1), 'b')), \
+                               toString({value_seed} % 400 + 1)) AS lat, \
+                       if({value_seed} % 2 = 0, toString({value_seed} % 999 + 1), \
+                          concat(toString({value_seed} % 99 + 1), '.', leftPad(toString({value_seed} % 100), 2, '0'))) AS ab, \
                        ['ra', 'rb', 'rc', 'rd'][(i + s) % 4 + 1] AS route, \
-                       [200, 404, 500][{k} % 3 + 1] AS status, \
-                       hex({k} * 1000 + s) AS rid \
+                       [200, 404, 500][{value_seed} % 3 + 1] AS status, \
+                       hex({value_seed} * 1000 + s) AS rid \
                        FROM numbers(20 * 600) {filter})"
             ),
         )
         .await;
     }
-    (admin, db, t)
+    (admin, db, base_ns)
 }
 
 /// T1's lowered queries of part 4b over `c624p4b` at `range`, each with
@@ -14704,7 +14943,7 @@ fn parser_queries_624p4b(range: &str) -> Vec<String> {
 #[tokio::test]
 async fn unwrap_after_a_parser_answers_as_todays_route() {
     skip_unless_live!();
-    let (admin, db, t) = seed_parser_corpus_624p4b().await;
+    let (admin, db, base_ns) = seed_parser_corpus_624p4b().await;
     // Non-vacuous: both kinds of tie, each between two values.
     for service in ["c624p4bj", "c624p4bl"] {
         let same_stream = count_624p4(
@@ -14734,7 +14973,7 @@ async fn unwrap_after_a_parser_answers_as_todays_route() {
         );
     }
 
-    let params = grid_624p4(t, t + 600_000_000_000);
+    let params = grid_624p4(base_ns, base_ns + 600_000_000_000);
     let mut comments: Vec<(String, bool)> = Vec::new();
     let mut nonempty = 0usize;
     let mut total = 0usize;
@@ -14771,7 +15010,7 @@ async fn unwrap_after_a_parser_answers_as_todays_route() {
     assert_eq!(nonempty, total, "every query answers");
 
     // (b) the nested path.
-    let instant_at = t + 600_000_000_000;
+    let instant_at = base_ns + 600_000_000_000;
     let nested = [
         r#"max_over_time({service_name="c624p4bj"} | json x="a.b", route="route" | unwrap x [60s])"#,
         r#"sum by (route) (sum_over_time({service_name="c624p4bj"} | json x="a.b", route="route" | unwrap x [60s]))"#,
@@ -14866,11 +15105,11 @@ async fn unwrap_after_a_parser_answers_as_todays_route() {
 /// `(reduced, today's read, exception code)`.
 fn statement_kinds_624p4b(rows: &[CommentedRow624]) -> Vec<(&'static str, i32)> {
     rows.iter()
-        .filter_map(|r| {
-            if is_reduced_624p4(&r.query) {
-                Some(("reduced", r.exception_code))
-            } else if is_todays_624(&r.query) {
-                Some(("today", r.exception_code))
+        .filter_map(|row| {
+            if is_reduced_624p4(&row.query) {
+                Some(("reduced", row.exception_code))
+            } else if is_todays_624(&row.query) {
+                Some(("today", row.exception_code))
             } else {
                 None
             }
@@ -14901,7 +15140,7 @@ async fn a_stream_labelled_x_reads_the_label() {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let base_ns = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
     let sec = 1_000_000_000i64;
     for (fp, service, labels) in [
         (
@@ -14920,7 +15159,7 @@ async fn a_stream_labelled_x_reads_the_label() {
             r#"{"app":"c","service_name":"c624p4bt6c"}"#,
         ),
     ] {
-        land_stream_624(&admin, &db, t, fp, service, labels).await;
+        land_stream_624(&admin, &db, base_ns, fp, service, labels).await;
     }
     let line = r#"{"x":3,"route":"r"}"#;
     land_line_624(
@@ -14928,42 +15167,51 @@ async fn a_stream_labelled_x_reads_the_label() {
         &db,
         6240701,
         "c624p4bt6a",
-        t + 30 * sec,
+        base_ns + 30 * sec,
         line,
         r#"{"x":"5"}"#,
     )
     .await;
-    land_line_624(&admin, &db, 6240702, "c624p4bt6a", t + 30 * sec, line, "").await;
+    land_line_624(
+        &admin,
+        &db,
+        6240702,
+        "c624p4bt6a",
+        base_ns + 30 * sec,
+        line,
+        "",
+    )
+    .await;
     land_line_624(
         &admin,
         &db,
         6240703,
         "c624p4bt6c",
-        t + 30 * sec,
+        base_ns + 30 * sec,
         line,
         r#"{"x":"5"}"#,
     )
     .await;
-    let params = grid_624p4(t + 60 * sec, t + 60 * sec);
+    let params = grid_624p4(base_ns + 60 * sec, base_ns + 60 * sec);
 
     // (a)
-    let q = r#"sum by (route) (sum_over_time({app="a"} | json | unwrap x [60s]))"#;
+    let query = r#"sum by (route) (sum_over_time({app="a"} | json | unwrap x [60s]))"#;
     let lowered_comment = format!("c624p4bt6-{}", uuid::Uuid::new_v4().simple());
     let lowered = run_624(
         &db,
         hooks_624(false, None, None),
         Some(&lowered_comment),
-        q,
+        query,
         &params,
     )
     .await;
-    let todays = run_624(&db, hooks_624(true, None, None), None, q, &params).await;
-    same_outcome_624(q, &lowered, &todays);
+    let todays = run_624(&db, hooks_624(true, None, None), None, query, &params).await;
+    same_outcome_624(query, &lowered, &todays);
     let want: Vec<AnswerSeries> = vec![(
         vec![("route".to_string(), "r".to_string())],
-        vec![(t + 60 * sec, 10f64.to_bits())],
+        vec![(base_ns + 60 * sec, 10f64.to_bits())],
     )];
-    assert_eq!(lowered.as_ref().ok(), Some(&want), "{q}: 7 + 3");
+    assert_eq!(lowered.as_ref().ok(), Some(&want), "{query}: 7 + 3");
 
     // (b)
     let q_b = r#"max_over_time({app="a"} | unwrap x [60s])"#;
@@ -14984,7 +15232,7 @@ async fn a_stream_labelled_x_reads_the_label() {
             ("service_name".to_string(), "c624p4bt6a".to_string()),
             ("x_extracted".to_string(), "5".to_string()),
         ],
-        vec![(t + 60 * sec, 7f64.to_bits())],
+        vec![(base_ns + 60 * sec, 7f64.to_bits())],
     )];
     assert_eq!(
         lowered_b.as_ref().ok(),
@@ -15012,7 +15260,7 @@ async fn a_stream_labelled_x_reads_the_label() {
         hooks_624(false, None, None),
         Some(&c_comment),
         q_c,
-        t + 31 * sec,
+        base_ns + 31 * sec,
     )
     .await;
     assert_eq!(
@@ -15035,7 +15283,7 @@ async fn a_stream_labelled_x_reads_the_label() {
     )
     .await;
     let kinds = |c: &str| statement_kinds_624p4b(logged.get(c).map(Vec::as_slice).unwrap_or(&[]));
-    assert_eq!(kinds(&lowered_comment), vec![("reduced", 0)], "{q}");
+    assert_eq!(kinds(&lowered_comment), vec![("reduced", 0)], "{query}");
     assert_eq!(kinds(&b_comment), vec![("reduced", 0)], "{q_b}");
     assert!(
         !kinds(&bp_comment).iter().any(|(k, _)| *k == "reduced"),
@@ -15072,9 +15320,9 @@ async fn undecided_parser_rows_answer_on_todays_route() {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let base_ns = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
     let sec = 1_000_000_000i64;
-    let at = t + 60 * sec;
+    let at = base_ns + 60 * sec;
     // (service, lines)
     let streams: [(&str, &[&str]); 5] = [
         ("c624p4bt7a", &[r#"{"x":1"#, r#"{"x":2,"route":"r"}"#]),
@@ -15088,7 +15336,7 @@ async fn undecided_parser_rows_answer_on_todays_route() {
         land_stream_624(
             &admin,
             &db,
-            t,
+            base_ns,
             fp,
             service,
             &format!(r#"{{"service_name":"{service}"}}"#),
@@ -15100,7 +15348,7 @@ async fn undecided_parser_rows_answer_on_todays_route() {
                 &db,
                 fp,
                 service,
-                t + (10 + j as i64) * sec,
+                base_ns + (10 + j as i64) * sec,
                 line,
                 "",
             )
@@ -15188,12 +15436,12 @@ async fn the_w4_statement_is_gone() {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let base_ns = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
     let sec = 1_000_000_000i64;
     land_stream_624(
         &admin,
         &db,
-        t,
+        base_ns,
         6240720,
         "c624p4bt9",
         r#"{"service_name":"c624p4bt9"}"#,
@@ -15208,50 +15456,52 @@ async fn the_w4_statement_is_gone() {
             &db,
             6240720,
             "c624p4bt9",
-            t + (10 + j as i64) * sec,
+            base_ns + (10 + j as i64) * sec,
             line,
             "",
         )
         .await;
     }
-    let s = r#"{service_name="c624p4bt9"}"#;
+    let selector = r#"{service_name="c624p4bt9"}"#;
     let shapes = [
-        format!(r#"sum_over_time({s} | json lat="latency", c="code" | unwrap lat [1m])"#),
-        format!(r#"avg_over_time({s} | json lat="latency", c="code" | unwrap lat [1m]) by (c)"#),
+        format!(r#"sum_over_time({selector} | json lat="latency", c="code" | unwrap lat [1m])"#),
         format!(
-            r#"avg_over_time({s} | json lat="latency", c="code" | unwrap lat [1m]) without (c)"#
+            r#"avg_over_time({selector} | json lat="latency", c="code" | unwrap lat [1m]) by (c)"#
         ),
-        format!(r#"sum by (code) (sum_over_time({s} | json | unwrap latency [1m]))"#),
-        format!(r#"avg_over_time({s} | json | unwrap latency [1m]) by (code)"#),
+        format!(
+            r#"avg_over_time({selector} | json lat="latency", c="code" | unwrap lat [1m]) without (c)"#
+        ),
+        format!(r#"sum by (code) (sum_over_time({selector} | json | unwrap latency [1m]))"#),
+        format!(r#"avg_over_time({selector} | json | unwrap latency [1m]) by (code)"#),
     ];
     let engine = LogQlEngine::new(
         data_client(&db).await,
         engine_config(&db, 64 * 1024 * 1024),
         pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
     );
-    let params = grid_624p4(t + 60 * sec, t + 60 * sec);
-    for q in &shapes {
+    let params = grid_624p4(base_ns + 60 * sec, base_ns + 60 * sec);
+    for query in &shapes {
         let (_, _, explain) = engine
-            .query_explained(&parse(q).expect("parse"), &params)
+            .query_explained(&parse(query).expect("parse"), &params)
             .await
-            .unwrap_or_else(|e| panic!("{q}: {e}"));
+            .unwrap_or_else(|e| panic!("{query}: {e}"));
         let reads: Vec<&str> = explain
             .stages
             .iter()
             .filter(|s| s.name == "metric_read")
             .map(|s| s.sql.as_str())
             .collect();
-        assert!(!reads.is_empty(), "{q}: a metric read is reported");
+        assert!(!reads.is_empty(), "{query}: a metric read is reported");
         for sql in &reads {
             assert!(
                 !sql.contains("uw_r"),
-                "{q}: the group key statement is reported:\n{sql}"
+                "{query}: the group key statement is reported:\n{sql}"
             );
         }
         let last = reads[reads.len() - 1];
         assert!(
             is_reduced_624p4(last) || is_todays_624(last),
-            "{q}: the reduced statement or today's read:\n{last}"
+            "{query}: the reduced statement or today's read:\n{last}"
         );
     }
     drop_db_624(&admin, &db).await;
@@ -15331,10 +15581,10 @@ fn is_blank_624p8(query: &str) -> bool {
 /// "kept": the statement groups by `structured_metadata`, in the bucketed,
 /// the instant or the sliding form.
 fn is_kept_624p8(query: &str) -> bool {
-    let q = statement_text_624p8(query);
-    q.contains("GROUP BY fingerprint, bucket_ns, structured_metadata")
-        || q.ends_with("GROUP BY fingerprint, structured_metadata")
-        || q.contains("PARTITION BY fingerprint, structured_metadata ORDER BY")
+    let statement_text = statement_text_624p8(query);
+    statement_text.contains("GROUP BY fingerprint, bucket_ns, structured_metadata")
+        || statement_text.ends_with("GROUP BY fingerprint, structured_metadata")
+        || statement_text.contains("PARTITION BY fingerprint, structured_metadata ORDER BY")
 }
 
 /// The part 8 fixture: three streams of `c624m` and one of `c624x`, nine
@@ -15352,7 +15602,7 @@ async fn seed_624p8(name: &str) -> (ChClient, String, i64) {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let base_ns = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
     let sec = 1_000_000_000i64;
     let svc = "c624m";
     for (fp, labels) in [
@@ -15360,12 +15610,12 @@ async fn seed_624p8(name: &str) -> (ChClient, String, i64) {
         (802u64, r#"{"app":"a","host":"h2","service_name":"c624m"}"#),
         (803u64, r#"{"app":"a","service_name":"c624m"}"#),
     ] {
-        land_stream_624(&admin, &db, t, fp, svc, labels).await;
+        land_stream_624(&admin, &db, base_ns, fp, svc, labels).await;
     }
     land_stream_624(
         &admin,
         &db,
-        t,
+        base_ns,
         804,
         "c624x",
         r#"{"app":"a","host":"h1","host_extracted":"s","service_name":"c624x"}"#,
@@ -15376,12 +15626,12 @@ async fn seed_624p8(name: &str) -> (ChClient, String, i64) {
         &db,
         804,
         "c624x",
-        t - 20 * sec,
+        base_ns - 20 * sec,
         "l8",
         r#"{"host":"zz"}"#,
     )
     .await;
-    land_line_624(&admin, &db, 804, "c624x", t - 10 * sec, "l9", "").await;
+    land_line_624(&admin, &db, 804, "c624x", base_ns - 10 * sec, "l9", "").await;
     for (fp, body, offset_s, sm) in [
         (801u64, "l1", 50i64, r#"{"lvl":"info"}"#),
         (801, "l2", 40, r#"{"lvl":"warn"}"#),
@@ -15391,19 +15641,22 @@ async fn seed_624p8(name: &str) -> (ChClient, String, i64) {
         (803, "l6", 25, r#"{"host":"h9"}"#),
         (803, "l7", 15, ""),
     ] {
-        land_line_624(&admin, &db, fp, svc, t - offset_s * sec, body, sm).await;
+        land_line_624(&admin, &db, fp, svc, base_ns - offset_s * sec, body, sm).await;
     }
-    (admin, db, t)
+    (admin, db, base_ns)
 }
 
 /// One series of an expected answer: its labels and `(at, value)` points.
 fn series_624p8(labels: &[(&str, &str)], points: &[(i64, f64)]) -> AnswerSeries {
-    let mut l: Vec<(String, String)> = labels
+    let mut sorted_labels: Vec<(String, String)> = labels
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-    l.sort();
-    (l, points.iter().map(|(t, v)| (*t, v.to_bits())).collect())
+    sorted_labels.sort();
+    (
+        sorted_labels,
+        points.iter().map(|(t, v)| (*t, v.to_bits())).collect(),
+    )
 }
 
 /// What a part 8 query's statement must be.
@@ -15425,15 +15678,15 @@ enum Statement624p8 {
 #[tokio::test]
 async fn the_counting_statements_read_metadata_only_when_the_answer_needs_it() {
     skip_unless_live!();
-    let (admin, db, t) = seed_624p8("t81").await;
+    let (admin, db, base_ns) = seed_624p8("t81").await;
     let sec = 1_000_000_000i64;
-    let a = r#"{service_name="c624m"}"#;
-    let h = r#"{service_name="c624m", host=~"h.+"}"#;
-    let x = r#"{service_name="c624x"}"#;
-    let at_t = |v: f64| vec![(t, v)];
+    let plain = r#"{service_name="c624m"}"#;
+    let by_host = r#"{service_name="c624m", host=~"h.+"}"#;
+    let no_metadata = r#"{service_name="c624x"}"#;
+    let at_t = |v: f64| vec![(base_ns, v)];
     let grid = |end_ns: i64| QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t,
+            start_ns: base_ns,
             end_ns,
             step_ns: 60_000_000_000,
         },
@@ -15455,8 +15708,8 @@ async fn the_counting_statements_read_metadata_only_when_the_answer_needs_it() {
     let rows: Vec<Row624p8> = vec![
         (
             "Q1",
-            format!(r#"sum by (host) (count_over_time({a} |= "l" [1m]))"#),
-            t,
+            format!(r#"sum by (host) (count_over_time({plain} |= "l" [1m]))"#),
+            base_ns,
             vec![
                 series_624p8(&host("h1"), &at_t(3.0)),
                 series_624p8(&host("h2"), &at_t(2.0)),
@@ -15467,8 +15720,8 @@ async fn the_counting_statements_read_metadata_only_when_the_answer_needs_it() {
         ),
         (
             "Q2",
-            format!(r#"sum by (host) (count_over_time({h} |= "l" [1m]))"#),
-            t,
+            format!(r#"sum by (host) (count_over_time({by_host} |= "l" [1m]))"#),
+            base_ns,
             vec![
                 series_624p8(&host("h1"), &at_t(3.0)),
                 series_624p8(&host("h2"), &at_t(2.0)),
@@ -15477,15 +15730,15 @@ async fn the_counting_statements_read_metadata_only_when_the_answer_needs_it() {
         ),
         (
             "Q3",
-            format!(r#"sum(count_over_time({a} |= "l" [1m]))"#),
-            t,
+            format!(r#"sum(count_over_time({plain} |= "l" [1m]))"#),
+            base_ns,
             vec![series_624p8(&[], &at_t(7.0))],
             Statement624p8::Blank,
         ),
         (
             "Q4",
-            format!(r#"sum by (lvl) (count_over_time({a} |= "l" [1m]))"#),
-            t,
+            format!(r#"sum by (lvl) (count_over_time({plain} |= "l" [1m]))"#),
+            base_ns,
             vec![
                 series_624p8(&[("lvl", "info")], &at_t(2.0)),
                 series_624p8(&[("lvl", "warn")], &at_t(1.0)),
@@ -15495,8 +15748,8 @@ async fn the_counting_statements_read_metadata_only_when_the_answer_needs_it() {
         ),
         (
             "Q5",
-            format!(r#"sum by (host_extracted) (count_over_time({h} |= "l" [1m]))"#),
-            t,
+            format!(r#"sum by (host_extracted) (count_over_time({by_host} |= "l" [1m]))"#),
+            base_ns,
             vec![
                 series_624p8(&[("host_extracted", "zz")], &at_t(1.0)),
                 series_624p8(&[], &at_t(4.0)),
@@ -15505,8 +15758,8 @@ async fn the_counting_statements_read_metadata_only_when_the_answer_needs_it() {
         ),
         (
             "Q6",
-            format!(r#"sum without (app) (count_over_time({h} |= "l" [1m]))"#),
-            t,
+            format!(r#"sum without (app) (count_over_time({by_host} |= "l" [1m]))"#),
+            base_ns,
             vec![
                 one(&[("host", "h1"), ("lvl", "info"), ("service_name", "c624m")]),
                 one(&[("host", "h1"), ("lvl", "warn"), ("service_name", "c624m")]),
@@ -15522,15 +15775,15 @@ async fn the_counting_statements_read_metadata_only_when_the_answer_needs_it() {
         ),
         (
             "Q7",
-            format!(r#"max by (host) (count_over_time({h} |= "l" [1m]))"#),
-            t,
+            format!(r#"max by (host) (count_over_time({by_host} |= "l" [1m]))"#),
+            base_ns,
             vec![one(&host("h1")), one(&host("h2"))],
             Statement624p8::Kept,
         ),
         (
             "Q8",
-            format!(r#"count_over_time({h} |= "l" [1m])"#),
-            t,
+            format!(r#"count_over_time({by_host} |= "l" [1m])"#),
+            base_ns,
             vec![
                 one(&full_h1(("lvl", "info"))),
                 one(&full_h1(("lvl", "warn"))),
@@ -15547,18 +15800,18 @@ async fn the_counting_statements_read_metadata_only_when_the_answer_needs_it() {
         ),
         (
             "Q10",
-            format!(r#"sum by (host) (count_over_time({h} |= "l" [2m]))"#),
-            t + 60 * sec,
+            format!(r#"sum by (host) (count_over_time({by_host} |= "l" [2m]))"#),
+            base_ns + 60 * sec,
             vec![
-                series_624p8(&host("h1"), &[(t, 3.0), (t + 60 * sec, 3.0)]),
-                series_624p8(&host("h2"), &[(t, 2.0), (t + 60 * sec, 2.0)]),
+                series_624p8(&host("h1"), &[(base_ns, 3.0), (base_ns + 60 * sec, 3.0)]),
+                series_624p8(&host("h2"), &[(base_ns, 2.0), (base_ns + 60 * sec, 2.0)]),
             ],
             Statement624p8::BlankSliding,
         ),
         (
             "Q11",
-            format!(r#"sum by (host) (bytes_over_time({h} |= "l" [1m]))"#),
-            t,
+            format!(r#"sum by (host) (bytes_over_time({by_host} |= "l" [1m]))"#),
+            base_ns,
             vec![
                 series_624p8(&host("h1"), &at_t(6.0)),
                 series_624p8(&host("h2"), &at_t(4.0)),
@@ -15567,8 +15820,8 @@ async fn the_counting_statements_read_metadata_only_when_the_answer_needs_it() {
         ),
         (
             "Q12",
-            format!(r#"topk(1, sum by (host) (rate({h} |= "l" [1m])))"#),
-            t,
+            format!(r#"topk(1, sum by (host) (rate({by_host} |= "l" [1m])))"#),
+            base_ns,
             vec![series_624p8(&host("h1"), &at_t(0.05))],
             Statement624p8::Blank,
         ),
@@ -15577,8 +15830,8 @@ async fn the_counting_statements_read_metadata_only_when_the_answer_needs_it() {
         // renamed onto it and wins.
         (
             "Q13",
-            format!(r#"sum by (host_extracted) (count_over_time({x} |= "l" [1m]))"#),
-            t,
+            format!(r#"sum by (host_extracted) (count_over_time({no_metadata} |= "l" [1m]))"#),
+            base_ns,
             vec![
                 series_624p8(&[("host_extracted", "s")], &at_t(1.0)),
                 series_624p8(&[("host_extracted", "zz")], &at_t(1.0)),
@@ -15614,9 +15867,17 @@ async fn the_counting_statements_read_metadata_only_when_the_answer_needs_it() {
         comments.push((id, comment, *statement));
     }
     // Q9: Q2's query at the instant `T`.
-    let q9 = format!(r#"sum by (host) (count_over_time({h} |= "l" [1m]))"#);
+    let q9 = format!(r#"sum by (host) (count_over_time({by_host} |= "l" [1m]))"#);
     let q9_comment = format!("c624p8-{}", uuid::Uuid::new_v4().simple());
-    match run_instant_624p4(&db, hooks_624(false, None, None), Some(&q9_comment), &q9, t).await {
+    match run_instant_624p4(
+        &db,
+        hooks_624(false, None, None),
+        Some(&q9_comment),
+        &q9,
+        base_ns,
+    )
+    .await
+    {
         Ok(got) => {
             let want: InstantAnswer624p4 = vec![
                 (vec![("host".to_string(), "h1".to_string())], 3f64.to_bits()),
@@ -15645,19 +15906,25 @@ async fn the_counting_statements_read_metadata_only_when_the_answer_needs_it() {
             }
         };
         bytes.insert(id, row.read_bytes);
-        let q = statement_text_624p8(&row.query);
+        let statement_text = statement_text_624p8(&row.query);
         let ok = match statement {
-            Statement624p8::Kept => is_kept_624p8(q) && !q.contains("'' AS structured_metadata"),
-            Statement624p8::Blank => is_blank_624p8(q),
+            Statement624p8::Kept => {
+                is_kept_624p8(statement_text)
+                    && !statement_text.contains("'' AS structured_metadata")
+            }
+            Statement624p8::Blank => is_blank_624p8(statement_text),
             Statement624p8::BlankInstant => {
-                is_blank_624p8(q) && q.ends_with("\nGROUP BY fingerprint")
+                is_blank_624p8(statement_text) && statement_text.ends_with("\nGROUP BY fingerprint")
             }
             Statement624p8::BlankSliding => {
-                is_blank_624p8(q) && q.contains("PARTITION BY fingerprint ORDER BY")
+                is_blank_624p8(statement_text)
+                    && statement_text.contains("PARTITION BY fingerprint ORDER BY")
             }
         };
         if !ok {
-            failures.push(format!("{id}: the statement is not {statement:?}:\n{q}"));
+            failures.push(format!(
+                "{id}: the statement is not {statement:?}:\n{statement_text}"
+            ));
         }
     }
     match (bytes.get("Q2"), bytes.get("Q8")) {
@@ -15666,12 +15933,12 @@ async fn the_counting_statements_read_metadata_only_when_the_answer_needs_it() {
             "Q2 must read fewer bytes than Q8 over the same lines: Q2 read {q2:?}, Q8 {q8:?}"
         )),
     }
-    for (id, b) in {
-        let mut v: Vec<(&&str, &u64)> = bytes.iter().collect();
-        v.sort();
-        v
+    for (id, read_bytes) in {
+        let mut sorted_bytes: Vec<(&&str, &u64)> = bytes.iter().collect();
+        sorted_bytes.sort();
+        sorted_bytes
     } {
-        eprintln!("T8.1 {id}: read_bytes {b}");
+        eprintln!("T8.1 {id}: read_bytes {read_bytes}");
     }
     drop_db_624(&admin, &db).await;
     assert!(
@@ -15688,7 +15955,7 @@ async fn the_counting_statements_read_metadata_only_when_the_answer_needs_it() {
 #[tokio::test]
 async fn the_explained_counting_statement_is_the_one_that_runs() {
     skip_unless_live!();
-    let (admin, db, t) = seed_624p8("t82").await;
+    let (admin, db, base_ns) = seed_624p8("t82").await;
     let engine = LogQlEngine::new(
         data_client(&db).await,
         engine_config(&db, 64 * 1024 * 1024),
@@ -15696,8 +15963,8 @@ async fn the_explained_counting_statement_is_the_one_that_runs() {
     );
     let params = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t,
-            end_ns: t,
+            start_ns: base_ns,
+            end_ns: base_ns,
             step_ns: 60_000_000_000,
         },
         limit: 100,
@@ -15750,21 +16017,30 @@ async fn seed_624p7(name: &str) -> (ChClient, String, i64) {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let base_ns = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
     let sec = 1_000_000_000i64;
     land_stream_624(
         &admin,
         &db,
-        t,
+        base_ns,
         701,
         "c624e",
         r#"{"app":"e","service_name":"c624e"}"#,
     )
     .await;
     for (body, offset_s) in [("axb", 30i64), ("ayb", 20), ("azb", 10)] {
-        land_line_624(&admin, &db, 701, "c624e", t - offset_s * sec, body, "").await;
+        land_line_624(
+            &admin,
+            &db,
+            701,
+            "c624e",
+            base_ns - offset_s * sec,
+            body,
+            "",
+        )
+        .await;
     }
-    (admin, db, t)
+    (admin, db, base_ns)
 }
 
 /// One log query through an engine built for this run: its entry count.
@@ -15772,7 +16048,7 @@ async fn log_entries_624p7(
     db: &str,
     comment: &str,
     query: &str,
-    t: i64,
+    base_ns: i64,
 ) -> Result<usize, ReadError> {
     let engine = LogQlEngine::new(
         data_client(db).await,
@@ -15782,8 +16058,8 @@ async fn log_entries_624p7(
     .with_query_log_comment(comment.to_string());
     let params = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t - 60_000_000_000,
-            end_ns: t,
+            start_ns: base_ns - 60_000_000_000,
+            end_ns: base_ns,
             step_ns: 60_000_000_000,
         },
         limit: 100,
@@ -15813,12 +16089,12 @@ enum Logged624p7 {
 #[tokio::test]
 async fn a_line_filter_that_cannot_exclude_a_line_is_not_sent() {
     skip_unless_live!();
-    let (admin, db, t) = seed_624p7("t75").await;
-    let s = r#"{service_name="c624e"}"#;
+    let (admin, db, base_ns) = seed_624p7("t75").await;
+    let selector = r#"{service_name="c624e"}"#;
     let grid = QueryParams {
         spec: QuerySpec::Range {
-            start_ns: t,
-            end_ns: t,
+            start_ns: base_ns,
+            end_ns: base_ns,
             step_ns: 60_000_000_000,
         },
         limit: 100,
@@ -15829,50 +16105,50 @@ async fn a_line_filter_that_cannot_exclude_a_line_is_not_sent() {
         ("service_name".to_string(), "c624e".to_string()),
     ];
     let one = |labels: Vec<(String, String)>, v: f64| -> Vec<AnswerSeries> {
-        vec![(labels, vec![(t, v.to_bits())])]
+        vec![(labels, vec![(base_ns, v.to_bits())])]
     };
     // (id, range query, answer, statements)
     let range_rows: Vec<(&str, String, Vec<AnswerSeries>, Logged624p7)> = vec![
         (
             "L0",
-            format!("count_over_time({s}[1m])"),
+            format!("count_over_time({selector}[1m])"),
             one(stream.clone(), 3.0),
             Logged624p7::None,
         ),
         (
             "L1",
-            format!(r#"count_over_time({s} |= "" [1m])"#),
+            format!(r#"count_over_time({selector} |= "" [1m])"#),
             one(stream.clone(), 3.0),
             Logged624p7::AsL0,
         ),
         (
             "L2",
-            format!(r#"count_over_time({s} |~ ".*|.*" [1m])"#),
+            format!(r#"count_over_time({selector} |~ ".*|.*" [1m])"#),
             one(stream.clone(), 3.0),
             Logged624p7::AsL0,
         ),
         (
             "L3",
-            format!(r#"count_over_time({s} != "" [1m])"#),
+            format!(r#"count_over_time({selector} != "" [1m])"#),
             Vec::new(),
             Logged624p7::ReadsNothing,
         ),
         (
             "L4",
-            format!(r#"count_over_time({s} |= "" or "x" [1m])"#),
+            format!(r#"count_over_time({selector} |= "" or "x" [1m])"#),
             one(stream.clone(), 1.0),
             Logged624p7::Contains("body LIKE '%x%'", "'%%'"),
         ),
         (
             "L5",
-            format!(r#"sum(count_over_time({s} | json |= "" [1m]))"#),
+            format!(r#"sum(count_over_time({selector} | json |= "" [1m]))"#),
             one(Vec::new(), 3.0),
             Logged624p7::Lacks("body"),
         ),
         (
             "L9",
             format!(
-                r#"count_over_time({s} | line_format "{{{{__line__}}}}" |~ ".*|.*" or "x" [1m])"#
+                r#"count_over_time({selector} | line_format "{{{{__line__}}}}" |~ ".*|.*" or "x" [1m])"#
             ),
             one(stream.clone(), 1.0),
             Logged624p7::None,
@@ -15899,9 +16175,17 @@ async fn a_line_filter_that_cannot_exclude_a_line_is_not_sent() {
         comments.push((id.to_string(), comment, logged));
     }
     // L6: the instant.
-    let l6 = format!(r#"count_over_time({s} |= "" [1m])"#);
+    let l6 = format!(r#"count_over_time({selector} |= "" [1m])"#);
     let comment = format!("c624p7-{}", uuid::Uuid::new_v4().simple());
-    match run_instant_624p4(&db, hooks_624(false, None, None), Some(&comment), &l6, t).await {
+    match run_instant_624p4(
+        &db,
+        hooks_624(false, None, None),
+        Some(&comment),
+        &l6,
+        base_ns,
+    )
+    .await
+    {
         Ok(got) if got == vec![(stream.clone(), 3f64.to_bits())] => {}
         other => failures.push(format!("L6 {l6}: answered {other:?}, expected 3")),
     }
@@ -15910,14 +16194,19 @@ async fn a_line_filter_that_cannot_exclude_a_line_is_not_sent() {
     for (id, query, want, logged) in [
         (
             "L7",
-            format!(r#"{s} |= """#),
+            format!(r#"{selector} |= """#),
             3usize,
             Logged624p7::Lacks("LIKE"),
         ),
-        ("L8", format!(r#"{s} != """#), 0, Logged624p7::ReadsNothing),
+        (
+            "L8",
+            format!(r#"{selector} != """#),
+            0,
+            Logged624p7::ReadsNothing,
+        ),
     ] {
         let comment = format!("c624p7-{}", uuid::Uuid::new_v4().simple());
-        match log_entries_624p7(&db, &comment, &query, t).await {
+        match log_entries_624p7(&db, &comment, &query, base_ns).await {
             Ok(n) if n == want => {}
             other => failures.push(format!("{id} {query}: {other:?} entries, expected {want}")),
         }
@@ -15957,20 +16246,20 @@ async fn a_line_filter_that_cannot_exclude_a_line_is_not_sent() {
             failures.push(format!(
                 "{id}: the statements are not as required:\n{}",
                 rows.iter()
-                    .map(|r| format!(
+                    .map(|row| format!(
                         "read_rows {} read_bytes {}\n{}",
-                        r.read_rows,
-                        r.read_bytes,
-                        statement_text_624p8(&r.query)
+                        row.read_rows,
+                        row.read_bytes,
+                        statement_text_624p8(&row.query)
                     ))
                     .collect::<Vec<_>>()
                     .join("\n")
             ));
         }
-        for r in &rows {
+        for row in &rows {
             eprintln!(
                 "T7.5 {id}: read_rows {} read_bytes {}",
-                r.read_rows, r.read_bytes
+                row.read_rows, row.read_bytes
             );
         }
     }
@@ -15988,7 +16277,7 @@ async fn a_line_filter_that_cannot_exclude_a_line_is_not_sent() {
 #[tokio::test]
 async fn stats_keep_the_exact_scan_for_a_filter_as_written() {
     skip_unless_live!();
-    let (admin, db, t) = seed_624p7("t76").await;
+    let (admin, db, base_ns) = seed_624p7("t76").await;
     let engine = LogQlEngine::new(
         data_client(&db).await,
         engine_config(&db, 64 * 1024 * 1024),
@@ -15998,8 +16287,8 @@ async fn stats_keep_the_exact_scan_for_a_filter_as_written() {
         .stats_explained(
             &parse(r#"{service_name="c624e"} |= """#).expect("parse"),
             pulsus_read::logql::TimeBounds {
-                start_ns: t - 60_000_000_000,
-                end_ns: t,
+                start_ns: base_ns - 60_000_000_000,
+                end_ns: base_ns,
             },
         )
         .await;
@@ -16030,7 +16319,7 @@ async fn seed_839(name: &str) -> (ChClient, String, i64) {
         uuid::Uuid::new_v4().simple()
     )))
     .await;
-    let t = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let base_ns = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
     let sec = 1_000_000_000i64;
     for (fp, service, labels, lines) in [
         (
@@ -16052,21 +16341,21 @@ async fn seed_839(name: &str) -> (ChClient, String, i64) {
             &["error without a host"][..],
         ),
     ] {
-        land_stream_624(&admin, &db, t, fp, service, labels).await;
+        land_stream_624(&admin, &db, base_ns, fp, service, labels).await;
         for (i, body) in lines.iter().enumerate() {
             land_line_624(
                 &admin,
                 &db,
                 fp,
                 service,
-                t - (60 + i as i64) * sec,
+                base_ns - (60 + i as i64) * sec,
                 body,
                 "",
             )
             .await;
         }
     }
-    (admin, db, t)
+    (admin, db, base_ns)
 }
 
 /// Every statement that ended under `comment`, in order: the engine's
@@ -16095,14 +16384,14 @@ async fn statements_839(admin: &ChClient, comment: &str) -> Vec<CommentedStateme
 #[tokio::test]
 async fn the_example_is_one_statement() {
     skip_unless_live!();
-    let (admin, db, t) = seed_839("t7").await;
+    let (admin, db, base_ns) = seed_839("t7").await;
     let comment = format!("c839t7-{}", uuid::Uuid::new_v4().simple());
     let got = run_instant_624p4(
         &db,
         hooks_624(false, None, None),
         Some(&comment),
         EXAMPLE_839,
-        t,
+        base_ns,
     )
     .await;
     let logged = statements_839(&admin, &comment).await;
@@ -16125,7 +16414,7 @@ async fn the_example_is_one_statement() {
 #[tokio::test]
 async fn other_shapes_keep_their_statement_counts() {
     skip_unless_live!();
-    let (admin, db, t) = seed_839("g2").await;
+    let (admin, db, base_ns) = seed_839("g2").await;
     let rows: [(&str, usize); 4] = [
         (
             r#"sum by (job) (count_over_time({job=~".+"}[1h]))"#,
@@ -16141,10 +16430,16 @@ async fn other_shapes_keep_their_statement_counts() {
     let mut failures = Vec::new();
     for (query, want) in rows {
         let comment = format!("c839g2-{}", uuid::Uuid::new_v4().simple());
-        if let Err(e) =
-            run_instant_624p4(&db, hooks_624(false, None, None), Some(&comment), query, t).await
+        if let Err(failure) = run_instant_624p4(
+            &db,
+            hooks_624(false, None, None),
+            Some(&comment),
+            query,
+            base_ns,
+        )
+        .await
         {
-            failures.push(format!("{query}: {e}"));
+            failures.push(format!("{query}: {failure}"));
             continue;
         }
         let logged = statements_839(&admin, &comment).await;
@@ -16184,10 +16479,10 @@ mod one_raw_statement {
 
     /// R3, R4 and R5's corpus: `ra` and `rb`, three series each with job
     /// `x`, and `target_info` for their instances; one sample a minute over
-    /// the 20 minutes ending a minute before `t`.
-    fn small_corpus_sql(t: i64) -> Vec<String> {
+    /// the 20 minutes ending a minute before `base_ns`.
+    fn small_corpus_sql(base_ns: i64) -> Vec<String> {
         let mut series = Vec::new();
-        for (m, name) in ["ra", "rb", "target_info"].into_iter().enumerate() {
+        for (metric_index, name) in ["ra", "rb", "target_info"].into_iter().enumerate() {
             for i in 0..3 {
                 let extra = if name == "target_info" {
                     format!(",\"version\":\"v{i}\"")
@@ -16196,7 +16491,7 @@ mod one_raw_statement {
                 };
                 series.push(format!(
                     "('{name}', toUInt128('{}'), '{{\"instance\":\"i{i}\",\"job\":\"x\"{extra}}}')",
-                    835_000_000_u64 + (m as u64) * 10 + i
+                    835_000_000_u64 + (metric_index as u64) * 10 + i
                 ));
             }
         }
@@ -16209,12 +16504,12 @@ mod one_raw_statement {
             format!(
                 "INSERT INTO metric_landing (received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
                  SELECT toUnixTimestamp64Milli(now64(3)), 2, metric_name, fingerprint, \
-                        toInt64({t}) - h * 3600000, labels, 0 \
+                        toInt64({base_ns}) - h * 3600000, labels, 0 \
                  FROM r_series ARRAY JOIN [0, 1] AS h"
             ),
             format!(
                 "INSERT INTO metric_samples (fingerprint, unix_milli, value) \
-                 SELECT fingerprint, toInt64({t}) - 1200000 + k * 60000, if(metric_name = 'target_info', 1., toFloat64(k)) \
+                 SELECT fingerprint, toInt64({base_ns}) - 1200000 + k * 60000, if(metric_name = 'target_info', 1., toFloat64(k)) \
                  FROM r_series ARRAY JOIN range(20) AS k"
             ),
             "OPTIMIZE TABLE metric_labels FINAL".to_string(),
@@ -16244,23 +16539,23 @@ mod one_raw_statement {
         .without_push()
     }
 
-    /// Runs `q` over `p` on `engine` and returns its answer and the
+    /// Runs `query` over `params` on `engine` and returns its answer and the
     /// statements it sent.
     async fn sent(
-        h: &Harness,
+        harness: &Harness,
         engine: &MetricsEngine,
-        q: &str,
-        p: &MetricQueryParams,
+        query: &str,
+        params: &MetricQueryParams,
     ) -> (Vec<String>, Vec<LoggedStatement>) {
-        let marker = server_marker(&h.admin).await;
-        let r = Harness::run(engine, q, p).await;
-        let s = statements_since(&h.admin, &h.db, &marker).await;
-        (r.answer, s)
+        let marker = server_marker(&harness.admin).await;
+        let result = Harness::run(engine, query, params).await;
+        let statements = statements_since(&harness.admin, &harness.db, &marker).await;
+        (result.answer, statements)
     }
 
-    /// The answer's digest, its times taken from the anchor `t`, recorded
+    /// The answer's digest, its times taken from the anchor `base_ns`, recorded
     /// so a run of another build can be compared with it.
-    fn record(id: &str, t: i64, answer: &[String]) {
+    fn record(id: &str, base_ns: i64, answer: &[String]) {
         use std::hash::{Hash, Hasher};
         let relative: Vec<String> = answer
             .iter()
@@ -16275,23 +16570,23 @@ mod one_raw_statement {
                     let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
                     if at_start && digits > 0 && rest[digits..].starts_with(':') {
                         let at: i64 = rest[..digits].parse().expect("a time");
-                        out.push_str(&(at - t).to_string());
+                        out.push_str(&(at - base_ns).to_string());
                         rest = &rest[digits..];
                     }
-                    let c = rest.chars().next().expect("a char");
-                    out.push(c);
-                    at_start = c == ',';
-                    rest = &rest[c.len_utf8()..];
+                    let character = rest.chars().next().expect("a char");
+                    out.push(character);
+                    at_start = character == ',';
+                    rest = &rest[character.len_utf8()..];
                 }
                 out
             })
             .collect();
-        let mut d = std::collections::hash_map::DefaultHasher::new();
-        relative.hash(&mut d);
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        relative.hash(&mut hasher);
         println!(
             "{id}: {} series, answer digest {:016x}",
             answer.len(),
-            d.finish()
+            hasher.finish()
         );
     }
 
@@ -16302,8 +16597,9 @@ mod one_raw_statement {
             && query.contains("\nLIMIT 257")
     }
 
-    fn brief(s: &[LoggedStatement]) -> Vec<String> {
-        s.iter()
+    fn brief(statements: &[LoggedStatement]) -> Vec<String> {
+        statements
+            .iter()
             .map(|x| x.query.chars().take(160).collect())
             .collect()
     }
@@ -16316,7 +16612,7 @@ mod one_raw_statement {
     /// The length of the one statement a read over `metrics` sent, rendered
     /// again from its window and the metrics' series: the query log cuts a
     /// long statement's text.
-    async fn rendered_len(h: &Harness, logged: &str, metrics: &str) -> u64 {
+    async fn rendered_len(harness: &Harness, logged: &str, metrics: &str) -> u64 {
         use futures::StreamExt;
         let num = |key: &str| -> i64 {
             logged
@@ -16327,7 +16623,7 @@ mod one_raw_statement {
                 .expect("a window bound")
         };
         let (lo, hi) = (num("unix_milli > "), num("unix_milli <= "));
-        let mut rows = h
+        let mut rows = harness
             .admin
             .query_stream::<Fp>(
                 &format!(
@@ -16350,8 +16646,12 @@ mod one_raw_statement {
             lo,
             hi,
         );
-        let n = logged.len().min(2_000);
-        assert_eq!(&sql[..n], &logged[..n], "the statement rendered again");
+        let prefix_len = logged.len().min(2_000);
+        assert_eq!(
+            &sql[..prefix_len],
+            &logged[..prefix_len],
+            "the statement rendered again"
+        );
         sql.len() as u64
     }
 
@@ -16360,20 +16660,21 @@ mod one_raw_statement {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn r1_a_listed_selector_is_one_statement() {
         skip_unless_live!();
-        let t = anchor();
+        let base_ns = anchor();
         let db = pulsus_testkit::test_db("pulsus_read_it_qlog_835_r1");
-        let h = harness_sql(&db, t, &scale_corpus_sql(t, 1_200, true)).await;
-        let p = h.ten_minutes(60_000);
-        let (answer, s) = sent(&h, &h.unpushed, "cpu_seconds", &p).await;
-        record("R1", t, &answer);
+        let harness = harness_sql(&db, base_ns, &scale_corpus_sql(base_ns, 1_200, true)).await;
+        let params = harness.ten_minutes(60_000);
+        let (answer, statements) = sent(&harness, &harness.unpushed, "cpu_seconds", &params).await;
+        record("R1", base_ns, &answer);
         assert!(!answer.is_empty());
-        assert_eq!(s.len(), 1, "R1: {:#?}", brief(&s));
+        assert_eq!(statements.len(), 1, "R1: {:#?}", brief(&statements));
         assert!(
-            s[0].query.contains("UNION ALL") && !s[0].query.contains("FROM metric_series"),
+            statements[0].query.contains("UNION ALL")
+                && !statements[0].query.contains("FROM metric_series"),
             "R1: one paired statement by the cache's list: {:#?}",
-            brief(&s)
+            brief(&statements)
         );
-        h.finish().await;
+        harness.finish().await;
     }
 
     /// **R2: a selector the cache cannot list** is its lookup, then one
@@ -16383,40 +16684,40 @@ mod one_raw_statement {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn r2_an_unlisted_selector_is_its_pair_then_its_labels() {
         skip_unless_live!();
-        let t = anchor();
+        let base_ns = anchor();
         let db = pulsus_testkit::test_db("pulsus_read_it_qlog_835_r2");
-        let h = harness_sql(&db, t, &scale_corpus_sql(t, 10, true)).await;
+        let harness = harness_sql(&db, base_ns, &scale_corpus_sql(base_ns, 10, true)).await;
         let engine = engine_with_cache(&db, 5, false).await;
-        let p = h.ten_minutes(60_000);
-        let (answer, s) = sent(&h, &engine, "cpu_seconds", &p).await;
-        record("R2", t, &answer);
+        let params = harness.ten_minutes(60_000);
+        let (answer, statements) = sent(&harness, &engine, "cpu_seconds", &params).await;
+        record("R2", base_ns, &answer);
         assert!(!answer.is_empty());
-        assert_eq!(s.len(), 2, "R2: {:#?}", brief(&s));
+        assert_eq!(statements.len(), 2, "R2: {:#?}", brief(&statements));
         assert!(
-            is_lookup(&s[0].query)
-                && s[1].query.contains("UNION ALL")
-                && !s[1].query.contains("FROM metric_labels")
-                && !s[1].query.contains("FROM metric_series"),
+            is_lookup(&statements[0].query)
+                && statements[1].query.contains("UNION ALL")
+                && !statements[1].query.contains("FROM metric_labels")
+                && !statements[1].query.contains("FROM metric_series"),
             "R2: the lookup, then the read of the series it found: {:#?}",
-            brief(&s)
+            brief(&statements)
         );
         let empty = MetricQueryParams {
-            start_ms: t - 3 * 3_600_000 - 600_000,
-            end_ms: t - 3 * 3_600_000,
+            start_ms: base_ns - 3 * 3_600_000 - 600_000,
+            end_ms: base_ns - 3 * 3_600_000,
             step_ms: 60_000,
             peer_view: None,
         };
-        let (answer, s) = sent(&h, &engine, "cpu_seconds", &empty).await;
+        let (answer, statements) = sent(&harness, &engine, "cpu_seconds", &empty).await;
         assert!(answer.is_empty(), "R2b: no sample in the window");
-        assert_eq!(s.len(), 2, "R2b: {:#?}", brief(&s));
+        assert_eq!(statements.len(), 2, "R2b: {:#?}", brief(&statements));
         assert!(
-            is_lookup(&s[0].query)
-                && s[1].query.contains("toUInt8(2)")
-                && s[1].query.contains("FROM metric_labels"),
+            is_lookup(&statements[0].query)
+                && statements[1].query.contains("toUInt8(2)")
+                && statements[1].query.contains("FROM metric_labels"),
             "R2b: the lookup found nothing, so the one statement: {:#?}",
-            brief(&s)
+            brief(&statements)
         );
-        h.finish().await;
+        harness.finish().await;
     }
 
     /// **R3: an `info()` metadata selector the cache cannot list, under
@@ -16426,42 +16727,42 @@ mod one_raw_statement {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn r3_an_info_selector_is_its_probe_pair_and_labels() {
         skip_unless_live!();
-        let t = anchor();
+        let base_ns = anchor();
         let db = pulsus_testkit::test_db("pulsus_read_it_qlog_835_r3");
-        let h = harness_sql(&db, t, &small_corpus_sql(t)).await;
+        let harness = harness_sql(&db, base_ns, &small_corpus_sql(base_ns)).await;
         let engine = engine_with_cache(&db, 50_000, true).await;
-        let p = h.ten_minutes(60_000);
-        let (answer, s) = sent(&h, &engine, "info(ra)", &p).await;
-        record("R3", t, &answer);
+        let params = harness.ten_minutes(60_000);
+        let (answer, statements) = sent(&harness, &engine, "info(ra)", &params).await;
+        record("R3", base_ns, &answer);
         assert!(!answer.is_empty());
-        let info: Vec<&LoggedStatement> = s
+        let info: Vec<&LoggedStatement> = statements
             .iter()
             .filter(|x| x.query.contains("'target_info'"))
             .collect();
         assert_eq!(
-            s.len(),
+            statements.len(),
             3,
             "R3: ra's lookup and read, target_info's statement {:#?}",
-            brief(&s)
+            brief(&statements)
         );
         assert_eq!(
-            s.iter().filter(|x| is_lookup(&x.query)).count(),
+            statements.iter().filter(|x| is_lookup(&x.query)).count(),
             1,
             "R3: ra's lookup alone {:#?}",
-            brief(&s)
+            brief(&statements)
         );
         assert_eq!(
             info.len(),
             1,
             "R3: target_info's statements {:#?}",
-            brief(&s)
+            brief(&statements)
         );
         assert!(
             info[0].query.contains(")) <= 100000") && info[0].query.contains("LIMIT 100001"),
             "R3: the cap checked inside the statement: {:#?}",
-            brief(&s)
+            brief(&statements)
         );
-        let stages = Harness::run(&engine, "info(ra)", &p).await.stages;
+        let stages = Harness::run(&engine, "info(ra)", &params).await.stages;
         assert!(
             stages
                 .iter()
@@ -16484,22 +16785,28 @@ mod one_raw_statement {
             1,
             "R3: target_info's series_resolution stage: {stages:#?}"
         );
-        h.finish().await;
+        harness.finish().await;
     }
 
     /// **R4: a `__name__` regex the cache resolves is one statement.**
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn r4_a_name_regex_is_one_statement() {
         skip_unless_live!();
-        let t = anchor();
+        let base_ns = anchor();
         let db = pulsus_testkit::test_db("pulsus_read_it_qlog_835_r4");
-        let h = harness_sql(&db, t, &small_corpus_sql(t)).await;
-        let p = h.ten_minutes(60_000);
-        let (answer, s) = sent(&h, &h.unpushed, r#"{__name__=~"ra|rb"}"#, &p).await;
-        record("R4", t, &answer);
+        let harness = harness_sql(&db, base_ns, &small_corpus_sql(base_ns)).await;
+        let params = harness.ten_minutes(60_000);
+        let (answer, statements) = sent(
+            &harness,
+            &harness.unpushed,
+            r#"{__name__=~"ra|rb"}"#,
+            &params,
+        )
+        .await;
+        record("R4", base_ns, &answer);
         assert_eq!(answer.len(), 6);
-        assert_eq!(s.len(), 1, "R4: {:#?}", brief(&s));
-        h.finish().await;
+        assert_eq!(statements.len(), 1, "R4: {:#?}", brief(&statements));
+        harness.finish().await;
     }
 
     /// **R5: a selector with no name** is one statement (issue #904 part
@@ -16507,22 +16814,22 @@ mod one_raw_statement {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn r5_a_nameless_selector_is_its_resolution_then_one_statement() {
         skip_unless_live!();
-        let t = anchor();
+        let base_ns = anchor();
         let db = pulsus_testkit::test_db("pulsus_read_it_qlog_835_r5");
-        let h = harness_sql(&db, t, &small_corpus_sql(t)).await;
-        let p = h.ten_minutes(60_000);
-        let (answer, s) = sent(&h, &h.unpushed, r#"{job="x"}"#, &p).await;
-        record("R5", t, &answer);
+        let harness = harness_sql(&db, base_ns, &small_corpus_sql(base_ns)).await;
+        let params = harness.ten_minutes(60_000);
+        let (answer, statements) = sent(&harness, &harness.unpushed, r#"{job="x"}"#, &params).await;
+        record("R5", base_ns, &answer);
         assert_eq!(answer.len(), 9);
-        assert_eq!(s.len(), 1, "R5: {:#?}", brief(&s));
+        assert_eq!(statements.len(), 1, "R5: {:#?}", brief(&statements));
         assert!(
-            s[0].query.contains("FROM metric_label_index")
-                && s[0].query.contains("toUInt8(2)")
-                && s[0].query.contains("LIMIT 50001"),
+            statements[0].query.contains("FROM metric_label_index")
+                && statements[0].query.contains("toUInt8(2)")
+                && statements[0].query.contains("LIMIT 50001"),
             "R5: the samples and the series in one statement: {:#?}",
-            brief(&s)
+            brief(&statements)
         );
-        h.finish().await;
+        harness.finish().await;
     }
 
     /// **R5b (issue #904 part 5): a selector with no name answers as the
@@ -16533,21 +16840,22 @@ mod one_raw_statement {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn r5b_a_nameless_selector_answers_as_a_listed_one() {
         skip_unless_live!();
-        let t = anchor();
+        let base_ns = anchor();
         let db = pulsus_testkit::test_db("pulsus_read_it_qlog_904_r5b");
-        let h = harness_sql(&db, t, &small_corpus_sql(t)).await;
-        let range = h.ten_minutes(60_000);
+        let harness = harness_sql(&db, base_ns, &small_corpus_sql(base_ns)).await;
+        let range = harness.ten_minutes(60_000);
         let instant = MetricQueryParams {
             start_ms: range.end_ms,
             end_ms: range.end_ms,
             step_ms: 0,
             peer_view: None,
         };
-        for p in [range, instant] {
+        for params in [range, instant] {
             let (nameless, nameless_notes) =
-                Harness::run_ordered(&h.unpushed, r#"{job="x"}"#, &p).await;
+                Harness::run_ordered(&harness.unpushed, r#"{job="x"}"#, &params).await;
             let (listed, listed_notes) =
-                Harness::run_ordered(&h.unpushed, r#"{__name__=~".+",job="x"}"#, &p).await;
+                Harness::run_ordered(&harness.unpushed, r#"{__name__=~".+",job="x"}"#, &params)
+                    .await;
             assert_eq!(nameless.len(), 9, "R5b: {nameless:#?}");
             assert_eq!(nameless, listed, "R5b: the two routes' answers, in order");
             assert_eq!(
@@ -16555,7 +16863,7 @@ mod one_raw_statement {
                 "R5b: the two routes' annotations"
             );
         }
-        h.finish().await;
+        harness.finish().await;
     }
 
     /// The warning a `sum` over float and native-histogram series carries.
@@ -16570,48 +16878,49 @@ mod one_raw_statement {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn r2c_an_unlisted_selector_answers_as_a_listed_one() {
         skip_unless_live!();
-        let t = anchor();
+        let base_ns = anchor();
         let db = pulsus_testkit::test_db("pulsus_read_it_qlog_904_r2c");
-        let h = harness_sql(&db, t, &scale_corpus_sql(t, 10, true)).await;
+        let harness = harness_sql(&db, base_ns, &scale_corpus_sql(base_ns, 10, true)).await;
         let engine = engine_with_cache(&db, 5, false).await;
-        let p = h.ten_minutes(60_000);
-        for q in [
+        let params = harness.ten_minutes(60_000);
+        for query in [
             "cpu_seconds",
             "rate(cpu_seconds[5m])",
             "sum(rate(cpu_seconds[5m]))",
         ] {
-            let marker = server_marker(&h.admin).await;
-            let (fallback, fallback_notes) = Harness::run_ordered(&engine, q, &p).await;
-            let s = statements_since(&h.admin, &h.db, &marker).await;
-            let (listed, listed_notes) = Harness::run_ordered(&h.unpushed, q, &p).await;
-            if q.starts_with("sum(") {
+            let marker = server_marker(&harness.admin).await;
+            let (fallback, fallback_notes) = Harness::run_ordered(&engine, query, &params).await;
+            let statements = statements_since(&harness.admin, &harness.db, &marker).await;
+            let (listed, listed_notes) =
+                Harness::run_ordered(&harness.unpushed, query, &params).await;
+            if query.starts_with("sum(") {
                 assert!(
                     fallback_notes.iter().any(|n| n.contains(MIXED_WARNING)),
-                    "R2c {q}: the histogram series feeds the sum: {fallback_notes:#?}"
+                    "R2c {query}: the histogram series feeds the sum: {fallback_notes:#?}"
                 );
             } else {
-                assert_eq!(fallback.len(), 11, "R2c {q}: {fallback:#?}");
+                assert_eq!(fallback.len(), 11, "R2c {query}: {fallback:#?}");
             }
             assert_eq!(
                 fallback, listed,
-                "R2c {q}: the two routes' answers, in order"
+                "R2c {query}: the two routes' answers, in order"
             );
             assert_eq!(
                 fallback_notes, listed_notes,
-                "R2c {q}: the two routes' annotations"
+                "R2c {query}: the two routes' annotations"
             );
             // The lookup, then a read of the series it found: no series or
             // labels table, so not the nested fallback.
             assert!(
-                s.len() == 2
-                    && is_lookup(&s[0].query)
-                    && !s[1].query.contains("FROM metric_labels")
-                    && !s[1].query.contains("FROM metric_series"),
-                "R2c {q}: {:#?}",
-                brief(&s)
+                statements.len() == 2
+                    && is_lookup(&statements[0].query)
+                    && !statements[1].query.contains("FROM metric_labels")
+                    && !statements[1].query.contains("FROM metric_series"),
+                "R2c {query}: {:#?}",
+                brief(&statements)
             );
         }
-        h.finish().await;
+        harness.finish().await;
     }
 
     /// **R8: a pushed node over a listed metric with a native histogram**
@@ -16619,21 +16928,28 @@ mod one_raw_statement {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn r8_a_pushed_node_falls_back_in_one_statement() {
         skip_unless_live!();
-        let t = anchor();
+        let base_ns = anchor();
         let db = pulsus_testkit::test_db("pulsus_read_it_qlog_835_r8");
-        let h = harness_sql(&db, t, &scale_corpus_sql(t, 10, true)).await;
-        let p = h.ten_minutes(60_000);
+        let harness = harness_sql(&db, base_ns, &scale_corpus_sql(base_ns, 10, true)).await;
+        let params = harness.ten_minutes(60_000);
         // The sum over a float and a histogram rate answers nothing; the
         // statements are what this checks.
-        let (answer, s) = sent(&h, &h.pushed, "sum(rate(cpu_seconds[5m]))", &p).await;
-        record("R8", t, &answer);
-        assert_eq!(s.len(), 2, "R8: {:#?}", brief(&s));
+        let (answer, statements) = sent(
+            &harness,
+            &harness.pushed,
+            "sum(rate(cpu_seconds[5m]))",
+            &params,
+        )
+        .await;
+        record("R8", base_ns, &answer);
+        assert_eq!(statements.len(), 2, "R8: {:#?}", brief(&statements));
         assert!(
-            s[0].query.contains("AS range_ms") && s[1].query.contains("UNION ALL"),
+            statements[0].query.contains("AS range_ms")
+                && statements[1].query.contains("UNION ALL"),
             "R8: the node, then its fallback's paired statement: {:#?}",
-            brief(&s)
+            brief(&statements)
         );
-        h.finish().await;
+        harness.finish().await;
     }
 
     /// **R4c: the same answer as bits from one statement and from the
@@ -16641,31 +16957,31 @@ mod one_raw_statement {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn r4c_one_statement_and_the_split_answer_alike() {
         skip_unless_live!();
-        let t = anchor();
-        for (id, q, metrics, corpus, split) in [
+        let base_ns = anchor();
+        for (id, query, metrics, corpus, split) in [
             (
                 "listed",
                 "cpu_seconds",
                 "'cpu_seconds'",
-                scale_corpus_sql(t, 1_200, true),
+                scale_corpus_sql(base_ns, 1_200, true),
                 3,
             ),
             (
                 "multi",
                 r#"{__name__=~"ra|rb"}"#,
                 "'ra', 'rb'",
-                small_corpus_sql(t),
+                small_corpus_sql(base_ns),
                 2,
             ),
         ] {
             let db = pulsus_testkit::test_db(&format!("pulsus_read_it_qlog_835_r4c_{id}"));
-            let h = harness_sql(&db, t, &corpus).await;
-            let p = h.ten_minutes(60_000);
-            let (whole, s) = sent(&h, &h.unpushed, q, &p).await;
-            assert_eq!(s.len(), 1, "R4c {id}: {:#?}", brief(&s));
-            let len = rendered_len(&h, &s[0].query, metrics).await;
+            let harness = harness_sql(&db, base_ns, &corpus).await;
+            let params = harness.ten_minutes(60_000);
+            let (whole, statements) = sent(&harness, &harness.unpushed, query, &params).await;
+            assert_eq!(statements.len(), 1, "R4c {id}: {:#?}", brief(&statements));
+            let len = rendered_len(&harness, &statements[0].query, metrics).await;
             let mk = |cap: u64| {
-                let cache = Arc::clone(&h.cache);
+                let cache = Arc::clone(&harness.cache);
                 let db = db.clone();
                 async move {
                     MetricsEngine::new(
@@ -16678,14 +16994,27 @@ mod one_raw_statement {
                 }
             };
             let over = mk(len + 1).await;
-            let (a, s) = sent(&h, &over, q, &p).await;
-            assert_eq!(s.len(), 1, "R4c {id}, over: {:#?}", brief(&s));
-            assert_eq!(a, whole, "R4c {id}, over");
+            let (over_answer, statements) = sent(&harness, &over, query, &params).await;
+            assert_eq!(
+                statements.len(),
+                1,
+                "R4c {id}, over: {:#?}",
+                brief(&statements)
+            );
+            assert_eq!(over_answer, whole, "R4c {id}, over");
             let under = mk(len).await;
-            let (b, s) = sent(&h, &under, q, &p).await;
-            assert_eq!(s.len(), split, "R4c {id}, under: {:#?}", brief(&s));
-            assert_eq!(b, whole, "R4c {id}: the split answers as the one statement");
-            h.finish().await;
+            let (under_answer, statements) = sent(&harness, &under, query, &params).await;
+            assert_eq!(
+                statements.len(),
+                split,
+                "R4c {id}, under: {:#?}",
+                brief(&statements)
+            );
+            assert_eq!(
+                under_answer, whole,
+                "R4c {id}: the split answers as the one statement"
+            );
+            harness.finish().await;
         }
     }
 
@@ -16705,7 +17034,7 @@ mod one_raw_statement {
     async fn r1m_the_one_statement_at_the_series_maximum_fits_its_memory() {
         skip_unless_live!();
         use futures::StreamExt;
-        let t = anchor();
+        let base_ns = anchor();
         let db = pulsus_testkit::test_db("pulsus_read_it_qlog_835_r1m");
         let corpus = vec![
             format!(
@@ -16717,30 +17046,30 @@ mod one_raw_statement {
             format!(
                 "INSERT INTO metric_landing (received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
                  SELECT toUnixTimestamp64Milli(now64(3)), 2, 'mem_scale', fingerprint, \
-                        toInt64({t}) - h * 3600000, labels, 0 \
+                        toInt64({base_ns}) - h * 3600000, labels, 0 \
                  FROM m_series ARRAY JOIN [0, 1] AS h"
             ),
             format!(
                 "INSERT INTO metric_samples (fingerprint, unix_milli, value) \
-                 SELECT fingerprint, toInt64({t}) - 1200000 + k * 60000, toFloat64(k + s) \
+                 SELECT fingerprint, toInt64({base_ns}) - 1200000 + k * 60000, toFloat64(k + s) \
                  FROM m_series ARRAY JOIN range(20) AS k WHERE s >= 1000"
             ),
             format!(
                 "INSERT INTO metric_hist_samples (fingerprint, unix_milli, schema, zero_threshold, zero_count, \
                                                   count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, \
                                                   neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values) \
-                 SELECT fingerprint, toInt64({t}) - 1200000 + k * 60000, 0, 0., 0, 4 + k, 5. + toFloat64(k), \
+                 SELECT fingerprint, toInt64({base_ns}) - 1200000 + k * 60000, 0, 0., 0, 4 + k, 5. + toFloat64(k), \
                         [0], [3], [1, 1, -1], [], [], [], [] \
                  FROM m_series ARRAY JOIN range(20) AS k WHERE s < 1000"
             ),
             "OPTIMIZE TABLE metric_labels FINAL".to_string(),
             "OPTIMIZE TABLE metric_series FINAL".to_string(),
         ];
-        let h = harness_sql(&db, t, &corpus).await;
-        let p = h.ten_minutes(60_000);
+        let harness = harness_sql(&db, base_ns, &corpus).await;
+        let params = harness.ten_minutes(60_000);
         let memory = |marker: String| {
-            let admin = &h.admin;
-            let db = h.db.clone();
+            let admin = &harness.admin;
+            let db = harness.db.clone();
             async move {
                 let _ = statements_since(admin, &db, &marker).await;
                 let sql = format!(
@@ -16752,40 +17081,40 @@ mod one_raw_statement {
                        AND query NOT LIKE '%system.query_log%' AND query NOT LIKE '%now64(6)%' \
                      ORDER BY query_start_time_microseconds"
                 );
-                let mut s = admin
+                let mut stream = admin
                     .query_stream::<Memory>(&sql, &QuerySettings::new())
                     .await
                     .expect("query_log");
                 let mut out = Vec::new();
-                while let Some(r) = s.next().await {
-                    let r = r.expect("a row");
+                while let Some(row) = stream.next().await {
+                    let row = row.expect("a row");
                     // The suite's own reads of the query log.
-                    if !r.query.starts_with("SELECT query,") {
-                        out.push(r);
+                    if !row.query.starts_with("SELECT query,") {
+                        out.push(row);
                     }
                 }
                 out
             }
         };
-        let marker = server_marker(&h.admin).await;
-        let r = Harness::run(&h.unpushed, "mem_scale", &p).await;
-        assert_eq!(r.answer.len(), 50_000, "R1m: every series answered");
+        let marker = server_marker(&harness.admin).await;
+        let result = Harness::run(&harness.unpushed, "mem_scale", &params).await;
+        assert_eq!(result.answer.len(), 50_000, "R1m: every series answered");
         let one = memory(marker).await;
         assert_eq!(one.len(), 1, "R1m: one statement {one:#?}");
         assert!(
             one[0].query.starts_with("(SELECT toUInt8(3) AS arm"),
             "R1m: the paired statement: {one:#?}"
         );
-        let marker = server_marker(&h.admin).await;
+        let marker = server_marker(&harness.admin).await;
         let chunked = MetricsEngine::new(
             ChClient::new(test_config(&db)).await.expect("connect"),
-            Arc::clone(&h.cache),
+            Arc::clone(&harness.cache),
             engine_config(&db),
         )
         .without_push()
         .with_statement_cap(1024 * 1024);
-        let r2 = Harness::run(&chunked, "mem_scale", &p).await;
-        assert_eq!(r2.answer, r.answer, "R1m: the chunks answer alike");
+        let r2 = Harness::run(&chunked, "mem_scale", &params).await;
+        assert_eq!(r2.answer, result.answer, "R1m: the chunks answer alike");
         let chunks = memory(marker).await;
         let cap: u64 = one[0].cap.parse().expect("max_memory_usage");
         let peak_chunk = chunks.iter().map(|c| c.memory_usage).max().unwrap_or(0);
@@ -16800,6 +17129,6 @@ mod one_raw_statement {
             "R1m: the one statement used {} bytes of {cap}",
             one[0].memory_usage
         );
-        h.finish().await;
+        harness.finish().await;
     }
 }

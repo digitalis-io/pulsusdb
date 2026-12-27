@@ -206,23 +206,27 @@ async fn fixture(db: String, metrics: &[(&str, u32)], sharded: bool) -> Fixture 
     let shard2 = Arc::new(ChClient::new(shard2_config(&db)).await.expect("shard2"));
     let shard1b = Arc::new(ChClient::new(shard1b_config(&db)).await.expect("shard1b"));
     for node in [&shard1, &shard2, &shard1b] {
-        for r in &ctx.rollup_levels {
-            let view = format!("{db}.metric_samples_{r}s_mv");
+        for level in &ctx.rollup_levels {
+            let view = format!("{db}.metric_samples_{level}s_mv");
             exec(node, &format!("SYSTEM WAIT VIEW {view}")).await;
             exec(node, &format!("SYSTEM STOP VIEW {view}")).await;
         }
     }
     for node in [&shard1, &shard2] {
-        for r in &ctx.rollup_levels {
-            exec(node, &format!("TRUNCATE TABLE {db}.metric_samples_{r}s")).await;
+        for level in &ctx.rollup_levels {
+            exec(
+                node,
+                &format!("TRUNCATE TABLE {db}.metric_samples_{level}s"),
+            )
+            .await;
         }
     }
     // Issue #800: a stage is local to its node, so each node's is emptied.
     for node in [&shard1, &shard2, &shard1b] {
-        for r in &ctx.rollup_levels {
+        for level in &ctx.rollup_levels {
             exec(
                 node,
-                &format!("TRUNCATE TABLE IF EXISTS {db}.metric_samples_{r}s_stage"),
+                &format!("TRUNCATE TABLE IF EXISTS {db}.metric_samples_{level}s_stage"),
             )
             .await;
         }
@@ -292,85 +296,101 @@ fn skipping() -> bool {
 /// The first level over `(lo, hi]` on both shards, an hour a statement,
 /// then shard 1's second replica caught up, so either replica answers the
 /// same rows.
-async fn build_level(f: &Fixture) {
-    build_level_to(f, f.hi).await;
+async fn build_level(fixture: &Fixture) {
+    build_level_to(fixture, fixture.hi).await;
 }
 
 /// [`build_level`] over `(lo, until]`.
-async fn build_level_to(f: &Fixture, until: i64) {
-    let mut a = f.lo;
-    while a < until {
-        let b = (a + HOUR).min(until);
-        for node in [&f.shard1, &f.shard2] {
-            exec(node, &first_level_insert(&f.ctx, a, b)).await;
+async fn build_level_to(fixture: &Fixture, until: i64) {
+    let mut from = fixture.lo;
+    while from < until {
+        let upto = (from + HOUR).min(until);
+        for node in [&fixture.shard1, &fixture.shard2] {
+            exec(node, &first_level_insert(&fixture.ctx, from, upto)).await;
         }
-        a = b;
+        from = upto;
     }
     exec(
-        &f.shard1b,
-        &format!("SYSTEM SYNC REPLICA {}.metric_samples_60s", f.db),
+        &fixture.shard1b,
+        &format!("SYSTEM SYNC REPLICA {}.metric_samples_60s", fixture.db),
     )
     .await;
 }
 
 /// The label cache and the level slot, read through shard 1.
-async fn warm(f: &Fixture) -> (Arc<LabelCache>, Arc<LevelSlot>) {
+async fn warm(fixture: &Fixture) -> (Arc<LabelCache>, Arc<LevelSlot>) {
     let cache = Arc::new(LabelCache::new(
-        ChClient::new(shard1_config(&f.db)).await.expect("connect"),
-        cache_config(&f.db),
+        ChClient::new(shard1_config(&fixture.db))
+            .await
+            .expect("connect"),
+        cache_config(&fixture.db),
     ));
     cache.refresh().await.expect("refresh");
     let slot = Arc::new(LevelSlot::new());
-    refresh_levels(&slot, &f.shard1, &f.db, "_dist", Some(CLUSTER_NAME))
-        .await
-        .expect("level discovery");
+    refresh_levels(
+        &slot,
+        &fixture.shard1,
+        &fixture.db,
+        "_dist",
+        Some(CLUSTER_NAME),
+    )
+    .await
+    .expect("level discovery");
     assert_eq!(slot.get().expect("levels").shards, 2);
     (cache, slot)
 }
 
-/// Issue #18 part 2c: a label cache over `f` that was never refreshed, so
+/// Issue #18 part 2c: a label cache over `fixture` that was never refreshed, so
 /// every resolution falls back to SQL.
-async fn cold_cache(f: &Fixture) -> Arc<LabelCache> {
+async fn cold_cache(fixture: &Fixture) -> Arc<LabelCache> {
     Arc::new(LabelCache::new(
-        ChClient::new(shard1_config(&f.db)).await.expect("connect"),
-        cache_config(&f.db),
+        ChClient::new(shard1_config(&fixture.db))
+            .await
+            .expect("connect"),
+        cache_config(&fixture.db),
     ))
 }
 
 /// An engine with the levels, pushed or not.
 async fn level_engine(
-    f: &Fixture,
+    fixture: &Fixture,
     cache: &Arc<LabelCache>,
     slot: &Arc<LevelSlot>,
     push: bool,
     comment: Option<&str>,
 ) -> MetricsEngine {
-    let mut e = MetricsEngine::new(
-        ChClient::new(shard1_config(&f.db)).await.expect("connect"),
+    let mut engine = MetricsEngine::new(
+        ChClient::new(shard1_config(&fixture.db))
+            .await
+            .expect("connect"),
         Arc::clone(cache),
-        engine_config(&f.db),
+        engine_config(&fixture.db),
     )
     .with_rollup_levels(Arc::clone(slot));
     if !push {
-        e = e.without_push();
+        engine = engine.without_push();
     }
     if let Some(c) = comment {
-        e = e.with_query_log_comment(c);
+        engine = engine.with_query_log_comment(c);
     }
-    e
+    engine
 }
 
 /// A matrix answer by labels, its points as bits.
-fn cells(r: &QueryResult) -> std::collections::BTreeMap<String, Vec<(i64, u64)>> {
-    match r {
-        QueryResult::Matrix(m) => m
+fn cells(result: &QueryResult) -> std::collections::BTreeMap<String, Vec<(i64, u64)>> {
+    match result {
+        QueryResult::Matrix(series_list) => series_list
             .iter()
-            .map(|s| {
-                let mut l = s.labels.clone();
-                l.sort();
+            .map(|series| {
+                let mut labels = series.labels.clone();
+                labels.sort();
                 (
-                    format!("{l:?}"),
-                    s.points.iter().map(|(t, v)| (*t, v.to_bits())).collect(),
+                    format!("{labels:?}"),
+                    series
+                        .points
+                        .iter()
+                        .map(|(t, v)| (*t, v.to_bits()))
+                        .collect(),
                 )
             })
             .collect(),
@@ -396,55 +416,65 @@ async fn a_pushed_level_node_answers_on_two_shards() {
     if skipping() {
         return;
     }
-    let f = fixture(
+    let fixture = fixture(
         pulsus_testkit::test_db("pulsus_read_it_rollup_cluster_t7"),
         &[("m", 0)],
         false,
     )
     .await;
-    build_level(&f).await;
-    let (cache, slot) = warm(&f).await;
-    let on = level_engine(&f, &cache, &slot, true, None).await;
+    build_level(&fixture).await;
+    let (cache, slot) = warm(&fixture).await;
+    let on = level_engine(&fixture, &cache, &slot, true, None).await;
     // Issue #18 part 2c: a label cache never refreshed, so each side is
     // resolved by SQL and its level read keeps `GLOBAL IN`.
-    let cold = cold_cache(&f).await;
-    let cold_on = level_engine(&f, &cold, &slot, true, None).await;
-    let off = level_engine(&f, &cache, &slot, false, None).await;
+    let cold = cold_cache(&fixture).await;
+    let cold_on = level_engine(&fixture, &cold, &slot, true, None).await;
+    let off = level_engine(&fixture, &cache, &slot, false, None).await;
     let tenant = Tenant::from_header(None, false).expect("the empty tenant");
-    let p = MetricQueryParams {
-        start_ms: f.mid - 30 * MIN,
-        end_ms: f.hi,
+    let params = MetricQueryParams {
+        start_ms: fixture.mid - 30 * MIN,
+        end_ms: fixture.hi,
         step_ms: MIN,
         peer_view: None,
     };
     for (kind, on) in [("warm", &on), ("cold", &cold_on)] {
-        for (q, series) in [("sum(rate(m[5m]))", 1), ("sum by (s) (rate(m[5m]))", 40)] {
-            let expr = parse(q).expect("parse");
-            let (a, _, explain) = on.query_explained(&tenant, &expr, &p).await.expect("on");
-            let (b, _, _) = off.query_explained(&tenant, &expr, &p).await.expect("off");
+        for (query, series) in [("sum(rate(m[5m]))", 1), ("sum by (s) (rate(m[5m]))", 40)] {
+            let expr = parse(query).expect("parse");
+            let (on_result, _, explain) = on
+                .query_explained(&tenant, &expr, &params)
+                .await
+                .expect("on");
+            let (off_result, _, _) = off
+                .query_explained(&tenant, &expr, &params)
+                .await
+                .expect("off");
             let st = stages(&explain);
             assert!(
                 st.iter().any(|(n, sql)| n == "pushed_aggregate"
                     && sql.contains("FROM metric_samples_60s_dist\n")),
-                "{kind} {q}: no pushed statement reading the level: {st:#?}"
+                "{kind} {query}: no pushed statement reading the level: {st:#?}"
             );
             assert!(
                 !st.iter().any(|(_, sql)| sql.starts_with("declined:")),
-                "{kind} {q}: {st:#?}"
+                "{kind} {query}: {st:#?}"
             );
-            assert_eq!(cells(&b).len(), series, "{kind} {q}: in process");
             assert_eq!(
-                cells(&a),
-                cells(&b),
-                "{kind} {q}: pushed against in process"
+                cells(&off_result).len(),
+                series,
+                "{kind} {query}: in process"
+            );
+            assert_eq!(
+                cells(&on_result),
+                cells(&off_result),
+                "{kind} {query}: pushed against in process"
             );
         }
     }
     exec(
-        &f.bootstrap,
+        &fixture.bootstrap,
         &format!(
             "DROP DATABASE IF EXISTS {} ON CLUSTER '{CLUSTER_NAME}' SYNC",
-            f.db
+            fixture.db
         ),
     )
     .await;
@@ -455,26 +485,27 @@ async fn a_pushed_level_node_answers_on_two_shards() {
 /// A count `node` answers.
 async fn count_on(node: &ChClient, sql: &str) -> u64 {
     #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize)]
-    struct N {
-        n: u64,
+    struct Count {
+        #[serde(rename = "n")]
+        count: u64,
     }
     let mut stream = node
-        .query_stream::<N>(sql, &QuerySettings::new())
+        .query_stream::<Count>(sql, &QuerySettings::new())
         .await
         .unwrap_or_else(|e| panic!("{e}\n{sql}"));
-    let mut n = 0;
+    let mut count = 0;
     while let Some(row) = stream.next().await {
-        n = row.expect("decode").n;
+        count = row.expect("decode").count;
     }
-    n
+    count
 }
 
-/// Runs level `r`'s view on `node` until a run writes no run row there:
+/// Runs `level`'s view on `node` until a run writes no run row there:
 /// the single-node suite's `until_idle`, on one node.
-async fn until_idle_on(node: &ChClient, db: &str, r: u32) {
-    let view = format!("{db}.metric_samples_{r}s_mv");
+async fn until_idle_on(node: &ChClient, db: &str, level: u32) {
+    let view = format!("{db}.metric_samples_{level}s_mv");
     let runs =
-        format!("SELECT toUInt64(count()) AS n FROM {db}.metric_samples_{r}s WHERE kind = 1");
+        format!("SELECT toUInt64(count()) AS n FROM {db}.metric_samples_{level}s WHERE kind = 1");
     let mut before = count_on(node, &runs).await;
     for _ in 0..4000 {
         for verb in ["START", "REFRESH", "WAIT", "STOP"] {
@@ -486,7 +517,7 @@ async fn until_idle_on(node: &ChClient, db: &str, r: u32) {
         }
         before = now;
     }
-    panic!("level {r}s still writes run rows after 4000 runs");
+    panic!("level {level}s still writes run rows after 4000 runs");
 }
 
 /// **T24 (issue #18 part 2a): a coarse node answers on two shards.** The
@@ -499,33 +530,33 @@ async fn a_coarse_node_answers_on_two_shards() {
     if skipping() {
         return;
     }
-    let f = fixture(
+    let fixture = fixture(
         pulsus_testkit::test_db("pulsus_read_it_rollup_cluster_t24"),
         &[("m", 0), ("n", 5000)],
         true,
     )
     .await;
-    build_level_to(&f, f.hi - 20 * MIN).await;
-    for node in [&f.shard1, &f.shard2] {
-        until_idle_on(node, &f.db, 720).await;
+    build_level_to(&fixture, fixture.hi - 20 * MIN).await;
+    for node in [&fixture.shard1, &fixture.shard2] {
+        until_idle_on(node, &fixture.db, 720).await;
     }
-    for r in [60, 720] {
+    for level in [60, 720] {
         exec(
-            &f.shard1b,
-            &format!("SYSTEM SYNC REPLICA {}.metric_samples_{r}s", f.db),
+            &fixture.shard1b,
+            &format!("SYSTEM SYNC REPLICA {}.metric_samples_{level}s", fixture.db),
         )
         .await;
     }
-    let (cache, slot) = warm(&f).await;
-    let on = level_engine(&f, &cache, &slot, true, None).await;
+    let (cache, slot) = warm(&fixture).await;
+    let on = level_engine(&fixture, &cache, &slot, true, None).await;
     // Issue #18 part 2c: a label cache never refreshed, so each side is
     // resolved by SQL and its level read keeps `GLOBAL IN`.
-    let cold = cold_cache(&f).await;
-    let cold_on = level_engine(&f, &cold, &slot, true, None).await;
-    let off = level_engine(&f, &cache, &slot, false, None).await;
+    let cold = cold_cache(&fixture).await;
+    let cold_on = level_engine(&fixture, &cold, &slot, true, None).await;
+    let off = level_engine(&fixture, &cache, &slot, false, None).await;
     let tenant = Tenant::from_header(None, false).expect("the empty tenant");
-    let end = f.hi.div_euclid(12 * MIN) * 12 * MIN;
-    let p = MetricQueryParams {
+    let end = fixture.hi.div_euclid(12 * MIN) * 12 * MIN;
+    let params = MetricQueryParams {
         start_ms: end - 24 * HOUR,
         end_ms: end,
         step_ms: 12 * MIN,
@@ -536,45 +567,51 @@ async fn a_coarse_node_answers_on_two_shards() {
     // reported whatever the statement text says.
     let mut failures: Vec<String> = Vec::new();
     for (kind, on) in [("warm", &on), ("cold", &cold_on)] {
-        for q in [
+        for query in [
             "sum by (s) (rate(m[12m]))",
             "sum by (s) (rate(m[12m]) + rate(n[12m]))",
         ] {
-            let expr = parse(q).expect("parse");
-            let (a, _, explain) = on.query_explained(&tenant, &expr, &p).await.expect("on");
-            let (b, _, off_explain) = off.query_explained(&tenant, &expr, &p).await.expect("off");
-            let (ca, cb) = (cells(&a), cells(&b));
+            let expr = parse(query).expect("parse");
+            let (on_result, _, explain) = on
+                .query_explained(&tenant, &expr, &params)
+                .await
+                .expect("on");
+            let (off_result, _, off_explain) = off
+                .query_explained(&tenant, &expr, &params)
+                .await
+                .expect("off");
+            let (ca, cb) = (cells(&on_result), cells(&off_result));
             if ca != cb {
                 let first = cb
                     .iter()
                     .find(|(k, v)| ca.get(*k) != Some(*v))
                     .map(|(k, _)| k.clone());
                 failures.push(format!(
-                    "{kind} {q}: cells differ from push off: {} series pushed, {} in process; first {first:?}",
+                    "{kind} {query}: cells differ from push off: {} series pushed, {} in process; first {first:?}",
                     ca.len(),
                     cb.len()
                 ));
             }
             if cb.len() != 40 {
                 failures.push(format!(
-                    "{kind} {q}: {} series in process, want 40",
+                    "{kind} {query}: {} series in process, want 40",
                     cb.len()
                 ));
             }
             let st = stages(&explain);
             // Issue #810 (D1): the 720 s level alone, pushed and in process.
-            if !st.iter().any(|(n, sql)| {
-                n == "pushed_aggregate"
+            if !st.iter().any(|(stage_name, sql)| {
+                stage_name == "pushed_aggregate"
                     && sql.contains("FROM metric_samples_720s_dist\n")
                     && !sql.contains("FROM metric_samples_60s_dist\n")
                     && !sql.contains("FROM metric_samples_dist\n")
             }) {
                 failures.push(format!(
-                    "{kind} {q}: no pushed statement reading the 720 s level alone"
+                    "{kind} {query}: no pushed statement reading the 720 s level alone"
                 ));
             }
             if st.iter().any(|(_, sql)| sql.starts_with("declined:")) {
-                failures.push(format!("{kind} {q}: declined: {st:?}"));
+                failures.push(format!("{kind} {query}: declined: {st:?}"));
             }
             let pieces: Vec<&str> = off_explain
                 .stages
@@ -588,26 +625,26 @@ async fn a_coarse_node_answers_on_two_shards() {
                     .all(|n| n.starts_with("metric_samples_720s_dist."))
             {
                 failures.push(format!(
-                    "{kind} {q}: in process, not the 720 s level alone: {pieces:?}"
+                    "{kind} {query}: in process, not the 720 s level alone: {pieces:?}"
                 ));
             }
         }
     }
-    for (name, node) in [("shard1", &f.shard1), ("shard2", &f.shard2)] {
-        let n = count_on(
+    for (name, node) in [("shard1", &fixture.shard1), ("shard2", &fixture.shard2)] {
+        let count = count_on(
             node,
             "SELECT toUInt64(count(DISTINCT fingerprint)) AS n FROM metric_samples",
         )
         .await;
-        if n == 0 {
+        if count == 0 {
             failures.push(format!("{name} holds no raw series"));
         }
     }
     exec(
-        &f.bootstrap,
+        &fixture.bootstrap,
         &format!(
             "DROP DATABASE IF EXISTS {} ON CLUSTER '{CLUSTER_NAME}' SYNC",
-            f.db
+            fixture.db
         ),
     )
     .await;
@@ -625,29 +662,35 @@ async fn a_filled_node_answers_on_two_shards() {
     if skipping() {
         return;
     }
-    let f = fixture(
+    let fixture = fixture(
         pulsus_testkit::test_db("pulsus_read_it_rollup_cluster_t32"),
         &[("m", 0)],
         true,
     )
     .await;
-    build_level(&f).await;
-    let (cache, slot) = warm(&f).await;
-    let on = level_engine(&f, &cache, &slot, true, None).await;
-    let off = level_engine(&f, &cache, &slot, false, None).await;
+    build_level(&fixture).await;
+    let (cache, slot) = warm(&fixture).await;
+    let on = level_engine(&fixture, &cache, &slot, true, None).await;
+    let off = level_engine(&fixture, &cache, &slot, false, None).await;
     let tenant = Tenant::from_header(None, false).expect("the empty tenant");
-    let p = MetricQueryParams {
-        start_ms: f.mid - 30 * MIN + 30_000,
-        end_ms: f.hi - 30_000,
+    let params = MetricQueryParams {
+        start_ms: fixture.mid - 30 * MIN + 30_000,
+        end_ms: fixture.hi - 30_000,
         step_ms: 30_000,
         peer_view: None,
     };
-    let q = "sum by (s) (rate(m[5m]))";
-    let expr = parse(q).expect("parse");
-    let (a, _, explain) = on.query_explained(&tenant, &expr, &p).await.expect("on");
-    let (b, _, _) = off.query_explained(&tenant, &expr, &p).await.expect("off");
+    let query = "sum by (s) (rate(m[5m]))";
+    let expr = parse(query).expect("parse");
+    let (on_result, _, explain) = on
+        .query_explained(&tenant, &expr, &params)
+        .await
+        .expect("on");
+    let (off_result, _, _) = off
+        .query_explained(&tenant, &expr, &params)
+        .await
+        .expect("off");
     let mut failures: Vec<String> = Vec::new();
-    let (ca, cb) = (cells(&a), cells(&b));
+    let (ca, cb) = (cells(&on_result), cells(&off_result));
     if ca != cb {
         failures.push(format!(
             "cells differ from push off: {} series pushed, {} in process",
@@ -685,10 +728,10 @@ async fn a_filled_node_answers_on_two_shards() {
         failures.push(format!("declined: {st:?}"));
     }
     exec(
-        &f.bootstrap,
+        &fixture.bootstrap,
         &format!(
             "DROP DATABASE IF EXISTS {} ON CLUSTER '{CLUSTER_NAME}' SYNC",
-            f.db
+            fixture.db
         ),
     )
     .await;
@@ -700,29 +743,30 @@ async fn a_filled_node_answers_on_two_shards() {
 /// One string `node` answers.
 async fn text_on(node: &ChClient, sql: &str) -> String {
     #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize)]
-    struct T {
-        t: String,
+    struct Text {
+        #[serde(rename = "t")]
+        text: String,
     }
     let mut stream = node
-        .query_stream::<T>(sql, &QuerySettings::new())
+        .query_stream::<Text>(sql, &QuerySettings::new())
         .await
         .unwrap_or_else(|e| panic!("{e}\n{sql}"));
     let mut out = String::new();
     while let Some(row) = stream.next().await {
-        out = row.expect("decode").t;
+        out = row.expect("decode").text;
     }
     out
 }
 
 /// The hosts that ran a non-initial statement under `comment` reading
 /// `table`, on every replica of the cluster.
-async fn hosts_reading(f: &Fixture, comment: &str, table: &str) -> Vec<String> {
+async fn hosts_reading(fixture: &Fixture, comment: &str, table: &str) -> Vec<String> {
     #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize)]
-    struct H {
+    struct HostRow {
         host: String,
     }
     settle_query_log(
-        &[&f.shard1, &f.shard2, &f.shard1b],
+        &[&fixture.shard1, &fixture.shard2, &fixture.shard1b],
         &format!("log_comment = '{comment}'"),
         1,
     )
@@ -732,9 +776,9 @@ async fn hosts_reading(f: &Fixture, comment: &str, table: &str) -> Vec<String> {
          WHERE type = 'QueryFinish' AND NOT is_initial_query AND log_comment = '{comment}' \
            AND has(tables, '{table}')"
     );
-    let mut stream = f
+    let mut stream = fixture
         .shard1
-        .query_stream::<H>(&sql, &QuerySettings::new())
+        .query_stream::<HostRow>(&sql, &QuerySettings::new())
         .await
         .unwrap_or_else(|e| panic!("{e}\n{sql}"));
     let mut out = Vec::new();
@@ -748,13 +792,13 @@ async fn hosts_reading(f: &Fixture, comment: &str, table: &str) -> Vec<String> {
 /// `comment` whose `tables` hold `table`, initial or not. A host reading
 /// its own shard's copy inside the initial query lists the local table
 /// there; a remote shard part lists it in its non-initial row.
-async fn hosts_reading_local(f: &Fixture, comment: &str, table: &str) -> Vec<String> {
+async fn hosts_reading_local(fixture: &Fixture, comment: &str, table: &str) -> Vec<String> {
     #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize)]
-    struct H {
+    struct HostRow {
         host: String,
     }
     settle_query_log(
-        &[&f.shard1, &f.shard2, &f.shard1b],
+        &[&fixture.shard1, &fixture.shard2, &fixture.shard1b],
         &format!("log_comment = '{comment}'"),
         1,
     )
@@ -763,9 +807,9 @@ async fn hosts_reading_local(f: &Fixture, comment: &str, table: &str) -> Vec<Str
         "SELECT hostname AS host FROM clusterAllReplicas('{CLUSTER_NAME}', system.query_log) \
          WHERE type = 'QueryFinish' AND log_comment = '{comment}' AND has(tables, '{table}')"
     );
-    let mut stream = f
+    let mut stream = fixture
         .shard1
-        .query_stream::<H>(&sql, &QuerySettings::new())
+        .query_stream::<HostRow>(&sql, &QuerySettings::new())
         .await
         .unwrap_or_else(|e| panic!("{e}\n{sql}"));
     let mut out = Vec::new();
@@ -786,26 +830,33 @@ async fn a_lagging_replica_is_skipped_and_shown() {
     if skipping() {
         return;
     }
-    let f = fixture(
+    let fixture = fixture(
         pulsus_testkit::test_db("pulsus_read_it_rollup_cluster_t63"),
         &[("m", 0)],
         true,
     )
     .await;
-    build_level_to(&f, f.mid).await;
-    let table = format!("{}.metric_samples_60s", f.db);
-    exec(&f.shard1b, &format!("SYSTEM STOP FETCHES {table}")).await;
-    for node in [&f.shard1, &f.shard2] {
-        exec(node, &first_level_insert(&f.ctx, f.mid, f.hi)).await;
+    build_level_to(&fixture, fixture.mid).await;
+    let table = format!("{}.metric_samples_60s", fixture.db);
+    exec(&fixture.shard1b, &format!("SYSTEM STOP FETCHES {table}")).await;
+    for node in [&fixture.shard1, &fixture.shard2] {
+        exec(
+            node,
+            &first_level_insert(&fixture.ctx, fixture.mid, fixture.hi),
+        )
+        .await;
     }
     let delay_sql = format!(
         "SELECT toString(absolute_delay) AS t FROM system.replicas \
          WHERE database = '{}' AND table = 'metric_samples_60s'",
-        f.db
+        fixture.db
     );
     let mut lag = 0u64;
     for _ in 0..60 {
-        lag = text_on(&f.shard1b, &delay_sql).await.parse().unwrap_or(0);
+        lag = text_on(&fixture.shard1b, &delay_sql)
+            .await
+            .parse()
+            .unwrap_or(0);
         if lag >= 5 {
             break;
         }
@@ -813,25 +864,33 @@ async fn a_lagging_replica_is_skipped_and_shown() {
     }
     assert!(lag >= 5, "shard1b's 60 s copy lags {lag} s after a minute");
     let (h1, h1b) = (
-        text_on(&f.shard1, "SELECT hostName() AS t").await,
-        text_on(&f.shard1b, "SELECT hostName() AS t").await,
+        text_on(&fixture.shard1, "SELECT hostName() AS t").await,
+        text_on(&fixture.shard1b, "SELECT hostName() AS t").await,
     );
     // An engine on the lagging replica.
     let cache = Arc::new(LabelCache::new(
-        ChClient::new(shard1b_config(&f.db)).await.expect("connect"),
-        cache_config(&f.db),
+        ChClient::new(shard1b_config(&fixture.db))
+            .await
+            .expect("connect"),
+        cache_config(&fixture.db),
     ));
     cache.refresh().await.expect("refresh");
     let slot = Arc::new(LevelSlot::new());
-    refresh_levels(&slot, &f.shard1b, &f.db, "_dist", Some(CLUSTER_NAME))
-        .await
-        .expect("level discovery");
+    refresh_levels(
+        &slot,
+        &fixture.shard1b,
+        &fixture.db,
+        "_dist",
+        Some(CLUSTER_NAME),
+    )
+    .await
+    .expect("level discovery");
     let engine = |push: bool, comment: String| {
         let cache = Arc::clone(&cache);
         let slot = Arc::clone(&slot);
-        let db = f.db.clone();
+        let db = fixture.db.clone();
         async move {
-            let e = MetricsEngine::new(
+            let reader = MetricsEngine::new(
                 ChClient::new(shard1b_config(&db)).await.expect("connect"),
                 cache,
                 MetricsConfig {
@@ -841,24 +900,28 @@ async fn a_lagging_replica_is_skipped_and_shown() {
             )
             .with_rollup_levels(slot)
             .with_query_log_comment(comment);
-            if push { e } else { e.without_push() }
+            if push { reader } else { reader.without_push() }
         }
     };
     let tenant = Tenant::from_header(None, false).expect("the empty tenant");
     let expr = parse("sum by (s) (rate(m[5m]))").expect("parse");
-    let p = MetricQueryParams {
-        start_ms: f.mid - 30 * MIN,
-        end_ms: f.hi,
+    let params = MetricQueryParams {
+        start_ms: fixture.mid - 30 * MIN,
+        end_ms: fixture.hi,
         step_ms: MIN,
         peer_view: None,
     };
     let mut answers = Vec::new();
     for push in [true, false] {
-        let comment = format!("{}_t63_{push}_{}", f.db, uuid::Uuid::new_v4().simple());
-        let e = engine(push, comment.clone()).await;
-        let (r, _) = e.query(&tenant, &expr, &p).await.expect("query");
-        answers.push(cells(&r));
-        let hosts = hosts_reading(&f, &comment, &table).await;
+        let comment = format!(
+            "{}_t63_{push}_{}",
+            fixture.db,
+            uuid::Uuid::new_v4().simple()
+        );
+        let reader = engine(push, comment.clone()).await;
+        let (result, _) = reader.query(&tenant, &expr, &params).await.expect("query");
+        answers.push(cells(&result));
+        let hosts = hosts_reading(&fixture, &comment, &table).await;
         assert!(
             !hosts.contains(&h1b),
             "push {push}: the lagging replica {h1b} read {table}: {hosts:?}"
@@ -877,12 +940,12 @@ async fn a_lagging_replica_is_skipped_and_shown() {
             .any(|r| r.host == h1b && r.table == "metric_samples_60s" && r.absolute_delay >= 5),
         "the replica slot does not show {h1b}'s lag: {shown:?}"
     );
-    exec(&f.shard1b, &format!("SYSTEM START FETCHES {table}")).await;
+    exec(&fixture.shard1b, &format!("SYSTEM START FETCHES {table}")).await;
     exec(
-        &f.bootstrap,
+        &fixture.bootstrap,
         &format!(
             "DROP DATABASE IF EXISTS {} ON CLUSTER '{CLUSTER_NAME}' SYNC",
-            f.db
+            fixture.db
         ),
     )
     .await;
@@ -902,7 +965,7 @@ async fn a_two_table_statement_keeps_the_local_replica() {
     if skipping() {
         return;
     }
-    let f = fixture(
+    let fixture = fixture(
         pulsus_testkit::test_db("pulsus_read_it_rollup_cluster_t67"),
         &[("m", 0), ("n", 5000)],
         true,
@@ -911,37 +974,40 @@ async fn a_two_table_statement_keeps_the_local_replica() {
     // Series `s = 10` of `m`: an even series, in shard 1's slice.
     let fp = "toUInt128(1010)";
     let shard = text_on(
-        &f.shard1,
+        &fixture.shard1,
         &format!(
             "SELECT toString(any(shardNum())) AS t FROM {}.metric_samples_dist \
              WHERE fingerprint = {fp}",
-            f.db
+            fixture.db
         ),
     )
     .await;
     assert_eq!(shard, "1", "series 10 of m is on shard {shard}");
-    let table = format!("{}.metric_samples", f.db);
-    exec(&f.shard1, &format!("SYSTEM STOP FETCHES {table}")).await;
+    let table = format!("{}.metric_samples", fixture.db);
+    exec(&fixture.shard1, &format!("SYSTEM STOP FETCHES {table}")).await;
     exec(
-        &f.shard1b,
+        &fixture.shard1b,
         &format!(
             "INSERT INTO {}.metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
              SETTINGS insert_distributed_sync = 1 \
              SELECT '', toInt64(toUnixTimestamp64Milli(now64(3))), 0, 'm', {fp}, \
                     toInt64({}) + toInt64(i) * 15000 + 2000, toFloat64(i) \
              FROM (SELECT number AS i FROM numbers(40))",
-            f.db, f.hi
+            fixture.db, fixture.hi
         ),
     )
     .await;
     let delay_sql = format!(
         "SELECT toString(absolute_delay) AS t FROM system.replicas \
          WHERE database = '{}' AND table = 'metric_samples'",
-        f.db
+        fixture.db
     );
     let mut lag = 0u64;
     for _ in 0..60 {
-        lag = text_on(&f.shard1, &delay_sql).await.parse().unwrap_or(0);
+        lag = text_on(&fixture.shard1, &delay_sql)
+            .await
+            .parse()
+            .unwrap_or(0);
         if lag >= 5 {
             break;
         }
@@ -952,30 +1018,32 @@ async fn a_two_table_statement_keeps_the_local_replica() {
         "shard1's metric_samples lags {lag} s after a minute"
     );
     let (h1, h1b) = (
-        text_on(&f.shard1, "SELECT hostName() AS t").await,
-        text_on(&f.shard1b, "SELECT hostName() AS t").await,
+        text_on(&fixture.shard1, "SELECT hostName() AS t").await,
+        text_on(&fixture.shard1b, "SELECT hostName() AS t").await,
     );
-    let comment = format!("{}_t67_{}", f.db, uuid::Uuid::new_v4().simple());
+    let comment = format!("{}_t67_{}", fixture.db, uuid::Uuid::new_v4().simple());
     let engine = MetricsEngine::new(
-        ChClient::new(shard1_config(&f.db)).await.expect("connect"),
-        cold_cache(&f).await,
+        ChClient::new(shard1_config(&fixture.db))
+            .await
+            .expect("connect"),
+        cold_cache(&fixture).await,
         MetricsConfig {
             max_replica_delay_secs: 5,
-            ..engine_config(&f.db)
+            ..engine_config(&fixture.db)
         },
     )
     .without_push()
     .with_query_log_comment(&comment);
     let tenant = Tenant::from_header(None, false).expect("the empty tenant");
     let expr = parse(r#"sum(rate(m{s=~"1.*"}[5m]))"#).expect("parse");
-    let p = MetricQueryParams {
-        start_ms: f.hi - 40 * MIN,
-        end_ms: f.hi,
+    let params = MetricQueryParams {
+        start_ms: fixture.hi - 40 * MIN,
+        end_ms: fixture.hi,
         step_ms: MIN,
         peer_view: None,
     };
     let (_, _, explain) = engine
-        .query_explained(&tenant, &expr, &p)
+        .query_explained(&tenant, &expr, &params)
         .await
         .expect("query");
     let resolution: Vec<String> = explain
@@ -988,9 +1056,10 @@ async fn a_two_table_statement_keeps_the_local_replica() {
         !resolution.is_empty() && resolution.iter().all(|s| !s.starts_with("label cache:")),
         "the series resolve by SQL: {resolution:?}"
     );
-    let hosts = hosts_reading_local(&f, &comment, &table).await;
-    let lookup = hosts_reading_local(&f, &comment, &format!("{}.metric_labels", f.db)).await;
-    exec(&f.shard1, &format!("SYSTEM START FETCHES {table}")).await;
+    let hosts = hosts_reading_local(&fixture, &comment, &table).await;
+    let lookup =
+        hosts_reading_local(&fixture, &comment, &format!("{}.metric_labels", fixture.db)).await;
+    exec(&fixture.shard1, &format!("SYSTEM START FETCHES {table}")).await;
     // The two-table lookup, without the guard, keeps the local replica.
     assert!(
         lookup.contains(&h1) && !lookup.contains(&h1b),
@@ -1005,10 +1074,10 @@ async fn a_two_table_statement_keeps_the_local_replica() {
         "the lagging local replica {h1} read {table}: {hosts:?}"
     );
     exec(
-        &f.bootstrap,
+        &fixture.bootstrap,
         &format!(
             "DROP DATABASE IF EXISTS {} ON CLUSTER '{CLUSTER_NAME}' SYNC",
-            f.db
+            fixture.db
         ),
     )
     .await;
@@ -1057,27 +1126,33 @@ async fn a_match_node_answers_on_two_shards() {
     if skipping() {
         return;
     }
-    let f = fixture(
+    let fixture = fixture(
         pulsus_testkit::test_db("pulsus_read_it_rollup_cluster_t17"),
         &[("m", 0), ("n", 5000)],
         false,
     )
     .await;
-    build_level(&f).await;
-    let (cache, slot) = warm(&f).await;
-    let on = level_engine(&f, &cache, &slot, true, None).await;
-    let off = level_engine(&f, &cache, &slot, false, None).await;
+    build_level(&fixture).await;
+    let (cache, slot) = warm(&fixture).await;
+    let on = level_engine(&fixture, &cache, &slot, true, None).await;
+    let off = level_engine(&fixture, &cache, &slot, false, None).await;
     let tenant = Tenant::from_header(None, false).expect("the empty tenant");
-    let p = MetricQueryParams {
-        start_ms: f.mid - 30 * MIN,
-        end_ms: f.hi,
+    let params = MetricQueryParams {
+        start_ms: fixture.mid - 30 * MIN,
+        end_ms: fixture.hi,
         step_ms: MIN,
         peer_view: None,
     };
     // (i)
     let expr = parse("sum by (s) (rate(m[5m]) * on (s) group_left rate(n[5m]))").expect("parse");
-    let (a, _, explain) = on.query_explained(&tenant, &expr, &p).await.expect("on");
-    let (b, _, _) = off.query_explained(&tenant, &expr, &p).await.expect("off");
+    let (on_result, _, explain) = on
+        .query_explained(&tenant, &expr, &params)
+        .await
+        .expect("on");
+    let (off_result, _, _) = off
+        .query_explained(&tenant, &expr, &params)
+        .await
+        .expect("off");
     let st = stages(&explain);
     assert!(
         st.iter().any(|(n, sql)| n == "pushed_aggregate"
@@ -1088,14 +1163,18 @@ async fn a_match_node_answers_on_two_shards() {
         !st.iter().any(|(_, sql)| sql.starts_with("declined:")),
         "(i): {st:#?}"
     );
-    assert_eq!(cells(&b).len(), 40, "(i): in process");
-    assert_eq!(cells(&a), cells(&b), "(i): pushed against in process");
+    assert_eq!(cells(&off_result).len(), 40, "(i): in process");
+    assert_eq!(
+        cells(&on_result),
+        cells(&off_result),
+        "(i): pushed against in process"
+    );
     // (i), cold (after #18 part 2c): a label cache never refreshed, so both
     // sides are resolved by SQL and filter `GLOBAL IN` their series.
-    let cold = cold_cache(&f).await;
-    let cold_on = level_engine(&f, &cold, &slot, true, None).await;
-    let (c, _, explain) = cold_on
-        .query_explained(&tenant, &expr, &p)
+    let cold = cold_cache(&fixture).await;
+    let cold_on = level_engine(&fixture, &cold, &slot, true, None).await;
+    let (cold_result, _, explain) = cold_on
+        .query_explained(&tenant, &expr, &params)
         .await
         .expect("cold on");
     let st = stages(&explain);
@@ -1117,29 +1196,34 @@ async fn a_match_node_answers_on_two_shards() {
         !st.iter().any(|(_, sql)| sql.starts_with("declined:")),
         "(i) cold: {st:#?}"
     );
-    assert_eq!(cells(&c).len(), 40, "(i) cold: pushed");
-    assert_eq!(cells(&c), cells(&b), "(i) cold: pushed against in process");
-    // (ii)
-    let comment = format!("{}_t17_{}", f.db, uuid::Uuid::new_v4().simple());
-    let logged = level_engine(&f, &cache, &slot, true, Some(&comment)).await;
-    let expr = parse("sum(rate(m[5m]) + ignoring (s) rate(n[5m]))").expect("parse");
-    let x = logged
-        .query(&tenant, &expr, &p)
-        .await
-        .map(|_| ())
-        .map_err(|e| e.to_string());
-    let y = off
-        .query(&tenant, &expr, &p)
-        .await
-        .map(|_| ())
-        .map_err(|e| e.to_string());
-    assert_eq!(x, y, "(ii): both engines");
-    assert!(
-        y.as_ref()
-            .is_err_and(|e| e.contains("found duplicate series for the match group {}")),
-        "(ii): {y:?}"
+    assert_eq!(cells(&cold_result).len(), 40, "(i) cold: pushed");
+    assert_eq!(
+        cells(&cold_result),
+        cells(&off_result),
+        "(i) cold: pushed against in process"
     );
-    let sent = statements(&f.shard1, &comment).await;
+    // (ii)
+    let comment = format!("{}_t17_{}", fixture.db, uuid::Uuid::new_v4().simple());
+    let logged = level_engine(&fixture, &cache, &slot, true, Some(&comment)).await;
+    let expr = parse("sum(rate(m[5m]) + ignoring (s) rate(n[5m]))").expect("parse");
+    let on_reply = logged
+        .query(&tenant, &expr, &params)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string());
+    let off_reply = off
+        .query(&tenant, &expr, &params)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string());
+    assert_eq!(on_reply, off_reply, "(ii): both engines");
+    assert!(
+        off_reply
+            .as_ref()
+            .is_err_and(|e| e.contains("found duplicate series for the match group {}")),
+        "(ii): {off_reply:?}"
+    );
+    let sent = statements(&fixture.shard1, &comment).await;
     let at = sent
         .iter()
         .position(|q| q.contains("CAST([('', 'match')]"))
@@ -1157,10 +1241,10 @@ async fn a_match_node_answers_on_two_shards() {
         "(ii): {fetches} level fetches after S3c: {sent:#?}"
     );
     exec(
-        &f.bootstrap,
+        &fixture.bootstrap,
         &format!(
             "DROP DATABASE IF EXISTS {} ON CLUSTER '{CLUSTER_NAME}' SYNC",
-            f.db
+            fixture.db
         ),
     )
     .await;
@@ -1171,25 +1255,26 @@ async fn a_match_node_answers_on_two_shards() {
 /// The fixture's `s` labels of the series whose first-level rows `node`
 /// holds after `after`: its builder's slice of the ID space
 /// (`schema/schema.sql`), read on `node` (`GLOBAL`).
-async fn local_series(f: &Fixture, node: &ChClient, after: i64) -> Vec<String> {
+async fn local_series(fixture: &Fixture, node: &ChClient, after: i64) -> Vec<String> {
     #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize)]
-    struct S {
-        s: String,
+    struct SeriesRow {
+        #[serde(rename = "s")]
+        series: String,
     }
     let sql = format!(
         "SELECT DISTINCT JSONExtractString(labels, 's') AS s FROM {db}.metric_labels_dist \
          WHERE fingerprint GLOBAL IN (SELECT fingerprint FROM {db}.metric_samples_60s \
                                       WHERE kind = 0 AND t_end > {after}) \
          ORDER BY s",
-        db = f.db
+        db = fixture.db
     );
     let mut stream = node
-        .query_stream::<S>(&sql, &QuerySettings::new())
+        .query_stream::<SeriesRow>(&sql, &QuerySettings::new())
         .await
         .unwrap_or_else(|e| panic!("{e}\n{sql}"));
     let mut out = Vec::new();
     while let Some(row) = stream.next().await {
-        out.push(row.expect("decode").s);
+        out.push(row.expect("decode").series);
     }
     out
 }
@@ -1203,40 +1288,48 @@ async fn a_pushed_level_node_is_one_statement_on_two_shards() {
     if skipping() {
         return;
     }
-    let f = fixture(
+    let fixture = fixture(
         pulsus_testkit::test_db("pulsus_read_it_rollup_cluster_t810_6"),
         &[("m", 0)],
         true,
     )
     .await;
-    build_level_to(&f, f.hi - HOUR).await;
-    exec(&f.shard1, &first_level_insert(&f.ctx, f.hi - HOUR, f.hi)).await;
+    build_level_to(&fixture, fixture.hi - HOUR).await;
     exec(
-        &f.shard1b,
-        &format!("SYSTEM SYNC REPLICA {}.metric_samples_60s", f.db),
+        &fixture.shard1,
+        &first_level_insert(&fixture.ctx, fixture.hi - HOUR, fixture.hi),
     )
     .await;
-    let (cache, slot) = warm(&f).await;
-    let comment = format!("{}_t6_{}", f.db, chrono::Utc::now().timestamp_millis());
-    let on = level_engine(&f, &cache, &slot, true, Some(&comment)).await;
-    let off = level_engine(&f, &cache, &slot, false, None).await;
+    exec(
+        &fixture.shard1b,
+        &format!("SYSTEM SYNC REPLICA {}.metric_samples_60s", fixture.db),
+    )
+    .await;
+    let (cache, slot) = warm(&fixture).await;
+    let comment = format!(
+        "{}_t6_{}",
+        fixture.db,
+        chrono::Utc::now().timestamp_millis()
+    );
+    let on = level_engine(&fixture, &cache, &slot, true, Some(&comment)).await;
+    let off = level_engine(&fixture, &cache, &slot, false, None).await;
     let tenant = Tenant::from_header(None, false).expect("the empty tenant");
-    let p = MetricQueryParams {
-        start_ms: f.hi - 3 * HOUR,
-        end_ms: f.hi,
+    let params = MetricQueryParams {
+        start_ms: fixture.hi - 3 * HOUR,
+        end_ms: fixture.hi,
         step_ms: MIN,
         peer_view: None,
     };
-    let (a, _) = on
-        .query(&tenant, &parse("sum(rate(m[5m]))").expect("parse"), &p)
+    let (on_result, _) = on
+        .query(&tenant, &parse("sum(rate(m[5m]))").expect("parse"), &params)
         .await
         .expect("pushed");
-    let mine = local_series(&f, &f.shard1, f.hi - HOUR).await;
-    let (b, _) = off
-        .query(&tenant, &parse("sum(rate(m[5m]))").expect("parse"), &p)
+    let mine = local_series(&fixture, &fixture.shard1, fixture.hi - HOUR).await;
+    let (off_result, _) = off
+        .query(&tenant, &parse("sum(rate(m[5m]))").expect("parse"), &params)
         .await
         .expect("routing off");
-    let sent = statements(&f.shard1, &comment).await;
+    let sent = statements(&fixture.shard1, &comment).await;
     let mut failures = Vec::new();
     if sent.len() != 1 {
         failures.push(format!("{} statements: {sent:#?}", sent.len()));
@@ -1244,76 +1337,80 @@ async fn a_pushed_level_node_is_one_statement_on_two_shards() {
     if mine.is_empty() || mine.len() >= 40 {
         failures.push(format!("shard 1 holds {} series", mine.len()));
     }
-    let (ca, cb) = (cells(&a), cells(&b));
-    let at = |c: &std::collections::BTreeMap<String, Vec<(i64, u64)>>, t: i64| {
-        c.values().next().and_then(|pts| {
+    let (ca, cb) = (cells(&on_result), cells(&off_result));
+    let at = |by_series: &std::collections::BTreeMap<String, Vec<(i64, u64)>>, time: i64| {
+        by_series.values().next().and_then(|pts| {
             pts.iter()
-                .find(|(x, _)| *x == t)
+                .find(|(x, _)| *x == time)
                 .map(|(_, v)| f64::from_bits(*v))
         })
     };
-    let built = f.hi - HOUR;
-    let mut t = built - HOUR + 6 * MIN;
+    let built = fixture.hi - HOUR;
+    let mut time = built - HOUR + 6 * MIN;
     let mut compared = 0;
-    while t <= f.hi {
-        match (at(&ca, t), at(&cb, t)) {
-            (None, _) if t > built => {}
-            (Some(x), _) if t > built => {
-                failures.push(format!("at {t}, past both shards' built point: {x}"))
+    while time <= fixture.hi {
+        match (at(&ca, time), at(&cb, time)) {
+            (None, _) if time > built => {}
+            (Some(x), _) if time > built => {
+                failures.push(format!("at {time}, past both shards' built point: {x}"))
             }
             (Some(x), Some(y)) if (x - y).abs() <= 1e-9 * y.abs().max(1.0) => compared += 1,
-            other => failures.push(format!("at {t}: pushed and routing off {other:?}")),
+            other => failures.push(format!("at {time}: pushed and routing off {other:?}")),
         }
-        t += MIN;
+        time += MIN;
     }
     if compared == 0 {
         failures.push("no step compared".to_string());
     }
     exec(
-        &f.bootstrap,
+        &fixture.bootstrap,
         &format!(
             "DROP DATABASE IF EXISTS {} ON CLUSTER '{CLUSTER_NAME}' SYNC",
-            f.db
+            fixture.db
         ),
     )
     .await;
     assert!(failures.is_empty(), "T6:\n{}", failures.join("\n"));
 }
 
-/// E2's data on `f`: a counter rising 1 every 15 s on forty series, half
+/// E2's data on `fixture`: a counter rising 1 every 15 s on forty series, half
 /// on each shard; both shards' first level built to 20 minutes before the
 /// end, then shard 1's to the end. Returns shard 2's built point.
-async fn e2_data(f: &Fixture) -> i64 {
+async fn e2_data(fixture: &Fixture) -> i64 {
     let fp = fp_of(0);
     exec(
-        &f.shard1,
+        &fixture.shard1,
         &format!(
             "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
              SETTINGS insert_distributed_sync = 1 SELECT '', toInt64(toUnixTimestamp64Milli(now64(3))), 2, 'm', {fp}, \
                     toInt64({lo}) + toInt64(h) * {HOUR} + 1000, concat('{{\"s\":\"', toString(s), '\"}}'), 0 \
              FROM (SELECT toUInt32(number) AS s FROM numbers(40)) ARRAY JOIN [0, 1, 2] AS h",
-            lo = f.lo
+            lo = fixture.lo
         ),
     )
     .await;
     exec(
-        &f.shard1,
+        &fixture.shard1,
         &format!(
             "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
              SETTINGS insert_distributed_sync = 1 SELECT '', toInt64(toUnixTimestamp64Milli(now64(3))), 0, 'm', {fp}, \
                     toInt64({lo}) + toInt64(i) * 15000 + 2000, toFloat64(i) \
              FROM (SELECT toUInt32(a.number) AS s, b.number AS i FROM numbers(40) AS a, numbers(1, {}) AS b)",
-            (f.hi - f.lo) / 15_000 - 1,
-            lo = f.lo
+            (fixture.hi - fixture.lo) / 15_000 - 1,
+            lo = fixture.lo
         ),
     )
     .await;
-    let behind = f.hi - 20 * MIN;
-    build_level_to(f, behind).await;
-    exec(&f.shard1, &first_level_insert(&f.ctx, behind, f.hi)).await;
+    let behind = fixture.hi - 20 * MIN;
+    build_level_to(fixture, behind).await;
     exec(
-        &f.shard1b,
-        &format!("SYSTEM SYNC REPLICA {}.metric_samples_60s", f.db),
+        &fixture.shard1,
+        &first_level_insert(&fixture.ctx, behind, fixture.hi),
+    )
+    .await;
+    exec(
+        &fixture.shard1b,
+        &format!("SYSTEM SYNC REPLICA {}.metric_samples_60s", fixture.db),
     )
     .await;
     behind
@@ -1329,18 +1426,18 @@ async fn a_panel_ends_at_the_newest_bucket_every_shard_has_built() {
     if skipping() {
         return;
     }
-    let f = fixture(
+    let fixture = fixture(
         pulsus_testkit::test_db("pulsus_read_it_rollup_cluster_t836_e2"),
         &[],
         true,
     )
     .await;
-    let behind = e2_data(&f).await;
-    let (cache, slot) = warm(&f).await;
+    let behind = e2_data(&fixture).await;
+    let (cache, slot) = warm(&fixture).await;
     let tenant = Tenant::from_header(None, false).expect("the empty tenant");
-    let p = MetricQueryParams {
-        start_ms: f.hi - 8 * HOUR,
-        end_ms: f.hi,
+    let params = MetricQueryParams {
+        start_ms: fixture.hi - 8 * HOUR,
+        end_ms: fixture.hi,
         step_ms: MIN,
         peer_view: None,
     };
@@ -1349,20 +1446,20 @@ async fn a_panel_ends_at_the_newest_bucket_every_shard_has_built() {
     for push in [true, false] {
         let comment = format!(
             "{}_e2_{}_{}",
-            f.db,
+            fixture.db,
             u8::from(push),
             chrono::Utc::now().timestamp_millis()
         );
-        let e = level_engine(&f, &cache, &slot, push, Some(&comment)).await;
-        let (r, _) = e
-            .query(&tenant, &parse("sum(rate(m[5m]))").expect("parse"), &p)
+        let engine = level_engine(&fixture, &cache, &slot, push, Some(&comment)).await;
+        let (result, _) = engine
+            .query(&tenant, &parse("sum(rate(m[5m]))").expect("parse"), &params)
             .await
             .expect("the panel");
-        let sent = statements(&f.shard1, &comment).await;
+        let sent = statements(&fixture.shard1, &comment).await;
         if sent.len() != 1 {
             failures.push(format!("push {push}: {} statements", sent.len()));
         }
-        let points: Vec<(i64, f64)> = cells(&r)
+        let points: Vec<(i64, f64)> = cells(&result)
             .into_values()
             .next()
             .unwrap_or_default()
@@ -1375,19 +1472,19 @@ async fn a_panel_ends_at_the_newest_bucket_every_shard_has_built() {
                 "push {push}: the last step {last:?}, shard 2 built to {behind}"
             ));
         }
-        for (t, v) in &points {
-            if *t >= f.lo + 10 * MIN && *v < steady * (1.0 - 1e-9) {
+        for (time, value) in &points {
+            if *time >= fixture.lo + 10 * MIN && *value < steady * (1.0 - 1e-9) {
                 failures.push(format!(
-                    "push {push}: at {t} {v}, under the steady {steady}"
+                    "push {push}: at {time} {value}, under the steady {steady}"
                 ));
             }
         }
     }
     exec(
-        &f.bootstrap,
+        &fixture.bootstrap,
         &format!(
             "DROP DATABASE IF EXISTS {} ON CLUSTER '{CLUSTER_NAME}' SYNC",
-            f.db
+            fixture.db
         ),
     )
     .await;
@@ -1404,26 +1501,26 @@ async fn a_shard_with_no_run_row_answers_no_step() {
     if skipping() {
         return;
     }
-    let f = fixture(
+    let fixture = fixture(
         pulsus_testkit::test_db("pulsus_read_it_rollup_cluster_s21_u26"),
         &[],
         true,
     )
     .await;
-    e2_data(&f).await;
+    e2_data(&fixture).await;
     exec(
-        &f.shard2,
+        &fixture.shard2,
         &format!(
             "ALTER TABLE {}.metric_samples_60s DELETE WHERE kind = 1 SETTINGS mutations_sync = 2",
-            f.db
+            fixture.db
         ),
     )
     .await;
-    let (cache, slot) = warm(&f).await;
+    let (cache, slot) = warm(&fixture).await;
     let tenant = Tenant::from_header(None, false).expect("the empty tenant");
-    let p = MetricQueryParams {
-        start_ms: f.hi - 8 * HOUR,
-        end_ms: f.hi,
+    let params = MetricQueryParams {
+        start_ms: fixture.hi - 8 * HOUR,
+        end_ms: fixture.hi,
         step_ms: MIN,
         peer_view: None,
     };
@@ -1431,38 +1528,38 @@ async fn a_shard_with_no_run_row_answers_no_step() {
     for push in [true, false] {
         let comment = format!(
             "{}_u26_{}_{}",
-            f.db,
+            fixture.db,
             u8::from(push),
             chrono::Utc::now().timestamp_millis()
         );
-        let e = level_engine(&f, &cache, &slot, push, Some(&comment)).await;
-        let (r, _) = e
-            .query(&tenant, &parse("sum(rate(m[5m]))").expect("parse"), &p)
+        let engine = level_engine(&fixture, &cache, &slot, push, Some(&comment)).await;
+        let (result, _) = engine
+            .query(&tenant, &parse("sum(rate(m[5m]))").expect("parse"), &params)
             .await
             .expect("the panel");
-        let sent = statements(&f.shard1, &comment).await;
+        let sent = statements(&fixture.shard1, &comment).await;
         if sent.len() != 1 {
             failures.push(format!("push {push}: {} statements", sent.len()));
         }
-        let points: usize = cells(&r).values().map(Vec::len).sum();
+        let points: usize = cells(&result).values().map(Vec::len).sum();
         if points != 0 {
             failures.push(format!("push {push}: {points} points, want none"));
         }
     }
     exec(
-        &f.bootstrap,
+        &fixture.bootstrap,
         &format!(
             "DROP DATABASE IF EXISTS {} ON CLUSTER '{CLUSTER_NAME}' SYNC",
-            f.db
+            fixture.db
         ),
     )
     .await;
     assert!(failures.is_empty(), "U2-6:\n{}", failures.join("\n"));
 }
 
-/// The points of every series of `r`, `(time, value)`, in answer order.
-fn pc_points(r: &QueryResult) -> Vec<(i64, u64)> {
-    cells(r).into_values().flatten().collect()
+/// The points of every series of `result`, `(time, value)`, in answer order.
+fn pc_points(result: &QueryResult) -> Vec<(i64, u64)> {
+    cells(result).into_values().flatten().collect()
 }
 
 /// **T-Pcut-2 (P3-cut): a pushed node folds the point its own scan saw.**
@@ -1479,61 +1576,61 @@ async fn t_pcut_2_a_pushed_node_folds_the_point_its_scan_saw() {
     }
     let mut failures = Vec::new();
     for part in ["a", "b"] {
-        let f = fixture(
+        let fixture = fixture(
             pulsus_testkit::test_db(&format!("pulsus_read_it_p3cut_t2{part}")),
             &[],
             true,
         )
         .await;
-        let behind = e2_data(&f).await;
-        let (q, p) = if part == "a" {
+        let behind = e2_data(&fixture).await;
+        let (query, params) = if part == "a" {
             exec(
-                &f.shard2,
+                &fixture.shard2,
                 &format!(
                     "ALTER TABLE {}.metric_samples_60s DELETE WHERE kind = 1 SETTINGS mutations_sync = 2",
-                    f.db
+                    fixture.db
                 ),
             )
             .await;
             (
                 "sum(rate(m[5m])) or vector(0)",
                 MetricQueryParams {
-                    start_ms: f.hi - 8 * HOUR,
-                    end_ms: f.hi,
+                    start_ms: fixture.hi - 8 * HOUR,
+                    end_ms: fixture.hi,
                     step_ms: MIN,
                     peer_view: None,
                 },
             )
         } else {
             exec(
-                &f.shard2,
+                &fixture.shard2,
                 &format!(
                     "INSERT INTO {}.metric_samples_60s (kind, org_id, fingerprint, t_end, t_last) \
                      VALUES (1, '', 0, {}, {})",
-                    f.db,
-                    f.hi,
-                    f.hi - 45_000
+                    fixture.db,
+                    fixture.hi,
+                    fixture.hi - 45_000
                 ),
             )
             .await;
             (
                 "sum(rate(m[5m]))",
                 MetricQueryParams {
-                    start_ms: f.hi - 8 * HOUR,
-                    end_ms: f.hi - 30_000,
+                    start_ms: fixture.hi - 8 * HOUR,
+                    end_ms: fixture.hi - 30_000,
                     step_ms: MIN,
                     peer_view: None,
                 },
             )
         };
-        let (cache, slot) = warm(&f).await;
+        let (cache, slot) = warm(&fixture).await;
         let tenant = Tenant::from_header(None, false).expect("the empty tenant");
         if part == "b" {
             // The case's premise: the pushed statement reads data to an
             // end before the run row's start, and run rows past it.
-            let e = level_engine(&f, &cache, &slot, true, None).await;
-            let (_, _, explain) = e
-                .query_explained(&tenant, &parse(q).expect("parse"), &p)
+            let engine = level_engine(&fixture, &cache, &slot, true, None).await;
+            let (_, _, explain) = engine
+                .query_explained(&tenant, &parse(query).expect("parse"), &params)
                 .await
                 .expect("the explained panel");
             let sql = explain
@@ -1543,8 +1640,8 @@ async fn t_pcut_2_a_pushed_node_folds_the_point_its_scan_saw() {
                 .map(|s| s.sql.clone())
                 .unwrap_or_default();
             let bound = |pre: &str| -> Option<i64> {
-                let i = sql.find(pre)? + pre.len();
-                sql[i..]
+                let start = sql.find(pre)? + pre.len();
+                sql[start..]
                     .split(|c: char| !c.is_ascii_digit())
                     .next()?
                     .parse()
@@ -1554,17 +1651,17 @@ async fn t_pcut_2_a_pushed_node_folds_the_point_its_scan_saw() {
                 "T-Pcut-2 (b): data to {:?}, run rows from before {:?}, the run row starts {}",
                 bound("AND t_end <= "),
                 bound("AND t_last < "),
-                f.hi - 45_000
+                fixture.hi - 45_000
             );
         }
         let mut answers = Vec::new();
         for push in [true, false] {
-            let e = level_engine(&f, &cache, &slot, push, None).await;
-            let (r, _) = e
-                .query(&tenant, &parse(q).expect("parse"), &p)
+            let engine = level_engine(&fixture, &cache, &slot, push, None).await;
+            let (result, _) = engine
+                .query(&tenant, &parse(query).expect("parse"), &params)
                 .await
                 .expect("the panel");
-            answers.push(pc_points(&r));
+            answers.push(pc_points(&result));
         }
         let last = answers[0].last().map(|(t, _)| *t);
         match part {
@@ -1572,9 +1669,9 @@ async fn t_pcut_2_a_pushed_node_folds_the_point_its_scan_saw() {
                 "(a) pushed: {} points, want none",
                 answers[0].len()
             )),
-            "b" if last != Some(f.hi - MIN) => failures.push(format!(
+            "b" if last != Some(fixture.hi - MIN) => failures.push(format!(
                 "(b) pushed: the last step {last:?}, want the grid's last {} (shard 2's older point {behind})",
-                f.hi - MIN
+                fixture.hi - MIN
             )),
             _ => {}
         }
@@ -1585,7 +1682,7 @@ async fn t_pcut_2_a_pushed_node_folds_the_point_its_scan_saw() {
                 answers[1].len()
             ));
         }
-        drop_database(&f.bootstrap, &f.db).await;
+        drop_database(&fixture.bootstrap, &fixture.db).await;
     }
     assert!(failures.is_empty(), "T-Pcut-2:\n{}", failures.join("\n"));
 }
@@ -1599,39 +1696,48 @@ async fn an_unlisted_selector_reads_on_two_shards() {
     if skipping() {
         return;
     }
-    let f = fixture(
+    let fixture = fixture(
         pulsus_testkit::test_db("pulsus_read_it_rollup_cluster_t810_28"),
         &[("m", 0)],
         true,
     )
     .await;
-    build_level(&f).await;
-    let (cache, slot) = warm(&f).await;
-    let cold = cold_cache(&f).await;
-    let comment = format!("{}_t28_{}", f.db, chrono::Utc::now().timestamp_millis());
-    let on = level_engine(&f, &cold, &slot, false, Some(&comment)).await;
+    build_level(&fixture).await;
+    let (cache, slot) = warm(&fixture).await;
+    let cold = cold_cache(&fixture).await;
+    let comment = format!(
+        "{}_t28_{}",
+        fixture.db,
+        chrono::Utc::now().timestamp_millis()
+    );
+    let on = level_engine(&fixture, &cold, &slot, false, Some(&comment)).await;
     let off = MetricsEngine::new(
-        ChClient::new(shard1_config(&f.db)).await.expect("connect"),
+        ChClient::new(shard1_config(&fixture.db))
+            .await
+            .expect("connect"),
         Arc::clone(&cache),
-        engine_config(&f.db),
+        engine_config(&fixture.db),
     )
     .without_push();
     let tenant = Tenant::from_header(None, false).expect("the empty tenant");
-    let p = MetricQueryParams {
-        start_ms: f.hi - 3 * HOUR,
-        end_ms: f.hi,
+    let params = MetricQueryParams {
+        start_ms: fixture.hi - 3 * HOUR,
+        end_ms: fixture.hi,
         step_ms: MIN,
         peer_view: None,
     };
     let expr = parse("max_over_time(m[1m])").expect("parse");
-    let (a, _) = on.query(&tenant, &expr, &p).await.expect("routed");
-    let (b, _) = off.query(&tenant, &expr, &p).await.expect("routing off");
-    let sent = statements(&f.shard1, &comment).await;
+    let (on_result, _) = on.query(&tenant, &expr, &params).await.expect("routed");
+    let (off_result, _) = off
+        .query(&tenant, &expr, &params)
+        .await
+        .expect("routing off");
+    let sent = statements(&fixture.shard1, &comment).await;
     exec(
-        &f.bootstrap,
+        &fixture.bootstrap,
         &format!(
             "DROP DATABASE IF EXISTS {} ON CLUSTER '{CLUSTER_NAME}' SYNC",
-            f.db
+            fixture.db
         ),
     )
     .await;
@@ -1640,8 +1746,8 @@ async fn an_unlisted_selector_reads_on_two_shards() {
         sent[0].starts_with("SELECT fingerprint, any(name) AS metric_name"),
         "T28: the lookup first {sent:#?}"
     );
-    assert!(!cells(&b).is_empty(), "T28: an answer");
-    assert_eq!(cells(&a), cells(&b), "T28: as routing off");
+    assert!(!cells(&off_result).is_empty(), "T28: an answer");
+    assert_eq!(cells(&on_result), cells(&off_result), "T28: as routing off");
 }
 
 // ------------------------------------------- issue #810, addendum r6, T33
@@ -1693,47 +1799,62 @@ async fn an_unlisted_selector_costs_only_its_own_guard() {
     if skipping() {
         return;
     }
-    let f = fixture(
+    let fixture = fixture(
         pulsus_testkit::test_db("pulsus_read_it_rollup_cluster_t810_33"),
         &[("a", 0), ("b", 5000)],
         true,
     )
     .await;
-    build_level_to(&f, f.mid).await;
-    let table = format!("{}.metric_samples_60s", f.db);
-    exec(&f.shard1b, &format!("SYSTEM STOP FETCHES {table}")).await;
-    for node in [&f.shard1, &f.shard2] {
-        exec(node, &first_level_insert(&f.ctx, f.mid, f.hi)).await;
+    build_level_to(&fixture, fixture.mid).await;
+    let table = format!("{}.metric_samples_60s", fixture.db);
+    exec(&fixture.shard1b, &format!("SYSTEM STOP FETCHES {table}")).await;
+    for node in [&fixture.shard1, &fixture.shard2] {
+        exec(
+            node,
+            &first_level_insert(&fixture.ctx, fixture.mid, fixture.hi),
+        )
+        .await;
     }
     let delay_sql = format!(
         "SELECT toString(absolute_delay) AS t FROM system.replicas \
          WHERE database = '{}' AND table = 'metric_samples_60s'",
-        f.db
+        fixture.db
     );
     let mut lag = 0u64;
     for _ in 0..60 {
-        lag = text_on(&f.shard1b, &delay_sql).await.parse().unwrap_or(0);
+        lag = text_on(&fixture.shard1b, &delay_sql)
+            .await
+            .parse()
+            .unwrap_or(0);
         if lag >= 5 {
             break;
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     assert!(lag >= 5, "shard1b's 60 s copy lags {lag} s after a minute");
-    let mut cfg = cache_config(&f.db);
+    let mut cfg = cache_config(&fixture.db);
     cfg.cache_max_series = 5;
     let cache = Arc::new(LabelCache::new(
-        ChClient::new(shard1b_config(&f.db)).await.expect("connect"),
+        ChClient::new(shard1b_config(&fixture.db))
+            .await
+            .expect("connect"),
         cfg,
     ));
     cache.refresh().await.expect("refresh");
     let slot = Arc::new(LevelSlot::new());
-    refresh_levels(&slot, &f.shard1b, &f.db, "_dist", Some(CLUSTER_NAME))
-        .await
-        .expect("level discovery");
+    refresh_levels(
+        &slot,
+        &fixture.shard1b,
+        &fixture.db,
+        "_dist",
+        Some(CLUSTER_NAME),
+    )
+    .await
+    .expect("level discovery");
     let engine = |config: ChConnConfig, comment: String| {
         let cache = Arc::clone(&cache);
         let slot = Arc::clone(&slot);
-        let db = f.db.clone();
+        let db = fixture.db.clone();
         async move {
             MetricsEngine::new(
                 ChClient::new(config).await.expect("connect"),
@@ -1749,20 +1870,20 @@ async fn an_unlisted_selector_costs_only_its_own_guard() {
         }
     };
     let tenant = Tenant::from_header(None, false).expect("the empty tenant");
-    let q = "last_over_time(a{s=\"1\"}[1m]) or last_over_time(b[1m])";
-    let expr = parse(q).expect("parse");
+    let query = "last_over_time(a{s=\"1\"}[1m]) or last_over_time(b[1m])";
+    let expr = parse(query).expect("parse");
     let mut failures = Vec::new();
     for (case, span) in [("T33", 3 * HOUR), ("T34", 30 * HOUR)] {
-        let p = MetricQueryParams {
-            start_ms: f.hi - span,
-            end_ms: f.hi,
+        let params = MetricQueryParams {
+            start_ms: fixture.hi - span,
+            end_ms: fixture.hi,
             step_ms: MIN,
             peer_view: None,
         };
-        let comment = format!("{}_{case}_{}", f.db, uuid::Uuid::new_v4().simple());
-        let e = engine(shard1b_config(&f.db), comment.clone()).await;
-        let (r, _) = e.query(&tenant, &expr, &p).await.expect("query");
-        let sent = delays_on(&f.shard1b, &comment).await;
+        let comment = format!("{}_{case}_{}", fixture.db, uuid::Uuid::new_v4().simple());
+        let reader = engine(shard1b_config(&fixture.db), comment.clone()).await;
+        let (result, _) = reader.query(&tenant, &expr, &params).await.expect("query");
+        let sent = delays_on(&fixture.shard1b, &comment).await;
         let (lookups, reads): (Vec<_>, Vec<_>) = sent
             .iter()
             .partition(|(q, _)| q.starts_with("SELECT fingerprint, any(name) AS metric_name"));
@@ -1781,9 +1902,9 @@ async fn an_unlisted_selector_costs_only_its_own_guard() {
         if case == "T33" {
             // `a` answers as the replica that does not lag.
             let one = parse("last_over_time(a{s=\"1\"}[1m])").expect("parse");
-            let near = engine(shard1_config(&f.db), format!("{comment}_near")).await;
-            let (want, _) = near.query(&tenant, &one, &p).await.expect("near");
-            let (got, want) = (cells(&r), cells(&want));
+            let near = engine(shard1_config(&fixture.db), format!("{comment}_near")).await;
+            let (want, _) = near.query(&tenant, &one, &params).await.expect("near");
+            let (got, want) = (cells(&result), cells(&want));
             // Issue #836: the query ends at its reads' earliest built point;
             // `b`'s may be the lagging replica's, so `a` is compared to it.
             let cut = got
@@ -1804,10 +1925,10 @@ async fn an_unlisted_selector_costs_only_its_own_guard() {
         }
     }
     exec(
-        &f.bootstrap,
+        &fixture.bootstrap,
         &format!(
             "DROP DATABASE IF EXISTS {} ON CLUSTER '{CLUSTER_NAME}' SYNC",
-            f.db
+            fixture.db
         ),
     )
     .await;
@@ -1850,23 +1971,23 @@ fn expected_buckets(samples: &[(u128, i64, u64)], lo: i64, hi: i64) -> Vec<Bucke
     let distinct: std::collections::BTreeSet<(u128, i64, u64)> = samples.iter().copied().collect();
     let mut out: std::collections::BTreeMap<(u128, i64), Bucket> = Default::default();
     let mut prev: Option<(u128, i64, f64)> = None;
-    for (fp, t, bits) in distinct {
-        let v = f64::from_bits(bits);
-        let p = prev.filter(|(pf, pt, _)| *pf == fp && t - pt <= DAY);
-        prev = Some((fp, t, v));
-        if t <= lo || t > hi {
+    for (fp, time, bits) in distinct {
+        let value = f64::from_bits(bits);
+        let previous = prev.filter(|(pf, pt, _)| *pf == fp && time - pt <= DAY);
+        prev = Some((fp, time, value));
+        if time <= lo || time > hi {
             continue;
         }
-        let d = match p {
-            Some((_, _, p)) if v >= p => v - p,
-            Some(_) => v,
+        let delta = match previous {
+            Some((_, _, p)) if value >= p => value - p,
+            Some(_) => value,
             None => 0.0,
         };
-        let t_end = ((t - 1).div_euclid(MIN) + 1) * MIN;
-        let b = out.entry((fp, t_end)).or_insert(Bucket {
+        let t_end = ((time - 1).div_euclid(MIN) + 1) * MIN;
+        let bucket = out.entry((fp, t_end)).or_insert(Bucket {
             fingerprint: fp,
             t_end,
-            t_last: t,
+            t_last: time,
             last_bits: bits,
             min_bits: bits,
             max_bits: bits,
@@ -1876,17 +1997,17 @@ fn expected_buckets(samples: &[(u128, i64, u64)], lo: i64, hi: i64) -> Vec<Bucke
             flags: 0,
             built_at: 0,
         });
-        b.t_last = t;
-        b.last_bits = bits;
-        if v < f64::from_bits(b.min_bits) {
-            b.min_bits = bits;
+        bucket.t_last = time;
+        bucket.last_bits = bits;
+        if value < f64::from_bits(bucket.min_bits) {
+            bucket.min_bits = bits;
         }
-        if v > f64::from_bits(b.max_bits) {
-            b.max_bits = bits;
+        if value > f64::from_bits(bucket.max_bits) {
+            bucket.max_bits = bits;
         }
-        b.sum_bits = (f64::from_bits(b.sum_bits) + v).to_bits();
-        b.count += 1;
-        b.inc_bits = (f64::from_bits(b.inc_bits) + d).to_bits();
+        bucket.sum_bits = (f64::from_bits(bucket.sum_bits) + value).to_bits();
+        bucket.count += 1;
+        bucket.inc_bits = (f64::from_bits(bucket.inc_bits) + delta).to_bits();
     }
     out.into_values().collect()
 }
@@ -1894,7 +2015,7 @@ fn expected_buckets(samples: &[(u128, i64, u64)], lo: i64, hi: i64) -> Vec<Bucke
 /// What the statement under `comment` read on `node`.
 async fn read_rows_on(node: &ChClient, comment: &str) -> (u64, u64) {
     #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize)]
-    struct R {
+    struct ReadRow {
         read_rows: u64,
         ms: u64,
     }
@@ -1904,7 +2025,7 @@ async fn read_rows_on(node: &ChClient, comment: &str) -> (u64, u64) {
          WHERE type = 'QueryFinish' AND log_comment = '{comment}' LIMIT 1"
     );
     let mut stream = node
-        .query_stream::<R>(&sql, &QuerySettings::new())
+        .query_stream::<ReadRow>(&sql, &QuerySettings::new())
         .await
         .unwrap_or_else(|e| panic!("{e}\n{sql}"));
     let row = stream
@@ -1919,7 +2040,7 @@ async fn read_rows_on(node: &ChClient, comment: &str) -> (u64, u64) {
 /// `node`'s own copy of the 60 s level.
 async fn last_samples_on(node: &ChClient, db: &str) -> Vec<(u128, i64, u64, i64)> {
     #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize)]
-    struct R {
+    struct LastSampleRow {
         fingerprint: u128,
         t_last: i64,
         bits: u64,
@@ -1930,13 +2051,18 @@ async fn last_samples_on(node: &ChClient, db: &str) -> Vec<(u128, i64, u64, i64)
          FROM {db}.metric_samples_60s WHERE kind = 2 ORDER BY fingerprint, t_last, t_end"
     );
     let mut stream = node
-        .query_stream::<R>(&sql, &QuerySettings::new())
+        .query_stream::<LastSampleRow>(&sql, &QuerySettings::new())
         .await
         .unwrap_or_else(|e| panic!("{e}\n{sql}"));
     let mut out = Vec::new();
     while let Some(row) = stream.next().await {
-        let r = row.expect("decode");
-        out.push((r.fingerprint, r.t_last, r.bits, r.t_end));
+        let last_sample = row.expect("decode");
+        out.push((
+            last_sample.fingerprint,
+            last_sample.t_last,
+            last_sample.bits,
+            last_sample.t_end,
+        ));
     }
     out
 }
@@ -1958,13 +2084,13 @@ async fn each_shard_finds_its_returning_series_last_samples() {
     if skipping() {
         return;
     }
-    let f = fixture(
+    let fixture = fixture(
         pulsus_testkit::test_db("pulsus_read_it_rollup_cluster_931"),
         &[],
         false,
     )
     .await;
-    let db = f.db.clone();
+    let db = fixture.db.clone();
     let fps: Vec<u128> = PRODUCTION_FINGERPRINTS
         .lines()
         .map(|l| l.trim().parse().expect("a decimal UInt128"))
@@ -1972,12 +2098,16 @@ async fn each_shard_finds_its_returning_series_last_samples() {
     assert_eq!(fps.len(), 5_000);
     let half = 1u128 << 127;
     let started = chrono::Utc::now().timestamp_millis();
-    let l = started / MIN * MIN - 10 * MIN;
-    let (g, r, e) = (l - 30 * MIN, l - 90 * MIN, l + 5 * MIN);
-    let value = |t: &str| {
+    let return_lo = started / MIN * MIN - 10 * MIN;
+    let (gap_from, runs_from, runs_to) = (
+        return_lo - 30 * MIN,
+        return_lo - 90 * MIN,
+        return_lo + 5 * MIN,
+    );
+    let value = |time_sql: &str| {
         format!(
-            "toFloat64(2 * intDiv({t} - {}, 30000) + i % 997)",
-            r - DAY - 600_000
+            "toFloat64(2 * intDiv({time_sql} - {}, 30000) + i % 997)",
+            runs_from - DAY - 600_000
         )
     };
     let offset = "((toInt64(i) * 6007) % 30000 + 1)";
@@ -1987,7 +2117,7 @@ async fn each_shard_finds_its_returning_series_last_samples() {
         .enumerate()
         .map(|(i, fp)| format!("({i}, {fp})"))
         .collect();
-    for node in [&f.shard1, &f.shard2, &f.shard1b] {
+    for node in [&fixture.shard1, &fixture.shard2, &fixture.shard1b] {
         exec(
             node,
             &format!("CREATE TABLE {db}.fps (i UInt32, fp UInt128) ENGINE = MergeTree ORDER BY i"),
@@ -2007,30 +2137,30 @@ async fn each_shard_finds_its_returning_series_last_samples() {
              SELECT '', t + 5000, 0, '', fp, t, {} \
              FROM (SELECT i, fp, toInt64({}) + toInt64(j) * 30000 + {offset} AS t \
                    FROM {db}.fps ARRAY JOIN range({}) AS j) \
-             WHERE t <= {e} AND NOT (i < {RETURNING} AND t > {g} AND t <= {l}) AND {cond}",
+             WHERE t <= {runs_to} AND NOT (i < {RETURNING} AND t > {gap_from} AND t <= {return_lo}) AND {cond}",
             value("t"),
-            r - 240_000,
-            (e - r + 240_000) / 30_000 + 1
+            runs_from - 240_000,
+            (runs_to - runs_from + 240_000) / 30_000 + 1
         )
     };
-    exec(&f.shard1, &land(&format!("t <= {l}"))).await;
+    exec(&fixture.shard1, &land(&format!("t <= {return_lo}"))).await;
     exec(
-        &f.shard1b,
+        &fixture.shard1b,
         &format!("SYSTEM SYNC REPLICA {db}.metric_landing"),
     )
     .await;
     exec(
-        &f.shard1,
+        &fixture.shard1,
         &format!("SYSTEM STOP FETCHES {db}.metric_landing"),
     )
     .await;
-    exec(&f.shard1b, &land(&format!("t > {l}"))).await;
+    exec(&fixture.shard1b, &land(&format!("t > {return_lo}"))).await;
 
     for (node, slice) in [
-        (&f.shard1, format!("fp < toUInt128('{half}')")),
-        (&f.shard2, format!("fp >= toUInt128('{half}')")),
+        (&fixture.shard1, format!("fp < toUInt128('{half}')")),
+        (&fixture.shard2, format!("fp >= toUInt128('{half}')")),
     ] {
-        for day in (r - DAY).div_euclid(DAY)..=(r - 1).div_euclid(DAY) {
+        for day in (runs_from - DAY).div_euclid(DAY)..=(runs_from - 1).div_euclid(DAY) {
             exec(
                 node,
                 &format!(
@@ -2039,7 +2169,7 @@ async fn each_shard_finds_its_returning_series_last_samples() {
                      FROM (SELECT fp, toInt64({}) + toInt64(k) * 60000 AS te, {offset} AS o, {} AS v0, {} AS v1 \
                            FROM {db}.fps ARRAY JOIN range(1, 1441) AS k WHERE {slice}) \
                      WHERE intDiv(te - 1, {DAY}) = {day}",
-                    r - DAY,
+                    runs_from - DAY,
                     value("(te - 60000 + o)"),
                     value("(te - 30000 + o)"),
                 ),
@@ -2048,11 +2178,11 @@ async fn each_shard_finds_its_returning_series_last_samples() {
         }
     }
 
-    let mut lo = r;
-    while lo < e {
-        for (name, node) in [("s1", &f.shard1), ("s2", &f.shard2)] {
+    let mut lo = runs_from;
+    while lo < runs_to {
+        for (name, node) in [("s1", &fixture.shard1), ("s2", &fixture.shard2)] {
             node.execute(
-                &first_level_insert(&f.ctx, lo, lo + MIN),
+                &first_level_insert(&fixture.ctx, lo, lo + MIN),
                 &QuerySettings::new().set("log_comment", format!("{db} {started} lo={lo} {name}")),
                 Idempotency::NonIdempotent,
             )
@@ -2062,8 +2192,8 @@ async fn each_shard_finds_its_returning_series_last_samples() {
         lo += MIN;
     }
     let mut over = Vec::new();
-    for (name, node) in [("s1", &f.shard1), ("s2", &f.shard2)] {
-        let (read, ms) = read_rows_on(node, &format!("{db} {started} lo={l} {name}")).await;
+    for (name, node) in [("s1", &fixture.shard1), ("s2", &fixture.shard2)] {
+        let (read, ms) = read_rows_on(node, &format!("{db} {started} lo={return_lo} {name}")).await;
         println!("#931 test 3, two shards: {name}'s return run read {read} rows in {ms} ms");
         if read >= 1_000_000 {
             over.push(format!("{name}: {read} rows"));
@@ -2072,12 +2202,12 @@ async fn each_shard_finds_its_returning_series_last_samples() {
     assert!(over.is_empty(), "a return run read too much: {over:?}");
 
     exec(
-        &f.shard1b,
+        &fixture.shard1b,
         &format!("SYSTEM SYNC REPLICA {db}.metric_samples_60s"),
     )
     .await;
     #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize)]
-    struct S {
+    struct SampleRow {
         fingerprint: u128,
         unix_milli: i64,
         bits: u64,
@@ -2086,25 +2216,25 @@ async fn each_shard_finds_its_returning_series_last_samples() {
         "SELECT DISTINCT fingerprint, unix_milli, reinterpretAsUInt64(value) AS bits \
          FROM clusterAllReplicas('{CLUSTER_NAME}', {db}.metric_landing) WHERE kind = 0"
     );
-    let mut stream = f
+    let mut stream = fixture
         .shard1
-        .query_stream::<S>(&sql, &QuerySettings::new())
+        .query_stream::<SampleRow>(&sql, &QuerySettings::new())
         .await
         .unwrap_or_else(|err| panic!("{err}\n{sql}"));
     let mut samples = Vec::new();
     while let Some(row) = stream.next().await {
-        let s = row.expect("decode");
-        samples.push((s.fingerprint, s.unix_milli, s.bits));
+        let sample = row.expect("decode");
+        samples.push((sample.fingerprint, sample.unix_milli, sample.bits));
     }
-    let want = expected_buckets(&samples, r, e);
+    let want = expected_buckets(&samples, runs_from, runs_to);
     let sql = format!(
         "SELECT fingerprint, t_end, t_last, reinterpretAsUInt64(last) AS last_bits, \
                 reinterpretAsUInt64(min) AS min_bits, reinterpretAsUInt64(max) AS max_bits, \
                 reinterpretAsUInt64(sum) AS sum_bits, count, reinterpretAsUInt64(inc) AS inc_bits, flags, built_at \
-         FROM {db}.metric_samples_60s_dist WHERE kind = 0 AND t_end > {r} AND t_end <= {e} \
+         FROM {db}.metric_samples_60s_dist WHERE kind = 0 AND t_end > {runs_from} AND t_end <= {runs_to} \
          ORDER BY fingerprint, t_end"
     );
-    let mut stream = f
+    let mut stream = fixture
         .shard1
         .query_stream::<Bucket>(&sql, &QuerySettings::new())
         .await
@@ -2114,7 +2244,7 @@ async fn each_shard_finds_its_returning_series_last_samples() {
         got.push(row.expect("decode"));
     }
     assert_eq!(
-        got.iter().filter(|b| b.t_end == l + MIN).count(),
+        got.iter().filter(|b| b.t_end == return_lo + MIN).count(),
         5_000,
         "check A: the bucket after the return has every series"
     );
@@ -2129,7 +2259,10 @@ async fn each_shard_finds_its_returning_series_last_samples() {
     );
 
     let returning: Vec<u128> = fps[..RETURNING].to_vec();
-    for (name, node, in_slice) in [("s1", &f.shard1, true), ("s2", &f.shard2, false)] {
+    for (name, node, in_slice) in [
+        ("s1", &fixture.shard1, true),
+        ("s2", &fixture.shard2, false),
+    ] {
         let mut want: Vec<u128> = returning
             .iter()
             .copied()
@@ -2147,18 +2280,18 @@ async fn each_shard_finds_its_returning_series_last_samples() {
         );
     }
     assert_eq!(
-        last_samples_on(&f.shard1b, &db).await,
-        last_samples_on(&f.shard1, &db).await,
+        last_samples_on(&fixture.shard1b, &db).await,
+        last_samples_on(&fixture.shard1, &db).await,
         "shard 1's second replica holds the same last-sample rows"
     );
 
     exec(
-        &f.shard1,
+        &fixture.shard1,
         &format!("SYSTEM START FETCHES {db}.metric_landing"),
     )
     .await;
     exec(
-        &f.bootstrap,
+        &fixture.bootstrap,
         &format!("DROP DATABASE IF EXISTS {db} ON CLUSTER '{CLUSTER_NAME}' SYNC"),
     )
     .await;
@@ -2211,7 +2344,7 @@ fn cc_floats() -> Vec<CcFloat> {
     };
     let ag = ["a", "b", "c", "d", "e", "f", "g"];
     let ad = ["a", "b", "c", "d"];
-    let w: Vec<String> = (0..300)
+    let wide: Vec<String> = (0..300)
         .map(|i| format!(r#"{{"i":"{i}","job":"w"}}"#))
         .collect();
     vec![
@@ -2241,7 +2374,7 @@ fn cc_floats() -> Vec<CcFloat> {
         },
         CcFloat {
             name: "w_total",
-            labels: w,
+            labels: wide,
             t2_only: vec![],
             value: ["toFloat64(n * (1 + s % 4))", "toFloat64(n * (2 + s % 4))"],
         },
@@ -2264,10 +2397,10 @@ async fn cc_anchor(node: &ChClient) -> i64 {
     (now - MIN).div_euclid(1_440_000) * 1_440_000
 }
 
-/// An ID for series `s` of `name`, the same in both tenants.
-fn cc_fp(name: &str, s: usize) -> String {
+/// An ID for series `series_index` of `name`, the same in both tenants.
+fn cc_fp(name: &str, series_index: usize) -> String {
     format!(
-        "bitOr(bitShiftLeft(toUInt128(cityHash64('{name}', {s})), 64), toUInt128(xxHash64('{name}', {s})))"
+        "bitOr(bitShiftLeft(toUInt128(cityHash64('{name}', {series_index})), 64), toUInt128(xxHash64('{name}', {series_index})))"
     )
 }
 
@@ -2295,22 +2428,26 @@ async fn cc_database(db: &str, end: i64) -> Fixture {
     let shard2 = Arc::new(ChClient::new(shard2_config(db)).await.expect("shard2"));
     let shard1b = Arc::new(ChClient::new(shard1b_config(db)).await.expect("shard1b"));
     for node in [&shard1, &shard2, &shard1b] {
-        for r in &ctx.rollup_levels {
-            let view = format!("{db}.metric_samples_{r}s_mv");
+        for level in &ctx.rollup_levels {
+            let view = format!("{db}.metric_samples_{level}s_mv");
             exec(node, &format!("SYSTEM WAIT VIEW {view}")).await;
             exec(node, &format!("SYSTEM STOP VIEW {view}")).await;
         }
     }
     for node in [&shard1, &shard2] {
-        for r in &ctx.rollup_levels {
-            exec(node, &format!("TRUNCATE TABLE {db}.metric_samples_{r}s")).await;
+        for level in &ctx.rollup_levels {
+            exec(
+                node,
+                &format!("TRUNCATE TABLE {db}.metric_samples_{level}s"),
+            )
+            .await;
         }
     }
     for node in [&shard1, &shard2, &shard1b] {
-        for r in &ctx.rollup_levels {
+        for level in &ctx.rollup_levels {
             exec(
                 node,
-                &format!("TRUNCATE TABLE IF EXISTS {db}.metric_samples_{r}s_stage"),
+                &format!("TRUNCATE TABLE IF EXISTS {db}.metric_samples_{level}s_stage"),
             )
             .await;
         }
@@ -2329,15 +2466,15 @@ async fn cc_database(db: &str, end: i64) -> Fixture {
 }
 
 /// The 60 s level over the data, then the 720 s level, on both shards.
-async fn cc_levels(f: &Fixture) {
-    build_level_to(f, f.hi).await;
-    for node in [&f.shard1, &f.shard2] {
-        until_idle_on(node, &f.db, 720).await;
+async fn cc_levels(fixture: &Fixture) {
+    build_level_to(fixture, fixture.hi).await;
+    for node in [&fixture.shard1, &fixture.shard2] {
+        until_idle_on(node, &fixture.db, 720).await;
     }
-    for r in [60, 720] {
+    for level in [60, 720] {
         exec(
-            &f.shard1b,
-            &format!("SYSTEM SYNC REPLICA {}.metric_samples_{r}s", f.db),
+            &fixture.shard1b,
+            &format!("SYSTEM SYNC REPLICA {}.metric_samples_{level}s", fixture.db),
         )
         .await;
     }
@@ -2352,19 +2489,19 @@ fn cc_hours(first: i64, last: i64) -> (i64, i64) {
     (lo, (last.div_euclid(HOUR) * HOUR - lo) / HOUR + 1)
 }
 
-/// Registrations of `name`'s series `s` in `org`, one per UTC hour holding
+/// Registrations of `name`'s series `series_index` in `org`, one per UTC hour holding
 /// one of its samples, the first at `first` and the last at `last`.
 #[allow(clippy::too_many_arguments)]
 fn cc_register(
     org: &str,
     name: &str,
-    s: usize,
+    series_index: usize,
     labels: &str,
     value_type: u8,
     first: i64,
     last: i64,
 ) -> String {
-    let fp = cc_fp(name, s);
+    let fp = cc_fp(name, series_index);
     let (from, hours) = cc_hours(first, last);
     format!(
         "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
@@ -2375,72 +2512,84 @@ fn cc_register(
 
 /// §3.1's test data, both tenants; returns the float sample rows landed per
 /// tenant.
-async fn cc_land(f: &Fixture) -> [u64; 2] {
-    let n = 6 * HOUR / CC_SCRAPE;
+async fn cc_land(fixture: &Fixture) -> [u64; 2] {
+    let scrapes = 6 * HOUR / CC_SCRAPE;
     let mut rows = [0u64; 2];
-    for (t, org) in CC_TENANTS.iter().enumerate() {
+    for (tenant_index, org) in CC_TENANTS.iter().enumerate() {
         for metric in cc_floats() {
-            for (s, labels) in metric.labels.iter().enumerate() {
-                if t == 0 && metric.t2_only.contains(&s) {
+            for (series_index, labels) in metric.labels.iter().enumerate() {
+                if tenant_index == 0 && metric.t2_only.contains(&series_index) {
                     continue;
                 }
                 exec(
-                    &f.shard1,
-                    &cc_register(org, metric.name, s, labels, 0, f.lo + CC_SCRAPE, f.hi),
+                    &fixture.shard1,
+                    &cc_register(
+                        org,
+                        metric.name,
+                        series_index,
+                        labels,
+                        0,
+                        fixture.lo + CC_SCRAPE,
+                        fixture.hi,
+                    ),
                 )
                 .await;
                 exec(
-                    &f.shard1,
+                    &fixture.shard1,
                     &format!(
                         "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
                          {CC_DIST}SELECT '{org}', toInt64(toUnixTimestamp64Milli(now64(3))), 0, '{}', {}, \
                                 toInt64({}) + toInt64(n) * {CC_SCRAPE}, {} \
-                         FROM (SELECT number AS n, {s} AS s FROM numbers(1, {n}))",
+                         FROM (SELECT number AS n, {series_index} AS s FROM numbers(1, {scrapes}))",
                         metric.name,
-                        cc_fp(metric.name, s),
-                        f.lo,
-                        metric.value[t]
+                        cc_fp(metric.name, series_index),
+                        fixture.lo,
+                        metric.value[tenant_index]
                     ),
                 )
                 .await;
-                rows[t] += n as u64;
+                rows[tenant_index] += scrapes as u64;
             }
         }
         // `edge`: one sample at `end − 30 min`.
         let labels = r#"{"job":"x"}"#;
-        let s_e = f.hi - 30 * MIN;
-        exec(&f.shard1, &cc_register(org, "edge", 0, labels, 0, s_e, s_e)).await;
+        let s_e = fixture.hi - 30 * MIN;
         exec(
-            &f.shard1,
+            &fixture.shard1,
+            &cc_register(org, "edge", 0, labels, 0, s_e, s_e),
+        )
+        .await;
+        exec(
+            &fixture.shard1,
             &format!(
                 "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
                  {CC_DIST}SELECT '{org}', toInt64(toUnixTimestamp64Milli(now64(3))), 0, 'edge', {}, {}, {}",
                 cc_fp("edge", 0),
-                f.hi - 30 * MIN,
-                if t == 0 { 7 } else { 9 }
+                fixture.hi - 30 * MIN,
+                if tenant_index == 0 { 7 } else { 9 }
             ),
         )
         .await;
-        rows[t] += 1;
+        rows[tenant_index] += 1;
         // `h`: the rows the memory route's histogram fixture lands
         // (`promql_recent_tests.rs`), `t2`'s count and sum × 3.
-        let k = if t == 0 { 1 } else { 3 };
+        let tenant_factor = if tenant_index == 0 { 1 } else { 3 };
         exec(
-            &f.shard1,
-            &cc_register(org, "h", 0, labels, 1, f.lo + CC_SCRAPE, f.hi),
+            &fixture.shard1,
+            &cc_register(org, "h", 0, labels, 1, fixture.lo + CC_SCRAPE, fixture.hi),
         )
         .await;
         exec(
-            &f.shard1,
+            &fixture.shard1,
             &format!(
                 "INSERT INTO metric_hist_samples_dist (org_id, fingerprint, unix_milli, schema, zero_threshold, zero_count, \
                                                        count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, \
                                                        neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values) \
-                 {CC_DIST}SELECT '{org}', {}, toInt64({}) + toInt64(number) * {CC_SCRAPE}, 0, 0., 0, (4 + number) * {k}, \
-                        (5. + toFloat64(number)) * {k}, [0], [3], [1, 1, -1], [], [], [], [] \
-                 FROM numbers(1, {n})",
+                 {CC_DIST}SELECT '{org}', {}, toInt64({}) + toInt64(number) * {CC_SCRAPE}, 0, 0., 0, (4 + number) * {tenant_factor}, \
+                        (5. + toFloat64(number)) * {tenant_factor}, [0], [3], [1, 1, -1], [], [], [], [] \
+                 FROM numbers(1, {scrapes})",
                 cc_fp("h", 0),
-                f.lo
+                fixture.lo
             ),
         )
         .await;
@@ -2450,8 +2599,8 @@ async fn cc_land(f: &Fixture) -> [u64; 2] {
 
 /// The wide database's 4,000 series of `w904_land`'s shape at 60 s, both
 /// tenants, `t2` values doubled; returns the sample rows per tenant.
-async fn cc_land_wide(f: &Fixture) -> [u64; 2] {
-    let n = 6 * HOUR / MIN;
+async fn cc_land_wide(fixture: &Fixture) -> [u64; 2] {
+    let scrapes = 6 * HOUR / MIN;
     let series = "SELECT toUInt32(number) AS s, \
         concat('{\"instance\":\"i', toString(s), '\",\"job\":\"api\",\"k1\":\"a', toString(s % 3), \
                '\",\"k2\":\"b', toString(s % 5), '\",\"k3\":\"c', toString(s % 7), \
@@ -2460,59 +2609,65 @@ async fn cc_land_wide(f: &Fixture) -> [u64; 2] {
                '\",\"k8\":\"h', toString(s % 23), '\"}') AS labels FROM numbers(4000)";
     let fp = cc_fp("w904_total", 0).replace(", 0)", ", s)");
     let mut rows = [0u64; 2];
-    for (t, org) in CC_TENANTS.iter().enumerate() {
+    for (tenant_index, org) in CC_TENANTS.iter().enumerate() {
         exec(
-            &f.shard1,
+            &fixture.shard1,
             &format!(
                 "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
                  {CC_DIST}SELECT '{org}', toInt64(toUnixTimestamp64Milli(now64(3))), 2, 'w904_total', {fp}, \
                         toInt64({}) + toInt64(h.number) * {HOUR} + 1000, labels, 0 \
                  FROM ({series}) AS w, numbers({}) AS h",
-                cc_hours(f.lo + MIN, f.hi).0,
-                cc_hours(f.lo + MIN, f.hi).1
+                cc_hours(fixture.lo + MIN, fixture.hi).0,
+                cc_hours(fixture.lo + MIN, fixture.hi).1
             ),
         )
         .await;
         exec(
-            &f.shard1,
+            &fixture.shard1,
             &format!(
                 "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
                  {CC_DIST}SELECT '{org}', toInt64(toUnixTimestamp64Milli(now64(3))), 0, 'w904_total', {fp}, \
                         toInt64({}) + {MIN} * toInt64(n.number), \
                         toFloat64((n.number * (1 + s % 4)) % (500 + s % 300)) * {} \
-                 FROM ({series}) AS w, numbers(1, {n}) AS n",
-                f.lo,
-                t + 1
+                 FROM ({series}) AS w, numbers(1, {scrapes}) AS n",
+                fixture.lo,
+                tenant_index + 1
             ),
         )
         .await;
-        rows[t] = 4_000 * n as u64;
+        rows[tenant_index] = 4_000 * scrapes as u64;
     }
     rows
 }
 
 /// L0: the sample rows each tenant holds are the rows landed.
-async fn cc_check_rows(f: &Fixture, want: [u64; 2]) {
-    for (t, org) in CC_TENANTS.iter().enumerate() {
+async fn cc_check_rows(fixture: &Fixture, want: [u64; 2]) {
+    for (tenant_index, org) in CC_TENANTS.iter().enumerate() {
         let got = count_on(
-            &f.shard1,
+            &fixture.shard1,
             &format!(
                 "SELECT toUInt64(count()) AS n FROM {}.metric_samples_dist WHERE org_id = '{org}'",
-                f.db
+                fixture.db
             ),
         )
         .await;
-        assert_eq!(got, want[t], "{}: tenant '{org}' sample rows", f.db);
+        assert_eq!(
+            got, want[tenant_index],
+            "{}: tenant '{org}' sample rows",
+            fixture.db
+        );
     }
 }
 
-/// A label cache over `f` covering `window_ms`, refreshed for both
+/// A label cache over `fixture` covering `window_ms`, refreshed for both
 /// tenants.
-async fn cc_cache(f: &Fixture, window_ms: i64) -> Arc<LabelCache> {
-    let mut config = cache_config(&f.db);
+async fn cc_cache(fixture: &Fixture, window_ms: i64) -> Arc<LabelCache> {
+    let mut config = cache_config(&fixture.db);
     config.window_ms = window_ms;
     let cache = Arc::new(LabelCache::new(
-        ChClient::new(shard1_config(&f.db)).await.expect("connect"),
+        ChClient::new(shard1_config(&fixture.db))
+            .await
+            .expect("connect"),
         config,
     ));
     for org in CC_TENANTS {
@@ -2524,13 +2679,15 @@ async fn cc_cache(f: &Fixture, window_ms: i64) -> Arc<LabelCache> {
     cache
 }
 
-/// A cache over `f` of `window_ms`, each tenant's one pass taken as if it
+/// A cache over `fixture` of `window_ms`, each tenant's one pass taken as if it
 /// started at `at`.
-async fn cc_cache_at(f: &Fixture, window_ms: i64, at: i64) -> Arc<LabelCache> {
-    let mut config = cache_config(&f.db);
+async fn cc_cache_at(fixture: &Fixture, window_ms: i64, at: i64) -> Arc<LabelCache> {
+    let mut config = cache_config(&fixture.db);
     config.window_ms = window_ms;
     let cache = Arc::new(LabelCache::new(
-        ChClient::new(shard1_config(&f.db)).await.expect("connect"),
+        ChClient::new(shard1_config(&fixture.db))
+            .await
+            .expect("connect"),
         config,
     ));
     for org in CC_TENANTS {
@@ -2542,11 +2699,17 @@ async fn cc_cache_at(f: &Fixture, window_ms: i64, at: i64) -> Arc<LabelCache> {
     cache
 }
 
-async fn cc_slot(f: &Fixture) -> Arc<LevelSlot> {
+async fn cc_slot(fixture: &Fixture) -> Arc<LevelSlot> {
     let slot = Arc::new(LevelSlot::new());
-    refresh_levels(&slot, &f.shard1, &f.db, "_dist", Some(CLUSTER_NAME))
-        .await
-        .expect("level discovery");
+    refresh_levels(
+        &slot,
+        &fixture.shard1,
+        &fixture.db,
+        "_dist",
+        Some(CLUSTER_NAME),
+    )
+    .await
+    .expect("level discovery");
     slot
 }
 
@@ -2567,8 +2730,8 @@ enum CcCache {
 
 struct CcCase {
     id: &'static str,
-    q: &'static str,
-    p: MetricQueryParams,
+    query: &'static str,
+    params: MetricQueryParams,
     cache: CcCache,
     route: CcRoute,
     wide: bool,
@@ -2607,10 +2770,10 @@ fn cc_cases(end: i64) -> Vec<CcCase> {
     let two_days = || cc_range(end, 48 * HOUR, 12 * MIN);
     let three_days = || cc_range(end, 72 * HOUR, 24 * MIN);
     let s_e = end - 30 * MIN;
-    let case = |id, q, p, cache, route| CcCase {
+    let case = |id, query, params, cache, route| CcCase {
         id,
-        q,
-        p,
+        query,
+        params,
         cache,
         route,
         wide: false,
@@ -2959,87 +3122,96 @@ fn cc_cases(end: i64) -> Vec<CcCase> {
 }
 
 /// A value's bits.
-fn cc_bits(v: f64) -> String {
-    format!("{:016x}", v.to_bits())
+fn cc_bits(value: f64) -> String {
+    format!("{:016x}", value.to_bits())
 }
 
 /// A histogram's fields, floats by bits.
-fn cc_hist(h: &pulsus_model::FloatHistogram) -> String {
+fn cc_hist(hist: &pulsus_model::FloatHistogram) -> String {
     let fl = |v: &[f64]| v.iter().map(|x| cc_bits(*x)).collect::<Vec<_>>().join("/");
-    let sp = |v: &[pulsus_model::Span]| {
-        v.iter()
+    let sp = |spans: &[pulsus_model::Span]| {
+        spans
+            .iter()
             .map(|s| format!("{}+{}", s.offset, s.length))
             .collect::<Vec<_>>()
             .join("/")
     };
     format!(
         "{},{},{},{},{},{},{},{},{},{},{:?}",
-        h.schema,
-        cc_bits(h.zero_threshold),
-        cc_bits(h.zero_count),
-        cc_bits(h.count),
-        cc_bits(h.sum),
-        sp(&h.positive_spans),
-        sp(&h.negative_spans),
-        fl(&h.positive_buckets),
-        fl(&h.negative_buckets),
-        fl(&h.custom_values),
-        h.counter_reset_hint
+        hist.schema,
+        cc_bits(hist.zero_threshold),
+        cc_bits(hist.zero_count),
+        cc_bits(hist.count),
+        cc_bits(hist.sum),
+        sp(&hist.positive_spans),
+        sp(&hist.negative_spans),
+        fl(&hist.positive_buckets),
+        fl(&hist.negative_buckets),
+        fl(&hist.custom_values),
+        hist.counter_reset_hint
     )
 }
 
 /// One answer as the client sees it: a line per series in returned order,
 /// its labels in stored order, then each point by step index.
-fn cc_series(r: &QueryResult, p: &MetricQueryParams) -> (&'static str, Vec<String>) {
-    let index = |t: i64| {
-        if p.step_ms == 0 {
-            assert_eq!(t, p.start_ms, "an instant answer at its time");
+fn cc_series(result: &QueryResult, params: &MetricQueryParams) -> (&'static str, Vec<String>) {
+    let index = |time: i64| {
+        if params.step_ms == 0 {
+            assert_eq!(time, params.start_ms, "an instant answer at its time");
             0
         } else {
-            assert_eq!((t - p.start_ms) % p.step_ms, 0, "{t} on a step");
-            (t - p.start_ms) / p.step_ms
+            assert_eq!(
+                (time - params.start_ms) % params.step_ms,
+                0,
+                "{time} on a step"
+            );
+            (time - params.start_ms) / params.step_ms
         }
     };
     let hof = |v: &pulsus_read::HistOrFloat| match v {
         pulsus_read::HistOrFloat::Float(f) => cc_bits(*f),
         pulsus_read::HistOrFloat::Hist(h) => cc_hist(h),
     };
-    match r {
-        QueryResult::Matrix(m) => (
+    match result {
+        QueryResult::Matrix(series_list) => (
             "matrix",
-            m.iter()
-                .map(|s| {
-                    let pts: Vec<String> = s
+            series_list
+                .iter()
+                .map(|series| {
+                    let pts: Vec<String> = series
                         .points
                         .iter()
                         .map(|(t, v)| format!("{}:{}", index(*t), cc_bits(*v)))
                         .collect();
-                    format!("{:?}\t{}", s.labels, pts.join(" "))
+                    format!("{:?}\t{}", series.labels, pts.join(" "))
                 })
                 .collect(),
         ),
-        QueryResult::MatrixHist(m) => (
+        QueryResult::MatrixHist(series_list) => (
             "matrix_hist",
-            m.iter()
-                .map(|s| {
-                    let pts: Vec<String> = s
+            series_list
+                .iter()
+                .map(|series| {
+                    let pts: Vec<String> = series
                         .points
                         .iter()
                         .map(|(t, v)| format!("{}:{}", index(*t), hof(v)))
                         .collect();
-                    format!("{:?}\t{}", s.labels, pts.join(" "))
+                    format!("{:?}\t{}", series.labels, pts.join(" "))
                 })
                 .collect(),
         ),
-        QueryResult::Vector(v) => (
+        QueryResult::Vector(samples) => (
             "vector",
-            v.iter()
+            samples
+                .iter()
                 .map(|s| format!("{:?}\t0:{}", s.labels, cc_bits(s.value)))
                 .collect(),
         ),
-        QueryResult::VectorHist(v) => (
+        QueryResult::VectorHist(samples) => (
             "vector_hist",
-            v.iter()
+            samples
+                .iter()
                 .map(|s| format!("{:?}\t0:{}", s.labels, hof(&s.value)))
                 .collect(),
         ),
@@ -3053,20 +3225,20 @@ fn cc_series(r: &QueryResult, p: &MetricQueryParams) -> (&'static str, Vec<Strin
 /// joined, integers as `0`; the first 12 hex digits of its sha256 and its
 /// first 80 characters.
 fn cc_shape(sql: &str) -> String {
-    let b = sql.as_bytes();
+    let bytes = sql.as_bytes();
     let mut out = String::new();
     let mut i = 0;
-    while i < b.len() {
-        let c = b[i] as char;
-        if c == '\'' {
+    while i < bytes.len() {
+        let character = bytes[i] as char;
+        if character == '\'' {
             let mut j = i + 1;
-            while j < b.len() && b[j] != b'\'' {
-                if b[j] == b'\\' {
+            while j < bytes.len() && bytes[j] != b'\'' {
+                if bytes[j] == b'\\' {
                     j += 1;
                 }
                 j += 1;
             }
-            let lit = &sql[i..(j + 1).min(b.len())];
+            let lit = &sql[i..(j + 1).min(bytes.len())];
             if out.ends_with("org_id = ") {
                 out.push_str(lit);
             } else if !(out.ends_with("'?', ") && out.len() > 4) {
@@ -3075,15 +3247,15 @@ fn cc_shape(sql: &str) -> String {
                 out.truncate(out.len() - 2);
             }
             i = j + 1;
-        } else if c.is_ascii_digit()
-            && !(i > 0 && ((b[i - 1] as char).is_ascii_alphanumeric() || b[i - 1] == b'_'))
+        } else if character.is_ascii_digit()
+            && !(i > 0 && ((bytes[i - 1] as char).is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
         {
-            while i < b.len() && (b[i] as char).is_ascii_digit() {
+            while i < bytes.len() && (bytes[i] as char).is_ascii_digit() {
                 i += 1;
             }
             out.push('0');
         } else {
-            out.push(c);
+            out.push(character);
             i += 1;
         }
     }
@@ -3120,12 +3292,12 @@ fn cc_epochs(text: &str, end: i64) -> String {
             digits.clear();
         }
     };
-    for c in text.chars() {
-        if c.is_ascii_digit() {
-            digits.push(c);
+    for character in text.chars() {
+        if character.is_ascii_digit() {
+            digits.push(character);
         } else {
             flush(&mut digits, &mut out);
-            out.push(c);
+            out.push(character);
         }
     }
     flush(&mut digits, &mut out);
@@ -3135,17 +3307,17 @@ fn cc_epochs(text: &str, end: i64) -> String {
 /// The terminal record of every initial statement sent under `comment`, on
 /// shard 1, after every node's logs are flushed: its query and the kept
 /// settings. Zero is a count.
-async fn cc_sent(f: &Fixture, comment: &str) -> Vec<(String, String)> {
+async fn cc_sent(fixture: &Fixture, comment: &str) -> Vec<(String, String)> {
     #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize)]
     struct Logged {
         query: String,
         settings: String,
     }
-    for node in [&f.shard1, &f.shard2, &f.shard1b] {
+    for node in [&fixture.shard1, &fixture.shard2, &fixture.shard1b] {
         exec(node, "SYSTEM FLUSH LOGS").await;
     }
     settle_query_log(
-        &[&f.shard1],
+        &[&fixture.shard1],
         &format!("is_initial_query AND log_comment = '{comment}'"),
         0,
     )
@@ -3163,7 +3335,7 @@ async fn cc_sent(f: &Fixture, comment: &str) -> Vec<(String, String)> {
            AND is_initial_query AND log_comment = '{comment}' \
          ORDER BY query_start_time_microseconds"
     );
-    let mut stream = f
+    let mut stream = fixture
         .shard1
         .query_stream::<Logged>(&sql, &QuerySettings::new())
         .await
@@ -3180,7 +3352,7 @@ async fn cc_sent(f: &Fixture, comment: &str) -> Vec<(String, String)> {
 /// block. Returns the unexplained run's charge.
 #[allow(clippy::too_many_arguments)]
 async fn cc_run(
-    f: &Fixture,
+    fixture: &Fixture,
     cache: &Arc<LabelCache>,
     slot: &Arc<LevelSlot>,
     case: &CcCase,
@@ -3197,13 +3369,13 @@ async fn cc_run(
         id.replace('-', "_"),
         if org.is_empty() { "d" } else { "t2" }
     );
-    let c_plain = format!("{}_cc_{what}_plain_{stamp}", f.db);
-    let c_explained = format!("{}_cc_{what}_explained_{stamp}", f.db);
+    let c_plain = format!("{}_cc_{what}_plain_{stamp}", fixture.db);
+    let c_explained = format!("{}_cc_{what}_explained_{stamp}", fixture.db);
     let cap = case.cap;
     let engine = |comment: String, cfg: MetricsConfig| {
         let cache = Arc::clone(cache);
         let slot = Arc::clone(slot);
-        let db = f.db.clone();
+        let db = fixture.db.clone();
         async move {
             MetricsEngine::new(
                 ChClient::new(shard1_config(&db)).await.expect("connect"),
@@ -3215,27 +3387,27 @@ async fn cc_run(
             .with_statement_cap(cap.unwrap_or(pulsus_read::querytext::MAX_QUERY_TEXT_BYTES))
         }
     };
-    let expr = parse(case.q).expect("parses");
-    let t = cc_tenant(org);
+    let expr = parse(case.query).expect("parses");
+    let tenant = cc_tenant(org);
     let plain = engine(c_plain.clone(), cfg.clone())
         .await
-        .query_with_facts(&t, &expr, &case.p)
+        .query_with_facts(&tenant, &expr, &case.params)
         .await;
     let explained = engine(c_explained.clone(), cfg)
         .await
-        .query_explained(&t, &expr, &case.p)
+        .query_explained(&tenant, &expr, &case.params)
         .await;
     let head = format!("case {id}\ttenant '{org}'");
-    let render = |r: &QueryResult, ann: &pulsus_promql::Annotations| {
-        let (variant, series) = cc_series(r, &case.p);
+    let render = |result: &QueryResult, ann: &pulsus_promql::Annotations| {
+        let (variant, series) = cc_series(result, &case.params);
         (
             variant,
             series,
-            format!("{:?}", ann.as_strings(case.q, 10, 10)),
+            format!("{:?}", ann.as_strings(case.query, 10, 10)),
         )
     };
     let charge = match &plain {
-        Ok((r, ann, facts)) => {
+        Ok((result, ann, facts)) => {
             match case.route {
                 CcRoute::Raw => assert_eq!(
                     facts.reads,
@@ -3249,7 +3421,7 @@ async fn cc_run(
                 ),
                 CcRoute::Unchecked => {}
             }
-            let (variant, series, ann) = render(r, ann);
+            let (variant, series, ann) = render(result, ann);
             answers.push_str(&format!(
                 "{head}\tok\t-\t{}\t{:?}\t{}\t{variant}\t{}\n",
                 facts.charged_samples,
@@ -3258,8 +3430,8 @@ async fn cc_run(
                 series.len()
             ));
             answers.push_str(&format!("{head}\tannotations\t{ann}\n"));
-            for s in &series {
-                answers.push_str(&format!("{head}\tseries\t{s}\n"));
+            for series_line in &series {
+                answers.push_str(&format!("{head}\tseries\t{series_line}\n"));
             }
             Some(facts.charged_samples)
         }
@@ -3270,10 +3442,10 @@ async fn cc_run(
     };
     // The explained run answers alike.
     match (&plain, &explained) {
-        (Ok((a, aa, _)), Ok((b, ba, explain))) => {
+        (Ok((plain_result, aa, _)), Ok((explained_result, ba, explain))) => {
             assert_eq!(
-                render(a, aa),
-                render(b, ba),
+                render(plain_result, aa),
+                render(explained_result, ba),
                 "{head}: explained answers alike"
             );
             if case.route == CcRoute::Level {
@@ -3292,7 +3464,7 @@ async fn cc_run(
             b.as_ref().err()
         ),
     }
-    statements.push_str(&format!("=== {head}: {}\n", case.q));
+    statements.push_str(&format!("=== {head}: {}\n", case.query));
     if let Ok((_, _, explain)) = &explained {
         let mut shaped = explain.clone();
         for stage in &mut shaped.stages {
@@ -3303,15 +3475,15 @@ async fn cc_run(
             cc_epochs(&format!("{shaped:#?}"), end)
         ));
     }
-    let sent = cc_sent(f, &c_plain).await;
+    let sent = cc_sent(fixture, &c_plain).await;
     // Issue #989 step P2: the explained request sends the plain request's
     // statements, text and settings.
-    let mut a = sent.clone();
-    let mut b = cc_sent(f, &c_explained).await;
-    a.sort();
-    b.sort();
+    let mut plain_sent = sent.clone();
+    let mut explained_sent = cc_sent(fixture, &c_explained).await;
+    plain_sent.sort();
+    explained_sent.sort();
     assert_eq!(
-        a, b,
+        plain_sent, explained_sent,
         "{head}: the explained request sends the plain one's statements"
     );
     statements.push_str(&format!("-- statements {}\n", sent.len()));
@@ -3321,8 +3493,8 @@ async fn cc_run(
         .map(|(q, settings)| format!("{}\t{:?}\t{settings}", cc_shape(q), cc_tenants_in(q)))
         .collect();
     lines.sort();
-    for l in lines {
-        statements.push_str(&l);
+    for line in lines {
+        statements.push_str(&line);
         statements.push('\n');
     }
     charge
@@ -3339,33 +3511,33 @@ async fn cc_baseline() -> (String, String) {
             .expect("connect"),
     )
     .await;
-    let f = cc_database(&db, end).await;
-    let rows = cc_land(&f).await;
-    cc_check_rows(&f, rows).await;
-    cc_levels(&f).await;
+    let fixture = cc_database(&db, end).await;
+    let rows = cc_land(&fixture).await;
+    cc_check_rows(&fixture, rows).await;
+    cc_levels(&fixture).await;
     let wide = cc_database(&wide_db, end).await;
     let wide_rows = cc_land_wide(&wide).await;
     cc_check_rows(&wide, wide_rows).await;
     cc_levels(&wide).await;
-    let (slot, wide_slot) = (cc_slot(&f).await, cc_slot(&wide).await);
-    let warm = cc_cache(&f, 16 * 24 * HOUR).await;
+    let (slot, wide_slot) = (cc_slot(&fixture).await, cc_slot(&wide).await);
+    let warm = cc_cache(&fixture, 16 * 24 * HOUR).await;
     // The short cache's one pass as if it ran a minute after the anchor:
     // its rows, covered edge and last pass all from that time, none from
     // the clock, so cases 9, 14 and 15 record one decision whenever the
     // test runs (code review r3).
-    let short = cc_cache_at(&f, HOUR, end + MIN).await;
+    let short = cc_cache_at(&fixture, HOUR, end + MIN).await;
     let wide_cache = cc_cache(&wide, 16 * 24 * HOUR).await;
     let mut answers = String::new();
     let mut statements = String::new();
-    let base = || engine_config(&f.db);
+    let base = || engine_config(&fixture.db);
     for case in cc_cases(end) {
         for org in CC_TENANTS {
             let (fx, cache, slot) = if case.wide {
                 (&wide, &wide_cache, &wide_slot)
             } else {
                 match case.cache {
-                    CcCache::Warm => (&f, &warm, &slot),
-                    CcCache::Short => (&f, &short, &slot),
+                    CcCache::Warm => (&fixture, &warm, &slot),
+                    CcCache::Short => (&fixture, &short, &slot),
                 }
             };
             if case.id == "26" {
@@ -3396,16 +3568,29 @@ async fn cc_baseline() -> (String, String) {
                 for (id, cap) in [("20-at", charge), ("20-below", charge.saturating_sub(1))] {
                     let mut cfg = base();
                     cfg.max_samples = cap;
-                    let mut a = String::new();
-                    let mut s = String::new();
-                    cc_run(fx, cache, slot, &case, id, org, end, cfg, &mut a, &mut s).await;
-                    let status = a
+                    let mut case_answers = String::new();
+                    let mut case_statements = String::new();
+                    cc_run(
+                        fx,
+                        cache,
+                        slot,
+                        &case,
+                        id,
+                        org,
+                        end,
+                        cfg,
+                        &mut case_answers,
+                        &mut case_statements,
+                    )
+                    .await;
+                    let status = case_answers
                         .lines()
                         .next()
                         .and_then(|l| l.split('\t').nth(2))
                         .unwrap_or("");
                     let err = if status == "err" {
-                        a.lines()
+                        case_answers
+                            .lines()
                             .next()
                             .and_then(|l| l.split('\t').nth(3))
                             .unwrap_or("")
@@ -3418,7 +3603,7 @@ async fn cc_baseline() -> (String, String) {
             }
         }
     }
-    drop_database(&f.bootstrap, &f.db).await;
+    drop_database(&fixture.bootstrap, &fixture.db).await;
     drop_database(&wide.bootstrap, &wide.db).await;
     (answers, statements)
 }
@@ -3502,16 +3687,22 @@ fn cc_apply_declared(want: &str, declared: &str) -> Result<String, String> {
 
 fn cc_compare(got: &str, want: &str, file: &str) {
     // The case a differing line belongs to: the nearest record head.
-    let case_of = |n: usize| {
+    let case_of = |line_index: usize| {
         want.lines()
-            .take(n + 1)
+            .take(line_index + 1)
             .filter(|l| l.starts_with("case ") || l.starts_with("=== case "))
             .last()
             .map(|l| l.split('\t').take(2).collect::<Vec<_>>().join(" "))
             .unwrap_or_default()
     };
-    for (n, (g, w)) in got.lines().zip(want.lines()).enumerate() {
-        assert_eq!(g, w, "{file} line {} ({})", n + 1, case_of(n));
+    for (line_index, (got_line, want_line)) in got.lines().zip(want.lines()).enumerate() {
+        assert_eq!(
+            got_line,
+            want_line,
+            "{file} line {} ({})",
+            line_index + 1,
+            case_of(line_index)
+        );
     }
     assert_eq!(got.lines().count(), want.lines().count(), "{file} lines");
 }
@@ -3662,8 +3853,8 @@ fn u1_5_an_undeclared_or_idle_override_is_refused() {
 /// cache tail (the whole request compiled, its last step read).
 struct PcCase {
     id: &'static str,
-    q: &'static str,
-    p: MetricQueryParams,
+    query: &'static str,
+    params: MetricQueryParams,
     tail: bool,
 }
 
@@ -3690,124 +3881,129 @@ fn pc_two_days(end: i64) -> MetricQueryParams {
 
 /// T-Pcut-1's cases (section "cut").
 fn pc_cut_cases(end: i64) -> Vec<PcCase> {
-    let d = || pc_two_days(end);
-    let c = |id, q, p, tail| PcCase { id, q, p, tail };
+    let days = || pc_two_days(end);
+    let new_case = |id, query, params, tail| PcCase {
+        id,
+        query,
+        params,
+        tail,
+    };
     vec![
-        c(
+        new_case(
             "c12",
             r#"sum by (i) (rate(m_total{job="x"}[12m]))"#,
-            d(),
+            days(),
             false,
         ),
-        c(
+        new_case(
             "c12or",
             r#"sum by (i) (rate(m_total{job="x"}[12m])) or vector(0)"#,
-            d(),
+            days(),
             false,
         ),
-        c(
+        new_case(
             "c12n",
             r#"sum(rate(m_total{job="x"}[12m])) or vector(0)"#,
-            d(),
+            days(),
             false,
         ),
-        c(
+        new_case(
             "c12cnt",
             r#"count by (i) (rate(m_total{job="x"}[12m])) or vector(0)"#,
-            d(),
+            days(),
             false,
         ),
-        c(
+        new_case(
             "cwk",
             r#"sum without (i) (rate(w_total[24m])) or vector(0)"#,
-            d(),
+            days(),
             false,
         ),
-        c(
+        new_case(
             "cjor",
             r#"sum(rate(m_total{job="x"}[12m]) / rate(n_total{job="x"}[12m])) or vector(0)"#,
-            d(),
+            days(),
             false,
         ),
-        c(
+        new_case(
             "cjgt",
             r#"sum(rate(m_total{job="x"}[12m]) > rate(n_total{job="x"}[12m])) or vector(0)"#,
-            d(),
+            days(),
             false,
         ),
-        c(
+        new_case(
             "cjon",
             r#"sum(rate(m_total{job="x"}[12m]) / on(i) rate(n_total{job="x"}[12m])) or vector(0)"#,
-            d(),
+            days(),
             false,
         ),
-        c(
+        new_case(
             "cjmix2",
             r#"sum(rate(m_total{job="x"}[12m]) / irate(n_total{job="x"}[5m])) or vector(0)"#,
-            d(),
+            days(),
             false,
         ),
-        c(
+        new_case(
             "cjmix3",
             r#"sum(irate(n_total{job="x"}[5m]) / rate(m_total{job="x"}[12m])) or vector(0)"#,
-            d(),
+            days(),
             false,
         ),
-        c(
+        new_case(
             "cjmix4",
             r#"sum(irate(n_total{job="x"}[5m]) / on(i) rate(m_total{job="x"}[12m])) or vector(0)"#,
-            d(),
+            days(),
             false,
         ),
-        c(
+        new_case(
             "cjlvl",
             r#"sum(rate(m_total{job="x"}[12m]) / rate(n_total{job="x"}[5m])) or vector(0)"#,
-            d(),
+            days(),
             false,
         ),
-        c(
+        new_case(
             "c12miss",
             r#"sum(rate(m_total{job="missing"}[12m])) or vector(0)"#,
-            d(),
+            days(),
             false,
         ),
-        c(
+        new_case(
             "cee",
             r#"sum(rate(m_total{job="nope"}[12m]) / rate(n_total{job="nope"}[12m])) or vector(0)"#,
-            d(),
+            days(),
             false,
         ),
-        c(
+        new_case(
             "cdead",
             r#"sum(rate(m_total{job="x"}[12m])) or vector(0)"#,
             cc_range(end - 12 * HOUR, 48 * HOUR, 12 * MIN),
             false,
         ),
-        c(
+        new_case(
             "c12tail",
             r#"sum by (i) (rate(m_total{job="x"}[12m])) or vector(0)"#,
-            d(),
+            days(),
             true,
         ),
-        c(
+        new_case(
             "c12ctail",
             r#"sum by (i) (rate(m_total{job="x"}[12m]))"#,
-            d(),
+            days(),
             true,
         ),
-        c(
+        new_case(
             "c1hctail",
             r#"sum by (i) (rate(m_total{job="x"}[1h]))"#,
-            d(),
+            days(),
             true,
         ),
-        c(
+        new_case(
             "cjtail",
             r#"sum(rate(m_total{job="x"}[12m]) / rate(n_total{job="x"}[12m]))"#,
-            d(),
+            days(),
             true,
         ),
-        c(
+        new_case(
             "c12p5tail",
             r#"sum(rate(m_total{job="x"}[12m]))"#,
             cc_range(end - 39 * MIN, 48 * HOUR, 5 * MIN),
@@ -3848,15 +4044,15 @@ const PC_INSTANTS: [(&str, &str); 5] = [
     ),
 ];
 
-/// The newest run-row end of `level` on each shard of `f`.
-async fn pc_newest_run(f: &Fixture, level: u32) -> [i64; 2] {
+/// The newest run-row end of `level` on each shard of `fixture`.
+async fn pc_newest_run(fixture: &Fixture, level: u32) -> [i64; 2] {
     let sql = format!(
         "SELECT toUInt64(max(t_end)) AS n FROM {}.metric_samples_{level}s WHERE kind = 1",
-        f.db
+        fixture.db
     );
     [
-        count_on(&f.shard1, &sql).await as i64,
-        count_on(&f.shard2, &sql).await as i64,
+        count_on(&fixture.shard1, &sql).await as i64,
+        count_on(&fixture.shard2, &sql).await as i64,
     ]
 }
 
@@ -3901,12 +4097,12 @@ async fn pc_databases() -> PcDbs {
     PcDbs { end, full, cut }
 }
 
-/// One run of `case` on `f` in `org`: pushed or in process, under a
+/// One run of `case` on `fixture` in `org`: pushed or in process, under a
 /// statement cap and a sample cap when given; with `explain`, the
 /// explained run's stage names (a declined node's decline in brackets).
 #[allow(clippy::too_many_arguments)]
 async fn pc_run(
-    f: &Fixture,
+    fixture: &Fixture,
     cache: &Arc<LabelCache>,
     slot: &Arc<LevelSlot>,
     case: &PcCase,
@@ -3919,65 +4115,66 @@ async fn pc_run(
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let comment = format!(
         "{}_pc_{}_{}_{}",
-        f.db,
+        fixture.db,
         case.id,
         std::process::id(),
         SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
     );
-    let mut cfg = engine_config(&f.db);
+    let mut cfg = engine_config(&fixture.db);
     if let Some(c) = cap {
         cfg.max_samples = c;
     }
     let engine = |comment: String| {
         let cache = Arc::clone(cache);
         let slot = Arc::clone(slot);
-        let db = f.db.clone();
+        let db = fixture.db.clone();
         let cfg = cfg.clone();
         async move {
-            let e = MetricsEngine::new(
+            let reader = MetricsEngine::new(
                 ChClient::new(shard1_config(&db)).await.expect("connect"),
                 cache,
                 cfg,
             )
             .with_rollup_levels(slot)
             .with_query_log_comment(&comment);
-            let e = if push { e } else { e.without_push() };
+            let reader = if push { reader } else { reader.without_push() };
             match scap {
-                Some(c) => e.with_statement_cap(c),
-                None => e,
+                Some(c) => reader.with_statement_cap(c),
+                None => reader,
             }
         }
     };
-    let expr = parse(case.q).expect("parses");
-    let t = cc_tenant(org);
+    let expr = parse(case.query).expect("parses");
+    let tenant = cc_tenant(org);
     // A tail reads the whole request's last step, routed as the whole.
-    let last = case.p.start_ms
-        + (case.p.end_ms - case.p.start_ms) / case.p.step_ms.max(1) * case.p.step_ms;
+    let last = case.params.start_ms
+        + (case.params.end_ms - case.params.start_ms) / case.params.step_ms.max(1)
+            * case.params.step_ms;
     let tail_p = MetricQueryParams {
         start_ms: last,
         end_ms: last,
-        step_ms: case.p.step_ms,
+        step_ms: case.params.step_ms,
         peer_view: None,
     };
     let answered = if case.tail {
-        let e = engine(comment.clone()).await;
-        let whole = e.compile_whole(&expr, &case.p);
-        e.query_whole(&t, &expr, &whole, &tail_p).await
+        let reader = engine(comment.clone()).await;
+        let whole = reader.compile_whole(&expr, &case.params);
+        reader.query_whole(&tenant, &expr, &whole, &tail_p).await
     } else {
         engine(comment.clone())
             .await
-            .query_with_facts(&t, &expr, &case.p)
+            .query_with_facts(&tenant, &expr, &case.params)
             .await
     };
-    let p = if case.tail { &tail_p } else { &case.p };
+    let params = if case.tail { &tail_p } else { &case.params };
     let (status, charge, series, digest) = match &answered {
-        Ok((r, ann, facts)) => {
+        Ok((result, ann, facts)) => {
             use sha2::Digest;
-            let (variant, series) = cc_series(r, p);
+            let (variant, series) = cc_series(result, params);
             let text = format!(
                 "{variant}\n{}\n{:?}",
                 series.join("\n"),
-                ann.as_strings(case.q, 10, 10)
+                ann.as_strings(case.query, 10, 10)
             );
             let hex: String = sha2::Sha256::digest(text.as_bytes())
                 .iter()
@@ -3990,31 +4187,31 @@ async fn pc_run(
                 hex[..16].to_string(),
             )
         }
-        Err(e) => {
-            let e = format!("{e:?}");
-            let status = match e.find("MetricSamples") {
-                Some(i) => e[i..].split(')').next().unwrap_or("").to_string(),
-                None => format!("err {e}"),
+        Err(error) => {
+            let error = format!("{error:?}");
+            let status = match error.find("MetricSamples") {
+                Some(i) => error[i..].split(')').next().unwrap_or("").to_string(),
+                None => format!("err {error}"),
             };
             (status, 0, 0, "-".to_string())
         }
     };
-    let statements = cc_sent(f, &comment).await.len();
+    let statements = cc_sent(fixture, &comment).await.len();
     let mut stages = String::new();
     if explain && !case.tail {
-        let (_, _, e) = engine(format!("{comment}_e"))
+        let (_, _, explained) = engine(format!("{comment}_e"))
             .await
-            .query_explained(&t, &expr, p)
+            .query_explained(&tenant, &expr, params)
             .await
             .expect("the explained run answers");
-        stages = e
+        stages = explained
             .stages
             .iter()
-            .map(|s| {
-                if s.name == "pushed_aggregate" && s.sql.starts_with("declined: ") {
-                    format!("pushed_aggregate[{}]", s.sql)
+            .map(|statement| {
+                if statement.name == "pushed_aggregate" && statement.sql.starts_with("declined: ") {
+                    format!("pushed_aggregate[{}]", statement.sql)
                 } else {
-                    s.name.to_string()
+                    statement.name.to_string()
                 }
             })
             .collect::<Vec<_>>()
@@ -4031,10 +4228,10 @@ async fn pc_run(
 }
 
 /// One record line.
-fn pc_line(db: &str, id: &str, org: &str, o: &PcOut) -> String {
+fn pc_line(db: &str, id: &str, org: &str, outcome: &PcOut) -> String {
     format!(
         "{db}\t{id}\t'{org}'\t{}\t{}\t{}\t{}\t{}",
-        o.status, o.charge, o.statements, o.series, o.digest
+        outcome.status, outcome.charge, outcome.statements, outcome.series, outcome.digest
     )
 }
 
@@ -4054,69 +4251,103 @@ async fn pc_record(mode: PcMode) -> (String, String, String) {
     let dbs = pc_databases().await;
     let end = dbs.end;
     let (mut cut, mut band, mut instant) = (String::new(), String::new(), String::new());
-    for (name, f) in [("full", &dbs.full), ("cut", &dbs.cut)] {
-        let slot = cc_slot(f).await;
-        let cache = cc_cache(f, 16 * 24 * HOUR).await;
+    for (name, fixture) in [("full", &dbs.full), ("cut", &dbs.cut)] {
+        let slot = cc_slot(fixture).await;
+        let cache = cc_cache(fixture, 16 * 24 * HOUR).await;
         // T-Pcut-1.
         for case in pc_cut_cases(end) {
             for org in CC_TENANTS {
-                let mut o = pc_run(f, &cache, &slot, &case, org, true, None, None, false).await;
+                let mut outcome =
+                    pc_run(fixture, &cache, &slot, &case, org, true, None, None, false).await;
                 // r6: a one-point tail is main's statement, so its reference
                 // is main pushed; a range grid's is main in process.
                 if mode == PcMode::Reference && !case.tail {
-                    let r = pc_run(f, &cache, &slot, &case, org, false, None, None, false).await;
-                    (o.series, o.digest) = (r.series, r.digest);
+                    let unpushed =
+                        pc_run(fixture, &cache, &slot, &case, org, false, None, None, false).await;
+                    (outcome.series, outcome.digest) = (unpushed.series, unpushed.digest);
                 }
-                cut.push_str(&pc_line(name, case.id, org, &o));
+                cut.push_str(&pc_line(name, case.id, org, &outcome));
                 cut.push('\n');
                 if case.id == "c12p5tail" {
-                    for c in [2, 1] {
-                        let o =
-                            pc_run(f, &cache, &slot, &case, org, true, None, Some(c), false).await;
+                    for cap in [2, 1] {
+                        let outcome = pc_run(
+                            fixture,
+                            &cache,
+                            &slot,
+                            &case,
+                            org,
+                            true,
+                            None,
+                            Some(cap),
+                            false,
+                        )
+                        .await;
                         cut.push_str(&format!(
-                            "{name}\t{}\t'{org}'\tmax_samples {c}\t{}\n",
-                            case.id, o.status
+                            "{name}\t{}\t'{org}'\tmax_samples {cap}\t{}\n",
+                            case.id, outcome.status
                         ));
                     }
                 }
             }
         }
         // T-Pcut-6.
-        for (id, q, scaps) in PC_BAND {
+        for (id, query, scaps) in PC_BAND {
             let case = PcCase {
                 id,
-                q,
-                p: pc_two_days(end),
+                query,
+                params: pc_two_days(end),
                 tail: false,
             };
-            for (t, org) in CC_TENANTS.iter().enumerate() {
-                let scap = Some(scaps[t]);
-                let mut o = pc_run(f, &cache, &slot, &case, org, true, scap, None, true).await;
+            for (tenant_index, org) in CC_TENANTS.iter().enumerate() {
+                let scap = Some(scaps[tenant_index]);
+                let mut outcome =
+                    pc_run(fixture, &cache, &slot, &case, org, true, scap, None, true).await;
                 if mode == PcMode::Reference {
-                    let r = pc_run(f, &cache, &slot, &case, org, false, scap, None, false).await;
-                    (o.series, o.digest) = (r.series, r.digest);
+                    let unpushed =
+                        pc_run(fixture, &cache, &slot, &case, org, false, scap, None, false).await;
+                    (outcome.series, outcome.digest) = (unpushed.series, unpushed.digest);
                 }
-                band.push_str(&format!("{}\t{}\n", pc_line(name, id, org, &o), o.stages));
-                for c in [o.charge, o.charge.saturating_sub(1)] {
-                    let at = pc_run(f, &cache, &slot, &case, org, true, scap, Some(c), false).await;
+                band.push_str(&format!(
+                    "{}\t{}\n",
+                    pc_line(name, id, org, &outcome),
+                    outcome.stages
+                ));
+                for cap in [outcome.charge, outcome.charge.saturating_sub(1)] {
+                    let at = pc_run(
+                        fixture,
+                        &cache,
+                        &slot,
+                        &case,
+                        org,
+                        true,
+                        scap,
+                        Some(cap),
+                        false,
+                    )
+                    .await;
                     band.push_str(&format!(
-                        "{name}\t{id}\t'{org}'\tmax_samples {c}\t{}\n",
+                        "{name}\t{id}\t'{org}'\tmax_samples {cap}\t{}\n",
                         at.status
                     ));
                 }
             }
         }
         // T-Pcut-11: main pushed is the reference, so one run each.
-        for (id, q) in PC_INSTANTS {
+        for (id, query) in PC_INSTANTS {
             let case = PcCase {
                 id,
-                q,
-                p: cc_instant(end),
+                query,
+                params: cc_instant(end),
                 tail: false,
             };
             for org in CC_TENANTS {
-                let o = pc_run(f, &cache, &slot, &case, org, true, None, None, true).await;
-                instant.push_str(&format!("{}\t{}\n", pc_line(name, id, org, &o), o.stages));
+                let outcome =
+                    pc_run(fixture, &cache, &slot, &case, org, true, None, None, true).await;
+                instant.push_str(&format!(
+                    "{}\t{}\n",
+                    pc_line(name, id, org, &outcome),
+                    outcome.stages
+                ));
             }
         }
     }
@@ -4439,8 +4670,8 @@ enum P3Budgets {
 
 struct P3Case {
     id: &'static str,
-    q: &'static str,
-    p: MetricQueryParams,
+    query: &'static str,
+    params: MetricQueryParams,
     db: P3Db,
     cache: P3Cache,
     caps: Vec<(P3Cap, P3Want)>,
@@ -4485,27 +4716,27 @@ impl P3Line {
     }
 
     fn text(&self) -> String {
-        let o = &self.out;
+        let outcome = &self.out;
         match self.budget {
-            Some(_) => format!("{}\t{}", self.key(), o.status),
+            Some(_) => format!("{}\t{}", self.key(), outcome.status),
             None => format!(
                 "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 self.key(),
-                o.status,
-                o.charge,
-                o.statements,
-                o.series,
-                o.digest,
-                o.stages,
-                o.sent.join(",")
+                outcome.status,
+                outcome.charge,
+                outcome.statements,
+                outcome.series,
+                outcome.digest,
+                outcome.stages,
+                outcome.sent.join(",")
             ),
         }
     }
 }
 
 fn p3_key(db: &str, id: &str, cap: &str, org: &str, budget: Option<u64>) -> String {
-    let b = budget.map_or("-".to_string(), |b| format!("max_samples {b}"));
-    format!("{db}\t{id}\t{cap}\t'{org}'\t{b}")
+    let budget_text = budget.map_or("-".to_string(), |b| format!("max_samples {b}"));
+    format!("{db}\t{id}\t{cap}\t'{org}'\t{budget_text}")
 }
 
 /// The committed base lines, by key; each value the line's fields after
@@ -4514,11 +4745,11 @@ fn p3_golden() -> std::collections::BTreeMap<String, Vec<String>> {
     include_str!("golden/promql_compiler/p3b_answers.tsv")
         .lines()
         .filter(|l| !l.is_empty())
-        .map(|l| {
-            let f: Vec<&str> = l.split('\t').collect();
+        .map(|line| {
+            let fields: Vec<&str> = line.split('\t').collect();
             (
-                f[..5].join("\t"),
-                f[5..].iter().map(|s| s.to_string()).collect(),
+                fields[..5].join("\t"),
+                fields[5..].iter().map(|s| s.to_string()).collect(),
             )
         })
         .collect()
@@ -4528,13 +4759,13 @@ fn p3_golden() -> std::collections::BTreeMap<String, Vec<String>> {
 fn p3_cases(end: i64) -> Vec<P3Case> {
     use P3Cap::{Fixed, HistDrop, Len, NoOthers, One, Over, Under};
     use P3Want::{Default, Own, Same};
-    let d = || cc_range(end, 48 * HOUR, 12 * MIN);
+    let days = || cc_range(end, 48 * HOUR, 12 * MIN);
     let three = || cc_range(end, 72 * HOUR, 24 * MIN);
     let two_h = || cc_range(end, 2 * HOUR, MIN);
-    let c = |id, q, p, cache, caps, budgets| P3Case {
+    let new_case = |id, query, params, cache, caps, budgets| P3Case {
         id,
-        q,
-        p,
+        query,
+        params,
         db: P3Db::Main,
         cache,
         caps,
@@ -4551,10 +4782,10 @@ fn p3_cases(end: i64) -> Vec<P3Case> {
     let j12 = r#"sum(rate(m_total{job="x"}[12m]) / rate(n_total{job="x"}[12m]))"#;
     let mut cases = vec![
         // T-P3b-1, T-P3b-2 and T-P3b-3; 12 and 12j are §3.2's S and FF.
-        c("12", s12, d(), Warm, table(), Rule),
-        c("12j", j12, d(), Warm, table(), Rule),
-        c("14", s12, d(), Short, table(), P3Budgets::None),
-        c(
+        new_case("12", s12, days(), Warm, table(), Rule),
+        new_case("12j", j12, days(), Warm, table(), Rule),
+        new_case("14", s12, days(), Short, table(), P3Budgets::None),
+        new_case(
             "13p",
             "sum by (p) (rate(wl_total[24m]))",
             three(),
@@ -4563,7 +4794,7 @@ fn p3_cases(end: i64) -> Vec<P3Case> {
             P3Budgets::None,
         ),
         // T-P3b-2: P3b declines, as the base.
-        c(
+        new_case(
             "13b",
             "sum by (i) (rate(w_total[24m]))",
             three(),
@@ -4571,7 +4802,7 @@ fn p3_cases(end: i64) -> Vec<P3Case> {
             declined(),
             P3Budgets::None,
         ),
-        c(
+        new_case(
             "13w",
             "sum without (i) (rate(w_total[24m]))",
             three(),
@@ -4579,7 +4810,7 @@ fn p3_cases(end: i64) -> Vec<P3Case> {
             declined(),
             P3Budgets::None,
         ),
-        c(
+        new_case(
             "13q",
             "sum without (p) (rate(wl_total[24m]))",
             three(),
@@ -4587,7 +4818,7 @@ fn p3_cases(end: i64) -> Vec<P3Case> {
             declined(),
             P3Budgets::None,
         ),
-        c(
+        new_case(
             "15",
             "sum(rate(w_total[24m]))",
             three(),
@@ -4595,7 +4826,7 @@ fn p3_cases(end: i64) -> Vec<P3Case> {
             declined(),
             P3Budgets::None,
         ),
-        c(
+        new_case(
             "27",
             r#"sum(rate(m_total{job="x"}[3h]))"#,
             cc_instant(end),
@@ -4603,7 +4834,7 @@ fn p3_cases(end: i64) -> Vec<P3Case> {
             declined(),
             P3Budgets::None,
         ),
-        c(
+        new_case(
             "11",
             r#"sum(rate(m_total{job="x"}[5m]) / rate(n_total{job="x"}[5m]))"#,
             two_h(),
@@ -4611,7 +4842,7 @@ fn p3_cases(end: i64) -> Vec<P3Case> {
             declined(),
             P3Budgets::None,
         ),
-        c(
+        new_case(
             "7b",
             r#"max by (job) (g{job="x"})"#,
             cc_instant(end),
@@ -4619,88 +4850,88 @@ fn p3_cases(end: i64) -> Vec<P3Case> {
             declined(),
             P3Budgets::None,
         ),
-        c(
+        new_case(
             "12h",
             r#"sum(rate(m_total{job="x"}[12m])) + count(last_over_time(h[12m]))"#,
-            d(),
+            days(),
             Warm,
             vec![(Len, Same), (NoOthers, Same)],
             P3Budgets::None,
         ),
         // T-P3b-12: §3.2's rows.
-        c(
+        new_case(
             "FH",
             r#"sum(rate(m_total{job="x"}[12m]) / rate(h[12m]))"#,
-            d(),
+            days(),
             Warm,
             matrix(),
             Rule,
         ),
-        c(
+        new_case(
             "HF",
             r#"sum(rate(h[12m]) / rate(m_total{job="x"}[12m]))"#,
-            d(),
+            days(),
             Warm,
             matrix(),
             Rule,
         ),
-        c(
+        new_case(
             "HH",
             "sum(rate(h[12m]) / rate(h[12m]))",
-            d(),
+            days(),
             Warm,
             matrix(),
             Rule,
         ),
-        c(
+        new_case(
             "EF",
             r#"sum(rate(m_total{job="nope"}[12m]) / rate(n_total{job="x"}[12m]))"#,
-            d(),
+            days(),
             Warm,
             matrix(),
             Rule,
         ),
-        c(
+        new_case(
             "FE",
             r#"sum(rate(m_total{job="x"}[12m]) / rate(n_total{job="nope"}[12m]))"#,
-            d(),
+            days(),
             Warm,
             matrix(),
             Rule,
         ),
-        c(
+        new_case(
             "EH",
             r#"sum(rate(m_total{job="nope"}[12m]) / rate(h[12m]))"#,
-            d(),
+            days(),
             Warm,
             matrix(),
             Rule,
         ),
-        c(
+        new_case(
             "HE",
             r#"sum(rate(h[12m]) / rate(m_total{job="nope"}[12m]))"#,
-            d(),
+            days(),
             Warm,
             matrix(),
             Rule,
         ),
-        c(
+        new_case(
             "EE",
             r#"sum(rate(m_total{job="nope"}[12m]) / rate(n_total{job="nope"}[12m]))"#,
-            d(),
+            days(),
             Warm,
             vec![(Fixed([4_000; 2]), Same)],
             P3Budgets::None,
         ),
-        c(
+        new_case(
             "FFg",
             r#"sum(rate(m_total{job="x"}[12m]) > rate(n_total{job="x"}[12m])) or vector(0)"#,
-            d(),
+            days(),
             Warm,
             matrix(),
             Rule,
         ),
-        c(
+        new_case(
             "FFw",
             j12,
             cc_range(end - 6 * HOUR, 24 * HOUR, 24 * MIN),
@@ -4708,44 +4939,44 @@ fn p3_cases(end: i64) -> Vec<P3Case> {
             matrix(),
             Rule,
         ),
-        c(
+        new_case(
             "Jon",
             r#"sum(rate(m_total{job="x"}[12m]) / on(i) rate(n_total{job="x"}[12m])) or vector(0)"#,
-            d(),
+            days(),
             Warm,
             matrix(),
             Rule,
         ),
-        c(
+        new_case(
             "FHs",
             r#"sum(rate(m_total{job="x"}[12m]) / rate(h[12m]))"#,
-            d(),
+            days(),
             Short,
             matrix(),
             Rule,
         ),
-        c(
+        new_case(
             "HFs",
             r#"sum(rate(h[12m]) / rate(m_total{job="x"}[12m]))"#,
-            d(),
+            days(),
             Short,
             matrix(),
             Rule,
         ),
-        c("FFs", j12, d(), Short, matrix(), Rule),
-        c("Sh", "sum(rate(h[12m]))", d(), Warm, matrix(), Rule),
-        c(
+        new_case("FFs", j12, days(), Short, matrix(), Rule),
+        new_case("Sh", "sum(rate(h[12m]))", days(), Warm, matrix(), Rule),
+        new_case(
             "Sor",
             r#"sum by (i) (rate(m_total{job="x"}[12m])) or vector(0)"#,
-            d(),
+            days(),
             Warm,
             matrix(),
             Rule,
         ),
-        c(
+        new_case(
             "Sx",
             r#"sum by (i) (rate(m_total{job="x"}[12m])) * 2 > 0"#,
-            d(),
+            days(),
             Warm,
             matrix(),
             Rule,
@@ -4753,44 +4984,44 @@ fn p3_cases(end: i64) -> Vec<P3Case> {
         // T-P3b-18: beside a raw node, and beside a routed, listed selector.
         P3Case {
             node: Some("t_end > "),
-            ..c(
+            ..new_case(
                 "Sraw",
                 r#"sum by (i) (rate(m_total{job="x"}[12m])) + on(i) sum by (i) (irate(n_total{job="x"}[5m]))"#,
-                d(),
+                days(),
                 Warm,
                 matrix(),
                 Rule,
             )
         },
-        c(
+        new_case(
             "Sout",
             r#"sum by (i) (rate(m_total{job="x"}[12m])) + on(i) sum by (i) (rate(n_total{job="x"}[1m]))"#,
-            d(),
+            days(),
             Warm,
             declined(),
             P3Budgets::None,
         ),
         // T-P3b-14: the float side's fallback drops the histogram part.
-        c(
+        new_case(
             "HFd",
             r#"sum(rate(h[12m]) / rate(m_total{job="x"}[12m]))"#,
-            d(),
+            days(),
             Warm,
             vec![(Len, Default), (HistDrop, Same)],
             P3Budgets::None,
         ),
         // T-P3b-15: the match error.
-        c(
+        new_case(
             "12e",
             r#"sum(rate(m_total{job="x"}[12m]) / on(job) rate(n_total{job="x"}[12m]))"#,
-            d(),
+            days(),
             Warm,
             matrix(),
             Listed([&[359, 360, 391, 392], &[419, 420, 451, 452]]),
         ),
         // T-P3b-19: a listed node beside a lookup-backed one, the cap under
         // both nodes and over the listed node's fallback; the sibling alone.
-        c(
+        new_case(
             "Sib",
             r#"sum by (i) (rate(m_total{job="x"}[24m])) or sum(rate(w_total[24m]))"#,
             three(),
@@ -4798,7 +5029,7 @@ fn p3_cases(end: i64) -> Vec<P3Case> {
             vec![(Under, Own)],
             Listed([&[9_091, 9_092], &[9_106, 9_107]]),
         ),
-        c(
+        new_case(
             "SibW",
             "sum(rate(w_total[24m]))",
             three(),
@@ -4808,14 +5039,14 @@ fn p3_cases(end: i64) -> Vec<P3Case> {
         ),
     ];
     // T-P3b-2b: list against lookup, on `late`.
-    for (id, q) in [("late12", s12), ("late12j", j12)] {
+    for (id, query) in [("late12", s12), ("late12j", j12)] {
         cases.push(at(
             P3Db::Late,
-            c(id, q, d(), Warm, table(), P3Budgets::None),
+            new_case(id, query, days(), Warm, table(), P3Budgets::None),
         ));
     }
     // T-P3b-13: the levels stop 48 minutes before the end.
-    for (id, q) in [
+    for (id, query) in [
         ("lag12", s12),
         ("lag12j", j12),
         (
@@ -4825,7 +5056,7 @@ fn p3_cases(end: i64) -> Vec<P3Case> {
     ] {
         cases.push(at(
             P3Db::Lag,
-            c(id, q, d(), Warm, matrix(), P3Budgets::None),
+            new_case(id, query, days(), Warm, matrix(), P3Budgets::None),
         ));
     }
     cases
@@ -4833,15 +5064,15 @@ fn p3_cases(end: i64) -> Vec<P3Case> {
 
 /// `wl_total`: 300 series of `{job="wl", p="x…x<i>"}`, `p` 200 characters,
 /// on C2's grid and in both tenants; returns the sample rows per tenant.
-async fn p3_land_wl(f: &Fixture) -> [u64; 2] {
-    let n = 6 * HOUR / CC_SCRAPE;
+async fn p3_land_wl(fixture: &Fixture) -> [u64; 2] {
+    let scrapes = 6 * HOUR / CC_SCRAPE;
     let fp = cc_fp("wl_total", 0).replace(", 0)", ", s)");
     let labels =
         r#"concat('{"job":"wl","p":"', repeat('x', 197), leftPad(toString(s), 3, '0'), '"}')"#;
-    let (from, hours) = cc_hours(f.lo + CC_SCRAPE, f.hi);
-    for (t, org) in CC_TENANTS.iter().enumerate() {
+    let (from, hours) = cc_hours(fixture.lo + CC_SCRAPE, fixture.hi);
+    for (tenant_index, org) in CC_TENANTS.iter().enumerate() {
         exec(
-            &f.shard1,
+            &fixture.shard1,
             &format!(
                 "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
                  {CC_DIST}SELECT '{org}', toInt64(toUnixTimestamp64Milli(now64(3))), 2, 'wl_total', {fp}, \
@@ -4851,47 +5082,47 @@ async fn p3_land_wl(f: &Fixture) -> [u64; 2] {
         )
         .await;
         exec(
-            &f.shard1,
+            &fixture.shard1,
             &format!(
                 "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
                  {CC_DIST}SELECT '{org}', toInt64(toUnixTimestamp64Milli(now64(3))), 0, 'wl_total', {fp}, \
                         toInt64({}) + toInt64(n) * {CC_SCRAPE}, toFloat64(n * ({} + s % 3)) \
                  FROM (SELECT number AS s FROM numbers(300)) AS w, \
-                      (SELECT number AS n FROM numbers(1, {n})) AS k",
-                f.lo,
-                t + 1
+                      (SELECT number AS n FROM numbers(1, {scrapes})) AS k",
+                fixture.lo,
+                tenant_index + 1
             ),
         )
         .await;
     }
-    [300 * n as u64; 2]
+    [300 * scrapes as u64; 2]
 }
 
 /// `late`'s series `{i="z", job="x"}` of `m_total` and `n_total`, both
 /// tenants, landed after the cache's pass.
-async fn p3_land_late(f: &Fixture) {
-    let n = 6 * HOUR / CC_SCRAPE;
-    for (t, org) in CC_TENANTS.iter().enumerate() {
+async fn p3_land_late(fixture: &Fixture) {
+    let scrapes = 6 * HOUR / CC_SCRAPE;
+    for (tenant_index, org) in CC_TENANTS.iter().enumerate() {
         for (name, val) in [
             ("m_total", ["toFloat64(n * 13)", "toFloat64(n * 17)"]),
             ("n_total", ["toFloat64(n * 19)", "toFloat64(n * 23)"]),
         ] {
             let labels = r#"{"i":"z","job":"x"}"#;
             exec(
-                &f.shard1,
-                &cc_register(org, name, 7, labels, 0, f.lo + CC_SCRAPE, f.hi),
+                &fixture.shard1,
+                &cc_register(org, name, 7, labels, 0, fixture.lo + CC_SCRAPE, fixture.hi),
             )
             .await;
             exec(
-                &f.shard1,
+                &fixture.shard1,
                 &format!(
                     "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
                      {CC_DIST}SELECT '{org}', toInt64(toUnixTimestamp64Milli(now64(3))), 0, '{name}', {}, \
                             toInt64({}) + toInt64(n) * {CC_SCRAPE}, {} \
-                     FROM (SELECT number AS n FROM numbers(1, {n}))",
+                     FROM (SELECT number AS n FROM numbers(1, {scrapes}))",
                     cc_fp(name, 7),
-                    f.lo,
-                    val[t]
+                    fixture.lo,
+                    val[tenant_index]
                 ),
             )
             .await;
@@ -4901,7 +5132,7 @@ async fn p3_land_late(f: &Fixture) {
 
 /// One database and its readers.
 struct P3Fx {
-    f: Fixture,
+    fixture: Fixture,
     slot: Arc<LevelSlot>,
     warm: Arc<LabelCache>,
     short: Arc<LabelCache>,
@@ -4916,18 +5147,20 @@ async fn p3_databases(need: [bool; 3]) -> (i64, [Option<P3Fx>; 3]) {
             .expect("connect"),
     )
     .await;
-    let readers = |f: Fixture, warm: Option<Arc<LabelCache>>, short: Option<Arc<LabelCache>>| async move {
-        let slot = cc_slot(&f).await;
+    let readers = |fixture: Fixture,
+                   warm: Option<Arc<LabelCache>>,
+                   short: Option<Arc<LabelCache>>| async move {
+        let slot = cc_slot(&fixture).await;
         let warm = match warm {
             Some(w) => w,
-            None => cc_cache(&f, 16 * 24 * HOUR).await,
+            None => cc_cache(&fixture, 16 * 24 * HOUR).await,
         };
         let short = match short {
             Some(s) => s,
-            None => cc_cache_at(&f, HOUR, end + MIN).await,
+            None => cc_cache_at(&fixture, HOUR, end + MIN).await,
         };
         P3Fx {
-            f,
+            fixture,
             slot,
             warm,
             short,
@@ -4967,10 +5200,10 @@ async fn p3_databases(need: [bool; 3]) -> (i64, [Option<P3Fx>; 3]) {
         for node in [&lag.shard1, &lag.shard2] {
             until_idle_on(node, &lag.db, 720).await;
         }
-        for r in [60, 720] {
+        for level in [60, 720] {
             exec(
                 &lag.shard1b,
-                &format!("SYSTEM SYNC REPLICA {}.metric_samples_{r}s", lag.db),
+                &format!("SYSTEM SYNC REPLICA {}.metric_samples_{level}s", lag.db),
             )
             .await;
         }
@@ -5001,15 +5234,15 @@ fn p3_hash(text: &str) -> String {
         .collect()
 }
 
-/// One run of `q` over `p` in `org` on `fx`, pushed, under the statement
+/// One run of `query` over `params` in `org` on `fx`, pushed, under the statement
 /// cap `scap` and the sample cap `budget` when given; explained too when
 /// `explain`.
 #[allow(clippy::too_many_arguments)]
 async fn p3_run(
     fx: &P3Fx,
     cache: &Arc<LabelCache>,
-    q: &str,
-    p: &MetricQueryParams,
+    query: &str,
+    params: &MetricQueryParams,
     org: &str,
     scap: Option<u64>,
     budget: Option<u64>,
@@ -5017,14 +5250,14 @@ async fn p3_run(
     end: i64,
 ) -> P3Out {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let f = &fx.f;
+    let fixture = &fx.fixture;
     let comment = format!(
         "{}_p3b_{}_{}",
-        f.db,
+        fixture.db,
         std::process::id(),
         SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
     );
-    let mut cfg = engine_config(&f.db);
+    let mut cfg = engine_config(&fixture.db);
     if let Some(b) = budget {
         cfg.max_samples = b;
     }
@@ -5032,11 +5265,11 @@ async fn p3_run(
         let (cache, slot, db, cfg) = (
             Arc::clone(cache),
             Arc::clone(&fx.slot),
-            f.db.clone(),
+            fixture.db.clone(),
             cfg.clone(),
         );
         async move {
-            let e = MetricsEngine::new(
+            let reader = MetricsEngine::new(
                 ChClient::new(shard1_config(&db)).await.expect("connect"),
                 cache,
                 cfg,
@@ -5044,41 +5277,41 @@ async fn p3_run(
             .with_rollup_levels(slot)
             .with_query_log_comment(&comment);
             match scap {
-                Some(c) => e.with_statement_cap(c),
-                None => e,
+                Some(c) => reader.with_statement_cap(c),
+                None => reader,
             }
         }
     };
-    let expr = parse(q).expect("parses");
-    let t = cc_tenant(org);
+    let expr = parse(query).expect("parses");
+    let tenant = cc_tenant(org);
     let answered = engine(comment.clone())
         .await
-        .query_with_facts(&t, &expr, p)
+        .query_with_facts(&tenant, &expr, params)
         .await;
     let mut out = P3Out::default();
     match &answered {
-        Ok((r, ann, facts)) => {
-            let (variant, series) = cc_series(r, p);
+        Ok((result, ann, facts)) => {
+            let (variant, series) = cc_series(result, params);
             let text = format!(
                 "{variant}\n{}\n{:?}",
                 series.join("\n"),
-                ann.as_strings(q, 10, 10)
+                ann.as_strings(query, 10, 10)
             );
             out.status = "ok".to_string();
             out.charge = facts.charged_samples;
             out.series = series.len();
             out.digest = p3_hash(&text);
         }
-        Err(e) => {
-            let e = cc_epochs(&format!("{e:?}"), end);
-            out.status = match e.find("MetricSamples") {
-                Some(i) => e[i..].split(')').next().unwrap_or("").to_string(),
-                None => format!("err {}", p3_hash(&e)),
+        Err(error) => {
+            let error = cc_epochs(&format!("{error:?}"), end);
+            out.status = match error.find("MetricSamples") {
+                Some(i) => error[i..].split(')').next().unwrap_or("").to_string(),
+                None => format!("err {}", p3_hash(&error)),
             };
             out.digest = "-".to_string();
         }
     }
-    let sent = cc_sent(f, &comment).await;
+    let sent = cc_sent(fixture, &comment).await;
     out.statements = sent.len();
     out.sent = sent
         .iter()
@@ -5099,7 +5332,7 @@ async fn p3_run(
     if explain {
         let got = match engine(format!("{comment}_e"))
             .await
-            .query_explained(&t, &expr, p)
+            .query_explained(&tenant, &expr, params)
             .await
         {
             Ok((_, _, e)) => Some(e),
@@ -5108,32 +5341,34 @@ async fn p3_run(
             Err(_) => engine(format!("{comment}_x"))
                 .await
                 .explain_only()
-                .query_explain_only(&t, &expr, p, None, false)
+                .query_explain_only(&tenant, &expr, params, None, false)
                 .await
                 .ok()
                 .map(|x| x.explain),
         };
-        if let Some(e) = got {
-            out.stages = e
+        if let Some(listed) = got {
+            out.stages = listed
                 .stages
                 .iter()
-                .map(|s| {
-                    if s.name == "pushed_aggregate" && s.sql.starts_with("declined: ") {
-                        format!("pushed_aggregate[{}]", s.sql)
+                .map(|statement| {
+                    if statement.name == "pushed_aggregate"
+                        && statement.sql.starts_with("declined: ")
+                    {
+                        format!("pushed_aggregate[{}]", statement.sql)
                     } else {
-                        s.name.to_string()
+                        statement.name.to_string()
                     }
                 })
                 .collect::<Vec<_>>()
                 .join(",");
-            out.explained = e
+            out.explained = listed
                 .stages
                 .iter()
-                .map(|s| {
+                .map(|statement| {
                     (
-                        s.name.to_string(),
-                        s.sql.clone(),
-                        s.note.clone().unwrap_or_default(),
+                        statement.name.to_string(),
+                        statement.sql.clone(),
+                        statement.note.clone().unwrap_or_default(),
                     )
                 })
                 .collect();
@@ -5142,30 +5377,30 @@ async fn p3_run(
     out
 }
 
-/// `case` on an explain-only engine under the statement cap `n`: its
+/// `case` on an explain-only engine under the statement cap `cap`: its
 /// `undetermined` entries and its statements.
 async fn p3_explain_only(
     fx: &P3Fx,
     cache: &Arc<LabelCache>,
     case: &P3Case,
     org: &str,
-    n: u64,
+    cap: u64,
 ) -> (Vec<String>, Vec<String>) {
-    let e = MetricsEngine::new(
-        ChClient::new(shard1_config(&fx.f.db))
+    let engine = MetricsEngine::new(
+        ChClient::new(shard1_config(&fx.fixture.db))
             .await
             .expect("connect"),
         Arc::clone(cache),
-        engine_config(&fx.f.db),
+        engine_config(&fx.fixture.db),
     )
     .with_rollup_levels(Arc::clone(&fx.slot))
-    .with_statement_cap(n)
+    .with_statement_cap(cap)
     .explain_only();
-    let got = e
+    let got = engine
         .query_explain_only(
             &cc_tenant(org),
-            &parse(case.q).expect("parses"),
-            &case.p,
+            &parse(case.query).expect("parses"),
+            &case.params,
             None,
             false,
         )
@@ -5182,17 +5417,24 @@ fn p3_escaped(text: &str) -> u64 {
     text.replace('?', "??").len() as u64
 }
 
-/// The cap `cap` stands for in tenant `t`, from the explained runs at
+/// The cap `cap` stands for in tenant `tenant_index`, from the explained runs at
 /// `default` and at `len`.
-fn p3_cap_of(case: &P3Case, cap: P3Cap, t: usize, default: &P3Out, len: Option<&P3Out>) -> u64 {
+fn p3_cap_of(
+    case: &P3Case,
+    cap: P3Cap,
+    tenant_index: usize,
+    default: &P3Out,
+    len: Option<&P3Out>,
+) -> u64 {
     // The one choice of which explained statements are the case's nodes:
     // a pushed node's statement, not a decline, holding `case.node` when
     // given; each as its escaped length.
-    let nodes = |o: &P3Out| -> Vec<u64> {
-        o.explained
+    let nodes = |outcome: &P3Out| -> Vec<u64> {
+        outcome
+            .explained
             .iter()
-            .filter(|(n, sql, note)| {
-                (n == "pushed_aggregate" || n == "grouped_fetch")
+            .filter(|(name, sql, note)| {
+                (name == "pushed_aggregate" || name == "grouped_fetch")
                     && !sql.starts_with("declined")
                     && case.node.is_none_or(|holds| sql.contains(holds))
                     // Issue #989 step P9: a node pushed again raw is not the
@@ -5203,8 +5445,8 @@ fn p3_cap_of(case: &P3Case, cap: P3Cap, t: usize, default: &P3Out, len: Option<&
             .collect()
     };
     let node = |o: &P3Out| nodes(o).into_iter().max();
-    let least = |o: &P3Out| {
-        nodes(o)
+    let least = |outcome: &P3Out| {
+        nodes(outcome)
             .into_iter()
             .min()
             .unwrap_or_else(|| panic!("{}: no node at default", case.id))
@@ -5213,7 +5455,7 @@ fn p3_cap_of(case: &P3Case, cap: P3Cap, t: usize, default: &P3Out, len: Option<&
         P3Cap::Under => least(default),
         P3Cap::Over => least(default) + 1,
         P3Cap::One => 1,
-        P3Cap::Fixed(caps) => caps[t],
+        P3Cap::Fixed(caps) => caps[tenant_index],
         P3Cap::Len => node(default).unwrap_or_else(|| panic!("{}: no node at default", case.id)),
         P3Cap::NoOthers => len
             .and_then(node)
@@ -5221,8 +5463,9 @@ fn p3_cap_of(case: &P3Case, cap: P3Cap, t: usize, default: &P3Out, len: Option<&
         // The longer first form of the two fallbacks: it drops the other
         // side's histogram part, and both keep their lists.
         P3Cap::HistDrop => len
-            .and_then(|o| {
-                o.explained
+            .and_then(|outcome| {
+                outcome
+                    .explained
                     .iter()
                     .filter(|(n, _, _)| n == "rollup_piece")
                     .map(|(_, sql, _)| p3_escaped(sql))
@@ -5252,15 +5495,15 @@ fn p3_base_charges(
 }
 
 /// The sample caps of T-P3b-12's rule.
-fn p3_rule(d: u64, m: Option<u64>) -> Vec<u64> {
-    let mut b = vec![d, d.saturating_sub(1)];
-    if let Some(m) = m.filter(|m| *m != d && *m >= 2) {
-        b.extend([m, m - 1]);
+fn p3_rule(default_charge: u64, len_charge: Option<u64>) -> Vec<u64> {
+    let mut caps = vec![default_charge, default_charge.saturating_sub(1)];
+    if let Some(m) = len_charge.filter(|m| *m != default_charge && *m >= 2) {
+        caps.extend([m, m - 1]);
     }
-    b.retain(|b| *b > 0);
-    b.sort_unstable();
-    b.dedup();
-    b
+    caps.retain(|b| *b > 0);
+    caps.sort_unstable();
+    caps.dedup();
+    caps
 }
 
 /// Every record of every case: a line a run, and a `bytes` line for each
@@ -5291,40 +5534,51 @@ async fn p3_record(mode: PcMode) -> (Vec<P3Line>, Vec<String>) {
             P3Cache::Short => &fx.short,
         };
         let db = case.db.name();
-        for (t, org) in CC_TENANTS.iter().enumerate() {
+        for (tenant_index, org) in CC_TENANTS.iter().enumerate() {
             let run = |scap, budget, explain| {
-                p3_run(fx, cache, case.q, &case.p, org, scap, budget, explain, end)
+                p3_run(
+                    fx,
+                    cache,
+                    case.query,
+                    &case.params,
+                    org,
+                    scap,
+                    budget,
+                    explain,
+                    end,
+                )
             };
             let default = run(None, None, true).await;
             let mut len_run: Option<P3Out> = None;
             let mut at: Vec<(P3Cap, u64, P3Out)> = Vec::new();
             for (cap, _) in &case.caps {
-                let n = p3_cap_of(&case, *cap, t, &default, len_run.as_ref());
+                let cap_value = p3_cap_of(&case, *cap, tenant_index, &default, len_run.as_ref());
                 // `Under` and `Over` are measured on the run, so their
                 // lengths are no base figure.
                 if matches!(cap, P3Cap::Len | P3Cap::NoOthers | P3Cap::HistDrop) {
                     caps.push(format!(
-                        "{db}\t{}\t{}\t'{org}'\tbytes {n}",
+                        "{db}\t{}\t{}\t'{org}'\tbytes {cap_value}",
                         case.id,
                         cap.label()
                     ));
                 }
-                let mut o = run(Some(n), None, true).await;
+                let mut outcome = run(Some(cap_value), None, true).await;
                 if case.id == "12j" && *cap == P3Cap::Len {
-                    o.explain_only = Some(p3_explain_only(fx, cache, &case, org, n).await);
+                    outcome.explain_only =
+                        Some(p3_explain_only(fx, cache, &case, org, cap_value).await);
                 }
                 if *cap == P3Cap::Len {
-                    len_run = Some(o.clone());
+                    len_run = Some(outcome.clone());
                 }
-                at.push((*cap, n, o));
+                at.push((*cap, cap_value, outcome));
             }
             let budgets: Vec<u64> = match case.budgets {
                 P3Budgets::None => Vec::new(),
-                P3Budgets::Listed(b) => b[t].to_vec(),
+                P3Budgets::Listed(b) => b[tenant_index].to_vec(),
                 P3Budgets::Rule => match &golden {
                     Some(g) => {
-                        let (d, m) = p3_base_charges(g, &case, org);
-                        p3_rule(d, m)
+                        let (default_charge, len_charge) = p3_base_charges(g, &case, org);
+                        p3_rule(default_charge, len_charge)
                     }
                     None => p3_rule(
                         default.charge,
@@ -5334,15 +5588,15 @@ async fn p3_record(mode: PcMode) -> (Vec<P3Line>, Vec<String>) {
                     ),
                 },
             };
-            for b in &budgets {
-                let o = run(None, Some(*b), false).await;
+            for budget in &budgets {
+                let outcome = run(None, Some(*budget), false).await;
                 lines.push(P3Line {
                     db,
                     id: case.id,
                     cap: "default",
                     org,
-                    budget: Some(*b),
-                    out: o,
+                    budget: Some(*budget),
+                    out: outcome,
                 });
             }
             lines.push(P3Line {
@@ -5353,16 +5607,16 @@ async fn p3_record(mode: PcMode) -> (Vec<P3Line>, Vec<String>) {
                 budget: None,
                 out: default,
             });
-            for (cap, n, o) in at {
-                for b in &budgets {
-                    let o = run(Some(n), Some(*b), false).await;
+            for (cap, cap_value, outcome) in at {
+                for budget in &budgets {
+                    let outcome = run(Some(cap_value), Some(*budget), false).await;
                     lines.push(P3Line {
                         db,
                         id: case.id,
                         cap: cap.label(),
                         org,
-                        budget: Some(*b),
-                        out: o,
+                        budget: Some(*budget),
+                        out: outcome,
                     });
                 }
                 lines.push(P3Line {
@@ -5371,13 +5625,13 @@ async fn p3_record(mode: PcMode) -> (Vec<P3Line>, Vec<String>) {
                     cap: cap.label(),
                     org,
                     budget: None,
-                    out: o,
+                    out: outcome,
                 });
             }
         }
     }
     for fx in dbs.iter().flatten() {
-        drop_database(&fx.f.bootstrap, &fx.f.db).await;
+        drop_database(&fx.fixture.bootstrap, &fx.fixture.db).await;
     }
     (lines, caps)
 }
@@ -5426,19 +5680,19 @@ fn p3_check(sel: &[(&str, &[&str])], what: &str) {
         };
         let got = line.text();
         let got: Vec<&str> = got.split('\t').skip(5).collect();
-        let n = if line.budget.is_some() {
+        let compared = if line.budget.is_some() {
             1
         } else if want == P3Want::Default {
             6
         } else {
             7
         };
-        let base: Vec<&str> = base.iter().map(String::as_str).take(n).collect();
-        if got[..n.min(got.len())] != base[..] {
+        let base: Vec<&str> = base.iter().map(String::as_str).take(compared).collect();
+        if got[..compared.min(got.len())] != base[..] {
             failures.push(format!(
                 "{}:\n  got  {:?}\n  want {:?} (base {base_cap})",
                 line.key(),
-                &got[..n.min(got.len())],
+                &got[..compared.min(got.len())],
                 base
             ));
         }
@@ -5448,16 +5702,17 @@ fn p3_check(sel: &[(&str, &[&str])], what: &str) {
     // text varies by a few bytes with the clock, so its length is not
     // compared.
     let at_default = |id: &str, cap: &str| {
-        cases.iter().any(|c| {
-            c.id == id
-                && c.caps
+        cases.iter().any(|case| {
+            case.id == id
+                && case
+                    .caps
                     .iter()
                     .any(|(k, w)| k.label() == cap && *w == P3Want::Default)
         })
     };
     for cap in caps.iter().filter(|c| {
-        let f: Vec<&str> = c.split('\t').collect();
-        named(f[1], f[2]) && at_default(f[1], f[2])
+        let fields: Vec<&str> = c.split('\t').collect();
+        named(fields[1], fields[2]) && at_default(fields[1], fields[2])
     }) {
         let key: String = cap.rsplitn(2, '\t').last().unwrap_or("").to_string();
         let want = include_str!("golden/promql_compiler/p3b_answers.tsv")
@@ -5487,26 +5742,28 @@ fn p3_line<'a>(lines: &'a [P3Line], id: &str, cap: &str, org: &str) -> &'a P3Out
         .out
 }
 
-/// The status of `id` at `cap` in `org` under the sample cap `b`.
-fn p3_budget<'a>(lines: &'a [P3Line], id: &str, cap: &str, org: &str, b: u64) -> &'a str {
+/// The status of `id` at `cap` in `org` under the sample cap `budget`.
+fn p3_budget<'a>(lines: &'a [P3Line], id: &str, cap: &str, org: &str, budget: u64) -> &'a str {
     &lines
         .iter()
-        .find(|l| l.id == id && l.cap == cap && l.org == org && l.budget == Some(b))
-        .unwrap_or_else(|| panic!("no record {id} {cap} '{org}' max_samples {b}"))
+        .find(|l| l.id == id && l.cap == cap && l.org == org && l.budget == Some(budget))
+        .unwrap_or_else(|| panic!("no record {id} {cap} '{org}' max_samples {budget}"))
         .out
         .status
 }
 
 /// Whether an explained run declined a node for its text's length.
-fn p3_too_large(o: &P3Out) -> bool {
-    o.explained
+fn p3_too_large(outcome: &P3Out) -> bool {
+    outcome
+        .explained
         .iter()
         .any(|(_, sql, _)| sql == "declined: StatementTooLarge")
 }
 
 /// The pushed statements and notes of an explained run.
-fn p3_pushed(o: &P3Out) -> Vec<(&str, &str)> {
-    o.explained
+fn p3_pushed(outcome: &P3Out) -> Vec<(&str, &str)> {
+    outcome
+        .explained
         .iter()
         .filter(|(n, sql, _)| n == "pushed_aggregate" && !sql.starts_with("declined"))
         .map(|(_, sql, note)| (sql.as_str(), note.as_str()))
@@ -5562,15 +5819,15 @@ async fn t_p3b_1_a_listed_node_over_the_cap_is_pushed_with_tables() {
         if p3_left_out(id) {
             continue;
         }
-        for (t, org) in CC_TENANTS.iter().enumerate() {
-            let o = p3_line(lines, id, "len", org);
-            let pushed = p3_pushed(o);
+        for (tenant_index, org) in CC_TENANTS.iter().enumerate() {
+            let outcome = p3_line(lines, id, "len", org);
+            let pushed = p3_pushed(outcome);
             let note = format!(
                 "P3b: the series lists are sent beside the statement as external tables: {}",
-                rows[t]
+                rows[tenant_index]
             );
-            if o.stages.contains("declined") || pushed.len() != 1 {
-                failures.push(format!("{id} '{org}': stages {}", o.stages));
+            if outcome.stages.contains("declined") || pushed.len() != 1 {
+                failures.push(format!("{id} '{org}': stages {}", outcome.stages));
             } else if !pushed[0].0.contains(holds) || pushed[0].1 != note {
                 failures.push(format!("{id} '{org}': note {:?}", pushed[0].1));
             }
@@ -5578,14 +5835,23 @@ async fn t_p3b_1_a_listed_node_over_the_cap_is_pushed_with_tables() {
     }
     // Explain-only, 12j at `len`.
     for org in CC_TENANTS.iter().filter(|_| !p3_left_out("12j")) {
-        let o = p3_line(lines, "12j", "len", org);
-        let (u, sent) = o.explain_only.as_ref().expect("12j's explain-only run");
-        let nodes = u.iter().filter(|e| e.starts_with("node ")).count();
-        let selectors = u.iter().filter(|e| e.starts_with("selector ")).count();
+        let outcome = p3_line(lines, "12j", "len", org);
+        let (undetermined, sent) = outcome
+            .explain_only
+            .as_ref()
+            .expect("12j's explain-only run");
+        let nodes = undetermined
+            .iter()
+            .filter(|e| e.starts_with("node "))
+            .count();
+        let selectors = undetermined
+            .iter()
+            .filter(|e| e.starts_with("selector "))
+            .count();
         let tabled = sent.iter().filter(|s| s.contains("FROM ids_lhs")).count();
         if nodes != 1 || selectors != 0 || tabled != 1 {
             failures.push(format!(
-                "12j '{org}' explain-only: undetermined {u:?}, {tabled} table statements"
+                "12j '{org}' explain-only: undetermined {undetermined:?}, {tabled} table statements"
             ));
         }
     }
@@ -5637,9 +5903,9 @@ async fn t_p3b_2_every_other_node_keeps_its_decline() {
             continue;
         }
         for org in CC_TENANTS {
-            let o = p3_line(lines, id, cap, org);
-            if !p3_too_large(o) || o.sent.iter().any(|s| s.starts_with('T')) {
-                failures.push(format!("{id} {cap} '{org}': {}", o.stages));
+            let outcome = p3_line(lines, id, cap, org);
+            if !p3_too_large(outcome) || outcome.sent.iter().any(|s| s.starts_with('T')) {
+                failures.push(format!("{id} {cap} '{org}': {}", outcome.stages));
             }
         }
     }
@@ -5727,12 +5993,15 @@ async fn t_p3b_12_each_side_kind_is_its_in_cap_push() {
     p3_check(&sel, "T-P3b-12");
     let mut failures = Vec::new();
     for org in CC_TENANTS {
-        let o = p3_line(lines, "EE", "fixed", org);
+        let outcome = p3_line(lines, "EE", "fixed", org);
         let stages = "pushed_aggregate[declined: NoSeriesListed],rollup_piece,rollup_piece";
-        if (o.charge, o.statements) != (0, 2) || !o.stages.contains(stages) || o.series != 0 {
+        if (outcome.charge, outcome.statements) != (0, 2)
+            || !outcome.stages.contains(stages)
+            || outcome.series != 0
+        {
             failures.push(format!(
                 "EE '{org}': {}/{} {}",
-                o.charge, o.statements, o.stages
+                outcome.charge, outcome.statements, outcome.stages
             ));
         }
     }
@@ -5761,11 +6030,11 @@ async fn t_p3b_13_a_table_push_is_cut_at_the_built_point() {
             continue;
         }
         for org in CC_TENANTS {
-            let o = p3_line(lines, id, "len", org);
+            let outcome = p3_line(lines, id, "len", org);
             assert!(
-                o.sent.iter().any(|s| s.starts_with('T')),
+                outcome.sent.iter().any(|s| s.starts_with('T')),
                 "T-P3b-13: {id} '{org}' sent no table statement: {:?}",
-                o.sent
+                outcome.sent
             );
         }
     }
@@ -5781,15 +6050,15 @@ async fn t_p3b_14_a_fallback_in_a_later_form_keeps_the_decline() {
     let (lines, _) = p3_subject().await;
     p3_check(&[("HFd", &["histdrop"])], "T-P3b-14");
     for org in CC_TENANTS {
-        let o = p3_line(lines, "HFd", "histdrop", org);
+        let outcome = p3_line(lines, "HFd", "histdrop", org);
         assert!(
-            p3_too_large(o) && !o.sent.iter().any(|s| s.starts_with('T')),
+            p3_too_large(outcome) && !outcome.sent.iter().any(|s| s.starts_with('T')),
             "T-P3b-14 '{org}': {} {:?}",
-            o.stages,
-            o.sent
+            outcome.stages,
+            outcome.sent
         );
         // Both fallbacks keep their lists: no routed read by a lookup.
-        let lookups = o
+        let lookups = outcome
             .explained
             .iter()
             .filter(|(n, sql, _)| n == "rollup_piece" && sql.contains("GLOBAL IN ("))
@@ -5810,17 +6079,20 @@ async fn t_p3b_15_the_match_error_follows_the_in_cap_node() {
     p3_check(&[("12e", &["len"])], "T-P3b-15");
     let mut failures = Vec::new();
     for (org, band) in [("", [359u64, 360, 391, 392]), ("t2", [419, 420, 451, 452])] {
-        let o = p3_line(lines, "12e", "len", org);
-        if o.statements != 3 || !o.status.starts_with("err ") {
-            failures.push(format!("12e '{org}': {} {}", o.status, o.statements));
+        let outcome = p3_line(lines, "12e", "len", org);
+        if outcome.statements != 3 || !outcome.status.starts_with("err ") {
+            failures.push(format!(
+                "12e '{org}': {} {}",
+                outcome.status, outcome.statements
+            ));
         }
-        for b in &band[..3] {
-            let s = p3_budget(lines, "12e", "len", org, *b);
-            if s != format!("MetricSamples {{ cap: {b} }}") {
-                failures.push(format!("12e '{org}' at {b}: {s}"));
+        for budget in &band[..3] {
+            let status = p3_budget(lines, "12e", "len", org, *budget);
+            if status != format!("MetricSamples {{ cap: {budget} }}") {
+                failures.push(format!("12e '{org}' at {budget}: {status}"));
             }
         }
-        if p3_budget(lines, "12e", "len", org, band[3]) != o.status {
+        if p3_budget(lines, "12e", "len", org, band[3]) != outcome.status {
             failures.push(format!("12e '{org}' at {}: not the match error", band[3]));
         }
     }
@@ -5840,7 +6112,7 @@ async fn t_p3b_18_a_node_beside_another_selector() {
     let golden = p3_golden();
     let mut failures = Vec::new();
     for org in CC_TENANTS {
-        let o = p3_line(lines, "Sraw", "len", org);
+        let outcome = p3_line(lines, "Sraw", "len", org);
         let base = golden
             .get(&p3_key("c2", "Sraw", "default", org, None))
             .and_then(|f| f.get(6))
@@ -5849,10 +6121,13 @@ async fn t_p3b_18_a_node_beside_another_selector() {
         let raw = |sent: &mut dyn Iterator<Item = String>| {
             sent.filter(|s| s.starts_with('R')).collect::<Vec<_>>()
         };
-        let got_raw = raw(&mut o.sent.iter().cloned());
+        let got_raw = raw(&mut outcome.sent.iter().cloned());
         let base_raw = raw(&mut base.split(',').map(str::to_string));
-        if got_raw != base_raw || got_raw.len() != 1 || !o.sent.iter().any(|s| s.starts_with('T')) {
-            failures.push(format!("Sraw '{org}': {:?}, base {base}", o.sent));
+        if got_raw != base_raw
+            || got_raw.len() != 1
+            || !outcome.sent.iter().any(|s| s.starts_with('T'))
+        {
+            failures.push(format!("Sraw '{org}': {:?}, base {base}", outcome.sent));
         }
     }
     assert!(failures.is_empty(), "T-P3b-18:\n{}", failures.join("\n"));
@@ -5872,7 +6147,7 @@ async fn t_p3b_19_each_node_takes_its_own_route() {
     let golden = p3_golden();
     let mut failures = Vec::new();
     for (org, charge) in [("", 9_092u64), ("t2", 9_107)] {
-        let o = p3_line(lines, "Sib", "under", org);
+        let outcome = p3_line(lines, "Sib", "under", org);
         let base = golden
             .get(&p3_key("c2", "Sib", "under", org, None))
             .cloned()
@@ -5881,17 +6156,21 @@ async fn t_p3b_19_each_node_takes_its_own_route() {
             .get(6)
             .map(|s| s.split(',').collect())
             .unwrap_or_default();
-        let pushed = p3_pushed(o);
-        let declines = o
+        let pushed = p3_pushed(outcome);
+        let declines = outcome
             .stages
             .matches("pushed_aggregate[declined: StatementTooLarge]")
             .count();
-        let pieces = o.stages.matches("rollup_piece").count();
+        let pieces = outcome.stages.matches("rollup_piece").count();
         let tabled = pushed.len() == 1 && pushed[0].1.starts_with("P3b: the series lists");
-        let others: Vec<&String> = o.sent.iter().filter(|s| !s.starts_with('T')).collect();
+        let others: Vec<&String> = outcome
+            .sent
+            .iter()
+            .filter(|s| !s.starts_with('T'))
+            .collect();
         let kept = others.iter().all(|s| base_sent.contains(&s.as_str()));
-        if (o.status.as_str(), o.charge, o.statements) != ("ok", charge, 3)
-            || base.get(4).map(String::as_str) != Some(o.digest.as_str())
+        if (outcome.status.as_str(), outcome.charge, outcome.statements) != ("ok", charge, 3)
+            || base.get(4).map(String::as_str) != Some(outcome.digest.as_str())
             || declines != 1
             || pieces != 1
             || !tabled
@@ -5900,7 +6179,12 @@ async fn t_p3b_19_each_node_takes_its_own_route() {
         {
             failures.push(format!(
                 "Sib '{org}': {} {}/{} {} stages {} sent {:?}, base {base:?}",
-                o.status, o.charge, o.statements, o.digest, o.stages, o.sent
+                outcome.status,
+                outcome.charge,
+                outcome.statements,
+                outcome.digest,
+                outcome.stages,
+                outcome.sent
             ));
         }
         let (below, at) = (
@@ -5945,29 +6229,31 @@ async fn t_p4e_8_the_default_engine_pushes() {
             .expect("connect"),
     )
     .await;
-    let f = cc_database(&pulsus_testkit::test_db("pulsus_read_it_p4e"), end).await;
-    let rows = cc_land(&f).await;
-    cc_check_rows(&f, rows).await;
-    cc_levels(&f).await;
-    let slot = cc_slot(&f).await;
-    let cache = cc_cache(&f, 16 * 24 * HOUR).await;
+    let fixture = cc_database(&pulsus_testkit::test_db("pulsus_read_it_p4e"), end).await;
+    let rows = cc_land(&fixture).await;
+    cc_check_rows(&fixture, rows).await;
+    cc_levels(&fixture).await;
+    let slot = cc_slot(&fixture).await;
+    let cache = cc_cache(&fixture, 16 * 24 * HOUR).await;
     let expr = parse(r#"sum(rate(m_total{job="x"}[5m]))"#).expect("parses");
-    let p = cc_range(end, HOUR, MIN);
+    let params = cc_range(end, HOUR, MIN);
     let mut failures = Vec::new();
     for org in CC_TENANTS {
-        let t = cc_tenant(org);
+        let tenant = cc_tenant(org);
         for (cap, answers) in [(None, true), (Some(61u64), false), (Some(62), true)] {
-            let mut cfg = engine_config(&f.db);
+            let mut cfg = engine_config(&fixture.db);
             if let Some(c) = cap {
                 cfg.max_samples = c;
             }
-            let e = MetricsEngine::new(
-                ChClient::new(shard1_config(&f.db)).await.expect("connect"),
+            let engine = MetricsEngine::new(
+                ChClient::new(shard1_config(&fixture.db))
+                    .await
+                    .expect("connect"),
                 Arc::clone(&cache),
                 cfg,
             )
             .with_rollup_levels(Arc::clone(&slot));
-            let got = e.query_explained(&t, &expr, &p).await;
+            let got = engine.query_explained(&tenant, &expr, &params).await;
             match (&got, answers) {
                 (Ok((_, _, explain)), true) => {
                     let pushed = explain
@@ -5988,19 +6274,21 @@ async fn t_p4e_8_the_default_engine_pushes() {
             }
         }
         let (_, _, facts) = MetricsEngine::new(
-            ChClient::new(shard1_config(&f.db)).await.expect("connect"),
+            ChClient::new(shard1_config(&fixture.db))
+                .await
+                .expect("connect"),
             Arc::clone(&cache),
-            engine_config(&f.db),
+            engine_config(&fixture.db),
         )
         .with_rollup_levels(Arc::clone(&slot))
-        .query_with_facts(&t, &expr, &p)
+        .query_with_facts(&tenant, &expr, &params)
         .await
         .expect("the default answers");
         if facts.charged_samples != 62 {
             failures.push(format!("'{org}': charge {}", facts.charged_samples));
         }
     }
-    drop_database(&f.bootstrap, &f.db).await;
+    drop_database(&fixture.bootstrap, &fixture.db).await;
     assert!(failures.is_empty(), "T-P4e-8:\n{}", failures.join("\n"));
 }
 
@@ -6028,55 +6316,55 @@ async fn t8_c_case_11_at_a_fixed_cap() {
             .expect("connect"),
     )
     .await;
-    let f = cc_database(&pulsus_testkit::test_db("pulsus_read_it_t8c"), end).await;
-    let rows = cc_land(&f).await;
-    cc_check_rows(&f, rows).await;
-    cc_levels(&f).await;
-    let slot = cc_slot(&f).await;
-    let cache = cc_cache(&f, 16 * 24 * HOUR).await;
+    let fixture = cc_database(&pulsus_testkit::test_db("pulsus_read_it_t8c"), end).await;
+    let rows = cc_land(&fixture).await;
+    cc_check_rows(&fixture, rows).await;
+    cc_levels(&fixture).await;
+    let slot = cc_slot(&fixture).await;
+    let cache = cc_cache(&fixture, 16 * 24 * HOUR).await;
     let expr =
         parse(r#"sum(rate(m_total{job="x"}[5m]) / rate(n_total{job="x"}[5m]))"#).expect("parses");
-    let p = cc_range(end, 2 * HOUR, MIN);
+    let params = cc_range(end, 2 * HOUR, MIN);
     let engine = |cap: Option<u64>, budget: Option<u64>| {
-        let (cache, slot, db) = (Arc::clone(&cache), Arc::clone(&slot), f.db.clone());
+        let (cache, slot, db) = (Arc::clone(&cache), Arc::clone(&slot), fixture.db.clone());
         async move {
             let mut cfg = engine_config(&db);
             if let Some(b) = budget {
                 cfg.max_samples = b;
             }
-            let e = MetricsEngine::new(
+            let reader = MetricsEngine::new(
                 ChClient::new(shard1_config(&db)).await.expect("connect"),
                 cache,
                 cfg,
             )
             .with_rollup_levels(slot);
             match cap {
-                Some(c) => e.with_statement_cap(c),
-                None => e,
+                Some(c) => reader.with_statement_cap(c),
+                None => reader,
             }
         }
     };
     let mut failures = Vec::new();
     for (org, charge, sent, answered) in T8C_WANT {
-        let t = cc_tenant(org);
+        let tenant = cc_tenant(org);
         let (base, _, base_facts) = engine(None, None)
             .await
-            .query_with_facts(&t, &expr, &p)
+            .query_with_facts(&tenant, &expr, &params)
             .await
             .expect("the default cap answers");
-        let want = cc_series(&base, &p);
+        let want = cc_series(&base, &params);
         if base_facts.charged_samples != 122 {
             failures.push(format!(
                 "'{org}' default cap: charge {}",
                 base_facts.charged_samples
             ));
         }
-        let (r, _, facts) = engine(Some(T8C_CAP), None)
+        let (result, _, facts) = engine(Some(T8C_CAP), None)
             .await
-            .query_with_facts(&t, &expr, &p)
+            .query_with_facts(&tenant, &expr, &params)
             .await
             .expect("the cap answers");
-        if cc_series(&r, &p) != want {
+        if cc_series(&result, &params) != want {
             failures.push(format!(
                 "'{org}' cap: the answer differs from the default cap's"
             ));
@@ -6089,7 +6377,7 @@ async fn t8_c_case_11_at_a_fixed_cap() {
         }
         let (_, _, explain) = engine(Some(T8C_CAP), None)
             .await
-            .query_explained(&t, &expr, &p)
+            .query_explained(&tenant, &expr, &params)
             .await
             .expect("the cap answers");
         let pushed = explain
@@ -6101,10 +6389,10 @@ async fn t8_c_case_11_at_a_fixed_cap() {
         }
         let budget = engine(Some(T8C_CAP), Some(T8C_BUDGET))
             .await
-            .query_with_facts(&t, &expr, &p)
+            .query_with_facts(&tenant, &expr, &params)
             .await;
         match (&budget, answered) {
-            (Ok((r, _, _)), true) if cc_series(r, &p) == want => {}
+            (Ok((r, _, _)), true) if cc_series(r, &params) == want => {}
             (Err(e), false) if format!("{e:?}").contains("MetricSamples { cap: 122 }") => {}
             _ => failures.push(format!(
                 "'{org}' cap, max_samples {T8C_BUDGET}: {:?}, want answered {answered}",
@@ -6112,7 +6400,7 @@ async fn t8_c_case_11_at_a_fixed_cap() {
             )),
         }
     }
-    drop_database(&f.bootstrap, &f.db).await;
+    drop_database(&fixture.bootstrap, &fixture.db).await;
     assert!(failures.is_empty(), "T8-C:\n{}", failures.join("\n"));
 }
 
@@ -6150,7 +6438,7 @@ enum P4Cache {
 
 struct P4Case {
     id: &'static str,
-    q: &'static str,
+    query: &'static str,
     db: P4Db,
     cache: P4Cache,
     instant: bool,
@@ -6185,17 +6473,17 @@ const P4_RANGE_MIN: i64 = 345;
 fn p4_cases() -> Vec<P4Case> {
     use P4Cache::{Over, Warm};
     use P4Db::{Lag, Wide};
-    let c = |id, q, db, cache, instant, budgets| P4Case {
+    let new_case = |id, query, db, cache, instant, budgets| P4Case {
         id,
-        q,
+        query,
         db,
         cache,
         instant,
         budgets,
     };
     vec![
-        c("jw", P4_JW, Wide, Warm, false, &[348, 347]),
-        c(
+        new_case("jw", P4_JW, Wide, Warm, false, &[348, 347]),
+        new_case(
             "jwb",
             "sum by (k1) (rate(w904_total[5m]) / rate(w904_total[5m]))",
             Wide,
@@ -6203,7 +6491,7 @@ fn p4_cases() -> Vec<P4Case> {
             false,
             &[],
         ),
-        c(
+        new_case(
             "jwm",
             "sum(rate(w904_total[5m]) / on(instance) rate(w904_total[5m]))",
             Wide,
@@ -6211,7 +6499,7 @@ fn p4_cases() -> Vec<P4Case> {
             false,
             &[],
         ),
-        c(
+        new_case(
             "jwgt",
             "sum(rate(w904_total[5m]) > rate(w904_total[5m]))",
             Wide,
@@ -6219,8 +6507,8 @@ fn p4_cases() -> Vec<P4Case> {
             false,
             &[],
         ),
-        c("jwor", P4_JWOR, Wide, Warm, false, &[]),
-        c(
+        new_case("jwor", P4_JWOR, Wide, Warm, false, &[]),
+        new_case(
             "jwh",
             "sum(rate(w904_total[5m]) / rate(h[5m]))",
             Wide,
@@ -6228,7 +6516,7 @@ fn p4_cases() -> Vec<P4Case> {
             false,
             &[],
         ),
-        c(
+        new_case(
             "jwhs",
             "sum(rate(w904_total[5m]) / rate(w904_total[5m])) + count(last_over_time(h[5m]))",
             Wide,
@@ -6236,7 +6524,7 @@ fn p4_cases() -> Vec<P4Case> {
             false,
             &[],
         ),
-        c(
+        new_case(
             "jwmix",
             "sum(rate(w904_total[5m]) / irate(w904_total[5m]))",
             Wide,
@@ -6244,10 +6532,10 @@ fn p4_cases() -> Vec<P4Case> {
             false,
             &[],
         ),
-        c("jll", P4_JLL, Wide, Warm, false, &[348, 347]),
-        c("jlk", P4_JLL, Wide, Over(10), false, &[]),
-        c("jkk", P4_JLL, Wide, Over(1), false, &[]),
-        c(
+        new_case("jll", P4_JLL, Wide, Warm, false, &[348, 347]),
+        new_case("jlk", P4_JLL, Wide, Over(10), false, &[]),
+        new_case("jkk", P4_JLL, Wide, Over(1), false, &[]),
+        new_case(
             "jlr",
             "sum(rate(w904_total[3h]) / irate(w904_total[5m]))",
             Wide,
@@ -6255,9 +6543,9 @@ fn p4_cases() -> Vec<P4Case> {
             false,
             &[],
         ),
-        c("jw", P4_JW, Lag, Warm, false, &[300, 299]),
-        c("jwor", P4_JWOR, Lag, Warm, false, &[300, 299]),
-        c("ilk", P4_JLL, Lag, Over(4), true, &[]),
+        new_case("jw", P4_JW, Lag, Warm, false, &[300, 299]),
+        new_case("jwor", P4_JWOR, Lag, Warm, false, &[300, 299]),
+        new_case("ilk", P4_JLL, Lag, Over(4), true, &[]),
     ]
 }
 
@@ -6275,45 +6563,48 @@ struct P4Dbs {
 /// One database, `db`: C2's data and the wide fixture, its sample rows
 /// checked.
 async fn p4_land(db: &str, end: i64) -> Fixture {
-    let f = cc_database(db, end).await;
-    let c2 = cc_land(&f).await;
-    let wide = cc_land_wide(&f).await;
-    cc_check_rows(&f, [c2[0] + wide[0], c2[1] + wide[1]]).await;
+    let fixture = cc_database(db, end).await;
+    let c2 = cc_land(&fixture).await;
+    let wide = cc_land_wide(&fixture).await;
+    cc_check_rows(&fixture, [c2[0] + wide[0], c2[1] + wide[1]]).await;
     // The raw samples merged into one part a partition, so a raw read's
     // `read_rows` is the same whenever the fixture is built (T-P4c-9).
-    for node in [&f.shard1, &f.shard2] {
+    for node in [&fixture.shard1, &fixture.shard2] {
         exec(
             node,
-            &format!("OPTIMIZE TABLE {}.metric_samples FINAL", f.db),
+            &format!("OPTIMIZE TABLE {}.metric_samples FINAL", fixture.db),
         )
         .await;
     }
     exec(
-        &f.shard1b,
-        &format!("SYSTEM SYNC REPLICA {}.metric_samples", f.db),
+        &fixture.shard1b,
+        &format!("SYSTEM SYNC REPLICA {}.metric_samples", fixture.db),
     )
     .await;
-    f
+    fixture
 }
 
-/// The 60 s and 720 s levels of `f` merged into one part a partition on
+/// The 60 s and 720 s levels of `fixture` merged into one part a partition on
 /// both shards, and shard 1's second replica caught up. A level is built an
 /// hour a statement and merged in the background, and the part layout moves
 /// a read's rows: with the anchor across midnight, merging the levels moved
 /// jwmix's `t2` read from 3,485,217 to 3,469,859 rows. Merged here, so
 /// T-P4c-9's rows do not depend on how far the background merges got.
-async fn p4_merge_levels(f: &Fixture) {
-    for r in [60, 720] {
-        for node in [&f.shard1, &f.shard2] {
+async fn p4_merge_levels(fixture: &Fixture) {
+    for level in [60, 720] {
+        for node in [&fixture.shard1, &fixture.shard2] {
             exec(
                 node,
-                &format!("OPTIMIZE TABLE {}.metric_samples_{r}s FINAL", f.db),
+                &format!(
+                    "OPTIMIZE TABLE {}.metric_samples_{level}s FINAL",
+                    fixture.db
+                ),
             )
             .await;
         }
         exec(
-            &f.shard1b,
-            &format!("SYSTEM SYNC REPLICA {}.metric_samples_{r}s", f.db),
+            &fixture.shard1b,
+            &format!("SYSTEM SYNC REPLICA {}.metric_samples_{level}s", fixture.db),
         )
         .await;
     }
@@ -6371,7 +6662,7 @@ async fn p4_databases() -> P4Dbs {
 }
 
 /// The request's `read_rows` and `read_bytes`, summed over its statements.
-async fn p4_reads(f: &Fixture, comment: &str) -> (u64, u64) {
+async fn p4_reads(fixture: &Fixture, comment: &str) -> (u64, u64) {
     #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize)]
     struct Reads {
         rows: u64,
@@ -6382,13 +6673,13 @@ async fn p4_reads(f: &Fixture, comment: &str) -> (u64, u64) {
          FROM system.query_log \
          WHERE type = 'QueryFinish' AND is_initial_query AND log_comment = '{comment}'"
     );
-    let mut stream = f
+    let mut stream = fixture
         .shard1
         .query_stream::<Reads>(&sql, &QuerySettings::new())
         .await
         .expect("query_log");
-    let r = stream.next().await.expect("one row").expect("decode");
-    (r.rows, r.bytes)
+    let row = stream.next().await.expect("one row").expect("decode");
+    (row.rows, row.bytes)
 }
 
 /// One run of `case` in `org` under the sample cap `budget` when given;
@@ -6403,7 +6694,7 @@ async fn p4_run(
 ) -> P4Out {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let lag = case.db == P4Db::Lag;
-    let f = if lag { &dbs.lag } else { &dbs.wide };
+    let fixture = if lag { &dbs.lag } else { &dbs.wide };
     let slot = &slots[lag as usize];
     let cache = &caches[&(
         lag,
@@ -6414,19 +6705,19 @@ async fn p4_run(
     )];
     let comment = format!(
         "{}_p4c_{}_{}_{}",
-        f.db,
+        fixture.db,
         case.id,
         std::process::id(),
         SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
     );
-    let mut cfg = engine_config(&f.db);
+    let mut cfg = engine_config(&fixture.db);
     if let Some(c) = budget {
         cfg.max_samples = c;
     }
     let engine = |comment: String| {
         let cache = Arc::clone(cache);
         let slot = Arc::clone(slot);
-        let db = f.db.clone();
+        let db = fixture.db.clone();
         let cfg = cfg.clone();
         async move {
             MetricsEngine::new(
@@ -6438,26 +6729,26 @@ async fn p4_run(
             .with_query_log_comment(&comment)
         }
     };
-    let expr = parse(case.q).expect("parses");
-    let t = cc_tenant(org);
-    let p = if case.instant {
+    let expr = parse(case.query).expect("parses");
+    let tenant = cc_tenant(org);
+    let params = if case.instant {
         cc_instant(dbs.end)
     } else {
         cc_range(dbs.end, P4_RANGE_MIN * MIN, MIN)
     };
     let answered = engine(comment.clone())
         .await
-        .query_with_facts(&t, &expr, &p)
+        .query_with_facts(&tenant, &expr, &params)
         .await;
     let mut out = P4Out::default();
     match &answered {
-        Ok((r, ann, facts)) => {
+        Ok((result, ann, facts)) => {
             use sha2::Digest;
-            let (variant, series) = cc_series(r, &p);
+            let (variant, series) = cc_series(result, &params);
             let text = format!(
                 "{variant}\n{}\n{:?}",
                 series.join("\n"),
-                ann.as_strings(case.q, 10, 10)
+                ann.as_strings(case.query, 10, 10)
             );
             let hex: String = sha2::Sha256::digest(text.as_bytes())
                 .iter()
@@ -6468,54 +6759,59 @@ async fn p4_run(
             out.series = series.len();
             out.digest = hex[..16].to_string();
         }
-        Err(e) => {
-            let e = format!("{e:?}");
-            out.status = match e.find("MetricSamples") {
-                Some(i) => e[i..].split(')').next().unwrap_or("").to_string(),
-                None => format!("err {e}"),
+        Err(error) => {
+            let error = format!("{error:?}");
+            out.status = match error.find("MetricSamples") {
+                Some(i) => error[i..].split(')').next().unwrap_or("").to_string(),
+                None => format!("err {error}"),
             };
             out.digest = "-".to_string();
         }
     }
-    let sent = cc_sent(f, &comment).await;
+    let sent = cc_sent(fixture, &comment).await;
     out.statements = sent.len();
     out.settings = sent.iter().map(|(_, s)| s.clone()).collect();
     out.lag = out
         .settings
         .iter()
-        .map(|s| {
-            s.split(',')
+        .map(|statement| {
+            statement
+                .split(',')
                 .find_map(|kv| kv.strip_prefix("max_replica_delay_for_distributed_queries="))
                 .unwrap_or("-")
                 .to_string()
         })
         .collect();
     out.lag.sort();
-    (out.rows, out.bytes) = p4_reads(f, &comment).await;
+    (out.rows, out.bytes) = p4_reads(fixture, &comment).await;
     if budget.is_none() {
-        let (_, _, e) = engine(format!("{comment}_e"))
+        let (_, _, explain) = engine(format!("{comment}_e"))
             .await
-            .query_explained(&t, &expr, &p)
+            .query_explained(&tenant, &expr, &params)
             .await
             .expect("the explained run answers");
-        out.stages = e
+        out.stages = explain
             .stages
             .iter()
-            .map(|s| {
-                if s.name == "pushed_aggregate" && s.sql.starts_with("declined: ") {
-                    format!("pushed_aggregate[{}]", s.sql)
+            .map(|statement| {
+                if statement.name == "pushed_aggregate" && statement.sql.starts_with("declined: ") {
+                    format!("pushed_aggregate[{}]", statement.sql)
                 } else {
-                    s.name.to_string()
+                    statement.name.to_string()
                 }
             })
             .collect::<Vec<_>>()
             .join(",");
-        out.resolution = e
+        out.resolution = explain
             .stages
             .iter()
             .filter(|s| s.name == "series_resolution")
-            .map(|s| {
-                let text = format!("{} {}", s.sql, s.note.clone().unwrap_or_default());
+            .map(|statement| {
+                let text = format!(
+                    "{} {}",
+                    statement.sql,
+                    statement.note.clone().unwrap_or_default()
+                );
                 match text.find("label cache: ") {
                     Some(i) => format!("cache {}", text[i + 13..].split(' ').next().unwrap_or("")),
                     None if text.contains("SELECT")
@@ -6536,24 +6832,24 @@ fn p4_key(db: P4Db, id: &str, org: &str, budget: Option<u64>) -> String {
         P4Db::Wide => "wide",
         P4Db::Lag => "lag",
     };
-    let b = budget.map_or("-".to_string(), |b| format!("max_samples {b}"));
-    format!("{which}\t{id}\t'{org}'\t{b}")
+    let budget_text = budget.map_or("-".to_string(), |b| format!("max_samples {b}"));
+    format!("{which}\t{id}\t'{org}'\t{budget_text}")
 }
 
 /// One record line: the key, then the run's fields.
-fn p4_line(key: &str, o: &P4Out) -> String {
+fn p4_line(key: &str, outcome: &P4Out) -> String {
     format!(
         "{key}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-        o.status,
-        o.charge,
-        o.statements,
-        o.series,
-        o.digest,
-        o.stages,
-        o.lag.join(","),
-        o.resolution.join(","),
-        o.rows,
-        o.bytes
+        outcome.status,
+        outcome.charge,
+        outcome.statements,
+        outcome.series,
+        outcome.digest,
+        outcome.stages,
+        outcome.lag.join(","),
+        outcome.resolution.join(","),
+        outcome.rows,
+        outcome.bytes
     )
 }
 
@@ -6564,26 +6860,26 @@ async fn p4_record() -> std::collections::BTreeMap<String, P4Out> {
     let mut caches = std::collections::HashMap::new();
     for case in p4_cases() {
         let lag = case.db == P4Db::Lag;
-        let f = if lag { &dbs.lag } else { &dbs.wide };
+        let fixture = if lag { &dbs.lag } else { &dbs.wide };
         let key = match case.cache {
             P4Cache::Warm => (lag, None),
             P4Cache::Over(h) => (lag, Some(h)),
         };
         if let std::collections::hash_map::Entry::Vacant(slot) = caches.entry(key) {
             slot.insert(match key.1 {
-                None => cc_cache(f, 16 * 24 * HOUR).await,
-                Some(h) => cc_cache_at(f, h * HOUR, dbs.end + MIN).await,
+                None => cc_cache(fixture, 16 * 24 * HOUR).await,
+                Some(h) => cc_cache_at(fixture, h * HOUR, dbs.end + MIN).await,
             });
         }
     }
     let mut out = std::collections::BTreeMap::new();
     for case in p4_cases() {
         for org in CC_TENANTS {
-            let o = p4_run(&dbs, &caches, &slots, &case, org, None).await;
-            out.insert(p4_key(case.db, case.id, org, None), o);
-            for b in case.budgets {
-                let o = p4_run(&dbs, &caches, &slots, &case, org, Some(*b)).await;
-                out.insert(p4_key(case.db, case.id, org, Some(*b)), o);
+            let outcome = p4_run(&dbs, &caches, &slots, &case, org, None).await;
+            out.insert(p4_key(case.db, case.id, org, None), outcome);
+            for budget in case.budgets {
+                let outcome = p4_run(&dbs, &caches, &slots, &case, org, Some(*budget)).await;
+                out.insert(p4_key(case.db, case.id, org, Some(*budget)), outcome);
             }
         }
     }
@@ -6605,11 +6901,11 @@ fn p4_golden() -> std::collections::BTreeMap<String, Vec<String>> {
     include_str!("golden/promql_compiler/p4c_answers.tsv")
         .lines()
         .filter(|l| !l.is_empty())
-        .map(|l| {
-            let f: Vec<&str> = l.split('\t').collect();
+        .map(|line| {
+            let fields: Vec<&str> = line.split('\t').collect();
             (
-                f[..4].join("\t"),
-                f[4..].iter().map(|s| s.to_string()).collect(),
+                fields[..4].join("\t"),
+                fields[4..].iter().map(|s| s.to_string()).collect(),
             )
         })
         .collect()
@@ -6630,20 +6926,20 @@ const P4_FIELDS: [&str; 10] = [
 ];
 
 fn p4_main(key: &str, field: &str) -> String {
-    let g = p4_golden();
-    let line = g
+    let golden = p4_golden();
+    let line = golden
         .get(key)
         .unwrap_or_else(|| panic!("p4c_answers.tsv holds no line {key}"));
-    let i = P4_FIELDS.iter().position(|f| *f == field).expect("a field");
-    line[i].clone()
+    let field_index = P4_FIELDS.iter().position(|f| *f == field).expect("a field");
+    line[field_index].clone()
 }
 
 /// The answer, as main's committed line: status, series and digest.
-fn p4_answer_is_mains(key: &str, o: &P4Out, failures: &mut Vec<String>) {
+fn p4_answer_is_mains(key: &str, outcome: &P4Out, failures: &mut Vec<String>) {
     for (field, have) in [
-        ("status", o.status.clone()),
-        ("series", o.series.to_string()),
-        ("digest", o.digest.clone()),
+        ("status", outcome.status.clone()),
+        ("series", outcome.series.to_string()),
+        ("digest", outcome.digest.clone()),
     ] {
         let want = p4_main(key, field);
         if have != want {
@@ -6654,12 +6950,12 @@ fn p4_answer_is_mains(key: &str, o: &P4Out, failures: &mut Vec<String>) {
 
 /// The run's route as main's committed line: charge, statements, stages
 /// and lag settings.
-fn p4_route_is_mains(key: &str, o: &P4Out, failures: &mut Vec<String>) {
+fn p4_route_is_mains(key: &str, outcome: &P4Out, failures: &mut Vec<String>) {
     for (field, have) in [
-        ("charge", o.charge.to_string()),
-        ("statements", o.statements.to_string()),
-        ("stages", o.stages.clone()),
-        ("lag", o.lag.join(",")),
+        ("charge", outcome.charge.to_string()),
+        ("statements", outcome.statements.to_string()),
+        ("stages", outcome.stages.clone()),
+        ("lag", outcome.lag.join(",")),
     ] {
         let want = p4_main(key, field);
         if have != want {
@@ -6696,25 +6992,29 @@ async fn t_p4c_1_a_listed_level_join_is_pushed() {
     ] {
         for org in CC_TENANTS {
             let key = p4_key(P4Db::Wide, id, org, None);
-            let o = p4_get(rec, &key);
-            p4_answer_is_mains(&key, o, &mut failures);
-            if (o.charge, o.statements) != (charge, 1) {
+            let outcome = p4_get(rec, &key);
+            p4_answer_is_mains(&key, outcome, &mut failures);
+            if (outcome.charge, outcome.statements) != (charge, 1) {
                 failures.push(format!(
                     "{key}: charge {} in {} statements, want {charge} in 1",
-                    o.charge, o.statements
+                    outcome.charge, outcome.statements
                 ));
             }
-            let pushed = o.stages.split(',').any(|s| s == "pushed_aggregate");
-            if o.stages.contains("SplitListedMembers") || !pushed {
-                failures.push(format!("{key}: stages {}", o.stages));
+            let pushed = outcome.stages.split(',').any(|s| s == "pushed_aggregate");
+            if outcome.stages.contains("SplitListedMembers") || !pushed {
+                failures.push(format!("{key}: stages {}", outcome.stages));
             }
             for want in [
                 "max_replica_delay_for_distributed_queries=5",
                 "distributed_product_mode=local",
                 "join_algorithm=hash",
             ] {
-                if !o.settings.iter().all(|s| s.split(',').any(|kv| kv == want)) {
-                    failures.push(format!("{key}: {want} missing from {:?}", o.settings));
+                if !outcome
+                    .settings
+                    .iter()
+                    .all(|s| s.split(',').any(|kv| kv == want))
+                {
+                    failures.push(format!("{key}: {want} missing from {:?}", outcome.settings));
                 }
             }
         }
@@ -6732,8 +7032,8 @@ async fn t_p4c_2_the_refusal_moves_with_the_charge() {
     let mut failures = Vec::new();
     for id in ["jw", "jll"] {
         for org in CC_TENANTS {
-            for (b, want) in [(348, "ok"), (347, "MetricSamples { cap: 347 }")] {
-                let key = p4_key(P4Db::Wide, id, org, Some(b));
+            for (budget, want) in [(348, "ok"), (347, "MetricSamples { cap: 347 }")] {
+                let key = p4_key(P4Db::Wide, id, org, Some(budget));
                 let have = &p4_get(rec, &key).status;
                 if have != want {
                     failures.push(format!("{key}: {have}, want {want}"));
@@ -6758,8 +7058,8 @@ async fn t_p4c_7_a_pushed_join_is_cut_at_the_built_point() {
         for org in CC_TENANTS {
             let key = p4_key(P4Db::Lag, id, org, None);
             p4_answer_is_mains(&key, p4_get(rec, &key), &mut failures);
-            for (b, want) in [(300, "ok"), (299, "MetricSamples { cap: 299 }")] {
-                let key = p4_key(P4Db::Lag, id, org, Some(b));
+            for (budget, want) in [(300, "ok"), (299, "MetricSamples { cap: 299 }")] {
+                let key = p4_key(P4Db::Lag, id, org, Some(budget));
                 let have = &p4_get(rec, &key).status;
                 if have != want {
                     failures.push(format!("{key}: {have}, want {want}"));
@@ -6783,25 +7083,25 @@ async fn t_p4c_9_a_raw_side_keeps_the_count() {
     let mut failures = Vec::new();
     for org in CC_TENANTS {
         let key = p4_key(P4Db::Wide, "jwmix", org, None);
-        let o = p4_get(rec, &key);
-        p4_answer_is_mains(&key, o, &mut failures);
-        p4_route_is_mains(&key, o, &mut failures);
-        if !o
+        let outcome = p4_get(rec, &key);
+        p4_answer_is_mains(&key, outcome, &mut failures);
+        p4_route_is_mains(&key, outcome, &mut failures);
+        if !outcome
             .stages
             .contains("pushed_aggregate[declined: SplitListedMembers]")
-            || (o.charge, o.statements) != (2_840_000, 2)
+            || (outcome.charge, outcome.statements) != (2_840_000, 2)
         {
             failures.push(format!(
                 "{key}: {} in {} statements, stages {}",
-                o.charge, o.statements, o.stages
+                outcome.charge, outcome.statements, outcome.stages
             ));
         }
         let rows: u64 = p4_main(&key, "rows").parse().expect("rows");
         let bytes: u64 = p4_main(&key, "bytes").parse().expect("bytes");
-        if o.rows.abs_diff(rows) > 8_640 || o.bytes.abs_diff(bytes) > bytes / 100 {
+        if outcome.rows.abs_diff(rows) > 8_640 || outcome.bytes.abs_diff(bytes) > bytes / 100 {
             failures.push(format!(
                 "{key}: read {} rows, {} bytes; main {rows}, {bytes}",
-                o.rows, o.bytes
+                outcome.rows, outcome.bytes
             ));
         }
     }
@@ -6822,19 +7122,19 @@ async fn t_p4c_11_a_histogram_takes_todays_continuation() {
     for (id, charge, statements) in [("jwh", 1_421_422, 3), ("jwhs", 1_769, 3)] {
         for org in CC_TENANTS {
             let key = p4_key(P4Db::Wide, id, org, None);
-            let o = p4_get(rec, &key);
-            p4_answer_is_mains(&key, o, &mut failures);
-            if (o.charge, o.statements) != (charge, statements) {
+            let outcome = p4_get(rec, &key);
+            p4_answer_is_mains(&key, outcome, &mut failures);
+            if (outcome.charge, outcome.statements) != (charge, statements) {
                 failures.push(format!(
                     "{key}: {} in {} statements, want {charge} in {statements}",
-                    o.charge, o.statements
+                    outcome.charge, outcome.statements
                 ));
             }
-            let hist = o
+            let hist = outcome
                 .stages
                 .contains("pushed_aggregate[declined: HistogramSamples]");
-            if hist != (id == "jwh") || o.stages.contains("SplitListedMembers") {
-                failures.push(format!("{key}: stages {}", o.stages));
+            if hist != (id == "jwh") || outcome.stages.contains("SplitListedMembers") {
+                failures.push(format!("{key}: stages {}", outcome.stages));
             }
         }
     }
@@ -6853,22 +7153,25 @@ async fn t_p4c_12_an_instant_join_keeps_mains_answer() {
     let mut failures = Vec::new();
     for org in CC_TENANTS {
         let key = p4_key(P4Db::Lag, "ilk", org, None);
-        let o = p4_get(rec, &key);
-        let mut res = o.resolution.clone();
+        let outcome = p4_get(rec, &key);
+        let mut res = outcome.resolution.clone();
         res.sort();
         if res != ["cache 4000", "lookup"] {
-            failures.push(format!("{key}: series resolutions {:?}", o.resolution));
+            failures.push(format!(
+                "{key}: series resolutions {:?}",
+                outcome.resolution
+            ));
         }
-        p4_answer_is_mains(&key, o, &mut failures);
-        p4_route_is_mains(&key, o, &mut failures);
-        if !o
+        p4_answer_is_mains(&key, outcome, &mut failures);
+        p4_route_is_mains(&key, outcome, &mut failures);
+        if !outcome
             .stages
             .contains("pushed_aggregate[declined: SplitListedMembers]")
-            || (o.charge, o.statements) != (1_816_000, 2)
+            || (outcome.charge, outcome.statements) != (1_816_000, 2)
         {
             failures.push(format!(
                 "{key}: {} in {} statements, stages {}",
-                o.charge, o.statements, o.stages
+                outcome.charge, outcome.statements, outcome.stages
             ));
         }
     }
@@ -6889,20 +7192,20 @@ async fn t_p4c_14_each_statement_keeps_mains_lag_settings() {
     for (id, lag) in [("jll", "5"), ("jlk", "-,5"), ("jkk", "-"), ("jlr", "5,5")] {
         for org in CC_TENANTS {
             let key = p4_key(P4Db::Wide, id, org, None);
-            let o = p4_get(rec, &key);
-            p4_answer_is_mains(&key, o, &mut failures);
-            if o.lag.join(",") != lag {
-                failures.push(format!("{key}: lag settings {:?}, want {lag}", o.lag));
+            let outcome = p4_get(rec, &key);
+            p4_answer_is_mains(&key, outcome, &mut failures);
+            if outcome.lag.join(",") != lag {
+                failures.push(format!("{key}: lag settings {:?}, want {lag}", outcome.lag));
             }
             if id == "jll" {
-                if (o.charge, o.statements) != (348, 1) {
+                if (outcome.charge, outcome.statements) != (348, 1) {
                     failures.push(format!(
                         "{key}: {} in {} statements, want 348 in 1",
-                        o.charge, o.statements
+                        outcome.charge, outcome.statements
                     ));
                 }
             } else {
-                p4_route_is_mains(&key, o, &mut failures);
+                p4_route_is_mains(&key, outcome, &mut failures);
             }
         }
     }
@@ -6915,8 +7218,8 @@ async fn t_p4c_14_each_statement_keeps_mains_lag_settings() {
 #[ignore = "prints main's lines"]
 async fn regenerate_p4c_lines() {
     assert!(should_run(), "set PULSUS_TEST_CLICKHOUSE=1");
-    for (key, o) in p4_subject().await {
-        println!("P4C\t{}", p4_line(key, o));
+    for (key, outcome) in p4_subject().await {
+        println!("P4C\t{}", p4_line(key, outcome));
     }
 }
 
@@ -6957,75 +7260,80 @@ async fn cc_text_anchor() -> i64 {
 /// The UTC date `days` days after 1970-01-01, `YYYY-MM-DD`.
 fn cc_date(days: i64) -> String {
     // Howard Hinnant's civil-from-days.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
+    let shifted_days = days + 719_468;
+    let era = shifted_days.div_euclid(146_097);
+    let doe = shifted_days - era * 146_097;
     let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
+    let year = yoe + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    format!("{:04}-{:02}-{:02}", if m <= 2 { y + 1 } else { y }, m, d)
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!(
+        "{:04}-{:02}-{:02}",
+        if month <= 2 { year + 1 } else { year },
+        month,
+        day
+    )
 }
 
 /// `text` with each epoch-ms number in [A − 100 d, A + 1 d] written
 /// `{A±n}` (n its exact offset) and each quoted date `{D±k}` (k days from
 /// A's UTC date); nothing else changed.
-fn cc_text(text: &str, a: i64) -> String {
-    let day0 = a.div_euclid(DAY);
+fn cc_text(text: &str, anchor: i64) -> String {
+    let day0 = anchor.div_euclid(DAY);
     let dates: std::collections::HashMap<String, i64> = (-110..=2)
         .map(|k| (format!("'{}'", cc_date(day0 + k)), k))
         .collect();
-    let b = text.as_bytes();
+    let bytes = text.as_bytes();
     let mut out = String::new();
     let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'\''
-            && i + 12 <= b.len()
-            && let Some(k) = dates.get(&text[i..i + 12])
+    while i < bytes.len() {
+        if bytes[i] == b'\''
+            && i + 12 <= bytes.len()
+            && let Some(day_offset) = dates.get(&text[i..i + 12])
         {
-            out.push_str(&format!("'{{D{k:+}}}'"));
+            out.push_str(&format!("'{{D{day_offset:+}}}'"));
             i += 12;
             continue;
         }
-        if b[i].is_ascii_digit()
-            && !(i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
+        if bytes[i].is_ascii_digit()
+            && !(i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
         {
             let mut j = i;
-            while j < b.len() && b[j].is_ascii_digit() {
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
                 j += 1;
             }
             let digits = &text[i..j];
             match digits.parse::<i64>() {
-                Ok(v) if (a - 100 * DAY..=a + DAY).contains(&v) => {
-                    out.push_str(&format!("{{A{:+}}}", v - a));
+                Ok(v) if (anchor - 100 * DAY..=anchor + DAY).contains(&v) => {
+                    out.push_str(&format!("{{A{:+}}}", v - anchor));
                 }
                 _ => out.push_str(digits),
             }
             i = j;
             continue;
         }
-        let c = text[i..].chars().next().expect("a char");
-        out.push(c);
-        i += c.len_utf8();
+        let character = text[i..].chars().next().expect("a char");
+        out.push(character);
+        i += character.len_utf8();
     }
     out
 }
 
-/// `text`'s `{A±n}` and `{D±k}` tokens rendered from `a`.
-fn cc_render(text: &str, a: i64) -> String {
-    let day0 = a.div_euclid(DAY);
+/// `text`'s `{A±n}` and `{D±k}` tokens rendered from `anchor`.
+fn cc_render(text: &str, anchor: i64) -> String {
+    let day0 = anchor.div_euclid(DAY);
     let mut out = String::new();
     let mut rest = text;
-    while let Some(i) = rest.find('{') {
-        out.push_str(&rest[..i]);
-        let tail = &rest[i..];
+    while let Some(brace) = rest.find('{') {
+        out.push_str(&rest[..brace]);
+        let tail = &rest[brace..];
         let close = tail.find('}');
         let token = close.map(|c| &tail[1..c]);
         match token {
             Some(t) if t.starts_with('A') && t[1..].parse::<i64>().is_ok() => {
-                out.push_str(&(a + t[1..].parse::<i64>().expect("n")).to_string());
+                out.push_str(&(anchor + t[1..].parse::<i64>().expect("n")).to_string());
                 rest = &tail[close.expect("}") + 1..];
             }
             Some(t) if t.starts_with('D') && t[1..].parse::<i64>().is_ok() => {
@@ -7045,8 +7353,8 @@ fn cc_render(text: &str, a: i64) -> String {
 /// One P4a case: its id, query, grid and cache.
 struct P4aCase {
     id: &'static str,
-    q: &'static str,
-    p: MetricQueryParams,
+    query: &'static str,
+    params: MetricQueryParams,
     short: bool,
     /// The sample caps it also runs at.
     budgets: &'static [u64],
@@ -7055,67 +7363,85 @@ struct P4aCase {
 }
 
 /// plan-P4a-2 §A's cases (7br for T-P4a-13 only).
-fn p4a_cases(a: i64) -> Vec<P4aCase> {
-    let c = |id, q, p, short, budgets| P4aCase {
+fn p4a_cases(anchor: i64) -> Vec<P4aCase> {
+    let new_case = |id, query, params, short, budgets| P4aCase {
         id,
-        q,
-        p,
+        query,
+        params,
         short,
         budgets,
         max_series: None,
     };
-    let i = || cc_instant(a);
-    let r2h = || cc_range(a, 2 * HOUR, MIN);
+    let instant = || cc_instant(anchor);
+    let r2h = || cc_range(anchor, 2 * HOUR, MIN);
     let g7 = r#"max by (i) (g{job="x"})"#;
     let g7b = r#"max by (job) (g{job="x"})"#;
     let g7cb = r#"max by (i) (g{job="x"}) + on(i) m_total{job="x"}"#;
     let g6m = r#"max by (i) ({__name__=~"g|edge",job="x"})"#;
     let g6d = r#"max by (instance) ({job="x",instance=~".+"})"#;
     vec![
-        c("6", r#"count({job="x"})"#, i(), false, &[]),
-        c("7", g7, i(), false, &[3, 4, 79, 80]),
-        c("7b", g7b, i(), false, &[]),
-        c("7c", r#"count by (i) (g{job="x"})"#, i(), false, &[]),
-        c("7g", r#"group by (i) (g{job="x"})"#, i(), false, &[]),
-        c("7n", r#"min by (i) (g{job="x"})"#, i(), false, &[]),
-        c("7r", g7, r2h(), false, &[483, 484, 1_999, 2_000]),
-        c("7f", g7, cc_range(a, HOUR, 5_000), false, &[]),
-        c("6m", g6m, i(), false, &[]),
-        c("6d", g6d, i(), false, &[3, 4, 79, 80]),
-        c("6dr", g6d, r2h(), false, &[]),
-        c("7o", g7b, cc_instant(a - 2 * HOUR), true, &[0, 1, 79, 80]),
-        c("7io", g7, cc_instant(a - 2 * HOUR), true, &[3, 4, 79, 80]),
-        c("7rt", g7, cc_range(a + HOUR, 2 * HOUR, MIN), false, &[]),
-        c(
+        new_case("6", r#"count({job="x"})"#, instant(), false, &[]),
+        new_case("7", g7, instant(), false, &[3, 4, 79, 80]),
+        new_case("7b", g7b, instant(), false, &[]),
+        new_case("7c", r#"count by (i) (g{job="x"})"#, instant(), false, &[]),
+        new_case("7g", r#"group by (i) (g{job="x"})"#, instant(), false, &[]),
+        new_case("7n", r#"min by (i) (g{job="x"})"#, instant(), false, &[]),
+        new_case("7r", g7, r2h(), false, &[483, 484, 1_999, 2_000]),
+        new_case("7f", g7, cc_range(anchor, HOUR, 5_000), false, &[]),
+        new_case("6m", g6m, instant(), false, &[]),
+        new_case("6d", g6d, instant(), false, &[3, 4, 79, 80]),
+        new_case("6dr", g6d, r2h(), false, &[]),
+        new_case(
+            "7o",
+            g7b,
+            cc_instant(anchor - 2 * HOUR),
+            true,
+            &[0, 1, 79, 80],
+        ),
+        new_case(
+            "7io",
+            g7,
+            cc_instant(anchor - 2 * HOUR),
+            true,
+            &[3, 4, 79, 80],
+        ),
+        new_case(
+            "7rt",
+            g7,
+            cc_range(anchor + HOUR, 2 * HOUR, MIN),
+            false,
+            &[],
+        ),
+        new_case(
             "7cb",
             g7cb,
-            i(),
+            instant(),
             false,
             &[123, 124, 143, 144, 199, 200, 219, 220],
         ),
-        c("7cbr", g7cb, r2h(), false, &[]),
-        c(
+        new_case("7cbr", g7cb, r2h(), false, &[]),
+        new_case(
             "6mcb",
             r#"max by (i) ({__name__=~"g|edge",job="x"}) + on(i) m_total{job="x"}"#,
-            i(),
+            instant(),
             false,
             &[],
         ),
-        c(
+        new_case(
             "7nest",
             r#"count(max by (i) (g{job="x"}))"#,
-            i(),
+            instant(),
             false,
             &[],
         ),
-        c(
+        new_case(
             "7bnest",
             r#"count(max by (job) (g{job="x"}))"#,
-            i(),
+            instant(),
             false,
             &[],
         ),
-        c("7br", g7b, r2h(), false, &[]),
+        new_case("7br", g7b, r2h(), false, &[]),
     ]
 }
 
@@ -7137,12 +7463,12 @@ struct P4aOut {
     first_stage: String,
 }
 
-/// One run of `case` in `org` on `f`, under the sample cap `budget` when
+/// One run of `case` in `org` on `fixture`, under the sample cap `budget` when
 /// given; without one, also its explained run.
 #[allow(clippy::too_many_arguments)]
 async fn p4a_run(
-    f: &Fixture,
-    a: i64,
+    fixture: &Fixture,
+    anchor: i64,
     warm: &Arc<LabelCache>,
     short: &Arc<LabelCache>,
     slot: &Arc<LevelSlot>,
@@ -7153,13 +7479,13 @@ async fn p4a_run(
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let comment = format!(
         "{}_p4a_{}_{}_{}",
-        f.db,
+        fixture.db,
         case.id,
         std::process::id(),
         SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
     );
     let cache = if case.short { short } else { warm };
-    let mut cfg = engine_config(&f.db);
+    let mut cfg = engine_config(&fixture.db);
     if let Some(c) = budget {
         cfg.max_samples = c;
     }
@@ -7169,7 +7495,7 @@ async fn p4a_run(
     let engine = |comment: String| {
         let cache = Arc::clone(cache);
         let slot = Arc::clone(slot);
-        let db = f.db.clone();
+        let db = fixture.db.clone();
         let cfg = cfg.clone();
         async move {
             MetricsEngine::new(
@@ -7179,37 +7505,37 @@ async fn p4a_run(
             )
             .with_rollup_levels(slot)
             .with_query_log_comment(&comment)
-            .with_now_ms(a + MIN)
+            .with_now_ms(anchor + MIN)
         }
     };
-    let expr = parse(case.q).expect("parses");
-    let t = cc_tenant(org);
+    let expr = parse(case.query).expect("parses");
+    let tenant = cc_tenant(org);
     let mut out = P4aOut::default();
     match engine(comment.clone())
         .await
-        .query_with_facts(&t, &expr, &case.p)
+        .query_with_facts(&tenant, &expr, &case.params)
         .await
     {
-        Ok((r, ann, facts)) => {
-            let (variant, series) = cc_series(&r, &case.p);
+        Ok((result, ann, facts)) => {
+            let (variant, series) = cc_series(&result, &case.params);
             out.status = "ok".to_string();
             out.charge = facts.charged_samples;
             out.answer = format!(
                 "{variant}\n{:?}\n{}",
-                ann.as_strings(case.q, 10, 10),
+                ann.as_strings(case.query, 10, 10),
                 series.join("\n")
             );
         }
-        Err(e) => {
-            let e = format!("{e:?}");
-            out.status = match e.find("MetricSamples") {
-                Some(i) => e[i..].split(')').next().unwrap_or("").to_string(),
-                None => format!("err {e}"),
+        Err(error) => {
+            let error = format!("{error:?}");
+            out.status = match error.find("MetricSamples") {
+                Some(i) => error[i..].split(')').next().unwrap_or("").to_string(),
+                None => format!("err {error}"),
             };
         }
     }
     // Every run's statements, capped or not, with their settings.
-    out.sent = cc_sent(f, &comment)
+    out.sent = cc_sent(fixture, &comment)
         .await
         .into_iter()
         .map(|(q, s)| format!("{q}\t{s}"))
@@ -7220,28 +7546,28 @@ async fn p4a_run(
         // rather than the record stopping.
         match engine(format!("{comment}_e"))
             .await
-            .query_explained(&t, &expr, &case.p)
+            .query_explained(&tenant, &expr, &case.params)
             .await
         {
-            Ok((_, _, e)) => {
-                out.first_stage = e
+            Ok((_, _, explain)) => {
+                out.first_stage = explain
                     .stages
                     .first()
-                    .map(|s| {
+                    .map(|statement| {
                         format!(
                             "{}\t{}\t{}",
-                            s.name,
-                            s.sql,
-                            s.note.clone().unwrap_or_default()
+                            statement.name,
+                            statement.sql,
+                            statement.note.clone().unwrap_or_default()
                         )
                     })
                     .unwrap_or_default();
-                out.explain = format!("{:#?}\n{:#?}", e.stages, e.plans.first());
+                out.explain = format!("{:#?}\n{:#?}", explain.stages, explain.plans.first());
             }
             Err(e) => out.explain = format!("the explained run: {e:?}"),
         }
         // The explained run sends statements too.
-        out.explain_sent = cc_sent(f, &format!("{comment}_e"))
+        out.explain_sent = cc_sent(fixture, &format!("{comment}_e"))
             .await
             .into_iter()
             .map(|(q, s)| format!("{q}\t{s}"))
@@ -7252,37 +7578,47 @@ async fn p4a_run(
 }
 
 fn p4a_key(id: &str, org: &str, budget: Option<u64>) -> String {
-    let b = budget.map_or("-".to_string(), |b| format!("max_samples {b}"));
-    format!("case {id}\ttenant '{org}'\t{b}")
+    let budget_text = budget.map_or("-".to_string(), |b| format!("max_samples {b}"));
+    format!("case {id}\ttenant '{org}'\t{budget_text}")
 }
 
 /// Every case's runs, keyed by [`p4a_key`], and the anchor.
 async fn p4a_record() -> (i64, std::collections::BTreeMap<String, P4aOut>) {
-    let a = cc_text_anchor().await;
-    let f = cc_database(&pulsus_testkit::test_db("pulsus_read_it_p4a"), a).await;
-    let rows = cc_land(&f).await;
-    cc_check_rows(&f, rows).await;
-    cc_levels(&f).await;
-    let slot = cc_slot(&f).await;
-    let warm = cc_cache_at(&f, 16 * 24 * HOUR, a + MIN).await;
-    let short = cc_cache_at(&f, HOUR, a + MIN).await;
+    let anchor = cc_text_anchor().await;
+    let fixture = cc_database(&pulsus_testkit::test_db("pulsus_read_it_p4a"), anchor).await;
+    let rows = cc_land(&fixture).await;
+    cc_check_rows(&fixture, rows).await;
+    cc_levels(&fixture).await;
+    let slot = cc_slot(&fixture).await;
+    let warm = cc_cache_at(&fixture, 16 * 24 * HOUR, anchor + MIN).await;
+    let short = cc_cache_at(&fixture, HOUR, anchor + MIN).await;
     let mut out = std::collections::BTreeMap::new();
-    for case in p4a_cases(a) {
+    for case in p4a_cases(anchor) {
         for org in CC_TENANTS {
-            let o = p4a_run(&f, a, &warm, &short, &slot, &case, org, None).await;
-            out.insert(p4a_key(case.id, org, None), o);
-            for b in case.budgets {
-                let o = p4a_run(&f, a, &warm, &short, &slot, &case, org, Some(*b)).await;
-                out.insert(p4a_key(case.id, org, Some(*b)), o);
+            let outcome = p4a_run(&fixture, anchor, &warm, &short, &slot, &case, org, None).await;
+            out.insert(p4a_key(case.id, org, None), outcome);
+            for budget in case.budgets {
+                let outcome = p4a_run(
+                    &fixture,
+                    anchor,
+                    &warm,
+                    &short,
+                    &slot,
+                    &case,
+                    org,
+                    Some(*budget),
+                )
+                .await;
+                out.insert(p4a_key(case.id, org, Some(*budget)), outcome);
             }
         }
     }
     if std::env::var("P4A_KEEP").is_err() {
-        drop_database(&f.bootstrap, &f.db).await;
+        drop_database(&fixture.bootstrap, &fixture.db).await;
     } else {
-        eprintln!("P4A_KEEP: {} kept", f.db);
+        eprintln!("P4A_KEEP: {} kept", fixture.db);
     }
-    (a, out)
+    (anchor, out)
 }
 
 static P4A_RECORD: tokio::sync::OnceCell<(i64, std::collections::BTreeMap<String, P4aOut>)> =
@@ -7295,44 +7631,53 @@ async fn p4a_subject() -> &'static (i64, std::collections::BTreeMap<String, P4aO
 /// The answers text of every case without a budget: what
 /// `p4a_answers.tsv` holds.
 fn p4a_answers_text(rec: &std::collections::BTreeMap<String, P4aOut>) -> String {
-    let mut s = String::new();
-    for (k, o) in rec.iter().filter(|(k, _)| k.ends_with("\t-")) {
-        s.push_str(&format!("=== {k}\t{}\n{}\n", o.status, o.answer));
+    let mut text = String::new();
+    for (key, outcome) in rec.iter().filter(|(k, _)| k.ends_with("\t-")) {
+        text.push_str(&format!(
+            "=== {key}\t{}\n{}\n",
+            outcome.status, outcome.answer
+        ));
     }
-    s
+    text
 }
 
 /// The statements of each of `runs`, and its explain (an uncapped run's;
 /// a capped run has none), as recorded.
 fn p4a_runs_text<'r>(runs: impl Iterator<Item = (&'r String, &'r P4aOut)>) -> String {
-    let mut s = String::new();
-    for (k, o) in runs {
-        s.push_str(&format!("=== {k}\n-- statements {}\n", o.sent.len()));
-        for st in &o.sent {
-            s.push_str(st);
-            s.push('\n');
+    let mut statement = String::new();
+    for (key, outcome) in runs {
+        statement.push_str(&format!(
+            "=== {key}\n-- statements {}\n",
+            outcome.sent.len()
+        ));
+        for st in &outcome.sent {
+            statement.push_str(st);
+            statement.push('\n');
         }
-        s.push_str("-- explain\n");
-        s.push_str(&o.explain);
-        s.push('\n');
+        statement.push_str("-- explain\n");
+        statement.push_str(&outcome.explain);
+        statement.push('\n');
     }
-    s
+    statement
 }
 
 /// The statements and explain of every case without a budget, the
 /// anchor's numbers and dates as tokens: what `p4a_statements.tsv` holds.
-fn p4a_statements_text(a: i64, rec: &std::collections::BTreeMap<String, P4aOut>) -> String {
+fn p4a_statements_text(anchor: i64, rec: &std::collections::BTreeMap<String, P4aOut>) -> String {
     cc_text(
         &p4a_runs_text(rec.iter().filter(|(k, _)| k.ends_with("\t-"))),
-        a,
+        anchor,
     )
 }
 
 /// The first line where two texts differ, for a failure message.
 fn p4a_first_diff(got: &str, want: &str) -> Option<String> {
-    for (n, (g, w)) in got.lines().zip(want.lines()).enumerate() {
-        if g != w {
-            return Some(format!("line {}:\n  got  {g}\n  want {w}", n + 1));
+    for (line_index, (got_line, want_line)) in got.lines().zip(want.lines()).enumerate() {
+        if got_line != want_line {
+            return Some(format!(
+                "line {}:\n  got  {got_line}\n  want {want_line}",
+                line_index + 1
+            ));
         }
     }
     (got.lines().count() != want.lines().count()).then(|| {
@@ -7373,7 +7718,7 @@ async fn t_p4a_2_shape_b_is_pushed_whatever_its_series() {
     if skipping() {
         return;
     }
-    let (a, rec) = p4a_subject().await;
+    let (anchor, rec) = p4a_subject().await;
     let mut failures = Vec::new();
     let answers = p4a_answers_text(rec);
     let want = include_str!("golden/promql_compiler/p4a_answers.tsv");
@@ -7383,40 +7728,42 @@ async fn t_p4a_2_shape_b_is_pushed_whatever_its_series() {
     let raw = p4a_runs_text(rec.iter().filter(|(k, _)| k.ends_with("\t-")));
     let want = cc_render(
         include_str!("golden/promql_compiler/p4a_statements.tsv"),
-        *a,
+        *anchor,
     );
     if let Some(d) = p4a_first_diff(&raw, &want) {
-        failures.push(format!("p4a_statements.tsv rendered at {a}: {d}"));
+        failures.push(format!("p4a_statements.tsv rendered at {anchor}: {d}"));
     }
-    for (k, o) in rec.iter().filter(|(k, _)| k.ends_with("\t-")) {
-        let f: Vec<&str> = k.split('\t').collect();
-        let id = f[0].trim_start_matches("case ");
-        let org = f[1].trim_start_matches("tenant ").trim_matches('\'');
+    for (key, outcome) in rec.iter().filter(|(k, _)| k.ends_with("\t-")) {
+        let fields: Vec<&str> = key.split('\t').collect();
+        let id = fields[0].trim_start_matches("case ");
+        let org = fields[1].trim_start_matches("tenant ").trim_matches('\'');
         if let Some((charge, statements)) = p4a_declared(id, org)
-            && (o.status.as_str(), o.charge, o.sent.len()) != ("ok", charge, statements)
+            && (outcome.status.as_str(), outcome.charge, outcome.sent.len())
+                != ("ok", charge, statements)
         {
             failures.push(format!(
-                "{k}: {} {} in {} statements, want ok {charge} in {statements}",
-                o.status,
-                o.charge,
-                o.sent.len()
+                "{key}: {} {} in {} statements, want ok {charge} in {statements}",
+                outcome.status,
+                outcome.charge,
+                outcome.sent.len()
             ));
         }
         if id == "7rt" {
-            if !(o.first_stage.starts_with("series_resolution\t")
-                && o.first_stage
+            if !(outcome.first_stage.starts_with("series_resolution\t")
+                && outcome
+                    .first_stage
                     .contains("label cache: 4 matching series (end after now)"))
             {
-                failures.push(format!("{k}: first stage {:?}", o.first_stage));
+                failures.push(format!("{key}: first stage {:?}", outcome.first_stage));
             }
             // The IDs of its `fps` literal: `CAST(['…', …], 'Array(UInt128)') AS fps`.
-            let ids = o.sent.iter().find_map(|s| {
+            let ids = outcome.sent.iter().find_map(|s| {
                 let end = s.find("], 'Array(UInt128)') AS fps")?;
                 let start = s[..end].rfind("CAST([")? + 6;
                 Some(s[start..end].matches('\'').count() / 2)
             });
             if ids != Some(4) {
-                failures.push(format!("{k}: {ids:?} IDs in its statement"));
+                failures.push(format!("{key}: {ids:?} IDs in its statement"));
             }
         }
     }
@@ -7434,11 +7781,11 @@ async fn t_p4a_3_the_refusal_moves_with_the_charge() {
     let (_, rec) = p4a_subject().await;
     let mut failures = Vec::new();
     let mut seen = 0;
-    for (k, o) in rec.iter().filter(|(k, _)| !k.ends_with("\t-")) {
-        let f: Vec<&str> = k.split('\t').collect();
-        let id = f[0].trim_start_matches("case ");
-        let org = f[1].trim_start_matches("tenant ").trim_matches('\'');
-        let cap: u64 = f[2]
+    for (key, outcome) in rec.iter().filter(|(k, _)| !k.ends_with("\t-")) {
+        let fields: Vec<&str> = key.split('\t').collect();
+        let id = fields[0].trim_start_matches("case ");
+        let org = fields[1].trim_start_matches("tenant ").trim_matches('\'');
+        let cap: u64 = fields[2]
             .trim_start_matches("max_samples ")
             .parse()
             .expect("a cap");
@@ -7449,8 +7796,8 @@ async fn t_p4a_3_the_refusal_moves_with_the_charge() {
             format!("MetricSamples {{ cap: {cap} }}")
         };
         seen += 1;
-        if o.status != want {
-            failures.push(format!("{k}: {}, want {want}", o.status));
+        if outcome.status != want {
+            failures.push(format!("{key}: {}, want {want}", outcome.status));
         }
     }
     if seen != 2 * (4 + 4 + 4 + 4 + 4 + 8) {
@@ -7480,9 +7827,9 @@ async fn t_p4a_13_one_member_groups_read_per_series() {
         ("7br", false),
     ] {
         for org in CC_TENANTS {
-            let k = p4a_key(id, org, None);
-            let o = &rec[&k];
-            let grouped: Vec<&String> = o
+            let key = p4a_key(id, org, None);
+            let outcome = &rec[&key];
+            let grouped: Vec<&String> = outcome
                 .sent
                 .iter()
                 .filter(|s| s.contains("AS gi_start"))
@@ -7505,7 +7852,7 @@ async fn t_p4a_13_one_member_groups_read_per_series() {
             };
             if !ok {
                 failures.push(format!(
-                    "{k}: {} grouped statements, per series wanted {per_series}",
+                    "{key}: {} grouped statements, per series wanted {per_series}",
                     grouped.len()
                 ));
             }
@@ -7521,12 +7868,12 @@ async fn t_p4a_13_one_member_groups_read_per_series() {
 #[ignore = "writes the P4a lines"]
 async fn regenerate_p4a_lines() {
     assert!(should_run(), "set PULSUS_TEST_CLICKHOUSE=1");
-    let (a, rec) = p4a_subject().await;
+    let (anchor, rec) = p4a_subject().await;
     if let Ok(p) = std::env::var("P4A_ANSWERS_OUT") {
         std::fs::write(p, p4a_answers_text(rec)).expect("write the answers");
     }
     if let Ok(p) = std::env::var("P4A_STATEMENTS_OUT") {
-        std::fs::write(p, p4a_statements_text(*a, rec)).expect("write the statements");
+        std::fs::write(p, p4a_statements_text(*anchor, rec)).expect("write the statements");
     }
 }
 
@@ -7535,67 +7882,67 @@ async fn regenerate_p4a_lines() {
 /// plan-P4a2 §A's C2 cases: `w_total`'s 300 series in one job, its label
 /// cache short (the split lookup runs, or is skipped where the range
 /// passes the cache's hour), and the name-less 6d set.
-fn p4a2_cases(a: i64) -> Vec<P4aCase> {
-    let c = |id, q, p, short, budgets| P4aCase {
+fn p4a2_cases(anchor: i64) -> Vec<P4aCase> {
+    let new_case = |id, query, params, short, budgets| P4aCase {
         id,
-        q,
-        p,
+        query,
+        params,
         short,
         budgets,
         max_series: None,
     };
-    let at = || cc_instant(a - 2 * HOUR);
-    let r1h = || cc_range(a - 2 * HOUR, HOUR, MIN);
-    let r2h = || cc_range(a, 2 * HOUR, MIN);
+    let at = || cc_instant(anchor - 2 * HOUR);
+    let r1h = || cc_range(anchor - 2 * HOUR, HOUR, MIN);
+    let r2h = || cc_range(anchor, 2 * HOUR, MIN);
     let g6d = r#"max by (instance) ({job="x",instance=~".+"})"#;
-    let mut v = vec![
-        c(
+    let mut cases = vec![
+        new_case(
             "7wo",
             "max by (job) (w_total)",
             at(),
             true,
             &[0, 1, 5_999, 6_000][..],
         ),
-        c("7wi", "max by (i) (w_total)", at(), true, &[]),
-        c("7wc", "count(w_total)", at(), true, &[]),
-        c("7wg", "group by (job) (w_total)", at(), true, &[]),
-        c("7wname", "max by (__name__) (w_total)", at(), true, &[]),
-        c(
+        new_case("7wi", "max by (i) (w_total)", at(), true, &[]),
+        new_case("7wc", "count(w_total)", at(), true, &[]),
+        new_case("7wg", "group by (job) (w_total)", at(), true, &[]),
+        new_case("7wname", "max by (__name__) (w_total)", at(), true, &[]),
+        new_case(
             "7wn",
             r#"min by (job) (w_total{i=~"1.*"})"#,
             at(),
             true,
             &[],
         ),
-        c("7wm", r#"min by (job) (w_total{i!="5"})"#, at(), true, &[]),
-        c("7wnest", "count(max by (job) (w_total))", at(), true, &[]),
-        c(
+        new_case("7wm", r#"min by (job) (w_total{i!="5"})"#, at(), true, &[]),
+        new_case("7wnest", "count(max by (job) (w_total))", at(), true, &[]),
+        new_case(
             "7wr",
             "max by (job) (w_total)",
             r1h(),
             true,
             &[60, 61, 77_999, 78_000],
         ),
-        c(
+        new_case(
             "7wri",
             "count by (i) (w_total)",
             r1h(),
             true,
             &[299, 300, 77_999, 78_000],
         ),
-        c(
+        new_case(
             "7wf",
             "count by (i) (w_total)",
-            cc_range(a - 2 * HOUR, HOUR, 1_000),
+            cc_range(anchor - 2 * HOUR, HOUR, 1_000),
             true,
             &[],
         ),
-        c("7wsk", "max by (job) (w_total)", r2h(), true, &[]),
-        c("7wskc", "count(w_total)", r2h(), true, &[]),
-        c("7wski", "count by (i) (w_total)", r2h(), true, &[]),
-        c("6d", g6d, cc_instant(a), false, &[3, 4, 79, 80]),
-        c("6dr", g6d, r2h(), false, &[]),
-        c(
+        new_case("7wsk", "max by (job) (w_total)", r2h(), true, &[]),
+        new_case("7wskc", "count(w_total)", r2h(), true, &[]),
+        new_case("7wski", "count by (i) (w_total)", r2h(), true, &[]),
+        new_case("6d", g6d, cc_instant(anchor), false, &[3, 4, 79, 80]),
+        new_case("6dr", g6d, r2h(), false, &[]),
+        new_case(
             "6drj",
             r#"max by (job) ({job="x",instance=~".+"})"#,
             r2h(),
@@ -7605,45 +7952,55 @@ fn p4a2_cases(a: i64) -> Vec<P4aCase> {
     ];
     // T-P4a2-3: the lookup has no series cap.
     for (id, from) in [("7wo-ms299", 0), ("7wsk-ms299", 11)] {
-        let b = &v[from];
+        let uncapped = &cases[from];
         let case = P4aCase {
             id,
-            q: b.q,
-            p: b.p.clone(),
+            query: uncapped.query,
+            params: uncapped.params.clone(),
             short: true,
             budgets: &[],
             max_series: Some(299),
         };
-        v.push(case);
+        cases.push(case);
     }
-    v
+    cases
 }
 
 /// Every P4a2 case's runs, keyed by [`p4a_key`], and the anchor.
 async fn p4a2_record() -> (i64, std::collections::BTreeMap<String, P4aOut>) {
-    let a = cc_text_anchor().await;
-    let f = cc_database(&pulsus_testkit::test_db("pulsus_read_it_p4a2"), a).await;
-    let rows = cc_land(&f).await;
-    cc_check_rows(&f, rows).await;
-    cc_levels(&f).await;
-    let slot = cc_slot(&f).await;
-    let warm = cc_cache_at(&f, 16 * 24 * HOUR, a + MIN).await;
-    let short = cc_cache_at(&f, HOUR, a + MIN).await;
+    let anchor = cc_text_anchor().await;
+    let fixture = cc_database(&pulsus_testkit::test_db("pulsus_read_it_p4a2"), anchor).await;
+    let rows = cc_land(&fixture).await;
+    cc_check_rows(&fixture, rows).await;
+    cc_levels(&fixture).await;
+    let slot = cc_slot(&fixture).await;
+    let warm = cc_cache_at(&fixture, 16 * 24 * HOUR, anchor + MIN).await;
+    let short = cc_cache_at(&fixture, HOUR, anchor + MIN).await;
     let mut out = std::collections::BTreeMap::new();
-    for case in p4a2_cases(a) {
+    for case in p4a2_cases(anchor) {
         for org in CC_TENANTS {
-            let o = p4a_run(&f, a, &warm, &short, &slot, &case, org, None).await;
-            out.insert(p4a_key(case.id, org, None), o);
-            for b in case.budgets {
-                let o = p4a_run(&f, a, &warm, &short, &slot, &case, org, Some(*b)).await;
-                out.insert(p4a_key(case.id, org, Some(*b)), o);
+            let outcome = p4a_run(&fixture, anchor, &warm, &short, &slot, &case, org, None).await;
+            out.insert(p4a_key(case.id, org, None), outcome);
+            for budget in case.budgets {
+                let outcome = p4a_run(
+                    &fixture,
+                    anchor,
+                    &warm,
+                    &short,
+                    &slot,
+                    &case,
+                    org,
+                    Some(*budget),
+                )
+                .await;
+                out.insert(p4a_key(case.id, org, Some(*budget)), outcome);
             }
         }
     }
     if std::env::var("P4A_KEEP").is_err() {
-        drop_database(&f.bootstrap, &f.db).await;
+        drop_database(&fixture.bootstrap, &fixture.db).await;
     }
-    (a, out)
+    (anchor, out)
 }
 
 static P4A2_RECORD: tokio::sync::OnceCell<(i64, std::collections::BTreeMap<String, P4aOut>)> =
@@ -7676,8 +8033,8 @@ fn p4a2_stage_names(explain: &str) -> Vec<String> {
     let stages = explain.split("\nSome(").next().unwrap_or(explain);
     stages
         .lines()
-        .filter_map(|l| {
-            l.trim()
+        .filter_map(|line| {
+            line.trim()
                 .strip_prefix("name: \"")
                 .and_then(|r| r.strip_suffix("\","))
                 .map(str::to_string)
@@ -7688,28 +8045,28 @@ fn p4a2_stage_names(explain: &str) -> Vec<String> {
 /// Every P4a2 run's statements, capped or not, and each uncapped run's
 /// explain, the anchor's numbers and dates as tokens: what
 /// `p4a2_statements.tsv` holds.
-fn p4a2_statements_text(a: i64, rec: &std::collections::BTreeMap<String, P4aOut>) -> String {
-    cc_text(&p4a_runs_text(rec.iter()), a)
+fn p4a2_statements_text(anchor: i64, rec: &std::collections::BTreeMap<String, P4aOut>) -> String {
+    cc_text(&p4a_runs_text(rec.iter()), anchor)
 }
 
 /// [`p4a_answers_text`] with each answer past 64 KiB written as its line
 /// count and the sha256 of its text: what `p4a2_answers.tsv` holds.
 fn p4a2_answers_text(rec: &std::collections::BTreeMap<String, P4aOut>) -> String {
     use sha2::Digest;
-    let mut s = String::new();
-    for (k, o) in rec.iter().filter(|(k, _)| k.ends_with("\t-")) {
-        let answer = if o.answer.len() > 64 * 1024 {
-            let digest: String = sha2::Sha256::digest(o.answer.as_bytes())
+    let mut text = String::new();
+    for (key, outcome) in rec.iter().filter(|(k, _)| k.ends_with("\t-")) {
+        let answer = if outcome.answer.len() > 64 * 1024 {
+            let digest: String = sha2::Sha256::digest(outcome.answer.as_bytes())
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect();
-            format!("{} lines, sha256 {digest}", o.answer.lines().count())
+            format!("{} lines, sha256 {digest}", outcome.answer.lines().count())
         } else {
-            o.answer.clone()
+            outcome.answer.clone()
         };
-        s.push_str(&format!("=== {k}\t{}\n{answer}\n", o.status));
+        text.push_str(&format!("=== {key}\t{}\n{answer}\n", outcome.status));
     }
-    s
+    text
 }
 
 /// Writes the P4a2 record's answers, statements and a per-run summary to
@@ -7718,25 +8075,25 @@ fn p4a2_answers_text(rec: &std::collections::BTreeMap<String, P4aOut>) -> String
 #[ignore = "writes the P4a2 lines"]
 async fn regenerate_p4a2_lines() {
     assert!(should_run(), "set PULSUS_TEST_CLICKHOUSE=1");
-    let (a, rec) = p4a2_subject().await;
+    let (anchor, rec) = p4a2_subject().await;
     if let Ok(p) = std::env::var("P4A2_ANSWERS_OUT") {
         std::fs::write(p, p4a2_answers_text(rec)).expect("write");
     }
     if let Ok(p) = std::env::var("P4A2_STATEMENTS_OUT") {
-        std::fs::write(p, p4a2_statements_text(*a, rec)).expect("write");
+        std::fs::write(p, p4a2_statements_text(*anchor, rec)).expect("write");
     }
-    if let Ok(p) = std::env::var("P4A2_SUMMARY_OUT") {
-        let mut s = String::new();
-        for (k, o) in rec {
-            s.push_str(&format!(
-                "{k}\t{}\t{}\t{}\t{:?}\n",
-                o.status,
-                o.charge,
-                o.sent.len(),
-                p4a2_stage_names(&o.explain)
+    if let Ok(path) = std::env::var("P4A2_SUMMARY_OUT") {
+        let mut text = String::new();
+        for (key, outcome) in rec {
+            text.push_str(&format!(
+                "{key}\t{}\t{}\t{}\t{:?}\n",
+                outcome.status,
+                outcome.charge,
+                outcome.sent.len(),
+                p4a2_stage_names(&outcome.explain)
             ));
         }
-        std::fs::write(p, s).expect("write");
+        std::fs::write(path, text).expect("write");
     }
 }
 
@@ -7749,7 +8106,7 @@ async fn t_p4a2_1_a_lookup_node_is_pushed() {
     if skipping() {
         return;
     }
-    let (a, rec) = p4a2_subject().await;
+    let (anchor, rec) = p4a2_subject().await;
     let mut failures = Vec::new();
     let answers = p4a2_answers_text(rec);
     let want = include_str!("golden/promql_compiler/p4a2_answers.tsv");
@@ -7758,52 +8115,54 @@ async fn t_p4a2_1_a_lookup_node_is_pushed() {
     }
     let want = cc_render(
         include_str!("golden/promql_compiler/p4a2_statements.tsv"),
-        *a,
+        *anchor,
     );
     // Every run, capped or not (review r10 F1).
     let raw = p4a_runs_text(rec.iter());
     if let Some(d) = p4a_first_diff(&raw, &want) {
-        failures.push(format!("p4a2_statements.tsv rendered at {a}: {d}"));
+        failures.push(format!("p4a2_statements.tsv rendered at {anchor}: {d}"));
     }
-    for (k, o) in rec.iter().filter(|(k, _)| k.ends_with("\t-")) {
-        let id = k
+    for (key, outcome) in rec.iter().filter(|(k, _)| k.ends_with("\t-")) {
+        let id = key
             .split('\t')
             .next()
             .unwrap_or("")
             .trim_start_matches("case ");
         let Some((charge, statements)) = p4a2_declared(id) else {
-            failures.push(format!("{k}: no declared row"));
+            failures.push(format!("{key}: no declared row"));
             continue;
         };
-        if (o.status.as_str(), o.charge, o.sent.len()) != ("ok", charge, statements) {
+        if (outcome.status.as_str(), outcome.charge, outcome.sent.len())
+            != ("ok", charge, statements)
+        {
             failures.push(format!(
-                "{k}: {} {} in {} statements, want ok {charge} in {statements}",
-                o.status,
-                o.charge,
-                o.sent.len()
+                "{key}: {} {} in {} statements, want ok {charge} in {statements}",
+                outcome.status,
+                outcome.charge,
+                outcome.sent.len()
             ));
         }
-        let stages = p4a2_stage_names(&o.explain);
+        let stages = p4a2_stage_names(&outcome.explain);
         let fetches = stages.iter().filter(|s| *s == "grouped_fetch").count();
         let follow = matches!(id, "7wri" | "7wf" | "7wski" | "6dr");
         if stages.iter().any(|s| s == "sample_fetch") || fetches != 1 + usize::from(follow) {
-            failures.push(format!("{k}: stages {stages:?}"));
+            failures.push(format!("{key}: stages {stages:?}"));
         }
         // The explained run sends what the plain run sends, settings included,
         // so the golden's record of the plain run stands for both.
-        if o.explain_sent.is_empty() || o.explain_sent != o.sent {
+        if outcome.explain_sent.is_empty() || outcome.explain_sent != outcome.sent {
             failures.push(format!(
-                "{k}: the explained run sent {} statements, not the plain run's {}",
-                o.explain_sent.len(),
-                o.sent.len()
+                "{key}: the explained run sent {} statements, not the plain run's {}",
+                outcome.explain_sent.len(),
+                outcome.sent.len()
             ));
         }
-        let noted = o
+        let noted = outcome
             .explain
             .matches("sent: every group has one member")
             .count();
         if noted != usize::from(follow) {
-            failures.push(format!("{k}: {noted} follow-up notes"));
+            failures.push(format!("{key}: {noted} follow-up notes"));
         }
     }
     assert!(failures.is_empty(), "T-P4a2-1:\n{}", failures.join("\n"));
@@ -7822,11 +8181,11 @@ async fn t_p4a2_2_the_refusal_moves_with_the_charge() {
     let (_, rec) = p4a2_subject().await;
     let mut failures = Vec::new();
     let mut seen = 0;
-    for (k, o) in rec.iter().filter(|(k, _)| !k.ends_with("\t-")) {
-        let f: Vec<&str> = k.split('\t').collect();
-        let id = f[0].trim_start_matches("case ");
-        let org = f[1].trim_start_matches("tenant ").trim_matches('\'');
-        let cap: u64 = f[2]
+    for (key, outcome) in rec.iter().filter(|(k, _)| !k.ends_with("\t-")) {
+        let fields: Vec<&str> = key.split('\t').collect();
+        let id = fields[0].trim_start_matches("case ");
+        let org = fields[1].trim_start_matches("tenant ").trim_matches('\'');
+        let cap: u64 = fields[2]
             .trim_start_matches("max_samples ")
             .parse()
             .expect("a cap");
@@ -7838,19 +8197,19 @@ async fn t_p4a2_2_the_refusal_moves_with_the_charge() {
             format!("MetricSamples {{ cap: {cap} }}")
         };
         seen += 1;
-        if o.status != want {
-            failures.push(format!("{k}: {}, want {want}", o.status));
+        if outcome.status != want {
+            failures.push(format!("{key}: {}, want {want}", outcome.status));
         }
         let plain = &rec[&p4a_key(id, org, None)];
-        if ok && o.answer != plain.answer {
-            failures.push(format!("{k}: its answer differs from the uncapped run's"));
+        if ok && outcome.answer != plain.answer {
+            failures.push(format!("{key}: its answer differs from the uncapped run's"));
         }
         // A cap moves only where the request stops reading: every capped
         // run, answered or refused, sends the uncapped run's statements.
-        if o.sent.is_empty() || o.sent != plain.sent {
+        if outcome.sent.is_empty() || outcome.sent != plain.sent {
             failures.push(format!(
-                "{k}: {} statements, not the uncapped run's {} with their settings",
-                o.sent.len(),
+                "{key}: {} statements, not the uncapped run's {} with their settings",
+                outcome.sent.len(),
                 plain.sent.len()
             ));
         }
@@ -7872,15 +8231,15 @@ async fn t_p4a2_3_the_lookup_has_no_series_cap() {
     let mut failures = Vec::new();
     for (capped, plain) in [("7wo-ms299", "7wo"), ("7wsk-ms299", "7wsk")] {
         for org in CC_TENANTS {
-            let o = &rec[&p4a_key(capped, org, None)];
-            let p = &rec[&p4a_key(plain, org, None)];
-            let stages = p4a2_stage_names(&o.explain);
-            if o.status != "ok"
-                || o.answer != p.answer
+            let outcome = &rec[&p4a_key(capped, org, None)];
+            let params = &rec[&p4a_key(plain, org, None)];
+            let stages = p4a2_stage_names(&outcome.explain);
+            if outcome.status != "ok"
+                || outcome.answer != params.answer
                 || !stages.iter().any(|s| s == "grouped_fetch")
                 || stages.iter().any(|s| s == "sample_fetch")
             {
-                failures.push(format!("{capped} '{org}': {} {stages:?}", o.status));
+                failures.push(format!("{capped} '{org}': {} {stages:?}", outcome.status));
             }
         }
     }
@@ -7889,43 +8248,53 @@ async fn t_p4a2_3_the_lookup_has_no_series_cap() {
 
 // ===== P2 (plan-P2 §A, §A.1, §A.2): a pushed join's matching error from its first bad step =====
 
-/// Series `s` of `name` with `labels`, sampled every 15 s over `(first − 15 s, last]`, in `org`;
-/// value `n * (k + s)` with `k` 3 in `''` and 5 in `t2`.
+/// Series `series_index` of `name` with `labels`, sampled every 15 s over
+/// `(first − 15 s, last]`, in `org`; value
+/// `n * (tenant_factor + series_index)`, the factor 3 in `''` and 5 in `t2`.
 async fn p2_series(
-    f: &Fixture,
+    fixture: &Fixture,
     org: &str,
     name: &str,
-    s: usize,
+    series_index: usize,
     labels: &str,
     first: i64,
     last: i64,
 ) {
     exec(
-        &f.shard1,
-        &cc_register(org, name, s, labels, 0, first, last),
+        &fixture.shard1,
+        &cc_register(org, name, series_index, labels, 0, first, last),
     )
     .await;
-    let n = (last - first) / CC_SCRAPE + 1;
-    let k = if org.is_empty() { 3 } else { 5 };
+    let scrapes = (last - first) / CC_SCRAPE + 1;
+    let tenant_factor = if org.is_empty() { 3 } else { 5 };
     exec(
-        &f.shard1,
+        &fixture.shard1,
         &format!(
             "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
              {CC_DIST}SELECT '{org}', toInt64(toUnixTimestamp64Milli(now64(3))), 0, '{name}', {}, \
-                    toInt64({first}) + toInt64(n) * {CC_SCRAPE}, toFloat64((n + 1) * ({k} + {s})) \
-             FROM (SELECT number AS n FROM numbers({n}))",
-            cc_fp(name, s),
+                    toInt64({first}) + toInt64(n) * {CC_SCRAPE}, toFloat64((n + 1) * ({tenant_factor} + {series_index})) \
+             FROM (SELECT number AS n FROM numbers({scrapes}))",
+            cc_fp(name, series_index),
         ),
     )
     .await;
 }
 
-async fn p2_extra(f: &Fixture) {
-    let (lo, hi) = (f.lo + CC_SCRAPE, f.hi);
+async fn p2_extra(fixture: &Fixture) {
+    let (lo, hi) = (fixture.lo + CC_SCRAPE, fixture.hi);
     for org in CC_TENANTS {
-        p2_series(f, org, "pl_total", 0, r#"{"i":"a","job":"x"}"#, lo, hi).await;
         p2_series(
-            f,
+            fixture,
+            org,
+            "pl_total",
+            0,
+            r#"{"i":"a","job":"x"}"#,
+            lo,
+            hi,
+        )
+        .await;
+        p2_series(
+            fixture,
             org,
             "pl_total",
             1,
@@ -7934,9 +8303,18 @@ async fn p2_extra(f: &Fixture) {
             hi,
         )
         .await;
-        p2_series(f, org, "ql_total", 0, r#"{"i":"a","job":"x"}"#, lo, hi).await;
         p2_series(
-            f,
+            fixture,
+            org,
+            "ql_total",
+            0,
+            r#"{"i":"a","job":"x"}"#,
+            lo,
+            hi,
+        )
+        .await;
+        p2_series(
+            fixture,
             org,
             "ql_total",
             1,
@@ -7945,10 +8323,28 @@ async fn p2_extra(f: &Fixture) {
             hi,
         )
         .await;
-        p2_series(f, org, "rl_total", 0, r#"{"i":"a","job":"x"}"#, lo, hi).await;
-        p2_series(f, org, "sl_total", 0, r#"{"i":"a","job":"x"}"#, lo, hi).await;
         p2_series(
-            f,
+            fixture,
+            org,
+            "rl_total",
+            0,
+            r#"{"i":"a","job":"x"}"#,
+            lo,
+            hi,
+        )
+        .await;
+        p2_series(
+            fixture,
+            org,
+            "sl_total",
+            0,
+            r#"{"i":"a","job":"x"}"#,
+            lo,
+            hi,
+        )
+        .await;
+        p2_series(
+            fixture,
             org,
             "sl_total",
             1,
@@ -7958,7 +8354,7 @@ async fn p2_extra(f: &Fixture) {
         )
         .await;
         p2_series(
-            f,
+            fixture,
             org,
             "sl_total",
             2,
@@ -7967,8 +8363,17 @@ async fn p2_extra(f: &Fixture) {
             hi,
         )
         .await;
-        p2_series(f, org, "gl_total", 0, r#"{"i":"a","job":"x"}"#, lo, hi).await;
-        for (s, l) in [
+        p2_series(
+            fixture,
+            org,
+            "gl_total",
+            0,
+            r#"{"i":"a","job":"x"}"#,
+            lo,
+            hi,
+        )
+        .await;
+        for (series_index, labels) in [
             r#"{"i":"a","k":"1"}"#,
             r#"{"i":"b","k":"1"}"#,
             r#"{"i":"c","k":"2"}"#,
@@ -7976,9 +8381,9 @@ async fn p2_extra(f: &Fixture) {
         .iter()
         .enumerate()
         {
-            p2_series(f, org, "pm_total", s, l, lo, hi).await;
+            p2_series(fixture, org, "pm_total", series_index, labels, lo, hi).await;
         }
-        for (s, l) in [
+        for (series_index, labels) in [
             r#"{"i":"x","k":"1"}"#,
             r#"{"i":"y","k":"2"}"#,
             r#"{"i":"z","k":"2"}"#,
@@ -7986,9 +8391,9 @@ async fn p2_extra(f: &Fixture) {
         .iter()
         .enumerate()
         {
-            p2_series(f, org, "qm_total", s, l, lo, hi).await;
+            p2_series(fixture, org, "qm_total", series_index, labels, lo, hi).await;
         }
-        for (s, l) in [
+        for (series_index, labels) in [
             r#"{"i":"u","k":"1"}"#,
             r#"{"i":"v","k":"1"}"#,
             r#"{"i":"y","k":"2"}"#,
@@ -7997,15 +8402,51 @@ async fn p2_extra(f: &Fixture) {
         .iter()
         .enumerate()
         {
-            p2_series(f, org, "qn_total", s, l, lo, hi).await;
+            p2_series(fixture, org, "qn_total", series_index, labels, lo, hi).await;
         }
-        p2_series(f, org, "gl_total", 1, r#"{"i":"z","job":"y"}"#, lo, hi).await;
-        // The cache-gap cases' cached series.
-        p2_series(f, org, "ge_total", 0, r#"{"i":"z","job":"y"}"#, lo, hi).await;
-        p2_series(f, org, "gr_total", 0, r#"{"i":"z","job":"y"}"#, lo, hi).await;
-        p2_series(f, org, "gx_total", 0, r#"{"i":"a","job":"x"}"#, lo, hi).await;
         p2_series(
-            f,
+            fixture,
+            org,
+            "gl_total",
+            1,
+            r#"{"i":"z","job":"y"}"#,
+            lo,
+            hi,
+        )
+        .await;
+        // The cache-gap cases' cached series.
+        p2_series(
+            fixture,
+            org,
+            "ge_total",
+            0,
+            r#"{"i":"z","job":"y"}"#,
+            lo,
+            hi,
+        )
+        .await;
+        p2_series(
+            fixture,
+            org,
+            "gr_total",
+            0,
+            r#"{"i":"z","job":"y"}"#,
+            lo,
+            hi,
+        )
+        .await;
+        p2_series(
+            fixture,
+            org,
+            "gx_total",
+            0,
+            r#"{"i":"a","job":"x"}"#,
+            lo,
+            hi,
+        )
+        .await;
+        p2_series(
+            fixture,
             org,
             "gx_total",
             1,
@@ -8014,62 +8455,71 @@ async fn p2_extra(f: &Fixture) {
             hi,
         )
         .await;
-        p2_series(f, org, "gx_total", 2, r#"{"i":"z","job":"y"}"#, lo, hi).await;
+        p2_series(
+            fixture,
+            org,
+            "gx_total",
+            2,
+            r#"{"i":"z","job":"y"}"#,
+            lo,
+            hi,
+        )
+        .await;
     }
 }
 
 /// Written after the cache's pass: a series its list does not hold.
-async fn p2_late(f: &Fixture) {
+async fn p2_late(fixture: &Fixture) {
     for org in CC_TENANTS {
         p2_series(
-            f,
+            fixture,
             org,
             "gl_total",
             2,
             r#"{"i":"b","job":"x"}"#,
-            f.hi - 30 * MIN,
-            f.hi,
+            fixture.hi - 30 * MIN,
+            fixture.hi,
         )
         .await;
         // Written after the cache's pass, as `gl_total`'s `b`.
         p2_series(
-            f,
+            fixture,
             org,
             "ge_total",
             1,
             r#"{"i":"a","job":"x"}"#,
-            f.hi - 30 * MIN,
-            f.hi,
+            fixture.hi - 30 * MIN,
+            fixture.hi,
         )
         .await;
         p2_series(
-            f,
+            fixture,
             org,
             "gr_total",
             1,
             r#"{"i":"a","job":"x"}"#,
-            f.hi - 30 * MIN,
-            f.hi,
+            fixture.hi - 30 * MIN,
+            fixture.hi,
         )
         .await;
         p2_series(
-            f,
+            fixture,
             org,
             "gr_total",
             2,
             r#"{"i":"b","job":"x"}"#,
-            f.hi - 30 * MIN,
-            f.hi,
+            fixture.hi - 30 * MIN,
+            fixture.hi,
         )
         .await;
         p2_series(
-            f,
+            fixture,
             org,
             "gx_total",
             3,
             r#"{"i":"c","job":"x"}"#,
-            f.hi - 60 * MIN,
-            f.hi,
+            fixture.hi - 60 * MIN,
+            fixture.hi,
         )
         .await;
     }
@@ -8078,8 +8528,8 @@ async fn p2_late(f: &Fixture) {
 /// One P2 case: its id, query, grid, cache and the read it asserts.
 struct P2Case {
     id: &'static str,
-    q: &'static str,
-    p: MetricQueryParams,
+    query: &'static str,
+    params: MetricQueryParams,
     cache: P2Cache,
     route: CcRoute,
 }
@@ -8099,13 +8549,13 @@ fn p2_cases(end: i64) -> Vec<P2Case> {
     let two_h = || cc_range(end, 2 * HOUR, MIN);
     let two_days = || cc_range(end, 48 * HOUR, 12 * MIN);
     let mk = |id: &'static str,
-              q: &'static str,
-              p: MetricQueryParams,
+              query: &'static str,
+              params: MetricQueryParams,
               cache: P2Cache,
               route: CcRoute| P2Case {
         id,
-        q,
-        p,
+        query,
+        params,
         cache,
         route,
     };
@@ -8792,9 +9242,9 @@ struct P2Out {
 
 /// A statement's text with the anchor's numbers and dates as tokens: its
 /// sha256's first 12 hex digits.
-fn p2_digest(text: &str, a: i64) -> String {
+fn p2_digest(text: &str, anchor: i64) -> String {
     use sha2::Digest;
-    let digest = sha2::Sha256::digest(cc_text(text, a).as_bytes());
+    let digest = sha2::Sha256::digest(cc_text(text, anchor).as_bytes());
     digest.iter().take(6).map(|b| format!("{b:02x}")).collect()
 }
 
@@ -8804,8 +9254,8 @@ fn p2_is_verdict(query: &str) -> bool {
 }
 
 /// A run's outcome as T-P2-C pins it.
-fn p2_outcome(r: &Result<(u64,), String>) -> String {
-    match r {
+fn p2_outcome(reply: &Result<(u64,), String>) -> String {
+    match reply {
         Ok((charge,)) => format!("ok:{charge}"),
         Err(e) if e.contains("MetricSamples") => "MetricSamples".to_string(),
         Err(e) if e.contains("many-to-many matching not allowed") => "match:m2m".to_string(),
@@ -8821,7 +9271,7 @@ fn p2_outcome(r: &Result<(u64,), String>) -> String {
 /// every node's logs are flushed: `comment -> [(query, settings)]`, each in
 /// start order.
 async fn p2_sent_all(
-    f: &Fixture,
+    fixture: &Fixture,
     prefix: &str,
 ) -> std::collections::BTreeMap<String, Vec<(String, String)>> {
     #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize)]
@@ -8830,11 +9280,11 @@ async fn p2_sent_all(
         query: String,
         settings: String,
     }
-    for node in [&f.shard1, &f.shard2, &f.shard1b] {
+    for node in [&fixture.shard1, &fixture.shard2, &fixture.shard1b] {
         exec(node, "SYSTEM FLUSH LOGS").await;
     }
     let filter = format!("is_initial_query AND startsWith(log_comment, '{prefix}')");
-    settle_query_log(&[&f.shard1], &filter, 0).await;
+    settle_query_log(&[&fixture.shard1], &filter, 0).await;
     let keys = CC_SETTINGS
         .iter()
         .map(|k| format!("'{k}'"))
@@ -8849,7 +9299,7 @@ async fn p2_sent_all(
            AND {filter} \
          ORDER BY query_start_time_microseconds"
     );
-    let mut stream = f
+    let mut stream = fixture
         .shard1
         .query_stream::<Logged>(&sql, &QuerySettings::new())
         .await
@@ -8870,8 +9320,8 @@ async fn p2_sent_all(
 /// every run, by `comment`.
 #[allow(clippy::too_many_arguments)]
 async fn p2_run(
-    f: &Fixture,
-    a: i64,
+    fixture: &Fixture,
+    anchor: i64,
     cache: &Arc<LabelCache>,
     slot: &Arc<LevelSlot>,
     case: &P2Case,
@@ -8879,14 +9329,14 @@ async fn p2_run(
     budget: Option<u64>,
     comment: &str,
 ) -> P2Out {
-    let mut cfg = engine_config(&f.db);
+    let mut cfg = engine_config(&fixture.db);
     if let Some(c) = budget {
         cfg.max_samples = c;
     }
     let engine = |comment: String| {
         let cache = Arc::clone(cache);
         let slot = Arc::clone(slot);
-        let db = f.db.clone();
+        let db = fixture.db.clone();
         let cfg = cfg.clone();
         async move {
             MetricsEngine::new(
@@ -8896,27 +9346,27 @@ async fn p2_run(
             )
             .with_rollup_levels(slot)
             .with_query_log_comment(&comment)
-            .with_now_ms(a + MIN)
+            .with_now_ms(anchor + MIN)
         }
     };
-    let expr = parse(case.q).expect("parses");
-    let t = cc_tenant(org);
+    let expr = parse(case.query).expect("parses");
+    let tenant = cc_tenant(org);
     let head = format!("case {}\ttenant '{org}'", case.id);
     let mut out = P2Out::default();
     let plain = engine(comment.to_string())
         .await
-        .query_with_facts(&t, &expr, &case.p)
+        .query_with_facts(&tenant, &expr, &case.params)
         .await;
-    let render = |r: &QueryResult, ann: &pulsus_promql::Annotations| {
-        let (variant, series) = cc_series(r, &case.p);
+    let render = |reply: &QueryResult, ann: &pulsus_promql::Annotations| {
+        let (variant, series) = cc_series(reply, &case.params);
         format!(
             "{variant}\n{:?}\n{}",
-            ann.as_strings(case.q, 10, 10),
+            ann.as_strings(case.query, 10, 10),
             series.join("\n")
         )
     };
     let result = match &plain {
-        Ok((r, ann, facts)) => {
+        Ok((reply, ann, facts)) => {
             if case.route == CcRoute::Raw {
                 assert_eq!(
                     facts.reads,
@@ -8924,7 +9374,7 @@ async fn p2_run(
                     "{head}: a raw read"
                 );
             }
-            out.answer = format!("ok\t{}\n{}", facts.charged_samples, render(r, ann));
+            out.answer = format!("ok\t{}\n{}", facts.charged_samples, render(reply, ann));
             Ok((facts.charged_samples,))
         }
         Err(e) => {
@@ -8938,82 +9388,84 @@ async fn p2_run(
     }
     match engine(format!("{comment}_e"))
         .await
-        .query_explained(&t, &expr, &case.p)
+        .query_explained(&tenant, &expr, &case.params)
         .await
     {
-        Ok((r, ann, e)) => {
+        Ok((reply, ann, explain)) => {
             let Ok((pr, pann, _)) = &plain else {
                 panic!("{head}: the explained run answers where the plain run failed")
             };
             assert_eq!(
-                render(&r, &ann),
+                render(&reply, &ann),
                 render(pr, pann),
                 "{head}: explained alike"
             );
-            out.explain = e
+            out.explain = explain
                 .stages
                 .iter()
-                .map(|s| {
-                    let text = cc_text(&s.sql, a);
+                .map(|statement| {
+                    let text = cc_text(&statement.sql, anchor);
                     let head: String = text.chars().take(40).collect();
                     format!(
                         "{}\t{}\t{}",
-                        s.name,
-                        p2_digest(&s.sql, a),
+                        statement.name,
+                        p2_digest(&statement.sql, anchor),
                         head.replace(['\n', '\t'], " ")
                     )
                 })
                 .collect();
         }
-        Err(e) => {
+        Err(error) => {
             assert_eq!(
-                Err(format!("{e:?}")),
+                Err(format!("{error:?}")),
                 result.map(|_| ()),
                 "{head}: the explained run's error"
             );
-            out.explain = vec![format!("err\t{e:?}")];
+            out.explain = vec![format!("err\t{error:?}")];
         }
     }
     out
 }
 
 fn p2_key(id: &str, org: &str, budget: Option<u64>) -> String {
-    let b = budget.map_or("-".to_string(), |b| format!("max_samples {b}"));
-    format!("case {id}\ttenant '{org}'\t{b}")
+    let budget_text = budget.map_or("-".to_string(), |b| format!("max_samples {b}"));
+    format!("case {id}\ttenant '{org}'\t{budget_text}")
 }
 
 /// Every P2 run, keyed by [`p2_key`], and the anchor: C2's fixture plus
 /// the cases' series, the late ones written after the caches' pass.
 async fn p2_record() -> (i64, std::collections::BTreeMap<String, P2Out>) {
-    let a = cc_text_anchor().await;
-    let f = cc_database(&pulsus_testkit::test_db("pulsus_read_it_p2"), a).await;
-    let rows = cc_land(&f).await;
-    cc_check_rows(&f, rows).await;
-    p2_extra(&f).await;
-    cc_levels(&f).await;
-    let slot = cc_slot(&f).await;
-    let warm = cc_cache_at(&f, 16 * 24 * HOUR, a + MIN).await;
-    let short = cc_cache_at(&f, HOUR, a + MIN).await;
+    let anchor = cc_text_anchor().await;
+    let fixture = cc_database(&pulsus_testkit::test_db("pulsus_read_it_p2"), anchor).await;
+    let rows = cc_land(&fixture).await;
+    cc_check_rows(&fixture, rows).await;
+    p2_extra(&fixture).await;
+    cc_levels(&fixture).await;
+    let slot = cc_slot(&fixture).await;
+    let warm = cc_cache_at(&fixture, 16 * 24 * HOUR, anchor + MIN).await;
+    let short = cc_cache_at(&fixture, HOUR, anchor + MIN).await;
     let capped = {
-        let mut config = cache_config(&f.db);
+        let mut config = cache_config(&fixture.db);
         config.window_ms = 16 * 24 * HOUR;
         config.cache_max_series = 299;
         let cache = Arc::new(LabelCache::new(
-            ChClient::new(shard1_config(&f.db)).await.expect("connect"),
+            ChClient::new(shard1_config(&fixture.db))
+                .await
+                .expect("connect"),
             config,
         ));
         for org in CC_TENANTS {
             cache
-                .refresh_tenant_at_for_test(&cc_tenant(org), a + MIN)
+                .refresh_tenant_at_for_test(&cc_tenant(org), anchor + MIN)
                 .await
                 .expect("refresh");
         }
         cache
     };
-    p2_late(&f).await;
-    let prefix = format!("{}_p2_{}_", f.db, std::process::id());
+    p2_late(&fixture).await;
+    let prefix = format!("{}_p2_{}_", fixture.db, std::process::id());
     let mut runs: Vec<(String, String, P2Out)> = Vec::new();
-    for case in p2_cases(a) {
+    for case in p2_cases(anchor) {
         let cache = match case.cache {
             P2Cache::Warm => &warm,
             P2Cache::Short => &short,
@@ -9026,34 +9478,35 @@ async fn p2_record() -> (i64, std::collections::BTreeMap<String, P2Out>) {
         for org in CC_TENANTS {
             for budget in std::iter::once(None).chain(budgets.iter().copied().map(Some)) {
                 let comment = format!("{prefix}{}", runs.len());
-                let o = p2_run(&f, a, cache, &slot, &case, org, budget, &comment).await;
-                runs.push((p2_key(case.id, org, budget), comment, o));
+                let outcome =
+                    p2_run(&fixture, anchor, cache, &slot, &case, org, budget, &comment).await;
+                runs.push((p2_key(case.id, org, budget), comment, outcome));
             }
         }
     }
-    let mut sent = p2_sent_all(&f, &prefix).await;
+    let mut sent = p2_sent_all(&fixture, &prefix).await;
     let mut take = |comment: &str| -> Vec<String> {
-        let mut s: Vec<String> = sent
+        let mut sorted_sent: Vec<String> = sent
             .remove(comment)
             .unwrap_or_default()
             .into_iter()
             .map(|(q, s)| format!("{q}\t{s}"))
             .collect();
-        s.sort();
-        s
+        sorted_sent.sort();
+        sorted_sent
     };
     let mut out = std::collections::BTreeMap::new();
-    for (key, comment, mut o) in runs {
-        o.sent = take(&comment);
-        o.explain_sent = take(&format!("{comment}_e"));
-        out.insert(key, o);
+    for (key, comment, mut outcome) in runs {
+        outcome.sent = take(&comment);
+        outcome.explain_sent = take(&format!("{comment}_e"));
+        out.insert(key, outcome);
     }
     if std::env::var("P2_KEEP").is_err() {
-        drop_database(&f.bootstrap, &f.db).await;
+        drop_database(&fixture.bootstrap, &fixture.db).await;
     } else {
-        eprintln!("P2_KEEP: {} kept", f.db);
+        eprintln!("P2_KEEP: {} kept", fixture.db);
     }
-    (a, out)
+    (anchor, out)
 }
 
 static P2_RECORD: tokio::sync::OnceCell<(i64, std::collections::BTreeMap<String, P2Out>)> =
@@ -9065,21 +9518,21 @@ async fn p2_subject() -> &'static (i64, std::collections::BTreeMap<String, P2Out
 
 /// What `p2_answers.tsv` holds, the runs without a cap: each answer, the
 /// explained run's stages, and each sent statement's digest and settings.
-fn p2_answers_text(a: i64, rec: &std::collections::BTreeMap<String, P2Out>) -> String {
-    let mut s = String::new();
-    for (k, o) in rec.iter().filter(|(k, _)| k.ends_with("\t-")) {
-        s.push_str(&format!("=== {k}\n{}\n-- explain\n", o.answer));
-        for stage in &o.explain {
-            s.push_str(stage);
-            s.push('\n');
+fn p2_answers_text(anchor: i64, rec: &std::collections::BTreeMap<String, P2Out>) -> String {
+    let mut text = String::new();
+    for (key, outcome) in rec.iter().filter(|(k, _)| k.ends_with("\t-")) {
+        text.push_str(&format!("=== {key}\n{}\n-- explain\n", outcome.answer));
+        for stage in &outcome.explain {
+            text.push_str(stage);
+            text.push('\n');
         }
-        s.push_str(&format!("-- statements {}\n", o.sent.len()));
-        for st in &o.sent {
-            let (q, settings) = st.rsplit_once('\t').expect("query\tsettings");
-            s.push_str(&format!("{}\t{settings}\n", p2_digest(q, a)));
+        text.push_str(&format!("-- statements {}\n", outcome.sent.len()));
+        for st in &outcome.sent {
+            let (query, settings) = st.rsplit_once('\t').expect("query\tsettings");
+            text.push_str(&format!("{}\t{settings}\n", p2_digest(query, anchor)));
         }
     }
-    s
+    text
 }
 
 /// The committed record's block for `key`: its answer, stages and sent
@@ -9115,36 +9568,36 @@ async fn t_p2_c2_a_matching_error_reads_no_side() {
     if skipping() {
         return;
     }
-    let (a, rec) = p2_subject().await;
+    let (anchor, rec) = p2_subject().await;
     let mut failures = Vec::new();
-    for (id, d, t2) in P2_STATEMENTS {
-        for (org, want_count) in [("", d), ("t2", t2)] {
+    for (id, default_count, t2) in P2_STATEMENTS {
+        for (org, want_count) in [("", default_count), ("t2", t2)] {
             let key = p2_key(id, org, None);
-            let o = rec.get(&key).unwrap_or_else(|| panic!("{key}: not run"));
+            let outcome = rec.get(&key).unwrap_or_else(|| panic!("{key}: not run"));
             let (answer, explain, sent) = p2_golden(&key);
-            if o.answer != answer {
+            if outcome.answer != answer {
                 failures.push(format!(
                     "{key}: the answer\n  got  {}\n  want {answer}",
-                    o.answer
+                    outcome.answer
                 ));
             }
-            if o.sent.len() != want_count {
+            if outcome.sent.len() != want_count {
                 failures.push(format!(
                     "{key}: {} statements, want {want_count}",
-                    o.sent.len()
+                    outcome.sent.len()
                 ));
             }
-            if o.sent != o.explain_sent {
+            if outcome.sent != outcome.explain_sent {
                 failures.push(format!(
                     "{key}: the explained request sent {:?}, the plain {:?}",
-                    o.explain_sent, o.sent
+                    outcome.explain_sent, outcome.sent
                 ));
             }
             // Every statement but a verdict is one the base sent.
             let mut base = sent.clone();
-            for st in &o.sent {
-                let (q, settings) = st.rsplit_once('\t').expect("query\tsettings");
-                if p2_is_verdict(q) {
+            for st in &outcome.sent {
+                let (query, settings) = st.rsplit_once('\t').expect("query\tsettings");
+                if p2_is_verdict(query) {
                     for want in [
                         "distributed_product_mode=local",
                         "join_algorithm=hash",
@@ -9162,7 +9615,7 @@ async fn t_p2_c2_a_matching_error_reads_no_side() {
                     }
                     continue;
                 }
-                let line = format!("{}\t{settings}", p2_digest(q, *a));
+                let line = format!("{}\t{settings}", p2_digest(query, *anchor));
                 match base.iter().position(|b| *b == line) {
                     Some(i) => {
                         base.remove(i);
@@ -9183,14 +9636,14 @@ async fn t_p2_c2_a_matching_error_reads_no_side() {
                     want_explain.push("match_verdict".to_string());
                 }
             }
-            let got_explain: Vec<String> = o
+            let got_explain: Vec<String> = outcome
                 .explain
                 .iter()
-                .map(|s| {
-                    if s.starts_with("match_verdict\t") {
+                .map(|statement| {
+                    if statement.starts_with("match_verdict\t") {
                         "match_verdict".to_string()
                     } else {
-                        s.clone()
+                        statement.clone()
                     }
                 })
                 .collect();
@@ -9216,21 +9669,21 @@ async fn t_p2_c_each_cap_band_takes_the_verdict() {
     for (id, caps) in P2_CAPS {
         for &cap in caps {
             for org in CC_TENANTS {
-                let o = rec
+                let outcome = rec
                     .get(&p2_key(id, org, Some(cap)))
                     .unwrap_or_else(|| panic!("{id} {cap}: not run"));
                 got.push_str(&format!(
                     "{id}\t{cap}\t'{org}'\t{}\t{}\n",
-                    o.outcome,
-                    o.sent.len()
+                    outcome.outcome,
+                    outcome.sent.len()
                 ));
             }
         }
     }
     let mut failures = Vec::new();
-    for (g, w) in got.lines().zip(P2_CAP_WANT.lines()) {
-        if g != w {
-            failures.push(format!("  got  {g}\n  want {w}"));
+    for (got_line, want_line) in got.lines().zip(P2_CAP_WANT.lines()) {
+        if got_line != want_line {
+            failures.push(format!("  got  {got_line}\n  want {want_line}"));
         }
     }
     assert_eq!(
@@ -9245,16 +9698,20 @@ async fn t_p2_c_each_cap_band_takes_the_verdict() {
 #[ignore = "writes the P2 record"]
 async fn regenerate_p2_lines() {
     assert!(should_run(), "set PULSUS_TEST_CLICKHOUSE=1");
-    let (a, rec) = p2_subject().await;
+    let (anchor, rec) = p2_subject().await;
     if let Ok(p) = std::env::var("P2_ANSWERS_OUT") {
-        std::fs::write(p, p2_answers_text(*a, rec)).expect("write");
+        std::fs::write(p, p2_answers_text(*anchor, rec)).expect("write");
     }
-    if let Ok(p) = std::env::var("P2_CAPS_OUT") {
-        let mut s = String::new();
-        for (k, o) in rec.iter().filter(|(k, _)| !k.ends_with("\t-")) {
-            s.push_str(&format!("{k}\t{}\t{}\n", o.outcome, o.sent.len()));
+    if let Ok(path) = std::env::var("P2_CAPS_OUT") {
+        let mut text = String::new();
+        for (key, outcome) in rec.iter().filter(|(k, _)| !k.ends_with("\t-")) {
+            text.push_str(&format!(
+                "{key}\t{}\t{}\n",
+                outcome.outcome,
+                outcome.sent.len()
+            ));
         }
-        std::fs::write(p, s).expect("write");
+        std::fs::write(path, text).expect("write");
     }
 }
 
@@ -9264,30 +9721,38 @@ async fn regenerate_p2_lines() {
 /// `{i="a"…"d", job="x"}` every 15 s for 6 h; `b` has a 3-minute and a
 /// 20-minute gap, `c` a stale marker then 10 minutes empty, `d` 30 minutes
 /// of NaN.
-async fn p4b_land(f: &Fixture) {
-    let n = 6 * HOUR / CC_SCRAPE;
-    for (t, org) in CC_TENANTS.iter().enumerate() {
-        let k = if t == 0 { 13 } else { 17 };
-        for (s, i) in ["a", "b", "c", "d"].iter().enumerate() {
-            let labels = format!(r#"{{"i":"{i}","job":"x"}}"#);
+async fn p4b_land(fixture: &Fixture) {
+    let scrapes = 6 * HOUR / CC_SCRAPE;
+    for (tenant_index, org) in CC_TENANTS.iter().enumerate() {
+        let tenant_factor = if tenant_index == 0 { 13 } else { 17 };
+        for (series_index, instance) in ["a", "b", "c", "d"].iter().enumerate() {
+            let labels = format!(r#"{{"i":"{instance}","job":"x"}}"#);
             exec(
-                &f.shard1,
-                &cc_register(org, "gs", s, &labels, 0, f.lo + CC_SCRAPE, f.hi),
+                &fixture.shard1,
+                &cc_register(
+                    org,
+                    "gs",
+                    series_index,
+                    &labels,
+                    0,
+                    fixture.lo + CC_SCRAPE,
+                    fixture.hi,
+                ),
             )
             .await;
             exec(
-                &f.shard1,
+                &fixture.shard1,
                 &format!(
                     "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
                      {CC_DIST}SELECT '{org}', toInt64(toUnixTimestamp64Milli(now64(3))), 0, 'gs', {fp}, \
                             toInt64({lo}) + toInt64(n) * {CC_SCRAPE}, \
                             multiIf(s = 2 AND n = 1160, reinterpretAsFloat64(toUInt64({stale})), \
-                                    s = 3 AND n >= 1240 AND n < 1360, nan, toFloat64(({k} * n + s) % 50)) \
-                     FROM (SELECT number AS n, {s} AS s FROM numbers(1, {n})) \
+                                    s = 3 AND n >= 1240 AND n < 1360, nan, toFloat64(({tenant_factor} * n + s) % 50)) \
+                     FROM (SELECT number AS n, {series_index} AS s FROM numbers(1, {scrapes})) \
                      WHERE NOT (s = 1 AND ((n >= 840 AND n < 852) OR (n >= 1024 AND n < 1104))) \
                        AND NOT (s = 2 AND n > 1160 AND n < 1200)",
-                    fp = cc_fp("gs", s),
-                    lo = f.lo,
+                    fp = cc_fp("gs", series_index),
+                    lo = fixture.lo,
                     stale = pulsus_model::STALE_NAN_BITS,
                 ),
             )
@@ -9297,15 +9762,15 @@ async fn p4b_land(f: &Fixture) {
 }
 
 /// The 60 s level built to `until`, then the 720 s level, on both shards.
-async fn p4b_levels_to(f: &Fixture, until: i64) {
-    build_level_to(f, until).await;
-    for node in [&f.shard1, &f.shard2] {
-        until_idle_on(node, &f.db, 720).await;
+async fn p4b_levels_to(fixture: &Fixture, until: i64) {
+    build_level_to(fixture, until).await;
+    for node in [&fixture.shard1, &fixture.shard2] {
+        until_idle_on(node, &fixture.db, 720).await;
     }
-    for r in [60, 720] {
+    for level in [60, 720] {
         exec(
-            &f.shard1b,
-            &format!("SYSTEM SYNC REPLICA {}.metric_samples_{r}s", f.db),
+            &fixture.shard1b,
+            &format!("SYSTEM SYNC REPLICA {}.metric_samples_{level}s", fixture.db),
         )
         .await;
     }
@@ -9315,8 +9780,8 @@ async fn p4b_levels_to(f: &Fixture, until: i64) {
 /// cache, and the databases it runs on.
 struct P4bCase {
     id: &'static str,
-    q: &'static str,
-    p: MetricQueryParams,
+    query: &'static str,
+    params: MetricQueryParams,
     short: bool,
     full: bool,
     cut: bool,
@@ -9326,29 +9791,29 @@ struct P4bCase {
 const P4B_DBS: [&str; 2] = ["full", "cut"];
 
 /// plan-P4b §4's requests, by the sweep's ids.
-fn p4b_cases(a: i64) -> Vec<P4bCase> {
-    let c = |id, q, p, short, full, cut| P4bCase {
+fn p4b_cases(anchor: i64) -> Vec<P4bCase> {
+    let new_case = |id, query, params, short, full, cut| P4bCase {
         id,
-        q,
-        p,
+        query,
+        params,
         short,
         full,
         cut,
     };
-    let four_h = || cc_range(a, 4 * HOUR, MIN);
+    let four_h = || cc_range(anchor, 4 * HOUR, MIN);
     let four_h_off = || MetricQueryParams {
-        start_ms: a - 4 * HOUR + 20_000,
-        end_ms: a,
+        start_ms: anchor - 4 * HOUR + 20_000,
+        end_ms: anchor,
         step_ms: 30_000,
         peer_view: None,
     };
-    let two_d = || cc_range(a, 48 * HOUR, 12 * MIN);
-    let two_d_off = || cc_range(a, 48 * HOUR, 5 * MIN);
+    let two_d = || cc_range(anchor, 48 * HOUR, 12 * MIN);
+    let two_d_off = || cc_range(anchor, 48 * HOUR, 5 * MIN);
     let b10 = "max by (job) (gs) or count(h)";
     vec![
-        c("b1", "max by (i) (gs)", four_h(), false, true, true),
-        c("b2", "max by (i) (gs)", four_h_off(), false, true, true),
-        c(
+        new_case("b1", "max by (i) (gs)", four_h(), false, true, true),
+        new_case("b2", "max by (i) (gs)", four_h_off(), false, true, true),
+        new_case(
             "b3",
             "count by (job) (gs)",
             four_h_off(),
@@ -9356,11 +9821,11 @@ fn p4b_cases(a: i64) -> Vec<P4bCase> {
             true,
             false,
         ),
-        c("b4", "min by (job) (gs)", two_d(), false, true, false),
-        c("b5", "max by (i) (gs)", two_d_off(), false, true, true),
-        c("b6", "group by (i) (gs)", two_d_off(), false, true, false),
-        c("b7", "count(gs)", four_h(), true, true, false),
-        c(
+        new_case("b4", "min by (job) (gs)", two_d(), false, true, false),
+        new_case("b5", "max by (i) (gs)", two_d_off(), false, true, true),
+        new_case("b6", "group by (i) (gs)", two_d_off(), false, true, false),
+        new_case("b7", "count(gs)", four_h(), true, true, false),
+        new_case(
             "b8",
             "max by (i) (gs) + on(i) g",
             four_h_off(),
@@ -9368,10 +9833,17 @@ fn p4b_cases(a: i64) -> Vec<P4bCase> {
             true,
             true,
         ),
-        c("b9", "count(h)", four_h(), false, true, false),
-        c("b10", b10, four_h(), false, true, false),
-        c("b11", "max by (job) (gs)", cc_instant(a), false, true, true),
-        c(
+        new_case("b9", "count(h)", four_h(), false, true, false),
+        new_case("b10", b10, four_h(), false, true, false),
+        new_case(
+            "b11",
+            "max by (job) (gs)",
+            cc_instant(anchor),
+            false,
+            true,
+            true,
+        ),
+        new_case(
             "b12",
             "max by (i) (gs) or vector(1)",
             four_h_off(),
@@ -9379,8 +9851,8 @@ fn p4b_cases(a: i64) -> Vec<P4bCase> {
             true,
             true,
         ),
-        c("b13", "max by (job) (gs)", two_d_off(), false, true, true),
-        c(
+        new_case("b13", "max by (job) (gs)", two_d_off(), false, true, true),
+        new_case(
             "b14",
             r#"max by (i) (gs) + on(i) {__name__=~"g",job="x"}"#,
             four_h(),
@@ -9388,9 +9860,9 @@ fn p4b_cases(a: i64) -> Vec<P4bCase> {
             true,
             true,
         ),
-        c("b15", b10, two_d_off(), false, true, false),
-        c("b10s", b10, four_h(), true, true, false),
-        c(
+        new_case("b15", b10, two_d_off(), false, true, false),
+        new_case("b10s", b10, four_h(), true, true, false),
+        new_case(
             "b7e",
             r#"count(gs{i="nope"}) or vector(1)"#,
             four_h_off(),
@@ -9398,7 +9870,7 @@ fn p4b_cases(a: i64) -> Vec<P4bCase> {
             true,
             true,
         ),
-        c(
+        new_case(
             "b16",
             "max by (i) (w_total)",
             two_d_off(),
@@ -9406,18 +9878,25 @@ fn p4b_cases(a: i64) -> Vec<P4bCase> {
             true,
             false,
         ),
-        c("b17", "count by (i) (gs)", four_h_off(), false, true, true),
-        c("b18", "min by (i) (gs)", two_d(), false, true, true),
-        c(
+        new_case("b17", "count by (i) (gs)", four_h_off(), false, true, true),
+        new_case("b18", "min by (i) (gs)", two_d(), false, true, true),
+        new_case(
             "b11c",
             r#"max by (job) (gs) or sum(rate(m_total{job="x"}[3h]))"#,
-            cc_instant(a),
+            cc_instant(anchor),
             false,
             true,
             true,
         ),
-        c("b11i", "max by (i) (gs)", cc_instant(a), false, true, true),
-        c(
+        new_case(
+            "b11i",
+            "max by (i) (gs)",
+            cc_instant(anchor),
+            false,
+            true,
+            true,
+        ),
+        new_case(
             "b2tail",
             "count by (job) (gs)",
             four_h_off(),
@@ -9425,7 +9904,7 @@ fn p4b_cases(a: i64) -> Vec<P4bCase> {
             true,
             true,
         ),
-        c(
+        new_case(
             "b13tail",
             "max by (job) (gs)",
             two_d_off(),
@@ -9433,17 +9912,17 @@ fn p4b_cases(a: i64) -> Vec<P4bCase> {
             true,
             true,
         ),
-        c("b5tail", "max by (i) (gs)", two_d_off(), false, true, true),
-        c(
+        new_case("b5tail", "max by (i) (gs)", two_d_off(), false, true, true),
+        new_case(
             "b4gaptail",
             "max by (i) (gs)",
-            cc_range(a - 96 * MIN, 48 * HOUR, 12 * MIN),
+            cc_range(anchor - 96 * MIN, 48 * HOUR, 12 * MIN),
             false,
             true,
             true,
         ),
-        c("b29", "gs or count(h)", four_h(), true, true, false),
-        c(
+        new_case("b29", "gs or count(h)", four_h(), true, true, false),
+        new_case(
             "bcc",
             "count(max by (i) (gs))",
             four_h(),
@@ -9451,7 +9930,7 @@ fn p4b_cases(a: i64) -> Vec<P4bCase> {
             true,
             false,
         ),
-        c(
+        new_case(
             "wb",
             "max by (job) (w_total)",
             two_d_off(),
@@ -9459,7 +9938,7 @@ fn p4b_cases(a: i64) -> Vec<P4bCase> {
             true,
             false,
         ),
-        c(
+        new_case(
             "wbg",
             "max by (job) (w_total) or count(gs)",
             two_d_off(),
@@ -9467,7 +9946,7 @@ fn p4b_cases(a: i64) -> Vec<P4bCase> {
             true,
             false,
         ),
-        c(
+        new_case(
             "wbi",
             "max by (i) (w_total)",
             two_d_off(),
@@ -9475,7 +9954,7 @@ fn p4b_cases(a: i64) -> Vec<P4bCase> {
             true,
             false,
         ),
-        c(
+        new_case(
             "wbig",
             "max by (i) (w_total) or count(h)",
             two_d_off(),
@@ -9483,14 +9962,14 @@ fn p4b_cases(a: i64) -> Vec<P4bCase> {
             true,
             false,
         ),
-        c("b10s2", b10, four_h_off(), true, true, false),
-        c("bg", "group by (job) (gs)", four_h(), false, true, true),
-        c(
+        new_case("b10s2", b10, four_h_off(), true, true, false),
+        new_case("bg", "group by (job) (gs)", four_h(), false, true, true),
+        new_case(
             "b2one",
             "count by (job) (gs)",
             MetricQueryParams {
-                start_ms: a - 6 * MIN,
-                end_ms: a - 6 * MIN,
+                start_ms: anchor - 6 * MIN,
+                end_ms: anchor - 6 * MIN,
                 step_ms: 12 * MIN,
                 peer_view: None,
             },
@@ -9570,9 +10049,9 @@ fn p4b_sample_caps(id: &str) -> &'static [u64] {
 
 /// One run's key: database, request, tenant, statement cap, sample cap.
 fn p4b_key(db: &str, id: &str, org: &str, scap: Option<u64>, cap: Option<u64>) -> String {
-    let s = scap.map_or("-".to_string(), |c| format!("text {c}"));
-    let b = cap.map_or("-".to_string(), |c| format!("max_samples {c}"));
-    format!("{db}\t{id}\ttenant '{org}'\t{s}\t{b}")
+    let text_cap = scap.map_or("-".to_string(), |c| format!("text {c}"));
+    let sample_cap = cap.map_or("-".to_string(), |c| format!("max_samples {c}"));
+    format!("{db}\t{id}\ttenant '{org}'\t{text_cap}\t{sample_cap}")
 }
 
 /// What one run of a request gave.
@@ -9624,7 +10103,7 @@ struct P4bComments {
 
 /// A request's database and caches.
 struct P4bDb {
-    f: Fixture,
+    fixture: Fixture,
     slot: Arc<LevelSlot>,
     warm: Arc<LabelCache>,
     short: Arc<LabelCache>,
@@ -9633,14 +10112,14 @@ struct P4bDb {
     user: Option<String>,
 }
 
-/// One run of `case` in `org` on `d` at statement cap `scap` and sample cap
+/// One run of `case` in `org` on `database` at statement cap `scap` and sample cap
 /// `cap`; with `detail`, also its explained and explain-only runs. A tail
 /// (an id ending `tail`) is one point at its parent's last step, through
 /// `query_whole` and `query_explain_only_whole` with its parent's compile.
 #[allow(clippy::too_many_arguments)]
 async fn p4b_run(
-    d: &P4bDb,
-    a: i64,
+    database: &P4bDb,
+    anchor: i64,
     case: &P4bCase,
     org: &str,
     scap: Option<u64>,
@@ -9651,22 +10130,26 @@ async fn p4b_run(
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let comment = format!(
         "{}_p4b_{}_{}_{}",
-        d.f.db,
+        database.fixture.db,
         case.id,
         std::process::id(),
         SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
     );
-    let cache = if case.short { &d.short } else { &d.warm };
-    let mut cfg = engine_config(&d.f.db);
+    let cache = if case.short {
+        &database.short
+    } else {
+        &database.warm
+    };
+    let mut cfg = engine_config(&database.fixture.db);
     if let Some(c) = cap {
         cfg.max_samples = c;
     }
     let engine = |comment: String| {
         let cache = Arc::clone(cache);
-        let slot = Arc::clone(&d.slot);
-        let db = d.f.db.clone();
+        let slot = Arc::clone(&database.slot);
+        let db = database.fixture.db.clone();
         let cfg = cfg.clone();
-        let user = d.user.clone();
+        let user = database.user.clone();
         async move {
             let conn = match user {
                 Some(user) => ChConnConfig {
@@ -9678,47 +10161,48 @@ async fn p4b_run(
             MetricsEngine::new(ChClient::new(conn).await.expect("connect"), cache, cfg)
                 .with_rollup_levels(slot)
                 .with_query_log_comment(&comment)
-                .with_now_ms(a + MIN)
+                .with_now_ms(anchor + MIN)
                 .with_statement_cap(scap.unwrap_or(pulsus_read::querytext::MAX_QUERY_TEXT_BYTES))
         }
     };
-    let expr = parse(case.q).expect("parses");
-    let t = cc_tenant(org);
+    let expr = parse(case.query).expect("parses");
+    let tenant = cc_tenant(org);
     let tail = case.id.ends_with("tail");
-    let p = &case.p;
-    let last = p.start_ms + (p.end_ms - p.start_ms) / p.step_ms.max(1) * p.step_ms;
+    let params = &case.params;
+    let last = params.start_ms
+        + (params.end_ms - params.start_ms) / params.step_ms.max(1) * params.step_ms;
     let tp = MetricQueryParams {
         start_ms: last,
         end_ms: last,
-        step_ms: p.step_ms,
+        step_ms: params.step_ms,
         peer_view: None,
     };
-    let answered = if tail { &tp } else { p };
+    let answered = if tail { &tp } else { params };
     let plain = {
-        let e = engine(comment.clone()).await;
+        let reader = engine(comment.clone()).await;
         if tail {
-            let whole = e.compile_whole(&expr, p);
-            e.query_whole(&t, &expr, &whole, &tp).await
+            let whole = reader.compile_whole(&expr, params);
+            reader.query_whole(&tenant, &expr, &whole, &tp).await
         } else {
-            e.query_with_facts(&t, &expr, p).await
+            reader.query_with_facts(&tenant, &expr, params).await
         }
     };
     match plain {
-        Ok((r, ann, facts)) => {
-            let (variant, series) = cc_series(&r, answered);
+        Ok((result, ann, facts)) => {
+            let (variant, series) = cc_series(&result, answered);
             out.status = "ok".to_string();
             out.charge = facts.charged_samples;
             out.answer = format!(
                 "{variant}\n{:?}\n{}",
-                ann.as_strings(case.q, 10, 10),
+                ann.as_strings(case.query, 10, 10),
                 series.join("\n")
             );
         }
-        Err(e) => {
-            let e = format!("{e:?}");
-            out.status = match e.find("MetricSamples") {
-                Some(i) => e[i..].split(')').next().unwrap_or("").to_string(),
-                None => format!("err {e}"),
+        Err(error) => {
+            let error = format!("{error:?}");
+            out.status = match error.find("MetricSamples") {
+                Some(i) => error[i..].split(')').next().unwrap_or("").to_string(),
+                None => format!("err {error}"),
             };
         }
     }
@@ -9733,43 +10217,51 @@ async fn p4b_run(
     // A tail runs through `query_whole`, which takes no explain.
     if !tail {
         let ec = format!("{comment}_e");
-        match engine(ec.clone()).await.query_explained(&t, &expr, p).await {
-            Ok((r, ann, e)) => {
-                let (variant, series) = cc_series(&r, answered);
+        match engine(ec.clone())
+            .await
+            .query_explained(&tenant, &expr, params)
+            .await
+        {
+            Ok((result, ann, explain)) => {
+                let (variant, series) = cc_series(&result, answered);
                 out.explained_status = "ok".to_string();
                 out.explained_answer = format!(
                     "{variant}\n{:?}\n{}",
-                    ann.as_strings(case.q, 10, 10),
+                    ann.as_strings(case.query, 10, 10),
                     series.join("\n")
                 );
                 out.stages = Some(
-                    e.stages
+                    explain
+                        .stages
                         .iter()
                         .map(|s| (s.name.to_string(), s.sql.clone(), s.note.clone()))
                         .collect(),
                 );
-                out.rollup = e.rollup;
-                out.plans = serde_json::to_string(&e.plans).expect("plans");
+                out.rollup = explain.rollup;
+                out.plans = serde_json::to_string(&explain.plans).expect("plans");
             }
-            Err(e) => {
-                out.plans = format!("err {e:?}");
-                let e = format!("{e:?}");
-                out.explained_status = match e.find("MetricSamples") {
-                    Some(i) => e[i..].split(')').next().unwrap_or("").to_string(),
-                    None => format!("err {e}"),
+            Err(error) => {
+                out.plans = format!("err {error:?}");
+                let error = format!("{error:?}");
+                out.explained_status = match error.find("MetricSamples") {
+                    Some(i) => error[i..].split(')').next().unwrap_or("").to_string(),
+                    None => format!("err {error}"),
                 };
             }
         }
         comments.explained = Some(ec);
     }
     let oc = format!("{comment}_o");
-    let e = engine(oc.clone()).await.explain_only();
+    let reader = engine(oc.clone()).await.explain_only();
     let got = if tail {
-        let whole = e.compile_whole(&expr, p);
-        e.query_explain_only_whole(&t, &expr, &whole, &tp, None, false)
+        let whole = reader.compile_whole(&expr, params);
+        reader
+            .query_explain_only_whole(&tenant, &expr, &whole, &tp, None, false)
             .await
     } else {
-        e.query_explain_only(&t, &expr, p, None, false).await
+        reader
+            .query_explain_only(&tenant, &expr, params, None, false)
+            .await
     };
     match got {
         Ok(eo) => {
@@ -9784,15 +10276,15 @@ async fn p4b_run(
             out.eo_statements = eo
                 .statements
                 .iter()
-                .map(|w| {
-                    let mut set: Vec<String> = w
+                .map(|statement| {
+                    let mut set: Vec<String> = statement
                         .params
                         .iter()
                         .filter(|(k, _)| P4B_LAG.contains(&k.as_str()))
                         .map(|(k, v)| format!("{k}={v}"))
                         .collect();
                     set.sort();
-                    (w.sql.clone(), set)
+                    (statement.sql.clone(), set)
                 })
                 .collect();
         }
@@ -9805,7 +10297,7 @@ async fn p4b_run(
 /// Every statement each comment under `prefix` sent, in send order, with
 /// its kept settings: one settled read of the query log for the record.
 async fn p4b_logged(
-    f: &Fixture,
+    fixture: &Fixture,
     prefix: &str,
 ) -> std::collections::HashMap<String, Vec<(String, String)>> {
     #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize)]
@@ -9814,11 +10306,11 @@ async fn p4b_logged(
         query: String,
         settings: String,
     }
-    for node in [&f.shard1, &f.shard2, &f.shard1b] {
+    for node in [&fixture.shard1, &fixture.shard2, &fixture.shard1b] {
         exec(node, "SYSTEM FLUSH LOGS").await;
     }
     let filter = format!("is_initial_query AND startsWith(log_comment, '{prefix}')");
-    settle_query_log(&[&f.shard1], &filter, 0).await;
+    settle_query_log(&[&fixture.shard1], &filter, 0).await;
     let keys = CC_SETTINGS
         .iter()
         .map(|k| format!("'{k}'"))
@@ -9832,7 +10324,7 @@ async fn p4b_logged(
            AND {filter} \
          ORDER BY log_comment, query_start_time_microseconds"
     );
-    let mut stream = f
+    let mut stream = fixture
         .shard1
         .query_stream::<Logged>(&sql, &QuerySettings::new())
         .await
@@ -9850,17 +10342,17 @@ async fn p4b_logged(
 
 /// One P4b database: created, landed (C2's fixture and `gs`), levels built
 /// to `until_off` before the anchor's end, slot and caches read.
-async fn p4b_database(db: &str, a: i64, until_off: i64) -> P4bDb {
-    let f = cc_database(db, a).await;
-    let rows = cc_land(&f).await;
-    cc_check_rows(&f, rows).await;
-    p4b_land(&f).await;
-    p4b_levels_to(&f, f.hi - until_off).await;
-    let slot = cc_slot(&f).await;
-    let warm = cc_cache_at(&f, 16 * 24 * HOUR, a + MIN).await;
-    let short = cc_cache_at(&f, HOUR, a + MIN).await;
+async fn p4b_database(db: &str, anchor: i64, until_off: i64) -> P4bDb {
+    let fixture = cc_database(db, anchor).await;
+    let rows = cc_land(&fixture).await;
+    cc_check_rows(&fixture, rows).await;
+    p4b_land(&fixture).await;
+    p4b_levels_to(&fixture, fixture.hi - until_off).await;
+    let slot = cc_slot(&fixture).await;
+    let warm = cc_cache_at(&fixture, 16 * 24 * HOUR, anchor + MIN).await;
+    let short = cc_cache_at(&fixture, HOUR, anchor + MIN).await;
     P4bDb {
-        f,
+        fixture,
         slot,
         warm,
         short,
@@ -9873,7 +10365,7 @@ async fn p4b_database(db: &str, a: i64, until_off: i64) -> P4bDb {
 /// its charge and one below; each §6 pin on `full` the same; the extra
 /// sample caps of [`p4b_sample_caps`].
 async fn p4b_record() -> (i64, std::collections::BTreeMap<String, P4bOut>) {
-    let a = cc_text_anchor().await;
+    let anchor = cc_text_anchor().await;
     let mut out = std::collections::BTreeMap::new();
     for db in P4B_DBS {
         let until_off = if db == "cut" { 40 * MIN } else { 0 };
@@ -9882,9 +10374,9 @@ async fn p4b_record() -> (i64, std::collections::BTreeMap<String, P4bOut>) {
         } else {
             pulsus_testkit::test_db("pulsus_read_it_p4b_full")
         };
-        let d = p4b_database(&name, a, until_off).await;
+        let database = p4b_database(&name, anchor, until_off).await;
         let mut runs: Vec<(String, P4bOut, P4bComments)> = Vec::new();
-        for case in p4b_cases(a) {
+        for case in p4b_cases(anchor) {
             if !(if db == "cut" { case.cut } else { case.full }) {
                 continue;
             }
@@ -9901,10 +10393,20 @@ async fn p4b_record() -> (i64, std::collections::BTreeMap<String, P4bOut>) {
                     .chain(pinned.iter().map(|c| Some(*c)))
                     .collect();
                 for scap in pins {
-                    let mut o = P4bOut::default();
-                    let c = p4b_run(&d, a, &case, org, scap, None, true, &mut o).await;
-                    let charge = (o.status == "ok").then_some(o.charge);
-                    runs.push((p4b_key(db, case.id, org, scap, None), o, c));
+                    let mut outcome = P4bOut::default();
+                    let run_comments = p4b_run(
+                        &database,
+                        anchor,
+                        &case,
+                        org,
+                        scap,
+                        None,
+                        true,
+                        &mut outcome,
+                    )
+                    .await;
+                    let charge = (outcome.status == "ok").then_some(outcome.charge);
+                    runs.push((p4b_key(db, case.id, org, scap, None), outcome, run_comments));
                     let mut caps: Vec<u64> = charge
                         .filter(|c| *c > 0)
                         .map(|c| vec![c, c - 1])
@@ -9915,39 +10417,53 @@ async fn p4b_record() -> (i64, std::collections::BTreeMap<String, P4bOut>) {
                     caps.sort_unstable();
                     caps.dedup();
                     for cap in caps {
-                        let mut o = P4bOut::default();
-                        let c = p4b_run(&d, a, &case, org, scap, Some(cap), false, &mut o).await;
-                        runs.push((p4b_key(db, case.id, org, scap, Some(cap)), o, c));
+                        let mut outcome = P4bOut::default();
+                        let run_comments = p4b_run(
+                            &database,
+                            anchor,
+                            &case,
+                            org,
+                            scap,
+                            Some(cap),
+                            false,
+                            &mut outcome,
+                        )
+                        .await;
+                        runs.push((
+                            p4b_key(db, case.id, org, scap, Some(cap)),
+                            outcome,
+                            run_comments,
+                        ));
                     }
                 }
             }
         }
-        let logged = p4b_logged(&d.f, &format!("{}_p4b_", d.f.db)).await;
+        let logged = p4b_logged(&database.fixture, &format!("{}_p4b_", database.fixture.db)).await;
         let get = |c: &str| logged.get(c).cloned().unwrap_or_default();
-        for (k, mut o, c) in runs {
-            o.sent = get(&c.plain);
-            if let Some(e) = &c.explained {
-                o.explained_sent = get(e);
+        for (key, mut outcome, run_comments) in runs {
+            outcome.sent = get(&run_comments.plain);
+            if let Some(e) = &run_comments.explained {
+                outcome.explained_sent = get(e);
             }
-            if let Some(e) = &c.only {
-                o.eo_sent = get(e).len();
+            if let Some(e) = &run_comments.only {
+                outcome.eo_sent = get(e).len();
             }
-            let (_, id, org) = p4b_fields(&k);
-            if k.ends_with("\t-\t-")
+            let (_, id, org) = p4b_fields(&key);
+            if key.ends_with("\t-\t-")
                 && let Some((op, several)) = p4b_form_case(id)
-                && let Some((node, _)) = o.sent.iter().find(|(q, _)| p4b_is_node(q))
+                && let Some((node, _)) = outcome.sent.iter().find(|(q, _)| p4b_is_node(q))
             {
-                o.forms = p4b_forms(&d.f, org, node, op, several).await;
+                outcome.forms = p4b_forms(&database.fixture, org, node, op, several).await;
             }
-            out.insert(k, o);
+            out.insert(key, outcome);
         }
         if std::env::var("P4B_KEEP").is_err() {
-            drop_database(&d.f.bootstrap, &d.f.db).await;
+            drop_database(&database.fixture.bootstrap, &database.fixture.db).await;
         } else {
-            eprintln!("P4B_KEEP: {} kept", d.f.db);
+            eprintln!("P4B_KEEP: {} kept", database.fixture.db);
         }
     }
-    (a, out)
+    (anchor, out)
 }
 
 /// `P4B_ONLY`: the request ids a break run records (all when unset).
@@ -10030,39 +10546,42 @@ fn p4b_form(sql: &str) -> String {
 /// executed explain stages; explain-only list) and the distinct node
 /// statements, the anchor's numbers and dates as tokens: what
 /// `p4b_statements.tsv` holds.
-fn p4b_statements_text(a: i64, rec: &std::collections::BTreeMap<String, P4bOut>) -> String {
+fn p4b_statements_text(anchor: i64, rec: &std::collections::BTreeMap<String, P4bOut>) -> String {
     use sha2::Digest;
-    let hash = |s: &str| -> String {
-        let t = cc_text(s, a);
-        sha2::Sha256::digest(t.as_bytes())
+    let hash = |statement: &str| -> String {
+        let rendered = cc_text(statement, anchor);
+        sha2::Sha256::digest(rendered.as_bytes())
             .iter()
             .take(8)
             .map(|b| format!("{b:02x}"))
             .collect()
     };
-    let mut s = String::new();
+    let mut out = String::new();
     let mut nodes = std::collections::BTreeMap::new();
-    for (k, o) in rec.iter().filter(|(k, _)| k.ends_with("\t-")) {
-        s.push_str(&format!("=== {k}\t{}\t{}\n", o.status, o.charge));
-        let mut sent: Vec<String> = o
+    for (key, outcome) in rec.iter().filter(|(k, _)| k.ends_with("\t-")) {
+        out.push_str(&format!(
+            "=== {key}\t{}\t{}\n",
+            outcome.status, outcome.charge
+        ));
+        let mut sent: Vec<String> = outcome
             .sent
             .iter()
             .map(|(q, set)| format!("{}\t{}\t{set}", p4b_form(q), hash(q)))
             .collect();
         // Concurrent reads have no fixed start order.
         sent.sort();
-        for l in sent {
-            s.push_str(&format!("sent\t{l}\n"));
+        for line in sent {
+            out.push_str(&format!("sent\t{line}\n"));
         }
-        for (q, _) in &o.sent {
-            if p4b_is_node(q) {
-                nodes.insert(hash(q), cc_text(q, a));
+        for (query, _) in &outcome.sent {
+            if p4b_is_node(query) {
+                nodes.insert(hash(query), cc_text(query, anchor));
             }
         }
-        if let Some(stages) = &o.stages {
-            s.push_str(&format!(
+        if let Some(stages) = &outcome.stages {
+            out.push_str(&format!(
                 "explain\trollup {}\tplans {}\n",
-                o.rollup, o.plans
+                outcome.rollup, outcome.plans
             ));
             for (name, sql, note) in stages {
                 let text = if sql.is_empty() {
@@ -10070,44 +10589,46 @@ fn p4b_statements_text(a: i64, rec: &std::collections::BTreeMap<String, P4bOut>)
                 } else if sql.contains("SELECT") {
                     format!("{}\t{}", p4b_form(sql), hash(sql))
                 } else {
-                    cc_text(sql, a)
+                    cc_text(sql, anchor)
                 };
-                s.push_str(&format!(
+                out.push_str(&format!(
                     "stage\t{name}\t{text}\t{}\n",
-                    note.as_deref().map(|n| cc_text(n, a)).unwrap_or_default()
+                    note.as_deref()
+                        .map(|n| cc_text(n, anchor))
+                        .unwrap_or_default()
                 ));
             }
         }
-        s.push_str(&format!(
+        out.push_str(&format!(
             "explain_only\t{}\tundetermined {}\tsent {}\n",
-            o.eo_status,
-            cc_text(&format!("{:?}", o.undetermined), a),
-            o.eo_sent
+            outcome.eo_status,
+            cc_text(&format!("{:?}", outcome.undetermined), anchor),
+            outcome.eo_sent
         ));
-        for (name, sql) in &o.eo_stages {
+        for (name, sql) in &outcome.eo_stages {
             let text = if sql.is_empty() {
                 "-".to_string()
             } else if sql.contains("SELECT") {
                 format!("{}\t{}", p4b_form(sql), hash(sql))
             } else {
-                cc_text(sql, a)
+                cc_text(sql, anchor)
             };
-            s.push_str(&format!("eo_stage\t{name}\t{text}\n"));
+            out.push_str(&format!("eo_stage\t{name}\t{text}\n"));
         }
-        let mut listed: Vec<String> = o
+        let mut listed: Vec<String> = outcome
             .eo_statements
             .iter()
             .map(|(q, set)| format!("{}\t{}\t{}", p4b_form(q), hash(q), set.join(",")))
             .collect();
         listed.sort();
-        for l in listed {
-            s.push_str(&format!("eo_statement\t{l}\n"));
+        for line in listed {
+            out.push_str(&format!("eo_statement\t{line}\n"));
         }
     }
-    for (h, text) in nodes {
-        s.push_str(&format!("=== node {h}\n{text}\n"));
+    for (node_digest, text) in nodes {
+        out.push_str(&format!("=== node {node_digest}\n{text}\n"));
     }
-    s
+    out
 }
 
 /// Each uncapped run's status and answer, an answer past 64 KiB as its
@@ -10115,28 +10636,28 @@ fn p4b_statements_text(a: i64, rec: &std::collections::BTreeMap<String, P4bOut>)
 /// (main's answers; the change keeps them).
 fn p4b_answers_text(rec: &std::collections::BTreeMap<String, P4bOut>) -> String {
     use sha2::Digest;
-    let mut s = String::new();
-    for (k, o) in rec.iter().filter(|(k, _)| k.ends_with("\t-\t-")) {
-        let answer = if o.answer.len() > 64 * 1024 {
-            let digest: String = sha2::Sha256::digest(o.answer.as_bytes())
+    let mut text = String::new();
+    for (key, outcome) in rec.iter().filter(|(k, _)| k.ends_with("\t-\t-")) {
+        let answer = if outcome.answer.len() > 64 * 1024 {
+            let digest: String = sha2::Sha256::digest(outcome.answer.as_bytes())
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect();
-            format!("{} lines, sha256 {digest}", o.answer.lines().count())
+            format!("{} lines, sha256 {digest}", outcome.answer.lines().count())
         } else {
-            o.answer.clone()
+            outcome.answer.clone()
         };
-        s.push_str(&format!("=== {k}\t{}\n{answer}\n", o.status));
+        text.push_str(&format!("=== {key}\t{}\n{answer}\n", outcome.status));
     }
-    s
+    text
 }
 
 /// A one-line summary of every run: status, charge, statements by form and
 /// lag, the executed explain's stage names, the explain-only list by form
 /// and its lag keys.
 fn p4b_summary_text(rec: &std::collections::BTreeMap<String, P4bOut>) -> String {
-    let mut s = String::new();
-    for (k, o) in rec {
+    let mut text = String::new();
+    for (key, outcome) in rec {
         let lag = |set: &str| {
             if set.contains("max_replica_delay_for_distributed_queries=5") {
                 "lag"
@@ -10144,18 +10665,18 @@ fn p4b_summary_text(rec: &std::collections::BTreeMap<String, P4bOut>) -> String 
                 "nolag"
             }
         };
-        let sent: Vec<String> = o
+        let sent: Vec<String> = outcome
             .sent
             .iter()
             .map(|(q, set)| format!("{}:{}", p4b_form(q), lag(set)))
             .collect();
-        let stages: Vec<String> = o
+        let stages: Vec<String> = outcome
             .stages
             .iter()
             .flatten()
-            .map(|(n, sql, note)| {
+            .map(|(name, sql, note)| {
                 format!(
-                    "{n}{}{}",
+                    "{name}{}{}",
                     if sql.contains("SELECT") {
                         format!("<{}>", p4b_form(sql))
                     } else {
@@ -10167,24 +10688,24 @@ fn p4b_summary_text(rec: &std::collections::BTreeMap<String, P4bOut>) -> String 
                 )
             })
             .collect();
-        let eo: Vec<String> = o
+        let eo: Vec<String> = outcome
             .eo_statements
             .iter()
             .map(|(q, set)| format!("{}:{}", p4b_form(q), set.len()))
             .collect();
-        s.push_str(&format!(
-            "{k}\t{}\t{}\t{}\t{}\t{}\teo {} {:?} sent {}\n",
-            o.status,
-            o.charge,
+        text.push_str(&format!(
+            "{key}\t{}\t{}\t{}\t{}\t{}\teo {} {:?} sent {}\n",
+            outcome.status,
+            outcome.charge,
             sent.join(" "),
             stages.join(" | "),
-            o.rollup,
+            outcome.rollup,
             eo.join(" "),
-            o.undetermined,
-            o.eo_sent
+            outcome.undetermined,
+            outcome.eo_sent
         ));
     }
-    s
+    text
 }
 
 /// Writes the P4b record's answers, statements and summary to
@@ -10193,32 +10714,32 @@ fn p4b_summary_text(rec: &std::collections::BTreeMap<String, P4bOut>) -> String 
 #[ignore = "writes the P4b lines"]
 async fn regenerate_p4b_lines() {
     assert!(should_run(), "set PULSUS_TEST_CLICKHOUSE=1");
-    let (a, rec) = p4b_subject().await;
+    let (anchor, rec) = p4b_subject().await;
     if let Ok(p) = std::env::var("P4B_ANSWERS_OUT") {
         std::fs::write(p, p4b_answers_text(rec)).expect("write");
     }
     if let Ok(p) = std::env::var("P4B_STATEMENTS_OUT") {
-        std::fs::write(p, p4b_statements_text(*a, rec)).expect("write");
+        std::fs::write(p, p4b_statements_text(*anchor, rec)).expect("write");
     }
     if let Ok(p) = std::env::var("P4B_SUMMARY_OUT") {
         std::fs::write(p, p4b_summary_text(rec)).expect("write");
     }
-    if let Ok(p) = std::env::var("P4B_BANDS_OUT") {
-        let mut s = String::new();
-        for (k, o) in rec.iter().filter(|(k, _)| k.ends_with("\t-")) {
-            let (db, id, org) = p4b_fields(k);
-            let Some(cap) = k.split('\t').nth(3).and_then(|c| c.strip_prefix("text ")) else {
+    if let Ok(path) = std::env::var("P4B_BANDS_OUT") {
+        let mut text = String::new();
+        for (key, outcome) in rec.iter().filter(|(k, _)| k.ends_with("\t-")) {
+            let (db, id, org) = p4b_fields(key);
+            let Some(cap) = key.split('\t').nth(3).and_then(|c| c.strip_prefix("text ")) else {
                 continue;
             };
-            let mut forms: Vec<String> = o.sent.iter().map(|(q, _)| p4b_form(q)).collect();
+            let mut forms: Vec<String> = outcome.sent.iter().map(|(q, _)| p4b_form(q)).collect();
             forms.sort();
-            s.push_str(&format!(
+            text.push_str(&format!(
                 "    (\"{id}\", \"{org}\", {cap}, {}, \"{}\"), // {db}\n",
-                o.charge,
+                outcome.charge,
                 forms.join(" ")
             ));
         }
-        std::fs::write(p, s).expect("write");
+        std::fs::write(path, text).expect("write");
     }
 }
 
@@ -10252,10 +10773,10 @@ struct P4bForms {
 }
 
 /// The text between `start` and the next `end` after it.
-fn p4b_between<'s>(s: &'s str, start: &str, end: &str) -> Option<&'s str> {
-    let i = s.find(start)? + start.len();
-    let j = s[i..].find(end)? + i;
-    Some(&s[i..j])
+fn p4b_between<'s>(text: &'s str, start: &str, end: &str) -> Option<&'s str> {
+    let from = text.find(start)? + start.len();
+    let upto = text[from..].find(end)? + from;
+    Some(&text[from..upto])
 }
 
 /// A node statement's inputs, read back from its text: its grid, members,
@@ -10283,8 +10804,9 @@ fn p4b_node_inputs(
     };
     let fps = p4b_between(sql, "CAST([", "], 'Array(UInt128)') AS fps")?
         .split(", ")
-        .map(|f| {
-            f.trim_matches('\'')
+        .map(|field| {
+            field
+                .trim_matches('\'')
                 .parse::<u128>()
                 .ok()
                 .map(|v| pulsus_model::Fingerprint::from_raw(v).sql_literal())
@@ -10316,7 +10838,7 @@ fn p4b_node_inputs(
 /// T-P4b-10 on the record's database: `sent` re-rendered from its inputs,
 /// run, and (one member a group) its per-point form run beside it.
 async fn p4b_forms(
-    f: &Fixture,
+    fixture: &Fixture,
     org: &str,
     sent: &str,
     op: pulsus_read::metrics::grouped::GroupedOp,
@@ -10348,22 +10870,22 @@ async fn p4b_forms(
         RunForm::PerPoint
     };
     let run = |sql: String| async move {
-        let mut st = f
+        let mut st = fixture
             .shard1
             .query_stream::<LevelRunRow>(&sql, &QuerySettings::new())
             .await
             .expect("the node statement");
         let mut rows = Vec::new();
-        while let Some(r) = st.next().await {
-            let r = r.expect("decode");
+        while let Some(row) = st.next().await {
+            let row = row.expect("decode");
             rows.push((
-                r.arm,
-                r.gid,
-                r.gi_start,
-                r.gi_end,
-                r.agg.to_bits(),
-                r.flags,
-                r.t,
+                row.arm,
+                row.gid,
+                row.gi_start,
+                row.gi_end,
+                row.agg.to_bits(),
+                row.flags,
+                row.t,
             ));
         }
         rows
@@ -10394,9 +10916,9 @@ fn p4b_blocks(text: &str) -> std::collections::BTreeMap<String, String> {
             if let Some(k) = key.take() {
                 out.insert(k, std::mem::take(&mut block));
             }
-            let f: Vec<&str> = head.split('\t').collect();
-            key = Some(if f.len() >= 5 {
-                f[..5].join("\t")
+            let fields: Vec<&str> = head.split('\t').collect();
+            key = Some(if fields.len() >= 5 {
+                fields[..5].join("\t")
             } else {
                 head.to_string()
             });
@@ -10415,19 +10937,19 @@ fn p4b_blocks(text: &str) -> std::collections::BTreeMap<String, String> {
 /// differing line; without `P4B_ONLY`, no golden block is missing.
 fn p4b_compare(got: &str, want: &str, file: &str, failures: &mut Vec<String>) {
     let (got, want) = (p4b_blocks(got), p4b_blocks(want));
-    for (k, g) in &got {
-        match want.get(k) {
-            Some(w) if w == g => {}
+    for (key, got_block) in &got {
+        match want.get(key) {
+            Some(w) if w == got_block => {}
             Some(w) => failures.push(format!(
-                "{file} {k}: {}",
-                p4a_first_diff(g, w).unwrap_or_default()
+                "{file} {key}: {}",
+                p4a_first_diff(got_block, w).unwrap_or_default()
             )),
-            None => failures.push(format!("{file}: {k} is not in the file")),
+            None => failures.push(format!("{file}: {key} is not in the file")),
         }
     }
     if p4b_only().is_none() {
-        for k in want.keys().filter(|k| !got.contains_key(*k)) {
-            failures.push(format!("{file}: {k} was not recorded"));
+        for key in want.keys().filter(|k| !got.contains_key(*k)) {
+            failures.push(format!("{file}: {key} was not recorded"));
         }
     }
 }
@@ -10486,11 +11008,11 @@ fn p4b_kept(db: &str, id: &str) -> bool {
 
 /// `key`'s fields: database, request, tenant.
 fn p4b_fields(key: &str) -> (&str, &str, &str) {
-    let f: Vec<&str> = key.split('\t').collect();
+    let fields: Vec<&str> = key.split('\t').collect();
     (
-        f[0],
-        f[1],
-        f[2].trim_start_matches("tenant ").trim_matches('\''),
+        fields[0],
+        fields[1],
+        fields[2].trim_start_matches("tenant ").trim_matches('\''),
     )
 }
 
@@ -10505,7 +11027,7 @@ async fn t_p4b_1_a_level_node_answers_as_main() {
     if skipping() {
         return;
     }
-    let (a, rec) = p4b_subject().await;
+    let (anchor, rec) = p4b_subject().await;
     let mut failures = Vec::new();
     p4b_compare(
         &p4b_answers_text(rec),
@@ -10514,36 +11036,38 @@ async fn t_p4b_1_a_level_node_answers_as_main() {
         &mut failures,
     );
     p4b_compare(
-        &p4b_statements_text(*a, rec),
+        &p4b_statements_text(*anchor, rec),
         include_str!("golden/promql_compiler/p4b_statements.tsv"),
         "p4b_statements.tsv",
         &mut failures,
     );
     let mut seen = 0;
-    for (k, o) in rec.iter().filter(|(k, _)| k.ends_with("\t-\t-")) {
-        let (db, id, org) = p4b_fields(k);
+    for (key, outcome) in rec.iter().filter(|(k, _)| k.ends_with("\t-\t-")) {
+        let (db, id, org) = p4b_fields(key);
         seen += 1;
-        let Some((charge, n)) = p4b_declared(db, id, org) else {
-            failures.push(format!("{k}: no declared row"));
+        let Some((charge, statements)) = p4b_declared(db, id, org) else {
+            failures.push(format!("{key}: no declared row"));
             continue;
         };
-        if (o.status.as_str(), o.charge, o.sent.len()) != ("ok", charge, n) {
+        if (outcome.status.as_str(), outcome.charge, outcome.sent.len())
+            != ("ok", charge, statements)
+        {
             failures.push(format!(
-                "{k}: {} {} in {} statements, want ok {charge} in {n}",
-                o.status,
-                o.charge,
-                o.sent.len()
+                "{key}: {} {} in {} statements, want ok {charge} in {statements}",
+                outcome.status,
+                outcome.charge,
+                outcome.sent.len()
             ));
         }
-        if o.eo_status != "ok" || o.eo_sent != 0 {
+        if outcome.eo_status != "ok" || outcome.eo_sent != 0 {
             failures.push(format!(
-                "{k}: explain-only {} sent {}",
-                o.eo_status, o.eo_sent
+                "{key}: explain-only {} sent {}",
+                outcome.eo_status, outcome.eo_sent
             ));
         }
-        let Some(stages) = &o.stages else {
+        let Some(stages) = &outcome.stages else {
             if !id.ends_with("tail") {
-                failures.push(format!("{k}: no executed explain {}", o.plans));
+                failures.push(format!("{key}: no executed explain {}", outcome.plans));
             }
             continue;
         };
@@ -10557,35 +11081,39 @@ async fn t_p4b_1_a_level_node_answers_as_main() {
             // at or before 40 minutes before it (the 60 s level is built to
             // there, the 720 s level from it).
             let note_ok = nodes.iter().any(|(_, _, note)| {
-                note.as_deref().is_some_and(|n| {
-                    let res = n
+                note.as_deref().is_some_and(|text| {
+                    let res = text
                         .strip_prefix("metric_samples_")
                         .and_then(|r| r.split_once("s_dist.last served ("))
                         .and_then(|(r, _)| r.parse::<i64>().ok());
                     let built = match (db, res) {
-                        ("cut", Some(r)) => (a - 40 * MIN).div_euclid(r * 1000) * r * 1000,
-                        _ => *a,
+                        ("cut", Some(r)) => (anchor - 40 * MIN).div_euclid(r * 1000) * r * 1000,
+                        _ => *anchor,
                     };
-                    res.is_some() && n.ends_with(&format!("], built to {built}"))
+                    res.is_some() && text.ends_with(&format!("], built to {built}"))
                 })
             });
-            if !note_ok || !o.rollup {
+            if !note_ok || !outcome.rollup {
                 failures.push(format!(
-                    "{k}: kept node note {:?}, rollup {}",
+                    "{key}: kept node note {:?}, rollup {}",
                     nodes.iter().map(|n| &n.2).collect::<Vec<_>>(),
-                    o.rollup
+                    outcome.rollup
                 ));
             }
             if stages
                 .iter()
                 .any(|(n, sql, _)| n == "rollup_piece" && sql.contains("metric_name = 'gs'"))
             {
-                failures.push(format!("{k}: a routed read of the node's selector"));
+                failures.push(format!("{key}: a routed read of the node's selector"));
             }
         }
         // `plans`: none for a routed selector, as main's.
-        if o.plans != "[]" && !id.starts_with("b11") && !id.starts_with("b2one") && id != "b14" {
-            failures.push(format!("{k}: plans {}", o.plans));
+        if outcome.plans != "[]"
+            && !id.starts_with("b11")
+            && !id.starts_with("b2one")
+            && id != "b14"
+        {
+            failures.push(format!("{key}: plans {}", outcome.plans));
         }
     }
     if p4b_only().is_none() && seen != 2 * 54 {
@@ -10605,17 +11133,17 @@ async fn t_p4b_2_the_refusal_moves_with_the_charge() {
     let (_, rec) = p4b_subject().await;
     let mut failures = Vec::new();
     let mut seen = 0;
-    for (k, o) in rec.iter().filter(|(k, _)| k.ends_with("\t-")) {
-        let (db, id, org) = p4b_fields(k);
-        let text = k.split('\t').nth(3).expect("the text cap");
+    for (key, outcome) in rec.iter().filter(|(k, _)| k.ends_with("\t-")) {
+        let (db, id, org) = p4b_fields(key);
+        let text = key.split('\t').nth(3).expect("the text cap");
         let scap = text
             .strip_prefix("text ")
             .map(|c| c.parse::<u64>().expect("a cap"));
         let charge = match (scap, p4b_declared(db, id, org)) {
             (None, Some((c, _))) => c,
-            _ => o.charge,
+            _ => outcome.charge,
         };
-        if o.status != "ok" || charge == 0 {
+        if outcome.status != "ok" || charge == 0 {
             continue;
         }
         // Every answer, at a statement cap or not, is the uncapped run's
@@ -10623,8 +11151,8 @@ async fn t_p4b_2_the_refusal_moves_with_the_charge() {
         let main = rec
             .get(&p4b_key(db, id, org, None, None))
             .map(|m| m.answer.as_str());
-        if main != Some(o.answer.as_str()) {
-            failures.push(format!("{k}: its answer is not the uncapped run's"));
+        if main != Some(outcome.answer.as_str()) {
+            failures.push(format!("{key}: its answer is not the uncapped run's"));
         }
         for (cap, want) in [
             (charge, "ok".to_string()),
@@ -10704,17 +11232,17 @@ async fn t_p4b_3_the_statements_last_events_are_the_decoders() {
     }
     let got: Vec<String> = match client.query_stream::<Ev>(&sql, &QuerySettings::new()).await {
         Ok(mut st) => {
-            let mut v = Vec::new();
-            while let Some(r) = st.next().await {
-                match r {
-                    Ok(r) => v.push(r.ev),
+            let mut decoded = Vec::new();
+            while let Some(next_row) = st.next().await {
+                match next_row {
+                    Ok(r) => decoded.push(r.ev),
                     Err(e) => {
-                        v.push(format!("the statement failed: {e}"));
+                        decoded.push(format!("the statement failed: {e}"));
                         break;
                     }
                 }
             }
-            v
+            decoded
         }
         Err(e) => vec![format!("the statement failed: {e}")],
     };
@@ -10731,16 +11259,16 @@ async fn t_p4b_3_the_statements_last_events_are_the_decoders() {
         let events: Vec<(i64, u64, bool)> = got
             .split(' ')
             .filter(|e| !e.is_empty())
-            .map(|e| {
-                let f: Vec<&str> = e.split(':').collect();
-                let stale = f[2] == "1";
+            .map(|event| {
+                let fields: Vec<&str> = event.split(':').collect();
+                let stale = fields[2] == "1";
                 // A stale event's value is never read (the statement drops it).
                 let bits = if stale {
                     0
                 } else {
-                    f[1].parse().expect("bits")
+                    fields[1].parse().expect("bits")
                 };
-                (f[0].parse().expect("time"), bits, stale)
+                (fields[0].parse().expect("time"), bits, stale)
             })
             .collect();
         if events != want {
@@ -10791,27 +11319,27 @@ async fn t_p4b_4_each_statement_kind_keeps_its_settings() {
     let (_, rec) = p4b_subject().await;
     let mut failures = Vec::new();
     let mut kinds = std::collections::BTreeMap::<&str, usize>::new();
-    for (k, o) in rec.iter().filter(|(k, _)| k.ends_with("\t-")) {
-        for (q, set) in &o.sent {
-            let kind = p4b_kind(q);
+    for (key, outcome) in rec.iter().filter(|(k, _)| k.ends_with("\t-")) {
+        for (query, set) in &outcome.sent {
+            let kind = p4b_kind(query);
             *kinds.entry(kind).or_default() += 1;
             let delay = set
                 .split(',')
                 .any(|s| s == "max_replica_delay_for_distributed_queries=5");
             match p4b_keeps_lag(kind) {
                 Some(keep) if keep == delay => {}
-                _ => failures.push(format!("{k}: sent {kind}:{} with {set:?}", q.len())),
+                _ => failures.push(format!("{key}: sent {kind}:{} with {set:?}", query.len())),
             }
         }
-        for (q, set) in &o.eo_statements {
-            let kind = p4b_kind(q);
+        for (query, set) in &outcome.eo_statements {
+            let kind = p4b_kind(query);
             let want: Vec<String> = match p4b_keeps_lag(kind) {
                 Some(true) => P4B_LAG_SET.iter().map(|s| s.to_string()).collect(),
                 Some(false) => Vec::new(),
                 None => vec!["a known kind".to_string()],
             };
             if *set != want {
-                failures.push(format!("{k}: listed {kind}:{} with {set:?}", q.len()));
+                failures.push(format!("{key}: listed {kind}:{} with {set:?}", query.len()));
             }
         }
     }
@@ -10843,46 +11371,50 @@ async fn t_p4b_6_explain_only_lists_what_the_run_sends() {
     }
     let (_, rec) = p4b_subject().await;
     let mut failures = Vec::new();
-    for (k, o) in rec.iter().filter(|(k, _)| k.ends_with("\t-")) {
-        if o.eo_status != "ok" || o.eo_sent != 0 {
+    for (key, outcome) in rec.iter().filter(|(k, _)| k.ends_with("\t-")) {
+        if outcome.eo_status != "ok" || outcome.eo_sent != 0 {
             failures.push(format!(
-                "{k}: explain-only {} sent {}",
-                o.eo_status, o.eo_sent
+                "{key}: explain-only {} sent {}",
+                outcome.eo_status, outcome.eo_sent
             ));
         }
-        for (q, _) in &o.eo_statements {
-            if !o.sent.iter().any(|(s, _)| s == q) {
-                failures.push(format!("{k}: listed {} the run did not send", p4b_form(q)));
+        for (query, _) in &outcome.eo_statements {
+            if !outcome.sent.iter().any(|(s, _)| s == query) {
+                failures.push(format!(
+                    "{key}: listed {} the run did not send",
+                    p4b_form(query)
+                ));
             }
         }
     }
     let (_, rec) = p4b_subject().await;
     for org in CC_TENANTS {
         for (id, node) in [("b13", true), ("b9", true), ("b7e", false)] {
-            let k = p4b_key("full", id, org, None, None);
-            let Some(o) = rec.get(&k) else {
+            let key = p4b_key("full", id, org, None, None);
+            let Some(outcome) = rec.get(&key) else {
                 if p4b_only().is_none() {
-                    failures.push(format!("{k}: not recorded"));
+                    failures.push(format!("{key}: not recorded"));
                 }
                 continue;
             };
-            let names: Vec<&str> = o.eo_stages.iter().map(|(n, _)| n.as_str()).collect();
+            let names: Vec<&str> = outcome.eo_stages.iter().map(|(n, _)| n.as_str()).collect();
             let entry = if node { "node 0: " } else { "selector 0: " };
-            let ok = o.undetermined.len() == 1
-                && o.undetermined[0].starts_with(entry)
+            let ok = outcome.undetermined.len() == 1
+                && outcome.undetermined[0].starts_with(entry)
                 && if node {
-                    o.eo_stages
+                    outcome
+                        .eo_stages
                         .iter()
                         .any(|(n, sql)| n == "grouped_fetch" && p4b_is_node(sql))
                         && names.contains(&"rollup_route")
                 } else {
                     names.contains(&"rollup_piece")
-                        && o.eo_stages.iter().any(|(n, sql)| {
+                        && outcome.eo_stages.iter().any(|(n, sql)| {
                             n == "pushed_aggregate" && sql == "declined: NoSeriesListed"
                         })
                 };
             if !ok {
-                failures.push(format!("{k}: {names:?} {:?}", o.undetermined));
+                failures.push(format!("{key}: {names:?} {:?}", outcome.undetermined));
             }
         }
     }
@@ -10906,33 +11438,36 @@ async fn t_p4b_8_a_late_histogram_drops_the_kept_node() {
     let mut failures = Vec::new();
     for org in CC_TENANTS {
         for id in ["b10s", "b10s2"] {
-            let k = p4b_key("full", id, org, None, None);
-            let Some(o) = rec.get(&k) else {
+            let key = p4b_key("full", id, org, None, None);
+            let Some(outcome) = rec.get(&key) else {
                 if p4b_only().is_none() {
-                    failures.push(format!("{k}: not recorded"));
+                    failures.push(format!("{key}: not recorded"));
                 }
                 continue;
             };
-            let forms: Vec<&str> = o.sent.iter().map(|(q, _)| p4b_kind(q)).collect();
+            let forms: Vec<&str> = outcome.sent.iter().map(|(q, _)| p4b_kind(q)).collect();
             let nodes = forms.iter().filter(|f| **f == "node").count();
             let last_two = forms.len() == 6
                 && forms[4..].iter().all(|f| *f == "raw grouped push")
                 && forms[..4].iter().all(|f| *f != "raw grouped push");
             if (forms.len(), nodes, last_two) != (6, 2, true) {
-                failures.push(format!("{k}: {forms:?}"));
+                failures.push(format!("{key}: {forms:?}"));
             }
             // §4's charge, and main's answer (b10s2's grid is not the
             // level's, so a node kept past the histogram answers otherwise).
             let charge = p4b_declared("full", id, org).map(|(c, _)| c);
-            let answer = format!("=== {k}\t{}\n{}\n", o.status, o.answer);
-            if o.status != "ok" || Some(o.charge) != charge || answers.get(&k) != Some(&answer) {
+            let answer = format!("=== {key}\t{}\n{}\n", outcome.status, outcome.answer);
+            if outcome.status != "ok"
+                || Some(outcome.charge) != charge
+                || answers.get(&key) != Some(&answer)
+            {
                 failures.push(format!(
-                    "{k}: {} {}, want ok {charge:?} and main's answer",
-                    o.status, o.charge
+                    "{key}: {} {}, want ok {charge:?} and main's answer",
+                    outcome.status, outcome.charge
                 ));
             }
         }
-        let Some(o) = rec.get(&p4b_key("full", "wbig", org, Some(30_350), None)) else {
+        let Some(outcome) = rec.get(&p4b_key("full", "wbig", org, Some(30_350), None)) else {
             if p4b_only().is_none() {
                 failures.push(format!("wbig 30,350 '{org}': not recorded"));
             }
@@ -10944,26 +11479,26 @@ async fn t_p4b_8_a_late_histogram_drops_the_kept_node() {
         if refused != Some("MetricSamples { cap: 30600 }") {
             failures.push(format!("wbig 30,350 '{org}' at 30,600: {refused:?}"));
         }
-        if (o.status.as_str(), o.charge, o.sent.len()) != ("ok", 30_601, 5) {
+        if (outcome.status.as_str(), outcome.charge, outcome.sent.len()) != ("ok", 30_601, 5) {
             failures.push(format!(
                 "wbig 30,350 '{org}': {} {} in {}",
-                o.status,
-                o.charge,
-                o.sent.len()
+                outcome.status,
+                outcome.charge,
+                outcome.sent.len()
             ));
         }
-        let Some(o) = rec.get(&p4b_key("full", "wbig", org, Some(54_000), None)) else {
+        let Some(outcome) = rec.get(&p4b_key("full", "wbig", org, Some(54_000), None)) else {
             continue;
         };
-        let forms: Vec<&str> = o.sent.iter().map(|(q, _)| p4b_kind(q)).collect();
+        let forms: Vec<&str> = outcome.sent.iter().map(|(q, _)| p4b_kind(q)).collect();
         let ok = forms.len() == 4
             && forms[..2] == ["node", "node"]
             && forms[2..].iter().all(|f| *f == "raw grouped push")
-            && (o.status.as_str(), o.charge) == ("ok", 21_601);
+            && (outcome.status.as_str(), outcome.charge) == ("ok", 21_601);
         if !ok {
             failures.push(format!(
                 "wbig 54,000 '{org}': {} {} {forms:?}",
-                o.status, o.charge
+                outcome.status, outcome.charge
             ));
         }
     }
@@ -12153,42 +12688,47 @@ async fn t_p4b_9_each_cap_band_takes_its_form() {
     let mut failures = Vec::new();
     let mut seen = 0;
     for (id, org, cap, charge, forms) in P4B_BANDS {
-        let k = p4b_key("full", id, org, Some(*cap), None);
-        let Some(o) = rec.get(&k) else {
+        let key = p4b_key("full", id, org, Some(*cap), None);
+        let Some(outcome) = rec.get(&key) else {
             if p4b_only().is_none() {
-                failures.push(format!("{k}: not run"));
+                failures.push(format!("{key}: not run"));
             }
             continue;
         };
         seen += 1;
-        let mut got: Vec<String> = o.sent.iter().map(|(q, _)| p4b_form(q)).collect();
+        let mut got: Vec<String> = outcome.sent.iter().map(|(q, _)| p4b_form(q)).collect();
         got.sort();
-        if (o.status.as_str(), o.charge, got.join(" ").as_str()) != ("ok", *charge, *forms) {
+        if (
+            outcome.status.as_str(),
+            outcome.charge,
+            got.join(" ").as_str(),
+        ) != ("ok", *charge, *forms)
+        {
             failures.push(format!(
-                "{k}: {} {} [{}], want ok {charge} [{forms}]",
-                o.status,
-                o.charge,
+                "{key}: {} {} [{}], want ok {charge} [{forms}]",
+                outcome.status,
+                outcome.charge,
                 got.join(" ")
             ));
         }
-        let stages = o.stages.as_deref().unwrap_or_default();
-        let sent_nodes = o.sent.iter().filter(|(q, _)| p4b_is_node(q)).count();
+        let stages = outcome.stages.as_deref().unwrap_or_default();
+        let sent_nodes = outcome.sent.iter().filter(|(q, _)| p4b_is_node(q)).count();
         let staged_nodes = stages
             .iter()
             .filter(|(n, sql, _)| n == "grouped_fetch" && p4b_is_node(sql))
             .count();
         if sent_nodes != staged_nodes {
             failures.push(format!(
-                "{k}: {staged_nodes} node stages, {sent_nodes} sent"
+                "{key}: {staged_nodes} node stages, {sent_nodes} sent"
             ));
         }
     }
     let pins: usize = p4b_cases(0)
         .iter()
-        .map(|c| {
+        .map(|case| {
             CC_TENANTS
                 .iter()
-                .map(|o| p4b_pins(c.id, o).len())
+                .map(|o| p4b_pins(case.id, o).len())
                 .sum::<usize>()
         })
         .sum();
@@ -12200,19 +12740,19 @@ async fn t_p4b_9_each_cap_band_takes_its_form() {
         if p4b_only().is_some_and(|only| !only.iter().any(|o| o == id)) {
             continue;
         }
-        let k = p4b_key("full", id, org, *scap, None);
+        let key = p4b_key("full", id, org, *scap, None);
         let status = |cap: u64| {
             rec.get(&p4b_key("full", id, org, *scap, Some(cap)))
                 .map(|c| c.status.clone())
         };
-        let charge = rec.get(&k).map(|o| (o.status.as_str(), o.charge));
+        let charge = rec.get(&key).map(|o| (o.status.as_str(), o.charge));
         if charge != Some(("ok", *change))
             || base <= change
             || status(*change).as_deref() != Some("ok")
             || status(change - 1) != Some(format!("MetricSamples {{ cap: {} }}", change - 1))
         {
             failures.push(format!(
-                "{k}: switching row: {charge:?}, at {change} {:?}, one below {:?}; the base's {base}",
+                "{key}: switching row: {charge:?}, at {change} {:?}, one below {:?}; the base's {base}",
                 status(*change),
                 status(change - 1)
             ));
@@ -12233,14 +12773,14 @@ async fn t_p4b_12_a_level_node_over_the_cap_declines_once() {
     let (_, rec) = p4b_subject().await;
     let mut failures = Vec::new();
     for org in CC_TENANTS {
-        let k = p4b_key("full", "b13", org, Some(3_700), None);
-        let Some(o) = rec.get(&k) else {
+        let key = p4b_key("full", "b13", org, Some(3_700), None);
+        let Some(outcome) = rec.get(&key) else {
             if p4b_only().is_none() {
-                failures.push(format!("{k}: not recorded"));
+                failures.push(format!("{key}: not recorded"));
             }
             continue;
         };
-        let stages = o.stages.as_deref().unwrap_or_default();
+        let stages = outcome.stages.as_deref().unwrap_or_default();
         let declines: Vec<usize> = stages
             .iter()
             .enumerate()
@@ -12255,7 +12795,7 @@ async fn t_p4b_12_a_level_node_over_the_cap_declines_once() {
             && !stages.iter().any(|(_, sql, _)| p4b_is_node(sql));
         if !ok {
             failures.push(format!(
-                "{k}: {:?}",
+                "{key}: {:?}",
                 stages
                     .iter()
                     .map(|(n, sql, _)| format!("{n} {}", &sql[..sql.len().min(40)]))
@@ -12280,86 +12820,86 @@ async fn t_p4b_10_both_forms_answer_alike() {
     if skipping() {
         return;
     }
-    let (a, rec) = p4b_subject().await;
+    let (anchor, rec) = p4b_subject().await;
     let mut failures = Vec::new();
     let mut compared = 0;
-    for (k, o) in rec.iter().filter(|(k, _)| k.ends_with("\t-\t-")) {
-        let (_, id, _) = p4b_fields(k);
+    for (key, outcome) in rec.iter().filter(|(k, _)| k.ends_with("\t-\t-")) {
+        let (_, id, _) = p4b_fields(key);
         let Some((_, several)) = p4b_form_case(id) else {
             continue;
         };
         compared += 1;
-        let Some(f) = &o.forms else {
-            failures.push(format!("{k}: no node sent"));
+        let Some(forms) = &outcome.forms else {
+            failures.push(format!("{key}: no node sent"));
             continue;
         };
-        if !f.rerendered {
-            failures.push(format!("{k}: the sent node does not re-render"));
+        if !forms.rerendered {
+            failures.push(format!("{key}: the sent node does not re-render"));
         }
-        let runs = f.rows.iter().filter(|r| r.0 == 5).count() as u64;
-        if runs != o.charge {
-            failures.push(format!("{k}: {runs} run rows, charge {}", o.charge));
+        let runs = forms.rows.iter().filter(|r| r.0 == 5).count() as u64;
+        if runs != outcome.charge {
+            failures.push(format!("{key}: {runs} run rows, charge {}", outcome.charge));
         }
-        if f.per_series == several {
-            failures.push(format!("{k}: per series {}", f.per_series));
+        if forms.per_series == several {
+            failures.push(format!("{key}: per series {}", forms.per_series));
         }
         if !several {
-            if f.other.as_ref() != Some(&f.rows) {
+            if forms.other.as_ref() != Some(&forms.rows) {
                 failures.push(format!(
-                    "{k}: the forms differ ({} and {:?} rows)",
-                    f.rows.len(),
-                    f.other.as_ref().map(Vec::len)
+                    "{key}: the forms differ ({} and {:?} rows)",
+                    forms.rows.len(),
+                    forms.other.as_ref().map(Vec::len)
                 ));
             }
             continue;
         }
         // One group: main's series, its points by step index.
-        let p = &p4b_cases(*a)
+        let params = &p4b_cases(*anchor)
             .into_iter()
             .find(|c| c.id == id)
             .expect("a case")
-            .p;
-        let points: std::collections::HashMap<i64, u64> = o
+            .params;
+        let points: std::collections::HashMap<i64, u64> = outcome
             .answer
             .lines()
             .skip(2)
             .flat_map(|l| l.split('\t').nth(1).unwrap_or("").split(' '))
             .filter_map(|pt| {
-                let (i, b) = pt.split_once(':')?;
+                let (step_index, bits) = pt.split_once(':')?;
                 Some((
-                    p.start_ms + i.parse::<i64>().ok()? * p.step_ms,
-                    u64::from_str_radix(b, 16).ok()?,
+                    params.start_ms + step_index.parse::<i64>().ok()? * params.step_ms,
+                    u64::from_str_radix(bits, 16).ok()?,
                 ))
             })
             .collect();
         // Each of main's steps reads the node's first grid point at or
         // after it (the request's steps on the level's lattice).
         let mut matched = 0;
-        for r in f.rows.iter().filter(|r| r.0 == 5) {
-            if id == "bg" && f64::from_bits(r.4) != 1.0 {
-                failures.push(format!("{k}: a group run of {}", f64::from_bits(r.4)));
+        for row in forms.rows.iter().filter(|r| r.0 == 5) {
+            if id == "bg" && f64::from_bits(row.4) != 1.0 {
+                failures.push(format!("{key}: a group run of {}", f64::from_bits(row.4)));
             }
         }
-        for (t, want) in &points {
-            if *t < f.grid.0 {
+        for (time, want) in &points {
+            if *time < forms.grid.0 {
                 continue;
             }
-            let gi = (t - f.grid.0 + f.grid.1 - 1).div_euclid(f.grid.1);
-            let Some(r) = f
+            let gi = (time - forms.grid.0 + forms.grid.1 - 1).div_euclid(forms.grid.1);
+            let Some(row) = forms
                 .rows
                 .iter()
                 .find(|r| r.0 == 5 && i64::from(r.2) <= gi && gi <= i64::from(r.3))
             else {
-                failures.push(format!("{k}: main's step {t} has no run"));
+                failures.push(format!("{key}: main's step {time} has no run"));
                 continue;
             };
             matched += 1;
-            if *want != r.4 {
-                failures.push(format!("{k}: at {t} {:x}, main {want:x}", r.4));
+            if *want != row.4 {
+                failures.push(format!("{key}: at {time} {:x}, main {want:x}", row.4));
             }
         }
         if matched == 0 {
-            failures.push(format!("{k}: no run point on main's steps"));
+            failures.push(format!("{key}: no run point on main's steps"));
         }
     }
     // b1, b5, b13, b17, bg on both databases; b3, b4, b16 on full.
@@ -12490,8 +13030,8 @@ fn p9_declared(id: &str, org: &str) -> ((u64, usize, &'static str), (u64, usize,
         "k7" => ((1_422, 2, "5,5"), (1_422, 2, "5,5")),
         "k9" => ((42, 2, "5,5"), (42, 2, "5,5")),
         "k10" => {
-            let c = if t2 { 2_833 } else { 2_478 };
-            ((c, 2, "5,5"), (c, 2, "5,5"))
+            let charge = if t2 { 2_833 } else { 2_478 };
+            ((charge, 2, "5,5"), (charge, 2, "5,5"))
         }
         "k2b" => (
             (if t2 { 11_362 } else { 9_942 }, 3, "5,5,5"),
@@ -12552,39 +13092,39 @@ async fn p9_anchor() -> i64 {
     if at <= now - MIN { at } else { at - DAY }
 }
 
-/// One P9 database: P4c's data at `a`, its levels built to the end, or
+/// One P9 database: P4c's data at `anchor`, its levels built to the end, or
 /// (`lag`) its 60 s level built to 48 minutes before it; the 16-day cache
-/// as of a minute after `a`; the engine connected as `user`.
-async fn p9_database(name: &str, a: i64, lag: bool, user: &str) -> P4bDb {
-    let f = p4_land(name, a).await;
+/// as of a minute after `anchor`; the engine connected as `user`.
+async fn p9_database(name: &str, anchor: i64, lag: bool, user: &str) -> P4bDb {
+    let fixture = p4_land(name, anchor).await;
     if lag {
-        build_level_to(&f, a - 48 * MIN).await;
-        for node in [&f.shard1, &f.shard2] {
-            until_idle_on(node, &f.db, 720).await;
+        build_level_to(&fixture, anchor - 48 * MIN).await;
+        for node in [&fixture.shard1, &fixture.shard2] {
+            until_idle_on(node, &fixture.db, 720).await;
         }
         exec(
-            &f.shard1b,
-            &format!("SYSTEM SYNC REPLICA {}.metric_samples_720s", f.db),
+            &fixture.shard1b,
+            &format!("SYSTEM SYNC REPLICA {}.metric_samples_720s", fixture.db),
         )
         .await;
     } else {
-        cc_levels(&f).await;
+        cc_levels(&fixture).await;
     }
-    p4_merge_levels(&f).await;
+    p4_merge_levels(&fixture).await;
     for stmt in [
         format!("DROP USER IF EXISTS {user}"),
         format!(
             "CREATE USER {user} IDENTIFIED WITH no_password \
              SETTINGS log_queries_cut_to_length = {P9_LOG_CUT}"
         ),
-        format!("GRANT SELECT ON {}.* TO {user}", f.db),
+        format!("GRANT SELECT ON {}.* TO {user}", fixture.db),
     ] {
-        exec(&f.shard1, &stmt).await;
+        exec(&fixture.shard1, &stmt).await;
     }
-    let slot = cc_slot(&f).await;
-    let warm = cc_cache_at(&f, 16 * 24 * HOUR, a + MIN).await;
+    let slot = cc_slot(&fixture).await;
+    let warm = cc_cache_at(&fixture, 16 * 24 * HOUR, anchor + MIN).await;
     P4bDb {
-        f,
+        fixture,
         slot,
         short: Arc::clone(&warm),
         warm,
@@ -12595,7 +13135,7 @@ async fn p9_database(name: &str, a: i64, lag: bool, user: &str) -> P4bDb {
 /// Every statement each comment under `prefix` sent, in start order, with
 /// its kept settings, start and finish (microseconds).
 async fn p9_logged(
-    f: &Fixture,
+    fixture: &Fixture,
     prefix: &str,
 ) -> std::collections::HashMap<String, Vec<(String, String, u64, u64)>> {
     #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize)]
@@ -12606,11 +13146,11 @@ async fn p9_logged(
         start: u64,
         finish: u64,
     }
-    for node in [&f.shard1, &f.shard2, &f.shard1b] {
+    for node in [&fixture.shard1, &fixture.shard2, &fixture.shard1b] {
         exec(node, "SYSTEM FLUSH LOGS").await;
     }
     let filter = format!("is_initial_query AND startsWith(log_comment, '{prefix}')");
-    settle_query_log(&[&f.shard1], &filter, 0).await;
+    settle_query_log(&[&fixture.shard1], &filter, 0).await;
     let keys = CC_SETTINGS
         .iter()
         .map(|k| format!("'{k}'"))
@@ -12626,7 +13166,7 @@ async fn p9_logged(
            AND {filter} \
          ORDER BY log_comment, query_start_time_microseconds"
     );
-    let mut stream = f
+    let mut stream = fixture
         .shard1
         .query_stream::<Logged>(&sql, &QuerySettings::new())
         .await
@@ -12652,7 +13192,7 @@ async fn p9_logged(
 fn p9_phases(sent: &[(String, String, u64, u64)]) -> Vec<Vec<(String, String)>> {
     let mut phases: Vec<Vec<(String, String)>> = Vec::new();
     let (mut first, mut last_end) = (0u64, 0u64);
-    for (q, set, start, finish) in sent {
+    for (query, set, start, finish) in sent {
         if phases.is_empty() || (*start >= last_end && start.saturating_sub(first) > 2_000) {
             phases.push(Vec::new());
             first = *start;
@@ -12661,7 +13201,7 @@ fn p9_phases(sent: &[(String, String, u64, u64)]) -> Vec<Vec<(String, String)>> 
         phases
             .last_mut()
             .expect("a phase")
-            .push((q.clone(), set.clone()));
+            .push((query.clone(), set.clone()));
     }
     phases
 }
@@ -12679,14 +13219,14 @@ struct P9Run {
 /// statement cap, at each of [`p9_caps`], at its charge (`at charge`) and
 /// one below (`below charge`).
 async fn p9_record() -> (i64, std::collections::BTreeMap<String, P9Run>) {
-    let a = p9_anchor().await;
+    let anchor = p9_anchor().await;
     let mut out = std::collections::BTreeMap::new();
     for (db, lag) in [("wide", false), ("lag", true)] {
         let name = pulsus_testkit::test_db(&format!("pulsus_read_it_p9_{db}"));
         let user = format!("{name}_log");
-        let d = p9_database(&name, a, lag, &user).await;
+        let database = p9_database(&name, anchor, lag, &user).await;
         let mut runs: Vec<(String, P4bOut, P4bComments)> = Vec::new();
-        for (id, q, instant, which) in P9_CASES {
+        for (id, query, instant, which) in P9_CASES {
             if (which == P4Db::Lag) != lag {
                 continue;
             }
@@ -12695,11 +13235,11 @@ async fn p9_record() -> (i64, std::collections::BTreeMap<String, P9Run>) {
             }
             let case = P4bCase {
                 id,
-                q,
-                p: if instant {
-                    cc_instant(a)
+                query,
+                params: if instant {
+                    cc_instant(anchor)
                 } else {
-                    cc_range(a, P4_RANGE_MIN * MIN, MIN)
+                    cc_range(anchor, P4_RANGE_MIN * MIN, MIN)
                 },
                 short: false,
                 full: !lag,
@@ -12707,14 +13247,34 @@ async fn p9_record() -> (i64, std::collections::BTreeMap<String, P9Run>) {
             };
             for org in CC_TENANTS {
                 let key = |cap: &str| format!("{db}\t{id}\t'{org}'\t{cap}");
-                let mut o = P4bOut::default();
-                let c = p4b_run(&d, a, &case, org, None, None, true, &mut o).await;
-                let charge = (o.status == "ok").then_some(o.charge);
-                runs.push((key("-"), o, c));
+                let mut outcome = P4bOut::default();
+                let run_comments = p4b_run(
+                    &database,
+                    anchor,
+                    &case,
+                    org,
+                    None,
+                    None,
+                    true,
+                    &mut outcome,
+                )
+                .await;
+                let charge = (outcome.status == "ok").then_some(outcome.charge);
+                runs.push((key("-"), outcome, run_comments));
                 for scap in p9_caps(id, org) {
-                    let mut o = P4bOut::default();
-                    let c = p4b_run(&d, a, &case, org, Some(*scap), None, true, &mut o).await;
-                    runs.push((key(&format!("text {scap}")), o, c));
+                    let mut outcome = P4bOut::default();
+                    let run_comments = p4b_run(
+                        &database,
+                        anchor,
+                        &case,
+                        org,
+                        Some(*scap),
+                        None,
+                        true,
+                        &mut outcome,
+                    )
+                    .await;
+                    runs.push((key(&format!("text {scap}")), outcome, run_comments));
                 }
                 for (tag, cap) in charge
                     .filter(|c| *c > 0)
@@ -12722,43 +13282,61 @@ async fn p9_record() -> (i64, std::collections::BTreeMap<String, P9Run>) {
                     .into_iter()
                     .flatten()
                 {
-                    let mut o = P4bOut::default();
-                    let c = p4b_run(&d, a, &case, org, None, Some(cap), true, &mut o).await;
-                    runs.push((key(tag), o, c));
+                    let mut outcome = P4bOut::default();
+                    let run_comments = p4b_run(
+                        &database,
+                        anchor,
+                        &case,
+                        org,
+                        None,
+                        Some(cap),
+                        true,
+                        &mut outcome,
+                    )
+                    .await;
+                    runs.push((key(tag), outcome, run_comments));
                 }
             }
         }
-        let logged = p9_logged(&d.f, &format!("{}_p4b_", d.f.db)).await;
+        let logged = p9_logged(&database.fixture, &format!("{}_p4b_", database.fixture.db)).await;
         let get = |c: &str| logged.get(c).cloned().unwrap_or_default();
-        for (k, mut o, c) in runs {
-            let plain = get(&c.plain);
-            o.sent = plain
+        for (run_key, mut outcome, run_comments) in runs {
+            let plain = get(&run_comments.plain);
+            outcome.sent = plain
                 .iter()
                 .map(|(q, s, ..)| (q.clone(), s.clone()))
                 .collect();
-            let explained = c.explained.as_deref().map(get).unwrap_or_default();
-            o.explained_sent = explained
+            let explained = run_comments
+                .explained
+                .as_deref()
+                .map(get)
+                .unwrap_or_default();
+            outcome.explained_sent = explained
                 .iter()
                 .map(|(q, s, ..)| (q.clone(), s.clone()))
                 .collect();
-            if let Some(e) = &c.only {
-                o.eo_sent = get(e).len();
+            if let Some(e) = &run_comments.only {
+                outcome.eo_sent = get(e).len();
             }
             let phases = p9_phases(&plain);
             let explained_phases = p9_phases(&explained);
             out.insert(
-                k,
+                run_key,
                 P9Run {
-                    out: o,
+                    out: outcome,
                     phases,
                     explained_phases,
                 },
             );
         }
-        exec(&d.f.shard1, &format!("DROP USER IF EXISTS {user}")).await;
-        drop_database(&d.f.bootstrap, &d.f.db).await;
+        exec(
+            &database.fixture.shard1,
+            &format!("DROP USER IF EXISTS {user}"),
+        )
+        .await;
+        drop_database(&database.fixture.bootstrap, &database.fixture.db).await;
     }
-    (a, out)
+    (anchor, out)
 }
 
 static P9_RECORD: tokio::sync::OnceCell<(i64, std::collections::BTreeMap<String, P9Run>)> =
@@ -12786,39 +13364,44 @@ fn p9_digest(text: &str) -> String {
 /// form and digest, note), `rollup` and `plans`; the explain-only run's
 /// stages and statements in order and its send count. `tag` names the
 /// build the lines were recorded on.
-fn p9_text(tag: &str, a: i64, rec: &std::collections::BTreeMap<String, P9Run>) -> String {
+fn p9_text(tag: &str, anchor: i64, rec: &std::collections::BTreeMap<String, P9Run>) -> String {
     let text = |sql: &str| -> String {
         if sql.is_empty() {
             "-".to_string()
         } else if sql.contains("SELECT") {
-            format!("{}\t{}", p4b_form(sql), p9_digest(&cc_text(sql, a)))
+            format!("{}\t{}", p4b_form(sql), p9_digest(&cc_text(sql, anchor)))
         } else {
-            cc_text(sql, a)
+            cc_text(sql, anchor)
         }
     };
-    let mut s = String::new();
-    for (k, r) in rec {
-        let o = &r.out;
-        let series = o.answer.lines().count().saturating_sub(2);
-        s.push_str(&format!(
-            "=== {tag}\t{k}\t{}\t{}\t{series}\t{}\n",
-            o.status,
-            o.charge,
-            p9_digest(&o.answer)
+    let mut out = String::new();
+    for (key, run) in rec {
+        let outcome = &run.out;
+        let series = outcome.answer.lines().count().saturating_sub(2);
+        out.push_str(&format!(
+            "=== {tag}\t{key}\t{}\t{}\t{series}\t{}\n",
+            outcome.status,
+            outcome.charge,
+            p9_digest(&outcome.answer)
         ));
-        for (tag, phases) in [("phase", &r.phases), ("explain_phase", &r.explained_phases)] {
-            for (n, phase) in phases.iter().enumerate() {
+        for (tag, phases) in [
+            ("phase", &run.phases),
+            ("explain_phase", &run.explained_phases),
+        ] {
+            for (phase_index, phase) in phases.iter().enumerate() {
                 let mut sent: Vec<String> = phase
                     .iter()
-                    .map(|(q, set)| format!("{}:{}:{set}", p4b_form(q), p9_digest(&cc_text(q, a))))
+                    .map(|(q, set)| {
+                        format!("{}:{}:{set}", p4b_form(q), p9_digest(&cc_text(q, anchor)))
+                    })
                     .collect();
                 sent.sort();
-                s.push_str(&format!("{tag}\t{n}\t{}\n", sent.join("; ")));
+                out.push_str(&format!("{tag}\t{phase_index}\t{}\n", sent.join("; ")));
             }
         }
-        s.push_str(&format!("explain_status\t{}\n", o.explained_status));
+        out.push_str(&format!("explain_status\t{}\n", outcome.explained_status));
         let lag: Vec<String> = {
-            let mut l: Vec<String> = o
+            let mut lines: Vec<String> = outcome
                 .sent
                 .iter()
                 .map(|(_, set)| {
@@ -12830,41 +13413,47 @@ fn p9_text(tag: &str, a: i64, rec: &std::collections::BTreeMap<String, P9Run>) -
                         .to_string()
                 })
                 .collect();
-            l.sort();
-            l
+            lines.sort();
+            lines
         };
-        s.push_str(&format!("lag\t{}\n", lag.join(",")));
-        if let Some(stages) = &o.stages {
-            s.push_str(&format!(
+        out.push_str(&format!("lag\t{}\n", lag.join(",")));
+        if let Some(stages) = &outcome.stages {
+            out.push_str(&format!(
                 "explain\t{}\trollup {}\tplans {}\n",
-                p9_digest(&o.explained_answer),
-                o.rollup,
-                o.plans
+                p9_digest(&outcome.explained_answer),
+                outcome.rollup,
+                outcome.plans
             ));
             for (name, sql, note) in stages {
-                s.push_str(&format!(
+                out.push_str(&format!(
                     "stage\t{name}\t{}\t{}\n",
                     text(sql),
-                    note.as_deref().map(|n| cc_text(n, a)).unwrap_or_default()
+                    note.as_deref()
+                        .map(|n| cc_text(n, anchor))
+                        .unwrap_or_default()
                 ));
             }
         }
-        if !o.eo_status.is_empty() {
-            s.push_str(&format!(
+        if !outcome.eo_status.is_empty() {
+            out.push_str(&format!(
                 "explain_only\t{}\tundetermined {}\tsent {}\n",
-                o.eo_status,
-                cc_text(&format!("{:?}", o.undetermined), a),
-                o.eo_sent
+                outcome.eo_status,
+                cc_text(&format!("{:?}", outcome.undetermined), anchor),
+                outcome.eo_sent
             ));
-            for (name, sql) in &o.eo_stages {
-                s.push_str(&format!("eo_stage\t{name}\t{}\n", text(sql)));
+            for (name, sql) in &outcome.eo_stages {
+                out.push_str(&format!("eo_stage\t{name}\t{}\n", text(sql)));
             }
-            for (q, set) in &o.eo_statements {
-                s.push_str(&format!("eo_statement\t{}\t{}\n", text(q), set.join(",")));
+            for (query, set) in &outcome.eo_statements {
+                out.push_str(&format!(
+                    "eo_statement\t{}\t{}\n",
+                    text(query),
+                    set.join(",")
+                ));
             }
         }
     }
-    s
+    out
 }
 
 /// `text`'s blocks of build `tag`, by key (`db, id, tenant, cap`), each
@@ -12881,9 +13470,9 @@ fn p9_blocks(text: &str, tag: &str) -> std::collections::BTreeMap<String, String
             }
             block.clear();
             if let Some(rest) = line.strip_prefix(&head) {
-                let f: Vec<&str> = rest.split('\t').collect();
-                key = Some(f[..4].join("\t"));
-                block.push_str(&f[4..].join("\t"));
+                let fields: Vec<&str> = rest.split('\t').collect();
+                key = Some(fields[..4].join("\t"));
+                block.push_str(&fields[4..].join("\t"));
                 block.push('\n');
             }
             continue;
@@ -12912,10 +13501,10 @@ fn p9_lines<'b>(block: &'b str, prefix: &str) -> Vec<&'b str> {
 async fn regenerate_p9_lines() {
     assert!(should_run(), "set PULSUS_TEST_CLICKHOUSE=1");
     let tag = std::env::var("P9_TAG").expect("P9_TAG");
-    let (a, rec) = p9_subject().await;
+    let (anchor, rec) = p9_subject().await;
     std::fs::write(
         std::env::var("P9_OUT").expect("P9_OUT"),
-        p9_text(&tag, *a, rec),
+        p9_text(&tag, *anchor, rec),
     )
     .expect("write");
 }
@@ -12940,70 +13529,74 @@ async fn t_p9_9_each_case_against_the_base() {
     if skipping() {
         return;
     }
-    let (a, rec) = p9_subject().await;
+    let (anchor, rec) = p9_subject().await;
     let golden = include_str!("golden/promql_compiler/p9_statements.tsv");
     let (base, after) = (p9_blocks(golden, "base"), p9_blocks(golden, "p9"));
-    let got = p9_blocks(&p9_text("p9", *a, rec), "p9");
+    let got = p9_blocks(&p9_text("p9", *anchor, rec), "p9");
     let mut failures = Vec::new();
     // The explained request's status and statements, phase by phase, are
     // the plain request's (kind, length, digest of the whole text,
     // settings), in every run, the budget edges included.
-    for (k, r) in rec {
+    for (key, run) in rec {
         let lines = |phases: &[Vec<(String, String)>]| -> Vec<Vec<String>> {
             phases
                 .iter()
-                .map(|p| {
-                    let mut v: Vec<String> = p
+                .map(|phase| {
+                    let mut texts: Vec<String> = phase
                         .iter()
                         .map(|(q, set)| format!("{}:{}:{set}", p4b_form(q), p9_digest(q)))
                         .collect();
-                    v.sort();
-                    v
+                    texts.sort();
+                    texts
                 })
                 .collect()
         };
-        if r.out.explained_status != r.out.status || lines(&r.explained_phases) != lines(&r.phases)
+        if run.out.explained_status != run.out.status
+            || lines(&run.explained_phases) != lines(&run.phases)
         {
             failures.push(format!(
-                "{k}: explained {} in {:?}, plain {} in {:?}",
-                r.out.explained_status,
-                lines(&r.explained_phases),
-                r.out.status,
-                lines(&r.phases)
+                "{key}: explained {} in {:?}, plain {} in {:?}",
+                run.out.explained_status,
+                lines(&run.explained_phases),
+                run.out.status,
+                lines(&run.phases)
             ));
         }
     }
     // Every statement whole in the log.
-    for (k, r) in rec {
-        for (q, _) in r.out.sent.iter().chain(&r.out.explained_sent) {
-            if q.len() >= P9_LOG_CUT {
-                failures.push(format!("{k}: a statement cut at {} bytes", q.len()));
+    for (key, run) in rec {
+        for (query, _) in run.out.sent.iter().chain(&run.out.explained_sent) {
+            if query.len() >= P9_LOG_CUT {
+                failures.push(format!("{key}: a statement cut at {} bytes", query.len()));
             }
         }
     }
     // The change's committed lines, field for field.
-    for (k, g) in &got {
-        match after.get(k) {
-            Some(w) if w == g => {}
-            Some(w) => failures.push(format!("{k}: {}", p4a_first_diff(g, w).unwrap_or_default())),
-            None => failures.push(format!("{k}: not in the change's lines")),
+    for (key, got_block) in &got {
+        match after.get(key) {
+            Some(w) if w == got_block => {}
+            Some(w) => failures.push(format!(
+                "{key}: {}",
+                p4a_first_diff(got_block, w).unwrap_or_default()
+            )),
+            None => failures.push(format!("{key}: not in the change's lines")),
         }
     }
     if p4b_only().is_none() {
-        for k in after.keys().filter(|k| !got.contains_key(*k)) {
-            failures.push(format!("{k}: not recorded"));
+        for key in after.keys().filter(|k| !got.contains_key(*k)) {
+            failures.push(format!("{key}: not recorded"));
         }
     }
     // The base's lines against the change's, as §A declares.
     let mut compared = 0;
-    for (k, w) in &after {
-        let Some(b) = base.get(k) else {
-            failures.push(format!("{k}: no base line"));
+    for (key, want_block) in &after {
+        let Some(base_block) = base.get(key) else {
+            failures.push(format!("{key}: no base line"));
             continue;
         };
         compared += 1;
-        let f: Vec<&str> = k.split('\t').collect();
-        let (id, org, cap) = (f[1], f[2].trim_matches('\''), f[3]);
+        let fields: Vec<&str> = key.split('\t').collect();
+        let (id, org, cap) = (fields[1], fields[2].trim_matches('\''), fields[3]);
         let head = |block: &str| -> Vec<String> {
             block
                 .lines()
@@ -13013,12 +13606,12 @@ async fn t_p9_9_each_case_against_the_base() {
                 .map(str::to_string)
                 .collect()
         };
-        let (hb, hw) = (head(b), head(w));
+        let (hb, hw) = (head(base_block), head(want_block));
         if P9_UNMOVED.contains(&id) {
-            if b != w {
+            if base_block != want_block {
                 failures.push(format!(
-                    "{k}: not the base's: {}",
-                    p4a_first_diff(w, b).unwrap_or_default()
+                    "{key}: not the base's: {}",
+                    p4a_first_diff(want_block, base_block).unwrap_or_default()
                 ));
             }
             continue;
@@ -13028,7 +13621,7 @@ async fn t_p9_9_each_case_against_the_base() {
         // build's own).
         let status = |h: &[String]| h[0].split(" {").next().unwrap_or("").to_string();
         if (status(&hb), &hb[2], &hb[3]) != (status(&hw), &hw[2], &hw[3]) {
-            failures.push(format!("{k}: base {hb:?}, change {hw:?}"));
+            failures.push(format!("{key}: base {hb:?}, change {hw:?}"));
         }
         for prefix in [
             "explain_only",
@@ -13037,22 +13630,23 @@ async fn t_p9_9_each_case_against_the_base() {
             "phase\t0\t",
             "explain_phase\t0\t",
         ] {
-            if p9_lines(b, prefix) != p9_lines(w, prefix) {
-                failures.push(format!("{k}: `{prefix}` lines differ from the base's"));
+            if p9_lines(base_block, prefix) != p9_lines(want_block, prefix) {
+                failures.push(format!("{key}: `{prefix}` lines differ from the base's"));
             }
         }
         if let (Some(eb), Some(ew)) = (
-            p9_lines(b, "explain\t").first(),
-            p9_lines(w, "explain\t").first(),
+            p9_lines(base_block, "explain\t").first(),
+            p9_lines(want_block, "explain\t").first(),
         ) && eb.split('\t').nth(1) != ew.split('\t').nth(1)
         {
-            failures.push(format!("{k}: explained answer {eb} / {ew}"));
+            failures.push(format!("{key}: explained answer {eb} / {ew}"));
         }
         if cap == "-" {
             let (before, change) = p9_declared(id, org);
-            for (build, h, block, (charge, n, lag)) in
-                [("base", &hb, b, before), ("change", &hw, w, change)]
-            {
+            for (build, head_fields, block, (charge, sent_count, lag)) in [
+                ("base", &hb, base_block, before),
+                ("change", &hw, want_block, change),
+            ] {
                 let statements: usize = p9_lines(block, "phase\t")
                     .iter()
                     .map(|l| l.split('\t').nth(2).unwrap_or("").split("; ").count())
@@ -13060,13 +13654,13 @@ async fn t_p9_9_each_case_against_the_base() {
                 let got_lag = p9_lines(block, "lag\t")
                     .first()
                     .map(|l| l.trim_start_matches("lag\t").to_string());
-                if (h[1].as_str(), statements, got_lag.as_deref())
-                    != (charge.to_string().as_str(), n, Some(lag))
+                if (head_fields[1].as_str(), statements, got_lag.as_deref())
+                    != (charge.to_string().as_str(), sent_count, Some(lag))
                 {
                     failures.push(format!(
-                        "{k}: {build} charged {} in {statements} statements, lag {got_lag:?}; \
-                         §A {charge} in {n}, lag {lag}",
-                        h[1]
+                        "{key}: {build} charged {} in {statements} statements, lag {got_lag:?}; \
+                         §A {charge} in {sent_count}, lag {lag}",
+                        head_fields[1]
                     ));
                 }
             }
@@ -13082,24 +13676,24 @@ async fn t_p9_9_each_case_against_the_base() {
 
 /// Registers `name`'s series `s` for `s` in `series` (labels `{"<key>":
 /// "<s>"}`) in `org` over `(first, last]`'s hours, and lands each of them
-/// `n` samples from `first` every `step`, the k-th valued 15 k: a counter
+/// `scrapes` samples from `first` every `step`, the k-th valued 15 k: a counter
 /// rising 1 a second at a 15 s step.
 #[allow(clippy::too_many_arguments)]
 async fn p9_land_counter(
-    f: &Fixture,
+    fixture: &Fixture,
     org: &str,
     name: &str,
     key: &str,
     series: std::ops::RangeInclusive<usize>,
     first: i64,
     step: i64,
-    n: i64,
+    scrapes: i64,
 ) {
     let fp = cc_fp(name, 0).replace(", 0)", ", s)");
-    let (from, hours) = cc_hours(first, first + (n - 1) * step);
+    let (from, hours) = cc_hours(first, first + (scrapes - 1) * step);
     let (lo, count) = (series.start(), series.end() - series.start() + 1);
     exec(
-        &f.shard1,
+        &fixture.shard1,
         &format!(
             "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
              {CC_DIST}SELECT '{org}', toInt64(toUnixTimestamp64Milli(now64(3))), 2, '{name}', {fp}, \
@@ -13110,12 +13704,12 @@ async fn p9_land_counter(
     )
     .await;
     exec(
-        &f.shard1,
+        &fixture.shard1,
         &format!(
             "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
              {CC_DIST}SELECT '{org}', toInt64(toUnixTimestamp64Milli(now64(3))), 0, '{name}', {fp}, \
                     toInt64({first}) + toInt64(k.number) * {step}, toFloat64(k.number) * 15 \
-             FROM (SELECT toUInt32({lo} + number) AS s FROM numbers({count})) AS w, numbers({n}) AS k"
+             FROM (SELECT toUInt32({lo} + number) AS s FROM numbers({count})) AS w, numbers({scrapes}) AS k"
         ),
     )
     .await;
@@ -13123,17 +13717,21 @@ async fn p9_land_counter(
 
 /// Registers the native-histogram metric `h` (`job="x"`) in `org` and lands
 /// one sample at each of `at`.
-async fn p9_land_h(f: &Fixture, org: &str, at: &[i64]) {
+async fn p9_land_h(fixture: &Fixture, org: &str, at: &[i64]) {
     let labels = r#"{"job":"x"}"#;
     let (first, last) = (at[0], at[at.len() - 1]);
-    exec(&f.shard1, &cc_register(org, "h", 0, labels, 1, first, last)).await;
+    exec(
+        &fixture.shard1,
+        &cc_register(org, "h", 0, labels, 1, first, last),
+    )
+    .await;
     let times = at
         .iter()
         .map(|t| t.to_string())
         .collect::<Vec<_>>()
         .join(", ");
     exec(
-        &f.shard1,
+        &fixture.shard1,
         &format!(
             "INSERT INTO metric_hist_samples_dist (org_id, fingerprint, unix_milli, schema, zero_threshold, zero_count, \
                                                    count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, \
@@ -13146,52 +13744,59 @@ async fn p9_land_h(f: &Fixture, org: &str, at: &[i64]) {
     .await;
 }
 
-/// An engine over `f` reading `cache`, with the levels of `slot` when
+/// An engine over `fixture` reading `cache`, with the levels of `slot` when
 /// given (routing off without), its clock at `now`.
 async fn p9_engine(
-    f: &Fixture,
+    fixture: &Fixture,
     cache: &Arc<LabelCache>,
     slot: Option<&Arc<LevelSlot>>,
     now: i64,
 ) -> MetricsEngine {
-    let mut e = MetricsEngine::new(
-        ChClient::new(shard1_config(&f.db)).await.expect("connect"),
+    let mut engine = MetricsEngine::new(
+        ChClient::new(shard1_config(&fixture.db))
+            .await
+            .expect("connect"),
         Arc::clone(cache),
-        engine_config(&f.db),
+        engine_config(&fixture.db),
     )
     .with_now_ms(now);
     if let Some(slot) = slot {
-        e = e.with_rollup_levels(Arc::clone(slot));
+        engine = engine.with_rollup_levels(Arc::clone(slot));
     }
-    e
+    engine
 }
 
-/// `q`'s one series over `p` on `e` in `org`: each point's time and value.
+/// `query`'s one series over `params` on `engine` in `org`: each point's time and value.
 async fn p9_points(
-    e: &MetricsEngine,
+    engine: &MetricsEngine,
     org: &str,
-    q: &str,
-    p: &MetricQueryParams,
+    query: &str,
+    params: &MetricQueryParams,
 ) -> Result<Vec<(i64, f64)>, String> {
-    let expr = parse(q).expect("parses");
-    match e.query(&cc_tenant(org), &expr, p).await {
+    let expr = parse(query).expect("parses");
+    match engine.query(&cc_tenant(org), &expr, params).await {
         Ok((QueryResult::Matrix(m), _)) if m.len() == 1 => Ok(m[0].points.clone()),
         Ok((other, _)) => Err(format!("not one series: {other:?}")),
         Err(e) => Err(format!("{e:?}")),
     }
 }
 
-/// `got` against `want(step index)` at every step of `p`, bit for bit.
+/// `got` against `want(step index)` at every step of `params`, bit for bit.
 fn p9_against(
     what: &str,
     got: &Result<Vec<(i64, f64)>, String>,
-    p: &MetricQueryParams,
+    params: &MetricQueryParams,
     want: impl Fn(usize) -> f64,
     failures: &mut Vec<String>,
 ) {
-    let steps = ((p.end_ms - p.start_ms) / p.step_ms + 1) as usize;
+    let steps = ((params.end_ms - params.start_ms) / params.step_ms + 1) as usize;
     let expected: Vec<(i64, u64)> = (0..steps)
-        .map(|k| (p.start_ms + k as i64 * p.step_ms, want(k).to_bits()))
+        .map(|step_index| {
+            (
+                params.start_ms + step_index as i64 * params.step_ms,
+                want(step_index).to_bits(),
+            )
+        })
         .collect();
     match got {
         Ok(points) => {
@@ -13230,58 +13835,74 @@ async fn t_p9_12_a_pair_landed_after_the_sweep_is_counted() {
     if skipping() {
         return;
     }
-    let e = p9_anchor().await;
-    let mut f = cc_database(
+    let end = p9_anchor().await;
+    let mut fixture = cc_database(
         &pulsus_testkit::test_db("pulsus_read_it_rollup_cluster_p9j"),
-        e,
+        end,
     )
     .await;
-    f.lo = e - 8 * HOUR;
-    let steps: Vec<i64> = (0..=360).map(|k| e - 6 * HOUR + k * MIN).collect();
-    let t0 = e - 30 * MIN;
+    fixture.lo = end - 8 * HOUR;
+    let steps: Vec<i64> = (0..=360).map(|k| end - 6 * HOUR + k * MIN).collect();
+    let t0 = end - 30 * MIN;
     for org in CC_TENANTS {
         for name in ["x", "y"] {
-            p9_land_counter(&f, org, name, "i", 0..=500, e - 8 * HOUR, 15_000, 1_921).await;
+            p9_land_counter(
+                &fixture,
+                org,
+                name,
+                "i",
+                0..=500,
+                end - 8 * HOUR,
+                15_000,
+                1_921,
+            )
+            .await;
         }
-        p9_land_h(&f, org, &steps).await;
+        p9_land_h(&fixture, org, &steps).await;
     }
-    cc_levels(&f).await;
-    let slot = cc_slot(&f).await;
-    let cache = cc_cache_at(&f, 16 * 24 * HOUR, e + MIN).await;
+    cc_levels(&fixture).await;
+    let slot = cc_slot(&fixture).await;
+    let cache = cc_cache_at(&fixture, 16 * 24 * HOUR, end + MIN).await;
     // The new pair lands after the cache's sweep.
     for org in CC_TENANTS {
         for name in ["x", "y"] {
-            p9_land_counter(&f, org, name, "i", 501..=501, t0, 15_000, 121).await;
+            p9_land_counter(&fixture, org, name, "i", 501..=501, t0, 15_000, 121).await;
         }
     }
-    let on = p9_engine(&f, &cache, Some(&slot), e + MIN).await;
-    let off = p9_engine(&f, &cache, None, e + MIN).await;
-    let p = cc_range(e, 6 * HOUR, MIN);
-    let q = "sum(rate(x[5m]) / rate(y[5m])) + count(last_over_time(h[5m]))";
+    let on = p9_engine(&fixture, &cache, Some(&slot), end + MIN).await;
+    let off = p9_engine(&fixture, &cache, None, end + MIN).await;
+    let params = cc_range(end, 6 * HOUR, MIN);
+    let query = "sum(rate(x[5m]) / rate(y[5m])) + count(last_over_time(h[5m]))";
     let control = "sum(rate(x[5m]) / rate(y[5m]))";
     let mut failures = Vec::new();
     for org in CC_TENANTS {
-        let got = p9_points(&on, org, q, &p).await;
+        let got = p9_points(&on, org, query, &params).await;
         let want = |k: usize| if k <= 330 { 502.0 } else { 503.0 };
-        p9_against(&format!("'{org}' {q}"), &got, &p, want, &mut failures);
-        let routing_off = p9_points(&off, org, q, &p).await;
         p9_against(
-            &format!("'{org}' {q}, routing off"),
-            &routing_off,
-            &p,
+            &format!("'{org}' {query}"),
+            &got,
+            &params,
             want,
             &mut failures,
         );
-        let got = p9_points(&on, org, control, &p).await;
+        let routing_off = p9_points(&off, org, query, &params).await;
+        p9_against(
+            &format!("'{org}' {query}, routing off"),
+            &routing_off,
+            &params,
+            want,
+            &mut failures,
+        );
+        let got = p9_points(&on, org, control, &params).await;
         p9_against(
             &format!("'{org}' {control}"),
             &got,
-            &p,
+            &params,
             |_| 501.0,
             &mut failures,
         );
     }
-    drop_database(&f.bootstrap, &f.db).await;
+    drop_database(&fixture.bootstrap, &fixture.db).await;
     assert!(failures.is_empty(), "T-P9-12:\n{}", failures.join("\n"));
 }
 
@@ -13300,21 +13921,21 @@ async fn t_p9_13_a_series_before_the_routed_window_is_counted() {
         return;
     }
     let now = p9_anchor().await;
-    let d = now.div_euclid(DAY) * DAY - 8 * DAY;
+    let first_day = now.div_euclid(DAY) * DAY - 8 * DAY;
     let points: Vec<i64> = (0..=84)
-        .map(|k| d + 10 * HOUR + 10 * MIN + k * 2 * HOUR)
+        .map(|k| first_day + 10 * HOUR + 10 * MIN + k * 2 * HOUR)
         .collect();
     let last = points[points.len() - 1];
-    let mut f = cc_database(
+    let mut fixture = cc_database(
         &pulsus_testkit::test_db("pulsus_read_it_rollup_cluster_p9k"),
         last,
     )
     .await;
-    f.lo = d + 8 * HOUR;
-    let a_first = d + 8 * HOUR + 10 * MIN + 15_000;
+    fixture.lo = first_day + 8 * HOUR;
+    let a_first = first_day + 8 * HOUR + 10 * MIN + 15_000;
     for org in CC_TENANTS {
         p9_land_counter(
-            &f,
+            &fixture,
             org,
             "x",
             "s",
@@ -13325,62 +13946,68 @@ async fn t_p9_13_a_series_before_the_routed_window_is_counted() {
         )
         .await;
         p9_land_counter(
-            &f,
+            &fixture,
             org,
             "x",
             "s",
             1..=1,
-            d + 8 * HOUR + 30 * MIN,
+            first_day + 8 * HOUR + 30 * MIN,
             15 * MIN,
             2,
         )
         .await;
-        p9_land_h(&f, org, &points).await;
+        p9_land_h(&fixture, org, &points).await;
     }
-    build_level_to(&f, last).await;
-    for r in [720, 7200] {
-        for node in [&f.shard1, &f.shard2] {
-            until_idle_on(node, &f.db, r).await;
+    build_level_to(&fixture, last).await;
+    for level in [720, 7200] {
+        for node in [&fixture.shard1, &fixture.shard2] {
+            until_idle_on(node, &fixture.db, level).await;
         }
         exec(
-            &f.shard1b,
-            &format!("SYSTEM SYNC REPLICA {}.metric_samples_{r}s", f.db),
+            &fixture.shard1b,
+            &format!("SYSTEM SYNC REPLICA {}.metric_samples_{level}s", fixture.db),
         )
         .await;
     }
-    let slot = cc_slot(&f).await;
-    let cache = cold_cache(&f).await;
-    let on = p9_engine(&f, &cache, Some(&slot), last + MIN).await;
-    let off = p9_engine(&f, &cache, None, last + MIN).await;
-    let p = MetricQueryParams {
+    let slot = cc_slot(&fixture).await;
+    let cache = cold_cache(&fixture).await;
+    let on = p9_engine(&fixture, &cache, Some(&slot), last + MIN).await;
+    let off = p9_engine(&fixture, &cache, None, last + MIN).await;
+    let params = MetricQueryParams {
         start_ms: points[0],
         end_ms: last,
         step_ms: 2 * HOUR,
         peer_view: None,
     };
-    let q = "count(rate(x[2h])) + count(last_over_time(h[5m]))";
+    let query = "count(rate(x[2h])) + count(last_over_time(h[5m]))";
     let control = "count(rate(x[2h]))";
     let mut failures = Vec::new();
     for org in CC_TENANTS {
         let want = |k: usize| if k == 0 { 3.0 } else { 2.0 };
-        let got = p9_points(&on, org, q, &p).await;
-        p9_against(&format!("'{org}' {q}"), &got, &p, want, &mut failures);
-        let routing_off = p9_points(&off, org, q, &p).await;
+        let got = p9_points(&on, org, query, &params).await;
         p9_against(
-            &format!("'{org}' {q}, routing off"),
+            &format!("'{org}' {query}"),
+            &got,
+            &params,
+            want,
+            &mut failures,
+        );
+        let routing_off = p9_points(&off, org, query, &params).await;
+        p9_against(
+            &format!("'{org}' {query}, routing off"),
             &routing_off,
-            &p,
+            &params,
             want,
             &mut failures,
         );
         // The control on the level route: each step takes the 2 h bucket
         // that holds it, and the last point's bucket ends after the query's
         // end, so the level answers the first 84 points.
-        let got = p9_points(&on, org, control, &p).await;
+        let got = p9_points(&on, org, control, &params).await;
         let routed = MetricQueryParams {
-            start_ms: p.start_ms,
+            start_ms: params.start_ms,
             end_ms: last - 2 * HOUR,
-            step_ms: p.step_ms,
+            step_ms: params.step_ms,
             peer_view: None,
         };
         p9_against(
@@ -13391,6 +14018,6 @@ async fn t_p9_13_a_series_before_the_routed_window_is_counted() {
             &mut failures,
         );
     }
-    drop_database(&f.bootstrap, &f.db).await;
+    drop_database(&fixture.bootstrap, &fixture.db).await;
     assert!(failures.is_empty(), "T-P9-13:\n{}", failures.join("\n"));
 }
