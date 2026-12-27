@@ -6211,6 +6211,7 @@ impl StagedForm for LevelInstant<'_, '_> {
             self.push.grid,
             place.window,
             self.push.op,
+            &self.push.steps,
             self.push.run_form(),
         )
     }
@@ -6283,6 +6284,7 @@ impl StagedForm for MemInstant<'_, '_, '_> {
             lo,
             hi,
             shape.op,
+            &shape.steps,
             self.members.cap,
             self.instant,
         )
@@ -6337,6 +6339,7 @@ impl StagedForm for MemRange<'_, '_, '_> {
             shape.grid,
             shape.range_ms,
             shape.op,
+            &shape.steps,
             shape.func,
             &self.members.r_sql,
             self.members.cap,
@@ -6377,6 +6380,7 @@ impl RawRange<'_, '_, '_> {
             shape.grid,
             shape.range_ms,
             shape.op,
+            &shape.steps,
             shape.func,
         )
     }
@@ -7897,6 +7901,7 @@ fn grouped_run_statement(
         lower_excl_ms,
         upper_incl_ms,
         push.op,
+        &push.steps,
         shape,
     )
 }
@@ -9343,6 +9348,7 @@ mod tests {
         };
         let push = || GroupedPush {
             op: GroupedOp::Max,
+            steps: super::super::grouped::ScalarSteps::NONE,
             selector: 0,
             metric_name: Some("m".to_string()),
             gids: vec![0],
@@ -9480,6 +9486,7 @@ mod tests {
         use super::super::grouped::{Grid, GroupedOp, GroupedPush, Run};
         let push = |id: u128| GroupedPush {
             op: GroupedOp::Count,
+            steps: super::super::grouped::ScalarSteps::NONE,
             selector: 0,
             metric_name: Some("m".to_string()),
             gids: vec![0],
@@ -9560,6 +9567,7 @@ mod tests {
         let fingerprints: Vec<Fingerprint> = (1..=4u128).map(Fingerprint::from_raw).collect();
         let push = GroupedPush {
             op: GroupedOp::Max,
+            steps: super::super::grouped::ScalarSteps::NONE,
             selector: 0,
             metric_name: Some("m".to_string()),
             gids: vec![0, 1, 2, 3],
@@ -9612,6 +9620,7 @@ mod tests {
         let fingerprints: Vec<Fingerprint> = (1..=1001u128).map(Fingerprint::from_raw).collect();
         let mut push = GroupedPush {
             op: GroupedOp::Max,
+            steps: super::super::grouped::ScalarSteps::NONE,
             selector: 0,
             metric_name: Some("m".to_string()),
             gids: (0..fingerprints.len() as u32).map(|i| i % 3).collect(),
@@ -11764,6 +11773,7 @@ mod tests {
             kind: StagedKind::Instant {
                 push: super::super::grouped::GroupedPush {
                     op: super::super::grouped::GroupedOp::Max,
+                    steps: super::super::grouped::ScalarSteps::NONE,
                     selector: 0,
                     metric_name: Some("m".to_string()),
                     fingerprints: Vec::new(),

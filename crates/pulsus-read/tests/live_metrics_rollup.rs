@@ -6487,6 +6487,10 @@ static DB_E3: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_
 /// `W` and outside the one ending at `T`: the answer is the routing-off
 /// value at `W`, 100, with the request's time; one statement. Beside a
 /// pushed aggregate, whose answer is at `T`, the query is answered at `T`.
+///
+/// **T-P5c-9**: so is an aggregate with a number inside, beside another
+/// selector or alone: `sum(increase(g[8h]) + 3)` answers what
+/// `sum(increase(g[8h])) + 3` does, the spike outside.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_instant_query_reads_the_level_as_of_its_built_bucket() {
     skip_unless_live!();
@@ -6535,6 +6539,7 @@ async fn an_instant_query_reads_the_level_as_of_its_built_bucket() {
     // Beside an aggregate the database answers at `T`, the other selector is
     // read as of `T` too: the spike is outside.
     let pushed = built.pushed_engine(None).await;
+    let read_in = built.pushed_engine(None).await.without_push();
     for (query, value) in [
         ("sum(rate(g[8h])) + scalar(max_over_time(g[8h]))", 1.0),
         ("max(increase(g[8h])) + scalar(max_over_time(g[8h]))", 1.0),
@@ -6543,6 +6548,14 @@ async fn an_instant_query_reads_the_level_as_of_its_built_bucket() {
         ("count(rate(g[3h])) / avg(avg_over_time(g[3h]))", 1.0),
         (
             "count(rate(g[8h]) == rate(g[8h])) + scalar(max_over_time(g[8h]))",
+            2.0,
+        ),
+        ("sum(increase(g[8h])) + 3", 3.0),
+        ("sum(increase(g[8h]) + 3)", 3.0),
+        ("count(increase(g[8h]) < 1)", 1.0),
+        ("count(rate(g[8h]) * 8) / count(rate(g[8h]))", 1.0),
+        (
+            "sum(rate(g[8h]) * 8 + 1) + scalar(max_over_time(g[8h]))",
             2.0,
         ),
     ] {
@@ -6571,6 +6584,49 @@ async fn an_instant_query_reads_the_level_as_of_its_built_bucket() {
             if notes.is_empty() && series.len() == 1 && series[0].points == [(at, 1.0)]);
         if !answered {
             failures.push(format!("one step, {query}: {got:?}, want 1 at {at}"));
+        }
+    }
+    // The newest steps alone of a range read at a level, in one bucket of it,
+    // as the read cache can ask for them: each at its own time, past the
+    // built bucket. The selector's own read stops there.
+    let newest = |start_ms: i64, end_ms: i64, step_ms: i64| MetricQueryParams {
+        start_ms,
+        end_ms,
+        step_ms,
+        peer_view: None,
+    };
+    let within = newest(watermark + 15_000, watermark + 60_000, 15_000);
+    let last = newest(at, at, 300_000);
+    let four: Vec<(i64, f64)> = (1..=4)
+        .map(|step| (watermark + step * 15_000, 1.0))
+        .collect();
+    for (query, tail, want) in [
+        ("sum(increase(g[8h])) + 3", &last, vec![(at, 3.0)]),
+        ("sum(increase(g[8h]) + 3)", &last, vec![(at, 3.0)]),
+        ("count(increase(g[8h]))", &within, four.clone()),
+        ("count(increase(g[8h]) * 2)", &within, four),
+    ] {
+        let expr = parse(query).expect("parse");
+        let whole = MetricQueryParams {
+            start_ms: tail.end_ms - 10 * HOUR,
+            ..tail.clone()
+        };
+        for (engine, want) in [(&pushed, want), (&read_in, Vec::new())] {
+            let got = engine
+                .query_whole(&tenant, &expr, &engine.compile_whole(&expr, &whole), tail)
+                .await;
+            let points = got.as_ref().map(|(result, ..)| match result {
+                QueryResult::Matrix(series) => series
+                    .iter()
+                    .flat_map(|one| one.points.clone())
+                    .collect::<Vec<_>>(),
+                other => panic!("{query}: {other:?}"),
+            });
+            if !matches!(&points, Ok(points) if *points == want) {
+                failures.push(format!(
+                    "{query} at the newest step: {got:?}, want {want:?}"
+                ));
+            }
         }
     }
     built.finish().await;
@@ -9305,6 +9361,7 @@ fn t1_render(
             lookback_ms: 300_000,
         },
         RangeAggOp::Sum,
+        &pulsus_read::metrics::grouped::ScalarSteps::NONE,
         &Counts {
             hist_parts: Some(&hist_parts),
         },

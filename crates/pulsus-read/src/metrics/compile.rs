@@ -1478,6 +1478,26 @@ mod tests {
                 pair("Aggregate(max)", "lowered")
             ]
         );
+        // T-P5c-10: a number inside the pushed aggregate is in its statement;
+        // one outside is not.
+        assert_eq!(
+            links("sum(m / 1024 > 5) * 8"),
+            vec![
+                pair("Select(0)", "lowered"),
+                pair("Binary(div)", "lowered"),
+                pair("Binary(gt)", "lowered"),
+                pair("Aggregate(sum)", "lowered"),
+                pair("Binary(mul)", "residual"),
+            ]
+        );
+        assert_eq!(
+            links("sum(m % 2)"),
+            vec![
+                pair("Select(0)", "lowered"),
+                pair("Binary(mod)", "residual"),
+                pair("Aggregate(sum)", "residual"),
+            ]
+        );
         let src = include_str!("compile.rs");
         let at = src
             .find("    fn capability(&self, link: &PqlLink")

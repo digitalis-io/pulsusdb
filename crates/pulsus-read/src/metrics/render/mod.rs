@@ -22,7 +22,7 @@ use super::charge::ChargeRule;
 use super::compiled::CompiledQuery;
 use super::exec::SideSpec;
 use super::exec::{ReadSettings, ReadShape};
-use super::grouped::{Grid, GroupedOp, PushedRangeFn, RangeAggOp};
+use super::grouped::{Grid, GroupedOp, PushedRangeFn, RangeAggOp, ScalarSteps};
 use super::shape::SidedForm;
 
 /// A PromQL statement and the facts sent with it. Built only by this
@@ -512,6 +512,7 @@ pub(in crate::metrics) fn grouped(
     lower_excl_ms: i64,
     upper_incl_ms: i64,
     op: GroupedOp,
+    steps: &ScalarSteps,
     shape: grouped::RunShape,
 ) -> Statement {
     let sql = grouped::grouped_fetch(
@@ -524,6 +525,7 @@ pub(in crate::metrics) fn grouped(
         lower_excl_ms,
         upper_incl_ms,
         op,
+        steps,
         shape,
     );
     built(
@@ -544,6 +546,7 @@ pub(in crate::metrics) fn level_grouped(
     grid: Grid,
     window: (i64, i64),
     op: GroupedOp,
+    steps: &ScalarSteps,
     form: super::grouped::RunForm,
 ) -> Statement {
     let sql = grouped::level_runs_fetch(
@@ -558,6 +561,7 @@ pub(in crate::metrics) fn level_grouped(
         grid,
         window,
         op,
+        steps,
         form,
     );
     built(
@@ -673,6 +677,7 @@ pub(in crate::metrics) fn grouped_by_mem(
     lower_excl_ms: i64,
     upper_incl_ms: i64,
     op: GroupedOp,
+    steps: &ScalarSteps,
     cap: Option<u64>,
     instant: bool,
 ) -> Statement {
@@ -688,6 +693,7 @@ pub(in crate::metrics) fn grouped_by_mem(
         lower_excl_ms,
         upper_incl_ms,
         op,
+        steps,
         cap,
         instant,
     );
@@ -716,6 +722,7 @@ pub(in crate::metrics) fn range(
     grid: Grid,
     range_ms: i64,
     op: RangeAggOp,
+    steps: &ScalarSteps,
     func: PushedRangeFn,
 ) -> Statement {
     let sql = grouped::range_aggregate_side(
@@ -730,6 +737,7 @@ pub(in crate::metrics) fn range(
         grid,
         range_ms,
         op,
+        steps,
         func,
     );
     built(
@@ -748,6 +756,7 @@ pub(in crate::metrics) fn range_by_mem(
     grid: Grid,
     range_ms: i64,
     op: RangeAggOp,
+    steps: &ScalarSteps,
     func: PushedRangeFn,
     r_sql: &str,
     cap: u64,
@@ -760,6 +769,7 @@ pub(in crate::metrics) fn range_by_mem(
         grid,
         range_ms,
         op,
+        steps,
         func,
         r_sql,
         cap,
@@ -854,6 +864,7 @@ pub(in crate::metrics) fn node(
             range.grouping.as_ref(),
             grid,
             range.op,
+            &range.steps,
             counts,
             sides[0].form.series_ids(),
         ),
@@ -1192,6 +1203,7 @@ mod tests {
                 1,
                 2,
                 GroupedOp::Max,
+                &ScalarSteps::NONE,
                 grouped::RunShape::of(grid(), 1, 2, crate::metrics::grouped::RunForm::PerPoint),
             ),
             (Samples, Some(ChargeRule::Every), one(Array), List),
@@ -1205,6 +1217,7 @@ mod tests {
                 1,
                 2,
                 GroupedOp::Max,
+                &ScalarSteps::NONE,
                 grouped::RunShape::of(grid(), 1, 2, crate::metrics::grouped::RunForm::PerPoint),
             ),
         );
@@ -1222,6 +1235,7 @@ mod tests {
                 1,
                 2,
                 GroupedOp::Max,
+                &ScalarSteps::NONE,
                 Some(9),
                 grouped::is_instant(grid(), 1, 2),
             ),
@@ -1238,6 +1252,7 @@ mod tests {
                 1,
                 2,
                 GroupedOp::Max,
+                &ScalarSteps::NONE,
                 Some(9),
                 grouped::is_instant(grid(), 1, 2),
             ),
@@ -1256,6 +1271,7 @@ mod tests {
                 grid(),
                 300_000,
                 RangeAggOp::Sum,
+                &ScalarSteps::NONE,
                 PushedRangeFn::Rate,
             ),
             (Series, Some(ChargeRule::Every), one(Lookup), Rows),
@@ -1270,6 +1286,7 @@ mod tests {
                 grid(),
                 300_000,
                 RangeAggOp::Sum,
+                &ScalarSteps::NONE,
                 PushedRangeFn::Rate,
             ),
         );
@@ -1307,6 +1324,7 @@ mod tests {
                     grid(),
                     300_000,
                     RangeAggOp::Sum,
+                    &ScalarSteps::NONE,
                     PushedRangeFn::Rate,
                 ),
                 (Series, Some(ChargeRule::Every), one(want), Rows),
@@ -1322,6 +1340,7 @@ mod tests {
                     grid(),
                     300_000,
                     RangeAggOp::Sum,
+                    &ScalarSteps::NONE,
                     PushedRangeFn::Rate,
                 ),
             );
@@ -1336,6 +1355,7 @@ mod tests {
                 grid(),
                 300_000,
                 RangeAggOp::Sum,
+                &ScalarSteps::NONE,
                 PushedRangeFn::Rate,
                 "R",
                 9,
@@ -1349,6 +1369,7 @@ mod tests {
                 grid(),
                 300_000,
                 RangeAggOp::Sum,
+                &ScalarSteps::NONE,
                 PushedRangeFn::Rate,
                 "R",
                 9,
@@ -1403,6 +1424,7 @@ mod tests {
         };
         let range = |grouping: Option<Grouping>| super::super::grouped::RangeShape {
             op: RangeAggOp::Sum,
+            steps: ScalarSteps::NONE,
             func: PushedRangeFn::Rate,
             selector: 0,
             metric_name: Some("m".to_string()),
@@ -1441,6 +1463,7 @@ mod tests {
                 grouping.as_ref(),
                 grid(),
                 RangeAggOp::Sum,
+                &ScalarSteps::NONE,
                 &counts,
                 form.series_ids(),
             )
@@ -1627,6 +1650,7 @@ mod tests {
                 grid(),
                 (1, 2),
                 GroupedOp::Max,
+                &ScalarSteps::NONE,
                 per_point,
             ),
             (Samples, Some(ChargeRule::LevelRuns), one(Array), List),
@@ -1642,6 +1666,7 @@ mod tests {
                 grid(),
                 (1, 2),
                 GroupedOp::Max,
+                &ScalarSteps::NONE,
                 per_point,
             ),
         );
@@ -2102,6 +2127,7 @@ mod tests {
                                 grid,
                                 300_000,
                                 RangeAggOp::Sum,
+                                &ScalarSteps::NONE,
                                 PushedRangeFn::Rate,
                                 &r_sql,
                                 300,
@@ -2225,6 +2251,7 @@ mod tests {
                             lo,
                             hi,
                             op,
+                            &ScalarSteps::NONE,
                             grouped::RunShape::of(
                                 grid,
                                 lo,
@@ -2249,6 +2276,7 @@ mod tests {
                                     lo,
                                     hi,
                                     op,
+                                    &ScalarSteps::NONE,
                                     Some(50_000),
                                     grouped::is_instant(grid, lo, hi),
                                 ),
@@ -2285,6 +2313,7 @@ mod tests {
                                         grid,
                                         300_000,
                                         op,
+                                        &ScalarSteps::NONE,
                                         func,
                                     ),
                                 );
@@ -2299,6 +2328,7 @@ mod tests {
                                     grid,
                                     300_000,
                                     op,
+                                    &ScalarSteps::NONE,
                                     func,
                                     &r_sql,
                                     300,
@@ -2342,6 +2372,7 @@ mod tests {
                         for (gn, gr) in &groupings {
                             let shape = RangeShape {
                                 op: RangeAggOp::Sum,
+                                steps: ScalarSteps::NONE,
                                 func,
                                 selector: 0,
                                 metric_name: Some("m_total".to_string()),
@@ -3057,7 +3088,7 @@ mod tests {
                 "range_agg_expression",
                 "mean_fold",
                 "member_rank",
-                "VALUES_IN_ORDER",
+                "values_in_order",
                 "write_folded_points",
                 "rank_columns",
                 "LevelRead",

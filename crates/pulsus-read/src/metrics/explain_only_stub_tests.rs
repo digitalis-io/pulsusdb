@@ -6476,6 +6476,94 @@ mod split_lookup {
             }
         }
 
+        /// **T-P5c-4**: any aggregation with a number inside, whose rows show a
+        /// histogram member, is declined and its selector read in, for a
+        /// number may drop, scale or annotate it; raw one more statement, at
+        /// a level pushed again raw first. Over floats it is one statement.
+        #[tokio::test]
+        async fn t_p5c_4_a_number_over_histograms_reads_its_selector_in() {
+            let paired = "(SELECT toUInt8(3) AS arm";
+            let mut failures = Vec::new();
+            for op in ["sum", "avg", "min", "max", "count", "group"] {
+                for inside in ["m * 8", "m > 0.01", "-m"] {
+                    for (case, routed, flags, want) in [
+                        ("float", false, 1u8, 1usize),
+                        ("histogram", false, 2, 2),
+                        ("mixed", false, 3, 2),
+                        ("level", true, 2, 3),
+                    ] {
+                        let mode = Mode::Needles {
+                            routes: vec![
+                                ("metric_samples_720s", level_hist_n(1)),
+                                (paired, Reply::Empty(paired_header())),
+                            ],
+                            otherwise: raw_instant_run(flags),
+                        };
+                        for org in [None, Some("t2")] {
+                            let query = format!("{op} by (job) ({inside})");
+                            let (got, sent) = run(mode.clone(), &query, org, routed, 1_000).await;
+                            let read_in = sent.iter().filter(|sql| sql.contains(paired)).count();
+                            let falls_back = usize::from(flags != 1);
+                            if got.is_err() || (sent.len(), read_in) != (want, falls_back) {
+                                failures.push(format!(
+                                    "{case} {query} {org:?}: {got:?}, {} sent, {read_in} read in",
+                                    sent.len()
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(failures.is_empty(), "T-P5c-4:\n{}", failures.join("\n"));
+        }
+
+        /// **T-P5c-5**: an explain-only run names a node with a number inside
+        /// as one whose selector may be read in, whatever its aggregation,
+        /// sends nothing, and names the decline of an operator no statement
+        /// computes.
+        #[tokio::test]
+        async fn t_p5c_5_explain_only_names_a_number_inside() {
+            for (query, undetermined, declined) in [
+                ("max by (job) (m)", 0, None),
+                ("max by (job) (m * 8)", 1, None),
+                ("count by (job) (m > 0.01)", 1, None),
+                ("sum by (job) (-m)", 1, None),
+                ("sum by (job) (m % 2)", 0, Some("declined: Operator")),
+                ("sum by (job) (m * time())", 0, None),
+            ] {
+                let answering = StubServer::start(Mode::Code(60));
+                let labels = StubServer::start(Mode::Code(60));
+                let engine = engine_over(
+                    &answering,
+                    cache(&labels, 1_000, 200).await,
+                    metrics_config(),
+                )
+                .await
+                .explain_only();
+                let expr = pulsus_promql::parse(query).expect("parses");
+                let answer = engine
+                    .query_explain_only(&tenant(None), &expr, &grid(), None, false)
+                    .await
+                    .expect("explains");
+                let of_node = answer
+                    .explain
+                    .undetermined
+                    .iter()
+                    .filter(|entry| entry.starts_with("node "))
+                    .count();
+                assert_eq!(of_node, undetermined, "{query}: {:?}", answer.explain);
+                let stage = answer
+                    .explain
+                    .stages
+                    .iter()
+                    .find(|stage| stage.name == "pushed_aggregate")
+                    .map(|stage| stage.sql.as_str());
+                assert_eq!(stage, declined, "{query}");
+                assert_eq!(answer.statements.len(), 1, "{query}");
+                assert_eq!(answering.answered(), 0, "{query}: a statement was sent");
+            }
+        }
+
         /// **T-P9-10**: an instant whose level node lists no series (kept with
         /// no statement, P3-cut) in a query `h` makes raw: the recorded empty
         /// list stays empty, so its raw push sends nothing, as the routing-off

@@ -2963,7 +2963,7 @@ async fn prom_api_query_parameters_issue_499() {
     for (query, needle) in [
         ("count(p499)", "%900000 AS lookback%".to_string()),
         (
-            "count(p499%20*%201)",
+            "count(abs(p499))",
             format!("%unix_milli > {}%", t - 900_000),
         ),
     ] {

@@ -504,6 +504,7 @@ fn level_statement(
         c.grouping.as_ref(),
         grid,
         c.op,
+        &pulsus_read::metrics::grouped::ScalarSteps::NONE,
         &Counts {
             hist_parts: Some(&hist_parts),
         },
@@ -592,6 +593,7 @@ fn render(fx: &Fixture, c: &Case) -> Rendered {
         c.grouping.as_ref(),
         grid,
         c.op,
+        &pulsus_read::metrics::grouped::ScalarSteps::NONE,
         &Counts {
             hist_parts: Some(&hist_parts),
         },
@@ -1766,6 +1768,7 @@ async fn l4_every_statement_folds_its_members_in_id_order() {
                 None,
                 grid,
                 RangeAggOp::Sum,
+                &pulsus_read::metrics::grouped::ScalarSteps::NONE,
                 &Counts {
                     hist_parts: Some(&hist_parts),
                 },

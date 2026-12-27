@@ -1438,7 +1438,7 @@ mod tests {
     #[tokio::test]
     async fn only_a_one_table_statement_carries_the_lag_guard() {
         use crate::metrics::exec::{ReadSettings, ReadShape};
-        use crate::metrics::grouped::{Grid, GroupedOp};
+        use crate::metrics::grouped::{Grid, GroupedOp, ScalarSteps};
         use pulsus_model::{Fingerprint, Tenant};
         const KEYS: [(&str, &str); 3] = [
             ("max_replica_delay_for_distributed_queries", "30"),
@@ -1466,6 +1466,7 @@ mod tests {
             1_782_906_900_000,
             1_782_910_800_000,
             GroupedOp::Max,
+            &ScalarSteps::NONE,
             crate::metrics::render::grouped::RunShape::PerPoint,
         );
         assert!(grouped.contains("fingerprint IN (fps)"), "{grouped}");
