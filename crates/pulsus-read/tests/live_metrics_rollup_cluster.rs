@@ -158,6 +158,8 @@ fn first_level_insert(ctx: &RenderCtx, lo: i64, hi: i64) -> String {
 /// series are scraped over.
 struct Fixture {
     db: String,
+    /// The record reading it, where several share one ([`CcShared`]).
+    reader: &'static str,
     ctx: RenderCtx,
     bootstrap: ChClient,
     shard1: Arc<ChClient>,
@@ -287,6 +289,7 @@ async fn fixture(db: String, metrics: &[(&str, u32)], sharded: bool) -> Fixture 
     }
     Fixture {
         db,
+        reader: "",
         ctx,
         bootstrap,
         shard1,
@@ -2308,6 +2311,7 @@ async fn cc_database(db: &str, end: i64) -> Fixture {
     let [shard1, shard2, shard1b] = empty_database(&bootstrap, &ctx).await;
     Fixture {
         db: db.to_string(),
+        reader: "",
         ctx,
         bootstrap,
         shard1,
@@ -2333,6 +2337,88 @@ async fn cc_levels(f: &Fixture) {
         )
         .await;
     }
+}
+
+/// C2's data and both its levels, in one database for every record that only
+/// reads them: loaded by the first of its `readers`, dropped with the last.
+struct CcShared {
+    name: pulsus_testkit::TestDb,
+    readers: usize,
+    /// The loaded fixture, and how many readers have finished.
+    state: tokio::sync::Mutex<(Option<Fixture>, usize)>,
+}
+
+/// [`CcShared`] at [`cc_full_anchor`]: the baseline, P3cut's `full`, T-P4e-8 and
+/// T8-C.
+static CC_FULL: CcShared = CcShared::new("pulsus_read_it_cc_full", 4);
+
+/// [`CcShared`] at [`cc_text_anchor`]: P4a and P4a2.
+static CC_FULL_TEXT: CcShared = CcShared::new("pulsus_read_it_cc_full_text", 2);
+
+impl CcShared {
+    const fn new(name: &'static str, readers: usize) -> Self {
+        Self {
+            name: pulsus_testkit::TestDb::new(name),
+            readers,
+            state: tokio::sync::Mutex::const_new((None, 0)),
+        }
+    }
+
+    /// The fixture for the record `reader`, which names its comments. The
+    /// first to ask loads it, ending at `end`.
+    async fn lease(&self, reader: &'static str, end: i64) -> Fixture {
+        let mut state = self.state.lock().await;
+        if state.0.is_none() {
+            let loaded = cc_database(self.name.name(), end).await;
+            let rows = cc_land(&loaded).await;
+            cc_check_rows(&loaded, rows).await;
+            cc_levels(&loaded).await;
+            state.0 = Some(loaded);
+        }
+        let loaded = state.0.as_ref().expect("loaded above");
+        assert_eq!(loaded.hi, end, "{}: one anchor", loaded.db);
+        Fixture {
+            db: loaded.db.clone(),
+            reader,
+            ctx: loaded.ctx.clone(),
+            bootstrap: ChClient::new(shard1_config("default"))
+                .await
+                .expect("bootstrap"),
+            shard1: Arc::clone(&loaded.shard1),
+            shard2: Arc::clone(&loaded.shard2),
+            shard1b: Arc::clone(&loaded.shard1b),
+            mid: loaded.mid,
+            lo: loaded.lo,
+            hi: loaded.hi,
+        }
+    }
+
+    /// One reader has finished.
+    async fn release(&self) {
+        let mut state = self.state.lock().await;
+        state.1 += 1;
+        if state.1 == self.readers
+            && let Some(loaded) = state.0.take()
+        {
+            drop_database(&loaded.bootstrap, &loaded.db).await;
+        }
+    }
+}
+
+/// [`CC_FULL`]'s anchor, read once a binary: its readers' other databases end
+/// at it too.
+async fn cc_full_anchor() -> i64 {
+    static ANCHOR: tokio::sync::OnceCell<i64> = tokio::sync::OnceCell::const_new();
+    *ANCHOR
+        .get_or_init(|| async {
+            cc_anchor(
+                &ChClient::new(shard1_config("default"))
+                    .await
+                    .expect("connect"),
+            )
+            .await
+        })
+        .await
 }
 
 const CC_DIST: &str = "SETTINGS insert_distributed_sync = 1 ";
@@ -3286,7 +3372,7 @@ fn cc_requests<Case>(cases: &[Case]) -> Vec<(&Case, &'static str)> {
 
 /// What this process's comments on `f` start with.
 fn cc_prefix(f: &Fixture) -> String {
-    format!("{}_run{}_", f.db, std::process::id())
+    format!("{}_{}run{}_", f.db, f.reader, std::process::id())
 }
 
 /// One run of a baseline case: its answer block, the head of its statement
@@ -3471,31 +3557,16 @@ fn cc_statements(ran: &CcRan, log: &CcLog) -> String {
 
 /// The baseline: both files' text, from both databases.
 async fn cc_baseline() -> (String, String) {
-    let db = pulsus_testkit::test_db("pulsus_read_it_compiler_baseline");
     let wide_db = pulsus_testkit::test_db("pulsus_read_it_compiler_baseline_wide");
     // One anchor for both databases, read once.
-    let end = cc_anchor(
-        &ChClient::new(shard1_config("default"))
-            .await
-            .expect("connect"),
-    )
-    .await;
-    let (f, wide) = tokio::join!(
-        async {
-            let f = cc_database(&db, end).await;
-            let rows = cc_land(&f).await;
-            cc_check_rows(&f, rows).await;
-            cc_levels(&f).await;
-            f
-        },
-        async {
-            let wide = cc_database(&wide_db, end).await;
-            let wide_rows = cc_land_wide(&wide).await;
-            cc_check_rows(&wide, wide_rows).await;
-            cc_levels(&wide).await;
-            wide
-        }
-    );
+    let end = cc_full_anchor().await;
+    let (f, wide) = tokio::join!(CC_FULL.lease("c2_", end), async {
+        let wide = cc_database(&wide_db, end).await;
+        let wide_rows = cc_land_wide(&wide).await;
+        cc_check_rows(&wide, wide_rows).await;
+        cc_levels(&wide).await;
+        wide
+    });
     let (slot, wide_slot) = (cc_slot(&f).await, cc_slot(&wide).await);
     let warm = cc_cache(&f, 16 * 24 * HOUR).await;
     // The short cache's one pass as if it ran a minute after the anchor:
@@ -3558,7 +3629,7 @@ async fn cc_baseline() -> (String, String) {
             answers.push_str(&format!("case {id}\ttenant '{org}'\t{status}\t{err}\n"));
         }
     }
-    drop_database(&f.bootstrap, &f.db).await;
+    CC_FULL.release().await;
     drop_database(&wide.bootstrap, &wide.db).await;
     (answers, statements)
 }
@@ -4004,38 +4075,23 @@ async fn pc_newest_run(f: &Fixture, level: u32) -> [i64; 2] {
 
 /// Both databases, their levels' newest run ends asserted.
 async fn pc_databases() -> PcDbs {
-    let end = cc_anchor(
-        &ChClient::new(shard1_config("default"))
-            .await
-            .expect("connect"),
-    )
-    .await;
-    let (full, cut) = tokio::join!(
-        async {
-            let full =
-                cc_database(&pulsus_testkit::test_db("pulsus_read_it_p3cut_full"), end).await;
-            let rows = cc_land(&full).await;
-            cc_check_rows(&full, rows).await;
-            cc_levels(&full).await;
-            full
-        },
-        async {
-            let cut = cc_database(&pulsus_testkit::test_db("pulsus_read_it_p3cut_cut"), end).await;
-            let rows = cc_land(&cut).await;
-            cc_check_rows(&cut, rows).await;
-            build_level_to(&cut, end - 40 * MIN).await;
-            tokio::join!(
-                until_idle_on(&cut.shard1, &cut.db, 720),
-                until_idle_on(&cut.shard2, &cut.db, 720)
-            );
-            exec(
-                &cut.shard1b,
-                &format!("SYSTEM SYNC REPLICA {}.metric_samples_720s", cut.db),
-            )
-            .await;
-            cut
-        }
-    );
+    let end = cc_full_anchor().await;
+    let (full, cut) = tokio::join!(CC_FULL.lease("p3cut_", end), async {
+        let cut = cc_database(&pulsus_testkit::test_db("pulsus_read_it_p3cut_cut"), end).await;
+        let rows = cc_land(&cut).await;
+        cc_check_rows(&cut, rows).await;
+        build_level_to(&cut, end - 40 * MIN).await;
+        tokio::join!(
+            until_idle_on(&cut.shard1, &cut.db, 720),
+            until_idle_on(&cut.shard2, &cut.db, 720)
+        );
+        exec(
+            &cut.shard1b,
+            &format!("SYSTEM SYNC REPLICA {}.metric_samples_720s", cut.db),
+        )
+        .await;
+        cut
+    });
     // The anchor is on the 1,440 s lattice, so the 720 s level built from
     // the 60 s level's end − 40 min ends 48 minutes before the end.
     assert_eq!(pc_newest_run(&full, 60).await, [end; 2], "full 60 s");
@@ -4323,7 +4379,7 @@ async fn pc_record(mode: PcMode) -> (String, String, String) {
         band.push_str(&pc_lines(name, band_ran, &log, true));
         instant.push_str(&pc_lines(name, instant_ran, &log, true));
     }
-    drop_database(&dbs.full.bootstrap, &dbs.full.db).await;
+    CC_FULL.release().await;
     drop_database(&dbs.cut.bootstrap, &dbs.cut.db).await;
     (cut, band, instant)
 }
@@ -6150,16 +6206,8 @@ async fn t_p4e_8_the_default_engine_pushes() {
     if skipping() {
         return;
     }
-    let end = cc_anchor(
-        &ChClient::new(shard1_config("default"))
-            .await
-            .expect("connect"),
-    )
-    .await;
-    let f = cc_database(&pulsus_testkit::test_db("pulsus_read_it_p4e"), end).await;
-    let rows = cc_land(&f).await;
-    cc_check_rows(&f, rows).await;
-    cc_levels(&f).await;
+    let end = cc_full_anchor().await;
+    let f = CC_FULL.lease("p4e_", end).await;
     let slot = cc_slot(&f).await;
     let cache = cc_cache(&f, 16 * 24 * HOUR).await;
     let expr = parse(r#"sum(rate(m_total{job="x"}[5m]))"#).expect("parses");
@@ -6211,7 +6259,7 @@ async fn t_p4e_8_the_default_engine_pushes() {
             failures.push(format!("'{org}': charge {}", facts.charged_samples));
         }
     }
-    drop_database(&f.bootstrap, &f.db).await;
+    CC_FULL.release().await;
     assert!(failures.is_empty(), "T-P4e-8:\n{}", failures.join("\n"));
 }
 
@@ -6233,16 +6281,8 @@ async fn t8_c_case_11_at_a_fixed_cap() {
     if skipping() {
         return;
     }
-    let end = cc_anchor(
-        &ChClient::new(shard1_config("default"))
-            .await
-            .expect("connect"),
-    )
-    .await;
-    let f = cc_database(&pulsus_testkit::test_db("pulsus_read_it_t8c"), end).await;
-    let rows = cc_land(&f).await;
-    cc_check_rows(&f, rows).await;
-    cc_levels(&f).await;
+    let end = cc_full_anchor().await;
+    let f = CC_FULL.lease("t8c_", end).await;
     let slot = cc_slot(&f).await;
     let cache = cc_cache(&f, 16 * 24 * HOUR).await;
     let expr =
@@ -6323,7 +6363,7 @@ async fn t8_c_case_11_at_a_fixed_cap() {
             )),
         }
     }
-    drop_database(&f.bootstrap, &f.db).await;
+    CC_FULL.release().await;
     assert!(failures.is_empty(), "T8-C:\n{}", failures.join("\n"));
 }
 
@@ -7489,16 +7529,13 @@ async fn p4a_runs(
 /// Every case's runs, keyed by [`p4a_key`], and the anchor.
 async fn p4a_record() -> (i64, std::collections::BTreeMap<String, P4aOut>) {
     let a = cc_text_anchor().await;
-    let f = cc_database(&pulsus_testkit::test_db("pulsus_read_it_p4a"), a).await;
-    let rows = cc_land(&f).await;
-    cc_check_rows(&f, rows).await;
-    cc_levels(&f).await;
+    let f = CC_FULL_TEXT.lease("p4a_", a).await;
     let slot = cc_slot(&f).await;
     let warm = cc_cache_at(&f, 16 * 24 * HOUR, a + MIN).await;
     let short = cc_cache_at(&f, HOUR, a + MIN).await;
     let out = p4a_runs(&f, a, &p4a_cases(a), &warm, &short, &slot).await;
     if std::env::var("P4A_KEEP").is_err() {
-        drop_database(&f.bootstrap, &f.db).await;
+        CC_FULL_TEXT.release().await;
     } else {
         eprintln!("P4A_KEEP: {} kept", f.db);
     }
@@ -7842,16 +7879,13 @@ fn p4a2_cases(a: i64) -> Vec<P4aCase> {
 /// Every P4a2 case's runs, keyed by [`p4a_key`], and the anchor.
 async fn p4a2_record() -> (i64, std::collections::BTreeMap<String, P4aOut>) {
     let a = cc_text_anchor().await;
-    let f = cc_database(&pulsus_testkit::test_db("pulsus_read_it_p4a2"), a).await;
-    let rows = cc_land(&f).await;
-    cc_check_rows(&f, rows).await;
-    cc_levels(&f).await;
+    let f = CC_FULL_TEXT.lease("p4a2_", a).await;
     let slot = cc_slot(&f).await;
     let warm = cc_cache_at(&f, 16 * 24 * HOUR, a + MIN).await;
     let short = cc_cache_at(&f, HOUR, a + MIN).await;
     let out = p4a_runs(&f, a, &p4a2_cases(a), &warm, &short, &slot).await;
     if std::env::var("P4A_KEEP").is_err() {
-        drop_database(&f.bootstrap, &f.db).await;
+        CC_FULL_TEXT.release().await;
     }
     (a, out)
 }
