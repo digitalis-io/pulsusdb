@@ -654,9 +654,9 @@ fn cases() -> Vec<(Case, usize)> {
             (5 * MIN, 289, 25 * HOUR, 2_312),
             (MIN, 1, 120 * MIN, 8),
         ] {
-            for f in funcs {
+            for func in funcs {
                 out.push((
-                    with(Case::new(edge(), 60_000, range, back, step, points), f),
+                    with(Case::new(edge(), 60_000, range, back, step, points), func),
                     rows,
                 ));
             }
@@ -716,9 +716,12 @@ fn cases() -> Vec<(Case, usize)> {
             (2 * TWELVE_MIN, 120, 72 * HOUR, 960),
             (TWELVE_MIN, 1, 30 * HOUR, 8),
         ] {
-            for f in funcs {
+            for func in funcs {
                 out.push((
-                    with(Case::new(edge(), TWELVE_MIN, range, back, step, points), f),
+                    with(
+                        Case::new(edge(), TWELVE_MIN, range, back, step, points),
+                        func,
+                    ),
                     rows,
                 ));
             }
@@ -747,9 +750,12 @@ fn cases() -> Vec<(Case, usize)> {
             (TWO_HOURS, 360, 30 * DAY, 2_880),
             (TWO_HOURS, 1, 26 * DAY, 8),
         ] {
-            for f in funcs {
+            for func in funcs {
                 out.push((
-                    with(Case::new(edge(), TWO_HOURS, range, back, step, points), f),
+                    with(
+                        Case::new(edge(), TWO_HOURS, range, back, step, points),
+                        func,
+                    ),
                     rows,
                 ));
             }

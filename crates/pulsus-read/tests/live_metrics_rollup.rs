@@ -9106,9 +9106,9 @@ async fn listed_reads_of_one_request_are_one_statement() {
         let case_engine = built.pushed_engine(Some(&c_h_alone)).await;
         let left = by_labels(&ask(&case_engine, &tenant, "o904_d{k1=\"a0\"}", &instant).await);
         let right_v = by_labels(&ask(&case_engine, &tenant, &right, &instant).await);
-        let fixture = |key: &str, v: f64, i: f64| {
+        let fixture = |key: &str, value: f64, step: f64| {
             let series_number = series_of(key);
-            v == 1.0 + series_number + i || v == 1.5 + series_number + i
+            value == 1.0 + series_number + step || value == 1.5 + series_number + step
         };
         for (key, value) in &left {
             if !fixture(key, *value, 1436.0) {
