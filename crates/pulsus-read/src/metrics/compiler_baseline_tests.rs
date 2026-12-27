@@ -49,15 +49,18 @@ fn residents(org: &str) -> Vec<Resident> {
         &["a", "b", "c", "d", "e", "f", "g"]
     };
     for name in ["m_total", "n_total"] {
-        for i in pods {
-            out.push((name, vec![("job", "x".to_string()), ("i", i.to_string())]));
+        for pod in pods {
+            out.push((name, vec![("job", "x".to_string()), ("i", pod.to_string())]));
         }
     }
-    for i in ["a", "b", "c", "d"] {
-        out.push(("g", vec![("job", "x".to_string()), ("i", i.to_string())]));
+    for label in ["a", "b", "c", "d"] {
+        out.push((
+            "g",
+            vec![("job", "x".to_string()), ("i", label.to_string())],
+        ));
         out.push((
             "target_info",
-            vec![("job", "x".to_string()), ("instance", i.to_string())],
+            vec![("job", "x".to_string()), ("instance", label.to_string())],
         ));
     }
     for i in 0..300 {
@@ -680,8 +683,8 @@ async fn record(case: &Case, org: &str) -> String {
                 Cache::Any => {}
             }
             out.push_str(&format!("-- statements {}\n", sqls.len()));
-            for s in sqls {
-                out.push_str(s);
+            for statement in sqls {
+                out.push_str(statement);
                 out.push_str("\n-- end\n");
             }
             out.push_str(&format!("-- explain\n{:#?}\n", answer.explain));
@@ -712,8 +715,8 @@ const EXPECTED: &str = include_str!("../../tests/golden/promql_compiler/c1.txt")
 async fn compiler_baseline_c1_matches_main() {
     let got = baseline().await;
     let want = EXPECTED;
-    for (n, (g, w)) in got.lines().zip(want.lines()).enumerate() {
-        assert_eq!(g, w, "c1.txt line {}", n + 1);
+    for (line_index, (got_line, want_line)) in got.lines().zip(want.lines()).enumerate() {
+        assert_eq!(got_line, want_line, "c1.txt line {}", line_index + 1);
     }
     assert_eq!(got.lines().count(), want.lines().count(), "c1.txt lines");
 }
@@ -734,7 +737,7 @@ async fn regenerate() {
 #[test]
 fn compiler_baseline_pins_its_files() {
     use sha2::Digest;
-    let files: [(&str, &[u8]); 23] = [
+    let files: [(&str, &[u8]); 24] = [
         (
             "c1.txt",
             include_bytes!("../../tests/golden/promql_compiler/c1.txt"),
@@ -826,6 +829,10 @@ fn compiler_baseline_pins_its_files() {
         (
             "p9c_settings.txt",
             include_bytes!("../../tests/golden/promql_compiler/p9c_settings.txt"),
+        ),
+        (
+            "p10_explain.txt",
+            include_bytes!("../../tests/golden/promql_compiler/p10_explain.txt"),
         ),
     ];
     let sums = include_str!("../../tests/golden/promql_compiler/SHA256SUMS");

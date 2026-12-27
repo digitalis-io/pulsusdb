@@ -1766,8 +1766,8 @@ mod tests {
         if block(file("shape.rs"), "struct StagedNode {").contains("sql: Option<String>") {
             failures.push("shape.rs: `struct StagedNode {` holds a `String`".to_string());
         }
-        if block(file("render/sample.rs"), "enum MultiSql {").contains("String") {
-            failures.push("render/sample.rs: `enum MultiSql {` holds `String`".to_string());
+        if block(file("render/sample.rs"), "struct MultiSql {").contains("String") {
+            failures.push("render/sample.rs: `struct MultiSql {` holds `String`".to_string());
         }
         if !file("series.rs").contains("fetch_lookup") {
             failures.push("series.rs: the lookups are not sent by `fetch_lookup`".to_string());
@@ -1870,7 +1870,7 @@ mod tests {
                 .map(|i| Fingerprint::from_raw(9_100_000 + i).sql_literal())
                 .collect()
         }
-        fn m(op: MatchOp, key: &str, value: &str) -> LabelMatcher {
+        fn matcher(op: MatchOp, key: &str, value: &str) -> LabelMatcher {
             LabelMatcher {
                 key: key.into(),
                 op,
@@ -1888,51 +1888,66 @@ mod tests {
             end_ms: NOW_MS,
         };
         let matcher_sets: Vec<(&str, Vec<LabelMatcher>)> = vec![
-            ("eq", vec![m(MatchOp::Eq, "job", "x")]),
+            ("eq", vec![matcher(MatchOp::Eq, "job", "x")]),
             (
                 "eq+re",
-                vec![m(MatchOp::Eq, "job", "x"), m(MatchOp::Re, "i", "a|b")],
+                vec![
+                    matcher(MatchOp::Eq, "job", "x"),
+                    matcher(MatchOp::Re, "i", "a|b"),
+                ],
             ),
             (
                 "eq+neq",
-                vec![m(MatchOp::Eq, "job", "x"), m(MatchOp::Neq, "i", "a")],
+                vec![
+                    matcher(MatchOp::Eq, "job", "x"),
+                    matcher(MatchOp::Neq, "i", "a"),
+                ],
             ),
-            ("re", vec![m(MatchOp::Re, "job", "x|y")]),
-            ("nre", vec![m(MatchOp::Nre, "job", "y")]),
-            ("eq-empty", vec![m(MatchOp::Eq, "job", "")]),
+            ("re", vec![matcher(MatchOp::Re, "job", "x|y")]),
+            ("nre", vec![matcher(MatchOp::Nre, "job", "y")]),
+            ("eq-empty", vec![matcher(MatchOp::Eq, "job", "")]),
             (
                 "eq+re+neq",
                 vec![
-                    m(MatchOp::Eq, "job", "x"),
-                    m(MatchOp::Re, "i", "a|b"),
-                    m(MatchOp::Neq, "z", "q"),
+                    matcher(MatchOp::Eq, "job", "x"),
+                    matcher(MatchOp::Re, "i", "a|b"),
+                    matcher(MatchOp::Neq, "z", "q"),
                 ],
             ),
             (
                 "eq+neq-empty",
-                vec![m(MatchOp::Eq, "job", "x"), m(MatchOp::Neq, "i", "")],
+                vec![
+                    matcher(MatchOp::Eq, "job", "x"),
+                    matcher(MatchOp::Neq, "i", ""),
+                ],
             ),
             (
                 "eq+re-matches-empty",
-                vec![m(MatchOp::Eq, "job", "x"), m(MatchOp::Re, "i", "a|")],
+                vec![
+                    matcher(MatchOp::Eq, "job", "x"),
+                    matcher(MatchOp::Re, "i", "a|"),
+                ],
             ),
             (
                 "eq+nre-matches-empty",
-                vec![m(MatchOp::Eq, "job", "x"), m(MatchOp::Nre, "i", "a|")],
+                vec![
+                    matcher(MatchOp::Eq, "job", "x"),
+                    matcher(MatchOp::Nre, "i", "a|"),
+                ],
             ),
             (
                 "eq+neq+neq",
                 vec![
-                    m(MatchOp::Eq, "job", "x"),
-                    m(MatchOp::Neq, "i", "a"),
-                    m(MatchOp::Neq, "z", "q"),
+                    matcher(MatchOp::Eq, "job", "x"),
+                    matcher(MatchOp::Neq, "i", "a"),
+                    matcher(MatchOp::Neq, "z", "q"),
                 ],
             ),
             // A label value holding a FROM, a WHERE and a table name:
             // quoted, so never a read.
             (
                 "eq-quoted-from",
-                vec![m(MatchOp::Eq, "job", "a FROM metric_samples WHERE b")],
+                vec![matcher(MatchOp::Eq, "job", "a FROM metric_samples WHERE b")],
             ),
         ];
         let indexed = SeriesTables {
@@ -2039,7 +2054,7 @@ mod tests {
                                 tenant,
                                 "metric_series",
                                 labels_table,
-                                &[m(MatchOp::Re, "__name__", "m_.*")],
+                                &[matcher(MatchOp::Re, "__name__", "m_.*")],
                                 ms,
                                 window,
                             ),
@@ -2969,7 +2984,6 @@ mod tests {
         (
             "render/sample.rs",
             &[
-                "names_predicate",
                 "window_predicate",
                 "sample_window",
                 "intervals_predicate",
@@ -3235,8 +3249,8 @@ mod tests {
                 continue;
             }
             let line = |at: usize| text[..at].matches('\n').count() + 1;
-            for m in raw.find_iter(&text) {
-                failures.push(format!("{name}:{}: `Fingerprint`", line(m.start())));
+            for found in raw.find_iter(&text) {
+                failures.push(format!("{name}:{}: `Fingerprint`", line(found.start())));
             }
             if name != "render/tenancy.rs" {
                 for (at, _) in text.match_indices("sql_literal") {
@@ -3600,7 +3614,6 @@ mod tests {
     fn t63b_4_text_functions_outside_render_are_not_writers() {
         const NO: &[(&str, &str)] = &[
             ("charge.rs", "sendable"),
-            ("compile.rs", "read_text"),
             ("compile.rs", "stage_names"),
             ("compile.rs", "stage_name"),
             ("compile.rs", "range_fn_name"),
@@ -3615,12 +3628,16 @@ mod tests {
             ("compile.rs", "date_fn_name"),
             ("dispatch.rs", "re2_reject_detail"),
             ("dispatch.rs", "regex_rejection_detail"),
-            ("exec.rs", "selector_entry"),
             ("exec.rs", "routed_tables"),
-            ("exec.rs", "lattice_note"),
             // Step 9b-2: `historical_series_subquery`'s text, as `labels.rs`'
             // `sql_fallback_sql`.
             ("exec.rs", "id_statement"),
+            // Step 10: what explain says beside a statement.
+            ("explain.rs", "selector_entry"),
+            ("explain.rs", "served_note"),
+            ("explain.rs", "tables_note"),
+            ("explain.rs", "lattice_note"),
+            ("explain.rs", "route_note"),
             // Step 9c: a read hands over the text it holds, or lends it.
             ("exec.rs", "into_sql"),
             ("exec.rs", "sql"),
@@ -3649,8 +3666,6 @@ mod tests {
             ("rollup.rs", "duration_text"),
             ("rollup.rs", "promql_duration_text"),
             ("rollup.rs", "column_of"),
-            // P4b: an explain note, as `lattice_note`.
-            ("rollup.rs", "served_note"),
             ("series.rs", "into_inside"),
             ("sql.rs", "label_index_build_query"),
             ("sql.rs", "label_index_feed_query"),
@@ -3713,7 +3728,6 @@ mod tests {
             "hist_part",
             "routed_again",
             "routed_statement",
-            "names_predicate",
             "window_predicate",
             "sample_window",
             "intervals_predicate",

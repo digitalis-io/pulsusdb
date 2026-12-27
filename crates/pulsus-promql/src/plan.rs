@@ -156,9 +156,8 @@ pub struct SelectorSpec {
     pub in_subquery: bool,
     /// Issue #18: the range as written, before the reader rounds a
     /// `rate` or `increase` range up to whole level buckets; `None` for an
-    /// instant selector. The evaluator scales a rounded `increase` back to
-    /// it, and explain names it.
-    pub written_range_ms: Option<i64>,
+    /// instant selector. Read through [`SelectorSpec::written_from`].
+    pub(crate) written_range_ms: Option<i64>,
     /// Issue #18: set by the reader on a range query read at a rollup
     /// level's bucket ends; `None` evaluates the selector at each step's
     /// own time.
@@ -217,6 +216,20 @@ pub struct FetchExtent {
 }
 
 impl SelectorSpec {
+    /// The range as written, when `read_ms`, the range of the read in use,
+    /// is another: the one test of a rounded range.
+    pub fn written_from(&self, read_ms: i64) -> Option<i64> {
+        self.written_range_ms.filter(|written| *written != read_ms)
+    }
+
+    /// `written / read`, which scales a sum or an `increase` read over
+    /// `read_ms` back to the range written. `None` when they are the same.
+    pub fn written_scale(&self, read_ms: i64) -> Option<f64> {
+        self.written_from(read_ms)
+            .filter(|_| read_ms > 0)
+            .map(|written| written as f64 / read_ms as f64)
+    }
+
     /// Fetch bounds for the whole eval span (every step of a range query,
     /// or the single step of an instant query). Left-open right-closed.
     /// With no governing `@`: `lower_excl = start − range − extra_range −
@@ -230,23 +243,23 @@ impl SelectorSpec {
     /// special-casing the two selector kinds' fetch bounds differently;
     /// never wrong, only occasionally fetches a little more than the
     /// evaluator strictly needs.
-    pub fn fetch_window(&self, p: &PlanParams) -> (i64, i64) {
-        let width = self.range_ms.unwrap_or(0) + self.fetch.extra_range_ms + p.lookback_ms;
+    pub fn fetch_window(&self, params: &PlanParams) -> (i64, i64) {
+        let width = self.range_ms.unwrap_or(0) + self.fetch.extra_range_ms + params.lookback_ms;
         // Issue #150: `smoothed` interpolates at the RIGHT boundary too, so
         // the fetch window's upper bound widens by one lookback
         // (engine.go:1009,1020 `end += LookbackDelta`; instant and matrix
         // arms both). `anchored` needs NO change — the lower bound already
         // subtracts one unconditional lookback, which covers the anchor
         // sample (engine.go's anchored `start` extension folds into it).
-        let upper_extra = if self.smoothed { p.lookback_ms } else { 0 };
+        let upper_extra = if self.smoothed { params.lookback_ms } else { 0 };
         match self.fetch.at_ms {
             Some(at) => (
                 at - width - self.fetch.total_offset_ms,
                 at - self.fetch.total_offset_ms + upper_extra,
             ),
             None => (
-                p.start_ms - width - self.fetch.total_offset_ms,
-                p.end_ms - self.fetch.total_offset_ms + upper_extra,
+                params.start_ms - width - self.fetch.total_offset_ms,
+                params.end_ms - self.fetch.total_offset_ms + upper_extra,
             ),
         }
     }
@@ -257,22 +270,24 @@ impl SelectorSpec {
     /// lookback when `smoothed`; a range selector neither `anchored` nor
     /// `smoothed` reaches back its range only, every other selector as far
     /// as [`SelectorSpec::fetch_window`].
-    pub fn memory_window(&self, p: &PlanParams) -> (i64, i64) {
-        let (fetch_lo, fetch_hi) = self.fetch_window(p);
+    pub fn memory_window(&self, params: &PlanParams) -> (i64, i64) {
+        let (fetch_lo, fetch_hi) = self.fetch_window(params);
         let hi = match self.fetch.at_ms {
             Some(_) => fetch_hi,
             None => {
-                let last = if p.step_ms > 0 {
-                    p.start_ms + (p.end_ms - p.start_ms).div_euclid(p.step_ms) * p.step_ms
+                let last = if params.step_ms > 0 {
+                    params.start_ms
+                        + (params.end_ms - params.start_ms).div_euclid(params.step_ms)
+                            * params.step_ms
                 } else {
-                    p.end_ms
+                    params.end_ms
                 };
-                let upper_extra = if self.smoothed { p.lookback_ms } else { 0 };
+                let upper_extra = if self.smoothed { params.lookback_ms } else { 0 };
                 last - self.fetch.total_offset_ms + upper_extra
             }
         };
         let lo = if self.range_ms.is_some() && !self.anchored && !self.smoothed {
-            fetch_lo + p.lookback_ms
+            fetch_lo + params.lookback_ms
         } else {
             fetch_lo
         };
@@ -1087,9 +1102,9 @@ struct Planner {
 }
 
 impl Planner {
-    /// Issue #778: records that `e` is a duration expression, if it is one.
-    fn note_duration_expr(&self, e: &Option<DurationExpr>) {
-        if e.is_some() {
+    /// Issue #778: records that `expr` is a duration expression, if it is one.
+    fn note_duration_expr(&self, expr: &Option<DurationExpr>) {
+        if expr.is_some() {
             self.uses_duration_expr.set(true);
         }
     }
@@ -1199,7 +1214,7 @@ impl Planner {
     /// `1234 ms`); a pre-epoch literal round-trips through the
     /// `SystemTime` error's own duration (upstream permits negative `@`).
     fn resolve_at(&self, at: &Option<parser::AtModifier>) -> Option<i64> {
-        at.as_ref().map(|a| match a {
+        at.as_ref().map(|modifier| match modifier {
             parser::AtModifier::Start => self.start_ms,
             parser::AtModifier::End => self.end_ms,
             parser::AtModifier::At(st) => match st.duration_since(std::time::UNIX_EPOCH) {
@@ -1221,17 +1236,17 @@ pub fn plan(expr: &Expr, params: PlanParams) -> Result<QueryPlan, PromqlError> {
     // expression type "string" for range query` at query construction.
     {
         let mut stripped = expr;
-        while let Expr::Paren(p) = stripped {
-            stripped = &p.expr;
+        while let Expr::Paren(paren) = stripped {
+            stripped = &paren.expr;
         }
-        if let Expr::StringLiteral(s) = stripped {
+        if let Expr::StringLiteral(literal) = stripped {
             if params.step_ms != 0 {
                 return Err(unsupported(
                     "invalid expression type \"string\" for range query",
                 ));
             }
             return Ok(QueryPlan {
-                root: PlanExpr::StringLiteral(s.val.clone()),
+                root: PlanExpr::StringLiteral(literal.val.clone()),
                 selectors: Vec::new(),
                 params,
                 uses_duration_expr: false,
@@ -1373,8 +1388,8 @@ fn detect_histogram_stats(root: &PlanExpr, selectors: &mut [SelectorSpec]) {
             }
             PlanExpr::OverTimeParam { source, args, .. } => {
                 mark_source(source, in_accessor, in_stop, selectors);
-                for a in args {
-                    walk(a, in_accessor, in_stop, selectors);
+                for arg in args {
+                    walk(arg, in_accessor, in_stop, selectors);
                 }
             }
             PlanExpr::HistogramAccessor { func, arg } => {
@@ -1403,8 +1418,8 @@ fn detect_histogram_stats(root: &PlanExpr, selectors: &mut [SelectorSpec]) {
                 expr, quantiles, ..
             } => {
                 walk(expr, in_accessor, true, selectors);
-                for q in quantiles {
-                    walk(q, in_accessor, true, selectors);
+                for quantile in quantiles {
+                    walk(quantile, in_accessor, true, selectors);
                 }
             }
             PlanExpr::HistogramFraction {
@@ -1426,14 +1441,14 @@ fn detect_histogram_stats(root: &PlanExpr, selectors: &mut [SelectorSpec]) {
                 arg, scalar_args, ..
             } => {
                 walk(arg, in_accessor, in_stop, selectors);
-                for a in scalar_args {
-                    walk(a, in_accessor, in_stop, selectors);
+                for scalar_arg in scalar_args {
+                    walk(scalar_arg, in_accessor, in_stop, selectors);
                 }
             }
             PlanExpr::Aggregate { expr, param, .. } => {
                 walk(expr, in_accessor, in_stop, selectors);
-                if let Some(p) = param {
-                    walk(p, in_accessor, in_stop, selectors);
+                if let Some(parameter) = param {
+                    walk(parameter, in_accessor, in_stop, selectors);
                 }
             }
             PlanExpr::CountValues { expr, .. } => walk(expr, in_accessor, in_stop, selectors),
@@ -1452,8 +1467,8 @@ fn detect_histogram_stats(root: &PlanExpr, selectors: &mut [SelectorSpec]) {
                 walk(rhs, in_accessor, in_stop, selectors);
             }
             PlanExpr::DateFn { arg, .. } => {
-                if let Some(a) = arg {
-                    walk(a, in_accessor, in_stop, selectors);
+                if let Some(argument) = arg {
+                    walk(argument, in_accessor, in_stop, selectors);
                 }
             }
             PlanExpr::Info { base, .. } => {
@@ -1464,8 +1479,8 @@ fn detect_histogram_stats(root: &PlanExpr, selectors: &mut [SelectorSpec]) {
             }
             PlanExpr::Time | PlanExpr::Scalar(_) | PlanExpr::StringLiteral(_) => {}
             PlanExpr::ScalarFn { args, .. } => {
-                for a in args {
-                    walk(a, in_accessor, in_stop, selectors);
+                for arg in args {
+                    walk(arg, in_accessor, in_stop, selectors);
                 }
             }
         }
@@ -1522,7 +1537,7 @@ fn assign_rollup_use(root: &PlanExpr, selectors: &mut [SelectorSpec]) {
 
 /// Every direct child expression of `expr`, a subquery source's inner
 /// expression included.
-pub(crate) fn for_each_child(expr: &PlanExpr, f: &mut dyn FnMut(&PlanExpr)) {
+pub(crate) fn for_each_child(expr: &PlanExpr, visit: &mut dyn FnMut(&PlanExpr)) {
     let source = |s: &RangeSource, f: &mut dyn FnMut(&PlanExpr)| {
         if let RangeSource::Subquery(sq) = s {
             f(&sq.inner);
@@ -1536,13 +1551,15 @@ pub(crate) fn for_each_child(expr: &PlanExpr, f: &mut dyn FnMut(&PlanExpr)) {
         PlanExpr::RangeVector { source: s }
         | PlanExpr::RangeFn { source: s, .. }
         | PlanExpr::OverTime { source: s, .. }
-        | PlanExpr::AbsentOverTime { source: s } => source(s, f),
+        | PlanExpr::AbsentOverTime { source: s } => source(s, visit),
         PlanExpr::OverTimeParam {
-            source: s, args, ..
+            source: range_source,
+            args,
+            ..
         } => {
-            source(s, f);
-            for a in args {
-                f(a);
+            source(range_source, visit);
+            for arg in args {
+                visit(arg);
             }
         }
         PlanExpr::HistogramAccessor { arg, .. }
@@ -1553,54 +1570,54 @@ pub(crate) fn for_each_child(expr: &PlanExpr, f: &mut dyn FnMut(&PlanExpr)) {
         | PlanExpr::LabelJoin { arg, .. }
         | PlanExpr::ScalarOf { arg }
         | PlanExpr::VectorOf { arg }
-        | PlanExpr::Timestamp { arg, .. } => f(arg),
+        | PlanExpr::Timestamp { arg, .. } => visit(arg),
         PlanExpr::HistogramQuantile { quantile, expr, .. } => {
-            f(quantile);
-            f(expr);
+            visit(quantile);
+            visit(expr);
         }
         PlanExpr::HistogramQuantiles {
             expr, quantiles, ..
         } => {
-            f(expr);
-            for q in quantiles {
-                f(q);
+            visit(expr);
+            for quantile in quantiles {
+                visit(quantile);
             }
         }
         PlanExpr::HistogramFraction {
             lower, upper, expr, ..
         } => {
-            f(lower);
-            f(upper);
-            f(expr);
+            visit(lower);
+            visit(upper);
+            visit(expr);
         }
         PlanExpr::MathFn {
             arg, scalar_args, ..
         } => {
-            f(arg);
-            for a in scalar_args {
-                f(a);
+            visit(arg);
+            for scalar_arg in scalar_args {
+                visit(scalar_arg);
             }
         }
         PlanExpr::Aggregate { expr, param, .. } => {
-            f(expr);
-            if let Some(p) = param {
-                f(p);
+            visit(expr);
+            if let Some(parameter) = param {
+                visit(parameter);
             }
         }
-        PlanExpr::CountValues { expr, .. } => f(expr),
+        PlanExpr::CountValues { expr, .. } => visit(expr),
         PlanExpr::Binary { lhs, rhs, .. } | PlanExpr::SetOp { lhs, rhs, .. } => {
-            f(lhs);
-            f(rhs);
+            visit(lhs);
+            visit(rhs);
         }
         PlanExpr::DateFn { arg, .. } => {
-            if let Some(a) = arg {
-                f(a);
+            if let Some(argument) = arg {
+                visit(argument);
             }
         }
-        PlanExpr::Info { base, .. } => f(base),
+        PlanExpr::Info { base, .. } => visit(base),
         PlanExpr::ScalarFn { args, .. } => {
-            for a in args {
-                f(a);
+            for arg in args {
+                visit(arg);
             }
         }
     }
@@ -1670,9 +1687,9 @@ pub fn exemplar_selectors(expr: &Expr) -> Result<Vec<ExtractedSelector>, PromqlE
         match expr {
             Expr::VectorSelector(vs) => push_unique(out, extract_name_and_matchers(vs)?),
             Expr::MatrixSelector(ms) => push_unique(out, extract_name_and_matchers(&ms.vs)?),
-            Expr::Aggregate(a) => {
-                walk(&a.expr, out)?;
-                if let Some(param) = &a.param {
+            Expr::Aggregate(aggregate) => {
+                walk(&aggregate.expr, out)?;
+                if let Some(param) = &aggregate.param {
                     walk(param, out)?;
                 }
             }
@@ -1708,8 +1725,8 @@ fn unsupported(construct: impl Into<String>) -> PromqlError {
     }
 }
 
-fn duration_ms(d: std::time::Duration) -> i64 {
-    d.as_millis() as i64
+fn duration_ms(duration: std::time::Duration) -> i64 {
+    duration.as_millis() as i64
 }
 
 fn offset_ms(offset: &Option<Offset>) -> i64 {
@@ -1732,8 +1749,8 @@ fn offset_ms(offset: &Option<Offset>) -> i64 {
 /// (`[1800]`, `offset -4`) are never gated. The `construct` carries
 /// upstream parse.go's rejection verbatim as a substring ("experimental
 /// duration expression is not enabled") plus the house toggle name.
-fn gate_duration_expr(e: &Option<DurationExpr>, experimental: bool) -> Result<(), PromqlError> {
-    if e.is_some() && !experimental {
+fn gate_duration_expr(expr: &Option<DurationExpr>, experimental: bool) -> Result<(), PromqlError> {
+    if expr.is_some() && !experimental {
         return Err(PromqlError::Unsupported {
             construct: "experimental duration expression is not enabled \
                         (requires promql-experimental-functions)"
@@ -1822,7 +1839,7 @@ fn duration_error(msg: &str) -> PromqlError {
 /// conversion. The result feeds the unchanged `SelectorSpec`/`FetchExtent`
 /// machinery as if the user had typed the literal.
 fn resolve_duration_expr(
-    e: &DurationExpr,
+    expr: &DurationExpr,
     step_ms: i64,
     query_range_ms: i64,
     allow_negative: bool,
@@ -1839,7 +1856,7 @@ fn resolve_duration_expr(
     // (positivity, div/mod by literal zero, out-of-range) have already
     // run for these; the checks below are kept as cheap defense in
     // depth.
-    if let Some(secs) = e.literal_value() {
+    if let Some(secs) = expr.literal_value() {
         if !secs.is_finite() {
             return Err(duration_error("duration is NaN or infinite"));
         }
@@ -1859,7 +1876,7 @@ fn resolve_duration_expr(
         return Ok(ns / 1_000_000);
     }
 
-    let secs = eval_duration_expr(e, step_ms, query_range_ms)?;
+    let secs = eval_duration_expr(expr, step_ms, query_range_ms)?;
     if secs.is_nan() || secs.is_infinite() {
         return Err(duration_error("duration is NaN or infinite"));
     }
@@ -1884,12 +1901,12 @@ fn duration_out_of_range(secs: f64) -> bool {
 /// forms are already parse errors); `min_of`/`max_of` propagate NaN like
 /// Go's `math.Min`/`math.Max` (Rust's `f64::min` would discard it).
 fn eval_duration_expr(
-    e: &DurationExpr,
+    expr: &DurationExpr,
     step_ms: i64,
     query_range_ms: i64,
 ) -> Result<f64, PromqlError> {
     let eval = |e: &DurationExpr| eval_duration_expr(e, step_ms, query_range_ms);
-    Ok(match e {
+    Ok(match expr {
         DurationExpr::Number(v) => *v,
         DurationExpr::Step => step_ms as f64 / 1000.0,
         DurationExpr::Range => query_range_ms as f64 / 1000.0,
@@ -1898,35 +1915,35 @@ fn eval_duration_expr(
         DurationExpr::Add(l, r) => eval(l)? + eval(r)?,
         DurationExpr::Sub(l, r) => eval(l)? - eval(r)?,
         DurationExpr::Mul(l, r) => eval(l)? * eval(r)?,
-        DurationExpr::Div(l, r) => {
-            let (l, r) = (eval(l)?, eval(r)?);
-            if r == 0.0 {
+        DurationExpr::Div(left, right) => {
+            let (left, right) = (eval(left)?, eval(right)?);
+            if right == 0.0 {
                 return Err(duration_error("division by zero"));
             }
-            l / r
+            left / right
         }
-        DurationExpr::Mod(l, r) => {
-            let (l, r) = (eval(l)?, eval(r)?);
-            if r == 0.0 {
+        DurationExpr::Mod(left, right) => {
+            let (left, right) = (eval(left)?, eval(right)?);
+            if right == 0.0 {
                 return Err(duration_error("modulo by zero"));
             }
-            l % r
+            left % right
         }
         DurationExpr::Pow(l, r) => eval(l)?.powf(eval(r)?),
-        DurationExpr::MinOf(l, r) => {
-            let (l, r) = (eval(l)?, eval(r)?);
-            if l.is_nan() || r.is_nan() {
+        DurationExpr::MinOf(left, right) => {
+            let (left, right) = (eval(left)?, eval(right)?);
+            if left.is_nan() || right.is_nan() {
                 f64::NAN
             } else {
-                l.min(r)
+                left.min(right)
             }
         }
-        DurationExpr::MaxOf(l, r) => {
-            let (l, r) = (eval(l)?, eval(r)?);
-            if l.is_nan() || r.is_nan() {
+        DurationExpr::MaxOf(left, right) => {
+            let (left, right) = (eval(left)?, eval(right)?);
+            if left.is_nan() || right.is_nan() {
                 f64::NAN
             } else {
-                l.max(r)
+                left.max(right)
             }
         }
     })
@@ -1969,11 +1986,11 @@ fn extract_name_and_matchers(vs: &VectorSelector) -> Result<ExtractedSelector, P
     let mut metric_name: Option<String> = vs.name.clone();
     let mut name_matchers = Vec::new();
     let mut matchers = Vec::with_capacity(vs.matchers.matchers.len());
-    for m in &vs.matchers.matchers {
-        if m.name == "__name__" {
-            match &m.op {
+    for matcher in &vs.matchers.matchers {
+        if matcher.name == "__name__" {
+            match &matcher.op {
                 PLabelMatchOp::Equal if metric_name.is_none() => {
-                    metric_name = Some(m.value.clone());
+                    metric_name = Some(matcher.value.clone());
                 }
                 // A second (or later) `Eq __name__` matcher — the parser
                 // rejects a bare name plus an explicit `__name__` matcher
@@ -1985,28 +2002,28 @@ fn extract_name_and_matchers(vs: &VectorSelector) -> Result<ExtractedSelector, P
                 // resolves to that name, conflict resolves to empty with no
                 // fetch issued.
                 _ => {
-                    name_matchers.push(convert_matcher(m)?);
+                    name_matchers.push(convert_matcher(matcher)?);
                 }
             }
             continue;
         }
-        matchers.push(convert_matcher(m)?);
+        matchers.push(convert_matcher(matcher)?);
     }
 
     Ok((metric_name, name_matchers, matchers))
 }
 
-fn convert_matcher(m: &parser::PMatcher) -> Result<LabelMatcher, PromqlError> {
-    let op = match &m.op {
+fn convert_matcher(matcher: &parser::PMatcher) -> Result<LabelMatcher, PromqlError> {
+    let op = match &matcher.op {
         PLabelMatchOp::Equal => MatchOp::Eq,
         PLabelMatchOp::NotEqual => MatchOp::Neq,
         PLabelMatchOp::Re(_) => MatchOp::Re,
         PLabelMatchOp::NotRe(_) => MatchOp::Nre,
     };
     Ok(LabelMatcher {
-        key: m.name.clone(),
+        key: matcher.name.clone(),
         op,
-        value: m.value.clone(),
+        value: matcher.value.clone(),
     })
 }
 
@@ -2082,8 +2099,8 @@ fn plan_range_source(
     arg: &Expr,
 ) -> Result<RangeSource, PromqlError> {
     let mut arg = arg;
-    while let Expr::Paren(p) = arg {
-        arg = &p.expr;
+    while let Expr::Paren(paren) = arg {
+        arg = &paren.expr;
     }
     match arg {
         Expr::MatrixSelector(ms) => {
@@ -2409,14 +2426,14 @@ fn plan_call(planner: &mut Planner, call: &Call) -> Result<PlanExpr, PromqlError
                 "experimental function {name}() (requires promql-experimental-functions)"
             )));
         }
-        let [a, b] = args.as_slice() else {
+        let [first, second] = args.as_slice() else {
             return Err(unsupported(format!("{name}() with != 2 arguments")));
         };
-        let a = plan_expr(planner, a)?;
-        let b = plan_expr(planner, b)?;
+        let first = plan_expr(planner, first)?;
+        let second = plan_expr(planner, second)?;
         return Ok(PlanExpr::ScalarFn {
             func,
-            args: vec![Box::new(a), Box::new(b)],
+            args: vec![Box::new(first), Box::new(second)],
         });
     }
 
@@ -2587,8 +2604,8 @@ fn plan_call(planner: &mut Planner, call: &Call) -> Result<PlanExpr, PromqlError
         let dst = plan_string_arg(name, &args[1])?;
         let separator = plan_string_arg(name, &args[2])?;
         let mut src_labels = Vec::with_capacity(args.len() - 3);
-        for a in &args[3..] {
-            src_labels.push(plan_string_arg(name, a)?);
+        for label_arg in &args[3..] {
+            src_labels.push(plan_string_arg(name, label_arg)?);
         }
         if !crate::eval::labels::is_valid_label_name(&dst) {
             return Err(PromqlError::LabelSet {
@@ -2737,14 +2754,14 @@ fn plan_info(planner: &mut Planner, args: &[Box<Expr>]) -> Result<PlanExpr, Prom
                      got vector selector instead",
                 ));
             }
-            for m in &vs.matchers.matchers {
-                let lm = convert_matcher(m)?;
-                if m.name == "__name__" {
+            for matcher in &vs.matchers.matchers {
+                let lm = convert_matcher(matcher)?;
+                if matcher.name == "__name__" {
                     info_name_matchers.push(lm);
                 } else {
-                    match data_matchers.iter_mut().find(|(k, _)| *k == m.name) {
+                    match data_matchers.iter_mut().find(|(k, _)| *k == matcher.name) {
                         Some((_, ms)) => ms.push(lm),
-                        None => data_matchers.push((m.name.clone(), vec![lm])),
+                        None => data_matchers.push((matcher.name.clone(), vec![lm])),
                     }
                 }
             }
@@ -2827,11 +2844,11 @@ fn plan_over_time_param(
             return Err(unsupported("predict_linear() with != 2 arguments"));
         };
         let source = plan_range_source(planner, name, matrix_arg)?;
-        let t = plan_expr(planner, t_arg)?;
+        let parameter = plan_expr(planner, t_arg)?;
         return Ok(PlanExpr::OverTimeParam {
             func: OverTimeParamFn::PredictLinear,
             source,
-            args: vec![Box::new(t)],
+            args: vec![Box::new(parameter)],
             // Issue #128: the first CALL argument — the range arg here.
             arg0_start: matrix_arg.pos_start().unwrap_or(0),
         });
@@ -3066,14 +3083,14 @@ fn agg_op(op: token::TokenType) -> Option<AggOp> {
 /// unwraps to `up` in two iterations; a non-paren expression unwraps to
 /// itself in zero.
 fn unwrap_parens(mut expr: &Expr) -> &Expr {
-    while let Expr::Paren(p) = expr {
-        expr = &p.expr;
+    while let Expr::Paren(paren) = expr {
+        expr = &paren.expr;
     }
     expr
 }
 
 fn plan_aggregate(planner: &mut Planner, agg: &AggregateExpr) -> Result<PlanExpr, PromqlError> {
-    let grouping = agg.modifier.as_ref().map(|m| match m {
+    let grouping = agg.modifier.as_ref().map(|modifier| match modifier {
         LabelModifier::Include(ls) => Grouping {
             without: false,
             labels: ls.labels.clone(),
@@ -3218,14 +3235,14 @@ fn fill_requires_experimental() -> PromqlError {
     )
 }
 
-/// Issue #964 part 3a: whether `e` returns, under the evaluator with node
+/// Issue #964 part 3a: whether `expr` returns, under the evaluator with node
 /// state, one label-set allocation per series at every step: a selector, a
 /// scalar literal, an aggregate whose groups part 2 keeps, a matching node
 /// over such inputs, or a kept `label_replace`. Anything else (a
 /// `label_join`, `count_values`, a function that rebuilds labels) is
 /// treated as new every step.
-fn address_stable(e: &PlanExpr) -> bool {
-    match e {
+fn address_stable(expr: &PlanExpr) -> bool {
+    match expr {
         PlanExpr::Selector(_) | PlanExpr::Scalar(_) => true,
         PlanExpr::Aggregate { op, param, .. } => {
             param.is_none()
@@ -3275,8 +3292,8 @@ fn plan_set_op(
     bin: &BinaryExpr,
     op: SetOp,
 ) -> Result<PlanExpr, PromqlError> {
-    if let Some(m) = &bin.modifier
-        && (m.fill_values.lhs.is_some() || m.fill_values.rhs.is_some())
+    if let Some(modifier) = &bin.modifier
+        && (modifier.fill_values.lhs.is_some() || modifier.fill_values.rhs.is_some())
     {
         if !planner.experimental {
             return Err(fill_requires_experimental());
@@ -3321,10 +3338,10 @@ fn plan_binary(planner: &mut Planner, bin: &BinaryExpr) -> Result<PlanExpr, Prom
             Group::OneToOne,
             FillValues::default(),
         ),
-        Some(m) => {
+        Some(modifier) => {
             let fill = FillValues {
-                lhs: m.fill_values.lhs,
-                rhs: m.fill_values.rhs,
+                lhs: modifier.fill_values.lhs,
+                rhs: modifier.fill_values.rhs,
             };
             let fill_present = fill.lhs.is_some() || fill.rhs.is_some();
             // Issue #70 (M6-07), superseding #81's blanket reject: real
@@ -3362,13 +3379,13 @@ fn plan_binary(planner: &mut Planner, bin: &BinaryExpr) -> Result<PlanExpr, Prom
                     });
                 }
                 (
-                    m.return_bool,
+                    modifier.return_bool,
                     Matching::default_ignoring_none(),
                     Group::OneToOne,
                     FillValues::default(),
                 )
             } else {
-                let group = match &m.card {
+                let group = match &modifier.card {
                     // `ManyToMany` is set-operator-only (the vendored
                     // parser only ever assigns it in the set-op arm, which
                     // routes to `plan_set_op` above) — unreachable here
@@ -3380,7 +3397,12 @@ fn plan_binary(planner: &mut Planner, bin: &BinaryExpr) -> Result<PlanExpr, Prom
                     VectorMatchCardinality::ManyToOne(ls) => Group::Left(ls.labels.clone()),
                     VectorMatchCardinality::OneToMany(ls) => Group::Right(ls.labels.clone()),
                 };
-                (m.return_bool, matching_of(m.matching.as_ref()), group, fill)
+                (
+                    modifier.return_bool,
+                    matching_of(modifier.matching.as_ref()),
+                    group,
+                    fill,
+                )
             }
         }
     };
@@ -3449,8 +3471,8 @@ fn plan_expr(planner: &mut Planner, expr: &Expr) -> Result<PlanExpr, PromqlError
         // preserves the same arithmetic-class `__name__`-drop semantics
         // (`eval/binop.rs::vector_scalar` drops uniformly across every
         // non-comparison operator, not `Sub`-specific).
-        Expr::Unary(u) => {
-            let operand = plan_expr(planner, &u.expr)?;
+        Expr::Unary(unary) => {
+            let operand = plan_expr(planner, &unary.expr)?;
             Ok(PlanExpr::Binary {
                 op: BinOp::Mul,
                 lhs: Box::new(operand),
@@ -3464,7 +3486,7 @@ fn plan_expr(planner: &mut Planner, expr: &Expr) -> Result<PlanExpr, PromqlError
                 // dedicated UnaryExpr engine case never annotates, but
                 // this desugar routes through the binop path, so the
                 // nearest-node position is the honest one.
-                pos_start: u.pos.start().unwrap_or(0),
+                pos_start: unary.pos.start().unwrap_or(0),
             })
         }
         // Issue #83: subqueries plan only as range-function arguments
@@ -3684,8 +3706,8 @@ fn over_time_param_fn_is_at_modifier_unsafe(func: OverTimeParamFn) -> bool {
 
 /// Issue #820: the matchers of a profiles label selector, in written order,
 /// each value as written: a regex reaches the database uncompiled.
-pub fn metric_selector(q: &str) -> Result<Vec<LabelMatcher>, PromqlError> {
-    Ok(crate::parser::parse_metric_selector(q)?
+pub fn metric_selector(query: &str) -> Result<Vec<LabelMatcher>, PromqlError> {
+    Ok(crate::parser::parse_metric_selector(query)?
         .into_iter()
         .map(|(key, op, value)| LabelMatcher {
             key,
@@ -3725,9 +3747,9 @@ mod tests {
 
     // --- issue #150: extended range-selector modifiers ---
 
-    fn plan_err(query: &str, p: PlanParams) -> String {
+    fn plan_err(query: &str, plan_params: PlanParams) -> String {
         let expr = parse(query).unwrap();
-        plan(&expr, p).unwrap_err().to_string()
+        plan(&expr, plan_params).unwrap_err().to_string()
     }
 
     #[test]
@@ -3789,10 +3811,14 @@ mod tests {
     fn anchored_resets_and_changes_plan_ok() {
         for query in ["resets(foo[3m] anchored)", "changes(foo[3m] anchored)"] {
             let expr = parse(query).unwrap();
-            let p = plan(&expr, params_experimental())
+            let planned = plan(&expr, params_experimental())
                 .unwrap_or_else(|e| panic!("{query} should plan: {e}"));
-            assert_eq!(p.selectors.len(), 1, "{query} emits exactly one selector");
-            assert!(p.selectors[0].anchored);
+            assert_eq!(
+                planned.selectors.len(),
+                1,
+                "{query} emits exactly one selector"
+            );
+            assert!(planned.selectors[0].anchored);
         }
     }
 
@@ -3801,11 +3827,11 @@ mod tests {
         // A smoothed selector's fetch upper bound is the plain upper + one
         // lookback; the lower bound is byte-equal to plain. Compared against
         // the same query without the modifier.
-        let p = params_experimental();
-        let smoothed = plan(&parse("rate(m[1m] smoothed)").unwrap(), p).unwrap();
-        let plain = plan(&parse("rate(m[1m])").unwrap(), p).unwrap();
-        let (s_lo, s_hi) = smoothed.selectors[0].fetch_window(&p);
-        let (p_lo, p_hi) = plain.selectors[0].fetch_window(&p);
+        let plan_params = params_experimental();
+        let smoothed = plan(&parse("rate(m[1m] smoothed)").unwrap(), plan_params).unwrap();
+        let plain = plan(&parse("rate(m[1m])").unwrap(), plan_params).unwrap();
+        let (s_lo, s_hi) = smoothed.selectors[0].fetch_window(&plan_params);
+        let (p_lo, p_hi) = plain.selectors[0].fetch_window(&plan_params);
         assert_eq!(s_lo, p_lo, "smoothed lower bound unchanged");
         assert_eq!(
             s_hi,
@@ -3820,12 +3846,12 @@ mod tests {
     fn anchored_fetch_window_is_byte_equal_to_plain() {
         // The existing conservative lower-bound lookback subtraction already
         // covers the anchor sample — anchored needs no fetch change.
-        let p = params_experimental();
-        let anchored = plan(&parse("rate(m[1m] anchored)").unwrap(), p).unwrap();
-        let plain = plan(&parse("rate(m[1m])").unwrap(), p).unwrap();
+        let plan_params = params_experimental();
+        let anchored = plan(&parse("rate(m[1m] anchored)").unwrap(), plan_params).unwrap();
+        let plain = plan(&parse("rate(m[1m])").unwrap(), plan_params).unwrap();
         assert_eq!(
-            anchored.selectors[0].fetch_window(&p),
-            plain.selectors[0].fetch_window(&p)
+            anchored.selectors[0].fetch_window(&plan_params),
+            plain.selectors[0].fetch_window(&plan_params)
         );
         assert_eq!(anchored.selectors.len(), 1);
     }
@@ -3833,21 +3859,21 @@ mod tests {
     #[test]
     fn plans_a_bare_selector_with_extracted_metric_name() {
         let expr = parse("up").unwrap();
-        let p = plan(&expr, params()).unwrap();
-        assert_eq!(p.selectors.len(), 1);
-        assert_eq!(p.selectors[0].metric_name.as_deref(), Some("up"));
-        assert!(p.selectors[0].name_matchers.is_empty());
-        assert!(p.selectors[0].matchers.is_empty());
-        assert_eq!(p.root, PlanExpr::Selector(0));
+        let planned = plan(&expr, params()).unwrap();
+        assert_eq!(planned.selectors.len(), 1);
+        assert_eq!(planned.selectors[0].metric_name.as_deref(), Some("up"));
+        assert!(planned.selectors[0].name_matchers.is_empty());
+        assert!(planned.selectors[0].matchers.is_empty());
+        assert_eq!(planned.root, PlanExpr::Selector(0));
     }
 
     #[test]
     fn plans_a_selector_with_matchers_excluding_name() {
         let expr = parse(r#"up{job="api"}"#).unwrap();
-        let p = plan(&expr, params()).unwrap();
-        assert_eq!(p.selectors[0].metric_name.as_deref(), Some("up"));
+        let planned = plan(&expr, params()).unwrap();
+        assert_eq!(planned.selectors[0].metric_name.as_deref(), Some("up"));
         assert_eq!(
-            p.selectors[0].matchers,
+            planned.selectors[0].matchers,
             vec![LabelMatcher {
                 key: "job".to_string(),
                 op: MatchOp::Eq,
@@ -3859,10 +3885,10 @@ mod tests {
     #[test]
     fn plans_an_explicit_name_matcher_form() {
         let expr = parse(r#"{__name__="up",job="api"}"#).unwrap();
-        let p = plan(&expr, params()).unwrap();
-        assert_eq!(p.selectors[0].metric_name.as_deref(), Some("up"));
-        assert_eq!(p.selectors[0].matchers.len(), 1);
-        assert_eq!(p.selectors[0].matchers[0].key, "job");
+        let planned = plan(&expr, params()).unwrap();
+        assert_eq!(planned.selectors[0].metric_name.as_deref(), Some("up"));
+        assert_eq!(planned.selectors[0].matchers.len(), 1);
+        assert_eq!(planned.selectors[0].matchers[0].key, "job");
     }
 
     // --- issue #85 (M6-08c): the completed selector model — matcher-only
@@ -3872,11 +3898,11 @@ mod tests {
     #[test]
     fn a_matcher_only_selector_plans_with_no_metric_name() {
         let expr = parse(r#"{job="api"}"#).unwrap();
-        let p = plan(&expr, params()).unwrap();
-        assert_eq!(p.selectors[0].metric_name, None);
-        assert!(p.selectors[0].name_matchers.is_empty());
+        let planned = plan(&expr, params()).unwrap();
+        assert_eq!(planned.selectors[0].metric_name, None);
+        assert!(planned.selectors[0].name_matchers.is_empty());
         assert_eq!(
-            p.selectors[0].matchers,
+            planned.selectors[0].matchers,
             vec![LabelMatcher {
                 key: "job".to_string(),
                 op: MatchOp::Eq,
@@ -3888,17 +3914,17 @@ mod tests {
     #[test]
     fn a_regex_name_matcher_plans_into_the_name_matcher_channel() {
         let expr = parse(r#"{__name__=~"up.*"}"#).unwrap();
-        let p = plan(&expr, params()).unwrap();
-        assert_eq!(p.selectors[0].metric_name, None);
+        let planned = plan(&expr, params()).unwrap();
+        assert_eq!(planned.selectors[0].metric_name, None);
         assert_eq!(
-            p.selectors[0].name_matchers,
+            planned.selectors[0].name_matchers,
             vec![LabelMatcher {
                 key: "__name__".to_string(),
                 op: MatchOp::Re,
                 value: "up.*".to_string(),
             }]
         );
-        assert!(p.selectors[0].matchers.is_empty());
+        assert!(planned.selectors[0].matchers.is_empty());
     }
 
     /// The multi-metric alternation shape the #37 adjudication once
@@ -3909,30 +3935,30 @@ mod tests {
     #[test]
     fn a_name_alternation_regex_matcher_plans_into_the_name_matcher_channel() {
         let expr = parse(r#"{__name__=~"foo|bar"}"#).unwrap();
-        let p = plan(&expr, params()).unwrap();
-        assert_eq!(p.selectors[0].metric_name, None);
-        assert_eq!(p.selectors[0].name_matchers.len(), 1);
-        assert_eq!(p.selectors[0].name_matchers[0].op, MatchOp::Re);
+        let planned = plan(&expr, params()).unwrap();
+        assert_eq!(planned.selectors[0].metric_name, None);
+        assert_eq!(planned.selectors[0].name_matchers.len(), 1);
+        assert_eq!(planned.selectors[0].name_matchers[0].op, MatchOp::Re);
     }
 
     #[test]
     fn a_negative_name_matcher_plans_alongside_ordinary_matchers() {
         let expr = parse(r#"{__name__!="up",job="api"}"#).unwrap();
-        let p = plan(&expr, params()).unwrap();
-        assert_eq!(p.selectors[0].metric_name, None);
-        assert_eq!(p.selectors[0].name_matchers.len(), 1);
-        assert_eq!(p.selectors[0].name_matchers[0].op, MatchOp::Neq);
-        assert_eq!(p.selectors[0].matchers.len(), 1);
-        assert_eq!(p.selectors[0].matchers[0].key, "job");
+        let planned = plan(&expr, params()).unwrap();
+        assert_eq!(planned.selectors[0].metric_name, None);
+        assert_eq!(planned.selectors[0].name_matchers.len(), 1);
+        assert_eq!(planned.selectors[0].name_matchers[0].op, MatchOp::Neq);
+        assert_eq!(planned.selectors[0].matchers.len(), 1);
+        assert_eq!(planned.selectors[0].matchers[0].key, "job");
     }
 
     #[test]
     fn a_regex_name_matrix_selector_plans_too() {
         let expr = parse(r#"rate({__name__=~"up.*"}[5m])"#).unwrap();
-        let p = plan(&expr, params()).unwrap();
-        assert_eq!(p.selectors[0].metric_name, None);
-        assert_eq!(p.selectors[0].range_ms, Some(300_000));
-        assert_eq!(p.selectors[0].name_matchers.len(), 1);
+        let planned = plan(&expr, params()).unwrap();
+        assert_eq!(planned.selectors[0].metric_name, None);
+        assert_eq!(planned.selectors[0].range_ms, Some(300_000));
+        assert_eq!(planned.selectors[0].name_matchers.len(), 1);
     }
 
     /// Issue #85 plan v2 Δ1 (adjudicated): brace-level `or`
@@ -3962,26 +3988,26 @@ mod tests {
     #[test]
     fn a_conflicting_duplicate_name_matcher_intersects_instead_of_rejecting() {
         let expr = parse(r#"{__name__="a",__name__="b"}"#).unwrap();
-        let p = plan(&expr, params()).unwrap();
-        assert_eq!(p.selectors[0].metric_name.as_deref(), Some("a"));
+        let planned = plan(&expr, params()).unwrap();
+        assert_eq!(planned.selectors[0].metric_name.as_deref(), Some("a"));
         assert_eq!(
-            p.selectors[0].name_matchers,
+            planned.selectors[0].name_matchers,
             vec![LabelMatcher {
                 key: "__name__".to_string(),
                 op: MatchOp::Eq,
                 value: "b".to_string(),
             }]
         );
-        assert!(p.selectors[0].matchers.is_empty());
+        assert!(planned.selectors[0].matchers.is_empty());
     }
 
     #[test]
     fn an_agreeing_duplicate_name_matcher_intersects_to_the_same_name() {
         let expr = parse(r#"{__name__="a",__name__="a"}"#).unwrap();
-        let p = plan(&expr, params()).unwrap();
-        assert_eq!(p.selectors[0].metric_name.as_deref(), Some("a"));
+        let planned = plan(&expr, params()).unwrap();
+        assert_eq!(planned.selectors[0].metric_name.as_deref(), Some("a"));
         assert_eq!(
-            p.selectors[0].name_matchers,
+            planned.selectors[0].name_matchers,
             vec![LabelMatcher {
                 key: "__name__".to_string(),
                 op: MatchOp::Eq,
@@ -3993,10 +4019,10 @@ mod tests {
     #[test]
     fn a_quoted_leading_name_plus_a_name_matcher_intersects() {
         let expr = parse(r#"{"bar", __name__="baz"}"#).unwrap();
-        let p = plan(&expr, params()).unwrap();
-        assert_eq!(p.selectors[0].metric_name.as_deref(), Some("bar"));
+        let planned = plan(&expr, params()).unwrap();
+        assert_eq!(planned.selectors[0].metric_name.as_deref(), Some("bar"));
         assert_eq!(
-            p.selectors[0].name_matchers,
+            planned.selectors[0].name_matchers,
             vec![LabelMatcher {
                 key: "__name__".to_string(),
                 op: MatchOp::Eq,
@@ -4008,10 +4034,10 @@ mod tests {
     #[test]
     fn three_or_more_duplicate_name_matchers_all_land_in_the_name_channel() {
         let expr = parse(r#"{__name__="a",__name__="a",__name__="b"}"#).unwrap();
-        let p = plan(&expr, params()).unwrap();
-        assert_eq!(p.selectors[0].metric_name.as_deref(), Some("a"));
+        let planned = plan(&expr, params()).unwrap();
+        assert_eq!(planned.selectors[0].metric_name.as_deref(), Some("a"));
         assert_eq!(
-            p.selectors[0].name_matchers,
+            planned.selectors[0].name_matchers,
             vec![
                 LabelMatcher {
                     key: "__name__".to_string(),
@@ -4165,15 +4191,15 @@ mod tests {
     #[test]
     fn plans_offset_into_offset_ms() {
         let expr = parse("up offset 5m").unwrap();
-        let p = plan(&expr, params()).unwrap();
-        assert_eq!(p.selectors[0].offset_ms, 300_000);
+        let planned = plan(&expr, params()).unwrap();
+        assert_eq!(planned.selectors[0].offset_ms, 300_000);
     }
 
     #[test]
     fn plans_negative_offset() {
         let expr = parse("up offset -5m").unwrap();
-        let p = plan(&expr, params()).unwrap();
-        assert_eq!(p.selectors[0].offset_ms, -300_000);
+        let planned = plan(&expr, params()).unwrap();
+        assert_eq!(planned.selectors[0].offset_ms, -300_000);
     }
 
     // --- issue #83 (M6-08a): the @ modifier ---
@@ -4181,11 +4207,11 @@ mod tests {
     #[test]
     fn plans_the_at_modifier_into_at_ms() {
         let expr = parse("up @ 100").unwrap();
-        let p = plan(&expr, params()).unwrap();
-        assert_eq!(p.selectors[0].at_ms, Some(100_000));
-        assert_eq!(p.selectors[0].offset_ms, 0);
+        let planned = plan(&expr, params()).unwrap();
+        assert_eq!(planned.selectors[0].at_ms, Some(100_000));
+        assert_eq!(planned.selectors[0].offset_ms, 0);
         // Own `@` governs the fetch window too.
-        assert_eq!(p.selectors[0].fetch.at_ms, Some(100_000));
+        assert_eq!(planned.selectors[0].fetch.at_ms, Some(100_000));
     }
 
     #[test]
@@ -4193,8 +4219,8 @@ mod tests {
         // The vendored parser rounds `@ 1.234` to 1234 ms before this
         // crate ever sees it (at_modifier.test:70's ms-precision case).
         let expr = parse("m @ 1.234").unwrap();
-        let p = plan(&expr, params()).unwrap();
-        assert_eq!(p.selectors[0].at_ms, Some(1_234));
+        let planned = plan(&expr, params()).unwrap();
+        assert_eq!(planned.selectors[0].at_ms, Some(1_234));
     }
 
     #[test]
@@ -4206,10 +4232,10 @@ mod tests {
             lookback_ms: DEFAULT_LOOKBACK_MS,
             experimental_functions: false,
         };
-        let p = plan(&parse("m @ start()").unwrap(), p_range).unwrap();
-        assert_eq!(p.selectors[0].at_ms, Some(5_000));
-        let p = plan(&parse("m @ end()").unwrap(), p_range).unwrap();
-        assert_eq!(p.selectors[0].at_ms, Some(65_000));
+        let planned = plan(&parse("m @ start()").unwrap(), p_range).unwrap();
+        assert_eq!(planned.selectors[0].at_ms, Some(5_000));
+        let planned = plan(&parse("m @ end()").unwrap(), p_range).unwrap();
+        assert_eq!(planned.selectors[0].at_ms, Some(65_000));
     }
 
     #[test]
@@ -4217,17 +4243,20 @@ mod tests {
         // Upstream permits pre-epoch `@` times; the parser carries them as
         // a SystemTime before UNIX_EPOCH.
         let expr = parse("m @ -100").unwrap();
-        let p = plan(&expr, params()).unwrap();
-        assert_eq!(p.selectors[0].at_ms, Some(-100_000));
+        let planned = plan(&expr, params()).unwrap();
+        assert_eq!(planned.selectors[0].at_ms, Some(-100_000));
     }
 
     #[test]
     fn offset_applies_relative_to_at_regardless_of_spelling_order() {
         for query in ["m @ 100 offset 50s", "m offset 50s @ 100"] {
-            let p = plan(&parse(query).unwrap(), params()).unwrap();
-            assert_eq!(p.selectors[0].at_ms, Some(100_000), "{query}");
-            assert_eq!(p.selectors[0].offset_ms, 50_000, "{query}");
-            assert_eq!(p.selectors[0].fetch.total_offset_ms, 50_000, "{query}");
+            let planned = plan(&parse(query).unwrap(), params()).unwrap();
+            assert_eq!(planned.selectors[0].at_ms, Some(100_000), "{query}");
+            assert_eq!(planned.selectors[0].offset_ms, 50_000, "{query}");
+            assert_eq!(
+                planned.selectors[0].fetch.total_offset_ms, 50_000,
+                "{query}"
+            );
         }
     }
 
@@ -4266,10 +4295,10 @@ mod tests {
     #[test]
     fn plans_a_matrix_selector_inside_rate() {
         let expr = parse("rate(http_requests_total[5m])").unwrap();
-        let p = plan(&expr, params()).unwrap();
-        assert_eq!(p.selectors[0].range_ms, Some(300_000));
+        let planned = plan(&expr, params()).unwrap();
+        assert_eq!(planned.selectors[0].range_ms, Some(300_000));
         assert_eq!(
-            p.root,
+            planned.root,
             PlanExpr::RangeFn {
                 func: RangeFn::Rate,
                 source: RangeSource::Selector(0),
@@ -4301,18 +4330,18 @@ mod tests {
                 range_expr: None,
             })
         };
-        let p = plan(&matrix(), params()).unwrap();
+        let planned = plan(&matrix(), params()).unwrap();
         assert!(
             matches!(
-                p.root,
+                planned.root,
                 PlanExpr::RangeVector {
                     source: RangeSource::Selector(0)
                 }
             ),
             "root + instant plans the #154 carve-out, got {:?}",
-            p.root
+            planned.root
         );
-        assert_eq!(p.selectors[0].range_ms, Some(60_000));
+        assert_eq!(planned.selectors[0].range_ms, Some(60_000));
 
         // NESTED (via the unary-minus desugar, the one hand-buildable
         // wrapper that routes straight through `plan_expr`).
@@ -4346,21 +4375,25 @@ mod tests {
             ("m[1m] smoothed", false, true),
         ] {
             let expr = parse(query).unwrap();
-            let p = plan(&expr, params_experimental())
+            let planned = plan(&expr, params_experimental())
                 .unwrap_or_else(|e| panic!("{query} should plan: {e}"));
             assert!(
                 matches!(
-                    p.root,
+                    planned.root,
                     PlanExpr::RangeVector {
                         source: RangeSource::Selector(0)
                     }
                 ),
                 "{query}: expected the RangeVector root, got {:?}",
-                p.root
+                planned.root
             );
-            assert_eq!(p.selectors.len(), 1, "{query} emits exactly one selector");
-            assert_eq!(p.selectors[0].anchored, anchored, "{query}");
-            assert_eq!(p.selectors[0].smoothed, smoothed, "{query}");
+            assert_eq!(
+                planned.selectors.len(),
+                1,
+                "{query} emits exactly one selector"
+            );
+            assert_eq!(planned.selectors[0].anchored, anchored, "{query}");
+            assert_eq!(planned.selectors[0].smoothed, smoothed, "{query}");
         }
     }
 
@@ -4384,8 +4417,8 @@ mod tests {
         // Pre-#83 this was the named `Unsupported` rejection; subqueries
         // now plan as range sources.
         let expr = parse("rate(sum(foo)[5m:1m])").unwrap();
-        let p = plan(&expr, params()).unwrap();
-        match &p.root {
+        let planned = plan(&expr, params()).unwrap();
+        match &planned.root {
             PlanExpr::RangeFn {
                 func: RangeFn::Rate,
                 source: RangeSource::Subquery(sq),
@@ -4414,8 +4447,8 @@ mod tests {
     #[test]
     fn a_subquery_without_an_explicit_step_uses_the_default_step_const() {
         let expr = parse("max_over_time(m[10m:])").unwrap();
-        let p = plan(&expr, params()).unwrap();
-        match &p.root {
+        let planned = plan(&expr, params()).unwrap();
+        match &planned.root {
             PlanExpr::OverTime {
                 source: RangeSource::Subquery(sq),
                 ..
@@ -4468,7 +4501,7 @@ mod tests {
     /// over any eval span.
     #[test]
     fn a_subquery_plans_exactly_one_selector_over_any_eval_span() {
-        for p in [
+        for plan_params in [
             params(),
             PlanParams {
                 start_ms: 0,
@@ -4478,7 +4511,7 @@ mod tests {
                 experimental_functions: false,
             },
         ] {
-            let planned = plan(&parse("max_over_time(m[1h:5m])").unwrap(), p).unwrap();
+            let planned = plan(&parse("max_over_time(m[1h:5m])").unwrap(), plan_params).unwrap();
             assert_eq!(
                 planned.selectors.len(),
                 1,
@@ -4493,11 +4526,11 @@ mod tests {
     /// compared against the bare selector's window under identical params.
     #[test]
     fn a_subquery_widens_the_inner_selector_fetch_window_by_exactly_its_range() {
-        let p = params();
-        let bare = plan(&parse("m").unwrap(), p).unwrap();
-        let subq = plan(&parse("max_over_time(m[1h:5m])").unwrap(), p).unwrap();
-        let (bare_lower, bare_upper) = bare.selectors[0].fetch_window(&p);
-        let (subq_lower, subq_upper) = subq.selectors[0].fetch_window(&p);
+        let plan_params = params();
+        let bare = plan(&parse("m").unwrap(), plan_params).unwrap();
+        let subq = plan(&parse("max_over_time(m[1h:5m])").unwrap(), plan_params).unwrap();
+        let (bare_lower, bare_upper) = bare.selectors[0].fetch_window(&plan_params);
+        let (subq_lower, subq_upper) = subq.selectors[0].fetch_window(&plan_params);
         assert_eq!(subq_upper, bare_upper);
         assert_eq!(subq_lower, bare_lower - 3_600_000);
         assert_eq!(subq.selectors[0].fetch.extra_range_ms, 3_600_000);
@@ -4512,9 +4545,9 @@ mod tests {
             "sum_over_time(sum_over_time(sum_over_time(m[20s])[20s:10s] offset 10s)[100s:25s] @ 1000)",
         )
         .unwrap();
-        let p = plan(&expr, params()).unwrap();
-        assert_eq!(p.selectors.len(), 1);
-        let sel = &p.selectors[0];
+        let planned = plan(&expr, params()).unwrap();
+        assert_eq!(planned.selectors.len(), 1);
+        let sel = &planned.selectors[0];
         assert_eq!(sel.range_ms, Some(20_000));
         assert_eq!(sel.at_ms, None, "the selector has no own @");
         assert_eq!(sel.fetch.at_ms, Some(1_000_000), "outer @ governs");
@@ -4539,9 +4572,9 @@ mod tests {
         // its sub-tree step-invariant — the enclosing subquery context is
         // discarded from its fetch extent.
         let expr = parse("sum_over_time(sum_over_time(m[100s] @ 100)[100s:25s] @ 50)").unwrap();
-        let p = plan(&expr, params()).unwrap();
-        assert_eq!(p.selectors.len(), 1);
-        let sel = &p.selectors[0];
+        let planned = plan(&expr, params()).unwrap();
+        assert_eq!(planned.selectors.len(), 1);
+        let sel = &planned.selectors[0];
         assert_eq!(sel.at_ms, Some(100_000));
         assert_eq!(
             sel.fetch,
@@ -4556,8 +4589,8 @@ mod tests {
     #[test]
     fn plans_sum_by_with_grouping() {
         let expr = parse("sum by (job) (up)").unwrap();
-        let p = plan(&expr, params()).unwrap();
-        match &p.root {
+        let planned = plan(&expr, params()).unwrap();
+        match &planned.root {
             PlanExpr::Aggregate { op, grouping, .. } => {
                 assert_eq!(*op, AggOp::Sum);
                 assert_eq!(
@@ -4575,8 +4608,8 @@ mod tests {
     #[test]
     fn plans_topk_with_its_k_parameter() {
         let expr = parse("topk(5, up)").unwrap();
-        let p = plan(&expr, params()).unwrap();
-        match &p.root {
+        let planned = plan(&expr, params()).unwrap();
+        match &planned.root {
             PlanExpr::Aggregate { op, param, .. } => {
                 assert_eq!(*op, AggOp::Topk);
                 assert_eq!(param.as_deref(), Some(&PlanExpr::Scalar(5.0)));
@@ -4592,8 +4625,8 @@ mod tests {
     /// scalar path.
     #[test]
     fn unary_minus_desugars_to_operand_times_minus_one() {
-        let p = plan(&parse("-up").unwrap(), params()).unwrap();
-        match &p.root {
+        let planned = plan(&parse("-up").unwrap(), params()).unwrap();
+        match &planned.root {
             PlanExpr::Binary {
                 op: BinOp::Mul,
                 lhs,
@@ -4617,8 +4650,8 @@ mod tests {
     #[test]
     fn plans_a_vector_scalar_binary_expression() {
         let expr = parse("up * 2").unwrap();
-        let p = plan(&expr, params()).unwrap();
-        match &p.root {
+        let planned = plan(&expr, params()).unwrap();
+        match &planned.root {
             PlanExpr::Binary { op, lhs, rhs, .. } => {
                 assert_eq!(*op, BinOp::Mul);
                 assert_eq!(**lhs, PlanExpr::Selector(0));
@@ -4631,8 +4664,8 @@ mod tests {
     #[test]
     fn plans_on_matching() {
         let expr = parse("foo * on(job) bar").unwrap();
-        let p = plan(&expr, params()).unwrap();
-        match &p.root {
+        let planned = plan(&expr, params()).unwrap();
+        match &planned.root {
             PlanExpr::Binary { matching, .. } => {
                 assert!(matching.on);
                 assert_eq!(matching.labels, vec!["job".to_string()]);
@@ -4644,8 +4677,8 @@ mod tests {
     #[test]
     fn plans_bool_comparison() {
         let expr = parse("up == bool 1").unwrap();
-        let p = plan(&expr, params()).unwrap();
-        match &p.root {
+        let planned = plan(&expr, params()).unwrap();
+        match &planned.root {
             PlanExpr::Binary {
                 op, bool_modifier, ..
             } => {
@@ -4662,8 +4695,8 @@ mod tests {
     #[test]
     fn plans_group_left_with_include_labels() {
         let expr = parse("foo * on(job) group_left(x, y) bar").unwrap();
-        let p = plan(&expr, params()).unwrap();
-        match &p.root {
+        let planned = plan(&expr, params()).unwrap();
+        match &planned.root {
             PlanExpr::Binary { group, .. } => {
                 assert_eq!(group, &Group::Left(vec!["x".to_string(), "y".to_string()]));
             }
@@ -4674,8 +4707,8 @@ mod tests {
     #[test]
     fn plans_group_right_with_include_labels() {
         let expr = parse("foo * on(job) group_right(x) bar").unwrap();
-        let p = plan(&expr, params()).unwrap();
-        match &p.root {
+        let planned = plan(&expr, params()).unwrap();
+        match &planned.root {
             PlanExpr::Binary { group, .. } => {
                 assert_eq!(group, &Group::Right(vec!["x".to_string()]));
             }
@@ -4686,8 +4719,8 @@ mod tests {
     #[test]
     fn plans_atan2_as_an_arithmetic_class_binop() {
         let expr = parse("foo atan2 bar").unwrap();
-        let p = plan(&expr, params()).unwrap();
-        match &p.root {
+        let planned = plan(&expr, params()).unwrap();
+        match &planned.root {
             PlanExpr::Binary { op, .. } => {
                 assert_eq!(*op, BinOp::Atan2);
                 assert!(!op.is_comparison(), "atan2 is arithmetic-class");
@@ -4707,8 +4740,8 @@ mod tests {
             ("foo >/ 3", BinOp::TrimLower, ">/"),
         ] {
             let expr = parse(query).unwrap();
-            let p = plan(&expr, params()).unwrap();
-            match &p.root {
+            let planned = plan(&expr, params()).unwrap();
+            match &planned.root {
                 PlanExpr::Binary { op, .. } => {
                     assert_eq!(*op, want_op, "{query}");
                     assert!(op.is_trim(), "{query}: must be trim-class");
@@ -4748,8 +4781,8 @@ mod tests {
             ("foo unless bar", SetOp::Unless),
         ] {
             let expr = parse(query).unwrap();
-            let p = plan(&expr, params()).unwrap();
-            match &p.root {
+            let planned = plan(&expr, params()).unwrap();
+            match &planned.root {
                 PlanExpr::SetOp { op, matching, .. } => {
                     assert_eq!(*op, want_op, "{query}");
                     assert!(!matching.on, "{query}: default matching is ignoring()");
@@ -4759,8 +4792,8 @@ mod tests {
             }
         }
         let expr = parse("foo and on(job) bar").unwrap();
-        let p = plan(&expr, params()).unwrap();
-        match &p.root {
+        let planned = plan(&expr, params()).unwrap();
+        match &planned.root {
             PlanExpr::SetOp { matching, .. } => {
                 assert!(matching.on);
                 assert_eq!(matching.labels, vec!["job".to_string()]);
@@ -4776,13 +4809,13 @@ mod tests {
     /// fill are all pure post-fetch hashing.
     #[test]
     fn binary_forms_flatten_to_exactly_two_selectors() {
-        for (query, p) in [
+        for (query, plan_params) in [
             ("foo and bar", params()),
             ("foo * on(job) group_left(x) bar", params()),
             ("foo + on(l) fill(0) bar", params_experimental()),
         ] {
             let expr = parse(query).unwrap();
-            let planned = plan(&expr, p).unwrap();
+            let planned = plan(&expr, plan_params).unwrap();
             assert_eq!(
                 planned.selectors.len(),
                 2,
@@ -4857,8 +4890,8 @@ mod tests {
             ),
         ] {
             let expr = parse(query).unwrap();
-            let p = plan(&expr, params_experimental()).unwrap();
-            match &p.root {
+            let planned = plan(&expr, params_experimental()).unwrap();
+            match &planned.root {
                 PlanExpr::Binary { fill, .. } => assert_eq!(fill, &want, "{query}"),
                 other => panic!("{query}: expected Binary, got {other:?}"),
             }
@@ -4890,8 +4923,8 @@ mod tests {
     #[test]
     fn empty_on_with_a_scalar_operand_plans_with_the_matching_discarded() {
         let expr = parse("foo + on() 5").unwrap();
-        let p = plan(&expr, params()).unwrap();
-        match &p.root {
+        let planned = plan(&expr, params()).unwrap();
+        match &planned.root {
             PlanExpr::Binary {
                 matching, group, ..
             } => {
@@ -4923,8 +4956,8 @@ mod tests {
             "foo + ignoring() group_right(x) 5",
         ] {
             let expr = parse(query).unwrap();
-            let p = plan(&expr, params()).unwrap();
-            match &p.root {
+            let planned = plan(&expr, params()).unwrap();
+            match &planned.root {
                 PlanExpr::Binary {
                     matching, group, ..
                 } => {
@@ -4950,8 +4983,8 @@ mod tests {
     #[test]
     fn bool_survives_the_scalar_operand_matching_discard() {
         let expr = parse("foo > bool on() 5").unwrap();
-        let p = plan(&expr, params()).unwrap();
-        match &p.root {
+        let planned = plan(&expr, params()).unwrap();
+        match &planned.root {
             PlanExpr::Binary { bool_modifier, .. } => assert!(bool_modifier),
             other => panic!("expected Binary, got {other:?}"),
         }
@@ -5056,7 +5089,7 @@ mod tests {
     fn context_functions_fold_to_the_query_window_on_a_range_query() {
         // Range query 100s..130s step 10s: start 100, end 130, range 30,
         // step 10 (all in seconds, the oracle's engine.go:4436-4481).
-        let p = PlanParams {
+        let plan_params = PlanParams {
             start_ms: 100_000,
             end_ms: 130_000,
             step_ms: 10_000,
@@ -5070,7 +5103,7 @@ mod tests {
             ("step()", 10.0),
         ] {
             let expr = parse(query).unwrap();
-            let planned = plan(&expr, p).unwrap();
+            let planned = plan(&expr, plan_params).unwrap();
             assert_eq!(
                 planned.root,
                 PlanExpr::Scalar(expected),
@@ -5084,7 +5117,7 @@ mod tests {
     fn context_functions_fold_to_the_instant_on_an_instant_query() {
         // Instant at 100s (upstream preprocesses with (ts, ts, 0),
         // engine.go:558): start 100, end 100, range 0, step 0.
-        let p = PlanParams {
+        let plan_params = PlanParams {
             start_ms: 100_000,
             end_ms: 100_000,
             step_ms: 0,
@@ -5098,7 +5131,7 @@ mod tests {
             ("step()", 0.0),
         ] {
             let expr = parse(query).unwrap();
-            let planned = plan(&expr, p).unwrap();
+            let planned = plan(&expr, plan_params).unwrap();
             assert_eq!(planned.root, PlanExpr::Scalar(expected), "{query} at 100s");
         }
     }
@@ -5108,7 +5141,7 @@ mod tests {
         // The oracle rule is `start == end` (engine.go:4448-4453), NOT
         // "step_ms == 0" — the promqltest runner's instant convention
         // ((at, at, 0)) masks the difference, so this pins it directly.
-        let p = PlanParams {
+        let plan_params = PlanParams {
             start_ms: 100_000,
             end_ms: 100_000,
             step_ms: 10_000,
@@ -5116,7 +5149,7 @@ mod tests {
             experimental_functions: true,
         };
         let expr = parse("step()").unwrap();
-        let planned = plan(&expr, p).unwrap();
+        let planned = plan(&expr, plan_params).unwrap();
         assert_eq!(planned.root, PlanExpr::Scalar(0.0));
     }
 
@@ -5149,8 +5182,8 @@ mod tests {
     #[test]
     fn plans_a_unary_math_fn_over_a_selector() {
         let expr = parse("abs(up)").unwrap();
-        let p = plan(&expr, params()).unwrap();
-        match &p.root {
+        let planned = plan(&expr, params()).unwrap();
+        match &planned.root {
             PlanExpr::MathFn {
                 func,
                 arg,
@@ -5169,11 +5202,11 @@ mod tests {
     /// legitimately differs with the selector's byte offset in the query
     /// text, so it is normalized out before comparing.
     fn strip_pos(mut selectors: Vec<SelectorSpec>) -> Vec<SelectorSpec> {
-        for s in &mut selectors {
-            s.pos_start = 0;
+        for selector in &mut selectors {
+            selector.pos_start = 0;
             // Issue #18 part B: the column a rollup level would serve the
             // consumer from differs by function; the raw fetch does not.
-            s.rollup_use = None;
+            selector.rollup_use = None;
         }
         selectors
     }
@@ -5199,8 +5232,8 @@ mod tests {
     #[test]
     fn plans_clamp_with_two_scalar_args() {
         let expr = parse("clamp(up, 0, 10)").unwrap();
-        let p = plan(&expr, params()).unwrap();
-        match &p.root {
+        let planned = plan(&expr, params()).unwrap();
+        match &planned.root {
             PlanExpr::MathFn {
                 func,
                 arg,
@@ -5223,8 +5256,8 @@ mod tests {
             ("clamp_max(up, 10)", MathFn::ClampMax),
         ] {
             let expr = parse(query).unwrap();
-            let p = plan(&expr, params()).unwrap();
-            match &p.root {
+            let planned = plan(&expr, params()).unwrap();
+            match &planned.root {
                 PlanExpr::MathFn {
                     func, scalar_args, ..
                 } => {
@@ -5239,8 +5272,8 @@ mod tests {
     #[test]
     fn round_defaults_its_to_nearest_argument_to_one() {
         let expr = parse("round(up)").unwrap();
-        let p = plan(&expr, params()).unwrap();
-        match &p.root {
+        let planned = plan(&expr, params()).unwrap();
+        match &planned.root {
             PlanExpr::MathFn {
                 func, scalar_args, ..
             } => {
@@ -5255,8 +5288,8 @@ mod tests {
     #[test]
     fn round_plans_an_explicit_to_nearest_argument() {
         let expr = parse("round(up, 0.5)").unwrap();
-        let p = plan(&expr, params()).unwrap();
-        match &p.root {
+        let planned = plan(&expr, params()).unwrap();
+        match &planned.root {
             PlanExpr::MathFn { scalar_args, .. } => {
                 assert_eq!(*scalar_args[0], PlanExpr::Scalar(0.5));
             }
@@ -5267,9 +5300,9 @@ mod tests {
     #[test]
     fn plans_pi_as_a_scalar_fn() {
         let expr = parse("pi()").unwrap();
-        let p = plan(&expr, params()).unwrap();
+        let planned = plan(&expr, params()).unwrap();
         assert_eq!(
-            p.root,
+            planned.root,
             PlanExpr::ScalarFn {
                 func: ScalarFn::Pi,
                 args: Vec::new(),
@@ -5300,8 +5333,8 @@ mod tests {
             ("min_of(1, 2)", ScalarFn::MinOf),
         ] {
             let expr = parse(query).unwrap();
-            let p = plan(&expr, params_experimental()).unwrap();
-            match &p.root {
+            let planned = plan(&expr, params_experimental()).unwrap();
+            match &planned.root {
                 PlanExpr::ScalarFn { func, args } => {
                     assert_eq!(*func, want, "{query}");
                     assert_eq!(args.len(), 2, "{query}");
@@ -5377,21 +5410,21 @@ mod tests {
             "max_of(3s,1s)",
         ];
         let mut queries = Vec::new();
-        for f in range_forms {
-            queries.push(format!("rate(m[{f}])"));
+        for form in range_forms {
+            queries.push(format!("rate(m[{form}])"));
             // The subquery-range slot needs a digit before the colon (the
             // lexer's got-duration rule, upstream v3.13 parity — a bare
             // `m[step():10s]` is a lex error there too), so the
             // digit-free forms ride an added `+0s` term.
-            if f.contains(|c: char| c.is_ascii_digit()) {
-                queries.push(format!("max_over_time(m[{f}:10s])"));
+            if form.contains(|c: char| c.is_ascii_digit()) {
+                queries.push(format!("max_over_time(m[{form}:10s])"));
             } else {
-                queries.push(format!("max_over_time(m[{f}+0s:10s])"));
+                queries.push(format!("max_over_time(m[{form}+0s:10s])"));
             }
-            queries.push(format!("max_over_time(m[30m:{f}])"));
+            queries.push(format!("max_over_time(m[30m:{form}])"));
         }
-        for f in offset_forms {
-            queries.push(format!("m offset {f}"));
+        for form in offset_forms {
+            queries.push(format!("m offset {form}"));
         }
         // The matrix-selector and subquery offset positions.
         queries.push("rate(m[5m] offset step())".to_string());
@@ -5444,17 +5477,17 @@ mod tests {
     fn duration_expressions_plan_with_the_experimental_flag() {
         for query in gated_duration_queries() {
             let expr = parse(&query).unwrap();
-            let p = plan(&expr, range_params());
-            assert!(p.is_ok(), "{query}: {p:?}");
+            let planned = plan(&expr, range_params());
+            assert!(planned.is_ok(), "{query}: {planned:?}");
         }
     }
 
     /// Issue #778: a plan with `uses_duration_expr` cleared, so a duration
     /// expression's plan compares with its literal's on everything else.
-    fn literal_view(p: QueryPlan) -> QueryPlan {
+    fn literal_view(planned: QueryPlan) -> QueryPlan {
         QueryPlan {
             uses_duration_expr: false,
-            ..p
+            ..planned
         }
     }
 
@@ -5487,16 +5520,16 @@ mod tests {
     #[test]
     fn duration_expressions_resolve_offsets_and_subquery_fields() {
         let expr = parse("m offset -min_of(step(), 1s)").unwrap();
-        let p = plan(&expr, range_params()).unwrap();
-        assert_eq!(p.selectors[0].offset_ms, -1_000);
+        let planned = plan(&expr, range_params()).unwrap();
+        assert_eq!(planned.selectors[0].offset_ms, -1_000);
 
         let expr = parse("m offset range()").unwrap();
-        let p = plan(&expr, range_params()).unwrap();
-        assert_eq!(p.selectors[0].offset_ms, 60_000);
+        let planned = plan(&expr, range_params()).unwrap();
+        assert_eq!(planned.selectors[0].offset_ms, 60_000);
 
         let expr = parse("max_over_time(m[29s+1s:((((8 - 2) / 3) * 7s) % 4) + 8000ms])").unwrap();
-        let p = plan(&expr, range_params()).unwrap();
-        match &p.root {
+        let planned = plan(&expr, range_params()).unwrap();
+        match &planned.root {
             PlanExpr::OverTime {
                 source: RangeSource::Subquery(sq),
                 ..
@@ -5514,8 +5547,8 @@ mod tests {
     #[test]
     fn duration_expressions_on_an_instant_query_resolve_step_and_range_to_zero() {
         let expr = parse("m offset range()").unwrap();
-        let p = plan(&expr, params_experimental()).unwrap();
-        assert_eq!(p.selectors[0].offset_ms, 0);
+        let planned = plan(&expr, params_experimental()).unwrap();
+        assert_eq!(planned.selectors[0].offset_ms, 0);
 
         let expr = parse("rate(m[range()])").unwrap();
         let err = plan(&expr, params_experimental()).unwrap_err();
@@ -5553,9 +5586,13 @@ mod tests {
     #[test]
     fn top_level_string_literals_plan_and_nested_or_range_forms_stay_rejected() {
         for query in ["\"x\"", "(\"x\")", "((`x`))"] {
-            let p = plan(&parse(query).unwrap(), params()).unwrap();
-            assert_eq!(p.root, PlanExpr::StringLiteral("x".to_string()), "{query}");
-            assert!(p.selectors.is_empty(), "{query}: no selectors");
+            let planned = plan(&parse(query).unwrap(), params()).unwrap();
+            assert_eq!(
+                planned.root,
+                PlanExpr::StringLiteral("x".to_string()),
+                "{query}"
+            );
+            assert!(planned.selectors.is_empty(), "{query}: no selectors");
         }
         // A nested string literal never even reaches `plan_expr`'s
         // rejection arm through `parse()` — the vendored parser
@@ -5658,8 +5695,8 @@ mod tests {
     #[test]
     fn plans_histogram_quantile() {
         let expr = parse("histogram_quantile(0.9, rate(x_bucket[5m]))").unwrap();
-        let p = plan(&expr, params()).unwrap();
-        match &p.root {
+        let planned = plan(&expr, params()).unwrap();
+        match &planned.root {
             PlanExpr::HistogramQuantile { quantile, expr, .. } => {
                 assert_eq!(**quantile, PlanExpr::Scalar(0.9));
                 assert!(matches!(
@@ -5700,8 +5737,8 @@ mod tests {
     #[test]
     fn histogram_quantiles_plans_with_the_experimental_flag() {
         let expr = parse(r#"histogram_quantiles(up, "q", 0.5)"#).unwrap();
-        let p = plan(&expr, params_experimental()).unwrap();
-        match &p.root {
+        let planned = plan(&expr, params_experimental()).unwrap();
+        match &planned.root {
             PlanExpr::HistogramQuantiles {
                 expr,
                 label,
@@ -5717,8 +5754,8 @@ mod tests {
         }
 
         let expr = parse(r#"histogram_quantiles(up, "phi", 0.5, 0.9, 0.99)"#).unwrap();
-        let p = plan(&expr, params_experimental()).unwrap();
-        match &p.root {
+        let planned = plan(&expr, params_experimental()).unwrap();
+        match &planned.root {
             PlanExpr::HistogramQuantiles {
                 label, quantiles, ..
             } => {
@@ -5772,7 +5809,7 @@ mod tests {
     #[test]
     fn reads_eval_time_finds_the_step_time() {
         let reads = |q: &str| reads_eval_time(&plan(&parse(q).unwrap(), params()).unwrap().root);
-        for q in [
+        for query in [
             "time()",
             "x * 0 + time()",
             "hour()",
@@ -5781,11 +5818,37 @@ mod tests {
             "timestamp(rate(x[5m]))",
             "sum(x) + minute()",
         ] {
-            assert!(reads(q), "{q} reads the evaluation time");
+            assert!(reads(query), "{query} reads the evaluation time");
         }
-        for q in ["x", "rate(x[5m])", "hour(x)", "vector(1)"] {
-            assert!(!reads(q), "{q} does not read the evaluation time");
+        for query in ["x", "rate(x[5m])", "hour(x)", "vector(1)"] {
+            assert!(!reads(query), "{query} does not read the evaluation time");
         }
+    }
+
+    /// **U10-2** (issue #989 step 10): whether a range was rounded, and the
+    /// factor back to the range written, are worked out in
+    /// [`SelectorSpec::written_from`] and [`SelectorSpec::written_scale`]
+    /// alone.
+    #[test]
+    fn u10_2_a_rounded_range_is_told_in_one_place() {
+        let planned = plan(&parse("increase(x[135s])").unwrap(), params()).unwrap();
+        let selector = &planned.selectors[0];
+        let told = |read_ms| {
+            let scale = selector.written_scale(read_ms).map(f64::to_bits);
+            (selector.written_from(read_ms), scale)
+        };
+        assert_eq!(told(135_000), (None, None), "read as written");
+        assert_eq!(told(300_000), (Some(135_000), Some(0.45f64.to_bits())));
+        assert_eq!(told(60_000), (Some(135_000), Some(2.25f64.to_bits())));
+        assert_eq!(told(0), (Some(135_000), None), "no range to scale by");
+        let instant = plan(&parse("x").unwrap(), params()).unwrap();
+        assert_eq!(instant.selectors[0].written_from(300_000), None);
+
+        let product = |text: &'static str| text.split("\nmod tests {").next().unwrap_or(text);
+        let reads = |text| product(text).matches(".written_range_ms").count();
+        assert_eq!(reads(include_str!("plan.rs")), 1);
+        assert_eq!(reads(include_str!("eval/mod.rs")), 0);
+        assert_eq!(reads(include_str!("eval/series_first.rs")), 0);
     }
 
     #[test]
@@ -5815,14 +5878,14 @@ mod tests {
             rollup_use: None,
             in_subquery: false,
         };
-        let p = PlanParams {
+        let plan_params = PlanParams {
             start_ms: 10_000_000,
             end_ms: 10_000_000,
             step_ms: 0,
             lookback_ms: DEFAULT_LOOKBACK_MS,
             experimental_functions: false,
         };
-        let (lower_excl, upper_incl) = sel.fetch_window(&p);
+        let (lower_excl, upper_incl) = sel.fetch_window(&plan_params);
         assert_eq!(lower_excl, 10_000_000 - 300_000 - 300_000 - 60_000);
         assert_eq!(upper_incl, 10_000_000 - 60_000);
     }
@@ -5833,8 +5896,8 @@ mod tests {
     #[test]
     fn group_over_a_bare_instant_selector_is_planned() {
         let expr = parse(r#"group(up)"#).unwrap();
-        let p = plan(&expr, params()).unwrap();
-        match &p.root {
+        let planned = plan(&expr, params()).unwrap();
+        match &planned.root {
             PlanExpr::Aggregate { op, expr, .. } => {
                 assert_eq!(*op, AggOp::Group);
                 assert!(matches!(**expr, PlanExpr::Selector(_)));
@@ -5846,9 +5909,9 @@ mod tests {
     #[test]
     fn group_by_over_a_bare_instant_selector_is_planned() {
         let expr = parse(r#"group by (job) (up)"#).unwrap();
-        let p = plan(&expr, params()).unwrap();
+        let planned = plan(&expr, params()).unwrap();
         assert!(matches!(
-            p.root,
+            planned.root,
             PlanExpr::Aggregate {
                 op: AggOp::Group,
                 ..
@@ -5862,8 +5925,8 @@ mod tests {
     #[test]
     fn group_over_a_computed_expression_is_planned() {
         let expr = parse(r#"group(rate(x[5m]))"#).unwrap();
-        let p = plan(&expr, params()).unwrap();
-        match &p.root {
+        let planned = plan(&expr, params()).unwrap();
+        match &planned.root {
             PlanExpr::Aggregate { op, expr, .. } => {
                 assert_eq!(*op, AggOp::Group);
                 assert!(matches!(**expr, PlanExpr::RangeFn { .. }));
@@ -5876,9 +5939,9 @@ mod tests {
     #[test]
     fn group_over_vector_scalar_arithmetic_is_planned() {
         let expr = parse(r#"group(up * 2)"#).unwrap();
-        let p = plan(&expr, params()).unwrap();
+        let planned = plan(&expr, params()).unwrap();
         assert!(matches!(
-            p.root,
+            planned.root,
             PlanExpr::Aggregate {
                 op: AggOp::Group,
                 ..
@@ -5940,15 +6003,15 @@ mod tests {
         // historical-variant sanction): `group(up offset 5m)` still plans
         // to `PlanExpr::Aggregate { op: Group, expr: Selector(_), .. }`.
         let expr = parse("group(up offset 5m)").unwrap();
-        let p = plan(&expr, params()).unwrap();
-        match &p.root {
+        let planned = plan(&expr, params()).unwrap();
+        match &planned.root {
             PlanExpr::Aggregate { op, expr, .. } => {
                 assert_eq!(*op, AggOp::Group);
                 let PlanExpr::Selector(id) = expr.as_ref() else {
                     panic!("expected Selector, got {expr:?}")
                 };
-                assert_eq!(p.selectors[*id].offset_ms, 300_000);
-                assert!(p.selectors[*id].range_ms.is_none());
+                assert_eq!(planned.selectors[*id].offset_ms, 300_000);
+                assert!(planned.selectors[*id].range_ms.is_none());
             }
             other => panic!("expected Aggregate, got {other:?}"),
         }
@@ -5957,8 +6020,8 @@ mod tests {
     #[test]
     fn group_over_a_paren_wrapped_bare_instant_selector_is_permitted() {
         let expr = parse("group((up))").unwrap();
-        let p = plan(&expr, params()).unwrap();
-        match &p.root {
+        let planned = plan(&expr, params()).unwrap();
+        match &planned.root {
             PlanExpr::Aggregate { op, expr, .. } => {
                 assert_eq!(*op, AggOp::Group);
                 assert!(matches!(**expr, PlanExpr::Selector(_)));
@@ -5970,14 +6033,14 @@ mod tests {
     #[test]
     fn group_over_a_doubly_paren_wrapped_selector_with_offset_is_permitted() {
         let expr = parse("group(((up offset 5m)))").unwrap();
-        let p = plan(&expr, params()).unwrap();
-        match &p.root {
+        let planned = plan(&expr, params()).unwrap();
+        match &planned.root {
             PlanExpr::Aggregate { op, expr, .. } => {
                 assert_eq!(*op, AggOp::Group);
                 let PlanExpr::Selector(id) = expr.as_ref() else {
                     panic!("expected Selector, got {expr:?}")
                 };
-                assert_eq!(p.selectors[*id].offset_ms, 300_000);
+                assert_eq!(planned.selectors[*id].offset_ms, 300_000);
             }
             other => panic!("expected Aggregate, got {other:?}"),
         }
@@ -6033,8 +6096,8 @@ mod tests {
             ("stdvar(m)", AggOp::Stdvar),
             ("quantile(0.5, m)", AggOp::Quantile),
         ] {
-            let p = plan(&parse(query).unwrap(), params()).unwrap();
-            match &p.root {
+            let planned = plan(&parse(query).unwrap(), params()).unwrap();
+            match &planned.root {
                 PlanExpr::Aggregate { op, param, .. } => {
                     assert_eq!(*op, want, "{query}");
                     if want == AggOp::Quantile {
@@ -6048,8 +6111,8 @@ mod tests {
 
     #[test]
     fn plans_count_values_to_its_dedicated_variant() {
-        let p = plan(&parse(r#"count_values("version", m)"#).unwrap(), params()).unwrap();
-        match &p.root {
+        let planned = plan(&parse(r#"count_values("version", m)"#).unwrap(), params()).unwrap();
+        match &planned.root {
             PlanExpr::CountValues {
                 label,
                 expr,
@@ -6067,12 +6130,12 @@ mod tests {
     /// be paren-wrapped (`plan_string_arg` strips parens).
     #[test]
     fn plans_count_values_with_a_paren_wrapped_label_and_grouping() {
-        let p = plan(
+        let planned = plan(
             &parse(r#"count_values by (job) ((("version")), m)"#).unwrap(),
             params(),
         )
         .unwrap();
-        match &p.root {
+        match &planned.root {
             PlanExpr::CountValues {
                 label, grouping, ..
             } => {
@@ -6125,8 +6188,8 @@ mod tests {
             ("limitk(1, m)", AggOp::LimitK),
             ("limit_ratio(0.5, m)", AggOp::LimitRatio),
         ] {
-            let p = plan(&parse(query).unwrap(), params_experimental()).unwrap();
-            match &p.root {
+            let planned = plan(&parse(query).unwrap(), params_experimental()).unwrap();
+            match &planned.root {
                 PlanExpr::Aggregate { op, param, .. } => {
                     assert_eq!(*op, want, "{query}");
                     assert!(param.is_some());
@@ -6140,9 +6203,9 @@ mod tests {
 
     #[test]
     fn plans_time_as_a_zero_selector_scalar_node() {
-        let p = plan(&parse("time()").unwrap(), params()).unwrap();
-        assert_eq!(p.root, PlanExpr::Time);
-        assert!(p.selectors.is_empty(), "time() must emit no selector");
+        let planned = plan(&parse("time()").unwrap(), params()).unwrap();
+        assert_eq!(planned.root, PlanExpr::Time);
+        assert!(planned.selectors.is_empty(), "time() must emit no selector");
     }
 
     #[test]
@@ -6171,8 +6234,8 @@ mod tests {
             ("hour(m)", DateFn::Hour),
             ("minute(m)", DateFn::Minute),
         ] {
-            let p = plan(&parse(query).unwrap(), params()).unwrap();
-            match &p.root {
+            let planned = plan(&parse(query).unwrap(), params()).unwrap();
+            match &planned.root {
                 PlanExpr::DateFn { func, arg } => {
                     assert_eq!(*func, want, "{query}");
                     assert_eq!(arg.as_deref(), Some(&PlanExpr::Selector(0)), "{query}");
@@ -6184,21 +6247,24 @@ mod tests {
 
     #[test]
     fn plans_a_no_argument_date_fn_with_zero_selectors() {
-        let p = plan(&parse("month()").unwrap(), params()).unwrap();
+        let planned = plan(&parse("month()").unwrap(), params()).unwrap();
         assert_eq!(
-            p.root,
+            planned.root,
             PlanExpr::DateFn {
                 func: DateFn::Month,
                 arg: None,
             }
         );
-        assert!(p.selectors.is_empty(), "month() must emit no selector");
+        assert!(
+            planned.selectors.is_empty(),
+            "month() must emit no selector"
+        );
     }
 
     #[test]
     fn plans_timestamp_over_a_bare_selector_with_the_special_branch() {
-        let p = plan(&parse("timestamp(m)").unwrap(), params()).unwrap();
-        match &p.root {
+        let planned = plan(&parse("timestamp(m)").unwrap(), params()).unwrap();
+        match &planned.root {
             PlanExpr::Timestamp { arg, bare_selector } => {
                 assert_eq!(**arg, PlanExpr::Selector(0));
                 assert_eq!(*bare_selector, Some(0));
@@ -6211,8 +6277,8 @@ mod tests {
     fn timestamp_strips_parentheses_before_detecting_a_bare_selector() {
         // Prometheus paren-strips the argument, so `timestamp(((m)))`
         // takes the real-sample-time branch exactly like `timestamp(m)`.
-        let p = plan(&parse("timestamp(((m)))").unwrap(), params()).unwrap();
-        match &p.root {
+        let planned = plan(&parse("timestamp(((m)))").unwrap(), params()).unwrap();
+        match &planned.root {
             PlanExpr::Timestamp { bare_selector, .. } => assert_eq!(*bare_selector, Some(0)),
             other => panic!("expected Timestamp, got {other:?}"),
         }
@@ -6225,8 +6291,8 @@ mod tests {
             "timestamp(abs(m))",
             "timestamp(rate(m[1m]))",
         ] {
-            let p = plan(&parse(query).unwrap(), params()).unwrap();
-            match &p.root {
+            let planned = plan(&parse(query).unwrap(), params()).unwrap();
+            match &planned.root {
                 PlanExpr::Timestamp { bare_selector, .. } => {
                     assert_eq!(*bare_selector, None, "{query}");
                 }
@@ -6241,29 +6307,32 @@ mod tests {
         // routes through plan_vector_selector, which now stamps at_ms —
         // the evaluator returns the fixed sample time, constant across
         // steps (at_modifier.test:168/:279).
-        let p = plan(&parse("timestamp(m @ 100)").unwrap(), params()).unwrap();
-        match &p.root {
+        let planned = plan(&parse("timestamp(m @ 100)").unwrap(), params()).unwrap();
+        match &planned.root {
             PlanExpr::Timestamp {
                 bare_selector: Some(id),
                 ..
-            } => assert_eq!(p.selectors[*id].at_ms, Some(100_000)),
+            } => assert_eq!(planned.selectors[*id].at_ms, Some(100_000)),
             other => panic!("expected Timestamp with a bare selector, got {other:?}"),
         }
     }
 
     #[test]
     fn plans_scalar_and_vector_wrappers() {
-        let p = plan(&parse("scalar(m)").unwrap(), params()).unwrap();
-        match &p.root {
+        let planned = plan(&parse("scalar(m)").unwrap(), params()).unwrap();
+        match &planned.root {
             PlanExpr::ScalarOf { arg } => assert_eq!(**arg, PlanExpr::Selector(0)),
             other => panic!("expected ScalarOf, got {other:?}"),
         }
-        let p = plan(&parse("vector(1)").unwrap(), params()).unwrap();
-        match &p.root {
+        let planned = plan(&parse("vector(1)").unwrap(), params()).unwrap();
+        match &planned.root {
             PlanExpr::VectorOf { arg } => assert_eq!(**arg, PlanExpr::Scalar(1.0)),
             other => panic!("expected VectorOf, got {other:?}"),
         }
-        assert!(p.selectors.is_empty(), "vector(1) must emit no selector");
+        assert!(
+            planned.selectors.is_empty(),
+            "vector(1) must emit no selector"
+        );
     }
 
     // --- issue #67 (M6-04): range-vector function completion ---
@@ -6287,15 +6356,19 @@ mod tests {
             ("ts_of_first_over_time(m[5m])", OverTimeFn::TsOfFirst),
             ("ts_of_last_over_time(m[5m])", OverTimeFn::TsOfLast),
         ] {
-            let p = plan(&parse(query).unwrap(), params_experimental()).unwrap();
-            match &p.root {
+            let planned = plan(&parse(query).unwrap(), params_experimental()).unwrap();
+            match &planned.root {
                 PlanExpr::OverTime {
                     func,
                     source: RangeSource::Selector(selector),
                     ..
                 } => {
                     assert_eq!(*func, want, "{query}");
-                    assert_eq!(p.selectors[*selector].range_ms, Some(300_000), "{query}");
+                    assert_eq!(
+                        planned.selectors[*selector].range_ms,
+                        Some(300_000),
+                        "{query}"
+                    );
                 }
                 other => panic!("{query}: expected OverTime, got {other:?}"),
             }
@@ -6349,18 +6422,21 @@ mod tests {
 
     #[test]
     fn plans_absent_over_time_to_its_own_variant() {
-        let p = plan(
+        let planned = plan(
             &parse(r#"absent_over_time(m{job="api"}[5m])"#).unwrap(),
             params(),
         )
         .unwrap();
-        match &p.root {
+        match &planned.root {
             PlanExpr::AbsentOverTime {
                 source: RangeSource::Selector(selector),
             } => {
-                assert_eq!(p.selectors[*selector].metric_name.as_deref(), Some("m"));
-                assert_eq!(p.selectors[*selector].range_ms, Some(300_000));
-                assert_eq!(p.selectors[*selector].matchers.len(), 1);
+                assert_eq!(
+                    planned.selectors[*selector].metric_name.as_deref(),
+                    Some("m")
+                );
+                assert_eq!(planned.selectors[*selector].range_ms, Some(300_000));
+                assert_eq!(planned.selectors[*selector].matchers.len(), 1);
             }
             other => panic!("expected AbsentOverTime, got {other:?}"),
         }
@@ -6368,8 +6444,8 @@ mod tests {
 
     #[test]
     fn plans_quantile_over_time_with_phi_before_the_selector() {
-        let p = plan(&parse("quantile_over_time(0.9, m[5m])").unwrap(), params()).unwrap();
-        match &p.root {
+        let planned = plan(&parse("quantile_over_time(0.9, m[5m])").unwrap(), params()).unwrap();
+        match &planned.root {
             PlanExpr::OverTimeParam {
                 func,
                 source: RangeSource::Selector(selector),
@@ -6377,7 +6453,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(*func, OverTimeParamFn::Quantile);
-                assert_eq!(p.selectors[*selector].range_ms, Some(300_000));
+                assert_eq!(planned.selectors[*selector].range_ms, Some(300_000));
                 assert_eq!(args.len(), 1);
                 assert_eq!(*args[0], PlanExpr::Scalar(0.9));
             }
@@ -6387,8 +6463,8 @@ mod tests {
 
     #[test]
     fn plans_predict_linear_and_double_exponential_smoothing_args() {
-        let p = plan(&parse("predict_linear(m[5m], 3600)").unwrap(), params()).unwrap();
-        match &p.root {
+        let planned = plan(&parse("predict_linear(m[5m], 3600)").unwrap(), params()).unwrap();
+        match &planned.root {
             PlanExpr::OverTimeParam { func, args, .. } => {
                 assert_eq!(*func, OverTimeParamFn::PredictLinear);
                 assert_eq!(args.len(), 1);
@@ -6396,12 +6472,12 @@ mod tests {
             }
             other => panic!("expected OverTimeParam, got {other:?}"),
         }
-        let p = plan(
+        let planned = plan(
             &parse("double_exponential_smoothing(m[5m], 0.4, 0.2)").unwrap(),
             params_experimental(),
         )
         .unwrap();
-        match &p.root {
+        match &planned.root {
             PlanExpr::OverTimeParam { func, args, .. } => {
                 assert_eq!(*func, OverTimeParamFn::DoubleExpSmoothing);
                 assert_eq!(args.len(), 2);
@@ -6421,10 +6497,10 @@ mod tests {
             "absent_over_time(rate(foo[5m])[5m:1m])",
             "quantile_over_time(0.5, sum(foo)[5m:1m])",
         ] {
-            let p = plan(&parse(query).unwrap(), params()).unwrap_or_else(|e| {
+            let planned = plan(&parse(query).unwrap(), params()).unwrap_or_else(|e| {
                 panic!("{query}: {e}");
             });
-            let source = match &p.root {
+            let source = match &planned.root {
                 PlanExpr::RangeFn { source, .. }
                 | PlanExpr::OverTime { source, .. }
                 | PlanExpr::OverTimeParam { source, .. }
@@ -6479,9 +6555,9 @@ mod tests {
             r#"predict_linear(mem_usage_bytes{service="svc-1"}[5m], 3600)"#,
             r#"double_exponential_smoothing(mem_usage_bytes{service="svc-1"}[5m], 0.5, 0.5)"#,
         ] {
-            let p = plan(&parse(query).unwrap(), params_experimental()).unwrap();
+            let planned = plan(&parse(query).unwrap(), params_experimental()).unwrap();
             assert_eq!(
-                strip_pos(p.selectors),
+                strip_pos(planned.selectors),
                 strip_pos(bare.selectors.clone()),
                 "{query}"
             );
@@ -6514,8 +6590,11 @@ mod tests {
             );
         }
         for query in ["time()", "month()", "vector(1)", "vector(time())"] {
-            let p = plan(&parse(query).unwrap(), params()).unwrap();
-            assert!(p.selectors.is_empty(), "{query} must emit no selector");
+            let planned = plan(&parse(query).unwrap(), params()).unwrap();
+            assert!(
+                planned.selectors.is_empty(),
+                "{query} must emit no selector"
+            );
         }
     }
 
@@ -6566,8 +6645,8 @@ mod tests {
             let expr = parse(query).unwrap();
             let err = plan(&expr, params()).unwrap_err();
             assert!(matches!(err, PromqlError::Unsupported { .. }), "{query}");
-            let p = plan(&expr, params_experimental()).unwrap();
-            match &p.root {
+            let planned = plan(&expr, params_experimental()).unwrap();
+            match &planned.root {
                 PlanExpr::SortByLabel { .. } => {}
                 other => panic!("{query}: expected SortByLabel, got {other:?}"),
             }
@@ -6582,8 +6661,8 @@ mod tests {
             r#"label_replace((((testmetric))), (("dst")), (("value-$1")), (("src")), (("re")))"#,
         )
         .unwrap();
-        let p = plan(&expr, params()).unwrap();
-        match &p.root {
+        let planned = plan(&expr, params()).unwrap();
+        match &planned.root {
             PlanExpr::LabelReplace {
                 dst,
                 replacement,
@@ -6671,8 +6750,8 @@ mod tests {
     fn absent_records_the_bare_selector_and_only_the_bare_selector() {
         for query in ["absent(up)", "absent(((up)))", r#"absent(up{job="x"})"#] {
             let expr = parse(query).unwrap();
-            let p = plan(&expr, params()).unwrap();
-            match &p.root {
+            let planned = plan(&expr, params()).unwrap();
+            match &planned.root {
                 PlanExpr::Absent {
                     selector: Some(id), ..
                 } => assert_eq!(*id, 0, "{query}"),
@@ -6681,8 +6760,8 @@ mod tests {
         }
         for query in ["absent(sum(up))", "absent(up + up)", "absent(rate(up[5m]))"] {
             let expr = parse(query).unwrap();
-            let p = plan(&expr, params()).unwrap();
-            match &p.root {
+            let planned = plan(&expr, params()).unwrap();
+            match &planned.root {
                 PlanExpr::Absent { selector: None, .. } => {}
                 other => panic!("{query}: expected Absent without a selector, got {other:?}"),
             }
@@ -6713,23 +6792,26 @@ mod tests {
     /// SQL is byte-identical to any existing concrete-name shape).
     #[test]
     fn m6_05b_info_flattens_the_base_plus_one_concrete_target_info_selector() {
-        let p = plan(&parse("info(m)").unwrap(), params_experimental()).unwrap();
-        assert_eq!(p.selectors.len(), 2);
-        assert_eq!(p.selectors[0].metric_name.as_deref(), Some("m"));
+        let planned = plan(&parse("info(m)").unwrap(), params_experimental()).unwrap();
+        assert_eq!(planned.selectors.len(), 2);
+        assert_eq!(planned.selectors[0].metric_name.as_deref(), Some("m"));
         assert!(
-            !p.selectors[0].info_family,
+            !planned.selectors[0].info_family,
             "the base selector is an ordinary fetch, never info-family"
         );
-        assert_eq!(p.selectors[1].metric_name.as_deref(), Some("target_info"));
+        assert_eq!(
+            planned.selectors[1].metric_name.as_deref(),
+            Some("target_info")
+        );
         assert!(
-            p.selectors[1].info_family,
+            planned.selectors[1].info_family,
             "issue #82 (retroactive re-review): the synthetic info-family \
              selector must carry the pre-materialization cap marker"
         );
-        assert!(p.selectors[1].name_matchers.is_empty());
-        assert!(p.selectors[1].matchers.is_empty());
-        assert_eq!(p.selectors[1].range_ms, None);
-        match &p.root {
+        assert!(planned.selectors[1].name_matchers.is_empty());
+        assert!(planned.selectors[1].matchers.is_empty());
+        assert_eq!(planned.selectors[1].range_ms, None);
+        match &planned.root {
             PlanExpr::Info {
                 base,
                 info_selector,
@@ -6756,29 +6838,29 @@ mod tests {
     /// carrying the matcher in the issue-#85 name channel.
     #[test]
     fn m6_05b_info_regex_name_arg_plans_through_the_name_matcher_channel() {
-        let p = plan(
+        let planned = plan(
             &parse(r#"info(m, {__name__=~".+_info"})"#).unwrap(),
             params_experimental(),
         )
         .unwrap();
-        assert_eq!(p.selectors.len(), 2);
-        assert_eq!(p.selectors[1].metric_name, None);
+        assert_eq!(planned.selectors.len(), 2);
+        assert_eq!(planned.selectors[1].metric_name, None);
         assert_eq!(
-            p.selectors[1].name_matchers,
+            planned.selectors[1].name_matchers,
             vec![LabelMatcher {
                 key: "__name__".to_string(),
                 op: MatchOp::Re,
                 value: ".+_info".to_string(),
             }]
         );
-        assert!(p.selectors[1].matchers.is_empty());
+        assert!(planned.selectors[1].matchers.is_empty());
     }
 
     /// AC2: arg1's data matchers are pushed onto the synthetic selector's
     /// `matchers` (the fetch narrowing) AND grouped on the Info node.
     #[test]
     fn m6_05b_info_data_matchers_are_pushed_onto_the_info_selector() {
-        let p = plan(
+        let planned = plan(
             &parse(r#"info(m, {data=~".+"})"#).unwrap(),
             params_experimental(),
         )
@@ -6788,9 +6870,12 @@ mod tests {
             op: MatchOp::Re,
             value: ".+".to_string(),
         };
-        assert_eq!(p.selectors[1].metric_name.as_deref(), Some("target_info"));
-        assert_eq!(p.selectors[1].matchers, vec![want.clone()]);
-        match &p.root {
+        assert_eq!(
+            planned.selectors[1].metric_name.as_deref(),
+            Some("target_info")
+        );
+        assert_eq!(planned.selectors[1].matchers, vec![want.clone()]);
+        match &planned.root {
             PlanExpr::Info { data_matchers, .. } => {
                 assert_eq!(data_matchers, &vec![("data".to_string(), vec![want])]);
             }
@@ -6803,16 +6888,16 @@ mod tests {
     /// selector's name channel and the Info node.
     #[test]
     fn m6_05b_info_only_negative_name_matchers_prepend_the_synthetic_info_regex() {
-        let p = plan(
+        let planned = plan(
             &parse(r#"info(m, {__name__!~"websvc_.+"})"#).unwrap(),
             params_experimental(),
         )
         .unwrap();
-        assert_eq!(p.selectors[1].metric_name, None);
-        assert_eq!(p.selectors[1].name_matchers.len(), 2);
-        assert_eq!(p.selectors[1].name_matchers[0].op, MatchOp::Re);
-        assert_eq!(p.selectors[1].name_matchers[0].value, ".+_info");
-        assert_eq!(p.selectors[1].name_matchers[1].op, MatchOp::Nre);
+        assert_eq!(planned.selectors[1].metric_name, None);
+        assert_eq!(planned.selectors[1].name_matchers.len(), 2);
+        assert_eq!(planned.selectors[1].name_matchers[0].op, MatchOp::Re);
+        assert_eq!(planned.selectors[1].name_matchers[0].value, ".+_info");
+        assert_eq!(planned.selectors[1].name_matchers[1].op, MatchOp::Nre);
     }
 
     /// The info selector copies arg0's FIRST selector's `offset`/`@`
@@ -6820,26 +6905,29 @@ mod tests {
     /// arg0 leaves them at `0`/`None`.
     #[test]
     fn m6_05b_info_selector_copies_the_first_base_selector_offset_and_at() {
-        let p = plan(&parse("info(m offset 1m)").unwrap(), params_experimental()).unwrap();
-        assert_eq!(p.selectors[1].offset_ms, 60_000);
-        assert_eq!(p.selectors[1].at_ms, None);
+        let planned = plan(&parse("info(m offset 1m)").unwrap(), params_experimental()).unwrap();
+        assert_eq!(planned.selectors[1].offset_ms, 60_000);
+        assert_eq!(planned.selectors[1].at_ms, None);
 
-        let p = plan(&parse("info(m @ 60)").unwrap(), params_experimental()).unwrap();
-        assert_eq!(p.selectors[1].at_ms, Some(60_000));
+        let planned = plan(&parse("info(m @ 60)").unwrap(), params_experimental()).unwrap();
+        assert_eq!(planned.selectors[1].at_ms, Some(60_000));
 
-        let p = plan(
+        let planned = plan(
             &parse("info(sum(rate(m[5m] offset 2m)) / on() group_left sum(n))").unwrap(),
             params_experimental(),
         )
         .unwrap();
-        let info_sel = p.selectors.last().unwrap();
+        let info_sel = planned.selectors.last().unwrap();
         assert_eq!(info_sel.metric_name.as_deref(), Some("target_info"));
         assert_eq!(info_sel.offset_ms, 120_000, "first selector in pre-order");
 
-        let p = plan(&parse("info(vector(1))").unwrap(), params_experimental()).unwrap();
-        assert_eq!(p.selectors[0].metric_name.as_deref(), Some("target_info"));
-        assert_eq!(p.selectors[0].offset_ms, 0);
-        assert_eq!(p.selectors[0].at_ms, None);
+        let planned = plan(&parse("info(vector(1))").unwrap(), params_experimental()).unwrap();
+        assert_eq!(
+            planned.selectors[0].metric_name.as_deref(),
+            Some("target_info")
+        );
+        assert_eq!(planned.selectors[0].offset_ms, 0);
+        assert_eq!(planned.selectors[0].at_ms, None);
     }
 
     /// arg1 must be a bare vector selector — since issue #132 the
@@ -6942,9 +7030,9 @@ mod tests {
     #[test]
     fn m6_05b_info_empty_matcher_with_at_or_offset_modifier_still_plans() {
         for query in ["info(m, {}@5)", "info(m, {} offset 5m)"] {
-            let p = plan(&parse(query).unwrap(), params_experimental());
-            assert!(p.is_ok(), "{query}: {p:?}");
-            match &p.unwrap().root {
+            let planned = plan(&parse(query).unwrap(), params_experimental());
+            assert!(planned.is_ok(), "{query}: {planned:?}");
+            match &planned.unwrap().root {
                 PlanExpr::Info { .. } => {}
                 other => panic!("{query}: expected Info, got {other:?}"),
             }
@@ -6974,8 +7062,8 @@ mod tests {
 
     /// Plans `query` and classifies its root.
     fn classify(query: &str) -> (bool, bool) {
-        let p = plan(&parse(query).unwrap(), params()).unwrap();
-        StepInvariance::new(&p.selectors).classify(&p.root)
+        let planned = plan(&parse(query).unwrap(), params()).unwrap();
+        StepInvariance::new(&planned.selectors).classify(&planned.root)
     }
 
     /// AC1: the classifier mirrors `preprocessExprHelper`'s per-variant
@@ -7023,11 +7111,11 @@ mod tests {
     /// contrast `proof/m6_08e_step_invariant.test` pins by value.
     #[test]
     fn m6_08e_timestamp_of_a_computed_arg_exposes_the_inner_root() {
-        let p = plan(&parse("timestamp(abs(m @ 30))").unwrap(), params()).unwrap();
-        let mut classifier = StepInvariance::new(&p.selectors);
-        assert_eq!(classifier.classify(&p.root), (false, false));
-        let PlanExpr::Timestamp { arg, bare_selector } = &p.root else {
-            panic!("expected Timestamp root, got {:?}", p.root);
+        let planned = plan(&parse("timestamp(abs(m @ 30))").unwrap(), params()).unwrap();
+        let mut classifier = StepInvariance::new(&planned.selectors);
+        assert_eq!(classifier.classify(&planned.root), (false, false));
+        let PlanExpr::Timestamp { arg, bare_selector } = &planned.root else {
+            panic!("expected Timestamp root, got {:?}", planned.root);
         };
         assert_eq!(*bare_selector, None);
         assert_eq!(classifier.classify(arg), (true, true));
@@ -7048,8 +7136,12 @@ mod tests {
 
     /// The flag of every selector of `query`, in plan order.
     fn stats_flags(query: &str) -> Vec<bool> {
-        let p = plan(&parse(query).unwrap(), params()).unwrap();
-        p.selectors.iter().map(|s| s.histogram_stats).collect()
+        let planned = plan(&parse(query).unwrap(), params()).unwrap();
+        planned
+            .selectors
+            .iter()
+            .map(|s| s.histogram_stats)
+            .collect()
     }
 
     #[test]
@@ -7099,8 +7191,12 @@ mod tests {
     /// experimental gate on (issue #153: `histogram_quantiles` is
     /// experimental, so its stop-arm coverage needs the gated planner).
     fn stats_flags_experimental(query: &str) -> Vec<bool> {
-        let p = plan(&parse(query).unwrap(), params_experimental()).unwrap();
-        p.selectors.iter().map(|s| s.histogram_stats).collect()
+        let planned = plan(&parse(query).unwrap(), params_experimental()).unwrap();
+        planned
+            .selectors
+            .iter()
+            .map(|s| s.histogram_stats)
+            .collect()
     }
 
     /// Issue #153: `histogram_quantiles` is in the pin's stop list
@@ -7203,7 +7299,7 @@ mod tests {
     /// refused.
     #[test]
     fn m2_metric_selector_returns_the_matchers_as_written() {
-        let m = |op, key: &str, value: &str| LabelMatcher {
+        let matcher = |op, key: &str, value: &str| LabelMatcher {
             key: key.to_string(),
             op,
             value: value.to_string(),
@@ -7211,22 +7307,22 @@ mod tests {
         assert_eq!(metric_selector("{}"), Ok(vec![]));
         assert_eq!(
             metric_selector(r#"{env!="p"}"#),
-            Ok(vec![m(MatchOp::Neq, "env", "p")])
+            Ok(vec![matcher(MatchOp::Neq, "env", "p")])
         );
         assert_eq!(
             metric_selector(r#"{env!~"prod"}"#),
-            Ok(vec![m(MatchOp::Nre, "env", "prod")])
+            Ok(vec![matcher(MatchOp::Nre, "env", "prod")])
         );
         assert_eq!(
             metric_selector(r#"process_cpu{a="b"}"#),
             Ok(vec![
-                m(MatchOp::Eq, "__name__", "process_cpu"),
-                m(MatchOp::Eq, "a", "b"),
+                matcher(MatchOp::Eq, "__name__", "process_cpu"),
+                matcher(MatchOp::Eq, "a", "b"),
             ])
         );
         assert_eq!(
             metric_selector(r#"{env=~"("}"#),
-            Ok(vec![m(MatchOp::Re, "env", "(")]),
+            Ok(vec![matcher(MatchOp::Re, "env", "(")]),
             "the pattern reaches the caller verbatim, never compiled"
         );
         for refused in [
@@ -7249,26 +7345,33 @@ mod tests {
     /// range only.
     #[test]
     fn memory_window_ends_at_the_last_step() {
-        let s = 1_000_000;
-        let e = s + 8 * 15_000;
-        let p = PlanParams {
-            start_ms: s,
-            end_ms: e + 14_000,
+        let start_ms = 1_000_000;
+        let end_ms = start_ms + 8 * 15_000;
+        let plan_params = PlanParams {
+            start_ms,
+            end_ms: end_ms + 14_000,
             step_ms: 15_000,
             lookback_ms: DEFAULT_LOOKBACK_MS,
             experimental_functions: true,
         };
         let lb = DEFAULT_LOOKBACK_MS;
-        for (q, want) in [
-            ("rate(m[1m])", (s - 60_000, e)),
-            ("m", (s - lb, e)),
-            ("rate(m[1m] anchored)", (s - 60_000 - lb, e)),
-            ("sum_over_time(m[1m] offset 30s)", (s - 90_000, e - 30_000)),
+        for (query, want) in [
+            ("rate(m[1m])", (start_ms - 60_000, end_ms)),
+            ("m", (start_ms - lb, end_ms)),
+            ("rate(m[1m] anchored)", (start_ms - 60_000 - lb, end_ms)),
+            (
+                "sum_over_time(m[1m] offset 30s)",
+                (start_ms - 90_000, end_ms - 30_000),
+            ),
             ("rate(m[1m] @ 100)", (40_000, 100_000)),
         ] {
-            let plan = plan(&parse(q).unwrap(), p).unwrap();
-            assert_eq!(plan.selectors.len(), 1, "{q}");
-            assert_eq!(plan.selectors[0].memory_window(&plan.params), want, "{q}");
+            let plan = plan(&parse(query).unwrap(), plan_params).unwrap();
+            assert_eq!(plan.selectors.len(), 1, "{query}");
+            assert_eq!(
+                plan.selectors[0].memory_window(&plan.params),
+                want,
+                "{query}"
+            );
         }
     }
 }
