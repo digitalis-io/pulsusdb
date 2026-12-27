@@ -3919,7 +3919,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "series_resolution",
-            sql: "SELECT fingerprint\nFROM metric_series\nWHERE org_id = ''\n  AND day BETWEEN '2025-12-03' AND '2025-12-06'\n  AND bitAnd(hours, multiIf(day = '2025-12-03' AND day = '2025-12-06', 0, day = '2025-12-03', 16777184, day = '2025-12-06', 63, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels\n      WHERE org_id = ''\n        AND metric_name = 'w_total'\n    ))) AS fingerprint\n  )",
+            sql: "label lookup: made inside a statement below",
             note: Some(
                 "OutOfWindow; lookup inside: over 128 held",
             ),
@@ -4077,7 +4077,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "series_resolution",
-            sql: "SELECT fingerprint\nFROM metric_series\nWHERE org_id = 't2'\n  AND day BETWEEN '2025-12-03' AND '2025-12-06'\n  AND bitAnd(hours, multiIf(day = '2025-12-03' AND day = '2025-12-06', 0, day = '2025-12-03', 16777184, day = '2025-12-06', 63, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels\n      WHERE org_id = 't2'\n        AND metric_name = 'w_total'\n    ))) AS fingerprint\n  )",
+            sql: "label lookup: made inside a statement below",
             note: Some(
                 "OutOfWindow; lookup inside: over 128 held",
             ),
@@ -15092,14 +15092,14 @@ PlanExplain {
     stages: [
         ExplainStage {
             name: "series_resolution",
-            sql: "SELECT fingerprint\nFROM metric_series\nWHERE org_id = ''\n  AND day BETWEEN '2025-12-06' AND '2025-12-06'\n  AND bitAnd(hours, multiIf(day = '2025-12-06' AND day = '2025-12-06', 60, day = '2025-12-06', 16777212, day = '2025-12-06', 63, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels\n      WHERE org_id = ''\n        AND metric_name = 'm_total'\n        AND JSONExtractString(labels, 'job') = 'x'\n    ))) AS fingerprint\n  )",
+            sql: "label lookup: made inside a statement below",
             note: Some(
                 "OutOfWindow; lookup inside: pushed raw aggregate",
             ),
         },
         ExplainStage {
             name: "series_resolution",
-            sql: "SELECT fingerprint\nFROM metric_series\nWHERE org_id = ''\n  AND day BETWEEN '2025-12-06' AND '2025-12-06'\n  AND bitAnd(hours, multiIf(day = '2025-12-06' AND day = '2025-12-06', 60, day = '2025-12-06', 16777212, day = '2025-12-06', 63, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels\n      WHERE org_id = ''\n        AND metric_name = 'n_total'\n        AND JSONExtractString(labels, 'job') = 'x'\n    ))) AS fingerprint\n  )",
+            sql: "label lookup: made inside a statement below",
             note: Some(
                 "OutOfWindow; lookup inside: pushed raw aggregate",
             ),
@@ -15528,14 +15528,14 @@ PlanExplain {
     stages: [
         ExplainStage {
             name: "series_resolution",
-            sql: "SELECT fingerprint\nFROM metric_series\nWHERE org_id = 't2'\n  AND day BETWEEN '2025-12-06' AND '2025-12-06'\n  AND bitAnd(hours, multiIf(day = '2025-12-06' AND day = '2025-12-06', 60, day = '2025-12-06', 16777212, day = '2025-12-06', 63, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels\n      WHERE org_id = 't2'\n        AND metric_name = 'm_total'\n        AND JSONExtractString(labels, 'job') = 'x'\n    ))) AS fingerprint\n  )",
+            sql: "label lookup: made inside a statement below",
             note: Some(
                 "OutOfWindow; lookup inside: pushed raw aggregate",
             ),
         },
         ExplainStage {
             name: "series_resolution",
-            sql: "SELECT fingerprint\nFROM metric_series\nWHERE org_id = 't2'\n  AND day BETWEEN '2025-12-06' AND '2025-12-06'\n  AND bitAnd(hours, multiIf(day = '2025-12-06' AND day = '2025-12-06', 60, day = '2025-12-06', 16777212, day = '2025-12-06', 63, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels\n      WHERE org_id = 't2'\n        AND metric_name = 'n_total'\n        AND JSONExtractString(labels, 'job') = 'x'\n    ))) AS fingerprint\n  )",
+            sql: "label lookup: made inside a statement below",
             note: Some(
                 "OutOfWindow; lookup inside: pushed raw aggregate",
             ),

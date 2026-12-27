@@ -16468,14 +16468,21 @@ mod one_raw_statement {
                 .all(|(_, sql)| !sql.starts_with("SELECT DISTINCT fingerprint")),
             "R3: the probe is not a stage of its own: {stages:#?}"
         );
-        let resolution: Vec<&String> = stages
+        // Issue #989 step 10b: target_info's lookup is made inside its read,
+        // the one stage that names it.
+        let named: Vec<&str> = stages
             .iter()
-            .filter(|(name, sql)| name == "series_resolution" && sql.contains("'target_info'"))
-            .map(|(_, sql)| sql)
+            .filter(|(_, sql)| sql.contains("'target_info'"))
+            .map(|(name, _)| name.as_str())
             .collect();
-        assert!(
-            resolution.len() == 1 && resolution[0].starts_with("SELECT fingerprint"),
-            "R3: target_info's series_resolution stage: {resolution:#?}"
+        assert_eq!(named, ["sample_fetch"], "R3: {stages:#?}");
+        let inside = stages.iter().filter(|(name, sql)| {
+            name == "series_resolution" && sql == "label lookup: made inside a statement below"
+        });
+        assert_eq!(
+            inside.count(),
+            1,
+            "R3: target_info's series_resolution stage: {stages:#?}"
         );
         h.finish().await;
     }

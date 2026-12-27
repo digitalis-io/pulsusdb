@@ -1400,7 +1400,7 @@ mod split_lookup {
         match note {
             Note::LookupStaged => "staged".to_string(),
             Note::Listed(n) => format!("listed {n}"),
-            Note::Fallback { reason, inside, .. } => {
+            Note::Fallback { reason, inside } => {
                 format!("fallback {reason:?} inside {inside:?}")
             }
         }
@@ -10566,6 +10566,26 @@ mod split_lookup {
                             [123_497, 142_657],
                         ),
                         (
+                            "declined, its reads merged",
+                            "sum(rate(m[5m]) / on(job) rate(n[5m]))",
+                            false,
+                            200,
+                            Some(12_000),
+                            empty(),
+                            1,
+                            [125_868, 138_055],
+                        ),
+                        (
+                            "declined, its reads apart",
+                            "sum(rate(m[5m]) / on(job) rate(n[5m]))",
+                            false,
+                            600,
+                            Some(12_000),
+                            empty(),
+                            3,
+                            [239_911, 240_665],
+                        ),
+                        (
                             "fan-out",
                             fan,
                             false,
@@ -11217,6 +11237,13 @@ mod split_lookup {
                 ],
                 "{stages:?}"
             );
+            // T10b-2: the statement that reads the samples makes no lookup.
+            assert_eq!(
+                explain.stages[1].sql,
+                "label lookup: made inside a statement below"
+            );
+            assert!(sent[1].contains("FROM metric_series"), "{}", sent[1]);
+            assert!(!sent[2].contains("FROM metric_series"), "{}", sent[2]);
             assert_eq!(stages[3].1, Some("sent: every group has one member"));
             assert_eq!(explain.stages[3].sql, sent[2]);
             assert_eq!(explain.stages[2].sql, sent[1]);

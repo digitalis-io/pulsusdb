@@ -6173,7 +6173,7 @@ struct P4Out {
     settings: Vec<String>,
     /// The explained run's `series_resolution` stages, `cache N` for one
     /// the label cache answered with N series and `lookup` for one that
-    /// names a lookup statement.
+    /// names a lookup statement or says one is made inside a statement.
     resolution: Vec<String>,
     rows: u64,
     bytes: u64,
@@ -6518,7 +6518,11 @@ async fn p4_run(
                 let text = format!("{} {}", s.sql, s.note.clone().unwrap_or_default());
                 match text.find("label cache: ") {
                     Some(i) => format!("cache {}", text[i + 13..].split(' ').next().unwrap_or("")),
-                    None if text.contains("SELECT") => "lookup".to_string(),
+                    None if text.contains("SELECT")
+                        || text.starts_with("label lookup: made inside ") =>
+                    {
+                        "lookup".to_string()
+                    }
                     None => "other".to_string(),
                 }
             })

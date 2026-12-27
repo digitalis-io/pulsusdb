@@ -62,22 +62,10 @@ pub(super) struct Trace {
     /// Issue #989 step P2: each node asked for its verdict, by its place,
     /// and where the stages of the reads it is answered from then go.
     asked: Vec<(usize, usize)>,
-    /// The selectors read by a recorded fallback from the start
-    /// ([`Trace::read_instead`]).
-    unwritten: Vec<SelectorId>,
 }
 
 /// A read's `(lo, hi]`, in milliseconds.
 type Window = (i64, i64);
-
-/// How a node declined while it is staged reads a selector.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Instead {
-    /// As the selector alone is read.
-    Own,
-    /// By the node's recorded fallback.
-    Fallback,
-}
 
 /// Which staging of a node it is.
 #[derive(Clone, Copy)]
@@ -106,7 +94,6 @@ impl Trace {
             pieces: Vec::new(),
             levels: Vec::new(),
             asked: Vec::new(),
-            unwritten: Vec::new(),
         }
     }
 
@@ -221,11 +208,7 @@ impl Trace {
             Taken::Concrete { series, .. } => match series.note() {
                 Note::LookupStaged => return,
                 Note::Listed(n) => (format!("label cache: {n} matching series"), None),
-                Note::Fallback {
-                    sql,
-                    reason,
-                    inside,
-                } => {
+                Note::Fallback { reason, inside } => {
                     let inside = inside
                         .map(|why| format!("; lookup inside: {why}"))
                         .unwrap_or_default();
@@ -238,7 +221,10 @@ impl Trace {
                             )
                         },
                     );
-                    (sql.to_string(), Some(format!("{reason:?}{cap}{inside}")))
+                    (
+                        "label lookup: made inside a statement below".to_string(),
+                        Some(format!("{reason:?}{cap}{inside}")),
+                    )
                 }
             },
         };
@@ -272,37 +258,16 @@ impl Trace {
         );
     }
 
-    /// A selector's own read. A routed one's stage is written when it is
-    /// sent ([`Trace::routed_reads`]).
-    pub(super) fn own_read(&mut self, read: &SelectorFetchPlan) {
-        self.out.stages.extend(read_stages(read, true));
+    /// A selector's raw read: its own, or in place of a declined node. A
+    /// routed one's stage is written when it is sent
+    /// ([`Trace::routed_reads`]).
+    pub(super) fn raw_read(&mut self, read: &SelectorFetchPlan) {
+        self.out.stages.extend(read_stages(read));
     }
 
     /// A node declined: while it was staged, or by its rows.
     pub(super) fn declined(&mut self, why: &Decline) {
         self.stage(why.stage, why.reason, Some(why.note.to_string()));
-    }
-
-    /// Selector `id`'s read of a node declined while it was staged. The
-    /// first round writes no stage, and no plan, for a node's recorded
-    /// fallback.
-    pub(super) fn read_instead(
-        &mut self,
-        round: Round<'_>,
-        id: SelectorId,
-        how: Instead,
-        read: &SelectorFetchPlan,
-    ) {
-        match (how, round) {
-            (Instead::Own, _) => self.own_read(read),
-            (Instead::Fallback, Round::Raw) => self.fallback(read),
-            (Instead::Fallback, Round::First(_)) => self.unwritten.push(id),
-        }
-    }
-
-    /// The read a declined node's selector takes by its recorded fallback.
-    pub(super) fn fallback(&mut self, read: &SelectorFetchPlan) {
-        self.out.stages.extend(fallback_stages(read));
     }
 
     /// A staged node: its statement, if it has one.
@@ -369,7 +334,7 @@ impl Trace {
         let mut read = |selector, shape| out.push(SelectorRead { selector, shape });
         for (id, plan) in reads.iter().enumerate() {
             let routed = matches!(plan, SelectorFetchPlan::Rollup(_));
-            if !routed && plan.statements().next().is_some() && !self.unwritten.contains(&id) {
+            if !routed && plan.statements().next().is_some() {
                 read(id, PqlShape::Samples);
             }
         }
@@ -425,8 +390,12 @@ impl Trace {
         self.out.rollup |= built.is_some();
     }
 
-    /// Issue #904 part 4: the listed reads sent as one statement.
+    /// Issue #904 part 4: the listed reads sent as one statement, whose
+    /// stage takes the place of theirs. Reads are merged all or none, so
+    /// every raw read's stage goes; no later note is owed one yet.
     pub(super) fn combined(&mut self, reads: usize, stmt: &Statement) {
+        debug_assert!(self.pieces.is_empty() && self.levels.is_empty());
+        self.out.stages.retain(|stage| stage.name != READ);
         self.stage(
             "combined_read",
             stmt.sql(),
@@ -479,7 +448,7 @@ impl Trace {
     pub(super) fn after_verdict(&mut self, self_pos: usize, read: &SelectorFetchPlan) {
         let asked = self.asked.iter().find(|(node, _)| *node == self_pos);
         let (_, at) = *asked.expect("a verdict's own stage");
-        let stages = fallback_stages(read);
+        let stages = read_stages(read);
         let added = stages.len();
         self.out.stages.splice(at..at, stages);
         for (_, place) in self.asked.iter_mut().filter(|(_, place)| *place >= at) {
@@ -523,22 +492,17 @@ fn served_note(cq: &CompiledQuery<'_>, id: SelectorId, (lo, hi): Window, built: 
     )
 }
 
-/// The stages of a declined node's read, wherever they go: its parts are not
-/// counted.
-fn fallback_stages(read: &SelectorFetchPlan) -> Vec<ExplainStage> {
-    read_stages(read, false)
-}
-
-/// The stages of the statements a selector's raw read sends. Of a read in
-/// chunks only the first is written; `counted`, its note says how many more
-/// there are. A routed read's stage is written when it is sent.
-fn read_stages(read: &SelectorFetchPlan, counted: bool) -> Vec<ExplainStage> {
+/// The stages of the statements a selector's raw read sends. A read in
+/// chunks sends one text over and over but for the series it names, so the
+/// first is written and its note says how many more there are. A routed
+/// read's stage is written when it is sent.
+fn read_stages(read: &SelectorFetchPlan) -> Vec<ExplainStage> {
     let (told, note) = match read {
         SelectorFetchPlan::Rollup(_) => return Vec::new(),
         SelectorFetchPlan::Chunks {
             sqls, labels_by_fp, ..
         } => {
-            let note = (counted && sqls.len() > 1).then(|| {
+            let note = (sqls.len() > 1).then(|| {
                 format!(
                     "(+{} more chunks like this one, {} fingerprints total)",
                     sqls.len() - 1,
@@ -747,11 +711,13 @@ mod tests {
             (series, "Found::of(", &["split"]),
             (exec, "trace.series(", &["read_selectors"]),
             (exec, "trace.shape(cq", &["read_selectors"]),
-            (exec, "trace.own_read(", &["read_selectors"]),
+            (
+                exec,
+                "trace.raw_read(",
+                &["read_selectors", "stage_round", "decline_node"],
+            ),
             (exec, "trace.node(", &["stage_round"]),
-            (exec, "trace.read_instead(", &["stage_round"]),
             (exec, "trace.declined(", &["stage_round", "decline_node"]),
-            (exec, "trace.fallback(", &["decline_node"]),
             (exec, "trace.first_reads(", &["read_selectors"]),
             (exec, "continuation_entry(", &[]),
             (explain, "continuation_entry(", &["first_reads"]),
@@ -771,10 +737,8 @@ mod tests {
             // The window told is the one sent.
             (explain, "routed_window(", &[]),
             (explain, "place.window", &["node"]),
-            // A declined node's read is told in one way, wherever it goes.
-            (explain, "fallback_stages(", &["fallback", "after_verdict"]),
-            (explain, "read_stages(read, false)", &["fallback_stages"]),
-            (explain, "read_stages(read, true)", &["own_read"]),
+            // A raw read is told in one way, wherever it goes.
+            (explain, "read_stages(read)", &["raw_read", "after_verdict"]),
             // Which tables a read's plan names, and as what.
             (compile, "PqlShape::Samples =>", &["tables"]),
             (compile, "shape.tables()", &["also_reads", "seed_relation"]),
