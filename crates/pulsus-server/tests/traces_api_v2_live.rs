@@ -95,9 +95,9 @@ struct RawResponse {
 
 impl RawResponse {
     fn json(&self, ctx: &str) -> serde_json::Value {
-        serde_json::from_slice(&self.body).unwrap_or_else(|e| {
+        serde_json::from_slice(&self.body).unwrap_or_else(|entry| {
             panic!(
-                "{ctx}: invalid JSON body: {e}\nbody: {:?}",
+                "{ctx}: invalid JSON body: {entry}\nbody: {:?}",
                 String::from_utf8_lossy(&self.body)
             )
         })
@@ -143,8 +143,8 @@ fn request(
     stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
 
     let mut head = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
-    for (k, v) in extra {
-        head.push_str(&format!("{k}: {v}\r\n"));
+    for (name, value) in extra {
+        head.push_str(&format!("{name}: {value}\r\n"));
     }
     let body_bytes = match body {
         Some((content_type, bytes)) => {
@@ -174,8 +174,8 @@ fn request(
         .ok()?;
     let headers: HashMap<String, String> = lines
         .filter_map(|line| {
-            let (k, v) = line.split_once(':')?;
-            Some((k.trim().to_ascii_lowercase(), v.trim().to_string()))
+            let (name, value) = line.split_once(':')?;
+            Some((name.trim().to_ascii_lowercase(), value.trim().to_string()))
         })
         .collect();
 
@@ -290,9 +290,9 @@ fn date_literal(ns: i64) -> String {
 
 const TRACE_ID: [u8; 16] = [0xb0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01];
 
-fn sid(n: u8) -> [u8; 8] {
+fn sid(last_byte: u8) -> [u8; 8] {
     let mut id = [0u8; 8];
-    id[7] = n;
+    id[7] = last_byte;
     id
 }
 
@@ -446,14 +446,14 @@ fn seed_fixture_b(port: u16) -> i64 {
 // ---------------------------------------------------------------------
 
 /// Minimal percent-encoding for query-string values.
-fn enc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
+fn enc(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
+                out.push(byte as char)
             }
-            _ => out.push_str(&format!("%{b:02X}")),
+            _ => out.push_str(&format!("%{byte:02X}")),
         }
     }
     out
@@ -470,10 +470,10 @@ fn search_ids(port: u16, start_ns: i64, end_ns: i64, ctx: &str) -> Vec<String> {
         .as_array()
         .unwrap_or_else(|| panic!("{ctx}: a traces array, got {json}"))
         .iter()
-        .map(|t| {
-            t["traceID"]
+        .map(|trace| {
+            trace["traceID"]
                 .as_str()
-                .unwrap_or_else(|| panic!("{ctx}: a traceID string, got {t}"))
+                .unwrap_or_else(|| panic!("{ctx}: a traceID string, got {trace}"))
                 .to_string()
         })
         .collect()
@@ -622,11 +622,14 @@ fn graph_edges(port: u16, start_ns: i64, end_ns: i64, ctx: &str) -> Vec<(String,
         .as_array()
         .unwrap_or_else(|| panic!("{ctx}: an edges array, got {json}"))
         .iter()
-        .map(|e| {
+        .map(|edge| {
             (
-                e["client"].as_str().unwrap_or_default().to_string(),
-                e["server"].as_str().unwrap_or_default().to_string(),
-                e["connectionType"].as_str().unwrap_or_default().to_string(),
+                edge["client"].as_str().unwrap_or_default().to_string(),
+                edge["server"].as_str().unwrap_or_default().to_string(),
+                edge["connectionType"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
             )
         })
         .collect()
@@ -674,9 +677,9 @@ async fn the_service_graph_omits_an_edge_whose_server_half_sits_at_end() {
 /// carry it. A metrics label is an OTLP protojson `AnyValue`
 /// (`{"stringValue": …}`).
 fn series_label(series: &serde_json::Value, key: &str) -> Option<String> {
-    series["labels"].as_array()?.iter().find_map(|l| {
-        if l["key"].as_str()? == key {
-            l["value"]["stringValue"].as_str().map(str::to_string)
+    series["labels"].as_array()?.iter().find_map(|label| {
+        if label["key"].as_str()? == key {
+            label["value"]["stringValue"].as_str().map(str::to_string)
         } else {
             None
         }
@@ -702,8 +705,8 @@ fn compare_series_total(
             series_label(s, "__meta_type").as_deref() == Some(meta)
                 && series_label(s, key).as_deref() == Some(value)
         })
-        .map(|s| {
-            s["samples"]
+        .map(|series| {
+            series["samples"]
                 .as_array()
                 .map(|samples| {
                     samples
@@ -724,12 +727,12 @@ fn compare_answer(
     sel_end: i64,
     ctx: &str,
 ) -> serde_json::Value {
-    let q = format!(
+    let query = format!(
         r#"{{span.tenant="t1"}} | compare({{span.http.route="/inside"}}, 10, {sel_start}, {sel_end})"#
     );
     let path = format!(
         "/api/traces/v1/metrics/query_range?q={}&start={}&end={}&step=3600s",
-        enc(&q),
+        enc(&query),
         day / 1_000_000_000,
         (day + NS_PER_DAY) / 1_000_000_000,
     );
@@ -757,30 +760,30 @@ async fn the_compare_selection_window_keeps_both_of_its_reference_ends() {
     let (b3, b4) = (day + B3_OFF, day + B4_OFF);
     let route = "span.http.route";
 
-    let a = compare_answer(port, day, b3, b4, "T-B8(a)");
+    let span_at_end = compare_answer(port, day, b3, b4, "T-B8(a)");
     assert_eq!(
-        compare_series_total(&a, "selection", route, "/inside", "T-B8(a)"),
+        compare_series_total(&span_at_end, "selection", route, "/inside", "T-B8(a)"),
         Some(1.0),
         "T-B8(a): b4 is at exactly the end argument, which the reference INCLUDES in the \
-         selection\nbody: {a}"
+         selection\nbody: {span_at_end}"
     );
     assert_eq!(
-        compare_series_total(&a, "baseline", route, "/inside", "T-B8(a)"),
+        compare_series_total(&span_at_end, "baseline", route, "/inside", "T-B8(a)"),
         None,
-        "T-B8(a): and it is therefore not in the baseline\nbody: {a}"
+        "T-B8(a): and it is therefore not in the baseline\nbody: {span_at_end}"
     );
 
-    let b = compare_answer(port, day, b4, day + NS_PER_DAY, "T-B8(b)");
+    let span_at_start = compare_answer(port, day, b4, day + NS_PER_DAY, "T-B8(b)");
     assert_eq!(
-        compare_series_total(&b, "baseline", route, "/inside", "T-B8(b)"),
+        compare_series_total(&span_at_start, "baseline", route, "/inside", "T-B8(b)"),
         Some(1.0),
         "T-B8(b): b4 is at exactly the start argument, which the reference EXCLUDES from the \
-         selection\nbody: {b}"
+         selection\nbody: {span_at_start}"
     );
     assert_eq!(
-        compare_series_total(&b, "selection", route, "/inside", "T-B8(b)"),
+        compare_series_total(&span_at_start, "selection", route, "/inside", "T-B8(b)"),
         None,
-        "T-B8(b): and it is therefore not in the selection\nbody: {b}"
+        "T-B8(b): and it is therefore not in the selection\nbody: {span_at_start}"
     );
 }
 
@@ -1295,12 +1298,14 @@ async fn ch_exec(client: &ChClient, sql: &str) {
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone, Copy)]
 struct ChCount {
-    n: u64,
+    #[serde(rename = "n")]
+    number: u64,
 }
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct ChText {
-    s: String,
+    #[serde(rename = "s")]
+    text: String,
 }
 
 async fn ch_count(client: &ChClient, sql: &str) -> u64 {
@@ -1313,7 +1318,7 @@ async fn ch_count(client: &ChClient, sql: &str) -> u64 {
         .await
         .unwrap_or_else(|| panic!("no row for:\n{sql}"))
         .unwrap_or_else(|e| panic!("decode row: {e}\nSQL:\n{sql}"))
-        .n
+        .number
 }
 
 /// §5.0b's **P1**: the trace is stored, with the span count the case
@@ -1373,7 +1378,7 @@ async fn recorded_statement(admin: &ChClient, db: &str, query_id: &str) -> Optio
             .await
             .unwrap_or_else(|e| panic!("query_log read failed: {e}"));
         if let Some(row) = stream.next().await {
-            return Some(row.expect("decode a query_log row").s);
+            return Some(row.expect("decode a query_log row").text);
         }
         if Instant::now() >= deadline {
             return None;
@@ -1406,7 +1411,7 @@ async fn statement_ids(admin: &ChClient, db: &str, prefix: &str) -> BTreeSet<Str
         .unwrap_or_else(|e| panic!("query_log read failed: {e}"));
     let mut out = BTreeSet::new();
     while let Some(row) = stream.next().await {
-        out.insert(row.expect("decode a query_log row").s);
+        out.insert(row.expect("decode a query_log row").text);
     }
     // The first read's stream holds the admin client's connection until it
     // is dropped; shadowing it would not.
@@ -1424,7 +1429,7 @@ async fn statement_ids(admin: &ChClient, db: &str, prefix: &str) -> BTreeSet<Str
         .unwrap_or_else(|e| panic!("query_log read failed: {e}"));
     let mut named = BTreeSet::new();
     while let Some(row) = stream.next().await {
-        named.insert(row.expect("decode a query_log row").s);
+        named.insert(row.expect("decode a query_log row").text);
     }
     assert_eq!(
         named, out,
@@ -1506,10 +1511,10 @@ fn envelope_trace(body: &[u8], ctx: &str) -> TracesData {
     let mut shift = 0;
     let mut i = 1;
     loop {
-        let b = body[i];
-        len |= ((b & 0x7f) as usize) << shift;
+        let byte = body[i];
+        len |= ((byte & 0x7f) as usize) << shift;
         i += 1;
-        if b & 0x80 == 0 {
+        if byte & 0x80 == 0 {
             break;
         }
         shift += 7;
@@ -1585,28 +1590,43 @@ fn otlp_attr_multiset(data: &TracesData) -> BTreeMap<(String, String), Option<An
     let mut out = BTreeMap::new();
     for rs in &data.resource_spans {
         if let Some(resource) = &rs.resource {
-            for a in &resource.attributes {
-                out.insert(("resource".to_string(), a.key.clone()), a.value.clone());
+            for attribute in &resource.attributes {
+                out.insert(
+                    ("resource".to_string(), attribute.key.clone()),
+                    attribute.value.clone(),
+                );
             }
         }
         for ss in &rs.scope_spans {
             if let Some(scope) = &ss.scope {
-                for a in &scope.attributes {
-                    out.insert(("scope".to_string(), a.key.clone()), a.value.clone());
+                for attribute in &scope.attributes {
+                    out.insert(
+                        ("scope".to_string(), attribute.key.clone()),
+                        attribute.value.clone(),
+                    );
                 }
             }
             for span in &ss.spans {
-                for a in &span.attributes {
-                    out.insert(("span".to_string(), a.key.clone()), a.value.clone());
+                for attribute in &span.attributes {
+                    out.insert(
+                        ("span".to_string(), attribute.key.clone()),
+                        attribute.value.clone(),
+                    );
                 }
                 for event in &span.events {
-                    for a in &event.attributes {
-                        out.insert(("event".to_string(), a.key.clone()), a.value.clone());
+                    for attribute in &event.attributes {
+                        out.insert(
+                            ("event".to_string(), attribute.key.clone()),
+                            attribute.value.clone(),
+                        );
                     }
                 }
                 for link in &span.links {
-                    for a in &link.attributes {
-                        out.insert(("link".to_string(), a.key.clone()), a.value.clone());
+                    for attribute in &link.attributes {
+                        out.insert(
+                            ("link".to_string(), attribute.key.clone()),
+                            attribute.value.clone(),
+                        );
                     }
                 }
             }
@@ -1651,16 +1671,16 @@ fn kv_any(key: &str, value: Value) -> KeyValue {
     }
 }
 
-/// A 16-byte trace id whose last byte is `n`, and its hex.
-fn trace_id(n: u8) -> [u8; 16] {
+/// A 16-byte trace id whose last byte is `last_byte`.
+fn trace_id(last_byte: u8) -> [u8; 16] {
     let mut id = [0xaau8; 16];
-    id[15] = n;
+    id[15] = last_byte;
     id
 }
 
-/// An 8-byte span id with every byte `n`.
-fn span_id_of(n: u8) -> [u8; 8] {
-    [n; 8]
+/// An 8-byte span id with every byte `byte`.
+fn span_id_of(byte: u8) -> [u8; 8] {
+    [byte; 8]
 }
 
 // ---------------------------------------------------------------------
@@ -2168,11 +2188,11 @@ async fn the_fallback_answers_a_trace_the_per_trace_view_has_not_indexed() {
         port,
         "checkout",
         (1u8..=3)
-            .map(|n| {
+            .map(|span_number| {
                 plain_span(
                     unindexed,
-                    span_id_of(n),
-                    ANCHOR_NS + (n as i64 - 1) * 1_000_000,
+                    span_id_of(span_number),
+                    ANCHOR_NS + (span_number as i64 - 1) * 1_000_000,
                 )
             })
             .collect(),
@@ -2189,11 +2209,11 @@ async fn the_fallback_answers_a_trace_the_per_trace_view_has_not_indexed() {
         port,
         "checkout",
         (4u8..=6)
-            .map(|n| {
+            .map(|span_number| {
                 plain_span(
                     indexed,
-                    span_id_of(n),
-                    ANCHOR_NS + 10_000_000 + (n as i64 - 4) * 1_000_000,
+                    span_id_of(span_number),
+                    ANCHOR_NS + 10_000_000 + (span_number as i64 - 4) * 1_000_000,
                 )
             })
             .collect(),
@@ -2384,11 +2404,11 @@ async fn t_q1_a_fetch_issues_one_statement_and_the_fallback_two() {
         port,
         "checkout",
         (1u8..=3)
-            .map(|n| {
+            .map(|span_number| {
                 plain_span(
                     indexed,
-                    span_id_of(n),
-                    ANCHOR_NS + (n as i64 - 1) * 1_000_000,
+                    span_id_of(span_number),
+                    ANCHOR_NS + (span_number as i64 - 1) * 1_000_000,
                 )
             })
             .collect(),
@@ -2403,11 +2423,11 @@ async fn t_q1_a_fetch_issues_one_statement_and_the_fallback_two() {
         port,
         "checkout",
         (4u8..=6)
-            .map(|n| {
+            .map(|span_number| {
                 plain_span(
                     unindexed,
-                    span_id_of(n),
-                    ANCHOR_NS + 10_000_000 + (n as i64 - 4) * 1_000_000,
+                    span_id_of(span_number),
+                    ANCHOR_NS + 10_000_000 + (span_number as i64 - 4) * 1_000_000,
                 )
             })
             .collect(),
@@ -2669,17 +2689,20 @@ async fn a_reordered_attribute_key_passes_and_a_changed_value_fails() {
     // (3) the mechanical discriminator: a moved line leaves the multiset
     // unchanged; a changed value changes it at exactly one key, and this
     // names which.
-    let a = otlp_attr_multiset(&first);
-    let b = otlp_attr_multiset(&second);
-    let c = otlp_attr_multiset(&third);
-    assert_eq!(a, b, "(3) a reordering leaves the multiset unchanged");
-    let differing: Vec<(String, String)> = a
+    let first_attributes = otlp_attr_multiset(&first);
+    let second_attributes = otlp_attr_multiset(&second);
+    let third_attributes = otlp_attr_multiset(&third);
+    assert_eq!(
+        first_attributes, second_attributes,
+        "(3) a reordering leaves the multiset unchanged"
+    );
+    let differing: Vec<(String, String)> = first_attributes
         .keys()
-        .chain(c.keys())
+        .chain(third_attributes.keys())
         .cloned()
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .filter(|k| a.get(k) != c.get(k))
+        .filter(|k| first_attributes.get(k) != third_attributes.get(k))
         .collect();
     assert_eq!(
         differing,
@@ -3017,9 +3040,9 @@ async fn a_span_with_the_maximum_end_timestamp_fetches_and_returns_its_end() {
 
     let spans: Vec<(String, Span)> = cases
         .iter()
-        .map(|(n, start, end)| {
-            let tid = trace_id(*n);
-            let mut span = plain_span(tid, span_id_of(*n), *start);
+        .map(|(number, start, end)| {
+            let tid = trace_id(*number);
+            let mut span = plain_span(tid, span_id_of(*number), *start);
             span.end_time_unix_nano = *end;
             (hex(&tid), span)
         })
@@ -3208,14 +3231,14 @@ async fn two_resources_differing_only_in_semantics_fetch_as_themselves() {
         port,
         variants
             .iter()
-            .map(|(n, resource)| ResourceSpans {
+            .map(|(number, resource)| ResourceSpans {
                 resource: Some(resource.clone()),
                 scope_spans: vec![ScopeSpans {
                     scope: Some(InstrumentationScope {
                         name: "live-scope".to_string(),
                         ..Default::default()
                     }),
-                    spans: vec![plain_span(tid, span_id_of(*n), ANCHOR_NS)],
+                    spans: vec![plain_span(tid, span_id_of(*number), ANCHOR_NS)],
                     schema_url: String::new(),
                 }],
                 schema_url: String::new(),
@@ -3243,9 +3266,9 @@ async fn two_resources_differing_only_in_semantics_fetch_as_themselves() {
     the_new_statements_ran(&admin, db.name(), &prefix).await;
     assert_grouped(&fetched, 5, 5, "T-W10: five distinct resources, one scope");
 
-    /// The resource of the group holding the span whose id byte is `n`.
-    fn resource_of(data: &TracesData, n: u8) -> &Resource {
-        let want = span_id_of(n).to_vec();
+    /// The resource of the group holding the span whose id byte is `number`.
+    fn resource_of(data: &TracesData, number: u8) -> &Resource {
+        let want = span_id_of(number).to_vec();
         data.resource_spans
             .iter()
             .find(|rs| {
@@ -3255,7 +3278,7 @@ async fn two_resources_differing_only_in_semantics_fetch_as_themselves() {
                     .any(|s| s.span_id == want)
             })
             .and_then(|rs| rs.resource.as_ref())
-            .unwrap_or_else(|| panic!("a group for span {n:#04x}"))
+            .unwrap_or_else(|| panic!("a group for span {number:#04x}"))
     }
 
     // 1. the entity-reference identity. The assertion is on BOTH spans
@@ -3310,14 +3333,14 @@ async fn two_resources_differing_only_in_semantics_fetch_as_themselves() {
 
     // 3. the control: the arm the write side skips either way, so the
     //    reconstruction is exercised and must still be right.
-    for n in [0x01u8, 0x02] {
+    for number in [0x01u8, 0x02] {
         assert_eq!(
-            attr_map(&resource_of(&fetched, n).attributes, "the control")
+            attr_map(&resource_of(&fetched, number).attributes, "the control")
                 .get("service.name")
                 .cloned()
                 .flatten(),
             any_str("checkout"),
-            "R{n:#04x}'s service name is reconstructed as the string it was"
+            "R{number:#04x}'s service name is reconstructed as the string it was"
         );
     }
 }
@@ -3381,8 +3404,8 @@ async fn a_pushed_span_with_out_of_range_kind_status_event_time_and_short_link_i
     // top. They differ in `span_id`, so both are stored and both fetched.
     let spans: Vec<Span> = [(0x01u8, -1i32), (0x02u8, 300i32)]
         .iter()
-        .map(|(n, value)| {
-            let mut span = plain_span(tid, span_id_of(*n), ANCHOR_NS);
+        .map(|(number, value)| {
+            let mut span = plain_span(tid, span_id_of(*number), ANCHOR_NS);
             span.kind = *value;
             span.status = Some(Status {
                 code: *value,
@@ -3402,10 +3425,10 @@ async fn a_pushed_span_with_out_of_range_kind_status_event_time_and_short_link_i
     assert_eq!(got.len(), 2, "two spans, differing in their span ids");
     let by_id: BTreeMap<String, &Span> = got.iter().map(|s| (hex(&s.span_id), *s)).collect();
 
-    for (n, value) in [(0x01u8, -1i32), (0x02u8, 300i32)] {
+    for (number, value) in [(0x01u8, -1i32), (0x02u8, 300i32)] {
         let span = by_id
-            .get(&hex(&span_id_of(n)))
-            .unwrap_or_else(|| panic!("a span {n:#04x}"));
+            .get(&hex(&span_id_of(number)))
+            .unwrap_or_else(|| panic!("a span {number:#04x}"));
         // row 7a — the kind. The unfixed writer answers `0`.
         assert_eq!(
             span.kind, value,
@@ -3496,7 +3519,7 @@ async fn ch_count_with(client: &ChClient, sql: &str, settings: &str) -> u64 {
         .await
         .unwrap_or_else(|| panic!("no row for:\n{full}"))
         .unwrap_or_else(|e| panic!("decode row: {e}\nSQL:\n{full}"))
-        .n
+        .number
 }
 
 /// The two array cardinalities one statement returns, read by wrapping
@@ -3626,11 +3649,11 @@ async fn t_q3_the_fetch_statement_body_is_within_twice_the_stored_bytes() {
                     }),
                     spans: (0u8..10)
                         .map(|i| {
-                            let n = tag * 10 + i;
+                            let number = tag * 10 + i;
                             let mut span = plain_span(
                                 tid,
-                                span_id_of(n + 1),
-                                ANCHOR_NS + n as i64 * 1_000_000,
+                                span_id_of(number + 1),
+                                ANCHOR_NS + number as i64 * 1_000_000,
                             );
                             span.attributes = (0..5)
                                 .map(|k| kv_str(&format!("s.p{k}"), &"y".repeat(16)))
@@ -3764,8 +3787,8 @@ async fn t_q3_the_truncated_set_route_suppresses_the_discarded_array() {
     // Forty spans inside the FIRST of those buckets, and four resources
     // on the UTC day those bounds fall in, with the same `r > s` shape as
     // the case above.
-    for n in 0u8..40 {
-        let tag = n / 10;
+    for number in 0u8..40 {
+        let tag = number / 10;
         ch_exec(
             &data,
             &format!(
@@ -3775,9 +3798,9 @@ async fn t_q3_the_truncated_set_route_suppresses_the_discarded_array() {
                  (unhex('{hex32}'), unhex('{sid}'), toFixedString('', 8), {start}, \
                   {end}, 'svc-{tag}', {rid}, 'op', 2, 0)",
                 db = db.name(),
-                sid = hex(&span_id_of(n + 1)),
-                start = lo + n as i64 * 1_000_000,
-                end = lo + n as i64 * 1_000_000 + 1_000_000,
+                sid = hex(&span_id_of(number + 1)),
+                start = lo + number as i64 * 1_000_000,
+                end = lo + number as i64 * 1_000_000 + 1_000_000,
                 rid = tag as u32 + 1,
             ),
         )
@@ -3923,9 +3946,9 @@ fn kv_of(key: &str, value: Value) -> KeyValue {
     }
 }
 
-fn f61_sid(n: u8) -> Vec<u8> {
+fn f61_sid(last_byte: u8) -> Vec<u8> {
     let mut out = vec![0u8; 8];
-    out[7] = n;
+    out[7] = last_byte;
     out
 }
 
@@ -3996,7 +4019,7 @@ fn f61_request(service: &str, pod: &str, spans: Vec<Span>) -> ExportTraceService
 /// of the first — transcribed from `traces_query_v2_live.rs`'s
 /// `fixture_61_bodies`.
 fn fixture_61_bodies(base_ns: i64) -> Vec<ExportTraceServiceRequest> {
-    let s = |v: &str| Value::StringValue(v.to_string());
+    let text = |v: &str| Value::StringValue(v.to_string());
     let body0 = f61_request(
         "frontend",
         "frontend-a",
@@ -4010,10 +4033,10 @@ fn fixture_61_bodies(base_ns: i64) -> Vec<ExportTraceServiceRequest> {
                 base_ns,
                 500_000_000,
                 vec![
-                    kv_of("http.request.method", s("GET")),
-                    kv_of("http.route", s("/cart")),
+                    kv_of("http.request.method", text("GET")),
+                    kv_of("http.route", text("/cart")),
                     kv_of("http.response.status_code", Value::IntValue(500)),
-                    kv_of("app.user.id", s("u-1")),
+                    kv_of("app.user.id", text("u-1")),
                     kv_of("app.cache.hit", Value::BoolValue(false)),
                 ],
                 2,
@@ -4028,7 +4051,7 @@ fn fixture_61_bodies(base_ns: i64) -> Vec<ExportTraceServiceRequest> {
                 3,
                 base_ns + 10_000_000,
                 400_000_000,
-                vec![kv_of("rpc.system", s("grpc"))],
+                vec![kv_of("rpc.system", text("grpc"))],
                 0,
                 vec![],
                 vec![],
@@ -4048,7 +4071,7 @@ fn fixture_61_bodies(base_ns: i64) -> Vec<ExportTraceServiceRequest> {
                 base_ns + 20_000_000,
                 380_000_000,
                 vec![
-                    kv_of("rpc.system", s("grpc")),
+                    kv_of("rpc.system", text("grpc")),
                     kv_of("app.items.count", Value::IntValue(3)),
                     kv_of("app.discount.ratio", Value::DoubleValue(0.25)),
                     kv_of(
@@ -4056,10 +4079,10 @@ fn fixture_61_bodies(base_ns: i64) -> Vec<ExportTraceServiceRequest> {
                         Value::ArrayValue(ArrayValue {
                             values: vec![
                                 AnyValue {
-                                    value: Some(s("gold")),
+                                    value: Some(text("gold")),
                                 },
                                 AnyValue {
-                                    value: Some(s("eu")),
+                                    value: Some(text("eu")),
                                 },
                             ],
                         }),
@@ -4077,7 +4100,7 @@ fn fixture_61_bodies(base_ns: i64) -> Vec<ExportTraceServiceRequest> {
                 3,
                 base_ns + 30_000_000,
                 300_000_000,
-                vec![kv_of("rpc.system", s("grpc"))],
+                vec![kv_of("rpc.system", text("grpc"))],
                 0,
                 vec![],
                 vec![],
@@ -4097,17 +4120,17 @@ fn fixture_61_bodies(base_ns: i64) -> Vec<ExportTraceServiceRequest> {
                 base_ns + 40_000_000,
                 280_000_000,
                 vec![
-                    kv_of("rpc.system", s("grpc")),
+                    kv_of("rpc.system", text("grpc")),
                     kv_of("payment.amount", Value::DoubleValue(12.5)),
-                    kv_of("payment.currency", s("EUR")),
+                    kv_of("payment.currency", text("EUR")),
                 ],
                 2,
                 vec![Event {
                     time_unix_nano: (base_ns + 200_000_000) as u64,
                     name: "exception".to_string(),
                     attributes: vec![
-                        kv_of("exception.type", s("java.lang.IllegalStateException")),
-                        kv_of("exception.message", s("no funds")),
+                        kv_of("exception.type", text("java.lang.IllegalStateException")),
+                        kv_of("exception.message", text("no funds")),
                     ],
                     dropped_attributes_count: 0,
                 }],
@@ -4122,9 +4145,9 @@ fn fixture_61_bodies(base_ns: i64) -> Vec<ExportTraceServiceRequest> {
                 base_ns + 60_000_000,
                 120_000_000,
                 vec![
-                    kv_of("db.system.name", s("postgresql")),
-                    kv_of("db.query.text", s("SELECT 1")),
-                    kv_of("http.response.status_code", s("200")),
+                    kv_of("db.system.name", text("postgresql")),
+                    kv_of("db.query.text", text("SELECT 1")),
+                    kv_of("http.response.status_code", text("200")),
                 ],
                 0,
                 vec![],
@@ -4144,8 +4167,8 @@ fn fixture_61_bodies(base_ns: i64) -> Vec<ExportTraceServiceRequest> {
             base_ns + 1_000_000_000,
             5_000_000,
             vec![
-                kv_of("http.request.method", s("GET")),
-                kv_of("http.route", s("/health")),
+                kv_of("http.request.method", text("GET")),
+                kv_of("http.route", text("/health")),
                 kv_of("http.response.status_code", Value::IntValue(200)),
             ],
             0,
@@ -4166,8 +4189,8 @@ fn fixture_61_bodies(base_ns: i64) -> Vec<ExportTraceServiceRequest> {
                 base_ns + 1_999_000_000,
                 2_000_000_000,
                 vec![
-                    kv_of("messaging.system", s("kafka")),
-                    kv_of("messaging.destination.name", s("orders")),
+                    kv_of("messaging.system", text("kafka")),
+                    kv_of("messaging.destination.name", text("orders")),
                 ],
                 0,
                 vec![],
@@ -4175,7 +4198,7 @@ fn fixture_61_bodies(base_ns: i64) -> Vec<ExportTraceServiceRequest> {
                     trace_id: vec![0x11; 16],
                     span_id: f61_sid(5),
                     trace_state: String::new(),
-                    attributes: vec![kv_of("link.kind", s("producer"))],
+                    attributes: vec![kv_of("link.kind", text("producer"))],
                     dropped_attributes_count: 0,
                     flags: 0,
                 }],
@@ -4189,8 +4212,8 @@ fn fixture_61_bodies(base_ns: i64) -> Vec<ExportTraceServiceRequest> {
                 base_ns + 2_100_000_000,
                 50_000_000,
                 vec![
-                    kv_of("db.system.name", s("postgresql")),
-                    kv_of("db.query.text", s("SELECT 2")),
+                    kv_of("db.system.name", text("postgresql")),
+                    kv_of("db.query.text", text("SELECT 2")),
                 ],
                 0,
                 vec![],
@@ -4207,14 +4230,21 @@ fn an_hour_ago_ns() -> i64 {
     (now_ns() / 1_000_000_000 - 3_600) * 1_000_000_000
 }
 
-/// `GET /api/traces/v1/search` for `q` over `[start_ns, end_ns)`, with the
+/// `GET /api/traces/v1/search` for `query` over `[start_ns, end_ns)`, with the
 /// extra query-string `extra` (`&limit=…`).
-fn search_q(port: u16, q: &str, start_ns: i64, end_ns: i64, extra: &str, ctx: &str) -> RawResponse {
+fn search_q(
+    port: u16,
+    query: &str,
+    start_ns: i64,
+    end_ns: i64,
+    extra: &str,
+    ctx: &str,
+) -> RawResponse {
     get(
         port,
         &format!(
             "/api/traces/v1/search?q={}&start={start_ns}&end={end_ns}{extra}",
-            enc(q)
+            enc(query)
         ),
         ctx,
     )
@@ -4330,10 +4360,10 @@ async fn the_route_answers_f1_to_f20_on_the_worked_fixture() {
         live_db::settle_pushed_spans(port, &pushed_keys(&body), &format!("push {i}"));
     }
     let mut wrong = Vec::new();
-    for (case, q, want) in F_CASES {
+    for (case, query, want) in F_CASES {
         let res = search_q(
             port,
-            q,
+            query,
             base,
             base + 10_000_000_000,
             "&limit=100&spss=100",
@@ -4342,7 +4372,7 @@ async fn the_route_answers_f1_to_f20_on_the_worked_fixture() {
         let got = span_id_set(&res.json(case));
         let want: BTreeSet<String> = want.iter().map(|s| format!("{s:0>16}")).collect();
         if got != want {
-            wrong.push(format!("{case} {q}\n  want: {want:?}\n  got:  {got:?}"));
+            wrong.push(format!("{case} {query}\n  want: {want:?}\n  got:  {got:?}"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
@@ -4352,15 +4382,15 @@ async fn the_route_answers_f1_to_f20_on_the_worked_fixture() {
 /// of 28 spans over the three hours ending at `end_ns`, the sixth span of
 /// each an error.
 fn corpus_s_spans_sql(base_ns: i64) -> String {
-    const S: i64 = 10_800_000_000_000;
+    const THREE_HOURS: i64 = 10_800_000_000_000;
     format!(
         "INSERT INTO spans (trace_id, span_id, parent_span_id, start_ns, duration_ns, \
          service, name, kind, end_ns, service_type, status_code) \
          SELECT sipHash128(t), reinterpretAsFixedString(cityHash64(t, i)), \
          if(i = 0, toFixedString('', 8), reinterpretAsFixedString(cityHash64(t, 0))), \
-         {base_ns} + intDiv(t * {S}, 70000) + i * 1000000, 1000000, \
+         {base_ns} + intDiv(t * {THREE_HOURS}, 70000) + i * 1000000, 1000000, \
          ['frontend', 'checkout', 'cart', 'payment'][1 + (t + i) % 4], 'op', 1, \
-         toUInt64({base_ns} + intDiv(t * {S}, 70000) + i * 1000000 + 1000000), \
+         toUInt64({base_ns} + intDiv(t * {THREE_HOURS}, 70000) + i * 1000000 + 1000000), \
          'string', if(i = 5, 2, 0) \
          FROM (SELECT number AS t, arrayJoin(range(28)) AS i FROM numbers(70000))"
     )
@@ -4415,8 +4445,8 @@ async fn seed_by_sql(db: &str, statements: &[String]) {
 }
 
 /// A JSON string's encoded length.
-fn json_len(s: &str) -> usize {
-    serde_json::to_string(s).expect("a string encodes").len()
+fn json_len(text: &str) -> usize {
+    serde_json::to_string(text).expect("a string encodes").len()
 }
 
 /// `T-Q3`'s two steps over one response: the projection is exactly
@@ -4432,10 +4462,10 @@ fn t_q3_check(body: &[u8], expected: &serde_json::Value, ctx: &str) -> (usize, u
     assert_eq!(traces.len(), 20, "{ctx}: twenty traces");
     let mut spans = 0usize;
     let mut variable = 0usize;
-    for t in traces {
-        variable += json_len(t["rootServiceName"].as_str().unwrap_or(""))
-            + json_len(t["rootTraceName"].as_str().unwrap_or(""));
-        for set in t["spanSets"].as_array().into_iter().flatten() {
+    for trace in traces {
+        variable += json_len(trace["rootServiceName"].as_str().unwrap_or(""))
+            + json_len(trace["rootTraceName"].as_str().unwrap_or(""));
+        for set in trace["spanSets"].as_array().into_iter().flatten() {
             let keys: BTreeSet<&str> = set
                 .as_object()
                 .unwrap_or_else(|| panic!("{ctx}: a spanSet is an object: {set}"))
@@ -4454,15 +4484,17 @@ fn t_q3_check(body: &[u8], expected: &serde_json::Value, ctx: &str) -> (usize, u
                     "{ctx}: no span has a name: {span}"
                 );
                 match (span.get("attributes"), expected.as_array()) {
-                    (None, Some(e)) if e.is_empty() => {}
-                    (Some(a), _) if a == expected => {}
+                    (None, Some(attributes)) if attributes.is_empty() => {}
+                    (Some(attribute), _) if attribute == expected => {}
                     (got, _) => {
                         panic!("{ctx}: the projection is exactly {expected}, got {got:?} on {span}")
                     }
                 }
-                for a in expected.as_array().into_iter().flatten() {
-                    let key = a["key"].as_str().expect("a key");
-                    let value = a["value"]["stringValue"].as_str().expect("a string value");
+                for attribute in expected.as_array().into_iter().flatten() {
+                    let key = attribute["key"].as_str().expect("a key");
+                    let value = attribute["value"]["stringValue"]
+                        .as_str()
+                        .expect("a string value");
                     variable += json_len(key) + json_len(value);
                 }
             }
@@ -4487,11 +4519,11 @@ async fn t_q3_a_search_returns_at_most_r6s_bound() {
         eprintln!("skipping: set PULSUS_TEST_CLICKHOUSE=1 (see module docs)");
         return;
     }
-    const S: i64 = 10_800_000_000_000;
+    const THREE_HOURS: i64 = 10_800_000_000_000;
     let port = 31_592;
     let db = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_traces_api_v2_it_tq3")).await;
     let long = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_traces_api_v2_it_tq3_long")).await;
-    let base = (now_ns() / 1_000_000_000) * 1_000_000_000 - S;
+    let base = (now_ns() / 1_000_000_000) * 1_000_000_000 - THREE_HOURS;
     let _server = spawn_ready(port, &db);
     seed_by_sql(
         db.name(),
@@ -4527,9 +4559,9 @@ async fn t_q3_a_search_returns_at_most_r6s_bound() {
             serde_json::json!([{"key": key, "value": {"stringValue": "v"}}]),
         ),
     ];
-    for (p, q, expected) in cases {
-        let ctx = format!("T-Q3 {}", q.chars().take(40).collect::<String>());
-        let res = search_q(p, &q, base, base + S, "", &ctx);
+    for (server_port, query, expected) in cases {
+        let ctx = format!("T-Q3 {}", query.chars().take(40).collect::<String>());
+        let res = search_q(server_port, &query, base, base + THREE_HOURS, "", &ctx);
         let (body, bound, spans) = t_q3_check(&res.body, &expected, &ctx);
         eprintln!("{ctx}: {body} / {bound}; {spans} spans");
     }
@@ -4552,18 +4584,21 @@ async fn a_covered_search_explains_its_one_statement() {
     let _server = spawn_ready(port, &db);
     let base = an_hour_ago_ns();
     let (start, end) = (base, base + 10_000_000_000);
-    let q = r#"{ span.k = "x" }"#;
+    let query = r#"{ span.k = "x" }"#;
     let raw = request(
         port,
         "GET",
-        &format!("/api/traces/v1/search?q={}&start={start}&end={end}", enc(q)),
+        &format!(
+            "/api/traces/v1/search?q={}&start={start}&end={end}",
+            enc(query)
+        ),
         None,
         &[("X-Pulsus-Explain", "1")],
     )
     .expect("the explained request must be reachable");
     assert_eq!(raw.status, 200, "{:?}", String::from_utf8_lossy(&raw.body));
     let json = raw.json("explain");
-    let parsed = pulsus_traceql::parse(q).expect("parses");
+    let parsed = pulsus_traceql::parse(query).expect("parses");
     let window = pulsus_read::traces::window_sql::WindowSql::start_closed_end_open(start, end);
     let ctx = pulsus_read::traces::spans::predicate::PredicateCtx {
         window,
@@ -4589,9 +4624,9 @@ async fn a_covered_search_explains_its_one_statement() {
     );
 }
 
-/// The trace ids `q` returns over `[start_ns, end_ns)`, sorted.
-fn sorted_trace_ids(port: u16, q: &str, start_ns: i64, end_ns: i64, ctx: &str) -> Vec<String> {
-    let res = search_q(port, q, start_ns, end_ns, "&limit=100&spss=100", ctx);
+/// The trace ids `query` returns over `[start_ns, end_ns)`, sorted.
+fn sorted_trace_ids(port: u16, query: &str, start_ns: i64, end_ns: i64, ctx: &str) -> Vec<String> {
+    let res = search_q(port, query, start_ns, end_ns, "&limit=100&spss=100", ctx);
     let json = res.json(ctx);
     let mut ids: Vec<String> = json["traces"]
         .as_array()
@@ -4618,8 +4653,8 @@ async fn a_search_never_returns_a_span_past_retention() {
         eprintln!("skipping: set PULSUS_TEST_CLICKHOUSE=1 (see module docs)");
         return;
     }
-    const H: i64 = 3_600_000_000_000;
-    const D: i64 = 24 * H;
+    const HOUR: i64 = 3_600_000_000_000;
+    const DAY: i64 = 24 * HOUR;
     let port = 31_595;
     let db = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_traces_api_v2_it_retention")).await;
     live_db::build_schema(db.name()).await;
@@ -4645,9 +4680,9 @@ async fn a_search_never_returns_a_span_past_retention() {
         "svc",
         "svc-a",
         vec![
-            span(0xaa, now - 7 * D - H),
-            span(0xbb, now - 7 * D + H),
-            span(0xcc, now - 7 * D - H),
+            span(0xaa, now - 7 * DAY - HOUR),
+            span(0xbb, now - 7 * DAY + HOUR),
+            span(0xcc, now - 7 * DAY - HOUR),
         ],
     );
     let res = request(
@@ -4671,25 +4706,30 @@ async fn a_search_never_returns_a_span_past_retention() {
     for table in ["spans", "traces"] {
         ch_exec(&data, &delete(table, &"cc".repeat(16))).await;
     }
-    let b = vec!["bb".repeat(16)];
+    let recent_only = vec!["bb".repeat(16)];
     let none: Vec<String> = Vec::new();
     let mut wrong = Vec::new();
-    for (q, start, end, want) in [
-        ("{}", now - 8 * D, now, &b),
-        (r#"{ name = "op" }"#, now - 8 * D, now, &b),
-        ("{} | coalesce()", now - 8 * D, now, &b),
-        ("{}", now - 9 * D, now - 8 * D, &none),
-        ("{} | coalesce()", now - 9 * D, now - 8 * D, &none),
-        ("{}", now - 7 * D - 2 * H, now - 7 * D + 2 * H, &b),
+    for (query, start, end, want) in [
+        ("{}", now - 8 * DAY, now, &recent_only),
+        (r#"{ name = "op" }"#, now - 8 * DAY, now, &recent_only),
+        ("{} | coalesce()", now - 8 * DAY, now, &recent_only),
+        ("{}", now - 9 * DAY, now - 8 * DAY, &none),
+        ("{} | coalesce()", now - 9 * DAY, now - 8 * DAY, &none),
+        (
+            "{}",
+            now - 7 * DAY - 2 * HOUR,
+            now - 7 * DAY + 2 * HOUR,
+            &recent_only,
+        ),
         (
             "{} | coalesce()",
-            now - 7 * D - 2 * H,
-            now - 7 * D + 2 * H,
-            &b,
+            now - 7 * DAY - 2 * HOUR,
+            now - 7 * DAY + 2 * HOUR,
+            &recent_only,
         ),
     ] {
-        let ctx = format!("{q} over [{start}, {end})");
-        let got = sorted_trace_ids(port, q, start, end, &ctx);
+        let ctx = format!("{query} over [{start}, {end})");
+        let got = sorted_trace_ids(port, query, start, end, &ctx);
         if &got != want {
             wrong.push(format!("{ctx}\n  want: {want:?}\n  got:  {got:?}"));
         }
@@ -4729,12 +4769,12 @@ fn push_fixture_61(port: u16, base: i64) {
     }
 }
 
-/// `GET /api/traces/v1/metrics/query_range` for `q` over `[base − 1 s,
+/// `GET /api/traces/v1/metrics/query_range` for `query` over `[base − 1 s,
 /// base + 10 s)`, step 60 s, answered raw whatever its status.
-fn metrics_range_q(port: u16, q: &str, base: i64, ctx: &str) -> RawResponse {
+fn metrics_range_q(port: u16, query: &str, base: i64, ctx: &str) -> RawResponse {
     let path = format!(
         "/api/traces/v1/metrics/query_range?q={}&start={}&end={}&step=60s",
-        enc(q),
+        enc(query),
         base / 1_000_000_000 - 1,
         base / 1_000_000_000 + 10
     );
@@ -4753,25 +4793,25 @@ fn metrics_series(
         .as_array()
         .unwrap_or_else(|| panic!("{ctx}: a series array, got {json}"))
         .iter()
-        .map(|s| {
-            let samples = s["samples"]
+        .map(|series| {
+            let samples = series["samples"]
                 .as_array()
                 .map(|samples| {
                     samples
                         .iter()
-                        .map(|p| {
+                        .map(|point| {
                             (
-                                p["timestampMs"]
+                                point["timestampMs"]
                                     .as_str()
                                     .and_then(|t| t.parse().ok())
-                                    .unwrap_or_else(|| panic!("{ctx}: a timestamp in {p}")),
-                                p["value"].as_f64().unwrap_or(0.0),
+                                    .unwrap_or_else(|| panic!("{ctx}: a timestamp in {point}")),
+                                point["value"].as_f64().unwrap_or(0.0),
                             )
                         })
                         .collect()
                 })
                 .unwrap_or_default();
-            (series_label(s, key).unwrap_or_default(), samples)
+            (series_label(series, key).unwrap_or_default(), samples)
         })
         .collect()
 }
@@ -4815,13 +4855,13 @@ async fn metrics_filters_compare_fields_and_compute() {
     let base = metrics_base_ns();
     push_fixture_61(port, base);
     let minute_ms = base / 1_000_000 - 1_000;
-    let m = minute_ms + 60_000;
+    let next_minute_ms = minute_ms + 60_000;
     let mut wrong = Vec::new();
-    let mut check = |ctx: &str, q: &str, key: &str, t_ms: i64, want: Vec<(String, f64)>| {
-        let res = metrics_range_q(port, q, base, ctx);
+    let mut check = |ctx: &str, query: &str, key: &str, t_ms: i64, want: Vec<(String, f64)>| {
+        let res = metrics_range_q(port, query, base, ctx);
         if res.status != 200 {
             wrong.push(format!(
-                "{ctx}: {q}: status {} {}",
+                "{ctx}: {query}: status {} {}",
                 res.status,
                 String::from_utf8_lossy(&res.body)
             ));
@@ -4830,7 +4870,7 @@ async fn metrics_filters_compare_fields_and_compute() {
         let got = at_label(&metrics_series(&res.json(ctx), key, ctx), t_ms);
         if got != want {
             wrong.push(format!(
-                "{ctx}: {q} at {t_ms}\n  want {want:?}\n  got  {got:?}"
+                "{ctx}: {query} at {t_ms}\n  want {want:?}\n  got  {got:?}"
             ));
         }
     };
@@ -4839,28 +4879,28 @@ async fn metrics_filters_compare_fields_and_compute() {
         "arithmetic",
         "{ duration * 2 > 700ms } | count_over_time() by(resource.service.name)",
         svc,
-        m,
+        next_minute_ms,
         owned(&[("accounting", 1.0), ("checkout", 1.0), ("frontend", 2.0)]),
     );
     check(
         "field vs field",
         "{ span.app.items.count > span.app.discount.ratio } | count_over_time()",
         "__name__",
-        m,
+        next_minute_ms,
         owned(&[("count_over_time", 1.0)]),
     );
     check(
         "field vs field <",
         "{ span.app.items.count < span.app.discount.ratio } | count_over_time()",
         "__name__",
-        m,
+        next_minute_ms,
         owned(&[("count_over_time", 0.0)]),
     );
     check(
         "F21",
         "{} | count_over_time()",
         "__name__",
-        m,
+        next_minute_ms,
         owned(&[("count_over_time", 9.0)]),
     );
     let by = "{} | count_over_time() by(resource.service.name)";
@@ -4868,7 +4908,7 @@ async fn metrics_filters_compare_fields_and_compute() {
         "T-A13 topk",
         &format!("{by} | topk(3)"),
         svc,
-        m,
+        next_minute_ms,
         owned(&[("accounting", 2.0), ("checkout", 2.0), ("frontend", 3.0)]),
     );
     check(
@@ -4882,7 +4922,7 @@ async fn metrics_filters_compare_fields_and_compute() {
         "T-A13 bottomk",
         &format!("{by} | bottomk(3)"),
         svc,
-        m,
+        next_minute_ms,
         owned(&[("accounting", 2.0), ("checkout", 2.0), ("payment", 2.0)]),
     );
     check(
@@ -4911,22 +4951,22 @@ async fn t_a15_the_metrics_rows_answer() {
     let base = metrics_base_ns();
     push_fixture_61(port, base);
     let mut routes = Vec::new();
-    for q in [
+    for query in [
         "{} | rate() by(span.http.route)",
         "{} | rate() by(resource.service.name, span.http.route)",
         "{} | quantile_over_time(duration, .9) by(span.http.route)",
         "{} | histogram_over_time(duration) by(span.http.route)",
         "{} | avg_over_time(span.http.request.body.size)",
     ] {
-        let res = metrics_range_q(port, q, base, q);
+        let res = metrics_range_q(port, query, base, query);
         assert_eq!(
             res.status,
             200,
-            "{q}: {}",
+            "{query}: {}",
             String::from_utf8_lossy(&res.body)
         );
         if routes.is_empty() {
-            routes = metrics_series(&res.json(q), "span.http.route", q)
+            routes = metrics_series(&res.json(query), "span.http.route", query)
                 .into_iter()
                 .map(|(label, _)| label)
                 .collect();
@@ -4952,23 +4992,23 @@ async fn t_a15_the_seven_in_a_filter_answer() {
     let _server = spawn_ready(port, &db);
     let base = metrics_base_ns();
     push_fixture_61(port, base);
-    for q in [
+    for query in [
         "{ trace:duration > 1s } | rate()",
         "{ duration > trace:duration / 2 } | rate()",
         "{ nestedSetLeft > 0 } | rate()",
         "{ nestedSetParent = 1 } | rate()",
         "{ span:childCount > 1 } | rate()",
     ] {
-        let res = metrics_range_q(port, q, base, q);
+        let res = metrics_range_q(port, query, base, query);
         assert_eq!(
             res.status,
             200,
-            "{q}: {}",
+            "{query}: {}",
             String::from_utf8_lossy(&res.body)
         );
         assert!(
-            res.json(q)["series"].is_array(),
-            "{q}: a series array, got {}",
+            res.json(query)["series"].is_array(),
+            "{query}: a series array, got {}",
             String::from_utf8_lossy(&res.body)
         );
     }
@@ -4986,11 +5026,11 @@ async fn t_x4_the_memory_ceiling_bounds_a_metrics_read() {
     let default_port = 31_664;
     let db = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_traces_api_v2_it_t596_tx4")).await;
     let base = metrics_base_ns();
-    let q = "{} | rate() by(resource.service.name)";
+    let query = "{} | rate() by(resource.service.name)";
     {
         let _server = spawn_ready(default_port, &db);
         push_fixture_61(default_port, base);
-        let res = metrics_range_q(default_port, q, base, "T-X4 default");
+        let res = metrics_range_q(default_port, query, base, "T-X4 default");
         assert_eq!(
             res.status,
             200,
@@ -5003,7 +5043,7 @@ async fn t_x4_the_memory_ceiling_bounds_a_metrics_read() {
         &db,
         &[("PULSUS_TRACEQL_READ_MAX_MEMORY_BYTES", "1048576")],
     );
-    let res = metrics_range_q(low_port, q, base, "T-X4 low");
+    let res = metrics_range_q(low_port, query, base, "T-X4 low");
     let body = String::from_utf8_lossy(&res.body).to_string();
     assert_eq!(res.status, 422, "low: {body}");
     assert!(
@@ -5025,7 +5065,7 @@ async fn t_x3_the_scan_budget_bounds_a_metrics_and_a_search_read() {
     let default_port = 31_666;
     let db = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_traces_api_v2_it_t602_tx3")).await;
     let base = metrics_base_ns();
-    let q = "{} | rate() by(resource.service.name)";
+    let query = "{} | rate() by(resource.service.name)";
     let search = |port: u16, ctx: &str| {
         let path = format!(
             "/api/traces/v1/search?q={}&start={}&end={}",
@@ -5039,7 +5079,7 @@ async fn t_x3_the_scan_budget_bounds_a_metrics_and_a_search_read() {
     {
         let _server = spawn_ready(default_port, &db);
         push_fixture_61(default_port, base);
-        let res = metrics_range_q(default_port, q, base, "T-X3 default metrics");
+        let res = metrics_range_q(default_port, query, base, "T-X3 default metrics");
         assert_eq!(
             res.status,
             200,
@@ -5058,7 +5098,7 @@ async fn t_x3_the_scan_budget_bounds_a_metrics_and_a_search_read() {
     for (what, res) in [
         (
             "metrics",
-            metrics_range_q(low_port, q, base, "T-X3 low metrics"),
+            metrics_range_q(low_port, query, base, "T-X3 low metrics"),
         ),
         ("search", search(low_port, "T-X3 low search")),
     ] {
@@ -5262,10 +5302,10 @@ async fn the_benchmark_tag_shapes_answer_within_4_kib() {
         .as_array()
         .expect("a list")
         .iter()
-        .map(|p| {
+        .map(|pair| {
             (
-                p[0].as_str().expect("a scope").to_string(),
-                p[1].as_str().expect("a key").to_string(),
+                pair[0].as_str().expect("a scope").to_string(),
+                pair[1].as_str().expect("a key").to_string(),
             )
         })
         .collect();
@@ -5304,7 +5344,7 @@ async fn the_benchmark_tag_shapes_answer_within_4_kib() {
         let mut attributes = vec![kv_str("http.route", route)];
         attributes.extend(others("span", "http.route"));
         let start = base + i as i64;
-        let mut s = Span {
+        let mut span = Span {
             trace_id: vec![0xe3; 16],
             span_id: (i as u64 + 1).to_be_bytes().to_vec(),
             name: "op".to_string(),
@@ -5315,20 +5355,20 @@ async fn the_benchmark_tag_shapes_answer_within_4_kib() {
             ..Default::default()
         };
         if i == 0 {
-            s.events = vec![Event {
+            span.events = vec![Event {
                 time_unix_nano: start as u64,
                 name: "e".to_string(),
                 attributes: others("event", ""),
                 dropped_attributes_count: 0,
             }];
-            s.links = vec![Link {
+            span.links = vec![Link {
                 trace_id: vec![0x11; 16],
                 span_id: vec![0x22; 8],
                 attributes: others("link", ""),
                 ..Default::default()
             }];
         }
-        resource_spans[i % 17].scope_spans[0].spans.push(s);
+        resource_spans[i % 17].scope_spans[0].spans.push(span);
     }
     push(port, resource_spans, "T-Q3");
 
@@ -5404,10 +5444,10 @@ fn typed_values_at(port: u16, path: &str, ctx: &str) -> Vec<(String, String)> {
         .as_array()
         .expect("tagValues")
         .iter()
-        .map(|v| {
+        .map(|entry| {
             (
-                v["type"].as_str().expect("a type").to_string(),
-                v["value"].as_str().expect("a value").to_string(),
+                entry["type"].as_str().expect("a type").to_string(),
+                entry["value"].as_str().expect("a value").to_string(),
             )
         })
         .collect()
@@ -5436,16 +5476,16 @@ async fn name_values_keep_the_window_at_every_edge() {
     let port = 31_269;
     let db = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_traces_api_v2_it_tt6")).await;
     let _server = spawn_ready(port, &db);
-    let d = seed_fixture_b(port) / 1_000_000_000;
+    let day_s = seed_fixture_b(port) / 1_000_000_000;
     for (start, end, want) in [
         (
-            d + 3_600,
-            d + 86_400,
+            day_s + 3_600,
+            day_s + 86_400,
             strs(&["gw.call", "op.b1", "op.b2", "op.b4"]),
         ),
-        (d + 3_601, d + 59_647, strs(&["gw.call", "op.b1"])),
-        (d + 59_646, d + 59_647, strs(&["gw.call", "op.b1"])),
-        (d + 59_647, d + 59_648, Vec::new()),
+        (day_s + 3_601, day_s + 59_647, strs(&["gw.call", "op.b1"])),
+        (day_s + 59_646, day_s + 59_647, strs(&["gw.call", "op.b1"])),
+        (day_s + 59_647, day_s + 59_648, Vec::new()),
     ] {
         let path = format!("/api/v2/search/tag/name/values?start={start}&end={end}");
         assert_eq!(values_at(port, &path, "T-T6"), want, "T-T6: {path}");
@@ -5462,12 +5502,12 @@ async fn a_narrowed_value_list_keeps_the_window() {
     let port = 31_270;
     let db = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_traces_api_v2_it_tb7")).await;
     let _server = spawn_ready(port, &db);
-    let d = seed_fixture_b(port) / 1_000_000_000;
+    let day_s = seed_fixture_b(port) / 1_000_000_000;
     let path = format!(
         "/api/v2/search/tag/span.http.route/values?q={}&start={}&end={}",
         enc(r#"{span.tenant="t1"}"#),
-        d + 3_600,
-        d + 86_400
+        day_s + 3_600,
+        day_s + 86_400
     );
     assert_eq!(values_at(port, &path, "T-B7"), strs(&["/inside"]));
 }
@@ -5483,11 +5523,11 @@ async fn narrowed_values_read_every_scope_from_the_store() {
     let port = 31_271;
     let db = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_traces_api_v2_it_scopes")).await;
     let _server = spawn_ready(port, &db);
-    let t = day_start_ns() + 3_600_000_000_000;
+    let start_ns = day_start_ns() + 3_600_000_000_000;
     let one = |svc: &str, region: Option<&str>, build: Option<&str>, span: Span| {
         let mut attributes = vec![kv_str("service.name", svc)];
-        if let Some(r) = region {
-            attributes.push(kv_str("region", r));
+        if let Some(region) = region {
+            attributes.push(kv_str("region", region));
         }
         ResourceSpans {
             resource: Some(Resource {
@@ -5520,8 +5560,8 @@ async fn narrowed_values_read_every_scope_from_the_store() {
         span_id: vec![trace; 8],
         name: name.to_string(),
         kind: SpanKind::Server as i32,
-        start_time_unix_nano: t as u64,
-        end_time_unix_nano: (t + 1_000_000) as u64,
+        start_time_unix_nano: start_ns as u64,
+        end_time_unix_nano: (start_ns + 1_000_000) as u64,
         attributes: vec![
             kv_str("http.route", route),
             kv_val(
@@ -5539,7 +5579,7 @@ async fn narrowed_values_read_every_scope_from_the_store() {
             kv_val("flag", Value::BoolValue(flag)),
         ],
         events: vec![Event {
-            time_unix_nano: t as u64,
+            time_unix_nano: start_ns as u64,
             name: "exception".to_string(),
             attributes: vec![kv_str("exception.type", exc)],
             dropped_attributes_count: 0,
@@ -5557,8 +5597,8 @@ async fn narrowed_values_read_every_scope_from_the_store() {
         span_id: vec![0xe3; 8],
         name: "op.auth".to_string(),
         kind: SpanKind::Server as i32,
-        start_time_unix_nano: t as u64,
-        end_time_unix_nano: (t + 1_000_000) as u64,
+        start_time_unix_nano: start_ns as u64,
+        end_time_unix_nano: (start_ns + 1_000_000) as u64,
         attributes: vec![kv_str("http.route", "/c")],
         ..Default::default()
     };
@@ -5583,14 +5623,14 @@ async fn narrowed_values_read_every_scope_from_the_store() {
     );
     let range = format!(
         "&start={}&end={}",
-        t / 1_000_000_000 - 60,
-        t / 1_000_000_000 + 60
+        start_ns / 1_000_000_000 - 60,
+        start_ns / 1_000_000_000 + 60
     );
-    let at = |tag: &str, q: &str| {
+    let at = |tag: &str, query: &str| {
         values_at(
             port,
-            &format!("/api/v2/search/tag/{tag}/values?q={}{range}", enc(q)),
-            &format!("scopes {tag} {q}"),
+            &format!("/api/v2/search/tag/{tag}/values?q={}{range}", enc(query)),
+            &format!("scopes {tag} {query}"),
         )
     };
     let cart = r#"{resource.service.name="cart"}"#;
@@ -5643,7 +5683,7 @@ async fn narrowed_values_read_every_scope_from_the_store() {
     );
     // R12: `!`, and the demand of a `!` over a value that is not a boolean.
     assert_eq!(at("span.http.route", r#"{!span.flag}"#), strs(&["/b"]));
-    for q in [
+    for query in [
         r#"{!span.http.route}"#,
         r#"{span.http.route="/zzz" && !span.http.route}"#,
     ] {
@@ -5652,17 +5692,17 @@ async fn narrowed_values_read_every_scope_from_the_store() {
             "GET",
             &format!(
                 "/api/v2/search/tag/span.http.route/values?q={}{range}",
-                enc(q)
+                enc(query)
             ),
             None,
             &[],
         )
         .expect("R12: reachable");
         let body = String::from_utf8_lossy(&res.body).to_string();
-        assert_eq!(res.status, 400, "R12 {q}: {body}");
+        assert_eq!(res.status, 400, "R12 {query}: {body}");
         assert!(
             body.contains("expression (!span.http.route) expected a boolean"),
-            "R12 {q}: {body}"
+            "R12 {query}: {body}"
         );
     }
 }
@@ -5745,13 +5785,13 @@ async fn a_dropped_conjunct_keeps_the_window() {
     let port = 31_273;
     let db = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_traces_api_v2_it_dropped")).await;
     let _server = spawn_ready(port, &db);
-    let d = seed_fixture_b(port) / 1_000_000_000;
-    let q = enc(r#"{span:childCount > 0}"#);
-    let range = format!("start={}&end={}", d + 3_600, d + 86_400);
+    let day_s = seed_fixture_b(port) / 1_000_000_000;
+    let query = enc(r#"{span:childCount > 0}"#);
+    let range = format!("start={}&end={}", day_s + 3_600, day_s + 86_400);
     assert_eq!(
         values_at(
             port,
-            &format!("/api/v2/search/tag/span.http.route/values?q={q}&{range}"),
+            &format!("/api/v2/search/tag/span.http.route/values?q={query}&{range}"),
             "dropped"
         ),
         strs(&["/inside"])
@@ -5759,7 +5799,7 @@ async fn a_dropped_conjunct_keeps_the_window() {
     assert_eq!(
         values_at(
             port,
-            &format!("/api/v2/search/tag/name/values?q={q}&{range}"),
+            &format!("/api/v2/search/tag/name/values?q={query}&{range}"),
             "dropped"
         ),
         strs(&["gw.call", "op.b1", "op.b2", "op.b4"])
@@ -5780,9 +5820,9 @@ async fn a_trace_duration_condition_narrows() {
     ))
     .await;
     let _server = spawn_ready(port, &db);
-    const S: i64 = 1_000_000_000;
+    const SECOND: i64 = 1_000_000_000;
     let now = now_ns();
-    let t = now - 120 * S;
+    let recent_ns = now - 120 * SECOND;
     // The edge trace must sit outside the no-range window, which is the
     // default lookback: take the previous UTC day while today's start is
     // within that lookback plus a minute of now.
@@ -5793,9 +5833,9 @@ async fn a_trace_duration_condition_narrows() {
             .as_nanos(),
     )
     .expect("the default lookback fits in i64 nanoseconds");
-    let mut b = now.div_euclid(NS_PER_DAY) * NS_PER_DAY;
-    if now - b < lookback + 60 * S {
-        b -= NS_PER_DAY;
+    let mut midnight = now.div_euclid(NS_PER_DAY) * NS_PER_DAY;
+    if now - midnight < lookback + 60 * SECOND {
+        midnight -= NS_PER_DAY;
     }
     let sp = |trace: u8,
               id: u8,
@@ -5820,13 +5860,21 @@ async fn a_trace_duration_condition_narrows() {
         port,
         "checkout",
         vec![
-            sp(0xf1, 1, None, "slow.root", t, 1_000_000, Some("/slow")),
+            sp(
+                0xf1,
+                1,
+                None,
+                "slow.root",
+                recent_ns,
+                1_000_000,
+                Some("/slow"),
+            ),
             sp(
                 0xf1,
                 2,
                 Some(1),
                 "slow.child",
-                t + 2 * S,
+                recent_ns + 2 * SECOND,
                 1_000_000,
                 Some("/slow"),
             ),
@@ -5836,7 +5884,15 @@ async fn a_trace_duration_condition_narrows() {
     ingest(
         port,
         "cart",
-        vec![sp(0xf2, 1, None, "fast.root", t, 10_000_000, Some("/fast"))],
+        vec![sp(
+            0xf2,
+            1,
+            None,
+            "fast.root",
+            recent_ns,
+            10_000_000,
+            Some("/fast"),
+        )],
         "f2",
     );
     ingest(
@@ -5848,7 +5904,7 @@ async fn a_trace_duration_condition_narrows() {
                 1,
                 None,
                 "old.root",
-                now - 25 * 3_600 * S,
+                now - 25 * 3_600 * SECOND,
                 1_000_000,
                 Some("/stale"),
             ),
@@ -5857,7 +5913,7 @@ async fn a_trace_duration_condition_narrows() {
                 2,
                 Some(1),
                 "old.child",
-                now - 25 * 3_600 * S + 3 * S,
+                now - 25 * 3_600 * SECOND + 3 * SECOND,
                 1_000_000,
                 Some("/stale"),
             ),
@@ -5867,7 +5923,15 @@ async fn a_trace_duration_condition_narrows() {
     ingest(
         port,
         "checkout",
-        vec![sp(0xf4, 1, None, "edge.root", b - S, 1_000_000, None)],
+        vec![sp(
+            0xf4,
+            1,
+            None,
+            "edge.root",
+            midnight - SECOND,
+            1_000_000,
+            None,
+        )],
         "f4 root",
     );
     ingest(
@@ -5878,7 +5942,7 @@ async fn a_trace_duration_condition_narrows() {
             2,
             Some(1),
             "edge.child",
-            b + S,
+            midnight + SECOND,
             1_000_000,
             Some("/edge"),
         )],
@@ -5896,17 +5960,20 @@ async fn a_trace_duration_condition_narrows() {
     )
     .await;
     let date = |ns: i64| {
-        chrono::DateTime::from_timestamp(ns.div_euclid(S), 0)
+        chrono::DateTime::from_timestamp(ns.div_euclid(SECOND), 0)
             .expect("a date")
             .format("%Y-%m-%d")
             .to_string()
     };
-    assert_eq!(days, format!("['{}','{}']", date(b - NS_PER_DAY), date(b)));
-    let at = |tag: &str, q: &str, range: &str| {
+    assert_eq!(
+        days,
+        format!("['{}','{}']", date(midnight - NS_PER_DAY), date(midnight))
+    );
+    let at = |tag: &str, query: &str, range: &str| {
         values_at(
             port,
-            &format!("/api/v2/search/tag/{tag}/values?q={}{range}", enc(q)),
-            &format!("tracelevel {tag} {q} {range}"),
+            &format!("/api/v2/search/tag/{tag}/values?q={}{range}", enc(query)),
+            &format!("tracelevel {tag} {query} {range}"),
         )
     };
     let route = "span.http.route";
@@ -5920,9 +5987,17 @@ async fn a_trace_duration_condition_narrows() {
         at(route, r#"{rootServiceName = "checkout"}"#, ""),
         strs(&["/slow"])
     );
-    let recent = format!("&start={}&end={}", (now - 600 * S) / S, (now + 60 * S) / S);
+    let recent = format!(
+        "&start={}&end={}",
+        (now - 600 * SECOND) / SECOND,
+        (now + 60 * SECOND) / SECOND
+    );
     assert_eq!(at(route, "{traceDuration > 1s}", &recent), strs(&["/slow"]));
-    let since_b = format!("&start={}&end={}", b / S, (now + 60 * S) / S);
+    let since_b = format!(
+        "&start={}&end={}",
+        midnight / SECOND,
+        (now + 60 * SECOND) / SECOND
+    );
     assert_eq!(
         at(route, "{traceDuration > 1s}", &since_b),
         strs(&["/edge", "/slow"])
@@ -5981,17 +6056,24 @@ struct Edge {
     conn: String,
     calls: u64,
     failed: u64,
-    q: [f64; 3],
+    quantiles: [f64; 3],
 }
 
-fn edge(client: &str, server: &str, conn: &str, calls: u64, failed: u64, q: [f64; 3]) -> Edge {
+fn edge(
+    client: &str,
+    server: &str,
+    conn: &str,
+    calls: u64,
+    failed: u64,
+    quantiles: [f64; 3],
+) -> Edge {
     Edge {
         client: client.to_string(),
         server: server.to_string(),
         conn: conn.to_string(),
         calls,
         failed,
-        q,
+        quantiles,
     }
 }
 
@@ -6005,16 +6087,19 @@ fn graph_answer(port: u16, start: i64, end: i64, ctx: &str) -> (Vec<Edge>, bool,
         .as_array()
         .unwrap_or_else(|| panic!("{ctx}: an edges array, got {json}"))
         .iter()
-        .map(|e| Edge {
-            client: e["client"].as_str().unwrap_or_default().to_string(),
-            server: e["server"].as_str().unwrap_or_default().to_string(),
-            conn: e["connectionType"].as_str().unwrap_or_default().to_string(),
-            calls: e["calls"].as_u64().unwrap_or(u64::MAX),
-            failed: e["failed"].as_u64().unwrap_or(u64::MAX),
-            q: [
-                e["p50Ns"].as_f64().unwrap_or(f64::NAN),
-                e["p95Ns"].as_f64().unwrap_or(f64::NAN),
-                e["p99Ns"].as_f64().unwrap_or(f64::NAN),
+        .map(|entry| Edge {
+            client: entry["client"].as_str().unwrap_or_default().to_string(),
+            server: entry["server"].as_str().unwrap_or_default().to_string(),
+            conn: entry["connectionType"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+            calls: entry["calls"].as_u64().unwrap_or(u64::MAX),
+            failed: entry["failed"].as_u64().unwrap_or(u64::MAX),
+            quantiles: [
+                entry["p50Ns"].as_f64().unwrap_or(f64::NAN),
+                entry["p95Ns"].as_f64().unwrap_or(f64::NAN),
+                entry["p99Ns"].as_f64().unwrap_or(f64::NAN),
             ],
         })
         .collect();
@@ -6037,31 +6122,37 @@ fn graph_edges_of(port: u16, start: i64, end: i64, ctx: &str) -> Vec<Edge> {
 /// otherwise within 1 %, the digest's documented movement with the part
 /// layout (part A L4).
 fn assert_edges(got: &[Edge], want: &[Edge], exact: bool, ctx: &str) {
-    let ids = |v: &[Edge]| -> Vec<(String, String, String, u64, u64)> {
-        v.iter()
-            .map(|e| {
+    let ids = |edges: &[Edge]| -> Vec<(String, String, String, u64, u64)> {
+        edges
+            .iter()
+            .map(|edge| {
                 (
-                    e.client.clone(),
-                    e.server.clone(),
-                    e.conn.clone(),
-                    e.calls,
-                    e.failed,
+                    edge.client.clone(),
+                    edge.server.clone(),
+                    edge.conn.clone(),
+                    edge.calls,
+                    edge.failed,
                 )
             })
             .collect()
     };
     assert_eq!(ids(got), ids(want), "{ctx}: the edges, in order");
-    for (g, w) in got.iter().zip(want) {
+    for (got_edge, want_edge) in got.iter().zip(want) {
         for i in 0..3 {
             let ok = if exact {
-                g.q[i] == w.q[i]
+                got_edge.quantiles[i] == want_edge.quantiles[i]
             } else {
-                (g.q[i] - w.q[i]).abs() <= w.q[i].abs() * 0.01
+                (got_edge.quantiles[i] - want_edge.quantiles[i]).abs()
+                    <= want_edge.quantiles[i].abs() * 0.01
             };
             assert!(
                 ok,
                 "{ctx}: {} -> {} {} quantile {i}: got {}, want {}",
-                w.client, w.server, w.conn, g.q[i], w.q[i]
+                want_edge.client,
+                want_edge.server,
+                want_edge.conn,
+                got_edge.quantiles[i],
+                want_edge.quantiles[i]
             );
         }
     }
@@ -6072,39 +6163,46 @@ fn assert_graph(port: u16, start: i64, end: i64, want: &[Edge], exact: bool, ctx
     assert_edges(&graph_edges_of(port, start, end, ctx), want, exact, ctx);
 }
 
-/// Fixture G's answer (part A §5.2), each call `k` times.
-fn g1_rows(k: u64) -> Vec<Edge> {
+/// Fixture G's answer (part A §5.2), each call `copies` times.
+fn g1_rows(copies: u64) -> Vec<Edge> {
     vec![
         edge(
             "svc-a",
             "svc-d",
             "rpc",
-            20 * k,
+            20 * copies,
             0,
             [10_000_000.0, 19_000_000.0, 20_000_000.0],
         ),
-        edge("svc-a", "svc-e", "rpc", 2 * k, 2 * k, [40_000_000.0; 3]),
-        edge("svc-a", "svc-b", "messaging", k, 0, [20_000_000.0; 3]),
-        edge("svc-a", "svc-b", "rpc", k, 0, [10_000_000.0; 3]),
-        edge("svc-a", "svc-c", "rpc", k, k, [30_000_000.0; 3]),
+        edge(
+            "svc-a",
+            "svc-e",
+            "rpc",
+            2 * copies,
+            2 * copies,
+            [40_000_000.0; 3],
+        ),
+        edge("svc-a", "svc-b", "messaging", copies, 0, [20_000_000.0; 3]),
+        edge("svc-a", "svc-b", "rpc", copies, 0, [10_000_000.0; 3]),
+        edge("svc-a", "svc-c", "rpc", copies, copies, [30_000_000.0; 3]),
     ]
 }
 
-/// A trace id for copy `copy` of a fixture: `group` and `n` tell its
+/// A trace id for copy `copy` of a fixture: `group` and `number` tell its
 /// traces apart.
-fn g_trace(copy: u8, group: u8, n: u8) -> [u8; 16] {
+fn g_trace(copy: u8, group: u8, number: u8) -> [u8; 16] {
     let mut id = [0u8; 16];
     id[0] = 0x59;
     id[1] = copy;
     id[2] = group;
-    id[3] = n;
+    id[3] = number;
     id[15] = 1;
     id
 }
 
 /// A span id for copy `copy` of a fixture.
-fn g_span_id(copy: u8, role: u8, n: u8) -> [u8; 8] {
-    [0x5a, copy, role, n, 0, 0, 0, 1]
+fn g_span_id(copy: u8, role: u8, number: u8) -> [u8; 8] {
+    [0x5a, copy, role, number, 0, 0, 0, 1]
 }
 
 /// One span of a service-graph fixture.
@@ -6136,40 +6234,40 @@ fn g_span(
     }
 }
 
-/// Fixture G (part A §5.2) at `l`, copy `copy`: its eight pushes P1–P8,
-/// each one service's spans, every span starting in `[l + 1 s, l + 70 s)`.
-fn fixture_g(l: i64, copy: u8) -> Vec<(&'static str, Vec<Span>)> {
-    let t = |g: u8, n: u8| g_trace(copy, g, n);
-    let s = |r: u8, n: u8| g_span_id(copy, r, n);
+/// Fixture G (part A §5.2) at `anchor`, copy `copy`: its eight pushes P1–P8,
+/// each one service's spans, every span starting in `[anchor + 1 s, anchor + 70 s)`.
+fn fixture_g(anchor: i64, copy: u8) -> Vec<(&'static str, Vec<Span>)> {
+    let trace = |g: u8, n: u8| g_trace(copy, g, n);
+    let span_id = |r: u8, n: u8| g_span_id(copy, r, n);
     let c1 = g_span(
-        t(1, 1),
-        s(1, 1),
+        trace(1, 1),
+        span_id(1, 1),
         None,
         SpanKind::Client,
-        l + 58 * SEC,
+        anchor + 58 * SEC,
         SEC,
         false,
         vec![],
     );
-    let d = |i: u8| {
+    let client_half = |i: u8| {
         g_span(
-            t(2, i),
-            s(2, i),
+            trace(2, i),
+            span_id(2, i),
             None,
             SpanKind::Client,
-            l + 30 * SEC + i64::from(i) * 500 * MILLI,
+            anchor + 30 * SEC + i64::from(i) * 500 * MILLI,
             SEC,
             false,
             vec![],
         )
     };
-    let e = |i: u8| {
+    let server_half = |i: u8| {
         g_span(
-            t(2, i),
-            s(4, i),
-            Some(s(2, i)),
+            trace(2, i),
+            span_id(4, i),
+            Some(span_id(2, i)),
             SpanKind::Server,
-            l + 30 * SEC + i64::from(i) * 500 * MILLI - 10 * MILLI,
+            anchor + 30 * SEC + i64::from(i) * 500 * MILLI - 10 * MILLI,
             i64::from(i) * MILLI,
             false,
             vec![],
@@ -6178,44 +6276,44 @@ fn fixture_g(l: i64, copy: u8) -> Vec<(&'static str, Vec<Span>)> {
     let mut p1 = vec![
         c1.clone(),
         g_span(
-            t(1, 2),
-            s(1, 2),
+            trace(1, 2),
+            span_id(1, 2),
             None,
             SpanKind::Client,
-            l + 10 * SEC,
+            anchor + 10 * SEC,
             SEC,
             false,
             vec![],
         ),
         g_span(
-            t(1, 3),
-            s(1, 3),
+            trace(1, 3),
+            span_id(1, 3),
             None,
             SpanKind::Producer,
-            l + 20 * SEC,
+            anchor + 20 * SEC,
             SEC,
             false,
             vec![],
         ),
     ];
-    p1.extend((1..=20).map(d));
+    p1.extend((1..=20).map(client_half));
     let p2 = vec![
         g_span(
-            t(1, 1),
-            s(3, 1),
-            Some(s(1, 1)),
+            trace(1, 1),
+            span_id(3, 1),
+            Some(span_id(1, 1)),
             SpanKind::Server,
-            l + 61 * SEC,
+            anchor + 61 * SEC,
             10 * MILLI,
             false,
             vec![],
         ),
         g_span(
-            t(1, 3),
-            s(3, 2),
-            Some(s(1, 3)),
+            trace(1, 3),
+            span_id(3, 2),
+            Some(span_id(1, 3)),
             SpanKind::Consumer,
-            l + 21 * SEC,
+            anchor + 21 * SEC,
             20 * MILLI,
             false,
             vec![],
@@ -6223,23 +6321,23 @@ fn fixture_g(l: i64, copy: u8) -> Vec<(&'static str, Vec<Span>)> {
     ];
     // The shared server span: the client's own span id, no parent.
     let p3 = vec![g_span(
-        t(1, 2),
-        s(1, 2),
+        trace(1, 2),
+        span_id(1, 2),
         None,
         SpanKind::Server,
-        l + 11 * SEC,
+        anchor + 11 * SEC,
         30 * MILLI,
         true,
         vec![kv_str("zipkin.shared", "true")],
     )];
-    let p4: Vec<Span> = (1..=20).map(e).collect();
+    let p4: Vec<Span> = (1..=20).map(server_half).collect();
     let mut p5 = p4.clone();
     p5.push(g_span(
-        t(3, 1),
-        s(5, 1),
+        trace(3, 1),
+        span_id(5, 1),
         None,
         SpanKind::Internal,
-        l + 5 * SEC,
+        anchor + 5 * SEC,
         MILLI,
         false,
         vec![],
@@ -6247,31 +6345,31 @@ fn fixture_g(l: i64, copy: u8) -> Vec<(&'static str, Vec<Span>)> {
     let p6 = vec![
         c1,
         g_span(
-            t(1, 4),
-            s(1, 4),
+            trace(1, 4),
+            span_id(1, 4),
             None,
             SpanKind::Client,
-            l + 40 * SEC,
+            anchor + 40 * SEC,
             SEC,
             true,
             vec![],
         ),
         g_span(
-            t(1, 5),
-            s(1, 5),
+            trace(1, 5),
+            span_id(1, 5),
             None,
             SpanKind::Producer,
-            l + 45 * SEC,
+            anchor + 45 * SEC,
             SEC,
             false,
             vec![],
         ),
         g_span(
-            t(1, 6),
-            s(1, 6),
+            trace(1, 6),
+            span_id(1, 6),
             None,
             SpanKind::Client,
-            l + 50 * SEC,
+            anchor + 50 * SEC,
             SEC,
             false,
             vec![],
@@ -6279,21 +6377,21 @@ fn fixture_g(l: i64, copy: u8) -> Vec<(&'static str, Vec<Span>)> {
     ];
     let p7 = vec![
         g_span(
-            t(1, 4),
-            s(6, 1),
-            Some(s(1, 4)),
+            trace(1, 4),
+            span_id(6, 1),
+            Some(span_id(1, 4)),
             SpanKind::Server,
-            l + 41 * SEC,
+            anchor + 41 * SEC,
             40 * MILLI,
             false,
             vec![],
         ),
         g_span(
-            t(1, 4),
-            s(6, 2),
-            Some(s(1, 4)),
+            trace(1, 4),
+            span_id(6, 2),
+            Some(span_id(1, 4)),
             SpanKind::Server,
-            l + 41 * SEC,
+            anchor + 41 * SEC,
             40 * MILLI,
             false,
             vec![],
@@ -6303,21 +6401,21 @@ fn fixture_g(l: i64, copy: u8) -> Vec<(&'static str, Vec<Span>)> {
     // client. Neither pair is an edge.
     let p8 = vec![
         g_span(
-            t(1, 5),
-            s(7, 1),
-            Some(s(1, 5)),
+            trace(1, 5),
+            span_id(7, 1),
+            Some(span_id(1, 5)),
             SpanKind::Server,
-            l + 46 * SEC,
+            anchor + 46 * SEC,
             MILLI,
             false,
             vec![],
         ),
         g_span(
-            t(1, 6),
-            s(7, 2),
-            Some(s(1, 6)),
+            trace(1, 6),
+            span_id(7, 2),
+            Some(span_id(1, 6)),
             SpanKind::Consumer,
-            l + 51 * SEC,
+            anchor + 51 * SEC,
             MILLI,
             false,
             vec![],
@@ -6373,27 +6471,27 @@ fn ingest_resources(port: u16, resources: Vec<(&str, Vec<Span>)>, ctx: &str) {
     live_db::settle_pushed_spans(port, &pushed_keys(&req), ctx);
 }
 
-/// Fixture G at `l`, copy `copy`, in its eight pushes.
-fn push_g(port: u16, l: i64, copy: u8, ctx: &str) {
-    for (i, (service, spans)) in fixture_g(l, copy).into_iter().enumerate() {
+/// Fixture G at `anchor`, copy `copy`, in its eight pushes.
+fn push_g(port: u16, anchor: i64, copy: u8, ctx: &str) {
+    for (i, (service, spans)) in fixture_g(anchor, copy).into_iter().enumerate() {
         ingest(port, service, spans, &format!("{ctx}: P{}", i + 1));
     }
 }
 
-/// Fixture G at `l`, copy `copy`, in three pushes (P1–P3, P4–P5, P6–P8).
-fn push_g_in_three(port: u16, l: i64, copy: u8, ctx: &str) {
-    let mut pushes = fixture_g(l, copy).into_iter();
-    for (n, take) in [3usize, 2, 3].into_iter().enumerate() {
+/// Fixture G at `anchor`, copy `copy`, in three pushes (P1–P3, P4–P5, P6–P8).
+fn push_g_in_three(port: u16, anchor: i64, copy: u8, ctx: &str) {
+    let mut pushes = fixture_g(anchor, copy).into_iter();
+    for (index, take) in [3usize, 2, 3].into_iter().enumerate() {
         let part: Vec<(&str, Vec<Span>)> = pushes.by_ref().take(take).collect();
-        ingest_resources(port, part, &format!("{ctx}: push {}", n + 1));
+        ingest_resources(port, part, &format!("{ctx}: push {}", index + 1));
     }
 }
 
-/// Part A M1's data: fixture G copied into the nine buckets from `l − 35
-/// min` to `l + 5 min`, three pushes each, every copy its own ids.
-fn push_m1_data(port: u16, l: i64, ctx: &str) {
+/// Part A M1's data: fixture G copied into the nine buckets from
+/// `anchor − 35 min` to `anchor + 5 min`, three pushes each, every copy its own ids.
+fn push_m1_data(port: u16, anchor: i64, ctx: &str) {
     for j in 0..9u8 {
-        let at = l - 35 * MINUTE + i64::from(j) * BUCKET;
+        let at = anchor - 35 * MINUTE + i64::from(j) * BUCKET;
         push_g_in_three(port, at, 10 + j, &format!("{ctx}: copy {j}"));
     }
 }
@@ -6417,14 +6515,14 @@ async fn ch_string(client: &ChClient, sql: &str) -> String {
 /// The service-graph totals and their job exist (issue #599): every helper
 /// below starts here, so a tree without them fails at this assertion.
 async fn assert_edge_job(client: &ChClient) {
-    let n = ch_count(
+    let tables = ch_count(
         client,
         "SELECT count() AS n FROM system.tables WHERE database = currentDatabase() \
          AND name IN ('service_edges', 'service_edges_mv')",
     )
     .await;
     assert_eq!(
-        n, 2,
+        tables, 2,
         "the service-graph totals `service_edges` and their job `service_edges_mv` exist"
     );
 }
@@ -6463,9 +6561,9 @@ async fn insert_marker(client: &ChClient, minute_ns: i64) {
     ch_exec(
         client,
         &format!(
-            "INSERT INTO service_edges SELECT '', {t}, {t}, '', '', '', 0, 0, \
+            "INSERT INTO service_edges SELECT '', {minute}, {minute}, '', '', '', 0, 0, \
              arrayReduce('quantilesTDigestState(0.5, 0.95, 0.99)', [toInt64(0)]), 1",
-            t = ch_time(minute_ns)
+            minute = ch_time(minute_ns)
         ),
     )
     .await;
@@ -6509,7 +6607,7 @@ async fn markers(client: &ChClient) -> Vec<i64> {
 /// order from the oldest, up to the first that is not five minutes after
 /// the one before it. `0` with no marker.
 async fn prefix_end(client: &ChClient) -> i64 {
-    let s = ch_string(
+    let end_s = ch_string(
         client,
         "SELECT toString(toUnixTimestamp(ms[arrayFirstIndex(i -> i = length(ms) \
          OR ms[i + 1] - ms[i] != 300, arrayEnumerate(ms))])) AS s \
@@ -6517,7 +6615,7 @@ async fn prefix_end(client: &ChClient) -> i64 {
          WHERE conn_type = '')",
     )
     .await;
-    s.parse::<i64>().expect("a timestamp") * SEC
+    end_s.parse::<i64>().expect("a timestamp") * SEC
 }
 
 /// One `SYSTEM REFRESH VIEW` and its `SYSTEM WAIT VIEW`.
@@ -6635,28 +6733,42 @@ async fn the_service_graph_pairs_both_branches() {
     let _server = spawn_ready(port, &db);
     let client = ch_data(&db).await;
     ch_exec(&client, "SYSTEM STOP MERGES spans").await;
-    let l = fixture_anchor();
-    push_g(port, l, 0, "G1");
+    let anchor = fixture_anchor();
+    push_g(port, anchor, 0, "G1");
 
-    assert_graph(port, l, l + 300 * SEC, &g1_rows(1), true, "G1 from spans");
+    assert_graph(
+        port,
+        anchor,
+        anchor + 300 * SEC,
+        &g1_rows(1),
+        true,
+        "G1 from spans",
+    );
 
-    process_edges(&client, l - 6 * MINUTE, l + 4 * MINUTE).await;
+    process_edges(&client, anchor - 6 * MINUTE, anchor + 4 * MINUTE).await;
     drop_the_spans(&client).await;
-    assert_graph(port, l, l + 300 * SEC, &g1_rows(1), true, "G1 from totals");
+    assert_graph(
+        port,
+        anchor,
+        anchor + 300 * SEC,
+        &g1_rows(1),
+        true,
+        "G1 from totals",
+    );
     let b_rpc = |e: &Edge| e.client == "svc-a" && e.server == "svc-b" && e.conn == "rpc";
-    for (s, e) in [
-        (l, l + 60 * SEC),
-        (l + 60 * SEC, l + 120 * SEC),
-        (l + 59 * SEC, l + 300 * SEC),
-        (l, l + 61 * SEC),
+    for (start_ns, end_ns) in [
+        (anchor, anchor + 60 * SEC),
+        (anchor + 60 * SEC, anchor + 120 * SEC),
+        (anchor + 59 * SEC, anchor + 300 * SEC),
+        (anchor, anchor + 61 * SEC),
     ] {
-        let got = graph_edges_of(port, s, e, "G1 minute windows");
+        let got = graph_edges_of(port, start_ns, end_ns, "G1 minute windows");
         assert!(
             !got.iter().any(b_rpc),
-            "G1: [{s}, {e}) cuts c1's or s1's minute, so svc-a -> svc-b rpc is not counted: {got:?}"
+            "G1: [{start_ns}, {end_ns}) cuts c1's or s1's minute, so svc-a -> svc-b rpc is not counted: {got:?}"
         );
     }
-    let got = graph_edges_of(port, l, l + 120 * SEC, "G1 two minutes");
+    let got = graph_edges_of(port, anchor, anchor + 120 * SEC, "G1 two minutes");
     assert_eq!(
         got.iter()
             .filter(|e| b_rpc(e))
@@ -6679,7 +6791,7 @@ async fn the_service_graph_takes_a_pair_across_midnight() {
     let db = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_v2_it_g599_g2")).await;
     let _server = spawn_ready(port, &db);
     let client = ch_data(&db).await;
-    let b = floor_to(now_ns() - 30 * MINUTE, NS_PER_DAY);
+    let midnight = floor_to(now_ns() - 30 * MINUTE, NS_PER_DAY);
     let half = |svc: &'static str, trace: u8, id: u8, parent: Option<u8>, at: i64| {
         let kind = if parent.is_some() {
             SpanKind::Server
@@ -6701,10 +6813,10 @@ async fn the_service_graph_takes_a_pair_across_midnight() {
         )
     };
     for (svc, spans) in [
-        half("svc-e", 1, 1, None, b - 58_500 * MILLI),
-        half("svc-f", 1, 2, Some(1), b + SEC),
-        half("svc-g", 2, 3, None, b + 58_500 * MILLI),
-        half("svc-h", 2, 4, Some(3), b - SEC),
+        half("svc-e", 1, 1, None, midnight - 58_500 * MILLI),
+        half("svc-f", 1, 2, Some(1), midnight + SEC),
+        half("svc-g", 2, 3, None, midnight + 58_500 * MILLI),
+        half("svc-h", 2, 4, Some(3), midnight - SEC),
     ] {
         ingest(port, svc, spans, "G2");
     }
@@ -6714,22 +6826,22 @@ async fn the_service_graph_takes_a_pair_across_midnight() {
     ];
     for phase in ["from spans", "from totals"] {
         if phase == "from totals" {
-            let runs = process_edges(&client, b - 11 * MINUTE, b + 9 * MINUTE).await;
+            let runs = process_edges(&client, midnight - 11 * MINUTE, midnight + 9 * MINUTE).await;
             assert!(runs >= 1, "G2: the job ran");
             drop_the_spans(&client).await;
         }
         assert_graph(
             port,
-            b - 60 * SEC,
-            b + 60 * SEC,
+            midnight - 60 * SEC,
+            midnight + 60 * SEC,
             &want,
             true,
             &format!("G2 {phase}"),
         );
         assert_graph(
             port,
-            b,
-            b + 60 * SEC,
+            midnight,
+            midnight + 60 * SEC,
             &[],
             true,
             &format!("G2 {phase}, after midnight"),
@@ -6749,7 +6861,7 @@ async fn the_service_graph_cap_sets_truncated() {
     let db = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_v2_it_g599_g3")).await;
     let _server = spawn_ready(port, &db);
     let client = ch_data(&db).await;
-    let l = fixture_anchor();
+    let anchor = fixture_anchor();
     let names: Vec<String> = (0..=1000).map(|i| format!("t{i:04}")).collect();
     let mut clients = Vec::new();
     let mut resources: Vec<(&str, Vec<Span>)> = Vec::new();
@@ -6764,9 +6876,9 @@ async fn the_service_graph_cap_sets_truncated() {
         // The last edge alone sits after `L + 150 s`, so `[L, L + 150 s)`
         // holds exactly 1,000 edges.
         let at = if i == 1000 {
-            l + 200 * SEC
+            anchor + 200 * SEC
         } else {
-            l + 10 * SEC + i64::try_from(i).expect("small") * 10 * MILLI
+            anchor + 10 * SEC + i64::try_from(i).expect("small") * 10 * MILLI
         };
         clients.push(g_span(
             trace,
@@ -6797,17 +6909,19 @@ async fn the_service_graph_cap_sets_truncated() {
     let first: Vec<String> = names[..1000].to_vec();
     for phase in ["from spans", "from totals"] {
         if phase == "from totals" {
-            process_edges(&client, l - 6 * MINUTE, l + 4 * MINUTE).await;
+            process_edges(&client, anchor - 6 * MINUTE, anchor + 4 * MINUTE).await;
             drop_the_spans(&client).await;
         }
-        let (edges, truncated, _) = graph_answer(port, l, l + 300 * SEC, &format!("G3 {phase}"));
+        let (edges, truncated, _) =
+            graph_answer(port, anchor, anchor + 300 * SEC, &format!("G3 {phase}"));
         assert_eq!(
             edges.iter().map(|e| e.server.clone()).collect::<Vec<_>>(),
             first,
             "G3 {phase}: the first 1,000 edges in order"
         );
         assert!(truncated, "G3 {phase}: 1,001 edges are truncated");
-        let (edges, truncated, _) = graph_answer(port, l, l + 150 * SEC, &format!("G3 {phase}"));
+        let (edges, truncated, _) =
+            graph_answer(port, anchor, anchor + 150 * SEC, &format!("G3 {phase}"));
         assert_eq!(edges.len(), 1000, "G3 {phase}: 1,000 edges");
         assert!(!truncated, "G3 {phase}: 1,000 edges are not truncated");
     }
@@ -6825,10 +6939,10 @@ async fn the_service_graph_is_one_statement() {
     let db = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_v2_it_g599_g4")).await;
     let _server = spawn_ready(port, &db);
     let client = ch_data(&db).await;
-    let l = fixture_anchor();
-    push_g(port, l, 0, "G4");
-    process_edges(&client, l - 6 * MINUTE, l + 4 * MINUTE).await;
-    let (edges, _, id) = graph_answer(port, l, l + 300 * SEC, "G4");
+    let anchor = fixture_anchor();
+    push_g(port, anchor, 0, "G4");
+    process_edges(&client, anchor - 6 * MINUTE, anchor + 4 * MINUTE).await;
+    let (edges, _, id) = graph_answer(port, anchor, anchor + 300 * SEC, "G4");
     assert_edges(&edges, &g1_rows(1), true, "G4");
     let statements = statements_of(&client, &id).await;
     assert_eq!(statements.len(), 1, "G4: one statement: {statements:?}");
@@ -6865,17 +6979,17 @@ async fn the_edge_job_covers_every_bucket_once() {
     let db = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_v2_it_g599_m1")).await;
     let _server = spawn_ready(port, &db);
     let client = ch_data(&db).await;
-    let l = fixture_anchor();
-    push_m1_data(port, l, "M1");
+    let anchor = fixture_anchor();
+    push_m1_data(port, anchor, "M1");
     assert_edge_job(&client).await;
     let since = ch_string(&client, "SELECT toString(now64(6)) AS s").await;
-    process_edges(&client, l - 36 * MINUTE, l + 9 * MINUTE).await;
+    process_edges(&client, anchor - 36 * MINUTE, anchor + 9 * MINUTE).await;
     let newest = newest_ready_marker(&client).await;
     run_edges_until(&client, newest).await;
     stop_edges_view(&client).await;
 
     let markers = markers(&client).await;
-    assert_markers_every_bucket(&markers, l - 36 * MINUTE, newest, "M1");
+    assert_markers_every_bucket(&markers, anchor - 36 * MINUTE, newest, "M1");
     ch_exec(&client, "SYSTEM FLUSH LOGS").await;
     // `TRUNCATE` logs empty covering parts as `NewPart` too; a run's part
     // always holds at least its marker.
@@ -6911,8 +7025,8 @@ async fn the_edge_job_covers_every_bucket_once() {
     drop_the_spans(&client).await;
     assert_graph(
         port,
-        l - 35 * MINUTE,
-        l + 10 * MINUTE,
+        anchor - 35 * MINUTE,
+        anchor + 10 * MINUTE,
         &g1_rows(9),
         false,
         "M1 from totals",
@@ -6931,26 +7045,26 @@ async fn the_edge_job_catches_up_after_a_stop() {
     let db = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_v2_it_g599_m2")).await;
     let _server = spawn_ready(port, &db);
     let client = ch_data(&db).await;
-    let l = fixture_anchor();
-    push_m1_data(port, l, "M2");
-    process_edges(&client, l - 36 * MINUTE, l - 21 * MINUTE).await;
+    let anchor = fixture_anchor();
+    push_m1_data(port, anchor, "M2");
+    process_edges(&client, anchor - 36 * MINUTE, anchor - 21 * MINUTE).await;
     stop_edges_view(&client).await;
     let stopped_at = prefix_end(&client).await;
     assert!(
-        stopped_at < l + 4 * MINUTE,
+        stopped_at < anchor + 4 * MINUTE,
         "M2 precondition: the job stopped before L + 4 min, at {stopped_at}"
     );
-    push_g_in_three(port, l + 5 * MINUTE, 30, "M2 extra copy");
+    push_g_in_three(port, anchor + 5 * MINUTE, 30, "M2 extra copy");
     ch_exec(&client, "SYSTEM START VIEW service_edges_mv").await;
-    run_edges_until(&client, l + 9 * MINUTE).await;
+    run_edges_until(&client, anchor + 9 * MINUTE).await;
     stop_edges_view(&client).await;
     let markers = markers(&client).await;
-    assert_markers_every_bucket(&markers, l - 36 * MINUTE, l + 9 * MINUTE, "M2");
+    assert_markers_every_bucket(&markers, anchor - 36 * MINUTE, anchor + 9 * MINUTE, "M2");
     drop_the_spans(&client).await;
     assert_graph(
         port,
-        l - 35 * MINUTE,
-        l + 10 * MINUTE,
+        anchor - 35 * MINUTE,
+        anchor + 10 * MINUTE,
         &g1_rows(10),
         false,
         "M2 from totals",
@@ -6970,13 +7084,13 @@ async fn a_run_cut_short_counts_once() {
     let db = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_v2_it_g599_m3")).await;
     let _server = spawn_ready(port, &db);
     let client = ch_data(&db).await;
-    let l = fixture_anchor();
+    let anchor = fixture_anchor();
     // Merges stopped: a merge would replace the repeated keys before the
     // read, and a read without `FINAL` would then pass (issue #599 part A
     // §5.5).
     ch_exec(&client, "SYSTEM STOP MERGES service_edges").await;
-    reset_edges(&client, l - 36 * MINUTE).await;
-    push_m1_data(port, l, "M3");
+    reset_edges(&client, anchor - 36 * MINUTE).await;
+    push_m1_data(port, anchor, "M3");
     let select = ch_string(
         &client,
         "SELECT as_select AS s FROM system.tables WHERE database = currentDatabase() \
@@ -6994,18 +7108,18 @@ async fn a_run_cut_short_counts_once() {
         .await;
         assert_eq!(
             markers(&client).await,
-            vec![l - 36 * MINUTE],
+            vec![anchor - 36 * MINUTE],
             "M3: half a run carries no marker"
         );
     }
-    run_edges_until(&client, l + 9 * MINUTE).await;
+    run_edges_until(&client, anchor + 9 * MINUTE).await;
     stop_edges_view(&client).await;
     assert_no_key_twice(&client, "M3").await;
     drop_the_spans(&client).await;
     assert_graph(
         port,
-        l - 35 * MINUTE,
-        l + 10 * MINUTE,
+        anchor - 35 * MINUTE,
+        anchor + 10 * MINUTE,
         &g1_rows(9),
         false,
         "M3 from totals",
@@ -7037,9 +7151,9 @@ async fn a_run_over_its_row_cap_retries() {
     let db = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_v2_it_g599_m4")).await;
     let _server = spawn_ready(port, &db);
     let client = ch_data(&db).await;
-    let l = fixture_anchor();
-    reset_edges(&client, l - 36 * MINUTE).await;
-    push_m1_data(port, l, "M4");
+    let anchor = fixture_anchor();
+    reset_edges(&client, anchor - 36 * MINUTE).await;
+    push_m1_data(port, anchor, "M4");
     let capped = edge_job_statement(db.name(), 100);
     assert!(
         capped.contains("max_rows_to_read = 100,"),
@@ -7049,14 +7163,14 @@ async fn a_run_over_its_row_cap_retries() {
     ch_exec(&client, &capped).await;
     let deadline = Instant::now() + Duration::from_secs(60);
     let exception = loop {
-        let e = ch_string(
+        let exception = ch_string(
             &client,
             "SELECT exception AS s FROM system.view_refreshes WHERE database = currentDatabase() \
              AND view = 'service_edges_mv'",
         )
         .await;
-        if !e.is_empty() {
-            break e;
+        if !exception.is_empty() {
+            break exception;
         }
         assert!(Instant::now() < deadline, "M4: no run failed");
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -7076,7 +7190,7 @@ async fn a_run_over_its_row_cap_retries() {
     assert!(waited.is_err(), "M4: the retried run fails too");
     assert_eq!(
         markers(&client).await,
-        vec![l - 36 * MINUTE],
+        vec![anchor - 36 * MINUTE],
         "M4: a failed run writes no marker"
     );
     ch_exec(&client, "DROP VIEW service_edges_mv").await;
@@ -7085,13 +7199,13 @@ async fn a_run_over_its_row_cap_retries() {
         &edge_job_statement(db.name(), pulsus_schema::GRAPH_JOB_MAX_ROWS),
     )
     .await;
-    run_edges_until(&client, l + 9 * MINUTE).await;
+    run_edges_until(&client, anchor + 9 * MINUTE).await;
     stop_edges_view(&client).await;
     drop_the_spans(&client).await;
     assert_graph(
         port,
-        l - 35 * MINUTE,
-        l + 10 * MINUTE,
+        anchor - 35 * MINUTE,
+        anchor + 10 * MINUTE,
         &g1_rows(9),
         false,
         "M4 from totals",
@@ -7113,13 +7227,13 @@ async fn an_uncovered_window_is_paired_from_spans() {
     let client = ch_data(&db).await;
     stop_edges_view(&client).await;
     ch_exec(&client, "TRUNCATE TABLE service_edges").await;
-    let l = fixture_anchor();
-    push_g(port, l, 0, "R1");
-    insert_marker(&client, l - 61 * MINUTE).await;
+    let anchor = fixture_anchor();
+    push_g(port, anchor, 0, "R1");
+    insert_marker(&client, anchor - 61 * MINUTE).await;
     assert_graph(
         port,
-        l - 120 * MINUTE,
-        l + 60 * MINUTE,
+        anchor - 120 * MINUTE,
+        anchor + 60 * MINUTE,
         &g1_rows(1),
         true,
         "R1: a 3 h window, the job an hour behind",
@@ -7131,8 +7245,8 @@ async fn an_uncovered_window_is_paired_from_spans() {
     );
     let path = format!(
         "/api/traces/v1/service_graph?start={}&end={}",
-        l - 120 * MINUTE,
-        l + 60 * MINUTE
+        anchor - 120 * MINUTE,
+        anchor + 60 * MINUTE
     );
     let res = request(tight_port, "GET", &path, None, &[]).expect("R1: the route is reachable");
     assert_eq!(
@@ -7172,8 +7286,8 @@ async fn a_fresh_deployment_answers_at_once() {
     assert_edge_job(&client).await;
     let deadline = Instant::now() + Duration::from_secs(60);
     let first = loop {
-        if let Some(m) = markers(&client).await.first().copied() {
-            break m;
+        if let Some(marker) = markers(&client).await.first().copied() {
+            break marker;
         }
         assert!(
             Instant::now() < deadline,
@@ -7209,8 +7323,8 @@ async fn a_fresh_deployment_answers_at_once() {
     }
     assert!(checked, "F1: no refresh landed inside one eligibility step");
     ch_exec(&client, "SYSTEM STOP MERGES spans").await;
-    let l = floor_to(now_ns(), MINUTE) - 2 * MINUTE;
-    push_g(port, l, 0, "F1");
+    let anchor = floor_to(now_ns(), MINUTE) - 2 * MINUTE;
+    push_g(port, anchor, 0, "F1");
     let end = now_ns();
     let start = end - 10 * MINUTE;
     assert_graph(
@@ -7223,7 +7337,7 @@ async fn a_fresh_deployment_answers_at_once() {
     );
     // The scheduled runs alone: G's last minute is `L + 1 min`.
     let deadline = Instant::now() + Duration::from_secs(15 * 60);
-    while prefix_end(&client).await < l + MINUTE {
+    while prefix_end(&client).await < anchor + MINUTE {
         assert!(
             Instant::now() < deadline,
             "F1: the job did not cover the push in 15 minutes"
@@ -7248,9 +7362,9 @@ async fn the_first_run_starts_at_the_oldest_stored_day() {
     let client = ch_data(&db).await;
     stop_edges_view(&client).await;
     ch_exec(&client, "TRUNCATE TABLE service_edges").await;
-    let l = fixture_anchor();
-    push_g(port, l, 0, "F2");
-    let day = floor_to(l, NS_PER_DAY);
+    let anchor = fixture_anchor();
+    push_g(port, anchor, 0, "F2");
+    let day = floor_to(anchor, NS_PER_DAY);
     ch_exec(&client, "SYSTEM START VIEW service_edges_mv").await;
     refresh_once(&client).await;
     assert_eq!(
@@ -7258,10 +7372,17 @@ async fn the_first_run_starts_at_the_oldest_stored_day() {
         Some(day + 4 * MINUTE),
         "F2: the first run pairs the first bucket of the oldest stored day"
     );
-    let runs = run_edges_until(&client, l + 4 * MINUTE).await;
+    let runs = run_edges_until(&client, anchor + 4 * MINUTE).await;
     assert!(runs <= 290, "F2: {runs} runs");
     drop_the_spans(&client).await;
-    assert_graph(port, l, l + 300 * SEC, &g1_rows(1), true, "F2 from totals");
+    assert_graph(
+        port,
+        anchor,
+        anchor + 300 * SEC,
+        &g1_rows(1),
+        true,
+        "F2 from totals",
+    );
 }
 
 /// H1: a window before the first marker is paired from spans; one that
@@ -7277,21 +7398,21 @@ async fn a_window_before_the_first_marker_is_paired_from_spans() {
     let db = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_v2_it_g599_h1")).await;
     let _server = spawn_ready(port, &db);
     let client = ch_data(&db).await;
-    let l = fixture_anchor();
-    push_g(port, l, 0, "H1");
-    process_edges(&client, l + 9 * MINUTE, l + 14 * MINUTE).await;
+    let anchor = fixture_anchor();
+    push_g(port, anchor, 0, "H1");
+    process_edges(&client, anchor + 9 * MINUTE, anchor + 14 * MINUTE).await;
     assert_graph(
         port,
-        l,
-        l + 300 * SEC,
+        anchor,
+        anchor + 300 * SEC,
         &g1_rows(1),
         true,
         "H1 before the first marker",
     );
     assert_graph(
         port,
-        l,
-        l + 20 * MINUTE,
+        anchor,
+        anchor + 20 * MINUTE,
         &g1_rows(1),
         true,
         "H1 into the coverage",
@@ -7315,21 +7436,21 @@ async fn the_coverage_read_touches_only_the_markers() {
     ch_exec(
         &client,
         &format!(
-            "INSERT INTO service_edges SELECT '', {d} + intDiv(number, 20) * 60 AS m, m, 'svc-a', \
+            "INSERT INTO service_edges SELECT '', {day_start} + intDiv(number, 20) * 60 AS m, m, 'svc-a', \
              concat('svc-', toString(number % 20)), 'rpc', 1, 0, \
              arrayReduce('quantilesTDigestState(0.5, 0.95, 0.99)', [toInt64(1000)]), 1 \
              FROM numbers(28800)",
-            d = ch_time(day)
+            day_start = ch_time(day)
         ),
     )
     .await;
     ch_exec(
         &client,
         &format!(
-            "INSERT INTO service_edges SELECT '', {d} + 240 + number * 300 AS m, m, '', '', '', 0, 0, \
+            "INSERT INTO service_edges SELECT '', {day_start} + 240 + number * 300 AS m, m, '', '', '', 0, 0, \
              arrayReduce('quantilesTDigestState(0.5, 0.95, 0.99)', [toInt64(0)]), 1 \
              FROM numbers(288)",
-            d = ch_time(day)
+            day_start = ch_time(day)
         ),
     )
     .await;
@@ -7405,13 +7526,18 @@ async fn part_of_marker(client: &ChClient, minute_ns: i64) -> String {
 
 /// P1 and J1's setup: M1's data processed with merges stopped, the job
 /// stopped, and the part of the run for bucket `L − 20 min` found.
-async fn processed_with_one_run_part(port: u16, client: &ChClient, l: i64, ctx: &str) -> String {
+async fn processed_with_one_run_part(
+    port: u16,
+    client: &ChClient,
+    anchor: i64,
+    ctx: &str,
+) -> String {
     assert_edge_job(client).await;
     ch_exec(client, "SYSTEM STOP MERGES service_edges").await;
-    push_m1_data(port, l, ctx);
-    process_edges(client, l - 36 * MINUTE, l + 9 * MINUTE).await;
+    push_m1_data(port, anchor, ctx);
+    process_edges(client, anchor - 36 * MINUTE, anchor + 9 * MINUTE).await;
     stop_edges_view(client).await;
-    let part = part_of_marker(client, l - 16 * MINUTE).await;
+    let part = part_of_marker(client, anchor - 16 * MINUTE).await;
     assert!(!part.is_empty(), "{ctx}: the run for L − 20 min has a part");
     part
 }
@@ -7428,18 +7554,18 @@ async fn a_missing_earlier_run_is_paired_from_spans() {
     let db = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_v2_it_g599_p1")).await;
     let _server = spawn_ready(port, &db);
     let client = ch_data(&db).await;
-    let l = fixture_anchor();
-    let part = processed_with_one_run_part(port, &client, l, "P1").await;
+    let anchor = fixture_anchor();
+    let part = processed_with_one_run_part(port, &client, anchor, "P1").await;
     ch_exec(
         &client,
         &format!("ALTER TABLE service_edges DETACH PART '{part}'"),
     )
     .await;
     assert!(
-        prefix_end(&client).await < l - 16 * MINUTE,
+        prefix_end(&client).await < anchor - 16 * MINUTE,
         "P1 precondition: the prefix stops before the detached run"
     );
-    let window = (l - 35 * MINUTE, l + 10 * MINUTE);
+    let window = (anchor - 35 * MINUTE, anchor + 10 * MINUTE);
     assert_graph(port, window.0, window.1, &g1_rows(9), false, "P1 detached");
     ch_exec(
         &client,
@@ -7461,8 +7587,8 @@ async fn the_job_pairs_a_missing_bucket_first() {
     let db = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_v2_it_g599_j1")).await;
     let _server = spawn_ready(port, &db);
     let client = ch_data(&db).await;
-    let l = fixture_anchor();
-    let part = processed_with_one_run_part(port, &client, l, "J1").await;
+    let anchor = fixture_anchor();
+    let part = processed_with_one_run_part(port, &client, anchor, "J1").await;
     ch_exec(
         &client,
         &format!("ALTER TABLE service_edges DROP PART '{part}'"),
@@ -7498,7 +7624,7 @@ async fn the_job_pairs_a_missing_bucket_first() {
         ),
     )
     .await;
-    let lo = (l - 20 * MINUTE) / SEC;
+    let lo = (anchor - 20 * MINUTE) / SEC;
     let fields: Vec<i64> = shape
         .split(',')
         .map(|f| f.parse::<i64>().expect("a timestamp"))
@@ -7507,15 +7633,15 @@ async fn the_job_pairs_a_missing_bucket_first() {
         fields.len() == 3
             && fields[0] >= lo
             && fields[1] < lo + 300
-            && fields[2] == (l - 16 * MINUTE) / SEC,
+            && fields[2] == (anchor - 16 * MINUTE) / SEC,
         "J1: the first run after the drop pairs [L − 20 min, L − 15 min) and marks L − 16 min: \
          {shape} (L − 20 min = {lo})"
     );
     drop_the_spans(&client).await;
     assert_graph(
         port,
-        l - 35 * MINUTE,
-        l + 10 * MINUTE,
+        anchor - 35 * MINUTE,
+        anchor + 10 * MINUTE,
         &g1_rows(9),
         false,
         "J1 from totals",
@@ -7533,26 +7659,33 @@ async fn the_oldest_marked_bucket_is_read_from_totals() {
     let db = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_v2_it_g599_t1")).await;
     let _server = spawn_ready(port, &db);
     let client = ch_data(&db).await;
-    let l = fixture_anchor();
-    push_g(port, l, 0, "T1");
-    process_edges(&client, l - MINUTE, l + 4 * MINUTE).await;
+    let anchor = fixture_anchor();
+    push_g(port, anchor, 0, "T1");
+    process_edges(&client, anchor - MINUTE, anchor + 4 * MINUTE).await;
     stop_edges_view(&client).await;
     ch_exec(
         &client,
         &format!(
             "ALTER TABLE service_edges DELETE WHERE conn_type = '' AND minute = {} \
              SETTINGS mutations_sync = 2",
-            ch_time(l - MINUTE)
+            ch_time(anchor - MINUTE)
         ),
     )
     .await;
     assert_eq!(
         markers(&client).await.first().copied(),
-        Some(l + 4 * MINUTE),
+        Some(anchor + 4 * MINUTE),
         "T1: G's own run is the oldest marker"
     );
     drop_the_spans(&client).await;
-    assert_graph(port, l, l + 300 * SEC, &g1_rows(1), true, "T1 from totals");
+    assert_graph(
+        port,
+        anchor,
+        anchor + 300 * SEC,
+        &g1_rows(1),
+        true,
+        "T1 from totals",
+    );
 }
 
 /// T2: a marker expires with its bucket's start, so it never outlives a
@@ -7570,18 +7703,18 @@ async fn a_marker_expires_with_its_bucket_start() {
     let client = ch_data(&db).await;
     stop_edges_view(&client).await;
     ch_exec(&client, "TRUNCATE TABLE service_edges").await;
-    let m = floor_to(now_ns(), MINUTE) - 7 * NS_PER_DAY + 3 * MINUTE;
-    let q = "arrayReduce('quantilesTDigestState(0.5, 0.95, 0.99)', [toInt64(1000)])";
+    let marker_ns = floor_to(now_ns(), MINUTE) - 7 * NS_PER_DAY + 3 * MINUTE;
+    let digest = "arrayReduce('quantilesTDigestState(0.5, 0.95, 0.99)', [toInt64(1000)])";
     ch_exec(
         &client,
         &format!(
             "INSERT INTO service_edges VALUES \
-             ('', {m0}, {m0}, '', '', '', 0, 0, {q}, 1), \
-             ('', {x}, {x}, 'svc-a', 'svc-x', 'rpc', 1, 0, {q}, 1), \
-             ('', {y}, {y}, 'svc-a', 'svc-y', 'rpc', 1, 0, {q}, 1)",
-            m0 = ch_time(m),
-            x = ch_time(m - 4 * MINUTE),
-            y = ch_time(m - MINUTE),
+             ('', {m0}, {m0}, '', '', '', 0, 0, {digest}, 1), \
+             ('', {expired_minute}, {expired_minute}, 'svc-a', 'svc-x', 'rpc', 1, 0, {digest}, 1), \
+             ('', {kept_minute}, {kept_minute}, 'svc-a', 'svc-y', 'rpc', 1, 0, {digest}, 1)",
+            m0 = ch_time(marker_ns),
+            expired_minute = ch_time(marker_ns - 4 * MINUTE),
+            kept_minute = ch_time(marker_ns - MINUTE),
         ),
     )
     .await;
@@ -7614,8 +7747,8 @@ async fn a_half_stored_after_its_bucket_is_finalized_is_not_counted() {
     let db = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_v2_it_g599_z1")).await;
     let _server = spawn_ready(port, &db);
     let client = ch_data(&db).await;
-    let l = fixture_anchor();
-    reset_edges(&client, l - MINUTE).await;
+    let anchor = fixture_anchor();
+    reset_edges(&client, anchor - MINUTE).await;
     ch_exec(&client, "SYSTEM STOP MERGES spans").await;
     let trace = g_trace(0, 7, 9);
     let c9 = g_span_id(0, 7, 1);
@@ -7627,7 +7760,7 @@ async fn a_half_stored_after_its_bucket_is_finalized_is_not_counted() {
             g_span_id(0, 7, 2),
             Some(c9),
             SpanKind::Server,
-            l + 4 * MINUTE + 50 * SEC,
+            anchor + 4 * MINUTE + 50 * SEC,
             MILLI,
             false,
             vec![],
@@ -7644,7 +7777,7 @@ async fn a_half_stored_after_its_bucket_is_finalized_is_not_counted() {
     ch_exec(&client, &run).await;
     assert_eq!(
         markers(&client).await,
-        vec![l - MINUTE, l + 4 * MINUTE],
+        vec![anchor - MINUTE, anchor + 4 * MINUTE],
         "Z1: the first run finalizes s9's bucket"
     );
     ingest(
@@ -7655,7 +7788,7 @@ async fn a_half_stored_after_its_bucket_is_finalized_is_not_counted() {
             c9,
             None,
             SpanKind::Client,
-            l + 4 * MINUTE + 40 * SEC,
+            anchor + 4 * MINUTE + 40 * SEC,
             SEC,
             false,
             vec![],
@@ -7665,11 +7798,11 @@ async fn a_half_stored_after_its_bucket_is_finalized_is_not_counted() {
     ch_exec(&client, &run).await;
     assert_eq!(
         markers(&client).await,
-        vec![l - MINUTE, l + 4 * MINUTE, l + 9 * MINUTE],
+        vec![anchor - MINUTE, anchor + 4 * MINUTE, anchor + 9 * MINUTE],
         "Z1: the second run finalizes the next bucket"
     );
     drop_the_spans(&client).await;
-    let got = graph_edges_of(port, l, l + 10 * MINUTE, "Z1");
+    let got = graph_edges_of(port, anchor, anchor + 10 * MINUTE, "Z1");
     assert!(
         !got.iter()
             .any(|e| e.client == "svc-j" && e.server == "svc-k"),
@@ -7692,16 +7825,16 @@ async fn the_job_reads_spans_after_its_scalars() {
     let db = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_v2_it_g599_ks2")).await;
     let _server = spawn_ready(port, &db);
     let client = ch_data(&db).await;
-    let l = fixture_anchor();
-    start_edges(&client, l - MINUTE).await;
+    let anchor = fixture_anchor();
+    start_edges(&client, anchor - MINUTE).await;
     stop_edges_view(&client).await;
-    let mut g = fixture_g(l, 0);
+    let mut pushes = fixture_g(anchor, 0);
     let servers: Vec<(&str, Vec<Span>)> = [1usize, 2, 3, 4, 6, 7]
         .into_iter()
-        .map(|i| (g[i].0, std::mem::take(&mut g[i].1)))
+        .map(|i| (pushes[i].0, std::mem::take(&mut pushes[i].1)))
         .collect();
     for i in [0usize, 5] {
-        let (service, spans) = (g[i].0, std::mem::take(&mut g[i].1));
+        let (service, spans) = (pushes[i].0, std::mem::take(&mut pushes[i].1));
         ingest(
             port,
             service,
@@ -7777,14 +7910,14 @@ async fn the_job_reads_spans_after_its_scalars() {
     );
     assert_eq!(
         markers(&client).await,
-        vec![l - MINUTE, l + 4 * MINUTE],
+        vec![anchor - MINUTE, anchor + 4 * MINUTE],
         "KS2: the run finalized G's interval"
     );
     drop_the_spans(&client).await;
     assert_graph(
         port,
-        l,
-        l + 300 * SEC,
+        anchor,
+        anchor + 300 * SEC,
         &g1_rows(1),
         true,
         "KS2: G from the run's totals",
@@ -7844,11 +7977,11 @@ async fn a_call_across_the_coverage_edges_is_counted_once() {
     let db = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_v2_it_g599_x2")).await;
     let _server = spawn_ready(port, &db);
     let client = ch_data(&db).await;
-    let k = fixture_anchor();
-    let pair = |n: u8, server: &'static str, client_at: i64, server_at: i64| {
-        let trace = g_trace(0, 8, n);
-        let cid = g_span_id(0, 8, n);
-        let sid = g_span_id(0, 9, n);
+    let anchor = fixture_anchor();
+    let pair = |number: u8, server: &'static str, client_at: i64, server_at: i64| {
+        let trace = g_trace(0, 8, number);
+        let cid = g_span_id(0, 8, number);
+        let sid = g_span_id(0, 9, number);
         [
             (
                 "svc-a",
@@ -7879,30 +8012,30 @@ async fn a_call_across_the_coverage_edges_is_counted_once() {
         ]
     };
     let mut resources = Vec::new();
-    resources.extend(pair(1, "svc-x", k - SEC, k + 58_500 * MILLI));
-    resources.extend(pair(2, "svc-y", k + 10 * SEC, k + 15 * SEC));
+    resources.extend(pair(1, "svc-x", anchor - SEC, anchor + 58_500 * MILLI));
+    resources.extend(pair(2, "svc-y", anchor + 10 * SEC, anchor + 15 * SEC));
     resources.extend(pair(
         3,
         "svc-z",
-        k + 10 * MINUTE - 59 * SEC,
-        k + 10 * MINUTE + 500 * MILLI,
+        anchor + 10 * MINUTE - 59 * SEC,
+        anchor + 10 * MINUTE + 500 * MILLI,
     ));
     ingest_resources(port, resources, "X2");
-    process_edges(&client, k - MINUTE, k + 9 * MINUTE).await;
+    process_edges(&client, anchor - MINUTE, anchor + 9 * MINUTE).await;
     stop_edges_view(&client).await;
     ch_exec(
         &client,
         &format!(
             "ALTER TABLE service_edges DELETE WHERE conn_type = '' \
              AND (minute = {} OR minute > {}) SETTINGS mutations_sync = 2",
-            ch_time(k - MINUTE),
-            ch_time(k + 9 * MINUTE)
+            ch_time(anchor - MINUTE),
+            ch_time(anchor + 9 * MINUTE)
         ),
     )
     .await;
     assert_eq!(
         markers(&client).await,
-        vec![k + 4 * MINUTE, k + 9 * MINUTE],
+        vec![anchor + 4 * MINUTE, anchor + 9 * MINUTE],
         "X2: the coverage is [K, K + 10 min)"
     );
     let want = vec![
@@ -7910,7 +8043,14 @@ async fn a_call_across_the_coverage_edges_is_counted_once() {
         edge("svc-a", "svc-y", "rpc", 1, 0, [MILLI as f64; 3]),
         edge("svc-a", "svc-z", "rpc", 1, 0, [MILLI as f64; 3]),
     ];
-    assert_graph(port, k - 5 * MINUTE, k + 15 * MINUTE, &want, true, "X2");
+    assert_graph(
+        port,
+        anchor - 5 * MINUTE,
+        anchor + 15 * MINUTE,
+        &want,
+        true,
+        "X2",
+    );
 }
 
 /// Q1: the job's run carries its nine settings.
@@ -7923,9 +8063,16 @@ async fn the_job_runs_under_its_ceilings() {
     let db = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_v2_it_g599_q1")).await;
     let client = ch_data(&db).await;
     assert_edge_job(&client).await;
+    // The log keeps the refreshes of earlier runs over a database of this
+    // name, so both reads take only those from here on.
+    let since = ch_string(&client, "SELECT toString(now64(6)) AS s").await;
     refresh_once(&client).await;
-    let comment = format!("refresh of {}.service_edges_mv", db.name());
-    settle_query_log(&[&client], &format!("log_comment = '{comment}'"), 1).await;
+    let refreshes = format!(
+        "log_comment = 'refresh of {}.service_edges_mv' \
+         AND query_start_time_microseconds >= toDateTime64('{since}', 6)",
+        db.name()
+    );
+    settle_query_log(&[&client], &refreshes, 1).await;
     let names = [
         "max_threads",
         "max_memory_usage",
@@ -7941,7 +8088,7 @@ async fn the_job_runs_under_its_ceilings() {
         &client,
         &format!(
             "SELECT arrayStringConcat([{}], ',') AS s FROM system.query_log \
-             WHERE type = 'QueryFinish' AND log_comment = '{comment}' \
+             WHERE type = 'QueryFinish' AND {refreshes} \
              ORDER BY event_time_microseconds DESC LIMIT 1",
             names
                 .iter()
@@ -7970,23 +8117,23 @@ async fn a_push_after_processing_is_not_counted() {
     let _server = spawn_ready(port, &db);
     let client = ch_data(&db).await;
     ch_exec(&client, "SYSTEM STOP MERGES spans").await;
-    let l = fixture_anchor();
-    push_g(port, l, 0, "D1");
-    process_edges(&client, l - 6 * MINUTE, l + 4 * MINUTE).await;
-    let g = fixture_g(l, 0);
-    let mut again = g[3].1.clone();
+    let anchor = fixture_anchor();
+    push_g(port, anchor, 0, "D1");
+    process_edges(&client, anchor - 6 * MINUTE, anchor + 4 * MINUTE).await;
+    let pushes = fixture_g(anchor, 0);
+    let mut again = pushes[3].1.clone();
     again.push(g_span(
         g_trace(0, 3, 2),
         g_span_id(0, 5, 2),
         None,
         SpanKind::Internal,
-        l + 6 * SEC,
+        anchor + 6 * SEC,
         MILLI,
         false,
         vec![],
     ));
     ingest(port, "svc-d", again, "D1: P4 again");
-    let mut e01 = g[3].1[0].clone();
+    let mut e01 = pushes[3].1[0].clone();
     e01.end_time_unix_nano = e01.start_time_unix_nano + 99_000_000;
     ingest(port, "svc-d", vec![e01], "D1: e01 changed");
     // Past readiness: the runs the job would make now.
@@ -7994,8 +8141,8 @@ async fn a_push_after_processing_is_not_counted() {
     refresh_once(&client).await;
     assert_graph(
         port,
-        l,
-        l + 300 * SEC,
+        anchor,
+        anchor + 300 * SEC,
         &g1_rows(1),
         true,
         "D1 with spans kept",
@@ -8056,9 +8203,9 @@ async fn route_spans(admin: &ChClient, reader: &SideDb, db: &str) {
     ch_exec(
         admin,
         &format!(
-            "CREATE TABLE {r}.spans_q AS {db}.spans \
+            "CREATE TABLE {reader_db}.spans_q AS {db}.spans \
              ENGINE = Distributed('default', '{db}', 'spans', cityHash64(trace_id))",
-            r = reader.0
+            reader_db = reader.0
         ),
     )
     .await;
@@ -8089,8 +8236,8 @@ async fn the_graph_target_is_read_once_per_process() {
     let reader_port = 31_421;
     let db = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_v2_it_g599_n1")).await;
     let _server = spawn_ready(port, &db);
-    let l = fixture_anchor();
-    push_g(port, l, 0, "N1");
+    let anchor = fixture_anchor();
+    push_g(port, anchor, 0, "N1");
     let admin = ch_admin().await;
     let reader = SideDb(format!("{}_q", db.name()));
     live_db::drop_db(&reader.0).await;
@@ -8106,10 +8253,14 @@ async fn the_graph_target_is_read_once_per_process() {
     route_spans(&admin, &reader, db.name()).await;
     let _reader = spawn_routed_reader(reader_port, &reader, "_q");
     let mut lookups = Vec::new();
-    for n in 1..=2 {
-        let (edges, _, id) =
-            graph_answer(reader_port, l, l + 300 * SEC, &format!("N1 request {n}"));
-        assert_edges(&edges, &g1_rows(1), true, &format!("N1 request {n}"));
+    for number in 1..=2 {
+        let (edges, _, id) = graph_answer(
+            reader_port,
+            anchor,
+            anchor + 300 * SEC,
+            &format!("N1 request {number}"),
+        );
+        assert_edges(&edges, &g1_rows(1), true, &format!("N1 request {number}"));
         lookups.push(target_lookups(&admin, &id).await);
     }
     assert_eq!(
@@ -8131,8 +8282,8 @@ async fn a_failed_target_read_is_retried() {
     let reader_port = 31_423;
     let db = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_v2_it_g599_n2")).await;
     let _server = spawn_ready(port, &db);
-    let l = fixture_anchor();
-    push_g(port, l, 0, "N2");
+    let anchor = fixture_anchor();
+    push_g(port, anchor, 0, "N2");
     let admin = ch_admin().await;
     let reader = SideDb(format!("{}_q", db.name()));
     live_db::drop_db(&reader.0).await;
@@ -8154,8 +8305,8 @@ async fn a_failed_target_read_is_retried() {
     let _reader = spawn_routed_reader(reader_port, &reader, "_q");
     let path = format!(
         "/api/traces/v1/service_graph?start={}&end={}",
-        l,
-        l + 300 * SEC
+        anchor,
+        anchor + 300 * SEC
     );
     let res = request(reader_port, "GET", &path, None, &[]).expect("N2: reachable");
     assert_eq!(
@@ -8177,9 +8328,14 @@ async fn a_failed_target_read_is_retried() {
     ch_exec(&admin, &format!("DROP TABLE {}.spans_q SYNC", reader.0)).await;
     route_spans(&admin, &reader, db.name()).await;
     let mut lookups = Vec::new();
-    for n in 1..=2 {
-        let (edges, _, id) = graph_answer(reader_port, l, l + 300 * SEC, &format!("N2 retry {n}"));
-        assert_edges(&edges, &g1_rows(1), true, &format!("N2 retry {n}"));
+    for number in 1..=2 {
+        let (edges, _, id) = graph_answer(
+            reader_port,
+            anchor,
+            anchor + 300 * SEC,
+            &format!("N2 retry {number}"),
+        );
+        assert_edges(&edges, &g1_rows(1), true, &format!("N2 retry {number}"));
         lookups.push(target_lookups(&admin, &id).await);
     }
     assert_eq!(
@@ -8268,11 +8424,11 @@ const T_Q1_PARAMS: [&str; 7] = [
 fn encoded_query(query: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut current = String::new();
-    for (i, c) in query.char_indices() {
-        if c == '&' && T_Q1_PARAMS.iter().any(|p| query[i + 1..].starts_with(p)) {
+    for (i, character) in query.char_indices() {
+        if character == '&' && T_Q1_PARAMS.iter().any(|p| query[i + 1..].starts_with(p)) {
             parts.push(std::mem::take(&mut current));
         } else {
-            current.push(c);
+            current.push(character);
         }
     }
     parts.push(current);
@@ -8330,9 +8486,9 @@ async fn t_q1_every_request_issues_the_statements_its_row_states() {
     let admin = ch_admin().await;
 
     let now_s = now_ns() / SEC;
-    let e = (now_s - 3_600).div_euclid(300) * 300;
-    let s = e - 600;
-    let first_ns = (s + 60) * SEC;
+    let end_s = (now_s - 3_600).div_euclid(300) * 300;
+    let start_s = end_s - 600;
+    let first_ns = (start_s + 60) * SEC;
     let t20: [u8; 16] = [
         0x50, 0xfb, 0x0c, 0xd9, 0x92, 0x60, 0xac, 0x2a, 0x15, 0xd0, 0xa6, 0xf2, 0x08, 0x12, 0x67,
         0x42,
@@ -8341,20 +8497,20 @@ async fn t_q1_every_request_issues_the_statements_its_row_states() {
         0x9e, 0x0a, 0xe9, 0x51, 0x31, 0xb5, 0xbe, 0xdb, 0xee, 0xa2, 0xc9, 0xeb, 0x52, 0x34, 0xf1,
         0xec,
     ];
-    for (tid, n) in [(t20, 20_u64), (t1000, 1_000)] {
-        let spans = (1..=n)
+    for (tid, span_count) in [(t20, 20_u64), (t1000, 1_000)] {
+        let spans = (1..=span_count)
             .map(|i| plain_span(tid, i.to_be_bytes(), first_ns + (i as i64 - 1) * MILLI))
             .collect();
         one_resource_push(port, "checkout", spans, "T-Q1 fixture");
-        stored_in_spans(&admin, db.name(), &hex(&tid), n).await;
+        stored_in_spans(&admin, db.name(), &hex(&tid), span_count).await;
     }
     let t20_hex = hex(&t20);
     let t1000_hex = hex(&t1000);
     let substitute = |text: &str| {
         text.replace("$T1000", &t1000_hex)
             .replace("$T20", &t20_hex)
-            .replace("$S", &s.to_string())
-            .replace("$E", &e.to_string())
+            .replace("$S", &start_s.to_string())
+            .replace("$E", &end_s.to_string())
     };
 
     let rows = api_request_rows();
@@ -8376,16 +8532,16 @@ async fn t_q1_every_request_issues_the_statements_its_row_states() {
             continue;
         };
         let deadline = Instant::now() + Duration::from_secs(10);
-        let mut n = statements_for(&admin, db.name(), &id).await;
-        while n < row.statements && Instant::now() < deadline {
+        let mut statements = statements_for(&admin, db.name(), &id).await;
+        while statements < row.statements && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(200)).await;
-            n = statements_for(&admin, db.name(), &id).await;
+            statements = statements_for(&admin, db.name(), &id).await;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
-        n = statements_for(&admin, db.name(), &id).await;
-        if res.status != row.status || n != row.statements {
+        statements = statements_for(&admin, db.name(), &id).await;
+        if res.status != row.status || statements != row.statements {
             failures.push(format!(
-                "{}: status {} and {n} statements; the row says {} and {}",
+                "{}: status {} and {statements} statements; the row says {} and {}",
                 row.statement, res.status, row.status, row.statements
             ));
         }
@@ -8430,14 +8586,15 @@ fn push_array_fixture(port: u16, start_ns: i64) {
         .into_iter()
         .enumerate()
         .map(|(i, (name, num))| {
-            let n = u8::try_from(i + 1).expect("five spans");
+            let number = u8::try_from(i + 1).expect("five spans");
             Span {
-                trace_id: [0x49, 0x30, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, n].to_vec(),
-                span_id: sid(n).to_vec(),
+                trace_id: [0x49, 0x30, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, number].to_vec(),
+                span_id: sid(number).to_vec(),
                 name: name.to_string(),
                 kind: SpanKind::Server as i32,
-                start_time_unix_nano: u64::try_from(start_ns + i64::from(n)).expect("post-epoch"),
-                end_time_unix_nano: u64::try_from(start_ns + i64::from(n) + 1_000_000)
+                start_time_unix_nano: u64::try_from(start_ns + i64::from(number))
+                    .expect("post-epoch"),
+                end_time_unix_nano: u64::try_from(start_ns + i64::from(number) + 1_000_000)
                     .expect("post-epoch"),
                 attributes: vec![kv_val("num", num)],
                 ..Default::default()
@@ -8477,8 +8634,8 @@ fn search_rows(body: &serde_json::Value, skip: &str) -> Vec<String> {
         .as_array()
         .map(|ts| {
             ts.iter()
-                .map(|t| {
-                    let set = &t["spanSets"][0];
+                .map(|trace| {
+                    let set = &trace["spanSets"][0];
                     let attrs = if set["attributes"].is_null() {
                         &set["spans"][0]["attributes"]
                     } else {
@@ -8490,7 +8647,7 @@ fn search_rows(body: &serde_json::Value, skip: &str) -> Vec<String> {
                         .unwrap_or_default();
                     format!(
                         "{} {}",
-                        t["rootTraceName"].as_str().unwrap_or("?"),
+                        trace["rootTraceName"].as_str().unwrap_or("?"),
                         serde_json::json!(kept)
                     )
                 })
@@ -8515,13 +8672,13 @@ async fn a_key_holding_a_scalar_and_arrays_answers_on_every_route() {
     let _server = spawn_ready(port, &db);
     let start_ns = (now_ns() / 1_000_000_000 - 60) * 1_000_000_000;
     push_array_fixture(port, start_ns);
-    let (s, e) = (start_ns / 1_000_000_000, start_ns / 1_000_000_000 + 120);
-    let search = |q: &str| {
+    let (start_s, end_s) = (start_ns / 1_000_000_000, start_ns / 1_000_000_000 + 120);
+    let search = |query: &str| {
         get_any(
             port,
             &format!(
-                "/api/traces/v1/search?q={}&start={s}&end={e}&limit=20",
-                enc(q)
+                "/api/traces/v1/search?q={}&start={start_s}&end={end_s}&limit=20",
+                enc(query)
             ),
         )
     };
@@ -8586,7 +8743,7 @@ async fn a_key_holding_a_scalar_and_arrays_answers_on_every_route() {
     let (st, body) = get_any(
         port,
         &format!(
-            "/api/traces/v1/metrics/query_range?q={}&start={s}&end={e}&step=120s",
+            "/api/traces/v1/metrics/query_range?q={}&start={start_s}&end={end_s}&step=120s",
             enc("{ span.num = 500 } | count_over_time()")
         ),
     );
@@ -8607,7 +8764,7 @@ async fn a_key_holding_a_scalar_and_arrays_answers_on_every_route() {
     let (st, body) = get_any(
         port,
         &format!(
-            "/api/v2/search/tag/span.num/values?q={}&start={s}&end={e}",
+            "/api/v2/search/tag/span.num/values?q={}&start={start_s}&end={end_s}",
             enc("{ span.num = 2 }")
         ),
     );
@@ -8665,14 +8822,14 @@ fn push_service_fixture(port: u16, start_ns: i64) {
     let blocks = services
         .into_iter()
         .enumerate()
-        .map(|(i, (name, service, k))| {
-            let n = u8::try_from(i + 0x11).expect("six spans");
+        .map(|(i, (name, service, span_k))| {
+            let number = u8::try_from(i + 0x11).expect("six spans");
             let mut resource = vec![kv_str("env", "r2")];
             if name == "s2" {
                 resource.push(kv_str("tier", "t2"));
             }
-            if let Some(v) = service {
-                resource.push(kv_val("service.name", v));
+            if let Some(service_name) = service {
+                resource.push(kv_val("service.name", service_name));
             }
             ResourceSpans {
                 resource: Some(Resource {
@@ -8681,15 +8838,16 @@ fn push_service_fixture(port: u16, start_ns: i64) {
                 }),
                 scope_spans: vec![ScopeSpans {
                     spans: vec![Span {
-                        trace_id: [0x49, 0x31, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, n].to_vec(),
-                        span_id: sid(n).to_vec(),
+                        trace_id: [0x49, 0x31, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, number]
+                            .to_vec(),
+                        span_id: sid(number).to_vec(),
                         name: name.to_string(),
                         kind: SpanKind::Server as i32,
-                        start_time_unix_nano: u64::try_from(start_ns + i64::from(n))
+                        start_time_unix_nano: u64::try_from(start_ns + i64::from(number))
                             .expect("post-epoch"),
-                        end_time_unix_nano: u64::try_from(start_ns + i64::from(n) + 1_000_000)
+                        end_time_unix_nano: u64::try_from(start_ns + i64::from(number) + 1_000_000)
                             .expect("post-epoch"),
-                        attributes: k.map(|v| vec![kv_val("k", v)]).unwrap_or_default(),
+                        attributes: span_k.map(|v| vec![kv_val("k", v)]).unwrap_or_default(),
                         // s2 is an error span, so the error-span table's
                         // read is exercised too.
                         status: (name == "s2").then(|| Status {
@@ -8736,13 +8894,13 @@ async fn a_service_name_of_any_type_answers_on_every_route() {
     let _server = spawn_ready(port, &db);
     let start_ns = (now_ns() / 1_000_000_000 - 60) * 1_000_000_000;
     push_service_fixture(port, start_ns);
-    let (s, e) = (start_ns / 1_000_000_000, start_ns / 1_000_000_000 + 120);
-    let search = |q: &str| {
+    let (start_s, end_s) = (start_ns / 1_000_000_000, start_ns / 1_000_000_000 + 120);
+    let search = |query: &str| {
         get_any(
             port,
             &format!(
-                "/api/traces/v1/search?q={}&start={s}&end={e}&limit=20",
-                enc(q)
+                "/api/traces/v1/search?q={}&start={start_s}&end={end_s}&limit=20",
+                enc(query)
             ),
         )
     };
@@ -8755,7 +8913,7 @@ async fn a_service_name_of_any_type_answers_on_every_route() {
             ));
         }
     };
-    for (q, want) in [
+    for (query, want) in [
         (r#"{ resource.service.name = "a" }"#, strs(&["s1", "s2"])),
         // `!=` holds on a value of the literal's type that differs: s6's
         // "" and s2's "b" (issue #493).
@@ -8782,8 +8940,8 @@ async fn a_service_name_of_any_type_answers_on_every_route() {
             strs(&["s2"]),
         ),
     ] {
-        let (st, body) = search(q);
-        check(q, (st, root_names(&body)), want);
+        let (st, body) = search(query);
+        check(query, (st, root_names(&body)), want);
     }
     let int = |v: &str| serde_json::json!({"intValue": v});
     let text = |v: &str| serde_json::json!({"stringValue": v});
@@ -8793,17 +8951,17 @@ async fn a_service_name_of_any_type_answers_on_every_route() {
         format!("{name} {}", serde_json::json!([{"key": key, "value": v}]))
     };
     let (st, body) = search(r#"{ resource.env = "r2" } | by(resource.service.name)"#);
-    let g = "by(resource.service.name)";
+    let by_service = "by(resource.service.name)";
     check(
         "by(resource.service.name)",
         (st, search_rows(&body, "env")),
         vec![
-            row("s1", g, text("a")),
-            row("s2", g, arr.clone()),
-            row("s3", g, int("5")),
-            row("s4", g, text("nil")),
-            row("s5", g, serde_json::json!({"boolValue": true})),
-            row("s6", g, text("")),
+            row("s1", by_service, text("a")),
+            row("s2", by_service, arr.clone()),
+            row("s3", by_service, int("5")),
+            row("s4", by_service, text("nil")),
+            row("s5", by_service, serde_json::json!({"boolValue": true})),
+            row("s6", by_service, text("")),
         ],
     );
     let (st, body) = search(r#"{ resource.env = "r2" } | select(resource.service.name)"#);
@@ -8820,17 +8978,20 @@ async fn a_service_name_of_any_type_answers_on_every_route() {
             row("s6", "service.name", text("")),
         ],
     );
-    let values = |path: &str, q: &str| {
-        let (st, body) = get_any(port, &format!("{path}?q={}&start={s}&end={e}", enc(q)));
+    let values = |path: &str, query: &str| {
+        let (st, body) = get_any(
+            port,
+            &format!("{path}?q={}&start={start_s}&end={end_s}", enc(query)),
+        );
         let mut vs: Vec<String> = body["tagValues"]
             .as_array()
             .map(|vs| {
                 vs.iter()
-                    .map(|v| {
+                    .map(|value| {
                         format!(
                             "{} {}",
-                            v["type"].as_str().unwrap_or(""),
-                            v["value"].as_str().unwrap_or("")
+                            value["type"].as_str().unwrap_or(""),
+                            value["value"].as_str().unwrap_or("")
                         )
                     })
                     .collect()
@@ -8866,7 +9027,7 @@ async fn a_service_name_of_any_type_answers_on_every_route() {
     let (st, body) = get_any(
         port,
         &format!(
-            "/api/traces/v1/metrics/query_range?q={}&start={s}&end={e}&step=120s",
+            "/api/traces/v1/metrics/query_range?q={}&start={start_s}&end={end_s}&step=120s",
             enc(r#"{ resource.env = "r2" } | count_over_time() by(resource.service.name)"#)
         ),
     );
@@ -8874,12 +9035,12 @@ async fn a_service_name_of_any_type_answers_on_every_route() {
         .as_array()
         .map(|ss| {
             ss.iter()
-                .map(|x| {
-                    let total: f64 = x["samples"]
+                .map(|series| {
+                    let total: f64 = series["samples"]
                         .as_array()
                         .map(|ps| ps.iter().map(|p| p["value"].as_f64().unwrap_or(0.0)).sum())
                         .unwrap_or(0.0);
-                    format!("{} {total}", x["labels"][0]["value"])
+                    format!("{} {total}", series["labels"][0]["value"])
                 })
                 .collect()
         })

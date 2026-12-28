@@ -50,7 +50,7 @@ const PER_PUSH: usize = 5_000;
 const PAIRS: usize = 20;
 const BUDGET: u64 = 268_435_456;
 
-const G: [&str; 8] = [
+const GATE_QUERIES: [&str; 8] = [
     "sum by (instance) (rate(node_cpu_seconds_total{mode!=\"idle\"}[1m]))",
     "sum by (instance) (increase(apiserver_request_total[5m]))",
     "histogram_quantile(0.99, sum by (le) (rate(apiserver_request_duration_seconds_bucket[5m])))",
@@ -105,8 +105,8 @@ fn try_http_within(
         TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), within)
             .ok()?;
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
-    for (k, v) in headers {
-        req.push_str(&format!("{k}: {v}\r\n"));
+    for (name, value) in headers {
+        req.push_str(&format!("{name}: {value}\r\n"));
     }
     req.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
     let mut bytes = req.into_bytes();
@@ -121,8 +121,8 @@ fn try_http_within(
             .ok();
         match stream.write(&bytes[sent..]) {
             Ok(0) => return None,
-            Ok(n) => sent += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Ok(count) => sent += count,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => return None,
         }
     }
@@ -135,11 +135,11 @@ fn try_http_within(
             .ok();
         match stream.read(&mut chunk) {
             Ok(0) => break,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e)
+            Ok(count) => buf.extend_from_slice(&chunk[..count]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err)
                 if matches!(
-                    e.kind(),
+                    err.kind(),
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) =>
             {
@@ -199,13 +199,13 @@ fn decode_chunked(raw: &[u8]) -> Vec<u8> {
     out
 }
 
-fn encode(s: &str) -> String {
+fn encode(text: &str) -> String {
     let mut out = String::new();
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-            out.push(b as char);
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+            out.push(byte as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            out.push_str(&format!("%{byte:02X}"));
         }
     }
     out
@@ -248,8 +248,8 @@ impl Server {
             .env("CLICKHOUSE_SERVER", live_db::ch_host())
             .env("CLICKHOUSE_HTTP_PORT", live_db::ch_http_port().to_string())
             .env("CLICKHOUSE_DB", db.name());
-        for (k, v) in env {
-            cmd.env(k, v);
+        for (name, value) in env {
+            cmd.env(name, value);
         }
         let child = cmd.spawn().expect("spawn pulsusdb");
         Server { child, port }
@@ -262,11 +262,11 @@ impl Server {
         let deadline = Instant::now() + Duration::from_secs(120);
         let mut ready = vec![false; servers.len()];
         while ready.iter().any(|r| !r) {
-            for (i, s) in servers.iter().enumerate() {
+            for (i, server) in servers.iter().enumerate() {
                 if ready[i] {
                     continue;
                 }
-                let at = s.port;
+                let at = server.port;
                 let left = deadline
                     .checked_duration_since(Instant::now())
                     .unwrap_or_else(|| panic!("{at}: /ready not 200 within 120 s"));
@@ -296,9 +296,9 @@ impl Server {
         let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.child.id()))
             .expect("the server's stat");
         let after = &stat[stat.rfind(')').expect("comm") + 2..];
-        let f: Vec<&str> = after.split_whitespace().collect();
+        let fields: Vec<&str> = after.split_whitespace().collect();
         let ticks: f64 =
-            f[11].parse::<f64>().expect("utime") + f[12].parse::<f64>().expect("stime");
+            fields[11].parse::<f64>().expect("utime") + fields[12].parse::<f64>().expect("stime");
         // SAFETY: `sysconf` reads a constant.
         let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
         ticks / hz
@@ -317,16 +317,20 @@ impl Server {
         kb * 1024
     }
 
-    fn query(&self, q: &str, t: i64) -> (Resp, f64) {
+    fn query(&self, text: &str, stamp_ms: i64) -> (Resp, f64) {
         let started = Instant::now();
-        let r = http(
+        let response = http(
             self.port,
             "GET",
-            &format!("/api/v1/query?query={}&time={}", encode(q), secs(t)),
+            &format!(
+                "/api/v1/query?query={}&time={}",
+                encode(text),
+                secs(stamp_ms)
+            ),
             &[],
             b"",
         );
-        (r, started.elapsed().as_secs_f64() * 1000.0)
+        (response, started.elapsed().as_secs_f64() * 1000.0)
     }
 }
 
@@ -338,8 +342,9 @@ fn metric_in(body: &str, name: &str) -> f64 {
         .unwrap_or(0.0)
 }
 
-fn query_id(r: &Resp) -> String {
-    r.headers
+fn query_id(response: &Resp) -> String {
+    response
+        .headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("x-pulsus-query-id"))
         .map(|(_, v)| v.clone())
@@ -355,12 +360,12 @@ struct Series {
 }
 
 /// TSV's escapes undone.
-fn untsv(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut it = s.chars();
-    while let Some(c) = it.next() {
-        if c != '\\' {
-            out.push(c);
+fn untsv(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut it = text.chars();
+    while let Some(character) = it.next() {
+        if character != '\\' {
+            out.push(character);
             continue;
         }
         match it.next() {
@@ -400,12 +405,12 @@ fn is_counter(name: &str) -> bool {
         .any(|s| name.ends_with(s))
 }
 
-/// Sample `k` of series `i`.
-fn value(name: &str, i: usize, k: usize) -> f64 {
+/// Sample `round` of series `i`.
+fn value(name: &str, i: usize, round: usize) -> f64 {
     if is_counter(name) {
-        (k * (1 + i % 7)) as f64
+        (round * (1 + i % 7)) as f64
     } else {
-        (50 + (i * 31 + k) % 100) as f64
+        (50 + (i * 31 + round) % 100) as f64
     }
 }
 
@@ -418,9 +423,9 @@ fn chunks(series: &[Series]) -> Vec<Vec<pulsus_write::protocols::remote_write::T
         .map(|chunk| {
             chunk
                 .iter()
-                .map(|s| {
-                    let mut labels: Vec<(String, String)> = s.labels.clone();
-                    labels.push(("__name__".to_string(), s.name.clone()));
+                .map(|series| {
+                    let mut labels: Vec<(String, String)> = series.labels.clone();
+                    labels.push(("__name__".to_string(), series.name.clone()));
                     labels.sort();
                     TimeSeries {
                         labels: labels
@@ -441,7 +446,7 @@ fn chunks(series: &[Series]) -> Vec<Vec<pulsus_write::protocols::remote_write::T
 
 // -- one phase ------------------------------------------------------------
 
-/// I2's requests: G1-G8 at second `4 j + k / 2` of the interval.
+/// I2's requests: G1-G8 at second `4 round + query_number / 2` of the interval.
 const I2_ROUNDS: u64 = 75;
 const I2_REQUESTS: usize = 600;
 const LOAD_LIMIT: f64 = 4.0;
@@ -487,21 +492,30 @@ struct Snapshot {
     request_bytes_count: f64,
 }
 
-fn snapshot(s: &Server, offered: u64) -> Snapshot {
-    let m = s.metrics();
+fn snapshot(server: &Server, offered: u64) -> Snapshot {
+    let metrics = server.metrics();
     Snapshot {
-        cpu_s: s.cpu_seconds(),
+        cpu_s: server.cpu_seconds(),
         ch_cpu_s: ch_cpu_seconds(),
-        rows: metric_in(&m, "pulsus_ingest_rows_total{table=\"metric_landing\"}"),
-        registrations: metric_in(&m, "pulsus_ingest_registrations_total{signal=\"metrics\"}"),
+        rows: metric_in(
+            &metrics,
+            "pulsus_ingest_rows_total{table=\"metric_landing\"}",
+        ),
+        registrations: metric_in(
+            &metrics,
+            "pulsus_ingest_registrations_total{signal=\"metrics\"}",
+        ),
         offered,
-        rss: s.rss_bytes(),
-        recent_bytes: metric_in(&m, "pulsus_recent_bytes"),
-        recent_series: metric_in(&m, "pulsus_recent_series"),
-        evictions: metric_in(&m, "pulsus_recent_evictions_total"),
-        commit_le_5ms: metric_in(&m, "pulsus_recent_commit_seconds_bucket{le=\"0.005\"}"),
-        commit_count: metric_in(&m, "pulsus_recent_commit_seconds_count"),
-        request_bytes_count: metric_in(&m, "pulsus_recent_request_bytes_count"),
+        rss: server.rss_bytes(),
+        recent_bytes: metric_in(&metrics, "pulsus_recent_bytes"),
+        recent_series: metric_in(&metrics, "pulsus_recent_series"),
+        evictions: metric_in(&metrics, "pulsus_recent_evictions_total"),
+        commit_le_5ms: metric_in(
+            &metrics,
+            "pulsus_recent_commit_seconds_bucket{le=\"0.005\"}",
+        ),
+        commit_count: metric_in(&metrics, "pulsus_recent_commit_seconds_count"),
+        request_bytes_count: metric_in(&metrics, "pulsus_recent_request_bytes_count"),
     }
 }
 
@@ -516,8 +530,8 @@ struct PushRec {
 /// One scheduled I2 request.
 #[derive(Clone)]
 struct I2Rec {
-    j: u64,
-    k: usize,
+    round: u64,
+    query_number: usize,
     sent_ms: u64,
     status: u16,
     ms: f64,
@@ -525,7 +539,7 @@ struct I2Rec {
 }
 
 struct Phase {
-    n: usize,
+    number: usize,
     on: bool,
     pushes: Vec<PushRec>,
     /// At ticks 15, 45 and 60.
@@ -536,7 +550,7 @@ struct Phase {
 }
 
 struct Pair {
-    q: usize,
+    query_index: usize,
     a_ok: bool,
     z_ok: bool,
     same: bool,
@@ -550,23 +564,23 @@ struct Pair {
     z_ms: f64,
 }
 
-fn p99(mut v: Vec<f64>) -> f64 {
-    assert!(!v.is_empty(), "no pushes in the interval");
-    v.sort_by(|a, b| a.total_cmp(b));
-    let idx = ((v.len() as f64) * 0.99).ceil() as usize;
-    v[idx.clamp(1, v.len()) - 1]
+fn p99(mut values: Vec<f64>) -> f64 {
+    assert!(!values.is_empty(), "no pushes in the interval");
+    values.sort_by(|a, b| a.total_cmp(b));
+    let idx = ((values.len() as f64) * 0.99).ceil() as usize;
+    values[idx.clamp(1, values.len()) - 1]
 }
 
-fn median(mut v: Vec<f64>) -> f64 {
-    if v.is_empty() {
+fn median(mut values: Vec<f64>) -> f64 {
+    if values.is_empty() {
         return f64::NAN;
     }
-    v.sort_by(|a, b| a.total_cmp(b));
-    let n = v.len();
-    if n.is_multiple_of(2) {
-        (v[n / 2 - 1] + v[n / 2]) / 2.0
+    values.sort_by(|a, b| a.total_cmp(b));
+    let count = values.len();
+    if count.is_multiple_of(2) {
+        (values[count / 2 - 1] + values[count / 2]) / 2.0
     } else {
-        v[n / 2]
+        values[count / 2]
     }
 }
 
@@ -584,9 +598,9 @@ fn run_i2(port: u16, start: Instant) -> Vec<I2Rec> {
     let recs = Arc::new(Mutex::new(Vec::with_capacity(I2_REQUESTS)));
     let mut handles = Vec::with_capacity(I2_REQUESTS);
     for j in 0..I2_ROUNDS {
-        for (ki, q) in G.iter().enumerate() {
-            let k = ki + 1;
-            let at = Duration::from_millis(4_000 * j + 500 * k as u64);
+        for (ki, text) in GATE_QUERIES.iter().enumerate() {
+            let query_number = ki + 1;
+            let at = Duration::from_millis(4_000 * j + 500 * query_number as u64);
             if let Some(left) = (start + at).checked_duration_since(Instant::now()) {
                 std::thread::sleep(left);
             }
@@ -594,22 +608,22 @@ fn run_i2(port: u16, start: Instant) -> Vec<I2Rec> {
             handles.push(std::thread::spawn(move || {
                 let sent = Instant::now();
                 let sent_ms = sent.duration_since(start).as_millis() as u64;
-                let r = try_http(
+                let response = try_http(
                     port,
                     "GET",
-                    &format!("/api/v1/query?query={}", encode(q)),
+                    &format!("/api/v1/query?query={}", encode(text)),
                     &[],
                     b"",
                 );
                 let ms = sent.elapsed().as_secs_f64() * 1000.0;
-                let (status, error) = match r {
-                    Some(r) if r.status == 200 => (200, String::new()),
-                    Some(r) => (r.status, r.body.chars().take(200).collect()),
+                let (status, error) = match response {
+                    Some(response) if response.status == 200 => (200, String::new()),
+                    Some(response) => (response.status, response.body.chars().take(200).collect()),
                     None => (0, "no response".to_string()),
                 };
                 recs.lock().expect("i2").push(I2Rec {
-                    j,
-                    k,
+                    round: j,
+                    query_number,
                     sent_ms,
                     status,
                     ms,
@@ -618,23 +632,25 @@ fn run_i2(port: u16, start: Instant) -> Vec<I2Rec> {
             }));
         }
     }
-    for h in handles {
-        h.join().expect("an I2 request thread");
+    for handle in handles {
+        handle.join().expect("an I2 request thread");
     }
     let mut out = std::mem::take(&mut *recs.lock().expect("i2"));
-    out.sort_by_key(|r| (r.j, r.k));
+    out.sort_by_key(|r| (r.round, r.query_number));
     out
 }
 
-async fn run_phase(n: usize, on: bool, series: &[Series], out: &Path) -> Phase {
+async fn run_phase(number: usize, on: bool, series: &[Series], out: &Path) -> Phase {
     let a_port: u16 = 31_960;
     let z_port: u16 = 31_961;
-    let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db(&format!("pulsus_recent_gate_p{n}")))
-        .await;
-    // A single entry runs membership: its listener binds the entry. Below
-    // 32768, where the ports the kernel lends to outgoing connections start.
-    let a_entry = format!("a=127.0.0.1:{}", a_port - 10_000);
-    let a = Server::spawn(
+    let a_peer_port: u16 = 31_850;
+    let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db(&format!(
+        "pulsus_recent_gate_p{number}"
+    )))
+    .await;
+    // A single entry runs membership: its listener binds the entry.
+    let a_entry = format!("a=127.0.0.1:{a_peer_port}");
+    let a_server = Server::spawn(
         a_port,
         &db,
         &[
@@ -642,17 +658,17 @@ async fn run_phase(n: usize, on: bool, series: &[Series], out: &Path) -> Phase {
             ("PULSUS_PEER_SELF", "a"),
         ],
     );
-    let z = Server::spawn(z_port, &db, &[]);
-    let loaded_to = if on { a.port } else { z.port };
+    let z_server = Server::spawn(z_port, &db, &[]);
+    let loaded_to = if on { a_server.port } else { z_server.port };
     eprintln!(
-        "[gate] phase {n} {}: loading port {loaded_to}",
+        "[gate] phase {number} {}: loading port {loaded_to}",
         if on { "on" } else { "off" }
     );
 
     let mut bodies = chunks(series);
     let mut pushes = Vec::new();
     let mut snaps = Vec::new();
-    let loaded: &Server = if on { &a } else { &z };
+    let loaded: &Server = if on { &a_server } else { &z_server };
     let started = Instant::now();
     let mut last_stamp = 0;
     let mut i2 = Vec::new();
@@ -697,7 +713,7 @@ async fn run_phase(n: usize, on: bool, series: &[Series], out: &Path) -> Phase {
                 };
                 let at_ms = now_ms();
                 let t0 = Instant::now();
-                let r = http(
+                let response = http(
                     loaded_to,
                     "POST",
                     "/api/v1/write",
@@ -710,31 +726,31 @@ async fn run_phase(n: usize, on: bool, series: &[Series], out: &Path) -> Phase {
                     tick,
                     at_ms,
                     ms,
-                    status: r.status,
+                    status: response.status,
                 });
             }
         }
         // P starts only after every I2 request has returned.
-        if let Some(t) = i2_thread {
-            i2 = t.join().expect("the I2 schedule");
+        if let Some(schedule) = i2_thread {
+            i2 = schedule.join().expect("the I2 schedule");
         }
     });
 
     let mut pairs = Vec::new();
     if on {
-        settle(&a, &z, series.len() as f64);
-        let t = last_stamp;
+        settle(&a_server, &z_server, series.len() as f64);
+        let stamp_ms = last_stamp;
         let served = "pulsus_recent_requests_total{outcome=\"served\"}";
         let count = "pulsus_recent_request_bytes_count";
         let within = format!("pulsus_recent_request_bytes_bucket{{le=\"{WARN_BUCKET}\"}}");
-        for (qi, q) in G.iter().enumerate() {
+        for (qi, text) in GATE_QUERIES.iter().enumerate() {
             for _ in 0..PAIRS {
-                let before = a.metrics();
-                let (ra, a_ms) = a.query(q, t);
-                let after = a.metrics();
-                let (rz, z_ms) = z.query(q, t);
+                let before = a_server.metrics();
+                let (ra, a_ms) = a_server.query(text, stamp_ms);
+                let after = a_server.metrics();
+                let (rz, z_ms) = z_server.query(text, stamp_ms);
                 pairs.push(Pair {
-                    q: qi,
+                    query_index: qi,
                     a_ok: ra.status == 200,
                     z_ok: rz.status == 200,
                     same: ra.body == rz.body,
@@ -748,7 +764,7 @@ async fn run_phase(n: usize, on: bool, series: &[Series], out: &Path) -> Phase {
                     z_ms,
                 });
                 if ra.body != rz.body {
-                    let dir = out.join(format!("phase{n}-differ"));
+                    let dir = out.join(format!("phase{number}-differ"));
                     std::fs::create_dir_all(&dir).expect("dir");
                     std::fs::write(dir.join(format!("g{}-a.json", qi + 1)), &ra.body)
                         .expect("write");
@@ -759,7 +775,7 @@ async fn run_phase(n: usize, on: bool, series: &[Series], out: &Path) -> Phase {
         }
     }
     let phase = Phase {
-        n,
+        number,
         on,
         pushes,
         snaps,
@@ -768,18 +784,18 @@ async fn run_phase(n: usize, on: bool, series: &[Series], out: &Path) -> Phase {
         pairs,
     };
     write_phase(&phase, &db, out).await;
-    drop((a, z));
+    drop((a_server, z_server));
     phase
 }
 
 /// Waits until both servers' label caches list `series` series on two reads
 /// 2 s apart.
-fn settle(a: &Server, z: &Server, series: f64) {
+fn settle(a_server: &Server, z_server: &Server, series: f64) {
     let deadline = Instant::now() + Duration::from_secs(600);
     let mut agreed = 0;
     while agreed < 2 {
-        let both = a.metric("pulsus_label_cache_series_count") == series
-            && z.metric("pulsus_label_cache_series_count") == series;
+        let both = a_server.metric("pulsus_label_cache_series_count") == series
+            && z_server.metric("pulsus_label_cache_series_count") == series;
         agreed = if both { agreed + 1 } else { 0 };
         assert!(Instant::now() < deadline, "the label caches never settled");
         if agreed < 2 {
@@ -791,7 +807,7 @@ fn settle(a: &Server, z: &Server, series: f64) {
 /// Per statement comment: statements, rows read, bytes read, CPU
 /// microseconds — once the query log stops changing.
 async fn query_log(db: &str, ids: &[String]) -> BTreeMap<String, (u64, u64, u64, u64)> {
-    let c = ChClient::new(live_db::conn_config(db))
+    let client = ChClient::new(live_db::conn_config(db))
         .await
         .expect("connect");
     let mut out = BTreeMap::new();
@@ -810,14 +826,15 @@ async fn query_log(db: &str, ids: &[String]) -> BTreeMap<String, (u64, u64, u64,
         );
         let mut previous: Option<Vec<String>> = None;
         let rows = loop {
-            c.execute(
-                "SYSTEM FLUSH LOGS",
-                &QuerySettings::new(),
-                Idempotency::Idempotent,
-            )
-            .await
-            .expect("flush logs");
-            let mut rows = c
+            client
+                .execute(
+                    "SYSTEM FLUSH LOGS",
+                    &QuerySettings::new(),
+                    Idempotency::Idempotent,
+                )
+                .await
+                .expect("flush logs");
+            let mut rows = client
                 .query_strings(&sql, &QuerySettings::new())
                 .await
                 .expect("the query log");
@@ -828,15 +845,15 @@ async fn query_log(db: &str, ids: &[String]) -> BTreeMap<String, (u64, u64, u64,
             previous = Some(rows);
             tokio::time::sleep(Duration::from_millis(500)).await;
         };
-        for r in rows {
-            let f: Vec<&str> = r.split('\t').collect();
+        for row in rows {
+            let fields: Vec<&str> = row.split('\t').collect();
             out.insert(
-                f[0].to_string(),
+                fields[0].to_string(),
                 (
-                    f[1].parse().expect("n"),
-                    f[2].parse().expect("rows"),
-                    f[3].parse().expect("bytes"),
-                    f[4].parse().expect("cpu"),
+                    fields[1].parse().expect("n"),
+                    fields[2].parse().expect("rows"),
+                    fields[3].parse().expect("bytes"),
+                    fields[4].parse().expect("cpu"),
                 ),
             );
         }
@@ -844,91 +861,106 @@ async fn query_log(db: &str, ids: &[String]) -> BTreeMap<String, (u64, u64, u64,
     out
 }
 
-/// Phase `n`'s raw figures, and its pairs' statements, under `out`.
-async fn write_phase(p: &Phase, db: &live_db::ScopedDb, out: &Path) {
-    let tag = format!("phase{}-{}", p.n, if p.on { "on" } else { "off" });
-    let mut s = String::from("tick\tat_ms\tpush_ms\tstatus\n");
-    for r in &p.pushes {
-        writeln!(s, "{}\t{}\t{:.3}\t{}", r.tick, r.at_ms, r.ms, r.status).expect("fmt");
+/// `phase`'s raw figures, and its pairs' statements, under `out`.
+async fn write_phase(phase: &Phase, db: &live_db::ScopedDb, out: &Path) {
+    let tag = format!(
+        "phase{}-{}",
+        phase.number,
+        if phase.on { "on" } else { "off" }
+    );
+    let mut table = String::from("tick\tat_ms\tpush_ms\tstatus\n");
+    for record in &phase.pushes {
+        writeln!(
+            table,
+            "{}\t{}\t{:.3}\t{}",
+            record.tick, record.at_ms, record.ms, record.status
+        )
+        .expect("fmt");
     }
-    std::fs::write(out.join(format!("{tag}-pushes.tsv")), s).expect("write");
-    let mut s = String::from(
+    std::fs::write(out.join(format!("{tag}-pushes.tsv")), table).expect("write");
+    let mut table = String::from(
         "tick\tcpu_s\tch_cpu_s\tingest_rows\tregistrations\toffered\trss_bytes\trecent_bytes\trecent_series\tevictions\tcommit_le_5ms\tcommit_count\trequest_bytes_count\n",
     );
-    for (tick, x) in [I1_FROM, I2_FROM, END].iter().zip(&p.snaps) {
+    for (tick, snap) in [I1_FROM, I2_FROM, END].iter().zip(&phase.snaps) {
         writeln!(
-            s,
+            table,
             "{tick}\t{:.2}\t{:.2}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            x.cpu_s,
-            x.ch_cpu_s,
-            x.rows,
-            x.registrations,
-            x.offered,
-            x.rss,
-            x.recent_bytes,
-            x.recent_series,
-            x.evictions,
-            x.commit_le_5ms,
-            x.commit_count,
-            x.request_bytes_count
+            snap.cpu_s,
+            snap.ch_cpu_s,
+            snap.rows,
+            snap.registrations,
+            snap.offered,
+            snap.rss,
+            snap.recent_bytes,
+            snap.recent_series,
+            snap.evictions,
+            snap.commit_le_5ms,
+            snap.commit_count,
+            snap.request_bytes_count
         )
         .expect("fmt");
     }
-    std::fs::write(out.join(format!("{tag}-snapshots.tsv")), s).expect("write");
-    let mut s = String::from("round\tg\tsent_ms\tstatus\tms\terror\n");
-    for r in &p.i2 {
+    std::fs::write(out.join(format!("{tag}-snapshots.tsv")), table).expect("write");
+    let mut table = String::from("round\tg\tsent_ms\tstatus\tms\terror\n");
+    for record in &phase.i2 {
         writeln!(
-            s,
+            table,
             "{}\tG{}\t{}\t{}\t{:.3}\t{}",
-            r.j, r.k, r.sent_ms, r.status, r.ms, r.error
+            record.round,
+            record.query_number,
+            record.sent_ms,
+            record.status,
+            record.ms,
+            record.error
         )
         .expect("fmt");
     }
-    std::fs::write(out.join(format!("{tag}-i2-requests.tsv")), s).expect("write");
-    if p.pairs.is_empty() {
+    std::fs::write(out.join(format!("{tag}-i2-requests.tsv")), table).expect("write");
+    if phase.pairs.is_empty() {
         return;
     }
-    let ids: Vec<String> = p
+    let ids: Vec<String> = phase
         .pairs
         .iter()
         .flat_map(|x| [x.a_id.clone(), x.z_id.clone()])
         .collect();
     let log = query_log(db.name(), &ids).await;
-    let mut s = String::from(
+    let mut table = String::from(
         "g\ttime_ms\ta_ok\tz_ok\tsame_body\ta_served_moved\ta_other_moved\ta_bytes_observations\ta_bytes_within_warn\ta_statements\tz_statements\tz_read_rows\tz_read_bytes\tz_cpu_us\ta_ms\tz_ms\n",
     );
-    for x in &p.pairs {
-        let a = log.get(&x.a_id).copied().unwrap_or_default();
-        let z = log.get(&x.z_id).copied().unwrap_or_default();
+    for pair in &phase.pairs {
+        let a_figures = log.get(&pair.a_id).copied().unwrap_or_default();
+        let z_figures = log.get(&pair.z_id).copied().unwrap_or_default();
         writeln!(
-            s,
+            table,
             "G{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{:.3}",
-            x.q + 1,
-            p.last_stamp,
-            x.a_ok,
-            x.z_ok,
-            x.same,
-            x.served_moved,
-            x.other_moved,
-            x.bytes_observations,
-            x.bytes_within_warn,
-            a.0,
-            z.0,
-            z.1,
-            z.2,
-            z.3,
-            x.a_ms,
-            x.z_ms
+            pair.query_index + 1,
+            phase.last_stamp,
+            pair.a_ok,
+            pair.z_ok,
+            pair.same,
+            pair.served_moved,
+            pair.other_moved,
+            pair.bytes_observations,
+            pair.bytes_within_warn,
+            a_figures.0,
+            z_figures.0,
+            z_figures.1,
+            z_figures.2,
+            z_figures.3,
+            pair.a_ms,
+            pair.z_ms
         )
         .expect("fmt");
     }
-    std::fs::write(out.join(format!("{tag}-pairs.tsv")), s).expect("write");
+    std::fs::write(out.join(format!("{tag}-pairs.tsv")), table).expect("write");
 }
 
 // -- the gate -------------------------------------------------------------
 
-fn interval(p: &Phase, from: usize, to: usize) -> impl Iterator<Item = &PushRec> {
-    p.pushes
+fn interval(phase: &Phase, from: usize, to: usize) -> impl Iterator<Item = &PushRec> {
+    phase
+        .pushes
         .iter()
         .filter(move |r| r.tick >= from && r.tick < to)
 }
@@ -971,17 +1003,17 @@ async fn the_recent_store_gate() {
         })
     };
     let mut phases = Vec::new();
-    for (n, on) in [(1, false), (2, true), (3, true), (4, false)] {
-        phases.push(run_phase(n, on, &series, &out).await);
+    for (number, on) in [(1, false), (2, true), (3, true), (4, false)] {
+        phases.push(run_phase(number, on, &series, &out).await);
     }
     sampling.store(false, Ordering::Relaxed);
     sampler.join().expect("the load sampler");
     let samples = std::mem::take(&mut *samples.lock().expect("samples"));
-    let mut s = String::from("at_ms\tload1\n");
-    for (at, l) in &samples {
-        writeln!(s, "{at}\t{l:.2}").expect("fmt");
+    let mut table = String::from("at_ms\tload1\n");
+    for (at, load) in &samples {
+        writeln!(table, "{at}\t{load:.2}").expect("fmt");
     }
-    std::fs::write(out.join("loadavg.tsv"), s).expect("write");
+    std::fs::write(out.join("loadavg.tsv"), table).expect("write");
 
     let mut verdict = String::from("condition\tfigure\tpass\n");
     let mut pass = true;
@@ -1007,70 +1039,85 @@ async fn the_recent_store_gate() {
     );
     let mut p99s: BTreeMap<(bool, &str), Vec<f64>> = BTreeMap::new();
     let mut totals: BTreeMap<(bool, &str), Vec<f64>> = BTreeMap::new();
-    for p in &phases {
-        let mode = if p.on { "on" } else { "off" };
+    for phase in &phases {
+        let mode = if phase.on { "on" } else { "off" };
         for (name, from, to, s0, s1, minutes) in [
             ("I1", I1_FROM, I2_FROM, 0usize, 1usize, 10.0),
             ("I2", I2_FROM, END, 1, 2, 5.0),
         ] {
-            let recs: Vec<&PushRec> = interval(p, from, to).collect();
+            let recs: Vec<&PushRec> = interval(phase, from, to).collect();
             let refused = recs.iter().filter(|r| r.status / 100 != 2).count();
-            let (a, b) = (&p.snaps[s0], &p.snaps[s1]);
-            let offered = b.offered - a.offered;
-            let accepted = (b.rows - a.rows) - (b.registrations - a.registrations);
+            let (from_snap, to_snap) = (&phase.snaps[s0], &phase.snaps[s1]);
+            let offered = to_snap.offered - from_snap.offered;
+            let accepted =
+                (to_snap.rows - from_snap.rows) - (to_snap.registrations - from_snap.registrations);
             let pp = p99(recs.iter().map(|r| r.ms).collect());
-            let server = (b.cpu_s - a.cpu_s) / minutes;
-            let ch = (b.ch_cpu_s - a.ch_cpu_s) / minutes;
-            let commits = b.commit_count - a.commit_count;
+            let server = (to_snap.cpu_s - from_snap.cpu_s) / minutes;
+            let ch = (to_snap.ch_cpu_s - from_snap.ch_cpu_s) / minutes;
+            let commits = to_snap.commit_count - from_snap.commit_count;
             let share = if commits > 0.0 {
-                (b.commit_le_5ms - a.commit_le_5ms) / commits
+                (to_snap.commit_le_5ms - from_snap.commit_le_5ms) / commits
             } else {
                 f64::NAN
             };
             let i2_ok = if name == "I2" {
-                p.i2.iter().filter(|r| r.status == 200).count().to_string()
+                phase
+                    .i2
+                    .iter()
+                    .filter(|r| r.status == 200)
+                    .count()
+                    .to_string()
             } else {
                 "-".to_string()
             };
             writeln!(
                 summary,
                 "{}\t{mode}\t{name}\t{}\t{refused}\t{offered}\t{accepted}\t{pp:.3}\t{server:.3}\t{ch:.3}\t{:.3}\t{share:.4}\t{i2_ok}",
-                p.n,
+                phase.number,
                 recs.len(),
                 server + ch
             )
             .expect("fmt");
-            p99s.entry((p.on, name)).or_default().push(pp);
-            totals.entry((p.on, name)).or_default().push(server + ch);
+            p99s.entry((phase.on, name)).or_default().push(pp);
+            totals
+                .entry((phase.on, name))
+                .or_default()
+                .push(server + ch);
             judge(
                 &mut verdict,
-                format!("phase {} {name}: accepted rows = offered rows", p.n),
+                format!(
+                    "phase {} {name}: accepted rows = offered rows",
+                    phase.number
+                ),
                 format!("{accepted} of {offered}"),
                 accepted == offered as f64,
             );
             judge(
                 &mut verdict,
-                format!("phase {} {name}: no push refused", p.n),
+                format!("phase {} {name}: no push refused", phase.number),
                 format!("{refused} refused"),
                 refused == 0,
             );
-            if p.on && name == "I1" {
+            if phase.on && name == "I1" {
                 judge(
                     &mut verdict,
-                    format!("phase {} I1: commit p99 <= 5 ms", p.n),
+                    format!("phase {} I1: commit p99 <= 5 ms", phase.number),
                     format!("{share:.4} of {commits} commits at most 5 ms"),
                     share >= 0.99,
                 );
             }
             if name == "I2" {
-                let ok = p.i2.len() == I2_REQUESTS && p.i2.iter().all(|r| r.status == 200);
+                let ok = phase.i2.len() == I2_REQUESTS && phase.i2.iter().all(|r| r.status == 200);
                 judge(
                     &mut verdict,
-                    format!("phase {} I2: all {I2_REQUESTS} scheduled requests 200", p.n),
+                    format!(
+                        "phase {} I2: all {I2_REQUESTS} scheduled requests 200",
+                        phase.number
+                    ),
                     format!(
                         "{} returned, {} with 200",
-                        p.i2.len(),
-                        p.i2.iter().filter(|r| r.status == 200).count()
+                        phase.i2.len(),
+                        phase.i2.iter().filter(|r| r.status == 200).count()
                     ),
                     ok,
                 );
@@ -1114,28 +1161,28 @@ async fn the_recent_store_gate() {
         );
     }
     let rss = |on: bool| {
-        let v: Vec<f64> = phases
+        let values: Vec<f64> = phases
             .iter()
             .filter(|p| p.on == on)
             .map(|p| p.snaps[1].rss as f64)
             .collect();
-        mean(&v)
+        mean(&values)
     };
     let mut recent_bytes = Vec::new();
-    for p in phases.iter().filter(|p| p.on) {
-        let s = &p.snaps[1];
-        recent_bytes.push(s.recent_bytes);
+    for phase in phases.iter().filter(|p| p.on) {
+        let snap = &phase.snaps[1];
+        recent_bytes.push(snap.recent_bytes);
         judge(
             &mut verdict,
             format!(
                 "phase {} minute 15: no eviction, recent bytes <= {BUDGET}",
-                p.n
+                phase.number
             ),
             format!(
                 "evictions {}, bytes {}, series {}",
-                s.evictions, s.recent_bytes, s.recent_series
+                snap.evictions, snap.recent_bytes, snap.recent_series
             ),
-            s.evictions == 0.0 && s.recent_bytes <= BUDGET as f64,
+            snap.evictions == 0.0 && snap.recent_bytes <= BUDGET as f64,
         );
     }
     let (rss_on, rss_off) = (rss(true), rss(false));
@@ -1152,37 +1199,38 @@ async fn the_recent_store_gate() {
     );
     let (mut served_ok, mut bytes_ok) = (true, true);
     let (mut served_bad, mut bytes_bad) = (Vec::new(), Vec::new());
-    for qi in 0..G.len() {
+    for qi in 0..GATE_QUERIES.len() {
         let (mut rows, mut bytes, mut cpu, mut zw, mut aw) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for p in phases.iter().filter(|p| p.on) {
-            let text = std::fs::read_to_string(out.join(format!("phase{}-on-pairs.tsv", p.n)))
-                .expect("pairs");
+        for phase in phases.iter().filter(|p| p.on) {
+            let text =
+                std::fs::read_to_string(out.join(format!("phase{}-on-pairs.tsv", phase.number)))
+                    .expect("pairs");
             for line in text.lines().skip(1) {
-                let f: Vec<&str> = line.split('\t').collect();
-                if f[0] != format!("G{}", qi + 1) {
+                let fields: Vec<&str> = line.split('\t').collect();
+                if fields[0] != format!("G{}", qi + 1) {
                     continue;
                 }
-                let served = f[2] == "true"
-                    && f[3] == "true"
-                    && f[4] == "true"
-                    && f[5] == "1"
-                    && f[6] == "0"
-                    && f[9] == "0"
-                    && f[10].parse::<u64>().expect("z statements") >= 1;
+                let served = fields[2] == "true"
+                    && fields[3] == "true"
+                    && fields[4] == "true"
+                    && fields[5] == "1"
+                    && fields[6] == "0"
+                    && fields[9] == "0"
+                    && fields[10].parse::<u64>().expect("z statements") >= 1;
                 if !served {
                     served_ok = false;
-                    served_bad.push(format!("phase {} {}", p.n, f[0]));
+                    served_bad.push(format!("phase {} {}", phase.number, fields[0]));
                 }
-                if !(f[7] == "1" && f[8] == "1") {
+                if !(fields[7] == "1" && fields[8] == "1") {
                     bytes_ok = false;
-                    bytes_bad.push(format!("phase {} {}", p.n, f[0]));
+                    bytes_bad.push(format!("phase {} {}", phase.number, fields[0]));
                 }
-                rows.push(f[11].parse::<f64>().expect("rows"));
-                bytes.push(f[12].parse::<f64>().expect("bytes"));
-                cpu.push(f[13].parse::<f64>().expect("cpu") / 1000.0);
-                aw.push(f[14].parse::<f64>().expect("a ms"));
-                zw.push(f[15].parse::<f64>().expect("z ms"));
+                rows.push(fields[11].parse::<f64>().expect("rows"));
+                bytes.push(fields[12].parse::<f64>().expect("bytes"));
+                cpu.push(fields[13].parse::<f64>().expect("cpu") / 1000.0);
+                aw.push(fields[14].parse::<f64>().expect("a ms"));
+                zw.push(fields[15].parse::<f64>().expect("z ms"));
             }
         }
         writeln!(
@@ -1202,8 +1250,8 @@ async fn the_recent_store_gate() {
             "all 320 pairs".to_string()
         } else {
             let mut counts: BTreeMap<&String, usize> = BTreeMap::new();
-            for b in bad {
-                *counts.entry(b).or_default() += 1;
+            for pair in bad {
+                *counts.entry(pair).or_default() += 1;
             }
             counts
                 .iter()
@@ -1268,8 +1316,9 @@ const TAIL_N_G: [u64; 8] = [1; 8];
 /// The rank of a `_bucket` series' `le` among its metric's distinct `le`
 /// values, ascending, `+Inf` last; `None` for any other series.
 fn bucket_ranks(series: &[Series]) -> Vec<Option<usize>> {
-    let le_of = |s: &Series| {
-        s.labels
+    let le_of = |series: &Series| {
+        series
+            .labels
             .iter()
             .find(|(k, _)| k == "le")
             .map(|(_, v)| v.clone())
@@ -1282,11 +1331,11 @@ fn bucket_ranks(series: &[Series]) -> Vec<Option<usize>> {
         }
     };
     let mut per_metric: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    for s in series {
-        if s.name.ends_with("_bucket")
-            && let Some(le) = le_of(s)
+    for series in series {
+        if series.name.ends_with("_bucket")
+            && let Some(le) = le_of(series)
         {
-            per_metric.entry(&s.name).or_default().push(le);
+            per_metric.entry(&series.name).or_default().push(le);
         }
     }
     for les in per_metric.values_mut() {
@@ -1295,22 +1344,24 @@ fn bucket_ranks(series: &[Series]) -> Vec<Option<usize>> {
     }
     series
         .iter()
-        .map(|s| {
-            if !s.name.ends_with("_bucket") {
+        .map(|series| {
+            if !series.name.ends_with("_bucket") {
                 return None;
             }
-            let le = le_of(s)?;
-            per_metric[s.name.as_str()].iter().position(|x| *x == le)
+            let le = le_of(series)?;
+            per_metric[series.name.as_str()]
+                .iter()
+                .position(|x| *x == le)
         })
         .collect()
 }
 
-/// Sample `k` of series `i`: the stage 1 value, except that a bucket takes
-/// `k · (1 + rank)`, so buckets are cumulative.
-fn tail_value(s: &Series, rank: Option<usize>, i: usize, k: usize) -> f64 {
+/// Sample `round` of series `i`: the stage 1 value, except that a bucket
+/// takes `round · (1 + rank)`, so buckets are cumulative.
+fn tail_value(series: &Series, rank: Option<usize>, i: usize, round: usize) -> f64 {
     match rank {
-        Some(r) => (k * (1 + r)) as f64,
-        None => value(&s.name, i, k),
+        Some(rank) => (round * (1 + rank)) as f64,
+        None => value(&series.name, i, round),
     }
 }
 
@@ -1344,8 +1395,8 @@ fn tail_load(
     use pulsus_write::protocols::remote_write::{Label, Sample, TimeSeries};
     // Per server: its series' indices, chunked, and the bodies' series.
     let mut parts: Vec<Vec<(Vec<usize>, Vec<TimeSeries>)>> = Vec::new();
-    for s in 0..3 {
-        let idx: Vec<usize> = (0..series.len()).filter(|i| i % 3 == s).collect();
+    for server in 0..3 {
+        let idx: Vec<usize> = (0..series.len()).filter(|i| i % 3 == server).collect();
         parts.push(
             idx.chunks(PER_PUSH)
                 .map(|chunk| {
@@ -1392,10 +1443,11 @@ fn tail_load(
                     scope.spawn(move || {
                         let mut recs = Vec::new();
                         for (idx, ts) in chunks.iter_mut() {
-                            for (j, t) in ts.iter_mut().enumerate() {
+                            for (j, one_series) in ts.iter_mut().enumerate() {
                                 let i = idx[j];
-                                t.samples[0].value = tail_value(&series[i], ranks[i], i, round);
-                                t.samples[0].timestamp = stamp;
+                                one_series.samples[0].value =
+                                    tail_value(&series[i], ranks[i], i, round);
+                                one_series.samples[0].timestamp = stamp;
                             }
                             let body = {
                                 use prost::Message;
@@ -1432,8 +1484,8 @@ fn tail_load(
                 })
                 .collect();
             let mut ok = true;
-            for h in handles {
-                let recs = h.join().expect("a push thread");
+            for handle in handles {
+                let recs = handle.join().expect("a push thread");
                 ok &= recs.iter().all(|r| r.status / 100 == 2);
                 load.pushes.lock().expect("pushes").extend(recs);
             }
@@ -1450,7 +1502,7 @@ fn tail_load(
 struct TailRec {
     run: usize,
     round: usize,
-    g: usize,
+    query_index: usize,
     side: char,
     t_ms: i64,
     status: u16,
@@ -1479,14 +1531,15 @@ fn phase_lines(out: &Path) -> Vec<[f64; 4]> {
         .unwrap_or_default()
         .lines()
         .filter_map(|l| {
-            let v: Vec<f64> = l.split('\t').filter_map(|x| x.parse().ok()).collect();
-            <[f64; 4]>::try_from(v).ok()
+            let values: Vec<f64> = l.split('\t').filter_map(|x| x.parse().ok()).collect();
+            <[f64; 4]>::try_from(values).ok()
         })
         .collect()
 }
 
-fn header_of(r: &Resp, name: &str) -> Option<String> {
-    r.headers
+fn header_of(response: &Resp, name: &str) -> Option<String> {
+    response
+        .headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(name))
         .map(|(_, v)| v.clone())
@@ -1494,85 +1547,86 @@ fn header_of(r: &Resp, name: &str) -> Option<String> {
 
 fn digest(body: &str) -> u64 {
     use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    body.hash(&mut h);
-    h.finish()
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    body.hash(&mut hasher);
+    hasher.finish()
 }
 
-/// G `g` as a one-hour range ending at `t`, on `port`; returns the
-/// response and its wall milliseconds.
-fn tail_query(port: u16, g: usize, t: i64) -> (Resp, f64) {
+/// G `query_index` as a one-hour range ending at `stamp_ms`, on `port`;
+/// returns the response and its wall milliseconds.
+fn tail_query(port: u16, query_index: usize, stamp_ms: i64) -> (Resp, f64) {
     let started = Instant::now();
-    let r = http(
+    let response = http(
         port,
         "GET",
         &format!(
             "/api/v1/query_range?query={}&start={}&end={}&step=15",
-            encode(G[g]),
-            secs(t - 3_600_000),
-            secs(t)
+            encode(GATE_QUERIES[query_index]),
+            secs(stamp_ms - 3_600_000),
+            secs(stamp_ms)
         ),
         &[],
         b"",
     );
-    (r, started.elapsed().as_secs_f64() * 1000.0)
+    (response, started.elapsed().as_secs_f64() * 1000.0)
 }
 
 const TAIL_SERVED: &str = "pulsus_recent_range_requests_total{outcome=\"served\"}";
 
-/// One request of G `g` at `t` on `server` (A when `a`), recorded.
+/// One request of G `query_index` at `stamp_ms` on `server` (A when `on_a`),
+/// recorded.
 #[allow(clippy::too_many_arguments)]
 fn tail_ask(
     server: &Server,
-    a: bool,
+    on_a: bool,
     run: usize,
     round: usize,
-    g: usize,
-    t: i64,
+    query_index: usize,
+    stamp_ms: i64,
     out: &Path,
     recs: &mut Vec<TailRec>,
 ) -> String {
     let within = format!("pulsus_recent_request_bytes_bucket{{le=\"{WARN_BUCKET}\"}}");
-    let before = a.then(|| server.metrics());
-    let phases_before = if a { phase_lines(out).len() } else { 0 };
-    let (r, ms) = tail_query(server.port, g, t);
-    let after = a.then(|| server.metrics());
-    let phases = a
+    let before = on_a.then(|| server.metrics());
+    let phases_before = if on_a { phase_lines(out).len() } else { 0 };
+    let (response, ms) = tail_query(server.port, query_index, stamp_ms);
+    let after = on_a.then(|| server.metrics());
+    let phases = on_a
         .then(|| phase_lines(out))
         .filter(|l| l.len() == phases_before + 1)
         .and_then(|l| l.last().copied());
     let delta = |name: &str| match (&before, &after) {
-        (Some(b), Some(x)) => metric_in(x, name) - metric_in(b, name),
+        (Some(before), Some(after)) => metric_in(after, name) - metric_in(before, name),
         _ => 0.0,
     };
-    let annotated = serde_json::from_str::<serde_json::Value>(&r.body)
+    let annotated = serde_json::from_str::<serde_json::Value>(&response.body)
         .is_ok_and(|v| v.get("warnings").is_some() || v.get("infos").is_some());
-    if r.status != 200 {
+    if response.status != 200 {
         let dir = out.join("tail-errors");
         std::fs::create_dir_all(&dir).expect("dir");
         std::fs::write(
             dir.join(format!(
                 "run{run}-round{round}-g{}-{}.txt",
-                g + 1,
-                if a { 'a' } else { 'z' }
+                query_index + 1,
+                if on_a { 'a' } else { 'z' }
             )),
-            &r.body,
+            &response.body,
         )
         .expect("write");
     }
     recs.push(TailRec {
         run,
         round,
-        g,
-        side: if a { 'A' } else { 'Z' },
-        t_ms: t,
-        status: r.status,
-        read_cache: header_of(&r, "x-pulsus-read-cache").unwrap_or_default(),
-        through: header_of(&r, "x-pulsus-read-cache-through").is_some(),
-        recent: header_of(&r, "x-pulsus-recent").unwrap_or_default(),
+        query_index,
+        side: if on_a { 'A' } else { 'Z' },
+        t_ms: stamp_ms,
+        status: response.status,
+        read_cache: header_of(&response, "x-pulsus-read-cache").unwrap_or_default(),
+        through: header_of(&response, "x-pulsus-read-cache-through").is_some(),
+        recent: header_of(&response, "x-pulsus-recent").unwrap_or_default(),
         annotated,
-        digest: digest(&r.body),
-        id: query_id(&r),
+        digest: digest(&response.body),
+        id: query_id(&response),
         ms,
         load1: load_average(),
         bytes_observations: delta("pulsus_recent_request_bytes_count"),
@@ -1580,13 +1634,13 @@ fn tail_ask(
         served_moved: delta(TAIL_SERVED),
         phases,
     });
-    r.body
+    response.body
 }
 
 /// Per statement comment: statements, rows read, bytes read, CPU
 /// microseconds and wall milliseconds, once the query log stops changing.
 async fn tail_query_log(db: &str, ids: &[String]) -> BTreeMap<String, [u64; 5]> {
-    let c = ChClient::new(live_db::conn_config(db))
+    let client = ChClient::new(live_db::conn_config(db))
         .await
         .expect("connect");
     let mut out = BTreeMap::new();
@@ -1607,14 +1661,15 @@ async fn tail_query_log(db: &str, ids: &[String]) -> BTreeMap<String, [u64; 5]> 
         );
         let mut previous: Option<Vec<String>> = None;
         let rows = loop {
-            c.execute(
-                "SYSTEM FLUSH LOGS",
-                &QuerySettings::new(),
-                Idempotency::Idempotent,
-            )
-            .await
-            .expect("flush logs");
-            let mut rows = c
+            client
+                .execute(
+                    "SYSTEM FLUSH LOGS",
+                    &QuerySettings::new(),
+                    Idempotency::Idempotent,
+                )
+                .await
+                .expect("flush logs");
+            let mut rows = client
                 .query_strings(&sql, &QuerySettings::new())
                 .await
                 .expect("the query log");
@@ -1625,10 +1680,13 @@ async fn tail_query_log(db: &str, ids: &[String]) -> BTreeMap<String, [u64; 5]> 
             previous = Some(rows);
             tokio::time::sleep(Duration::from_millis(500)).await;
         };
-        for r in rows {
-            let f: Vec<&str> = r.split('\t').collect();
-            let n = |i: usize| f[i].parse::<u64>().expect("a figure");
-            out.insert(f[0].to_string(), [n(1), n(2), n(3), n(4), n(5)]);
+        for row in rows {
+            let fields: Vec<&str> = row.split('\t').collect();
+            let figure = |i: usize| fields[i].parse::<u64>().expect("a figure");
+            out.insert(
+                fields[0].to_string(),
+                [figure(1), figure(2), figure(3), figure(4), figure(5)],
+            );
         }
     }
     out
@@ -1697,10 +1755,10 @@ async fn the_recent_tail_gate() {
             Server::launch(port, &db, &env)
         })
         .collect();
-    let z = Server::launch(z_port, &db, &[]);
-    Server::wait_ready(&[&abc[0], &abc[1], &abc[2], &z]);
-    let (a, b, c) = (&abc[0], &abc[1], &abc[2]);
-    let all = [a, b, c, &z];
+    let z_server = Server::launch(z_port, &db, &[]);
+    Server::wait_ready(&[&abc[0], &abc[1], &abc[2], &z_server]);
+    let (a_server, b_server, c_server) = (&abc[0], &abc[1], &abc[2]);
+    let all = [a_server, b_server, c_server, &z_server];
 
     // The load average, every 10 s, for the whole run.
     let sampling = Arc::new(AtomicBool::new(true));
@@ -1733,13 +1791,13 @@ async fn the_recent_tail_gate() {
     let mut runs: Vec<(Vec<f64>, Vec<f64>, f64)> = Vec::new();
     let mut fill_ok = true;
     let mut rss: Vec<u64> = Vec::new();
-    let peer_metrics = |s: &Server| {
-        let m = s.metrics();
+    let peer_metrics = |server: &Server| {
+        let metrics = server.metrics();
         [
-            metric_in(&m, "pulsus_peer_serve_cpu_seconds_sum"),
-            metric_in(&m, "pulsus_peer_serve_cpu_seconds_count"),
-            metric_in(&m, "pulsus_peer_bytes_total{direction=\"sent\"}"),
-            metric_in(&m, "pulsus_peer_bytes_total{direction=\"received\"}"),
+            metric_in(&metrics, "pulsus_peer_serve_cpu_seconds_sum"),
+            metric_in(&metrics, "pulsus_peer_serve_cpu_seconds_count"),
+            metric_in(&metrics, "pulsus_peer_bytes_total{direction=\"sent\"}"),
+            metric_in(&metrics, "pulsus_peer_bytes_total{direction=\"received\"}"),
         ]
     };
     let mut peer_before = Vec::new();
@@ -1752,14 +1810,23 @@ async fn the_recent_tail_gate() {
         quiet.push((q0, cpu_of(&all), TAIL_QUIET_S as f64));
         eprintln!("[tail gate] fill");
         // The fill: G1-G8, A then Z, at the newest complete round.
-        let t = load
+        let stamp_ms = load
             .complete_stamp
             .load(Ordering::Relaxed)
             .div_euclid(15_000)
             * 15_000;
-        for g in 0..G.len() {
-            let ab = tail_ask(a, true, 0, 0, g, t, &out, &mut recs);
-            let zb = tail_ask(&z, false, 0, 0, g, t, &out, &mut recs);
+        for query_index in 0..GATE_QUERIES.len() {
+            let ab = tail_ask(a_server, true, 0, 0, query_index, stamp_ms, &out, &mut recs);
+            let zb = tail_ask(
+                &z_server,
+                false,
+                0,
+                0,
+                query_index,
+                stamp_ms,
+                &out,
+                &mut recs,
+            );
             fill_ok &= ab == zb;
         }
         peer_before = abc.iter().map(peer_metrics).collect();
@@ -1771,24 +1838,42 @@ async fn the_recent_tail_gate() {
             let r0 = cpu_of(&all);
             for round in 0..TAIL_ROUNDS {
                 sleep_until(run_start + Duration::from_secs(TAIL_ROUND_S * round as u64));
-                let t = load
+                let stamp_ms = load
                     .complete_stamp
                     .load(Ordering::Relaxed)
                     .div_euclid(15_000)
                     * 15_000;
-                for g in 0..G.len() {
-                    let ab = tail_ask(a, true, run, round, g, t, &out, &mut recs);
-                    let zb = tail_ask(&z, false, run, round, g, t, &out, &mut recs);
+                for query_index in 0..GATE_QUERIES.len() {
+                    let ab = tail_ask(
+                        a_server,
+                        true,
+                        run,
+                        round,
+                        query_index,
+                        stamp_ms,
+                        &out,
+                        &mut recs,
+                    );
+                    let zb = tail_ask(
+                        &z_server,
+                        false,
+                        run,
+                        round,
+                        query_index,
+                        stamp_ms,
+                        &out,
+                        &mut recs,
+                    );
                     if ab != zb {
                         let dir = out.join("tail-differ");
                         std::fs::create_dir_all(&dir).expect("dir");
                         std::fs::write(
-                            dir.join(format!("run{run}-round{round}-g{}-a.json", g + 1)),
+                            dir.join(format!("run{run}-round{round}-g{}-a.json", query_index + 1)),
                             &ab,
                         )
                         .expect("write");
                         std::fs::write(
-                            dir.join(format!("run{run}-round{round}-g{}-z.json", g + 1)),
+                            dir.join(format!("run{run}-round{round}-g{}-z.json", query_index + 1)),
                             &zb,
                         )
                         .expect("write");
@@ -1819,46 +1904,46 @@ async fn the_recent_tail_gate() {
     let stmt = |id: &str| log.get(id).copied().unwrap_or_default();
 
     // Raw figures.
-    let mut s = String::from("at_ms\tload1\n");
-    for (at, l) in &samples {
-        writeln!(s, "{at}\t{l:.2}").expect("fmt");
+    let mut table = String::from("at_ms\tload1\n");
+    for (at, load) in &samples {
+        writeln!(table, "{at}\t{load:.2}").expect("fmt");
     }
-    std::fs::write(out.join("tail-loadavg.tsv"), s).expect("write");
-    let mut s = String::from("round\tserver\tat_ms\tpush_ms\tstatus\n");
-    for p in load.pushes.lock().expect("pushes").iter() {
+    std::fs::write(out.join("tail-loadavg.tsv"), table).expect("write");
+    let mut table = String::from("round\tserver\tat_ms\tpush_ms\tstatus\n");
+    for push in load.pushes.lock().expect("pushes").iter() {
         writeln!(
-            s,
+            table,
             "{}\t{}\t{}\t{:.3}\t{}",
-            p.round, p.server, p.at_ms, p.ms, p.status
+            push.round, push.server, push.at_ms, push.ms, push.status
         )
         .expect("fmt");
     }
-    std::fs::write(out.join("tail-pushes.tsv"), s).expect("write");
-    let mut s = String::from(
+    std::fs::write(out.join("tail-pushes.tsv"), table).expect("write");
+    let mut table = String::from(
         "run\tround\tg\tside\tt_ms\tstatus\tread_cache\tthrough\trecent\tannotated\tdigest\tquery_id\twall_ms\tload1\tbytes_observations\tbytes_within_warn\tserved_moved\tstatements\tread_rows\tread_bytes\tch_cpu_us\tch_wall_ms\n",
     );
-    for r in &recs {
-        let st = stmt(&r.id);
+    for record in &recs {
+        let st = stmt(&record.id);
         writeln!(
-            s,
+            table,
             "{}\t{}\tG{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:016x}\t{}\t{:.3}\t{:.2}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            r.run,
-            r.round,
-            r.g + 1,
-            r.side,
-            r.t_ms,
-            r.status,
-            r.read_cache,
-            r.through,
-            r.recent,
-            r.annotated,
-            r.digest,
-            r.id,
-            r.ms,
-            r.load1,
-            r.bytes_observations,
-            r.bytes_within_warn,
-            r.served_moved,
+            record.run,
+            record.round,
+            record.query_index + 1,
+            record.side,
+            record.t_ms,
+            record.status,
+            record.read_cache,
+            record.through,
+            record.recent,
+            record.annotated,
+            record.digest,
+            record.id,
+            record.ms,
+            record.load1,
+            record.bytes_observations,
+            record.bytes_within_warn,
+            record.served_moved,
             st[0],
             st[1],
             st[2],
@@ -1867,49 +1952,49 @@ async fn the_recent_tail_gate() {
         )
         .expect("fmt");
     }
-    std::fs::write(out.join("tail-requests.tsv"), s).expect("write");
+    std::fs::write(out.join("tail-requests.tsv"), table).expect("write");
 
     // The CPU per refresh.
     let names = ["A", "B", "C", "Z"];
-    let q: Vec<f64> = (0..4)
+    let quiet_rate: Vec<f64> = (0..4)
         .map(|x| {
             quiet.iter().map(|(b, e, _)| e[x] - b[x]).sum::<f64>()
                 / quiet.iter().map(|(_, _, s)| s).sum::<f64>()
         })
         .collect();
-    let per_run = (TAIL_ROUNDS * G.len()) as f64;
+    let per_run = (TAIL_ROUNDS * GATE_QUERIES.len()) as f64;
     let mut cpu = String::from(
         "window\tseconds\tA_cpu_s\tB_cpu_s\tC_cpu_s\tZ_cpu_s\tm_r_s\tz_r_s\tz_ch_cpu_s\tload1_mean\n",
     );
     let load_between = |from: i64, to: i64| {
-        let v: Vec<f64> = samples
+        let values: Vec<f64> = samples
             .iter()
             .filter(|(at, _)| *at >= from && *at <= to)
             .map(|(_, l)| *l)
             .collect();
-        if v.is_empty() {
+        if values.is_empty() {
             f64::NAN
         } else {
-            v.iter().sum::<f64>() / v.len() as f64
+            values.iter().sum::<f64>() / values.len() as f64
         }
     };
     let (mut ms, mut zs) = (Vec::new(), Vec::new());
-    for (i, (b, e, secs_)) in quiet.iter().enumerate() {
+    for (i, (before, after, secs_)) in quiet.iter().enumerate() {
         writeln!(
             cpu,
             "quiet{}\t{secs_:.1}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t-\t-\t-\t-",
             i + 1,
-            e[0] - b[0],
-            e[1] - b[1],
-            e[2] - b[2],
-            e[3] - b[3]
+            after[0] - before[0],
+            after[1] - before[1],
+            after[2] - before[2],
+            after[3] - before[3]
         )
         .expect("fmt");
     }
-    for (i, (b, e, secs_)) in runs.iter().enumerate() {
+    for (i, (before, after, secs_)) in runs.iter().enumerate() {
         let run = i + 1;
         let m_r: f64 = (0..3)
-            .map(|x| (e[x] - b[x]) - q[x] * TAIL_RUN_S as f64)
+            .map(|x| (after[x] - before[x]) - quiet_rate[x] * TAIL_RUN_S as f64)
             .sum::<f64>()
             / per_run;
         let z_ch: f64 = recs
@@ -1917,7 +2002,8 @@ async fn the_recent_tail_gate() {
             .filter(|r| r.run == run && r.side == 'Z')
             .map(|r| stmt(&r.id)[3] as f64 / 1e6)
             .sum();
-        let z_r = ((e[3] - b[3]) - q[3] * TAIL_RUN_S as f64) / per_run + z_ch / per_run;
+        let z_r =
+            ((after[3] - before[3]) - quiet_rate[3] * TAIL_RUN_S as f64) / per_run + z_ch / per_run;
         let ats: Vec<i64> = recs
             .iter()
             .filter(|r| r.run == run)
@@ -1930,10 +2016,10 @@ async fn the_recent_tail_gate() {
         writeln!(
             cpu,
             "run{run}\t{secs_:.1}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{m_r:.6}\t{z_r:.6}\t{z_ch:.3}\t{lm:.2}",
-            e[0] - b[0],
-            e[1] - b[1],
-            e[2] - b[2],
-            e[3] - b[3]
+            after[0] - before[0],
+            after[1] - before[1],
+            after[2] - before[2],
+            after[3] - before[3]
         )
         .expect("fmt");
         ms.push(m_r);
@@ -1942,7 +2028,7 @@ async fn the_recent_tail_gate() {
     writeln!(
         cpu,
         "quiet_rate\t-\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t-\t-\t-\t-",
-        q[0], q[1], q[2], q[3]
+        quiet_rate[0], quiet_rate[1], quiet_rate[2], quiet_rate[3]
     )
     .expect("fmt");
     std::fs::write(out.join("tail-cpu.tsv"), cpu).expect("write");
@@ -1950,38 +2036,47 @@ async fn the_recent_tail_gate() {
     // Per G.
     let refreshes = |side: char, g: usize, run: usize| -> Vec<&TailRec> {
         recs.iter()
-            .filter(|r| r.run == run && r.side == side && r.g == g)
+            .filter(|r| r.run == run && r.side == side && r.query_index == g)
             .collect()
     };
     let mut per_g = String::from(
         "g\tz_median_rows\tz_median_bytes\tz_median_cpu_ms\tz_median_wall_ms\td_run1_ms\td_run2_ms\td_run3_ms\tmedian_d_ms\n",
     );
     let mut t4 = Vec::new();
-    for g in 0..G.len() {
+    for query_index in 0..GATE_QUERIES.len() {
         let zr: Vec<&TailRec> = (1..=TAIL_RUNS)
-            .flat_map(|run| refreshes('Z', g, run))
+            .flat_map(|run| refreshes('Z', query_index, run))
             .collect();
-        let d: Vec<f64> = (1..=TAIL_RUNS)
+        let difference: Vec<f64> = (1..=TAIL_RUNS)
             .map(|run| {
-                median(refreshes('A', g, run).iter().map(|r| r.ms).collect())
-                    - median(refreshes('Z', g, run).iter().map(|r| r.ms).collect())
+                median(
+                    refreshes('A', query_index, run)
+                        .iter()
+                        .map(|r| r.ms)
+                        .collect(),
+                ) - median(
+                    refreshes('Z', query_index, run)
+                        .iter()
+                        .map(|r| r.ms)
+                        .collect(),
+                )
             })
             .collect();
-        let md = median(d.clone());
+        let md = median(difference.clone());
         writeln!(
             per_g,
             "G{}\t{}\t{}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{md:.3}",
-            g + 1,
+            query_index + 1,
             median(zr.iter().map(|r| stmt(&r.id)[1] as f64).collect()),
             median(zr.iter().map(|r| stmt(&r.id)[2] as f64).collect()),
             median(zr.iter().map(|r| stmt(&r.id)[3] as f64 / 1000.0).collect()),
             median(zr.iter().map(|r| stmt(&r.id)[4] as f64).collect()),
-            d[0],
-            d[1],
-            d[2]
+            difference[0],
+            difference[1],
+            difference[2]
         )
         .expect("fmt");
-        t4.push((g, md));
+        t4.push((query_index, md));
     }
     std::fs::write(out.join("tail-per-query.tsv"), per_g).expect("write");
 
@@ -1990,12 +2085,12 @@ async fn the_recent_tail_gate() {
     let mut e3 = String::from(
         "g\trefreshes\twith_phases\tgather_ms\tpeers_ms\tmerge_ms\tevaluate_ms\trest_ms\twall_ms\n",
     );
-    for g in 0..G.len() {
-        let a: Vec<&TailRec> = (1..=TAIL_RUNS)
-            .flat_map(|run| refreshes('A', g, run))
+    for query_index in 0..GATE_QUERIES.len() {
+        let on_a: Vec<&TailRec> = (1..=TAIL_RUNS)
+            .flat_map(|run| refreshes('A', query_index, run))
             .collect();
         // Per timed refresh: the four phases, the rest and the wall.
-        let cols: Vec<[f64; 6]> = a
+        let cols: Vec<[f64; 6]> = on_a
             .iter()
             .filter_map(|r| {
                 r.phases
@@ -2012,8 +2107,8 @@ async fn the_recent_tail_gate() {
         writeln!(
             e3,
             "G{}\t{}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}",
-            g + 1,
-            a.len(),
+            query_index + 1,
+            on_a.len(),
             cols.len(),
             mean(0),
             mean(1),
@@ -2028,15 +2123,15 @@ async fn the_recent_tail_gate() {
     let mut peers = String::from(
         "server\tserve_cpu_s\tserve_calls\tbytes_sent\tbytes_received\trss_at_minute_24\n",
     );
-    for (i, n) in ["A", "B", "C"].iter().enumerate() {
-        let (b, e) = (&peer_before[i], &peer_after[i]);
+    for (i, name) in ["A", "B", "C"].iter().enumerate() {
+        let (before, after) = (&peer_before[i], &peer_after[i]);
         writeln!(
             peers,
-            "{n}\t{:.3}\t{}\t{}\t{}\t{}",
-            e[0] - b[0],
-            e[1] - b[1],
-            e[2] - b[2],
-            e[3] - b[3],
+            "{name}\t{:.3}\t{}\t{}\t{}\t{}",
+            after[0] - before[0],
+            after[1] - before[1],
+            after[2] - before[2],
+            after[3] - before[3],
             rss[i]
         )
         .expect("fmt");
@@ -2053,14 +2148,14 @@ async fn the_recent_tail_gate() {
     let fills: Vec<&TailRec> = recs.iter().filter(|r| r.run == 0).collect();
     let bad: Vec<String> = fills
         .iter()
-        .filter(|r| {
-            !(r.status == 200
-                && stmt(&r.id)[0] == 1
-                && r.read_cache == "miss"
-                && r.through
-                && !r.annotated)
+        .filter(|record| {
+            !(record.status == 200
+                && stmt(&record.id)[0] == 1
+                && record.read_cache == "miss"
+                && record.through
+                && !record.annotated)
         })
-        .map(|r| format!("{} G{}", r.side, r.g + 1))
+        .map(|r| format!("{} G{}", r.side, r.query_index + 1))
         .collect();
     judge(
         "T0: every fill 200, 1 statement, miss, a through header, no annotation; bodies equal",
@@ -2068,44 +2163,46 @@ async fn the_recent_tail_gate() {
             "{} fills; bad: {bad:?}; bodies equal: {fill_ok}",
             fills.len()
         ),
-        bad.is_empty() && fill_ok && fills.len() == 2 * G.len(),
+        bad.is_empty() && fill_ok && fills.len() == 2 * GATE_QUERIES.len(),
     );
     let refreshed: Vec<&TailRec> = recs.iter().filter(|r| r.run > 0).collect();
     let bad_a: Vec<String> = refreshed
         .iter()
         .filter(|r| r.side == 'A')
-        .filter(|r| {
-            !(r.status == 200
-                && r.read_cache == "hit"
-                && r.recent == "served"
-                && stmt(&r.id)[0] == 0)
+        .filter(|record| {
+            !(record.status == 200
+                && record.read_cache == "hit"
+                && record.recent == "served"
+                && stmt(&record.id)[0] == 0)
         })
-        .map(|r| {
+        .map(|record| {
             format!(
                 "run{} round{} G{}: {} {} {} {}",
-                r.run,
-                r.round,
-                r.g + 1,
-                r.status,
-                r.read_cache,
-                r.recent,
-                stmt(&r.id)[0]
+                record.run,
+                record.round,
+                record.query_index + 1,
+                record.status,
+                record.read_cache,
+                record.recent,
+                stmt(&record.id)[0]
             )
         })
         .collect();
     let bad_z: Vec<String> = refreshed
         .iter()
         .filter(|r| r.side == 'Z')
-        .filter(|r| !(r.status == 200 && r.read_cache == "hit" && stmt(&r.id)[0] == TAIL_N_G[r.g]))
-        .map(|r| {
+        .filter(|r| {
+            !(r.status == 200 && r.read_cache == "hit" && stmt(&r.id)[0] == TAIL_N_G[r.query_index])
+        })
+        .map(|record| {
             format!(
                 "run{} round{} G{}: {} {} {}",
-                r.run,
-                r.round,
-                r.g + 1,
-                r.status,
-                r.read_cache,
-                stmt(&r.id)[0]
+                record.run,
+                record.round,
+                record.query_index + 1,
+                record.status,
+                record.read_cache,
+                stmt(&record.id)[0]
             )
         })
         .collect();
@@ -2113,7 +2210,7 @@ async fn the_recent_tail_gate() {
     judge(
         "T1: every A refresh 200, hit, served, 0 statements; every Z refresh 200, hit, n_G statements",
         format!("{n_a} A refreshes; bad A: {bad_a:?}; bad Z: {bad_z:?}"),
-        bad_a.is_empty() && bad_z.is_empty() && n_a == TAIL_RUNS * TAIL_ROUNDS * G.len(),
+        bad_a.is_empty() && bad_z.is_empty() && n_a == TAIL_RUNS * TAIL_ROUNDS * GATE_QUERIES.len(),
     );
     let mut differ = Vec::new();
     for pair in refreshed.chunks(2) {
@@ -2122,7 +2219,7 @@ async fn the_recent_tail_gate() {
                 "run{} round{} G{}",
                 pair[0].run,
                 pair[0].round,
-                pair[0].g + 1
+                pair[0].query_index + 1
             ));
         }
     }
@@ -2137,11 +2234,11 @@ async fn the_recent_tail_gate() {
         format!("m {ms:.6?} (median {mm:.6} s) vs z {zs:.6?} (median {mz:.6} s)"),
         mm < mz,
     );
-    for (g, md) in &t4 {
+    for (query_index, md) in &t4 {
         judge(
             &format!(
                 "T4: G{} median over runs of (A median wall - Z median wall) <= 0",
-                g + 1
+                query_index + 1
             ),
             format!("{md:.3} ms"),
             *md <= 0.0,
@@ -2150,7 +2247,7 @@ async fn the_recent_tail_gate() {
     let bad_t5: Vec<String> = refreshed
         .iter()
         .filter(|r| r.side == 'A' && !(r.bytes_observations == 1.0 && r.bytes_within_warn == 1.0))
-        .map(|r| format!("run{} round{} G{}", r.run, r.round, r.g + 1))
+        .map(|r| format!("run{} round{} G{}", r.run, r.round, r.query_index + 1))
         .collect();
     let served: f64 = refreshed
         .iter()
@@ -2160,7 +2257,7 @@ async fn the_recent_tail_gate() {
     judge(
         "T5: each A refresh one byte observation at most 128 MiB; range served +240",
         format!("bad: {bad_t5:?}; served +{served}"),
-        bad_t5.is_empty() && served == (TAIL_RUNS * TAIL_ROUNDS * G.len()) as f64,
+        bad_t5.is_empty() && served == (TAIL_RUNS * TAIL_ROUNDS * GATE_QUERIES.len()) as f64,
     );
     let max_load = samples.iter().map(|(_, l)| *l).fold(0.0, f64::max);
     writeln!(
@@ -2169,18 +2266,18 @@ async fn the_recent_tail_gate() {
         samples.len()
     )
     .expect("fmt");
-    for (i, n) in names.iter().enumerate() {
+    for (i, name) in names.iter().enumerate() {
         writeln!(
             verdict,
-            "REPORTED: {n} load-only CPU\t{:.4} s per s\t-",
-            q[i]
+            "REPORTED: {name} load-only CPU\t{:.4} s per s\t-",
+            quiet_rate[i]
         )
         .expect("fmt");
     }
     std::fs::write(out.join("tail-verdict.tsv"), &verdict).expect("write");
     eprintln!("{verdict}");
     drop(abc);
-    drop(z);
+    drop(z_server);
     assert!(pass, "a gate condition failed:\n{verdict}");
 }
 
@@ -2222,8 +2319,8 @@ fn metric_with(body: &str, name: &str, labels: &[(&str, &str)]) -> f64 {
         .filter(|l| !l.starts_with('#'))
         .filter_map(|l| l.rsplit_once(' '))
         .find(|(series, _)| {
-            let (n, rest) = series.split_once('{').unwrap_or((series, ""));
-            n == name
+            let (series_name, rest) = series.split_once('{').unwrap_or((series, ""));
+            series_name == name
                 && labels
                     .iter()
                     .all(|(k, v)| rest.contains(&format!("{k}=\"{v}\"")))
@@ -2240,8 +2337,8 @@ fn lookups(body: &str) -> (f64, f64) {
         .lines()
         .filter_map(|l| l.strip_prefix(&format!("{name}_bucket{{le=\"")))
         .filter_map(|rest| {
-            let (le, v) = rest.split_once("\"} ")?;
-            Some((le.parse::<f64>().ok()?, v.trim().parse::<f64>().ok()?))
+            let (le, count) = rest.split_once("\"} ")?;
+            Some((le.parse::<f64>().ok()?, count.trim().parse::<f64>().ok()?))
         })
         .find(|(le, _)| (le - 0.01).abs() < 1e-9)
         .map_or(0.0, |(_, v)| v);
@@ -2261,16 +2358,16 @@ fn lookup_sum(body: &str) -> f64 {
 fn label_cache_state(body: &str) -> (f64, f64, Vec<String>) {
     let mut misses = 0.0;
     let mut reasons = Vec::new();
-    for l in body
+    for line in body
         .lines()
         .filter(|l| l.starts_with("pulsus_label_cache_misses_total{"))
     {
-        if let Some((series, v)) = l.rsplit_once(' ')
-            && let Ok(v) = v.parse::<f64>()
+        if let Some((series, count)) = line.rsplit_once(' ')
+            && let Ok(count) = count.parse::<f64>()
         {
-            misses += v;
-            if v > 0.0 {
-                reasons.push(format!("{series}={v}"));
+            misses += count;
+            if count > 0.0 {
+                reasons.push(format!("{series}={count}"));
             }
         }
     }
@@ -2313,9 +2410,9 @@ fn share_servers(
             Server::launch(port, db, &env)
         })
         .collect();
-    let z = Server::launch(z_port, db, &[]);
-    Server::wait_ready(&[&abc[0], &abc[1], &abc[2], &z]);
-    (abc.into_iter().map(Some).collect(), z, envs)
+    let z_server = Server::launch(z_port, db, &[]);
+    Server::wait_ready(&[&abc[0], &abc[1], &abc[2], &z_server]);
+    (abc.into_iter().map(Some).collect(), z_server, envs)
 }
 
 fn spawn_with(port: u16, db: &live_db::ScopedDb, env: &[(String, String)]) -> Server {
@@ -2331,24 +2428,24 @@ fn round_stamp(load: &TailLoad) -> i64 {
         * 15_000
 }
 
-/// One range request of `text`, `(t − 1 h, t]` at 15 s, on `port`, within
-/// `within`; `None` past it.
-fn range_ask(port: u16, text: &str, t: i64, within: Duration) -> (Option<Resp>, f64) {
+/// One range request of `text`, `(stamp_ms − 1 h, stamp_ms]` at 15 s, on
+/// `port`, within `within`; `None` past it.
+fn range_ask(port: u16, text: &str, stamp_ms: i64, within: Duration) -> (Option<Resp>, f64) {
     let started = Instant::now();
-    let r = try_http_within(
+    let response = try_http_within(
         port,
         "GET",
         &format!(
             "/api/v1/query_range?query={}&start={}&end={}&step=15",
             encode(text),
-            secs(t - 3_600_000),
-            secs(t)
+            secs(stamp_ms - 3_600_000),
+            secs(stamp_ms)
         ),
         &[],
         b"",
         within,
     );
-    (r, started.elapsed().as_secs_f64() * 1000.0)
+    (response, started.elapsed().as_secs_f64() * 1000.0)
 }
 
 /// One request of a stage 3 gate.
@@ -2357,7 +2454,7 @@ struct ShareRec {
     run: usize,
     phase: &'static str,
     server: char,
-    g: usize,
+    query_index: usize,
     t_ms: i64,
     status: u16,
     read_cache: String,
@@ -2373,19 +2470,19 @@ fn share_rec(
     run: usize,
     phase: &'static str,
     server: char,
-    g: usize,
-    t: i64,
-    r: Option<Resp>,
+    query_index: usize,
+    stamp_ms: i64,
+    response: Option<Resp>,
     ms: f64,
 ) -> (ShareRec, String) {
-    let Some(r) = r else {
+    let Some(response) = response else {
         return (
             ShareRec {
                 run,
                 phase,
                 server,
-                g,
-                t_ms: t,
+                query_index,
+                t_ms: stamp_ms,
                 status: 0,
                 read_cache: String::new(),
                 recent: String::new(),
@@ -2398,50 +2495,50 @@ fn share_rec(
             String::new(),
         );
     };
-    let annotated = serde_json::from_str::<serde_json::Value>(&r.body)
+    let annotated = serde_json::from_str::<serde_json::Value>(&response.body)
         .is_ok_and(|v| v.get("warnings").is_some() || v.get("infos").is_some());
     (
         ShareRec {
             run,
             phase,
             server,
-            g,
-            t_ms: t,
-            status: r.status,
-            read_cache: header_of(&r, "x-pulsus-read-cache").unwrap_or_default(),
-            recent: header_of(&r, "x-pulsus-recent").unwrap_or_default(),
-            through: header_of(&r, "x-pulsus-read-cache-through").is_some(),
+            query_index,
+            t_ms: stamp_ms,
+            status: response.status,
+            read_cache: header_of(&response, "x-pulsus-read-cache").unwrap_or_default(),
+            recent: header_of(&response, "x-pulsus-recent").unwrap_or_default(),
+            through: header_of(&response, "x-pulsus-read-cache-through").is_some(),
             annotated,
-            digest: digest(&r.body),
-            id: header_of(&r, "x-pulsus-query-id").unwrap_or_default(),
+            digest: digest(&response.body),
+            id: header_of(&response, "x-pulsus-query-id").unwrap_or_default(),
             ms,
         },
-        r.body,
+        response.body,
     )
 }
 
 fn write_share_recs(path: &Path, recs: &[ShareRec], stmt: &dyn Fn(&str) -> [u64; 5]) {
-    let mut s = String::from(
+    let mut table = String::from(
         "run\tphase\tserver\tg\tt_ms\tstatus\tread_cache\trecent\tthrough\tannotated\tdigest\tquery_id\twall_ms\tstatements\tread_rows\tread_bytes\tch_cpu_us\tch_wall_ms\n",
     );
-    for r in recs {
-        let st = stmt(&r.id);
+    for record in recs {
+        let st = stmt(&record.id);
         writeln!(
-            s,
+            table,
             "{}\t{}\t{}\tG{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:016x}\t{}\t{:.3}\t{}\t{}\t{}\t{}\t{}",
-            r.run,
-            r.phase,
-            r.server,
-            r.g + 1,
-            r.t_ms,
-            r.status,
-            r.read_cache,
-            r.recent,
-            r.through,
-            r.annotated,
-            r.digest,
-            r.id,
-            r.ms,
+            record.run,
+            record.phase,
+            record.server,
+            record.query_index + 1,
+            record.t_ms,
+            record.status,
+            record.read_cache,
+            record.recent,
+            record.through,
+            record.annotated,
+            record.digest,
+            record.id,
+            record.ms,
             st[0],
             st[1],
             st[2],
@@ -2450,7 +2547,7 @@ fn write_share_recs(path: &Path, recs: &[ShareRec], stmt: &dyn Fn(&str) -> [u64;
         )
         .expect("fmt");
     }
-    std::fs::write(path, s).expect("write");
+    std::fs::write(path, table).expect("write");
 }
 
 /// Each TCP connection to one of `ports` seen established, by sampling the
@@ -2469,11 +2566,12 @@ fn sample_connections(ports: &[u16], stop: &AtomicBool) -> BTreeMap<(u16, u16), 
             .output()
         {
             for line in String::from_utf8_lossy(&out.stdout).lines() {
-                let f: Vec<&str> = line.split_whitespace().collect();
-                if f.len() < 4 {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                if fields.len() < 4 {
                     continue;
                 }
-                let (Some(local), Some(remote)) = (number_of(f[2]), number_of(f[3])) else {
+                let (Some(local), Some(remote)) = (number_of(fields[2]), number_of(fields[3]))
+                else {
                     continue;
                 };
                 if ports.contains(&remote) {
@@ -2487,10 +2585,10 @@ fn sample_connections(ports: &[u16], stop: &AtomicBool) -> BTreeMap<(u16, u16), 
 }
 
 /// The CPU seconds of A, B, C and Z now; a stopped server reads 0.
-fn cpu_all(abc: &[Option<Server>], z: &Server) -> Vec<f64> {
+fn cpu_all(abc: &[Option<Server>], z_server: &Server) -> Vec<f64> {
     abc.iter()
         .map(|s| s.as_ref().map_or(0.0, |s| s.cpu_seconds()))
-        .chain([z.cpu_seconds()])
+        .chain([z_server.cpu_seconds()])
         .collect()
 }
 
@@ -2523,7 +2621,7 @@ async fn the_shared_cache_gate() {
     let api = [a_port, b_port, c_port];
     let peer = [a_peer_port, b_peer_port, c_peer_port];
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_gate_share")).await;
-    let (abc, z, _envs) = share_servers(&db, api, peer, z_port);
+    let (abc, z_server, _envs) = share_servers(&db, api, peer, z_port);
     let srv = |i: usize| abc[i].as_ref().expect("runs");
 
     let start = Instant::now();
@@ -2548,14 +2646,14 @@ async fn the_shared_cache_gate() {
     // Per run: B's instrumented copy phase as (CPU before, after, s).
     #[allow(clippy::type_complexity)]
     let mut split_cpu: Vec<(Vec<f64>, Vec<f64>, f64)> = Vec::new();
-    let peer_metrics = |s: &Server| {
-        let m = s.metrics();
+    let peer_metrics = |server: &Server| {
+        let metrics = server.metrics();
         [
-            metric_in(&m, "pulsus_peer_serve_cpu_seconds_sum"),
-            metric_in(&m, "pulsus_peer_bytes_total{direction=\"sent\"}"),
-            metric_in(&m, "pulsus_peer_bytes_total{direction=\"received\"}"),
-            metric_in(&m, "pulsus_peer_call_seconds_sum"),
-            metric_in(&m, "pulsus_peer_call_seconds_count"),
+            metric_in(&metrics, "pulsus_peer_serve_cpu_seconds_sum"),
+            metric_in(&metrics, "pulsus_peer_bytes_total{direction=\"sent\"}"),
+            metric_in(&metrics, "pulsus_peer_bytes_total{direction=\"received\"}"),
+            metric_in(&metrics, "pulsus_peer_call_seconds_sum"),
+            metric_in(&metrics, "pulsus_peer_call_seconds_count"),
         ]
     };
     let mut peer_before = Vec::new();
@@ -2572,29 +2670,31 @@ async fn the_shared_cache_gate() {
         let done = &sampling_done;
         let sampler = scope.spawn(move || sample_connections(&watched, done));
         sleep_until(start + Duration::from_secs(TAIL_LOAD_ONLY_S));
-        let q0 = cpu_all(&abc, &z);
+        let q0 = cpu_all(&abc, &z_server);
         sleep_until(start + Duration::from_secs(TAIL_LOAD_ONLY_S + TAIL_QUIET_S));
-        quiet.push((q0, cpu_all(&abc, &z), TAIL_QUIET_S as f64));
+        quiet.push((q0, cpu_all(&abc, &z_server), TAIL_QUIET_S as f64));
         peer_before = (0..3).map(|i| peer_metrics(srv(i))).collect();
         runs_window.0 = Instant::now();
         for run in 1..=SHARE_RUNS {
             eprintln!("[share gate] run {run}");
-            let t = round_stamp(&load);
-            let k = |g: usize| format!("{}{}", G[g], " ".repeat(run));
-            let m = |g: usize| format!("{}{}", G[g], " ".repeat(run + 3));
-            // One request of `text(g)` on `port`, recorded.
+            let stamp_ms = round_stamp(&load);
+            let copy_text = |g: usize| format!("{}{}", GATE_QUERIES[g], " ".repeat(run));
+            let miss_text = |g: usize| format!("{}{}", GATE_QUERIES[g], " ".repeat(run + 3));
+            // One request of `text(query_index)` on `port`, recorded.
             let one = |phase: &'static str,
                        server: char,
                        port: u16,
-                       g: usize,
+                       query_index: usize,
                        text: &dyn Fn(usize) -> String,
                        recs: &mut Vec<ShareRec>,
                        bodies: &mut BTreeMap<(usize, &'static str, char, usize), String>|
              -> f64 {
-                let (r, ms) = range_ask(port, &text(g), t, Duration::from_secs(300));
-                let (rec, body) = share_rec(run, phase, server, g, t, r, ms);
+                let (response, ms) =
+                    range_ask(port, &text(query_index), stamp_ms, Duration::from_secs(300));
+                let (rec, body) =
+                    share_rec(run, phase, server, query_index, stamp_ms, response, ms);
                 recs.push(rec);
-                bodies.insert((run, phase, server, g), body);
+                bodies.insert((run, phase, server, query_index), body);
                 ms
             };
             let ask = |phase: &'static str,
@@ -2603,55 +2703,66 @@ async fn the_shared_cache_gate() {
                            text: &dyn Fn(usize) -> String,
                            recs: &mut Vec<ShareRec>,
                            bodies: &mut BTreeMap<(usize, &'static str, char, usize), String>| {
-                for g in 0..G.len() {
-                    one(phase, server, port, g, text, recs, bodies);
+                for query_index in 0..GATE_QUERIES.len() {
+                    one(phase, server, port, query_index, text, recs, bodies);
                 }
             };
-            ask("fill", 'A', api[0], &k, &mut recs, &mut bodies);
+            ask("fill", 'A', api[0], &copy_text, &mut recs, &mut bodies);
             let c0 = srv(1).metric("pulsus_read_cache_copies_total");
             let lk = |body: &str| {
-                let (n, w) = lookups(body);
-                (n, w, lookup_sum(body))
+                let (count, within) = lookups(body);
+                (count, within, lookup_sum(body))
             };
             let cl0 = lk(&srv(1).metrics());
             // The judged copy phase: queries only.
-            let (b0, at) = (cpu_all(&abc, &z), Instant::now());
-            ask("copy", 'B', api[1], &k, &mut recs, &mut bodies);
-            let b = (b0, cpu_all(&abc, &z), at.elapsed().as_secs_f64());
+            let (b0, at) = (cpu_all(&abc, &z_server), Instant::now());
+            ask("copy", 'B', api[1], &copy_text, &mut recs, &mut bodies);
+            let b_copy = (b0, cpu_all(&abc, &z_server), at.elapsed().as_secs_f64());
             copy_lookup.push((cl0, lk(&srv(1).metrics())));
             copies.push((c0, srv(1).metric("pulsus_read_cache_copies_total")));
-            let (z0, at) = (cpu_all(&abc, &z), Instant::now());
-            ask("copy", 'Z', z_port, &k, &mut recs, &mut bodies);
-            copy_cpu.push((b, (z0, cpu_all(&abc, &z), at.elapsed().as_secs_f64())));
+            let (z0, at) = (cpu_all(&abc, &z_server), Instant::now());
+            ask("copy", 'Z', z_port, &copy_text, &mut recs, &mut bodies);
+            copy_cpu.push((
+                b_copy,
+                (z0, cpu_all(&abc, &z_server), at.elapsed().as_secs_f64()),
+            ));
             let l0 = lookups(&srv(1).metrics());
-            ask("miss", 'B', api[1], &m, &mut recs, &mut bodies);
+            ask("miss", 'B', api[1], &miss_text, &mut recs, &mut bodies);
             lookup.push((l0, lookups(&srv(1).metrics())));
-            ask("miss", 'Z', z_port, &m, &mut recs, &mut bodies);
+            ask("miss", 'Z', z_port, &miss_text, &mut recs, &mut bodies);
             // The split, on keys of its own filled on A: B's copies one by
             // one, its lookup histogram read around each (16 metrics
             // requests), giving the lookup's share of each copy and the rest.
-            let sk = |g: usize| format!("{}{}", G[g], " ".repeat(run + 6));
+            let sk = |g: usize| format!("{}{}", GATE_QUERIES[g], " ".repeat(run + 6));
             ask("split-fill", 'A', api[0], &sk, &mut recs, &mut bodies);
-            let (s0, at) = (cpu_all(&abc, &z), Instant::now());
-            for g in 0..G.len() {
+            let (s0, at) = (cpu_all(&abc, &z_server), Instant::now());
+            for query_index in 0..GATE_QUERIES.len() {
                 let before = lk(&srv(1).metrics());
-                let ms = one("split-copy", 'B', api[1], g, &sk, &mut recs, &mut bodies);
+                let ms = one(
+                    "split-copy",
+                    'B',
+                    api[1],
+                    query_index,
+                    &sk,
+                    &mut recs,
+                    &mut bodies,
+                );
                 let after = lk(&srv(1).metrics());
                 split.push((
                     run,
-                    g,
+                    query_index,
                     ms,
                     (after.2 - before.2) * 1000.0,
                     after.0 - before.0,
                 ));
             }
-            split_cpu.push((s0, cpu_all(&abc, &z), at.elapsed().as_secs_f64()));
+            split_cpu.push((s0, cpu_all(&abc, &z_server), at.elapsed().as_secs_f64()));
         }
         peer_after = (0..3).map(|i| peer_metrics(srv(i))).collect();
         runs_window.1 = Instant::now();
-        let q0 = cpu_all(&abc, &z);
+        let q0 = cpu_all(&abc, &z_server);
         std::thread::sleep(Duration::from_secs(TAIL_QUIET_S));
-        quiet.push((q0, cpu_all(&abc, &z), TAIL_QUIET_S as f64));
+        quiet.push((q0, cpu_all(&abc, &z_server), TAIL_QUIET_S as f64));
         stop.store(true, Ordering::Relaxed);
         loader.join().expect("the load thread");
         sampling_done.store(true, Ordering::Relaxed);
@@ -2668,7 +2779,7 @@ async fn the_shared_cache_gate() {
     write_share_recs(&out.join("share-requests.tsv"), &recs, &stmt);
 
     // CPU: the quiet rates, then m_r and z_r per run.
-    let q: Vec<f64> = (0..4)
+    let quiet_rate: Vec<f64> = (0..4)
         .map(|x| {
             quiet.iter().map(|(b, e, _)| e[x] - b[x]).sum::<f64>()
                 / quiet.iter().map(|(_, _, s)| s).sum::<f64>()
@@ -2681,30 +2792,30 @@ async fn the_shared_cache_gate() {
     let mut ds_split = Vec::new();
     for (i, ((bb, be, bs), (zb, ze, zs))) in copy_cpu.iter().enumerate() {
         let run = i + 1;
-        let m_r: f64 = (0..3).map(|x| (be[x] - bb[x]) - q[x] * bs).sum();
+        let m_r: f64 = (0..3).map(|x| (be[x] - bb[x]) - quiet_rate[x] * bs).sum();
         let z_ch: f64 = recs
             .iter()
             .filter(|r| r.run == run && r.phase == "copy" && r.server == 'Z')
             .map(|r| stmt(&r.id)[3] as f64 / 1e6)
             .sum();
-        let z_r = (ze[3] - zb[3]) - q[3] * zs + z_ch;
-        let d = m_r - z_r;
+        let z_r = (ze[3] - zb[3]) - quiet_rate[3] * zs + z_ch;
+        let difference = m_r - z_r;
         // The same, over the instrumented copies on their own keys.
         let (sb, se, ss) = &split_cpu[i];
-        let m_s: f64 = (0..3).map(|x| (se[x] - sb[x]) - q[x] * ss).sum();
+        let m_s: f64 = (0..3).map(|x| (se[x] - sb[x]) - quiet_rate[x] * ss).sum();
         let d_s = m_s - z_r;
         writeln!(
             cpu,
-            "{run}\t{bs:.3}\t{zs:.3}\t{m_r:.6}\t{z_r:.6}\t{z_ch:.6}\t{d:.6}\t{ss:.3}\t{m_s:.6}\t{d_s:.6}"
+            "{run}\t{bs:.3}\t{zs:.3}\t{m_r:.6}\t{z_r:.6}\t{z_ch:.6}\t{difference:.6}\t{ss:.3}\t{m_s:.6}\t{d_s:.6}"
         )
         .expect("fmt");
-        ds.push(d);
+        ds.push(difference);
         ds_split.push(d_s);
     }
     writeln!(
         cpu,
         "quiet_rate\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t-\t-",
-        q[0], q[1], q[2], q[3]
+        quiet_rate[0], quiet_rate[1], quiet_rate[2], quiet_rate[3]
     )
     .expect("fmt");
     std::fs::write(out.join("share-cpu.tsv"), cpu).expect("write");
@@ -2712,15 +2823,15 @@ async fn the_shared_cache_gate() {
     // Reported: Z's per-G statement costs, A's serve CPU, the peer bytes.
     let mut per_g =
         String::from("g\tz_median_rows\tz_median_bytes\tz_median_cpu_ms\tz_median_wall_ms\n");
-    for g in 0..G.len() {
+    for query_index in 0..GATE_QUERIES.len() {
         let zr: Vec<&ShareRec> = recs
             .iter()
-            .filter(|r| r.server == 'Z' && r.g == g)
+            .filter(|r| r.server == 'Z' && r.query_index == query_index)
             .collect();
         writeln!(
             per_g,
             "G{}\t{}\t{}\t{:.3}\t{}",
-            g + 1,
+            query_index + 1,
             median(zr.iter().map(|r| stmt(&r.id)[1] as f64).collect()),
             median(zr.iter().map(|r| stmt(&r.id)[2] as f64).collect()),
             median(zr.iter().map(|r| stmt(&r.id)[3] as f64 / 1000.0).collect()),
@@ -2729,21 +2840,21 @@ async fn the_shared_cache_gate() {
         .expect("fmt");
     }
     std::fs::write(out.join("share-per-query.tsv"), per_g).expect("write");
-    let mut s = String::from("run\tg\twall_ms\tlookup_ms\trest_ms\tlookups\n");
-    for (run, g, wall, lk, n) in &split {
+    let mut table = String::from("run\tg\twall_ms\tlookup_ms\trest_ms\tlookups\n");
+    for (run, query_index, wall, lk, count) in &split {
         writeln!(
-            s,
-            "{run}\tG{}\t{wall:.3}\t{lk:.3}\t{:.3}\t{n}",
-            g + 1,
+            table,
+            "{run}\tG{}\t{wall:.3}\t{lk:.3}\t{:.3}\t{count}",
+            query_index + 1,
             wall - lk
         )
         .expect("fmt");
     }
-    std::fs::write(out.join("share-copy-split.tsv"), s).expect("write");
-    let mut s = String::from("run\tphase\tlookups\twithin_0.01s\tsum_s\n");
+    std::fs::write(out.join("share-copy-split.tsv"), table).expect("write");
+    let mut table = String::from("run\tphase\tlookups\twithin_0.01s\tsum_s\n");
     for (i, ((c0, w0, s0), (c1, w1, s1))) in copy_lookup.iter().enumerate() {
         writeln!(
-            s,
+            table,
             "{}\tcopy\t{}\t{}\t{:.6}",
             i + 1,
             c1 - c0,
@@ -2753,18 +2864,18 @@ async fn the_shared_cache_gate() {
         .expect("fmt");
     }
     for (i, ((c0, w0), (c1, w1))) in lookup.iter().enumerate() {
-        writeln!(s, "{}\tmiss\t{}\t{}\t-", i + 1, c1 - c0, w1 - w0).expect("fmt");
+        writeln!(table, "{}\tmiss\t{}\t{}\t-", i + 1, c1 - c0, w1 - w0).expect("fmt");
     }
-    std::fs::write(out.join("share-lookup-phases.tsv"), s).expect("write");
+    std::fs::write(out.join("share-lookup-phases.tsv"), table).expect("write");
     let mut peers = String::from("server\tserve_cpu_s\tbytes_sent\tbytes_received\n");
-    for (i, n) in ["A", "B", "C"].iter().enumerate() {
-        let (b, e) = (&peer_before[i], &peer_after[i]);
+    for (i, name) in ["A", "B", "C"].iter().enumerate() {
+        let (before, after) = (&peer_before[i], &peer_after[i]);
         writeln!(
             peers,
-            "{n}\t{:.6}\t{}\t{}",
-            e[0] - b[0],
-            e[1] - b[1],
-            e[2] - b[2]
+            "{name}\t{:.6}\t{}\t{}",
+            after[0] - before[0],
+            after[1] - before[1],
+            after[2] - before[2]
         )
         .expect("fmt");
     }
@@ -2780,22 +2891,22 @@ async fn the_shared_cache_gate() {
             .count()
     };
     let end = Instant::now();
-    let mut c = String::from("to\twhole_gate\truns_window\n");
+    let mut table = String::from("to\twhole_gate\truns_window\n");
     writeln!(
-        c,
+        table,
         "clickhouse\t{}\t{}",
         count(false, start, end),
         count(false, runs_window.0, runs_window.1)
     )
     .expect("fmt");
     writeln!(
-        c,
+        table,
         "peers\t{}\t{}",
         count(true, start, end),
         count(true, runs_window.0, runs_window.1)
     )
     .expect("fmt");
-    let (sum, n): (f64, f64) = (0..3)
+    let (sum, count): (f64, f64) = (0..3)
         .map(|i| {
             (
                 peer_after[i][3] - peer_before[i][3],
@@ -2804,13 +2915,17 @@ async fn the_shared_cache_gate() {
         })
         .fold((0.0, 0.0), |(s, k), (a, b)| (s + a, k + b));
     writeln!(
-        c,
-        "peer_call_mean_ms\t-\t{:.3} over {n} calls",
-        if n > 0.0 { sum / n * 1000.0 } else { f64::NAN }
+        table,
+        "peer_call_mean_ms\t-\t{:.3} over {count} calls",
+        if count > 0.0 {
+            sum / count * 1000.0
+        } else {
+            f64::NAN
+        }
     )
     .expect("fmt");
-    std::fs::write(out.join("share-connections.tsv"), &c).expect("write");
-    eprintln!("{c}");
+    std::fs::write(out.join("share-connections.tsv"), &table).expect("write");
+    eprintln!("{table}");
 
     // The verdict.
     let mut verdict = String::from("condition\tfigure\tpass\n");
@@ -2824,44 +2939,44 @@ async fn the_shared_cache_gate() {
             .filter(|r| r.phase == phase && r.server == server)
             .collect()
     };
-    let label = |r: &ShareRec| {
+    let label = |record: &ShareRec| {
         format!(
             "run{} {} {} G{}: {} {} {} {}",
-            r.run,
-            r.phase,
-            r.server,
-            r.g + 1,
-            r.status,
-            r.read_cache,
-            r.recent,
-            stmt(&r.id)[0]
+            record.run,
+            record.phase,
+            record.server,
+            record.query_index + 1,
+            record.status,
+            record.read_cache,
+            record.recent,
+            stmt(&record.id)[0]
         )
     };
     let fills = of("fill", 'A');
     let bad: Vec<String> = fills
         .iter()
-        .filter(|r| {
-            !(r.status == 200
-                && r.read_cache == "miss"
-                && r.through
-                && !r.annotated
-                && stmt(&r.id)[0] == 1)
+        .filter(|record| {
+            !(record.status == 200
+                && record.read_cache == "miss"
+                && record.through
+                && !record.annotated
+                && stmt(&record.id)[0] == 1)
         })
         .map(|r| label(r))
         .collect();
     judge(
         "U0: every fill on A 200, miss, a through header, no annotation, 1 statement",
         format!("{} fills; bad: {bad:?}", fills.len()),
-        bad.is_empty() && fills.len() == SHARE_RUNS * G.len(),
+        bad.is_empty() && fills.len() == SHARE_RUNS * GATE_QUERIES.len(),
     );
     let copies_b = of("copy", 'B');
     let bad_b: Vec<String> = copies_b
         .iter()
-        .filter(|r| {
-            !(r.status == 200
-                && r.read_cache == "hit"
-                && r.recent == "served"
-                && stmt(&r.id)[0] == 0)
+        .filter(|record| {
+            !(record.status == 200
+                && record.read_cache == "hit"
+                && record.recent == "served"
+                && stmt(&record.id)[0] == 0)
         })
         .map(|r| label(r))
         .collect();
@@ -2869,7 +2984,7 @@ async fn the_shared_cache_gate() {
         .into_iter()
         .chain(of("miss", 'Z'))
         .chain(of("miss", 'B'))
-        .filter(|r| !(r.status == 200 && stmt(&r.id)[0] == TAIL_N_G[r.g]))
+        .filter(|r| !(r.status == 200 && stmt(&r.id)[0] == TAIL_N_G[r.query_index]))
         .map(label)
         .collect();
     let copied: Vec<f64> = copies.iter().map(|(b, a)| a - b).collect();
@@ -2880,18 +2995,21 @@ async fn the_shared_cache_gate() {
             copies_b.len()
         ),
         bad_b.is_empty()
-            && copies_b.len() == SHARE_RUNS * G.len()
-            && copied.iter().all(|c| *c == G.len() as f64)
+            && copies_b.len() == SHARE_RUNS * GATE_QUERIES.len()
+            && copied.iter().all(|c| *c == GATE_QUERIES.len() as f64)
             && bad_full.is_empty(),
     );
     let mut differ = Vec::new();
     for run in 1..=SHARE_RUNS {
         for phase in ["copy", "miss"] {
-            for g in 0..G.len() {
-                let b = bodies.get(&(run, phase, 'B', g));
-                let zb = bodies.get(&(run, phase, 'Z', g));
-                if b.is_none() || b != zb || b.is_some_and(|b| b.is_empty()) {
-                    differ.push(format!("run{run} {phase} G{}", g + 1));
+            for query_index in 0..GATE_QUERIES.len() {
+                let b_body = bodies.get(&(run, phase, 'B', query_index));
+                let zb = bodies.get(&(run, phase, 'Z', query_index));
+                if b_body.is_none()
+                    || b_body != zb
+                    || b_body.is_some_and(|b_body| b_body.is_empty())
+                {
+                    differ.push(format!("run{run} {phase} G{}", query_index + 1));
                 }
             }
         }
@@ -2911,11 +3029,14 @@ async fn the_shared_cache_gate() {
         .iter()
         .map(|((c0, w0), (c1, w1))| (c1 - c0, w1 - w0))
         .collect();
-    let fast = added.iter().filter(|(_, w)| *w == G.len() as f64).count();
+    let fast = added
+        .iter()
+        .filter(|(_, w)| *w == GATE_QUERIES.len() as f64)
+        .count();
     judge(
         "U4: each miss phase adds 8 lookups; all 8 within 0.01 s in 2 of 3 runs",
         format!("(added, within 0.01 s) per run: {added:?}"),
-        added.iter().all(|(c, _)| *c == G.len() as f64) && fast >= 2,
+        added.iter().all(|(c, _)| *c == GATE_QUERIES.len() as f64) && fast >= 2,
     );
     let split_copies: Vec<String> = recs
         .iter()
@@ -2932,7 +3053,7 @@ async fn the_shared_cache_gate() {
     std::fs::write(out.join("share-verdict.tsv"), &verdict).expect("write");
     eprintln!("{verdict}");
     drop(abc);
-    drop(z);
+    drop(z_server);
     assert!(pass, "a gate condition failed:\n{verdict}");
 }
 
@@ -2952,7 +3073,7 @@ struct RollRec {
     eligible: bool,
     at_ms: i64,
     rec: ShareRec,
-    z: ShareRec,
+    z_rec: ShareRec,
     /// Around the server's request: its label cache's committed passes and
     /// SQL fallbacks moved by these, and the fallback reasons after it.
     passes_moved: f64,
@@ -2973,8 +3094,8 @@ fn query_peer_calls(body: &str) -> BTreeMap<String, f64> {
                 && !l.contains("call=\"labels\"")
         })
         .filter_map(|l| {
-            let (series, v) = l.rsplit_once(' ')?;
-            Some((series.to_string(), v.parse::<f64>().ok()?))
+            let (series, count) = l.rsplit_once(' ')?;
+            Some((series.to_string(), count.parse::<f64>().ok()?))
         })
         .collect()
 }
@@ -2990,15 +3111,18 @@ fn roll_round(
     recs: &Mutex<Vec<RollRec>>,
     rounds: &Mutex<Vec<RollRound>>,
 ) {
-    let t = round_stamp(load);
+    let stamp_ms = round_stamp(load);
     let at_ms = now_ms();
     let read = |port: u16| {
-        try_http_within(port, "GET", "/metrics", &[], b"", ROLL_TIMEOUT).map_or((0.0, 0.0), |r| {
-            (
-                metric_in(&r.body, "pulsus_read_cache_copies_total"),
-                lookups(&r.body).0,
-            )
-        })
+        try_http_within(port, "GET", "/metrics", &[], b"", ROLL_TIMEOUT).map_or(
+            (0.0, 0.0),
+            |response| {
+                (
+                    metric_in(&response.body, "pulsus_read_cache_copies_total"),
+                    lookups(&response.body).0,
+                )
+            },
+        )
     };
     let (c0, l0) = read(api[i]);
     let mut hits = 0;
@@ -3008,27 +3132,35 @@ fn roll_round(
                 (label_cache_state(&r.body), query_peer_calls(&r.body))
             })
     };
-    for (g, text) in G.iter().enumerate() {
+    for (query_index, text) in GATE_QUERIES.iter().enumerate() {
         let ((p0, m0, _), calls0) = labels();
-        let (r, ms) = range_ask(api[i], text, t, ROLL_TIMEOUT);
+        let (response, ms) = range_ask(api[i], text, stamp_ms, ROLL_TIMEOUT);
         let ((p1, m1, miss_reasons), calls1) = labels();
         let peer_calls_moved: Vec<String> = calls1
             .iter()
             .filter_map(|(k, v)| {
-                let d = v - calls0.get(k).copied().unwrap_or(0.0);
-                (d != 0.0).then(|| format!("{k} +{d}"))
+                let moved = v - calls0.get(k).copied().unwrap_or(0.0);
+                (moved != 0.0).then(|| format!("{k} +{moved}"))
             })
             .collect();
-        let (rec, _) = share_rec(0, "round", ['A', 'B', 'C'][i], g, t, r, ms);
-        let (r, ms) = range_ask(z_port, text, t, ROLL_TIMEOUT);
-        let (z, _) = share_rec(0, "round", 'Z', g, t, r, ms);
+        let (rec, _) = share_rec(
+            0,
+            "round",
+            ['A', 'B', 'C'][i],
+            query_index,
+            stamp_ms,
+            response,
+            ms,
+        );
+        let (response, ms) = range_ask(z_port, text, stamp_ms, ROLL_TIMEOUT);
+        let (z_rec, _) = share_rec(0, "round", 'Z', query_index, stamp_ms, response, ms);
         hits += usize::from(rec.read_cache == "hit");
         recs.lock().expect("recs").push(RollRec {
             server: i,
             eligible,
             at_ms,
             rec,
-            z,
+            z_rec,
             passes_moved: p1 - p0,
             misses_moved: m1 - m0,
             miss_reasons,
@@ -3076,7 +3208,7 @@ async fn the_rolling_restart_gate() {
     let api = [a_port, b_port, c_port];
     let peer = [a_peer_port, b_peer_port, c_peer_port];
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_gate_roll")).await;
-    let (mut abc, z, envs) = share_servers(&db, api, peer, z_port);
+    let (mut abc, z_server, envs) = share_servers(&db, api, peer, z_port);
 
     let start = Instant::now();
     let stop = AtomicBool::new(false);
@@ -3103,10 +3235,10 @@ async fn the_rolling_restart_gate() {
                 let (load, recs, rounds) = (&load, &recs, &rounds);
                 let (paused, in_round, stop_rounds) = (&paused[i], &in_round[i], &stop_rounds);
                 scope.spawn(move || {
-                    let mut n = 0u32;
+                    let mut rounds_done = 0u32;
                     while !stop_rounds.load(Ordering::Relaxed) {
-                        sleep_until(rounds_from + Duration::from_secs(TAIL_ROUND_S) * n);
-                        n += 1;
+                        sleep_until(rounds_from + Duration::from_secs(TAIL_ROUND_S) * rounds_done);
+                        rounds_done += 1;
                         if stop_rounds.load(Ordering::Relaxed) {
                             break;
                         }
@@ -3164,12 +3296,12 @@ async fn the_rolling_restart_gate() {
                 .collect();
             let deadline = Instant::now() + Duration::from_secs(60);
             let eligible = loop {
-                let m = abc[i].as_ref().expect("runs").metrics();
-                let summaries = others.iter().all(|p| {
+                let metrics = abc[i].as_ref().expect("runs").metrics();
+                let summaries = others.iter().all(|peer| {
                     metric_with(
-                        &m,
+                        &metrics,
                         "pulsus_peer_calls_total",
-                        &[("peer", p), ("call", "members"), ("result", "ok")],
+                        &[("peer", peer), ("call", "members"), ("result", "ok")],
                     ) >= 1.0
                 });
                 if summaries && now_ms() - ready_ms >= 10_000 {
@@ -3200,8 +3332,8 @@ async fn the_rolling_restart_gate() {
             sleep_until(until);
         }
         stop_rounds.store(true, Ordering::Relaxed);
-        for t in tickers {
-            t.join().expect("a round thread");
+        for ticker in tickers {
+            ticker.join().expect("a round thread");
         }
         stop.store(true, Ordering::Relaxed);
         loader.join().expect("the load thread");
@@ -3222,47 +3354,47 @@ async fn the_rolling_restart_gate() {
     let rounds = rounds.into_inner().expect("rounds");
     let ids: Vec<String> = recs
         .iter()
-        .flat_map(|r| [r.rec.id.clone(), r.z.id.clone()])
+        .flat_map(|r| [r.rec.id.clone(), r.z_rec.id.clone()])
         .filter(|i| !i.is_empty())
         .collect();
     let log = tail_query_log(db.name(), &ids).await;
     let stmt = |id: &str| log.get(id).copied().unwrap_or_default();
     let flat: Vec<ShareRec> = recs
         .iter()
-        .flat_map(|r| {
-            let phase = if r.eligible { "eligible" } else { "round" };
+        .flat_map(|record| {
+            let phase = if record.eligible { "eligible" } else { "round" };
             [
                 ShareRec {
                     phase,
-                    ..r.rec.clone()
+                    ..record.rec.clone()
                 },
                 ShareRec {
                     phase,
-                    ..r.z.clone()
+                    ..record.z_rec.clone()
                 },
             ]
         })
         .collect();
     write_share_recs(&out.join("roll-requests.tsv"), &flat, &stmt);
-    let mut s = String::from(
+    let mut table = String::from(
         "server\teligible\tat_ms\tcopies_before\tcopies_after\tlookups_before\tlookups_after\thits\n",
     );
-    for r in &rounds {
+    for record in &rounds {
         writeln!(
-            s,
+            table,
             "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            ['A', 'B', 'C'][r.server],
-            r.eligible,
-            r.at_ms,
-            r.copies.0,
-            r.copies.1,
-            r.lookups.0,
-            r.lookups.1,
-            r.hits
+            ['A', 'B', 'C'][record.server],
+            record.eligible,
+            record.at_ms,
+            record.copies.0,
+            record.copies.1,
+            record.lookups.0,
+            record.lookups.1,
+            record.hits
         )
         .expect("fmt");
     }
-    std::fs::write(out.join("roll-rounds.tsv"), s).expect("write");
+    std::fs::write(out.join("roll-rounds.tsv"), table).expect("write");
 
     let mut verdict = String::from("condition\tfigure\tpass\n");
     let mut pass = true;
@@ -3277,24 +3409,24 @@ async fn the_rolling_restart_gate() {
     );
     let bad: Vec<String> = recs
         .iter()
-        .filter(|r| {
-            !(r.rec.status == 200
-                && r.z.status == 200
-                && r.rec.ms <= 10_000.0
-                && r.z.ms <= 10_000.0
-                && r.rec.digest == r.z.digest)
+        .filter(|record| {
+            !(record.rec.status == 200
+                && record.z_rec.status == 200
+                && record.rec.ms <= 10_000.0
+                && record.z_rec.ms <= 10_000.0
+                && record.rec.digest == record.z_rec.digest)
         })
-        .map(|r| {
+        .map(|record| {
             format!(
                 "{} G{} at {}: {} {:.0} ms, Z {} {:.0} ms, equal {}",
-                r.rec.server,
-                r.rec.g + 1,
-                r.at_ms,
-                r.rec.status,
-                r.rec.ms,
-                r.z.status,
-                r.z.ms,
-                r.rec.digest == r.z.digest
+                record.rec.server,
+                record.rec.query_index + 1,
+                record.at_ms,
+                record.rec.status,
+                record.rec.ms,
+                record.z_rec.status,
+                record.z_rec.ms,
+                record.rec.digest == record.z_rec.digest
             )
         })
         .collect();
@@ -3318,7 +3450,8 @@ async fn the_rolling_restart_gate() {
         });
         let copied = elig.map(|e| e.copies.1 - e.copies.0);
         let then = next.map(|n| (n.hits, n.copies.1 - n.copies.0, n.lookups.1 - n.lookups.0));
-        let ok = copied == Some(G.len() as f64) && then == Some((G.len(), 0.0, 0.0));
+        let ok = copied == Some(GATE_QUERIES.len() as f64)
+            && then == Some((GATE_QUERIES.len(), 0.0, 0.0));
         x2_ok &= ok;
         x2.push(format!(
             "{}: copies {copied:?}; next round (hits, copies, lookups) {then:?}",
@@ -3327,19 +3460,19 @@ async fn the_rolling_restart_gate() {
     }
     // From the recorded instant of the last restart.
     let quiet_from = last_restart_ms + ROLL_QUIET_FROM_S as i64 * 1000;
-    let evidence = |r: &RollRec| {
+    let evidence = |record: &RollRec| {
         format!(
             "{} G{} round at {} (t {}): {} {}, {} statement(s); label passes during it {}, SQL fallbacks during it {}; peer calls during it {:?}",
-            ['A', 'B', 'C'][r.server],
-            r.rec.g + 1,
-            r.at_ms,
-            r.rec.t_ms,
-            r.rec.read_cache,
-            r.rec.recent,
-            stmt(&r.rec.id)[0],
-            r.passes_moved,
-            r.misses_moved,
-            r.peer_calls_moved
+            ['A', 'B', 'C'][record.server],
+            record.rec.query_index + 1,
+            record.at_ms,
+            record.rec.t_ms,
+            record.rec.read_cache,
+            record.rec.recent,
+            stmt(&record.rec.id)[0],
+            record.passes_moved,
+            record.misses_moved,
+            record.peer_calls_moved
         )
     };
     let late: Vec<&RollRec> = recs
@@ -3371,33 +3504,33 @@ async fn the_rolling_restart_gate() {
         "REPORTED: refreshes on A, B, C declined other than served or incomplete\t{other:?}\t-"
     )
     .expect("fmt");
-    let mut s = String::from(
+    let mut table = String::from(
         "server\teligible\tround_at_ms\tt_ms\tg\tread_cache\trecent\tstatements\tlabel_passes_during\tsql_fallbacks_during\tfallback_reasons\tpeer_calls_during\n",
     );
-    for r in &recs {
+    for record in &recs {
         writeln!(
-            s,
+            table,
             "{}\t{}\t{}\t{}\tG{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            ['A', 'B', 'C'][r.server],
-            r.eligible,
-            r.at_ms,
-            r.rec.t_ms,
-            r.rec.g + 1,
-            r.rec.read_cache,
-            r.rec.recent,
-            stmt(&r.rec.id)[0],
-            r.passes_moved,
-            r.misses_moved,
-            r.miss_reasons.join(" "),
-            r.peer_calls_moved.join(" ")
+            ['A', 'B', 'C'][record.server],
+            record.eligible,
+            record.at_ms,
+            record.rec.t_ms,
+            record.rec.query_index + 1,
+            record.rec.read_cache,
+            record.rec.recent,
+            stmt(&record.rec.id)[0],
+            record.passes_moved,
+            record.misses_moved,
+            record.miss_reasons.join(" "),
+            record.peer_calls_moved.join(" ")
         )
         .expect("fmt");
     }
-    std::fs::write(out.join("roll-label-evidence.tsv"), s).expect("write");
+    std::fs::write(out.join("roll-label-evidence.tsv"), table).expect("write");
     std::fs::write(out.join("roll-verdict.tsv"), &verdict).expect("write");
     eprintln!("{verdict}");
     drop(abc);
-    drop(z);
+    drop(z_server);
     assert!(pass, "a gate condition failed:\n{verdict}");
 }
 
@@ -3405,13 +3538,13 @@ async fn the_rolling_restart_gate() {
 /// reader that drains slowly cannot hold a call past its time.
 #[test]
 fn the_http_helper_keeps_its_budget_on_a_slow_upload() {
-    let l = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a port");
-    let to = l.local_addr().expect("its address").port();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a port");
+    let to = listener.local_addr().expect("its address").port();
     let reader = std::thread::spawn(move || {
-        let (mut s, _) = l.accept().expect("a connection");
+        let (mut stream, _) = listener.accept().expect("a connection");
         let mut buf = [0u8; 16 * 1024];
-        while let Ok(n) = s.read(&mut buf) {
-            if n == 0 {
+        while let Ok(count) = stream.read(&mut buf) {
+            if count == 0 {
                 break;
             }
             std::thread::sleep(Duration::from_millis(1));
@@ -3463,18 +3596,18 @@ impl ServedResultSum {
 /// One request of the membership gate and its pair on Z.
 struct MemberRec {
     server: usize,
-    g: usize,
+    query_index: usize,
     at_ms: i64,
     rec: ShareRec,
-    z: ShareRec,
+    z_rec: ShareRec,
     /// The two bodies are equal.
     equal: bool,
 }
 
 /// Pushes every round, every 20 s from `start`, until `stop`: series `i` to
-/// the `i mod k`-th of the `k` servers whose `/ready` was 200 at the last
-/// check, in requests of 5,000 series. Every push is recorded with its
-/// server's index.
+/// the `i mod servers_up`-th of the `servers_up` servers whose `/ready` was
+/// 200 at the last check, in requests of 5,000 series. Every push is recorded
+/// with its server's index.
 fn balanced_load(
     ports: &[u16],
     ready: &[AtomicBool],
@@ -3508,9 +3641,10 @@ fn balanced_load(
                 .enumerate()
                 .map(|(j, &server)| {
                     let port = ports[server];
-                    let k = up.len();
+                    let servers_up = up.len();
                     scope.spawn(move || {
-                        let idx: Vec<usize> = (0..series.len()).filter(|i| i % k == j).collect();
+                        let idx: Vec<usize> =
+                            (0..series.len()).filter(|i| i % servers_up == j).collect();
                         let mut recs = Vec::new();
                         for chunk in idx.chunks(PER_PUSH) {
                             let ts: Vec<TimeSeries> = chunk
@@ -3565,8 +3699,8 @@ fn balanced_load(
                 })
                 .collect();
             let mut ok = true;
-            for h in handles {
-                let recs = h.join().expect("a push thread");
+            for handle in handles {
+                let recs = handle.join().expect("a push thread");
                 ok &= recs.iter().all(|r| r.status / 100 == 2);
                 load.pushes.lock().expect("pushes").extend(recs);
             }
@@ -3581,7 +3715,7 @@ fn balanced_load(
 
 /// One cluster poll: `(state, accepted, the names it lists left)`.
 fn cluster_of(port: u16) -> Option<(String, bool, Vec<String>)> {
-    let r = try_http_within(
+    let response = try_http_within(
         port,
         "GET",
         "/admin/api/v1/cluster",
@@ -3589,16 +3723,16 @@ fn cluster_of(port: u16) -> Option<(String, bool, Vec<String>)> {
         b"",
         Duration::from_secs(5),
     )?;
-    let v: serde_json::Value = serde_json::from_str(&r.body).ok()?;
-    let left = v["members"]
+    let json: serde_json::Value = serde_json::from_str(&response.body).ok()?;
+    let left = json["members"]
         .as_array()?
         .iter()
         .filter(|m| m["state"] == "left")
         .filter_map(|m| m["name"].as_str().map(str::to_string))
         .collect();
     Some((
-        v["state"].as_str()?.to_string(),
-        v["accepted"].as_bool()?,
+        json["state"].as_str()?.to_string(),
+        json["accepted"].as_bool()?,
         left,
     ))
 }
@@ -3636,24 +3770,24 @@ async fn the_membership_gate() {
     let api = [a_port, b_port, c_port, d_port];
     let peer = [a_peer_port, b_peer_port, c_peer_port, d_peer_port];
     let names = ["a", "b", "c", "d"];
-    let list = |n: usize| {
-        (0..n)
+    let list = |servers_listed: usize| {
+        (0..servers_listed)
             .map(|i| format!("{}=127.0.0.1:{}", names[i], peer[i]))
             .collect::<Vec<_>>()
             .join(",")
     };
-    let env = |i: usize, n: usize| -> Env {
+    let env = |i: usize, servers_listed: usize| -> Env {
         vec![
-            ("PULSUS_PEERS".to_string(), list(n)),
+            ("PULSUS_PEERS".to_string(), list(servers_listed)),
             ("PULSUS_PEER_SELF".to_string(), names[i].to_string()),
         ]
     };
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_gate_member")).await;
     // S0: A, B and C launched together; Z alone.
     let launch = |i: usize, n: usize| {
-        let e = env(i, n);
-        let e: Vec<(&str, &str)> = e.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        Server::launch(api[i], &db, &e)
+        let env = env(i, n);
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        Server::launch(api[i], &db, &env)
     };
     let mut servers: Vec<Option<Server>> = vec![
         Some(launch(0, 3)),
@@ -3661,12 +3795,12 @@ async fn the_membership_gate() {
         Some(launch(2, 3)),
         None,
     ];
-    let z = Server::launch(z_port, &db, &[]);
+    let z_server = Server::launch(z_port, &db, &[]);
     Server::wait_ready(&[
         servers[0].as_ref().expect("A"),
         servers[1].as_ref().expect("B"),
         servers[2].as_ref().expect("C"),
-        &z,
+        &z_server,
     ]);
     let s0 = Instant::now();
     let ready: [AtomicBool; 4] = std::array::from_fn(|i| AtomicBool::new(i < 3));
@@ -3694,27 +3828,35 @@ async fn the_membership_gate() {
     // (e): C's served counter at its baseline and 4 rounds later.
     let c_served_moved: Mutex<Option<(f64, f64)>> = Mutex::new(None);
     let c_served = |port: u16| {
-        let m = http(port, "GET", "/metrics", &[], b"").body;
-        ServedResultSum::of(&m)
+        let metrics = http(port, "GET", "/metrics", &[], b"").body;
+        ServedResultSum::of(&metrics)
     };
     let d_calls = |port: u16| {
-        let m = http(port, "GET", "/metrics", &[], b"").body;
+        let metrics = http(port, "GET", "/metrics", &[], b"").body;
         metric_with(
-            &m,
+            &metrics,
             "pulsus_peer_calls_total",
             &[("peer", "d"), ("call", "samples"), ("result", "ok")],
         )
     };
     let control = |i: usize| {
-        let text = G[0].replace(
+        let text = GATE_QUERIES[0].replace(
             "{mode!=\"idle\"}",
             &format!("{{mode!=\"idle\",instance!=\"control-{}\"}}", names[i]),
         );
-        let t = round_stamp(&load);
-        let (r, ms) = range_ask(api[i], &text, t, Duration::from_secs(10));
-        let (rec, rb) = share_rec(0, "control", ['A', 'B', 'C', 'D'][i], 0, t, r, ms);
-        let (r, _) = range_ask(z_port, &text, t, Duration::from_secs(10));
-        let zb = r.map(|r| r.body).unwrap_or_default();
+        let stamp_ms = round_stamp(&load);
+        let (response, ms) = range_ask(api[i], &text, stamp_ms, Duration::from_secs(10));
+        let (rec, rb) = share_rec(
+            0,
+            "control",
+            ['A', 'B', 'C', 'D'][i],
+            0,
+            stamp_ms,
+            response,
+            ms,
+        );
+        let (response, _) = range_ask(z_port, &text, stamp_ms, Duration::from_secs(10));
+        let zb = response.map(|r| r.body).unwrap_or_default();
         controls
             .lock()
             .expect("controls")
@@ -3744,31 +3886,42 @@ async fn the_membership_gate() {
         });
         // Every 15 s, G1-G8 on every ready server and on Z.
         scope.spawn(|| {
-            let mut n = 0u32;
+            let mut rounds_done = 0u32;
             while !stop.load(Ordering::Relaxed) {
-                sleep_until(s0 + MEMBER_ROUND * n);
-                n += 1;
-                let t = round_stamp(&load);
-                if t == 0 {
+                sleep_until(s0 + MEMBER_ROUND * rounds_done);
+                rounds_done += 1;
+                let stamp_ms = round_stamp(&load);
+                if stamp_ms == 0 {
                     continue;
                 }
                 for i in 0..4 {
                     if !ready[i].load(Ordering::SeqCst) {
                         continue;
                     }
-                    for (g, text) in G.iter().enumerate() {
+                    for (query_index, text) in GATE_QUERIES.iter().enumerate() {
                         let at_ms = now_ms();
-                        let (r, ms) = range_ask(api[i], text, t, Duration::from_secs(10));
-                        let (rec, rb) = share_rec(0, "round", ['A', 'B', 'C', 'D'][i], g, t, r, ms);
-                        let (r, ms) = range_ask(z_port, text, t, Duration::from_secs(10));
-                        let (zrec, zb) = share_rec(0, "round", 'Z', g, t, r, ms);
+                        let (response, ms) =
+                            range_ask(api[i], text, stamp_ms, Duration::from_secs(10));
+                        let (rec, rb) = share_rec(
+                            0,
+                            "round",
+                            ['A', 'B', 'C', 'D'][i],
+                            query_index,
+                            stamp_ms,
+                            response,
+                            ms,
+                        );
+                        let (response, ms) =
+                            range_ask(z_port, text, stamp_ms, Duration::from_secs(10));
+                        let (zrec, zb) =
+                            share_rec(0, "round", 'Z', query_index, stamp_ms, response, ms);
                         recs.lock().expect("recs").push(MemberRec {
                             server: i,
-                            g,
+                            query_index,
                             at_ms,
                             equal: rb == zb,
                             rec,
-                            z: zrec,
+                            z_rec: zrec,
                         });
                     }
                 }
@@ -3778,22 +3931,22 @@ async fn the_membership_gate() {
         sleep_until(s0 + Duration::from_secs(6 * 60));
         eprintln!("[membership gate] S1 seed");
         for i in 0..3 {
-            for (g, text) in G.iter().enumerate() {
+            for (query_index, text) in GATE_QUERIES.iter().enumerate() {
                 let filled = loop {
                     assert!(
                         s0.elapsed() < Duration::from_secs(10 * 60),
                         "{}: G{} not filled by S0 + 10 min",
                         names[i],
-                        g + 1
+                        query_index + 1
                     );
-                    let t = round_stamp(&load);
-                    let (r, _) = range_ask(api[i], text, t, Duration::from_secs(10));
-                    let Some(r) = r else { continue };
-                    let cache = header_of(&r, "x-pulsus-read-cache").unwrap_or_default();
+                    let stamp_ms = round_stamp(&load);
+                    let (response, _) = range_ask(api[i], text, stamp_ms, Duration::from_secs(10));
+                    let Some(response) = response else { continue };
+                    let cache = header_of(&response, "x-pulsus-read-cache").unwrap_or_default();
                     if (cache == "miss" || cache == "hit")
-                        && header_of(&r, "x-pulsus-read-cache-through").is_some()
+                        && header_of(&response, "x-pulsus-read-cache-through").is_some()
                     {
-                        let (r2, _) = range_ask(api[i], text, t, Duration::from_secs(10));
+                        let (r2, _) = range_ask(api[i], text, stamp_ms, Duration::from_secs(10));
                         if r2.is_some_and(|r| {
                             header_of(&r, "x-pulsus-read-cache").as_deref() == Some("hit")
                         }) {
@@ -3823,7 +3976,7 @@ async fn the_membership_gate() {
         }
         // S3: C leaves.
         eprintln!("[membership gate] S3 leave");
-        let r = http(
+        let response = http(
             api[2],
             "POST",
             "/admin/api/v1/cluster/leave",
@@ -3833,17 +3986,18 @@ async fn the_membership_gate() {
             ],
             b"{}",
         );
-        assert_eq!(r.status, 202, "leave on C: {}", r.body);
+        assert_eq!(response.status, 202, "leave on C: {}", response.body);
         let left_at = Instant::now();
         *leave_at.lock().expect("leave") = Some(left_at);
         // (e): once every survivor reports C left, the requests then in
         // flight return, and C is asked by none of the 4 rounds after.
-        let reported = |s: usize| {
-            polls
-                .lock()
-                .expect("polls")
-                .iter()
-                .any(|p| p.0 == s && p.3.as_ref().is_some_and(|c| c.2.iter().any(|n| n == "c")))
+        let reported = |server: usize| {
+            polls.lock().expect("polls").iter().any(|p| {
+                p.0 == server
+                    && p.3
+                        .as_ref()
+                        .is_some_and(|cluster| cluster.2.iter().any(|name| name == "c"))
+            })
         };
         while ![0usize, 1, 3].iter().all(|s| reported(*s)) && left_at.elapsed() < MEMBER_DEADLINE {
             std::thread::sleep(Duration::from_secs(1));
@@ -3865,8 +4019,10 @@ async fn the_membership_gate() {
     // (a) every request to a ready server equals Z's; every push succeeds.
     let bad: Vec<String> = recs
         .iter()
-        .filter(|r| r.rec.status != 200 || r.z.status != 200 || r.rec.id.len() != 32 || !r.equal)
-        .map(|r| format!("{}:G{} at {}", r.server, r.g + 1, r.at_ms))
+        .filter(|r| {
+            r.rec.status != 200 || r.z_rec.status != 200 || r.rec.id.len() != 32 || !r.equal
+        })
+        .map(|r| format!("{}:G{} at {}", r.server, r.query_index + 1, r.at_ms))
         .collect();
     record(
         "a answers",
@@ -3888,28 +4044,28 @@ async fn the_membership_gate() {
         &mut verdict,
     );
     // (c) settled: 4 consecutive rounds of hits with no statement.
-    let ids: Vec<String> = recs.iter().map(|r| r.rec.id.clone()).collect();
+    let ids: Vec<String> = recs.iter().map(|record| record.rec.id.clone()).collect();
     let stmts = tail_query_log(db.name(), &ids).await;
     let settled = |servers: &[usize], from_ms: i64, to_ms: i64| {
         let mut by_round: BTreeMap<i64, Vec<&MemberRec>> = BTreeMap::new();
-        for r in recs
+        for record in recs
             .iter()
-            .filter(|r| r.at_ms >= from_ms && r.at_ms <= to_ms)
+            .filter(|record| record.at_ms >= from_ms && record.at_ms <= to_ms)
         {
             by_round
-                .entry(r.at_ms.div_euclid(15_000))
+                .entry(record.at_ms.div_euclid(15_000))
                 .or_default()
-                .push(r);
+                .push(record);
         }
         let mut run = 0;
         for (_, rs) in by_round {
-            let good = servers.iter().all(|s| {
-                (0..G.len()).all(|g| {
-                    rs.iter().any(|r| {
-                        r.server == *s
-                            && r.g == g
-                            && r.rec.read_cache == "hit"
-                            && stmts.get(&r.rec.id).map_or(0, |x| x[0]) == 0
+            let good = servers.iter().all(|server| {
+                (0..GATE_QUERIES.len()).all(|query_index| {
+                    rs.iter().any(|record| {
+                        record.server == *server
+                            && record.query_index == query_index
+                            && record.rec.read_cache == "hit"
+                            && stmts.get(&record.rec.id).map_or(0, |x| x[0]) == 0
                     })
                 })
             });
@@ -3944,10 +4100,10 @@ async fn the_membership_gate() {
         &mut verdict,
     );
     // (f) readiness.
-    let first_ready = |s: usize, from: u64| {
+    let first_ready = |server: usize, from: u64| {
         polls
             .iter()
-            .find(|p| p.0 == s && p.1 >= from && p.2 == 200)
+            .find(|p| p.0 == server && p.1 >= from && p.2 == 200)
             .map(|p| p.1 - from)
     };
     let d_ready = first_ready(3, ms_of(d_at));
