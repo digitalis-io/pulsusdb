@@ -85,12 +85,12 @@ use pulsus_promql::eval::binop;
 use pulsus_promql::eval::functions::valid_quantile;
 use pulsus_promql::{
     AggOp, Annotations, CancelToken, Grouping, InstantSample, Labels, PlanExpr, PlanParams,
-    PromqlError, PushedNode, QueryPlan, SelectorId, group_key_of,
+    PromqlError, PushedNode, SelectorId, group_key_of,
 };
 
 use pulsus_model::{Fingerprint, LabelSet};
 
-use super::stage::{NodeDecline, PushShape, node_verdicts};
+use super::stage::NodeDecline;
 
 /// P4r: how a range run statement turns its members' readings into runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -731,14 +731,6 @@ pub fn members_of_groups(groups: &[super::labels::MetricSeriesGroup]) -> Vec<Mem
                 labels: labels.clone(),
             })
         })
-        .collect()
-}
-
-/// Issue #579: every `Aggregate` node the database can answer.
-pub fn pushed_nodes(plan: &QueryPlan, params: &PlanParams, push: bool) -> Vec<PushShape> {
-    node_verdicts(plan, params, push, &HashMap::new())
-        .into_iter()
-        .filter_map(Result::ok)
         .collect()
 }
 

@@ -107,7 +107,7 @@
 
 use pulsus_promql::plan::{
     AggOp, BinOp, DateFn, Grouping, HistogramAccessorFn, MathFn, OverTimeFn, OverTimeParamFn,
-    PlanExpr, RangeFn, RangeSource, ScalarFn, SelectorId, SetOp,
+    PlanExpr, RangeFn, RangeSource, ScalarFn, SelectorId, SetOp, for_each_child,
 };
 
 use super::exec::MetricQueryParams;
@@ -665,13 +665,6 @@ mod counted {
             self.0.push(value);
         }
 
-        /// Appends every element of `it`, charged one by one.
-        pub(super) fn extend(&mut self, it: impl Iterator<Item = T>) {
-            for value in it {
-                self.push(value);
-            }
-        }
-
         /// Removes and returns the last element. Charged.
         #[inline]
         pub(super) fn pop(&mut self) -> Option<T> {
@@ -842,7 +835,7 @@ fn flatten(root: &PlanExpr) -> Flat<'_> {
         parent.push(parent_of);
         direct.push(direct_owner(node));
         kids.clear();
-        children(node, &mut kids);
+        for_each_child(node, &mut |child| kids.push(child));
         // Pushed in reverse so the first child is popped first and the
         // flattened order is a genuine pre-order.
         let arity = kids.len();
@@ -904,85 +897,6 @@ fn direct_owner(expr: &PlanExpr) -> Owner {
         | PlanExpr::VectorOf { .. }
         | PlanExpr::Scalar(_)
         | PlanExpr::StringLiteral(_) => Owner::None,
-    }
-}
-
-/// A node's children, in written order. **No `_` arm**: a 30th
-/// [`PlanExpr`] variant fails to compile here rather than silently
-/// losing whatever it carries.
-///
-/// A sub-query's inner expression is reachable only through
-/// [`RangeSource::Subquery`], so the four variants that hold a
-/// `RangeSource` reach it through [`range_source_child`]. Skipping that
-/// one arm stops the entry set propagating and drops every link above a
-/// sub-query source off its chain.
-fn children<'a>(plan_expr: &'a PlanExpr, out: &mut Counted<Vec<&'a PlanExpr>>) {
-    match plan_expr {
-        PlanExpr::Selector(_)
-        | PlanExpr::Time
-        | PlanExpr::Scalar(_)
-        | PlanExpr::StringLiteral(_) => {}
-        PlanExpr::RangeVector { source } | PlanExpr::AbsentOverTime { source } => {
-            range_source_child(source, out);
-        }
-        PlanExpr::RangeFn { source, .. } | PlanExpr::OverTime { source, .. } => {
-            range_source_child(source, out);
-        }
-        PlanExpr::OverTimeParam { source, args, .. } => {
-            range_source_child(source, out);
-            out.extend(args.iter().map(Box::as_ref));
-        }
-        PlanExpr::Absent { arg, .. }
-        | PlanExpr::Sort { arg, .. }
-        | PlanExpr::SortByLabel { arg, .. }
-        | PlanExpr::LabelReplace { arg, .. }
-        | PlanExpr::LabelJoin { arg, .. }
-        | PlanExpr::HistogramAccessor { arg, .. }
-        | PlanExpr::Timestamp { arg, .. }
-        | PlanExpr::ScalarOf { arg }
-        | PlanExpr::VectorOf { arg } => out.push(arg),
-        PlanExpr::HistogramQuantile { quantile, expr, .. } => {
-            out.push(quantile);
-            out.push(expr);
-        }
-        PlanExpr::HistogramQuantiles {
-            expr, quantiles, ..
-        } => {
-            out.push(expr);
-            out.extend(quantiles.iter().map(Box::as_ref));
-        }
-        PlanExpr::HistogramFraction {
-            lower, upper, expr, ..
-        } => {
-            out.push(lower);
-            out.push(upper);
-            out.push(expr);
-        }
-        PlanExpr::Aggregate { expr, param, .. } => {
-            out.push(expr);
-            out.extend(param.iter().map(Box::as_ref));
-        }
-        PlanExpr::CountValues { expr, .. } => out.push(expr),
-        PlanExpr::Binary { lhs, rhs, .. } | PlanExpr::SetOp { lhs, rhs, .. } => {
-            out.push(lhs);
-            out.push(rhs);
-        }
-        PlanExpr::MathFn {
-            arg, scalar_args, ..
-        } => {
-            out.push(arg);
-            out.extend(scalar_args.iter().map(Box::as_ref));
-        }
-        PlanExpr::ScalarFn { args, .. } => out.extend(args.iter().map(Box::as_ref)),
-        PlanExpr::DateFn { arg, .. } => out.extend(arg.iter().map(Box::as_ref)),
-        PlanExpr::Info { base, .. } => out.push(base),
-    }
-}
-
-fn range_source_child<'a>(source: &'a RangeSource, out: &mut Counted<Vec<&'a PlanExpr>>) {
-    match source {
-        RangeSource::Selector(_) => {}
-        RangeSource::Subquery(sq) => out.push(&sq.inner),
     }
 }
 
@@ -2096,13 +2010,7 @@ mod tests {
 
         /// The functions that make up the walk: everything reachable
         /// from `plan_shapes` that holds a collection of its own.
-        const WALK: [&str; 5] = [
-            "plan_shapes",
-            "chain_of",
-            "flatten",
-            "children",
-            "range_source_child",
-        ];
+        const WALK: [&str; 3] = ["plan_shapes", "chain_of", "flatten"];
         const ALLOWED: [&str; 2] = ["push", "extend"];
 
         fn named(expr: &syn::Expr, name: &str) -> bool {
