@@ -1502,7 +1502,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "5265d28735f4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            sql: "c0330450f5f7\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
             note: None,
         },
     ],
@@ -1600,7 +1600,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-5265d28735f4	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+c0330450f5f7	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 8	tenant 't2': sum by (i) (rate(m_total{job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -1613,7 +1613,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "621cf7e7c020\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            sql: "93a74b69ddd2\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
             note: None,
         },
     ],
@@ -1711,7 +1711,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-621cf7e7c020	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+93a74b69ddd2	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 9	tenant '': sum by (i) (rate(m_total{job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -1726,7 +1726,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "01d5a10b15b3\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            sql: "f4ca27233286\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
             note: None,
         },
     ],
@@ -1824,7 +1824,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-01d5a10b15b3	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+f4ca27233286	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 9	tenant 't2': sum by (i) (rate(m_total{job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -1839,7 +1839,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "d5491fcee6b8\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            sql: "63d954a8b1f8\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
             note: None,
         },
     ],
@@ -1937,7 +1937,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-d5491fcee6b8	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+63d954a8b1f8	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 10	tenant '': sum(rate(w_total[5m]))
 -- explain
 PlanExplain {
@@ -1950,7 +1950,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "e5413b1b0524\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], ",
+            sql: "6df2d69022d2\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], ",
             note: None,
         },
     ],
@@ -2048,7 +2048,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-e5413b1b0524	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], 	["''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+6df2d69022d2	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], 	["''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 10	tenant 't2': sum(rate(w_total[5m]))
 -- explain
 PlanExplain {
@@ -2061,7 +2061,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "5a6266fa5a63\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], ",
+            sql: "bc43f8143e2f\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], ",
             note: None,
         },
     ],
@@ -2159,7 +2159,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-5a6266fa5a63	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], 	["'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+bc43f8143e2f	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], 	["'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 11	tenant '': sum(rate(m_total{job="x"}[5m]) / rate(n_total{job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -2177,7 +2177,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "db536244a09c\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
+            sql: "42f69003d2aa\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
             note: None,
         },
     ],
@@ -2331,7 +2331,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-db536244a09c	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+42f69003d2aa	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 11	tenant 't2': sum(rate(m_total{job="x"}[5m]) / rate(n_total{job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -2349,7 +2349,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "da759b764e1d\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
+            sql: "b01dcea50375\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
             note: None,
         },
     ],
@@ -2503,7 +2503,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-da759b764e1d	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+b01dcea50375	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 12	tenant '': sum by (i) (rate(m_total{job="x"}[12m]))
 -- explain
 PlanExplain {
@@ -3086,7 +3086,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "1772436b604b\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            sql: "6a8904f803d3\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
             note: None,
         },
         ExplainStage {
@@ -3197,7 +3197,7 @@ PlanExplain {
 }
 -- statements 2
 160c680c91d6	(SELECT toUInt8(0) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], '?	["''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-1772436b604b	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+6a8904f803d3	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 18	tenant 't2': sum(rate(h[5m]))
 -- explain
 PlanExplain {
@@ -3210,7 +3210,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "db12f72b2e49\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            sql: "98f41a4205d8\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
             note: None,
         },
         ExplainStage {
@@ -3321,7 +3321,7 @@ PlanExplain {
 }
 -- statements 2
 03394ba81784	(SELECT toUInt8(0) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], '?	["'t2'", "'t2'"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-db12f72b2e49	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+98f41a4205d8	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 19	tenant '': info(m_total{job="x"})
 -- statements 0
 === case 19	tenant 't2': info(m_total{job="x"})
@@ -3340,12 +3340,12 @@ db12f72b2e49	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SE
 -- statements 0
 === case 23	tenant '': sum(rate(m_total{job="x"}[5m]) / on(job) rate(n_total{job="x"}[5m]))
 -- statements 2
-077c5f466e16	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-a14f6f984bd8	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT e1, sig, o[0].0 AS samp	["''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+696652e9e91f	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+fae197cc5ca9	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT e1, sig, o[0].0 AS samp	["''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 23	tenant 't2': sum(rate(m_total{job="x"}[5m]) / on(job) rate(n_total{job="x"}[5m]))
 -- statements 2
-44b207418ec2	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT e1, sig, o[0].0 AS samp	["'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-86a4a0d3d6f0	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+aea327a2b7c5	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+bf360161ac5b	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT e1, sig, o[0].0 AS samp	["'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 24	tenant '': sum(rate(w904_total[5m]))
 -- explain
 PlanExplain {
@@ -3688,7 +3688,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "40b48d95b0d1\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   (SELECT (gro",
+            sql: "d5700e2f2837\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   (SELECT (gro",
             note: None,
         },
     ],
@@ -3786,7 +3786,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-40b48d95b0d1	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   (SELECT (gro	["''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+d5700e2f2837	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   (SELECT (gro	["''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 28	tenant 't2': sum(rate({job="w"}[5m]))
 -- explain
 PlanExplain {
@@ -3799,7 +3799,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "0629a3f547cc\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   (SELECT (gro",
+            sql: "ad904f34e2d7\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   (SELECT (gro",
             note: None,
         },
     ],
@@ -3897,13 +3897,13 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-0629a3f547cc	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   (SELECT (gro	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+ad904f34e2d7	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   (SELECT (gro	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 28-299	tenant '': sum(rate({job="w"}[5m]))
 -- statements 1
-40b48d95b0d1	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   (SELECT (gro	["''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+d5700e2f2837	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   (SELECT (gro	["''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 28-299	tenant 't2': sum(rate({job="w"}[5m]))
 -- statements 1
-0629a3f547cc	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   (SELECT (gro	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+ad904f34e2d7	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   (SELECT (gro	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 36	tenant '': sum(rate(m_total{job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -3918,7 +3918,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "753d206c6842\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            sql: "e55d2e730837\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
             note: None,
         },
     ],
@@ -4016,7 +4016,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-753d206c6842	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+e55d2e730837	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 36	tenant 't2': sum(rate(m_total{job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -4031,7 +4031,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "30c381f9ec69\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            sql: "c5be322cf1c0\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
             note: None,
         },
     ],
@@ -4129,7 +4129,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-30c381f9ec69	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+c5be322cf1c0	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 37	tenant '': sum by (i) (rate(w_total[5m]))
 -- explain
 PlanExplain {
@@ -4142,7 +4142,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "34af72fccb98\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], ",
+            sql: "277c6f03baed\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], ",
             note: None,
         },
     ],
@@ -4240,7 +4240,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-34af72fccb98	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], 	["''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+277c6f03baed	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], 	["''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 37	tenant 't2': sum by (i) (rate(w_total[5m]))
 -- explain
 PlanExplain {
@@ -4253,7 +4253,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "8d20a4c38e1b\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], ",
+            sql: "150c33f54d5f\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], ",
             note: None,
         },
     ],
@@ -4351,7 +4351,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-8d20a4c38e1b	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], 	["'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+150c33f54d5f	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], 	["'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 38	tenant '': sum without (i) (rate(m_total{job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -4364,7 +4364,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "b494e99a0a32\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            sql: "f791ccf55c2a\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
             note: None,
         },
     ],
@@ -4462,7 +4462,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-b494e99a0a32	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+f791ccf55c2a	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 38	tenant 't2': sum without (i) (rate(m_total{job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -4475,7 +4475,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "6703c7b85c8e\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            sql: "a812e6157a15\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
             note: None,
         },
     ],
@@ -4573,7 +4573,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-6703c7b85c8e	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+a812e6157a15	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 39	tenant '': sum without (i) (rate(w_total[5m]))
 -- explain
 PlanExplain {
@@ -4586,7 +4586,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "6b496453df9c\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], ",
+            sql: "06fb49a1bd93\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], ",
             note: None,
         },
     ],
@@ -4684,7 +4684,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-6b496453df9c	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], 	["''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+06fb49a1bd93	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], 	["''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 39	tenant 't2': sum without (i) (rate(w_total[5m]))
 -- explain
 PlanExplain {
@@ -4697,7 +4697,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "3908449a7222\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], ",
+            sql: "ba742aba6f00\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], ",
             note: None,
         },
     ],
@@ -4795,7 +4795,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-3908449a7222	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], 	["'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+ba742aba6f00	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], 	["'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 40	tenant '': sum(rate(w_total[5m]))
 -- explain
 PlanExplain {
@@ -4808,7 +4808,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "70ea79c601d7\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            sql: "fb4b15c210af\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
             note: None,
         },
     ],
@@ -4906,7 +4906,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-70ea79c601d7	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+fb4b15c210af	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 40	tenant 't2': sum(rate(w_total[5m]))
 -- explain
 PlanExplain {
@@ -4919,7 +4919,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "6a0cd9b79151\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            sql: "774a551aafe4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
             note: None,
         },
     ],
@@ -5017,7 +5017,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-6a0cd9b79151	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+774a551aafe4	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 41	tenant '': sum(rate({__name__=~"m_total|n_total",job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -5030,7 +5030,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "ed32ab7c8d9a\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            sql: "78963572c445\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
             note: None,
         },
     ],
@@ -5128,7 +5128,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-ed32ab7c8d9a	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+78963572c445	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 41	tenant 't2': sum(rate({__name__=~"m_total|n_total",job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -5141,7 +5141,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "0fcec06d87d2\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            sql: "4e1e9ed31d07\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
             note: None,
         },
     ],
@@ -5239,7 +5239,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-0fcec06d87d2	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+4e1e9ed31d07	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 42	tenant '': sum by (i) (rate(m_total{job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -5252,7 +5252,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "5265d28735f4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            sql: "c0330450f5f7\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
             note: None,
         },
     ],
@@ -5350,7 +5350,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-5265d28735f4	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+c0330450f5f7	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 42	tenant 't2': sum by (i) (rate(m_total{job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -5363,7 +5363,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "621cf7e7c020\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            sql: "93a74b69ddd2\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
             note: None,
         },
     ],
@@ -5461,7 +5461,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-621cf7e7c020	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+93a74b69ddd2	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 43	tenant '': sum by (i) (rate(w_total[5m]))
 -- explain
 PlanExplain {
@@ -5476,7 +5476,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "3cd9ef050a02\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            sql: "e94f6abdabf5\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
             note: None,
         },
     ],
@@ -5574,7 +5574,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-3cd9ef050a02	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+e94f6abdabf5	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 43	tenant 't2': sum by (i) (rate(w_total[5m]))
 -- explain
 PlanExplain {
@@ -5589,7 +5589,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "212f48ac8313\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            sql: "13619feef10d\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
             note: None,
         },
     ],
@@ -5687,7 +5687,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-212f48ac8313	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+13619feef10d	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 44	tenant '': sum without (i) (rate(m_total{job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -5702,7 +5702,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "9326277e36fc\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            sql: "f73abce39b4c\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
             note: None,
         },
     ],
@@ -5800,7 +5800,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-9326277e36fc	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+f73abce39b4c	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 44	tenant 't2': sum without (i) (rate(m_total{job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -5815,7 +5815,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "02c61fe9d632\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            sql: "f6b2c12cb41a\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
             note: None,
         },
     ],
@@ -5913,7 +5913,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-02c61fe9d632	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+f6b2c12cb41a	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 37s	tenant '': sum by (i) (rate(w_total{i=~"1."}[5m]))
 -- explain
 PlanExplain {
@@ -5926,7 +5926,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "088d4b3c3c4d\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            sql: "dbb8da3c87a2\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
             note: None,
         },
     ],
@@ -6024,7 +6024,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-088d4b3c3c4d	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+dbb8da3c87a2	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 37s	tenant 't2': sum by (i) (rate(w_total{i=~"1."}[5m]))
 -- explain
 PlanExplain {
@@ -6037,7 +6037,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "069ce1170f2c\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            sql: "d99f495d0f71\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
             note: None,
         },
     ],
@@ -6135,7 +6135,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-069ce1170f2c	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+d99f495d0f71	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 10s	tenant '': sum(rate(w_total{i=~"1."}[5m]))
 -- explain
 PlanExplain {
@@ -6148,7 +6148,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "10f685b149be\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            sql: "f5669b80049a\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
             note: None,
         },
     ],
@@ -6246,7 +6246,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-10f685b149be	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+f5669b80049a	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 10s	tenant 't2': sum(rate(w_total{i=~"1."}[5m]))
 -- explain
 PlanExplain {
@@ -6259,7 +6259,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "b7b85e7cf4e0\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            sql: "90164b8a82e7\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
             note: None,
         },
     ],
@@ -6357,7 +6357,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-b7b85e7cf4e0	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+90164b8a82e7	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 8s	tenant '': sum by (i) (rate(m_total{job="x",i=~"a|b"}[5m]))
 -- explain
 PlanExplain {
@@ -6370,7 +6370,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "359292a03a9f\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            sql: "ef54327da4e7\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
             note: None,
         },
     ],
@@ -6468,7 +6468,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-359292a03a9f	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+ef54327da4e7	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 8s	tenant 't2': sum by (i) (rate(m_total{job="x",i=~"a|b"}[5m]))
 -- explain
 PlanExplain {
@@ -6481,7 +6481,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "82191c10011a\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            sql: "5143ca7e609a\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
             note: None,
         },
     ],
@@ -6579,7 +6579,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-82191c10011a	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+5143ca7e609a	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 45	tenant '': sum by (i) (rate(m_total{job="x"}[5m]) / rate(n_total{job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -6597,7 +6597,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "9694e0493d93\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
+            sql: "0035f08ee6ef\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
             note: None,
         },
     ],
@@ -6751,7 +6751,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-9694e0493d93	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+0035f08ee6ef	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 45	tenant 't2': sum by (i) (rate(m_total{job="x"}[5m]) / rate(n_total{job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -6769,7 +6769,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "0d2e543160ad\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
+            sql: "4e0ee162844d\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
             note: None,
         },
     ],
@@ -6923,7 +6923,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-0d2e543160ad	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+4e0ee162844d	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 46	tenant '': sum(rate(m_total{job="x"}[5m]) * on(i) rate(n_total{job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -6941,7 +6941,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "47d207491e55\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
+            sql: "1c1bae5fd4e6\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
             note: None,
         },
     ],
@@ -7095,7 +7095,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-47d207491e55	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+1c1bae5fd4e6	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 46	tenant 't2': sum(rate(m_total{job="x"}[5m]) * on(i) rate(n_total{job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -7113,7 +7113,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "dadb56289d80\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
+            sql: "24e630a25ea9\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
             note: None,
         },
     ],
@@ -7267,7 +7267,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-dadb56289d80	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+24e630a25ea9	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 47	tenant '': sum(rate(m_total{job="x"}[5m]) / ignoring(job) group_left rate(n_total{job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -7285,7 +7285,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "b476be8b6109\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
+            sql: "4238395fa421\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
             note: None,
         },
     ],
@@ -7439,7 +7439,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-b476be8b6109	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+4238395fa421	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 47	tenant 't2': sum(rate(m_total{job="x"}[5m]) / ignoring(job) group_left rate(n_total{job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -7457,7 +7457,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "8c3100f52137\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
+            sql: "e35634140d56\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
             note: None,
         },
     ],
@@ -7611,7 +7611,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-8c3100f52137	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+e35634140d56	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 48	tenant '': sum(rate(w_total[5m]) / rate(w_total[5m]))
 -- explain
 PlanExplain {
@@ -7629,7 +7629,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "5a1ebf9f63ef\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
+            sql: "ec1b50eaa340\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
             note: None,
         },
     ],
@@ -7783,7 +7783,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-5a1ebf9f63ef	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+ec1b50eaa340	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 48	tenant 't2': sum(rate(w_total[5m]) / rate(w_total[5m]))
 -- explain
 PlanExplain {
@@ -7801,7 +7801,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "4612669aff6f\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
+            sql: "0b19b15ec22d\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
             note: None,
         },
     ],
@@ -7955,7 +7955,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-4612669aff6f	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+0b19b15ec22d	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 49	tenant '': sum(rate(m_total{job="x"}[5m]) / rate(n_total{job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -7977,7 +7977,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "bc0ec8f6ebf7\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
+            sql: "ea6186a71fce\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
             note: None,
         },
     ],
@@ -8131,7 +8131,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-bc0ec8f6ebf7	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+ea6186a71fce	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 49	tenant 't2': sum(rate(m_total{job="x"}[5m]) / rate(n_total{job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -8153,7 +8153,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "13b766a99b42\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
+            sql: "0d17baf73f95\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
             note: None,
         },
     ],
@@ -8307,7 +8307,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-13b766a99b42	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+0d17baf73f95	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 50	tenant '': sum(rate(w_total{i=~"1."}[5m]) / rate(w_total[5m]))
 -- explain
 PlanExplain {
@@ -8325,7 +8325,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "500975b5c94c\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
+            sql: "76a2ab34113e\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
             note: None,
         },
     ],
@@ -8479,7 +8479,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-500975b5c94c	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+76a2ab34113e	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 50	tenant 't2': sum(rate(w_total{i=~"1."}[5m]) / rate(w_total[5m]))
 -- explain
 PlanExplain {
@@ -8497,7 +8497,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "7155aaaa89e3\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
+            sql: "0829349c5c0c\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
             note: None,
         },
     ],
@@ -8651,7 +8651,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-7155aaaa89e3	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+0829349c5c0c	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 51	tenant '': sum(rate(h[5m]) / rate(h[5m]))
 -- explain
 PlanExplain {
@@ -8669,7 +8669,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "db536244a09c\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
+            sql: "42f69003d2aa\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
             note: None,
         },
         ExplainStage {
@@ -8842,7 +8842,7 @@ PlanExplain {
 -- statements 3
 160c680c91d6	(SELECT toUInt8(0) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], '?	["''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 160c680c91d6	(SELECT toUInt8(0) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], '?	["''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-db536244a09c	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+42f69003d2aa	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 51	tenant 't2': sum(rate(h[5m]) / rate(h[5m]))
 -- explain
 PlanExplain {
@@ -8860,7 +8860,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "da759b764e1d\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
+            sql: "b01dcea50375\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
             note: None,
         },
         ExplainStage {
@@ -9033,7 +9033,7 @@ PlanExplain {
 -- statements 3
 03394ba81784	(SELECT toUInt8(0) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], '?	["'t2'", "'t2'"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 03394ba81784	(SELECT toUInt8(0) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], '?	["'t2'", "'t2'"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-da759b764e1d	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+b01dcea50375	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 52	tenant '': sum(rate(m_total{job="x"}[12m]) / irate(n_total{job="x"}[12m]))
 -- explain
 PlanExplain {
@@ -9058,7 +9058,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "ca916d503361\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      ifNull((SELECT count() F",
+            sql: "9dfa5ed6826b\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      ifNull((SELECT count() F",
             note: None,
         },
     ],
@@ -9145,7 +9145,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-ca916d503361	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      ifNull((SELECT count() F	["''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+9dfa5ed6826b	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      ifNull((SELECT count() F	["''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 52	tenant 't2': sum(rate(m_total{job="x"}[12m]) / irate(n_total{job="x"}[12m]))
 -- explain
 PlanExplain {
@@ -9170,7 +9170,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "1eda5f82ddf7\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      ifNull((SELECT count() F",
+            sql: "4f109b3fbc3e\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      ifNull((SELECT count() F",
             note: None,
         },
     ],
@@ -9257,7 +9257,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-1eda5f82ddf7	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      ifNull((SELECT count() F	["'t2'", "'t2'", "''", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+4f109b3fbc3e	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      ifNull((SELECT count() F	["'t2'", "'t2'", "''", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 53n	tenant '': sum(rate(m_total{job="x"}[5m]) / rate(n_total{i="none"}[5m]))
 -- explain
 PlanExplain {
@@ -9275,7 +9275,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "69bc5cc4a166\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
+            sql: "49b03c9fda71\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
             note: None,
         },
     ],
@@ -9429,7 +9429,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-69bc5cc4a166	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+49b03c9fda71	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 53n	tenant 't2': sum(rate(m_total{job="x"}[5m]) / rate(n_total{i="none"}[5m]))
 -- explain
 PlanExplain {
@@ -9447,7 +9447,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "c1bc80ab4f13\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
+            sql: "a9d376db61ff\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
             note: None,
         },
     ],
@@ -9601,7 +9601,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-c1bc80ab4f13	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+a9d376db61ff	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 53	tenant '': sum(rate(m_total{job="x"}[5m]) / rate(absent_total[5m]))
 -- explain
 PlanExplain {
@@ -9619,7 +9619,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "67aa57485715\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
+            sql: "5b93f8202a58\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
             note: None,
         },
     ],
@@ -9773,7 +9773,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-67aa57485715	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+5b93f8202a58	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 53	tenant 't2': sum(rate(m_total{job="x"}[5m]) / rate(absent_total[5m]))
 -- explain
 PlanExplain {
@@ -9791,7 +9791,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "808f33d12f7f\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
+            sql: "9209143e2816\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
             note: None,
         },
     ],
@@ -9945,7 +9945,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-808f33d12f7f	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+9209143e2816	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 54	tenant '': sum by (i) (rate(m_total{job="x"}[5m]) > bool rate(n_total{job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -9963,7 +9963,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "034917b530dc\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
+            sql: "010d201c3eb1\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
             note: None,
         },
     ],
@@ -10117,7 +10117,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-034917b530dc	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+010d201c3eb1	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 54	tenant 't2': sum by (i) (rate(m_total{job="x"}[5m]) > bool rate(n_total{job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -10135,7 +10135,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "dedc66774d71\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
+            sql: "bc52cb4ebdfa\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
             note: None,
         },
     ],
@@ -10289,7 +10289,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-dedc66774d71	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+bc52cb4ebdfa	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 55	tenant '': sum(rate(w_total[5m]) * on(i) rate(w_total[5m]))
 -- explain
 PlanExplain {
@@ -10307,7 +10307,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "ab0671fcc3ee\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
+            sql: "7c895d464b8a\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
             note: None,
         },
     ],
@@ -10461,7 +10461,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-ab0671fcc3ee	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+7c895d464b8a	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 55	tenant 't2': sum(rate(w_total[5m]) * on(i) rate(w_total[5m]))
 -- explain
 PlanExplain {
@@ -10479,7 +10479,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "8f20f2906927\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
+            sql: "e25268d7d7ae\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
             note: None,
         },
     ],
@@ -10633,7 +10633,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-8f20f2906927	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+e25268d7d7ae	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 56	tenant '': sum(rate(w_total{i=~"1."}[5m]) * on(i) rate(w_total{i=~"1."}[5m]))
 -- explain
 PlanExplain {
@@ -10651,7 +10651,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "451a99ba1d0b\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
+            sql: "72b3623fb498\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
             note: None,
         },
     ],
@@ -10805,7 +10805,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-451a99ba1d0b	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+72b3623fb498	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 56	tenant 't2': sum(rate(w_total{i=~"1."}[5m]) * on(i) rate(w_total{i=~"1."}[5m]))
 -- explain
 PlanExplain {
@@ -10823,7 +10823,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "77a8716ffa3b\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
+            sql: "17c809efd5c2\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
             note: None,
         },
     ],
@@ -10977,7 +10977,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-77a8716ffa3b	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+17c809efd5c2	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 57	tenant '': sum(rate(m_total{i="none"}[5m]) / rate(n_total{i="none"}[5m]))
 -- explain
 PlanExplain {
@@ -11053,7 +11053,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "09c6c98244cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
+            sql: "6a848808f59d\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
             note: None,
         },
     ],
@@ -11207,7 +11207,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-09c6c98244cb	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+6a848808f59d	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["''", "''", "''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 58	tenant 't2': sum(rate(n_total{job="x"}[5m]) * on(i) group_right rate(m_total{job="x",i=~"a|b"}[5m]))
 -- explain
 PlanExplain {
@@ -11225,7 +11225,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "63e0014423e7\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
+            sql: "c7718b8b75cc\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL",
             note: None,
         },
     ],
@@ -11379,4 +11379,4 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-63e0014423e7	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+c7718b8b75cc	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n SELECT gid, gi, agg FROM ( SEL	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592

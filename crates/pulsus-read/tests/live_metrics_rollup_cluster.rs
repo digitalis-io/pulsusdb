@@ -13995,15 +13995,15 @@ const P9_UNMOVED: [&str; 3] = ["k7", "k9", "k10"];
 
 /// plan-P9 §A.1's statement caps that apply to a case, by tenant, beside
 /// the default: each band edge's two sides. The one edge §A's cases reach
-/// is k6's raw join's text cap: at its length `L` (11,938 bytes; `t2`
-/// 12,089) it declines and reads its sides by their fallbacks while the
-/// level node (11,723; `t2` 12,057) fits; at `L + 1` it is sent. Every
+/// is k6's raw join's text cap: at its length `L` (11,896 bytes; `t2`
+/// 12,047) it declines and reads its sides by their fallbacks while the
+/// level node (11,702; `t2` 12,036) fits; at `L + 1` it is sent. Every
 /// other case's push is shorter than a statement the request sends first,
 /// so no cap declines it alone.
 fn p9_caps(id: &str, org: &str) -> &'static [u64] {
     match (id, org == "t2") {
-        ("k6", false) => &[11_938, 11_939],
-        ("k6", true) => &[12_089, 12_090],
+        ("k6", false) => &[11_896, 11_897],
+        ("k6", true) => &[12_047, 12_048],
         _ => &[],
     }
 }
