@@ -46,8 +46,11 @@
 
 #[path = "support/live_db.rs"]
 mod live_db;
+#[path = "../../pulsus-read/tests/query_log_wait/mod.rs"]
+mod query_log_wait;
 
 use live_db::ScopedDb;
+use query_log_wait::settle_query_log;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
@@ -1384,10 +1387,14 @@ async fn recorded_statement(admin: &ChClient, db: &str, query_id: &str) -> Optio
 /// A count of 2 where 1 is expected is then reported as the presence of
 /// the **named** row rather than as an arithmetic surprise.
 async fn statement_ids(admin: &ChClient, db: &str, prefix: &str) -> BTreeSet<String> {
-    // The flush and the wait come from `recorded_statement`'s own poll on
-    // `<prefix>-1`, which every caller has already done or is about to;
-    // this read is taken after it.
-    ch_exec(admin, "SYSTEM FLUSH LOGS").await;
+    settle_query_log(
+        &[admin],
+        &format!(
+            "(query_id LIKE '{prefix}-%' OR log_comment = '{prefix}') AND current_database = '{db}'"
+        ),
+        1,
+    )
+    .await;
     let sql = format!(
         "SELECT query_id AS s FROM system.query_log \
          WHERE query_id LIKE '{prefix}-%' AND type = 'QueryFinish' \
@@ -6567,7 +6574,7 @@ async fn drop_the_spans(client: &ChClient) {
 /// `system.query_log`'s finished statements carrying `id` as
 /// `log_comment`: each one's tables.
 async fn statements_of(client: &ChClient, id: &str) -> Vec<String> {
-    ch_exec(client, "SYSTEM FLUSH LOGS").await;
+    settle_query_log(&[client], &format!("log_comment = '{id}'"), 1).await;
     client
         .query_strings(
             &format!(
@@ -7346,7 +7353,7 @@ async fn the_coverage_read_touches_only_the_markers() {
     );
     // The route's own statement, measured again with the query condition
     // cache off, so a cached condition cannot lower the figure.
-    ch_exec(&client, "SYSTEM FLUSH LOGS").await;
+    settle_query_log(&[&client], &format!("log_comment = '{id}'"), 1).await;
     let statement = ch_string(
         &client,
         &format!(
@@ -7369,7 +7376,7 @@ async fn the_coverage_read_touches_only_the_markers() {
         )
         .await
         .expect("S1: the statement again");
-    ch_exec(&client, "SYSTEM FLUSH LOGS").await;
+    settle_query_log(&[&client], &format!("query_id = '{measured}'"), 1).await;
     let read = ch_count(
         &client,
         &format!(
@@ -7917,7 +7924,8 @@ async fn the_job_runs_under_its_ceilings() {
     let client = ch_data(&db).await;
     assert_edge_job(&client).await;
     refresh_once(&client).await;
-    ch_exec(&client, "SYSTEM FLUSH LOGS").await;
+    let comment = format!("refresh of {}.service_edges_mv", db.name());
+    settle_query_log(&[&client], &format!("log_comment = '{comment}'"), 1).await;
     let names = [
         "max_threads",
         "max_memory_usage",
@@ -7933,14 +7941,13 @@ async fn the_job_runs_under_its_ceilings() {
         &client,
         &format!(
             "SELECT arrayStringConcat([{}], ',') AS s FROM system.query_log \
-             WHERE type = 'QueryFinish' AND log_comment = 'refresh of {}.service_edges_mv' \
+             WHERE type = 'QueryFinish' AND log_comment = '{comment}' \
              ORDER BY event_time_microseconds DESC LIMIT 1",
             names
                 .iter()
                 .map(|n| format!("Settings['{n}']"))
                 .collect::<Vec<_>>()
-                .join(", "),
-            db.name()
+                .join(", ")
         ),
     )
     .await;
