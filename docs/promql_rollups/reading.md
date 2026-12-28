@@ -145,7 +145,7 @@ ORDER BY arm, fingerprint, t, reinterpretAsUInt64(last)
 | budget | the level and raw rows are charged; the labels and `hist_n` rows are not |
 | history before a level's first run, and any bucket never built | no value from the level |
 
-A pushed `rate` or `increase` over a level (`fold_statement`, `crates/pulsus-read/src/metrics/render/stages.rs`) reads the route's level alone. Its series are numbered in this process and sent as a table beside the statement; its reply is one row a group, the group's number and its points in step order, which the reader joins into runs of equal steps and charges one unit each. The time the level is built to, and its own histogram count and `hist_n` when there are any, come as rows under number 0 and are not charged. A range query's node that lists no series sends no such statement: its selector is read as an unpushed one, and that statement tells how far the level is built.
+A pushed `rate` or `increase` over a level (`fold_statement`, `crates/pulsus-read/src/metrics/render/stages.rs`) reads the route's level alone. Its series are numbered in this process and sent as a table beside the statement; its reply is one row a group, the group's number and its points in step order, which the reader joins into runs of equal steps and charges one unit each. The time the level is built to, and its own histogram count and `hist_n` when there are any, come as rows under number 0 and are not charged. A node with more than one evaluation point that lists no series sends no such statement: its selector is read as an unpushed one, and that statement tells how far the level is built.
 
 ### 3.1 Rows read
 

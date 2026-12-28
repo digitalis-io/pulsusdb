@@ -708,7 +708,7 @@ pub(in crate::metrics) fn grouped_by_mem(
 }
 
 /// An aggregate's statement, written from its stages (issue #989 step P8a).
-/// `sql.lists` is the table its text reads and the table sent with it.
+/// Its leaf's side names the table its text reads and the table sent with it.
 pub(in crate::metrics) fn fold(cq: &CompiledQuery<'_>, sql: &stages::FoldSql<'_>) -> Statement {
     built(
         cq,
@@ -717,8 +717,8 @@ pub(in crate::metrics) fn fold(cq: &CompiledQuery<'_>, sql: &stages::FoldSql<'_>
             one(
                 ChargeRule::Runs,
                 Form::Table {
-                    name: sql.lists,
-                    once: true,
+                    name: sql.lists(),
+                    once: false,
                 },
                 LabelSource::List,
             ),
@@ -1222,7 +1222,6 @@ mod tests {
                 window: (1_000, 2_000),
                 level: None,
             },
-            lists: names::TableName::Lhs,
             op: RangeAggOp::Sum,
             steps: &ScalarSteps::NONE,
             hist_samples_table: "h",
@@ -1252,7 +1251,6 @@ mod tests {
                         series: grouped::SideSeries::Table { name, ids: "" },
                         ..folded.side
                     },
-                    lists: name,
                     ..folded
                 },
             );
@@ -1994,7 +1992,6 @@ mod tests {
                         window: rw,
                         level,
                     },
-                    lists: names::TableName::Lhs,
                     op,
                     steps: &ScalarSteps::NONE,
                     hist_samples_table: hists,
@@ -2890,7 +2887,6 @@ mod tests {
             "render/names.rs",
             &[
                 "SERIES_IDS",
-                "SERIES_IDS_SELECT",
                 "Col",
                 "Set",
                 "member",

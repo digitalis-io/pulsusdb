@@ -6409,6 +6409,12 @@ impl StagedForm for MemInstant<'_, '_, '_> {
     }
 }
 
+/// A range node's series: the table sent beside its statement. Its leaf's
+/// side and its scope's histogram count name them by it.
+const SERIES: super::render::names::SideForm = super::render::names::SideForm::Table {
+    name: super::render::names::TableName::Lhs,
+};
+
 /// Issue #989 step P8a: a range node, written from its stages: a leaf, read
 /// raw or at a level, and a fold.
 struct Range<'e, 'q, 'n> {
@@ -6422,9 +6428,10 @@ struct Range<'e, 'q, 'n> {
 
 impl<'e, 'q, 'n> Range<'e, 'q, 'n> {
     fn new(at: At<'e, 'q>, node: RangeNode<'n>) -> Self {
-        let own = node.fallback.raw_window().map(|window| {
-            super::render::routed::hist_part(super::render::names::Set::SeriesIds, window)
-        });
+        let own = node
+            .fallback
+            .raw_window()
+            .map(|window| super::render::routed::hist_part(SERIES.count_set(""), window));
         // The one selector's own window: its grid is the node's.
         let level_lo = node
             .level
@@ -6463,8 +6470,8 @@ impl StagedForm for Range<'_, '_, '_> {
             self.at.cq,
             &render::stages::FoldSql {
                 side: render::NodeSide::new(
-                    &super::render::names::SideForm::Lookup,
-                    super::render::names::SERIES_IDS_SELECT,
+                    &SERIES,
+                    "",
                     self.at.cq,
                     &config.samples_table,
                     "",
@@ -6474,7 +6481,6 @@ impl StagedForm for Range<'_, '_, '_> {
                 )
                 .sql(),
                 hist_samples_table: &config.hist_samples_table,
-                lists: super::render::names::TableName::of_side(0),
                 op: node.shape.op,
                 steps: &node.shape.steps,
                 hist_parts,

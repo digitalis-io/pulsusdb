@@ -328,7 +328,6 @@ fn render() -> String {
                                 window: (lo, hi),
                                 level: None,
                             },
-                            lists: render::names::TableName::Lhs,
                             op: shape.op,
                             steps: &pulsus_read::metrics::grouped::ScalarSteps::NONE,
                             hist_samples_table: HIST,

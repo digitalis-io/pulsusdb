@@ -8,11 +8,9 @@ use pulsus_model::FpLiteral;
 
 use super::grouped::SideSeries;
 
-/// The statement's array of its side's IDs (issue #983).
+/// The statement's array of its side's IDs (issue #983): it gives the numbers
+/// of the series, never their set.
 pub const SERIES_IDS: &str = "series_ids";
-/// The set over [`SERIES_IDS`] a statement's named side reads on its own
-/// lines, as a lookup.
-pub const SERIES_IDS_SELECT: &str = "SELECT arrayJoin(series_ids)";
 /// Issue #989 step 8: above this many series a raw join side keeps its ID
 /// statement: the join writes each side's list three times, and the
 /// database's work on those literals then outweighs the lookups they save.
@@ -51,8 +49,6 @@ pub enum Set<'a> {
     Literals(&'a [FpLiteral]),
     /// An ID statement on its own lines: `{col} [GLOBAL ]IN (\n{q}\n{close})`.
     Lookup(&'a str),
-    /// The statement's `series_ids` array: `{col} IN (SELECT arrayJoin(series_ids))`.
-    SeriesIds,
     /// P3b: an external table sent beside the statement:
     /// `{col} IN (SELECT fp FROM {table})`.
     Table(TableName),
@@ -163,7 +159,6 @@ impl Member<'_> {
             Set::List(list) => ("(", Body::Text(list), [")", "", ""]),
             Set::Literals(fps) => ("(", Body::Ids(fps), [")", "", ""]),
             Set::Lookup(q) => ("(\n", Body::Text(q), ["\n", self.close, ")"]),
-            Set::SeriesIds => ("(", Body::Text(SERIES_IDS_SELECT), [")", "", ""]),
             Set::Table(t) => ("(SELECT fp FROM ", Body::Text(t.as_str()), [")", "", ""]),
         };
         ([self.col.name(), op, open], body, after)
@@ -338,8 +333,7 @@ impl SideForm {
     }
 
     /// Issue #989 step 6.3a: the form a pushed statement names this side
-    /// in: the list written out, the IDs named once in `series_ids`, or the
-    /// lookup.
+    /// in: the list written out, the table sent beside it, or the lookup.
     pub fn form(&self) -> Form {
         match self {
             SideForm::Listed { .. } | SideForm::ListedIds { .. } => Form::Inline,
@@ -398,7 +392,7 @@ pub enum Form {
     Inline,
     Lookup,
     /// Issue #989 step 6.3a: an array declared once and read by name:
-    /// `series_ids`, the merged read's `ids<w>`, the grouped read's `fps`.
+    /// the merged read's `ids<w>`, the grouped read's `fps`.
     Array,
     /// Issue #989 step 6.3a: statement R inside a scalar tuple.
     Tuple,
@@ -584,11 +578,6 @@ mod tests {
                 "hs.fingerprint IN (\nSELECT 1\n  )",
             ),
             (
-                "level ids",
-                member(Col::Fp, Set::SeriesIds).to_string(),
-                "fingerprint IN (SELECT arrayJoin(series_ids))",
-            ),
-            (
                 "array",
                 member(Col::Fp, Set::List("fps")).to_string(),
                 "fingerprint IN (fps)",
@@ -615,8 +604,8 @@ mod tests {
             ),
             (
                 "scope inline",
-                scope(Some("'m'"), Set::SeriesIds, None).to_string(),
-                "metric_name = 'm' AND fingerprint IN (SELECT arrayJoin(series_ids))",
+                scope(Some("'m'"), Set::Table(TableName::Lhs), None).to_string(),
+                "metric_name = 'm' AND fingerprint IN (SELECT fp FROM ids_lhs)",
             ),
             ("has", has(0, Col::Fp).to_string(), "has(ids0, fingerprint)"),
             (
@@ -646,7 +635,6 @@ mod tests {
             member(Col::Fp, Set::Literals(&lits)),
             member(Col::Fp, Set::Lookup("SELECT 1")).close("  "),
             member(Col::Hs, Set::List("'1'")),
-            member(Col::Fp, Set::SeriesIds),
             member(Col::Series, Set::List("fps")).global(),
             // P3b: the table set, both names, `global()` ignored, another column.
             member(Col::Fp, Set::Table(TableName::Lhs)),

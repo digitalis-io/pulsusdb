@@ -13575,7 +13575,7 @@ mod listed_push {
         for (part, times) in [
             ("'{\"", 0),
             ("metric_labels", 0),
-            ("FROM ids_lhs", 3),
+            ("FROM ids_lhs", 4),
             ("SELECT grouped[sn] AS g, gi,", 1),
             ("GROUP BY g, gi", 1),
         ] {

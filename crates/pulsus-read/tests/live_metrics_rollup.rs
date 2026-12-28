@@ -9648,7 +9648,6 @@ fn t1_render(
                 markers_hi: window.1,
             }),
         },
-        lists: TableName::Lhs,
         op: RangeAggOp::Sum,
         steps: &pulsus_read::metrics::grouped::ScalarSteps::NONE,
         hist_samples_table: "metric_hist_samples",

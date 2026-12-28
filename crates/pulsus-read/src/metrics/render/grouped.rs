@@ -3327,7 +3327,6 @@ mod tests {
                 window,
                 level,
             },
-            lists: names::TableName::Lhs,
             op,
             steps,
             hist_samples_table: "metric_hist_samples",
@@ -3845,7 +3844,6 @@ mod tests {
                     },
                     ..side(level)
                 },
-                lists: names::TableName::Lhs,
                 op: RangeAggOp::Sum,
                 steps: &ScalarSteps::NONE,
                 hist_samples_table: "metric_hist_samples",
@@ -5547,7 +5545,6 @@ UNION ALL
                     },
                     Some(level(built)),
                 ),
-                lists: names::TableName::Lhs,
                 op: RangeAggOp::Sum,
                 steps: &ScalarSteps::NONE,
                 hist_samples_table: "metric_hist_samples",

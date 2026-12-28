@@ -6,10 +6,10 @@
 
 use super::super::grouped::{PushedRangeFn, RangeAggOp, ScalarSteps};
 use super::grouped::{
-    self, SideSql, agg_with_carrier, carries, grouped_value, level_steps, range_window,
+    self, SideSeries, SideSql, agg_with_carrier, carries, grouped_value, level_steps, range_window,
     series_windows, value_text, values_in_order,
 };
-use super::names::{Col, SERIES_IDS, Set, TableName, member};
+use super::names::{Col, SERIES_IDS, TableName, member};
 use super::routed::{hist_n, hist_part};
 use super::sample;
 use super::tenancy::{TenantLit, sql_text, table_read};
@@ -26,16 +26,29 @@ pub const SCOPE_HISTOGRAMS: u32 = 2;
 
 /// One aggregate over one leaf.
 pub struct FoldSql<'a> {
-    /// The leaf's read, its series named by `series_ids`.
+    /// The leaf's read, its series those of the table sent beside the
+    /// statement ([`Self::lists`]).
     pub side: SideSql<'a>,
-    /// The table sent beside the statement: the leaf's series, each with its
-    /// number and group.
-    pub lists: TableName,
     pub op: RangeAggOp,
     pub steps: &'a ScalarSteps,
     pub hist_samples_table: &'a str,
     /// Read at a level: the histogram counts of its scope.
     pub hist_parts: Option<&'a str>,
+}
+
+impl FoldSql<'_> {
+    /// The table sent beside the statement: the leaf's series, each with its
+    /// number and group. The leaf's side holds its one name.
+    ///
+    /// # Panics
+    ///
+    /// When the side's series are not a table's.
+    pub fn lists(&self) -> TableName {
+        match self.side.series {
+            SideSeries::Table { name, .. } => name,
+            other => panic!("a fold's series are a table's, not {other:?}"),
+        }
+    }
 }
 
 /// The statement: leaf, numbers applied to its value, fold, send.
@@ -48,7 +61,7 @@ pub fn fold_statement(fold: &FoldSql<'_>) -> String {
         Some(_) => side.window,
         None => range_window(grid, side.range_ms),
     };
-    let own = hist_part(Set::SeriesIds, own_window);
+    let own = hist_part(side.series.set(), own_window);
     let parts = fold.hist_parts.unwrap_or(&own);
     let lit = TenantLit::of(side.tenant);
     let hist_read = table_read(fold.hist_samples_table, None, &lit);
@@ -87,7 +100,7 @@ WHERE hist_n > 0",
         start = grid.start_ms,
         step = grid.step_ms,
         points = grid.points,
-        lists = fold.lists.as_str(),
+        lists = fold.lists().as_str(),
         hist = hist_n(table_read(fold.hist_samples_table, None, &lit), parts),
     ))
 }
@@ -107,7 +120,7 @@ GROUP BY fingerprint",
         reads.from(),
         reads.org(),
         sample::window_predicate(window.0, window.1),
-        member(Col::Fp, Set::SeriesIds),
+        member(Col::Fp, side.series.set()),
         grouped::STALE_NAN_DECIMAL,
     ));
     let keep = if matches!(side.func, PushedRangeFn::Irate) {
