@@ -562,7 +562,7 @@ fn tables_note(stmt: &Statement, kind: &StagedKind) -> Option<String> {
         ));
     }
     let tables: Vec<String> = super::exec::table_lists(stmt, fallbacks)
-        .map(|(name, _, pairs)| format!("{} ({} rows)", name.as_str(), pairs.len()))
+        .map(|(name, pairs)| format!("{} ({} rows)", name.as_str(), pairs.len()))
         .collect();
     (!tables.is_empty()).then(|| {
         format!(
@@ -723,7 +723,9 @@ mod tests {
             (exec, "trace.evaluated_raw(", &["query_inner_facts"]),
             (exec, "trace.not_offered(", &["read_selectors"]),
             (series, "trace.listed_as_of_now(", &["split"]),
-            (series, "trace.lookup(", &["split"]),
+            // Statement 1, and a range node's two lookups (step P8a).
+            (series, "trace.lookup(", &["split"; 3]),
+            (series, "trace.numbered(", &["split"]),
             (series, "trace.looked_up(", &["split"]),
             (series, "Found::of(", &["split"]),
             (exec, "trace.series(", &["read_selectors"]),

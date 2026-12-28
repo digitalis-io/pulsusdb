@@ -44,8 +44,8 @@ pub struct GroupedCountRow {
     pub agg: u32,
 }
 
-/// Issue #579: one row of a shape-A statement
-/// ([`super::render::grouped::range_aggregate_fetch`]): `SELECT gid, gi, agg`,
+/// Issue #579: one row of a join's statement
+/// ([`super::render::grouped::join_aggregate_fetch`]): `SELECT gid, gi, agg`,
 /// where `gid` is the group's labels (part 3). The row whose `gid` is
 /// [`super::render::grouped::HISTOGRAM_SENTINEL_KEY`] carries the window's
 /// histogram sample count in `agg` and is never part of the answer.
@@ -70,19 +70,6 @@ pub struct MatchVerdictRow {
     pub sig: Vec<(String, String)>,
     pub sample: Vec<(String, String)>,
     pub duplicate: Vec<(String, String)>,
-}
-
-/// Issue #989 step 1: one row of a keyed `without` level statement
-/// (`level_aggregate_fetch`'s keyed form). `arm` 0: a data row, its group
-/// by number `gx`, `gid` empty; 1: a sentinel, keyed by `gid` as in
-/// [`RangeAggRow`]; 2: group `gx`'s key `gid`, once, `gi` 0, `agg` NULL.
-#[derive(Debug, Clone, Row, Serialize, Deserialize)]
-pub struct KeyedAggRow {
-    pub arm: u8,
-    pub gx: u32,
-    pub gid: Vec<(String, String)>,
-    pub gi: u32,
-    pub agg: Option<f64>,
 }
 
 /// P4b: one row of a level node's statement: arm 5 a run, arm 0 the built

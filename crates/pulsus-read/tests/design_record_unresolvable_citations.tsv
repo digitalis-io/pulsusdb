@@ -127,6 +127,7 @@ docs/query-to-sql.md	metrics_sql.rs:951	not_a_tracked_file
 docs/query-to-sql.md	plan.rs:1538	ambiguous_basename
 docs/query-to-sql.md	plan.rs:1647	ambiguous_basename
 docs/query-to-sql.md	plan.rs:1648-1650	ambiguous_basename
+docs/query-to-sql.md	plan.rs:1679-1685	ambiguous_basename
 docs/query-to-sql.md	plan.rs:1720	ambiguous_basename
 docs/query-to-sql.md	plan.rs:1744	ambiguous_basename
 docs/query-to-sql.md	plan.rs:1745	ambiguous_basename

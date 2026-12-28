@@ -818,11 +818,12 @@ mod tests {
             }
         }
         // Review r1, finding 2: the name drop of a node with sides is its
-        // form's, read once where it is staged, never set there.
-        let staged = "let (push, drop_name) = self.form.push();";
-        if count(exec, staged) != 1 || count(exec, "drop_name: true") != 0 {
+        // form's, read once where it is staged. A range node's name always
+        // drops, set once where it is staged (step P8a).
+        let staged = "let (push, drop_name) = super::shape::join_push(self.shape);";
+        if count(exec, staged) != 1 || count(exec, "drop_name: true") != 1 {
             failures.push(format!(
-                "exec.rs: `{staged}` {}, `drop_name: true` {}, want 1 and 0",
+                "exec.rs: `{staged}` {}, `drop_name: true` {}, want 1 and 1",
                 count(exec, staged),
                 count(exec, "drop_name: true")
             ));

@@ -663,20 +663,23 @@ mod tests {
     fn t64_1_every_read_names_the_tenant() {
         let tenant = t2();
         let cq = compiled_for(&TEST_GRID, &tenant);
-        let tables = ContractTables::of(&cq);
-        let (s1, s3, s12, s13, s15, s16) = (
+        // The table an aggregate over a range function is sent beside.
+        let tables = ContractTables {
+            external: [Some("ids_lhs"), None],
+            ..ContractTables::of(&cq)
+        };
+        let (s1, s3, s12, s13, s16) = (
             c1("1", 0),
             c1("3", 0),
             c1("12", 0),
             c1("13", 0),
-            c1("15", 0),
             c1("16", 0),
         );
-        // Case 16's level filter, its list replaced by case 15's lookup.
+        // Case 16's level filter, its list replaced by case 13's lookup.
         let look = regex::Regex::new(r"(?s)fingerprint GLOBAL IN \(\n.*?\n\)")
             .expect("a pattern")
-            .find(&s15)
-            .expect("case 15's lookup")
+            .find(&s13)
+            .expect("case 13's lookup")
             .as_str()
             .to_string();
         let lvl = regex::Regex::new(
@@ -809,7 +812,7 @@ mod tests {
                 Some(at(&count, "FROM metric_hist_samples WHERE ((org_id")),
             ),
             (
-                "case 16 with case 15's lookup, its marker's tenant deleted",
+                "case 16 with case 13's lookup, its marker's tenant deleted",
                 &looked_gone,
                 Some(at(&looked_gone, "FROM metric_samples_720s")),
             ),
@@ -843,7 +846,7 @@ mod tests {
                 &unguarded,
                 Some(at(&unguarded, "FROM metric_samples\nWHERE")),
             ),
-            ("case 16 with case 15's lookup", &looked, None),
+            ("case 16 with case 13's lookup", &looked, None),
             ("the index lookup", &api, None),
             ("the guard's read", &guard, None),
             (
@@ -920,7 +923,11 @@ mod tests {
     fn t64b_1_every_read_carries_its_window() {
         let tenant = t2();
         let cq = compiled_for(&TEST_GRID, &tenant);
-        let tables = ContractTables::of(&cq);
+        // The table an aggregate over a range function is sent beside.
+        let tables = ContractTables {
+            external: [Some("ids_lhs"), None],
+            ..ContractTables::of(&cq)
+        };
         let (s1, s3, s11, s12, s13) = (
             c1("1", 0),
             c1("3", 0),

@@ -9,7 +9,7 @@
 //! [`Metered::take`] for its class, which charges where the base charged.
 
 use super::exec::{SampleBudget, StatementGuard, StatementProbe};
-use super::grouped_rows::{GroupedCountRow, GroupedRunRow, KeyedAggRow, RangeAggRow};
+use super::grouped_rows::{GroupedCountRow, GroupedRunRow, RangeAggRow};
 use super::render::check::{Breach, Rule, UNCHECKED};
 use super::rollup::RoutedRow;
 use super::sample_rows::{LabelledPairedRow, MultiHistSampleRow, MultiSampleRow, PairedSampleRow};
@@ -33,14 +33,8 @@ pub(super) enum ChargeRule {
     Routed,
     /// A routed statement read again raw: its raw samples.
     RoutedRaw,
-    /// A keyed level statement: its data and sentinel rows, never a key row.
-    KeyedValues,
     /// Statement R's runs: one unit a run (issue #989 step P4a).
     MemRuns,
-    /// Statement R's range rows: the data rows, and the histogram count once
-    /// the series count shows `0 < n <= cap`, the meter's cap (issue #989
-    /// step 6.3a: read through `Limits`, as the statement renders it).
-    RangeSentinels,
     /// The merged listed read: each delivered copy, by its `CopyCharger`.
     PerCopy,
     /// P4b: a level node's runs, one unit a run; never its built point or
@@ -56,15 +50,7 @@ pub(super) enum ChargeRule {
 /// mutably; the caller reads it after the drain.
 pub(super) struct Meter<'a> {
     rule: ChargeRule,
-    /// Issue #989 step 6.3a: `RangeSentinels`' series cap, read through
-    /// `Limits`.
-    cap: u64,
     budget: &'a SampleBudget,
-    /// `RangeSentinels`: the series count, once its row arrived.
-    series_n: Option<u64>,
-    /// `RangeSentinels`: the histogram count arrived before the series
-    /// count, and is not charged yet.
-    hist_waiting: bool,
 }
 
 impl<'a> Meter<'a> {
@@ -72,42 +58,21 @@ impl<'a> Meter<'a> {
     /// tests).
     #[cfg(test)]
     pub(super) fn new(rule: ChargeRule, budget: &'a SampleBudget) -> Self {
-        Self::with_cap(rule, budget, 0)
-    }
-
-    /// Tests only: [`Meter::new`] with `RangeSentinels`' cap.
-    #[cfg(test)]
-    pub(super) fn with_cap(rule: ChargeRule, budget: &'a SampleBudget, cap: u64) -> Self {
-        Meter {
-            rule,
-            cap,
-            budget,
-            series_n: None,
-            hist_waiting: false,
-        }
+        Meter { rule, budget }
     }
 
     /// Issue #989 step 6.3a: the meter of `stmt`, its rule the statement's
-    /// own; `RangeSentinels`' cap read through `Limits`. A lookup charges
-    /// nothing and has no meter.
+    /// own. A lookup charges nothing and has no meter.
     pub(super) fn of(
         stmt: super::render::Statement,
         budget: &'a SampleBudget,
-        limits: &super::exec::Limits<'_>,
     ) -> Result<(super::render::Statement, Self), ReadError> {
         let rule = stmt.charge().ok_or(ReadError::Contract(Breach {
             rule: Rule::Send,
             at: 0,
             detail: "a lookup statement metered",
         }))?;
-        let meter = Meter {
-            rule,
-            cap: limits.cache_max_series(),
-            budget,
-            series_n: None,
-            hist_waiting: false,
-        };
-        Ok((stmt, meter))
+        Ok((stmt, Meter { rule, budget }))
     }
 
     /// Issue #989 step 6.3a: `stmt`'s text, to send with this meter: a
@@ -128,16 +93,6 @@ impl<'a> Meter<'a> {
                 detail: "a statement sent with a meter of another rule",
             }))
         }
-    }
-
-    /// `RangeSentinels`' series cap, judged after the drain.
-    pub(super) fn cap(&self) -> u64 {
-        self.cap
-    }
-
-    /// `RangeSentinels`: the series count its sentinel carried, if it came.
-    pub(super) fn series_n(&self) -> Option<u64> {
-        self.series_n
     }
 
     /// `PerCopy` only, checked here once, before the drain. The charger
@@ -367,31 +322,6 @@ impl Metered for RoutedRow {
     }
 }
 
-impl Metered for KeyedAggRow {
-    type Class = super::grouped::KeyedClass;
-    fn take(&self, meter: &mut Meter<'_>) -> Result<super::grouped::KeyedClass, ReadError> {
-        match meter.rule {
-            // A key row, as a label row, is not charged; nor is the
-            // carrier (P3-cut).
-            ChargeRule::KeyedValues => {
-                use super::grouped::KeyedClass;
-                let class = super::grouped::keyed_class(self);
-                if !matches!(
-                    class,
-                    KeyedClass::Key | KeyedClass::Plain(super::grouped::RangeClass::Built(_))
-                ) {
-                    meter
-                        .budget
-                        .charge_one()
-                        .map_err(ReadError::QueryTooBroad)?;
-                }
-                Ok(class)
-            }
-            rule => Err(not_taken(rule, "a keyed row")),
-        }
-    }
-}
-
 impl Metered for RangeAggRow {
     type Class = super::grouped::RangeClass;
     fn take(&self, meter: &mut Meter<'_>) -> Result<super::grouped::RangeClass, ReadError> {
@@ -405,43 +335,6 @@ impl Metered for RangeAggRow {
                         .budget
                         .charge_one()
                         .map_err(ReadError::QueryTooBroad)?;
-                }
-                Ok(class)
-            }
-            // Statement R's range rows: each data row once; the histogram
-            // count once both sentinels are in, and only when
-            // `0 < series_n <= cap`; the series count never.
-            ChargeRule::RangeSentinels => {
-                let class = range_class(self);
-                let cap = meter.cap;
-                let in_cap = |n: Option<u64>| n.is_some_and(|n| n > 0 && within_cap(n, cap));
-                match class {
-                    RangeClass::SeriesSentinel(series) => {
-                        meter.series_n = Some(series);
-                        if std::mem::take(&mut meter.hist_waiting) && in_cap(meter.series_n) {
-                            meter
-                                .budget
-                                .charge_one()
-                                .map_err(ReadError::QueryTooBroad)?;
-                        }
-                    }
-                    RangeClass::HistSentinel => {
-                        if meter.series_n.is_some() {
-                            if in_cap(meter.series_n) {
-                                meter
-                                    .budget
-                                    .charge_one()
-                                    .map_err(ReadError::QueryTooBroad)?;
-                            }
-                        } else {
-                            meter.hist_waiting = true;
-                        }
-                    }
-                    RangeClass::Built(_) => {}
-                    _ => meter
-                        .budget
-                        .charge_one()
-                        .map_err(ReadError::QueryTooBroad)?,
                 }
                 Ok(class)
             }
@@ -597,8 +490,8 @@ mod tests {
     use pulsus_model::Fingerprint;
 
     use super::super::exec::SampleBudget;
-    use super::super::grouped::{KeyedClass, RangeClass, RangeRows, keyed_class, range_class};
-    use super::super::grouped_rows::{KeyedAggRow, RangeAggRow};
+    use super::super::grouped::{RangeClass, RangeRows, range_class};
+    use super::super::grouped_rows::RangeAggRow;
     use super::super::rollup::{
         HistTuple, LabelledHistTuple, RoutedRow, routed_is_hist_n, routed_is_labels,
         routed_is_level, routed_is_raw_float, routed_is_raw_hist, routed_is_run,
@@ -705,20 +598,6 @@ mod tests {
         }
     }
 
-    fn keyed(arm: u8) -> KeyedAggRow {
-        KeyedAggRow {
-            arm,
-            gx: 0,
-            gid: if arm == 1 {
-                vec![(String::new(), "hist_n".to_string())]
-            } else {
-                vec![("job".to_string(), "x".to_string())]
-            },
-            gi: 0,
-            agg: Some(1.0),
-        }
-    }
-
     fn range(key: Option<&str>, agg: f64) -> RangeAggRow {
         RangeAggRow {
             gid: match key {
@@ -733,8 +612,7 @@ mod tests {
     /// Each row's class under `rule`, and the budget's units after each.
     fn takes<R: Metered>(rule: ChargeRule, rows: &[R]) -> Vec<(R::Class, u64)> {
         let budget = SampleBudget::new(100);
-        // `RangeSentinels`' cap is the meter's (issue #989 step 6.3a).
-        let mut meter = Meter::with_cap(rule, &budget, 5);
+        let mut meter = Meter::new(rule, &budget);
         rows.iter()
             .map(|r| {
                 let before = budget.used();
@@ -786,17 +664,13 @@ mod tests {
             "routed_is_raw_float",
             "routed_is_hist_n",
             "level_class",
-            "keyed_class",
             "range_class",
-            // P3-cut: the one reading of a key, under both classifiers.
-            "class_of_key",
             "paired_is_hist",
         ];
         let tests = [
             ".arm ==",
             "match row.arm",
             "matches!(r.arm",
-            "is_series_sentinel(",
             "is_histogram_sentinel(",
             "is_hist_n_sentinel(",
             "is_match_sentinel(",
@@ -890,13 +764,6 @@ mod tests {
                     failures.push(format!("(d) {name}: `{token}` {}", count(lines, token)));
                 }
             }
-        }
-        match find(exec, 0, |l| l.starts_with("async fn run_push<")) {
-            Some(at) if count(block(exec, at), "RowFormat::") != 0 => {
-                failures.push("(d) `run_push` chooses by `RowFormat::`".to_string());
-            }
-            Some(_) => {}
-            None => failures.push("(d) no `run_push`".to_string()),
         }
         // (e) no units callback; the drain takes each row's class.
         for (name, lines) in &files {
@@ -1112,37 +979,17 @@ mod tests {
         assert_eq!(on(routed_is_labels), only(3));
         assert_eq!(on(routed_is_raw_float), only(4));
         assert_eq!(on(routed_is_hist_n), only(5));
-        // A keyed level statement.
-        let rows = vec![keyed(0), keyed(1), keyed(2)];
-        assert_eq!(
-            rows.iter().map(keyed_class).collect::<Vec<_>>(),
-            vec![
-                KeyedClass::Cell,
-                KeyedClass::Plain(RangeClass::HistNSentinel),
-                KeyedClass::Key
-            ]
-        );
-        assert_eq!(
-            takes(ChargeRule::KeyedValues, &rows),
-            vec![
-                (KeyedClass::Cell, 1),
-                (KeyedClass::Plain(RangeClass::HistNSentinel), 1),
-                (KeyedClass::Key, 0)
-            ]
-        );
-        // Range rows: the four sentinels and a value, each charged under
+        // Range rows: the three sentinels and a value, each charged under
         // `Every`, then stored by class.
         let rows = vec![
             range(Some(""), 2.0),
             range(Some("hist_n"), 4.0),
-            range(Some("series"), 3.0),
             range(Some("match"), 1.0),
             range(None, 5.0),
         ];
         let classes = vec![
             RangeClass::HistSentinel,
             RangeClass::HistNSentinel,
-            RangeClass::SeriesSentinel(3),
             RangeClass::MatchSentinel,
             RangeClass::Value,
         ];
@@ -1159,34 +1006,8 @@ mod tests {
             (stored.histograms(), stored.hist_n(), stored.matched()),
             (2.0, 4.0, true)
         );
-        // Statement R's range sentinels, in each order, under a cap of 5.
-        let sentinels = ChargeRule::RangeSentinels;
-        let units = |rows: Vec<RangeAggRow>| -> Vec<u64> {
-            takes(sentinels, &rows)
-                .into_iter()
-                .map(|(_, n)| n)
-                .collect()
-        };
-        assert_eq!(
-            units(vec![range(Some(""), 2.0), range(Some("series"), 3.0)]),
-            [0, 1]
-        );
-        assert_eq!(
-            units(vec![range(Some("series"), 3.0), range(Some(""), 2.0)]),
-            [0, 1]
-        );
-        assert_eq!(
-            units(vec![range(Some(""), 2.0), range(Some("series"), 6.0)]),
-            [0, 0]
-        );
-        assert_eq!(
-            units(vec![range(Some("series"), 0.0), range(Some(""), 2.0)]),
-            [0, 0]
-        );
-        assert_eq!(units(vec![range(None, 5.0)]), [1]);
-        // T-Pcut-7: a level statement's carrier row is never charged, under
-        // either rule a level statement's rows are read by; its data rows
-        // are, as before.
+        // T-Pcut-7: a level statement's carrier row is never charged; its
+        // data rows are, as before.
         let carried = vec![
             range(None, 5.0),
             range(Some("built"), 9.0e6),
@@ -1199,19 +1020,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             [1, 0, 1],
             "T-Pcut-7: the carrier is uncharged under Every"
-        );
-        let mut keyed_carrier = keyed(1);
-        keyed_carrier.gid = vec![(String::new(), "built".to_string())];
-        assert_eq!(
-            takes(
-                ChargeRule::KeyedValues,
-                &[keyed(0), keyed_carrier, keyed(0)]
-            )
-            .into_iter()
-            .map(|(_, n)| n)
-            .collect::<Vec<_>>(),
-            [1, 0, 1],
-            "T-Pcut-7: the keyed carrier is uncharged"
         );
         // The merged read: nothing in the drain; each copy by its charger.
         let paired = PairedSampleRow {
@@ -1241,7 +1049,7 @@ mod tests {
         // A rule the row type does not read.
         let budget = SampleBudget::new(2);
         assert!(
-            keyed(0)
+            range(None, 5.0)
                 .take(&mut Meter::new(ChargeRule::Routed, &budget))
                 .is_err()
         );

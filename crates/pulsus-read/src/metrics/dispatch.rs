@@ -893,19 +893,6 @@ mod tests {
         assert_eq!(got, vec![0, 1, 2, 3, 4]);
     }
 
-    /// A range row for T5-6: a value, or a sentinel by its key.
-    fn range_row(key: &str, agg: f64) -> super::super::grouped_rows::RangeAggRow {
-        super::super::grouped_rows::RangeAggRow {
-            gid: if key.is_empty() {
-                vec![("job".to_string(), "x".to_string())]
-            } else {
-                vec![(String::new(), key.to_string())]
-            },
-            gi: 0,
-            agg: Some(agg),
-        }
-    }
-
     /// Issue #398: a distinctive, non-default
     /// `reader.promql_read_max_memory_bytes` for these tests.
     const TEST_READ_MEM: u64 = 7_654_321;

@@ -23,7 +23,7 @@ use super::charge::ChargeRule;
 use super::compiled::CompiledQuery;
 use super::exec::SideSpec;
 use super::exec::{ReadSettings, ReadShape};
-use super::grouped::{Grid, GroupedOp, PushedRangeFn, RangeAggOp, ScalarSteps};
+use super::grouped::{Grid, GroupedOp, ScalarSteps};
 
 /// A PromQL statement and the facts sent with it. Built only by this
 /// module's constructors.
@@ -73,12 +73,10 @@ impl Facts {
             Some(ChargeRule::SampleArms) => 2,
             Some(ChargeRule::Routed) => 3,
             Some(ChargeRule::RoutedRaw) => 4,
-            Some(ChargeRule::KeyedValues) => 5,
-            Some(ChargeRule::MemRuns) => 6,
-            Some(ChargeRule::RangeSentinels) => 7,
-            Some(ChargeRule::PerCopy) => 8,
-            Some(ChargeRule::LevelRuns) => 9,
-            Some(ChargeRule::Runs) => 10,
+            Some(ChargeRule::MemRuns) => 5,
+            Some(ChargeRule::PerCopy) => 6,
+            Some(ChargeRule::LevelRuns) => 7,
+            Some(ChargeRule::Runs) => 8,
         };
         let form = |one_form: Form| match one_form {
             Form::Inline => 0,
@@ -131,12 +129,10 @@ impl Facts {
             2 => ChargeRule::SampleArms,
             3 => ChargeRule::Routed,
             4 => ChargeRule::RoutedRaw,
-            5 => ChargeRule::KeyedValues,
-            6 => ChargeRule::MemRuns,
-            7 => ChargeRule::RangeSentinels,
-            8 => ChargeRule::PerCopy,
-            10 => ChargeRule::Runs,
-            _ => ChargeRule::LevelRuns,
+            5 => ChargeRule::MemRuns,
+            6 => ChargeRule::PerCopy,
+            7 => ChargeRule::LevelRuns,
+            _ => ChargeRule::Runs,
         })
     }
 
@@ -708,46 +704,6 @@ pub(in crate::metrics) fn grouped_by_mem(
     )
 }
 
-/// A raw range push, its side named as `form` says (issue #989 step 7:
-/// the list when the label cache lists the metric's whole set, else the
-/// lookup), the form recorded.
-#[allow(clippy::too_many_arguments)]
-pub(in crate::metrics) fn range(
-    cq: &CompiledQuery<'_>,
-    samples_table: &str,
-    hist_samples_table: &str,
-    labels_table: &str,
-    form: &SideForm,
-    ids_sql: &str,
-    members_scope: Option<&str>,
-    grouping: Option<&Grouping>,
-    grid: Grid,
-    range_ms: i64,
-    op: RangeAggOp,
-    steps: &ScalarSteps,
-    func: PushedRangeFn,
-) -> Statement {
-    let sql = grouped::range_aggregate_side(
-        cq.tenant(),
-        samples_table,
-        hist_samples_table,
-        labels_table,
-        form,
-        ids_sql,
-        members_scope,
-        grouping,
-        grid,
-        range_ms,
-        op,
-        steps,
-        func,
-    );
-    built(
-        cq,
-        Statement::new(sql, one(ChargeRule::Every, form.form(), LabelSource::Rows)),
-    )
-}
-
 /// An aggregate's statement, written from its stages (issue #989 step P8a).
 pub(in crate::metrics) fn fold(cq: &CompiledQuery<'_>, sql: &stages::FoldSql<'_>) -> Statement {
     built(
@@ -839,7 +795,7 @@ pub(in crate::metrics) fn node(
 ) -> Statement {
     let lhs = sides[0].sql();
     let rhs = sides[1].sql();
-    let rendered = grouped::Rendered::plain(match &join.matching {
+    let sql = match &join.matching {
         None => grouped::join_aggregate_fetch(
             &lhs,
             &rhs,
@@ -867,10 +823,6 @@ pub(in crate::metrics) fn node(
                 counts,
             )
         }
-    });
-    let rule = match rendered.rows {
-        grouped::RowFormat::Keyed => ChargeRule::KeyedValues,
-        grouped::RowFormat::Plain => ChargeRule::Every,
     };
     let forms = match sides {
         [l, r] => Forms::Two(l.form.form(), r.form.form()),
@@ -879,8 +831,8 @@ pub(in crate::metrics) fn node(
     built(
         cq,
         Statement::new(
-            rendered.sql,
-            Facts::given(Some(rule), forms, LabelSource::Rows),
+            sql,
+            Facts::given(Some(ChargeRule::Every), forms, LabelSource::Rows),
         ),
     )
 }
@@ -1042,6 +994,7 @@ fn built(cq: &CompiledQuery<'_>, mut stmt: Statement) -> Statement {
 mod tests {
     use pulsus_model::Fingerprint;
 
+    use super::super::grouped::{PushedRangeFn, RangeAggOp};
     use super::*;
 
     fn t2() -> Tenant {
@@ -1062,11 +1015,6 @@ mod tests {
             lookback_ms: 300_000,
             later_ms: Some(0),
         }
-    }
-
-    /// `RangeSentinels`, as the rule is spelled on this tree.
-    fn sentinels() -> ChargeRule {
-        ChargeRule::RangeSentinels
     }
 
     type Want = (ReadShape, Option<ChargeRule>, Forms, LabelSource);
@@ -1248,107 +1196,46 @@ mod tests {
                 grouped::is_instant(grid(), 1, 2),
             ),
         );
+        // Issue #989 step P8a: an aggregate's statement, its series read from
+        // the table sent beside it.
+        let folded = stages::FoldSql {
+            side: grouped::SideSql {
+                tenant: &case_tenant,
+                samples_table: "s",
+                labels_table: "l",
+                series: grouped::SideSeries::Ids {
+                    ids: names::SERIES_IDS_SELECT,
+                },
+                metric_name: "m",
+                func: PushedRangeFn::Rate,
+                range_ms: 300_000,
+                scale: None,
+                grid: grid(),
+                window: (1_000, 2_000),
+                level: None,
+            },
+            lists: names::TableName::Lhs,
+            op: RangeAggOp::Sum,
+            steps: &ScalarSteps::NONE,
+            hist_samples_table: "h",
+            hist_parts: None,
+        };
         row(
-            "range",
-            range(
-                &cq,
-                "s",
-                "h",
-                "l",
-                &SideForm::Lookup,
-                "IDS",
-                Some("m"),
-                None,
-                grid(),
-                300_000,
-                RangeAggOp::Sum,
-                &ScalarSteps::NONE,
-                PushedRangeFn::Rate,
+            "fold",
+            fold(&cq, &folded),
+            (
+                Samples,
+                Some(ChargeRule::Runs),
+                one(Form::Table { once: true }),
+                List,
             ),
-            (Series, Some(ChargeRule::Every), one(Lookup), Rows),
-            grouped::range_aggregate_fetch(
-                &case_tenant,
-                "s",
-                "h",
-                "l",
-                "IDS",
-                Some("m"),
-                None,
-                grid(),
-                300_000,
-                RangeAggOp::Sum,
-                &ScalarSteps::NONE,
-                PushedRangeFn::Rate,
-            ),
+            stages::fold_statement(&folded),
         );
-        // Issue #989 step 7 (T7-F): a raw range side's listed form is
-        // recorded as sent.
-        for (what, form, want) in [
-            (
-                "range Listed",
-                SideForm::Listed {
-                    list: "'1'".to_string(),
-                    members: String::new(),
-                },
-                Inline,
-            ),
-            (
-                "range ListedOnce",
-                SideForm::ListedOnce {
-                    list: "'1'".to_string(),
-                    members: String::new(),
-                },
-                Array,
-            ),
-        ] {
-            row(
-                what,
-                range(
-                    &cq,
-                    "s",
-                    "h",
-                    "l",
-                    &form,
-                    "IDS",
-                    Some("m"),
-                    None,
-                    grid(),
-                    300_000,
-                    RangeAggOp::Sum,
-                    &ScalarSteps::NONE,
-                    PushedRangeFn::Rate,
-                ),
-                (Series, Some(ChargeRule::Every), one(want), Rows),
-                grouped::range_aggregate_side(
-                    &case_tenant,
-                    "s",
-                    "h",
-                    "l",
-                    &form,
-                    "IDS",
-                    Some("m"),
-                    None,
-                    grid(),
-                    300_000,
-                    RangeAggOp::Sum,
-                    &ScalarSteps::NONE,
-                    PushedRangeFn::Rate,
-                ),
-            );
-        }
 
         // Review r1 finding 2: a node's statement is built from the node's
         // own inputs; its text is the builder's for the same inputs. Review
         // r2 finding 1: each side is given once, as a `NodeSide`; the text
         // here is the builder's over a side named, apart, by the same form.
-        let listed = |once: bool| {
-            let (list, members) = ("L".to_string(), "M".to_string());
-            if once {
-                SideForm::ListedOnce { list, members }
-            } else {
-                SideForm::Listed { list, members }
-            }
-        };
         let level = grouped::LevelRead {
             table: "metric_samples_60s",
             res_ms: 60_000,
@@ -1382,24 +1269,7 @@ mod tests {
         };
         let node_side =
             |form, level| NodeSide::new(form, "IDS", &cq, "s", "l", &spec, (1_000, 2_000), level);
-        let without = Grouping {
-            without: true,
-            labels: vec!["cpu".to_string()],
-        };
-        let range = |grouping: Option<Grouping>| super::super::grouped::RangeShape {
-            op: RangeAggOp::Sum,
-            steps: ScalarSteps::NONE,
-            func: PushedRangeFn::Rate,
-            selector: 0,
-            metric_name: Some("m".to_string()),
-            grouping,
-            grid: grid(),
-            range_ms: 300_000,
-            instant: false,
-            arm: super::super::grouped::Arm::Raw,
-        };
         let counts = grouped::Counts::default();
-        let (plain, keyed) = (listed(false), listed(true));
 
         let join_side = |metric_name: &str| super::super::grouped::JoinSide {
             func: PushedRangeFn::Rate,
@@ -1420,7 +1290,11 @@ mod tests {
             rhs: join_side("b"),
             matching: None,
         };
-        let (lhs, rhs) = (listed(false), SideForm::Lookup);
+        let lhs = SideForm::Listed {
+            list: "L".to_string(),
+            members: "M".to_string(),
+        };
+        let rhs = SideForm::Lookup;
         let text = grouped::join_aggregate_fetch(
             &side(lhs.series("IDS")),
             &raw(rhs.series("IDS")),
@@ -1776,13 +1650,16 @@ mod tests {
             .expect("its statement")
             .to_string();
         let mut failures = Vec::new();
-        for (name, sql) in [("listed", listed), ("level", level)] {
+        for (name, sql, form) in [
+            ("listed", listed, Form::Inline),
+            ("level", level, Form::Table { once: true }),
+        ] {
             let mut stmt = Statement::new(
                 sql,
                 Facts::new(
                     ReadShape::Samples,
                     None,
-                    Forms::One(Form::Inline),
+                    Forms::One(form),
                     LabelSource::List,
                 ),
             );
@@ -1810,7 +1687,7 @@ mod tests {
     /// them. A branch added later needs a row here.
     #[test]
     fn t64_9_every_builder_branch_passes_the_check() {
-        use super::super::grouped::{Arm, JoinShape, JoinSide, MatchSpec, RangeShape};
+        use super::super::grouped::{Arm, JoinShape, JoinSide, MatchSpec};
         use crate::metrics::compiled::tests::{TEST_GRID, compiled_for};
         use crate::metrics::matcher::{DataWindow, LabelMatcher, MatchOp};
         use grouped::{BuiltCut, Counts, LevelRead};
@@ -1930,17 +1807,6 @@ mod tests {
         let (one_fp, two, three) = (fps(1), fps(2), fps(3));
         let pairs: Vec<(FpLiteral, &LabelSet)> =
             vec![(two[0], &first_labels), (two[1], &second_labels)];
-        let numbered = |grouping: Option<&Grouping>| {
-            let mut table = super::super::series_table::Numbering::new(grouping, 0);
-            for (at, (_, labels)) in pairs.iter().enumerate() {
-                table.meet(
-                    "",
-                    pulsus_model::Fingerprint::from_raw(at as u128 + 1),
-                    labels.iter(),
-                );
-            }
-            table.finish()
-        };
         let list = sample::render_fingerprint_list(&two);
         let known_members = grouped::members_known(&pairs);
         let (lo, hi) = (NOW_MS - 300_000, NOW_MS);
@@ -2049,7 +1915,6 @@ mod tests {
                             ),
                         );
                     }
-
                     put(
                         format!("split_lookup {mn}"),
                         split_lookup(
@@ -2071,6 +1936,28 @@ mod tests {
                     window,
                     &matcher_sets[1].1,
                 );
+                let fold_sql = |op, func, level| stages::FoldSql {
+                    side: grouped::SideSql {
+                        tenant,
+                        samples_table: samples,
+                        labels_table,
+                        series: grouped::SideSeries::Ids {
+                            ids: names::SERIES_IDS_SELECT,
+                        },
+                        metric_name: "m_total",
+                        func,
+                        range_ms: 300_000,
+                        scale: None,
+                        grid,
+                        window: rw,
+                        level,
+                    },
+                    lists: names::TableName::Lhs,
+                    op,
+                    steps: &ScalarSteps::NONE,
+                    hist_samples_table: hists,
+                    hist_parts: None,
+                };
                 let nameless_ids =
                     series::nameless_ids_query(tenant, indexed, &matcher_sets[1].1, window);
                 let r_sql = series::nameless_resolution_query(
@@ -2219,27 +2106,19 @@ mod tests {
                         PushedRangeFn::Irate,
                         PushedRangeFn::Increase,
                     ] {
-                        for (gn, gr) in &groupings {
-                            for scope in [None, Some("metric_name = 'm_total'")] {
-                                put(
-                                    format!("range {op:?} {func:?} {gn} scope={}", scope.is_some()),
-                                    range(
-                                        &cq,
-                                        samples,
-                                        hists,
-                                        labels_table,
-                                        &SideForm::Lookup,
-                                        &ids,
-                                        scope,
-                                        gr.as_ref(),
-                                        grid,
-                                        300_000,
-                                        op,
-                                        &ScalarSteps::NONE,
-                                        func,
-                                    ),
-                                );
-                            }
+                        // An aggregate read raw: alone, and with the other
+                        // selectors' histogram conditions.
+                        for parts in [None, Some(other.as_str())] {
+                            put(
+                                format!("fold raw {op:?} {func:?} parts={}", parts.is_some()),
+                                fold(
+                                    &cq,
+                                    &stages::FoldSql {
+                                        hist_parts: parts,
+                                        ..fold_sql(op, func, None)
+                                    },
+                                ),
+                            );
                         }
                     }
                 }
@@ -2273,87 +2152,21 @@ mod tests {
                     ("rate", PushedRangeFn::Rate),
                     ("irate", PushedRangeFn::Irate),
                 ] {
-                    let sp = spec("m_total", func);
                     for (bn, built) in [("built", true), ("not built", false)] {
-                        for (gn, gr) in &groupings {
-                            let shape = RangeShape {
-                                op: RangeAggOp::Sum,
-                                steps: ScalarSteps::NONE,
-                                func,
-                                selector: 0,
-                                metric_name: Some("m_total".to_string()),
-                                grouping: gr.clone(),
-                                grid,
-                                range_ms: 300_000,
-                                instant: false,
-                                arm: Arm::Raw,
-                            };
-                            let forms = [
-                                (
-                                    "Listed",
-                                    SideForm::Listed {
-                                        list: list.clone(),
-                                        members: known_members.clone(),
-                                    },
-                                ),
-                                (
-                                    "ListedOnce",
-                                    SideForm::ListedOnce {
-                                        list: list.clone(),
-                                        members: grouped::level_members(&pairs, gr.as_ref()),
-                                    },
-                                ),
-                                ("LookupOnce", SideForm::LookupOnce),
-                                // P3b (T-P3b-7): each listed form read
-                                // from its table.
-                                (
-                                    "Table",
-                                    SideForm::Table {
-                                        once: false,
-                                        name: names::TableName::Lhs,
-                                    },
-                                ),
-                                (
-                                    "TableOnce",
-                                    SideForm::Table {
-                                        once: true,
-                                        name: names::TableName::Lhs,
-                                    },
-                                ),
-                            ];
-                            for (sn, form) in &forms {
-                                let own = [routed::hist_part(form.count_set(&ids), rw)];
-                                for (cn, wo, wt) in level_counts {
-                                    let parts = counts_of(&own, wo, wt);
-                                    let counts = Counts {
+                        let own = [routed::hist_part(Set::SeriesIds, rw)];
+                        for (cn, wo, wt) in level_counts {
+                            let parts = counts_of(&own, wo, wt);
+                            let at = Some(level(built));
+                            put(
+                                format!("fold level {bn} {fname} {cn}"),
+                                fold(
+                                    &cq,
+                                    &stages::FoldSql {
                                         hist_parts: parts.as_deref(),
-                                    };
-                                    let side = NodeSide::new(
-                                        &SideForm::LookupOnce,
-                                        names::SERIES_IDS_SELECT,
-                                        &cq,
-                                        samples,
-                                        labels_table,
-                                        &sp,
-                                        rw,
-                                        Some(level(built)),
-                                    );
-                                    put(
-                                        format!("node LevelRange {sn} {bn} {fname} {gn} {cn}"),
-                                        fold(
-                                            &cq,
-                                            &stages::FoldSql {
-                                                side: side.sql(),
-                                                hist_samples_table: hists,
-                                                lists: names::TableName::of_side(0),
-                                                op: RangeAggOp::Sum,
-                                                steps: &ScalarSteps::NONE,
-                                                hist_parts: counts.hist_parts,
-                                            },
-                                        ),
-                                    );
-                                }
-                            }
+                                        ..fold_sql(RangeAggOp::Sum, func, at)
+                                    },
+                                ),
+                            );
                         }
                     }
                     // Join and match sides: a level side listed or by its
@@ -2367,7 +2180,6 @@ mod tests {
                     // P3b (T-P3b-7): a level side read from its table,
                     // named by its place (`TableName::of_side`).
                     let table_form = |i: usize| SideForm::Table {
-                        once: false,
                         name: names::TableName::of_side(i),
                     };
                     let (table_l, table_r) = (table_form(0), table_form(1));
@@ -2538,8 +2350,10 @@ mod tests {
         );
         // The matrix's size (plan §2.4: 2,908; P3b adds 1,056 table-form
         // statements: 192 level ranges, 864 joins and matches; P5b's `group`
-        // adds 108), so a dimension dropped later is seen.
-        assert_eq!(count, 4_480, "T64-9: the matrix's size");
+        // adds 108; P8a writes an aggregate over a range function in one way,
+        // whatever its grouping and its lookup: 216 raw and 32 level for
+        // 1,068 and 480), so a dimension dropped later is seen.
+        assert_eq!(count, 3_180, "T64-9: the matrix's size");
     }
 
     /// **T-P3b-7** (plan-P3b §2.6): the prototype's 12j and 13p table
@@ -2579,7 +2393,7 @@ mod tests {
                 Statement::unchecked_for_test(
                     &text,
                     ReadShape::Samples,
-                    Some(sentinels()),
+                    Some(ChargeRule::Runs),
                     forms,
                     LabelSource::Groups,
                 )
@@ -2632,9 +2446,9 @@ mod tests {
             Some(ChargeRule::SampleArms),
             Some(ChargeRule::Routed),
             Some(ChargeRule::RoutedRaw),
-            Some(ChargeRule::KeyedValues),
+            Some(ChargeRule::LevelRuns),
+            Some(ChargeRule::Runs),
             Some(ChargeRule::MemRuns),
-            Some(sentinels()),
             Some(ChargeRule::PerCopy),
         ];
         let forms_of = [Inline, Lookup, Array, Tuple, table, table_once];
@@ -2967,15 +2781,10 @@ mod tests {
                 "run_samples",
                 "run_body",
                 "grouped_fetch_by_mem",
-                "range_aggregate_fetch_by_mem",
-                "Members",
-                "range_aggregate_fetch",
-                "range_aggregate_text",
                 "series_windows",
                 "value_text",
                 "value_parts",
                 "HISTOGRAM_SENTINEL_KEY",
-                "SERIES_SENTINEL_KEY",
                 "group_key_expression",
                 "range_window",
                 "kahan_inc",
@@ -2990,7 +2799,6 @@ mod tests {
                 "SideSeries",
                 "Counts",
                 "members_known",
-                "members_known_for",
                 "SideSql",
                 "level_scan",
                 "level_steps",
@@ -3000,20 +2808,11 @@ mod tests {
                 "group_key_over",
                 "HIST_N_SENTINEL_KEY",
                 "aggregate_over",
-                "aggregate_over_with",
-                "Layout",
                 "hist_window",
                 "sides_histograms",
-                "RowFormat",
-                "Rendered",
-                "level_aggregate_fetch",
-                "level_aggregate_statement",
-                "keyed_level",
-                "keyed_level_fetch",
                 "MATCH_SENTINEL_KEY",
                 "match_aggregate_fetch",
                 "join_aggregate_fetch",
-                "level_members",
             ],
         ),
         (
@@ -3045,14 +2844,11 @@ mod tests {
             &[
                 "SERIES_IDS",
                 "SERIES_IDS_SELECT",
-                "SERIES_IDS_KNOWN_ABOVE",
                 "Col",
                 "Set",
                 "member",
                 "Scope",
                 "scope",
-                "IdsFrom",
-                "series_ids_decl",
                 "has",
                 "has_decl",
                 "SideRole",
@@ -3301,8 +3097,7 @@ mod tests {
                     "labelled",
                     "grouped",
                     "grouped_by_mem",
-                    "range",
-                    "range_by_mem",
+                    "fold",
                     "node",
                     "new",
                     "routed_as",
@@ -3387,7 +3182,6 @@ mod tests {
                     // and its declined nodes' reads.
                     "stage_node",
                     "stage_form",
-                    "render_as",
                     "render_sides",
                     "write_fallbacks",
                     "read_listed_together",
@@ -3644,9 +3438,6 @@ mod tests {
             "run_samples",
             "run_body",
             "grouped_fetch_by_mem",
-            "range_aggregate_fetch_by_mem",
-            "range_aggregate_fetch",
-            "range_aggregate_text",
             "series_windows",
             "value_text",
             "value_parts",
@@ -3657,7 +3448,6 @@ mod tests {
             "write_folded_points",
             "rank_columns",
             "members_known",
-            "members_known_for",
             "level_scan",
             "level_steps",
             "raw_gather_within",
@@ -3665,15 +3455,11 @@ mod tests {
             "members",
             "group_key_over",
             "aggregate_over",
-            "aggregate_over_with",
             "hist_window",
             "sides_histograms",
-            "level_aggregate_fetch",
-            "level_aggregate_statement",
-            "keyed_level_fetch",
             "match_aggregate_fetch",
             "join_aggregate_fetch",
-            "level_members",
+            "fold_statement",
             "sql_literal",
             "sql_text",
             "hist_alternatives",
