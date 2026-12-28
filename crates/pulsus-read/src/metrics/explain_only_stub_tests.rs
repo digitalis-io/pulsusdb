@@ -12726,8 +12726,8 @@ mod series_ids {
     }
 
     /// **E1**: the listed route at 1, 256 and 257 series: one level statement,
-    /// the same whatever their number, which names the IDs once, as
-    /// `series_ids`, and holds none of them (step P8a).
+    /// the same whatever their number, which makes one array of the IDs, for
+    /// the numbers, reads each set from the table and holds no ID (step P8a).
     #[tokio::test]
     async fn e1_a_level_statement_names_its_ids_once() {
         let mut texts = Vec::new();
@@ -12743,7 +12743,10 @@ mod series_ids {
                 "{series}: the listed route: {sql}"
             );
             assert_eq!(sql.matches("AS series_ids").count(), 1, "{sql}");
-            assert_eq!(sql.matches("FROM ids_lhs").count(), 1, "{sql}");
+            assert_eq!(sql.matches("FROM ids_lhs)").count(), 4, "{sql}");
+            let read = sql.matches("IN (SELECT fp FROM ids_lhs)").count();
+            assert_eq!(read, 3, "{sql}");
+            assert!(!sql.contains("arrayJoin(series_ids)"), "{sql}");
             assert!(!sql.contains(&(FP + 1).to_string()), "{series}: {sql}");
             texts.push(sql);
         }
@@ -13572,7 +13575,7 @@ mod listed_push {
         for (part, times) in [
             ("'{\"", 0),
             ("metric_labels", 0),
-            ("FROM ids_lhs", 1),
+            ("FROM ids_lhs", 3),
             ("SELECT grouped[sn] AS g, gi,", 1),
             ("GROUP BY g, gi", 1),
         ] {

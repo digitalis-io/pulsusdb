@@ -1210,8 +1210,9 @@ mod tests {
                 tenant: &case_tenant,
                 samples_table: "s",
                 labels_table: "l",
-                series: grouped::SideSeries::Ids {
-                    ids: names::SERIES_IDS_SELECT,
+                series: grouped::SideSeries::Table {
+                    name: names::TableName::Lhs,
+                    ids: "",
                 },
                 metric_name: "m",
                 func: PushedRangeFn::Rate,
@@ -1235,25 +1236,34 @@ mod tests {
                 Some(ChargeRule::Runs),
                 one(Form::Table {
                     name: names::TableName::Lhs,
-                    once: true,
+                    once: false,
                 }),
                 List,
             ),
             stages::fold_statement(&folded),
         );
-        // The table its text reads is the table sent with it, whichever.
+        // Whichever its leaf's side is read from: the table sent, the numbers
+        // and both sets have that name, and the other name is nowhere.
         for name in [names::TableName::Lhs, names::TableName::Rhs] {
             let stmt = fold(
                 &cq,
                 &stages::FoldSql {
+                    side: grouped::SideSql {
+                        series: grouped::SideSeries::Table { name, ids: "" },
+                        ..folded.side
+                    },
                     lists: name,
                     ..folded
                 },
             );
             let sent: Vec<_> = stmt.table_sides().collect();
-            assert_eq!(sent, [(0, name, true)]);
-            let read = format!("FROM {}) AS series", name.as_str());
-            assert!(stmt.sql().contains(&read), "{}", stmt.sql());
+            assert_eq!(sent, [(0, name, false)]);
+            let text = stmt.sql();
+            for (read, times) in [("FROM NAME) AS series", 1), ("IN (SELECT fp FROM NAME)", 2)] {
+                let read = read.replace("NAME", name.as_str());
+                assert_eq!(text.matches(&read).count(), times, "{read}: {text}");
+            }
+            assert_eq!(text.matches("FROM ids_").count(), 3, "{text}");
         }
 
         // Review r1 finding 2: a node's statement is built from the node's
@@ -1972,8 +1982,9 @@ mod tests {
                         tenant,
                         samples_table: samples,
                         labels_table,
-                        series: grouped::SideSeries::Ids {
-                            ids: names::SERIES_IDS_SELECT,
+                        series: grouped::SideSeries::Table {
+                            name: names::TableName::Lhs,
+                            ids: "",
                         },
                         metric_name: "m_total",
                         func,
@@ -2184,7 +2195,7 @@ mod tests {
                     ("irate", PushedRangeFn::Irate),
                 ] {
                     for (bn, built) in [("built", true), ("not built", false)] {
-                        let own = [routed::hist_part(Set::SeriesIds, rw)];
+                        let own = [routed::hist_part(Set::Table(names::TableName::Lhs), rw)];
                         for (cn, wo, wt) in level_counts {
                             let parts = counts_of(&own, wo, wt);
                             let at = Some(level(built));

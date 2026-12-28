@@ -555,14 +555,15 @@ fn staged(fx: &Fixture, case: &Case) -> (String, SeriesTable) {
     );
     let suffix = if case.dist { "_dist" } else { "" };
     let level = format!("metric_samples_{}s{suffix}", case.res / 1000);
-    let hist_parts = hist_part(Set::SeriesIds, window);
+    let hist_parts = hist_part(Set::Table(names::TableName::Lhs), window);
     let text = stages::fold_statement(&stages::FoldSql {
         side: SideSql {
             tenant: &tenant,
             samples_table: "metric_samples",
             labels_table: "",
-            series: SideSeries::Ids {
-                ids: names::SERIES_IDS_SELECT,
+            series: SideSeries::Table {
+                name: names::TableName::Lhs,
+                ids: "",
             },
             metric_name: "node_cpu_seconds_total",
             func: case.func,
@@ -933,14 +934,15 @@ async fn l4_every_statement_folds_its_members_in_id_order() {
         );
     }
     let table = table.finish();
-    let hist_parts = hist_part(Set::SeriesIds, window);
+    let hist_parts = hist_part(Set::Table(names::TableName::Lhs), window);
     let sql = stages::fold_statement(&stages::FoldSql {
         side: SideSql {
             tenant: &tenant,
             samples_table: "metric_samples",
             labels_table: "",
-            series: SideSeries::Ids {
-                ids: names::SERIES_IDS_SELECT,
+            series: SideSeries::Table {
+                name: names::TableName::Lhs,
+                ids: "",
             },
             metric_name: "o983_total",
             func: PushedRangeFn::Rate,

@@ -316,8 +316,9 @@ fn render() -> String {
                                 tenant: &no_tenant(),
                                 samples_table: SAMPLES,
                                 labels_table: "metric_labels",
-                                series: render::grouped::SideSeries::Ids {
-                                    ids: render::names::SERIES_IDS_SELECT,
+                                series: render::grouped::SideSeries::Table {
+                                    name: render::names::TableName::Lhs,
+                                    ids: "",
                                 },
                                 metric_name: name,
                                 func: shape.func,

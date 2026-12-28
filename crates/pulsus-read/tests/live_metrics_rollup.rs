@@ -8498,10 +8498,10 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
         ));
     }
 
-    // (c) one statement per aggregate, its series read once from the table
-    // beside it, and neither they nor their members in the text.
+    // (c) one statement per aggregate, its series and both its sets read from
+    // the table beside it, and neither they nor their members in the text.
     let reads_its_table = |text: &str| {
-        text.matches("FROM ids_lhs").count() == 1
+        text.matches("FROM ids_lhs").count() == 3
             && text.matches("AS series_ids").count() == 1
             && !text.contains("JSONExtract")
     };
@@ -9594,7 +9594,7 @@ fn t1_render(
     use pulsus_model::{Fingerprint, FpLiteral};
     use pulsus_read::metrics::grouped::{Grid, PushedRangeFn, RangeAggOp};
     use pulsus_read::metrics::render::grouped::{BuiltCut, LevelRead, SideSeries, SideSql};
-    use pulsus_read::metrics::render::names::{SERIES_IDS_SELECT, Set, TableName};
+    use pulsus_read::metrics::render::names::{Set, TableName};
     use pulsus_read::metrics::render::routed::hist_part;
     use pulsus_read::metrics::render::sample::render_fingerprint_list;
     use pulsus_read::metrics::render::stages::{FoldSql, fold_statement};
@@ -9608,7 +9608,7 @@ fn t1_render(
             render_fingerprint_list(&lits)
         })
         .collect();
-    let mut parts = vec![hist_part(Set::SeriesIds, window)];
+    let mut parts = vec![hist_part(Set::Table(TableName::Lhs), window)];
     parts.extend(
         other_lists
             .iter()
@@ -9621,8 +9621,9 @@ fn t1_render(
             tenant: &no_tenant(),
             samples_table: "metric_samples",
             labels_table: "metric_labels",
-            series: SideSeries::Ids {
-                ids: SERIES_IDS_SELECT,
+            series: SideSeries::Table {
+                name: TableName::Lhs,
+                ids: "",
             },
             metric_name: metric,
             func: PushedRangeFn::Rate,

@@ -710,7 +710,7 @@ async fn every_answer_is_todays() {
                         .collect();
                     let own_table = sent.iter().all(|statement| {
                         statement.matches("AS series_ids").count() == 1
-                            && statement.matches("FROM ids_lhs").count() == 1
+                            && statement.matches("FROM ids_lhs").count() == 4
                     });
                     let want_sent = if qn == "8" { 2 } else { 1 };
                     if sent.len() != want_sent || !own_table {
@@ -831,8 +831,8 @@ async fn the_lookup_is_read_once() {
 /// three engines whose sample limits are 1,000,000, 1 and 0, each built
 /// for the whole request (as the server's `with_request`). Query 1 over
 /// window A: (1) a miss, kept through step 49; (2) a hit whose one-step
-/// tail is one level statement, `1 AS grid_n`, with `series_ids` and the
-/// table once each, answering as the golden lines and as (1); (3) at 0
+/// tail is one level statement, `1 AS grid_n`, with one `series_ids` and its
+/// table read four times, answering as the golden lines and as (1); (3) at 0
 /// samples, the tail's charge, one run, refuses.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refresh_tail_names_its_ids_once() {
@@ -925,10 +925,10 @@ async fn a_refresh_tail_names_its_ids_once() {
     if level.len() != 1
         || !level[0].contains("1 AS grid_n")
         || level[0].matches("AS series_ids").count() != 1
-        || level[0].matches("FROM ids_lhs").count() != 1
+        || level[0].matches("FROM ids_lhs").count() != 4
     {
         failures.push(format!(
-            "request 2: {} level statements; want one with `1 AS grid_n`, `AS series_ids` and `FROM ids_lhs` once: {:?}",
+            "request 2: {} level statements; want one with `1 AS grid_n`, `AS series_ids` once and `FROM ids_lhs` four times: {:?}",
             level.len(),
             level
                 .iter()

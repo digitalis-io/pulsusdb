@@ -3315,8 +3315,9 @@ mod tests {
                 tenant,
                 samples_table: "metric_samples",
                 labels_table: "metric_labels",
-                series: SideSeries::Ids {
-                    ids: names::SERIES_IDS_SELECT,
+                series: SideSeries::Table {
+                    name: names::TableName::Lhs,
+                    ids: "",
                 },
                 metric_name: "m",
                 func,
@@ -3493,9 +3494,9 @@ mod tests {
         );
     }
 
-    /// T7: for every op and function the statement reads its series from the
-    /// table sent beside it, once, and the samples and both histogram counts
-    /// name them by `series_ids`; it carries no ID and no label.
+    /// T7: for every op and function the statement takes its series' numbers
+    /// from the table sent beside it, once, and the samples and the histogram
+    /// count read their set from that table; it carries no ID and no label.
     #[test]
     fn every_by_id_statement_reads_through_the_id_statement() {
         for op in [
@@ -3518,8 +3519,9 @@ mod tests {
                 let what = format!("{op:?} {func:?}");
                 for (text, times) in [
                     (" FROM ids_lhs) AS series,", 1),
-                    ("ids_lhs", 1),
-                    ("fingerprint IN (SELECT arrayJoin(series_ids))", 2),
+                    ("ids_lhs", 3),
+                    ("fingerprint IN (SELECT fp FROM ids_lhs)", 2),
+                    ("arrayJoin(series_ids)", 0),
                     (" IN (", 2),
                     ("org_id = ''", 2),
                     ("metric_labels", 0),
@@ -3837,8 +3839,9 @@ mod tests {
         let fold = |level, hist_parts| {
             fold_statement(&FoldSql {
                 side: SideSql {
-                    series: SideSeries::Ids {
-                        ids: names::SERIES_IDS_SELECT,
+                    series: SideSeries::Table {
+                        name: names::TableName::Lhs,
+                        ids: "",
                     },
                     ..side(level)
                 },
@@ -5538,8 +5541,9 @@ UNION ALL
             let folded = fold_statement(&FoldSql {
                 side: side(
                     "m_total",
-                    SideSeries::Ids {
-                        ids: names::SERIES_IDS_SELECT,
+                    SideSeries::Table {
+                        name: names::TableName::Lhs,
+                        ids: "",
                     },
                     Some(level(built)),
                 ),
