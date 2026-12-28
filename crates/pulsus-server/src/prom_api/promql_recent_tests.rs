@@ -4631,8 +4631,8 @@ async fn full_table_case(db: &pulsus_testkit::TestDb) -> (H2c, i64) {
 
 /// **Review round 3**: with the regex table full, a pattern the table does
 /// not keep is compiled once per request, though every id another server
-/// holds under the metric is checked against it, and the request takes
-/// about as long as one with a kept pattern. One slot, kept by `j[01]`.
+/// holds under the metric is checked against it, and the request checks each
+/// id once, as one with a kept pattern does. One slot, kept by `j[01]`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pattern_the_full_table_does_not_keep_is_compiled_once() {
     skip_unless_live!();
@@ -4646,7 +4646,6 @@ async fn a_pattern_the_full_table_does_not_keep_is_compiled_once() {
     );
     cache.refresh().await.expect("refresh");
     h.h.cache = Some(cache);
-    let mut times: HashMap<&str, Vec<f64>> = HashMap::new();
     for round in 0..3 {
         for pattern in ["j[01]", "j[12]"] {
             let q = format!(r#"sum(m{{job=~"{pattern}"}})"#);
@@ -4654,9 +4653,7 @@ async fn a_pattern_the_full_table_does_not_keep_is_compiled_once() {
             let e = h.h.engine(true, LOOKBACK_15S, &rc, None, None).await;
             let compiles = pulsus_read::metrics::REGEX_COMPILES.load(Ordering::Relaxed);
             let checks = pulsus_read::metrics::MATCHER_EVALUATIONS.load(Ordering::Relaxed);
-            let started = Instant::now();
             let body = H2::ask(&e, &h.h.tenant, &q, t, None).await;
-            let ms = started.elapsed().as_secs_f64() * 1000.0;
             let compiled = pulsus_read::metrics::REGEX_COMPILES.load(Ordering::Relaxed) - compiles;
             let checked =
                 pulsus_read::metrics::MATCHER_EVALUATIONS.load(Ordering::Relaxed) - checks;
@@ -4666,23 +4663,13 @@ async fn a_pattern_the_full_table_does_not_keep_is_compiled_once() {
                 Some(Outcome::Served),
                 "{q}: from memory"
             );
-            assert!(checked > 0, "{q}: the other servers' ids were checked");
+            // B and C hold 8,000 of the series; the eight in ten of them that
+            // A's own list does not select are checked.
+            assert_eq!(checked, 6_400, "{q}, round {round}: ids checked");
             let want = u64::from(pattern == "j[12]" || round == 0);
             assert_eq!(compiled, want, "{q}, round {round}: compiles");
-            eprintln!("{q} round {round}: {ms:.3} ms, {checked} checks, {compiled} compiles");
-            times.entry(pattern).or_default().push(ms);
         }
     }
-    let median = |v: &mut Vec<f64>| {
-        v.sort_by(f64::total_cmp);
-        v[v.len() / 2]
-    };
-    let kept = median(times.get_mut("j[01]").expect("kept"));
-    let unkept = median(times.get_mut("j[12]").expect("not kept"));
-    assert!(
-        unkept <= kept * 2.0 + 50.0,
-        "not kept {unkept:.3} ms against kept {kept:.3} ms"
-    );
     h.h.served("sum(m)", t, LOOKBACK_15S).await;
     h.finish().await;
 }

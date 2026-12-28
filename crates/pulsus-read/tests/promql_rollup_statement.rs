@@ -356,12 +356,19 @@ async fn build_fixture(merged: bool) -> Fixture {
     }
 }
 
-/// Both fixtures, built on first use.
+/// Both fixtures, built on first use, each with a client of the calling
+/// test's own: every test has its own runtime, and a client's connections end
+/// with the runtime that opened them.
 async fn fixtures() -> tokio::sync::MutexGuard<'static, Vec<Fixture>> {
     let mut guard = FIXTURE.lock().await;
     if guard.is_empty() {
         guard.push(build_fixture(true).await);
         guard.push(build_fixture(false).await);
+    }
+    for fixture in guard.iter_mut() {
+        fixture.client = ChClient::new(test_config(&fixture.db))
+            .await
+            .expect("connect");
     }
     guard
 }

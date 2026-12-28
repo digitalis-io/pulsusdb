@@ -2731,6 +2731,11 @@ async fn cc_levels(fixture: &Fixture) {
 
 /// C2's data and both its levels, in one database for every record that only
 /// reads them: loaded by the first of its `readers`, dropped with the last.
+///
+/// Only the data is shared; each lease opens clients of its own. Every test
+/// has its own runtime, and a client's connections end with the runtime that
+/// opened them, so a client kept here would fail in whichever test is still
+/// running when the test that opened its connection ends.
 struct CcShared {
     name: pulsus_testkit::TestDb,
     readers: usize,
@@ -2770,30 +2775,28 @@ impl CcShared {
         }
         let loaded = state.0.as_ref().expect("loaded above");
         assert_eq!(loaded.hi, end, "{}: one anchor", loaded.db);
+        let connect =
+            |config: ChConnConfig| async { ChClient::new(config).await.expect("connect") };
         Fixture {
             db: loaded.db.clone(),
             reader,
             ctx: loaded.ctx.clone(),
-            bootstrap: ChClient::new(shard1_config("default"))
-                .await
-                .expect("bootstrap"),
-            shard1: Arc::clone(&loaded.shard1),
-            shard2: Arc::clone(&loaded.shard2),
-            shard1b: Arc::clone(&loaded.shard1b),
+            bootstrap: connect(shard1_config("default")).await,
+            shard1: Arc::new(connect(shard1_config(&loaded.db)).await),
+            shard2: Arc::new(connect(shard2_config(&loaded.db)).await),
+            shard1b: Arc::new(connect(shard1b_config(&loaded.db)).await),
             mid: loaded.mid,
             lo: loaded.lo,
             hi: loaded.hi,
         }
     }
 
-    /// One reader has finished.
-    async fn release(&self) {
+    /// The reader holding `lease` has finished.
+    async fn release(&self, lease: &Fixture) {
         let mut state = self.state.lock().await;
         state.1 += 1;
-        if state.1 == self.readers
-            && let Some(loaded) = state.0.take()
-        {
-            drop_database(&loaded.bootstrap, &loaded.db).await;
+        if state.1 == self.readers && state.0.take().is_some() {
+            drop_database(&lease.bootstrap, &lease.db).await;
         }
     }
 }
@@ -4053,7 +4056,7 @@ async fn cc_baseline() -> (String, String) {
             answers.push_str(&format!("case {id}\ttenant '{org}'\t{status}\t{err}\n"));
         }
     }
-    CC_FULL.release().await;
+    CC_FULL.release(&fixture).await;
     drop_database(&wide.bootstrap, &wide.db).await;
     (answers, statements)
 }
@@ -4815,7 +4818,7 @@ async fn pc_record(mode: PcMode) -> (String, String, String) {
         band.push_str(&pc_lines(name, band_ran, &log, true));
         instant.push_str(&pc_lines(name, instant_ran, &log, true));
     }
-    CC_FULL.release().await;
+    CC_FULL.release(&dbs.full).await;
     drop_database(&dbs.cut.bootstrap, &dbs.cut.db).await;
     (cut, band, instant)
 }
@@ -6759,7 +6762,7 @@ async fn t_p4e_8_the_default_engine_pushes() {
             failures.push(format!("'{org}': charge {}", facts.charged_samples));
         }
     }
-    CC_FULL.release().await;
+    CC_FULL.release(&fixture).await;
     assert!(failures.is_empty(), "T-P4e-8:\n{}", failures.join("\n"));
 }
 
@@ -6863,7 +6866,7 @@ async fn t8_c_case_11_at_a_fixed_cap() {
             )),
         }
     }
-    CC_FULL.release().await;
+    CC_FULL.release(&fixture).await;
     assert!(failures.is_empty(), "T8-C:\n{}", failures.join("\n"));
 }
 
@@ -8076,7 +8079,7 @@ async fn p4a_record() -> (i64, std::collections::BTreeMap<String, P4aOut>) {
     let short = cc_cache_at(&fixture, HOUR, anchor + MIN).await;
     let out = p4a_runs(&fixture, anchor, &p4a_cases(anchor), &warm, &short, &slot).await;
     if std::env::var("P4A_KEEP").is_err() {
-        CC_FULL_TEXT.release().await;
+        CC_FULL_TEXT.release(&fixture).await;
     } else {
         eprintln!("P4A_KEEP: {} kept", fixture.db);
     }
@@ -8437,7 +8440,7 @@ async fn p4a2_record() -> (i64, std::collections::BTreeMap<String, P4aOut>) {
     let short = cc_cache_at(&fixture, HOUR, anchor + MIN).await;
     let out = p4a_runs(&fixture, anchor, &p4a2_cases(anchor), &warm, &short, &slot).await;
     if std::env::var("P4A_KEEP").is_err() {
-        CC_FULL_TEXT.release().await;
+        CC_FULL_TEXT.release(&fixture).await;
     }
     (anchor, out)
 }
