@@ -157,13 +157,13 @@ fn try_http(
     })
 }
 
-fn encode(s: &str) -> String {
+fn encode(text: &str) -> String {
     let mut out = String::new();
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-            out.push(b as char);
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+            out.push(byte as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            out.push_str(&format!("%{byte:02X}"));
         }
     }
     out
@@ -176,7 +176,7 @@ fn secs(ms: i64) -> String {
 /// A range request.
 #[derive(Clone, Copy)]
 struct Range<'a> {
-    q: &'a str,
+    query: &'a str,
     start: i64,
     end: i64,
     step: i64,
@@ -185,9 +185,9 @@ struct Range<'a> {
 }
 
 impl<'a> Range<'a> {
-    fn new(q: &'a str, start: i64, end: i64, step: i64) -> Self {
+    fn new(query: &'a str, start: i64, end: i64, step: i64) -> Self {
         Range {
-            q,
+            query,
             start,
             end,
             step,
@@ -211,7 +211,7 @@ impl<'a> Range<'a> {
     fn send(&self, port: u16) -> Resp {
         let path = format!(
             "/api/v1/query_range?query={}&start={}&end={}&step={}{}",
-            encode(self.q),
+            encode(self.query),
             secs(self.start),
             secs(self.end),
             secs(self.step),
@@ -312,11 +312,11 @@ impl Server {
     }
 }
 
-/// Sends `r` to A then B, asserts both 200 and the same body, and returns
+/// Sends `range` to A then B, asserts both 200 and the same body, and returns
 /// A's response.
-fn same(a: &Server, b: &Server, r: Range<'_>, what: &str) -> Resp {
-    let ra = r.send(a.port);
-    let rb = r.send(b.port);
+fn same(server_a: &Server, server_b: &Server, range: Range<'_>, what: &str) -> Resp {
+    let ra = range.send(server_a.port);
+    let rb = range.send(server_b.port);
     assert_eq!(ra.status, 200, "{what}: A {}", ra.body);
     assert_eq!(rb.status, 200, "{what}: B {}", rb.body);
     assert!(
@@ -328,8 +328,8 @@ fn same(a: &Server, b: &Server, r: Range<'_>, what: &str) -> Resp {
     ra
 }
 
-fn cut(s: &str) -> &str {
-    &s[..s.len().min(2_000)]
+fn cut(text: &str) -> &str {
+    &text[..text.len().min(2_000)]
 }
 
 // -- the fixture ----------------------------------------------------------
@@ -352,25 +352,25 @@ impl Times {
         }
     }
     /// L1's range: 2 h at 15 s, ending 30 min before the fixture's end.
-    fn l1(&self, q: &'static str) -> Range<'static> {
+    fn l1(&self, query: &'static str) -> Range<'static> {
         let end = (self.now0 - 30 * MINUTE).div_euclid(STEP) * STEP;
-        Range::new(q, end - 2 * HOUR, end, STEP)
+        Range::new(query, end - 2 * HOUR, end, STEP)
     }
 }
 
-/// The value of sample `k` of series `i` of a fixture metric, by tenant.
-fn value(metric: &str, tenant: &str, i: usize, k: i64) -> f64 {
+/// The value of sample `sample` of series `i` of a fixture metric, by tenant.
+fn value(metric: &str, tenant: &str, i: usize, sample: i64) -> f64 {
     let scale = if tenant == "b" { 2.0 } else { 1.0 };
     match metric {
-        "rc_total" => scale * (i as f64 + 1.0) * k as f64,
+        "rc_total" => scale * (i as f64 + 1.0) * sample as f64,
         "g" if i == 0 => {
-            if k < 720 {
+            if sample < 720 {
                 60.0
             } else {
                 40.0
             }
         }
-        _ => scale * (50.0 + i as f64 + (k % 60) as f64 / 10.0),
+        _ => scale * (50.0 + i as f64 + (sample % 60) as f64 / 10.0),
     }
 }
 
@@ -420,8 +420,13 @@ fn push(port: u16, tenant: &str, body: &[u8]) {
             ("X-Scope-OrgID", tenant),
         ]
     };
-    let r = http(port, "POST", "/api/v1/write", headers, body);
-    assert!(r.status / 100 == 2, "push: {} {}", r.status, r.body);
+    let response = http(port, "POST", "/api/v1/write", headers, body);
+    assert!(
+        response.status / 100 == 2,
+        "push: {} {}",
+        response.status,
+        response.body
+    );
 }
 
 fn labels(name: &str, extra: &[(&str, String)]) -> Vec<(String, String)> {
@@ -469,8 +474,8 @@ async fn client(db: &str) -> ChClient {
         .expect("connect")
 }
 
-async fn exec(c: &ChClient, sql: &str) {
-    c.execute(sql, &QuerySettings::new(), Idempotency::NonIdempotent)
+async fn exec(ch: &ChClient, sql: &str) {
+    ch.execute(sql, &QuerySettings::new(), Idempotency::NonIdempotent)
         .await
         .unwrap_or_else(|e| panic!("{sql}: {e}"));
 }
@@ -485,21 +490,21 @@ const LEVEL_VIEWS: [&str; 4] = [
 /// Stops the level views and empties their tables, so nothing builds a level
 /// while a case runs.
 async fn stop_levels(db: &str) {
-    let c = client(db).await;
+    let ch = client(db).await;
     for v in LEVEL_VIEWS {
-        exec(&c, &format!("SYSTEM WAIT VIEW {db}.{v}")).await;
-        exec(&c, &format!("SYSTEM STOP VIEW {db}.{v}")).await;
+        exec(&ch, &format!("SYSTEM WAIT VIEW {db}.{v}")).await;
+        exec(&ch, &format!("SYSTEM STOP VIEW {db}.{v}")).await;
         let table = v.trim_end_matches("_mv");
-        exec(&c, &format!("TRUNCATE TABLE {db}.{table}")).await;
+        exec(&ch, &format!("TRUNCATE TABLE {db}.{table}")).await;
     }
 }
 
 /// Writes the 60 s level for `(from, to]` from the raw samples, 1,000 above
 /// them, and one run row `(from, to]`.
 async fn write_level(db: &str, from: i64, to: i64) {
-    let c = client(db).await;
+    let ch = client(db).await;
     exec(
-        &c,
+        &ch,
         &format!(
             "INSERT INTO {db}.metric_samples_60s (kind, org_id, fingerprint, t_end, t_last, last, \
              min, max, sum, count, inc, flags, built_at) \
@@ -513,7 +518,7 @@ async fn write_level(db: &str, from: i64, to: i64) {
     )
     .await;
     exec(
-        &c,
+        &ch,
         &format!(
             "INSERT INTO {db}.metric_samples_60s (kind, org_id, fingerprint, t_last, t_end) \
              VALUES (1, '', 0, {from}, {to})"
@@ -524,8 +529,8 @@ async fn write_level(db: &str, from: i64, to: i64) {
 
 /// A database with the fixture, and servers A (64 MiB) and B (off).
 struct Rig {
-    a: Server,
-    b: Server,
+    server_a: Server,
+    server_b: Server,
     times: Times,
     db: live_db::ScopedDb,
 }
@@ -546,11 +551,16 @@ async fn rig_retained(
     }
     stop_levels(&db).await;
     let times = Times::new();
-    let b = Server::spawn(b_port, &db, "0", env);
-    load_fixture(b.port, &times, 0.0);
-    let a = Server::spawn(a_port, &db, "64MiB", env);
+    let server_b = Server::spawn(b_port, &db, "0", env);
+    load_fixture(server_b.port, &times, 0.0);
+    let server_a = Server::spawn(a_port, &db, "64MiB", env);
     Server::settle_poll();
-    Rig { a, b, times, db }
+    Rig {
+        server_a,
+        server_b,
+        times,
+        db,
+    }
 }
 
 // -- the cases ------------------------------------------------------------
@@ -562,22 +572,22 @@ async fn l1_l2_a_shifted_repeat_is_a_hit() {
     skip_unless_live!();
     let a_port: u16 = 31_426;
     let b_port: u16 = 31_427;
-    let r = rig(
+    let rig = rig(
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_l1_it")).await,
         a_port,
         b_port,
         &[],
     )
     .await;
-    let l1 = r.times.l1("rate(rc_total[5m])");
-    let first = same(&r.a, &r.b, l1, "L1");
+    let l1 = rig.times.l1("rate(rc_total[5m])");
+    let first = same(&rig.server_a, &rig.server_b, l1, "L1");
     assert_eq!(first.cache(), "miss", "L1");
-    let second = same(&r.a, &r.b, l1.shifted(MINUTE), "L2");
+    let second = same(&rig.server_a, &rig.server_b, l1.shifted(MINUTE), "L2");
     assert_eq!(second.cache(), "hit", "L2");
-    let g = r.times.l1("g");
-    let g1 = same(&r.a, &r.b, g, "L1 g");
+    let gauge = rig.times.l1("g");
+    let g1 = same(&rig.server_a, &rig.server_b, gauge, "L1 g");
     assert!(g1.body.contains(r#""i":"19""#), "g{{i=19}} in L1's answer");
-    let g2 = same(&r.a, &r.b, g.shifted(MINUTE), "L2 g");
+    let g2 = same(&rig.server_a, &rig.server_b, gauge.shifted(MINUTE), "L2 g");
     assert_eq!(g2.cache(), "hit", "L2 g");
     assert!(
         !g2.body.contains(r#""i":"19""#),
@@ -592,29 +602,29 @@ async fn l3_late_data_is_not_in_kept_points() {
     skip_unless_live!();
     let a_port: u16 = 31_428;
     let b_port: u16 = 31_429;
-    let r = rig(
+    let rig = rig(
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_l3_it")).await,
         a_port,
         b_port,
         &[],
     )
     .await;
-    let l1 = r.times.l1("rate(rc_total[5m])");
-    same(&r.a, &r.b, l1, "L1");
+    let l1 = rig.times.l1("rate(rc_total[5m])");
+    same(&rig.server_a, &rig.server_b, l1, "L1");
     let l2 = l1.shifted(MINUTE);
-    let before = same(&r.a, &r.b, l2, "L2");
+    let before = same(&rig.server_a, &rig.server_b, l2, "L2");
     assert_eq!(before.cache(), "hit", "L2");
     let c1 = before.through().expect("a kept point");
     // A counter reset an hour before L2's end, between two samples.
     let late = l2.end - HOUR + 2_500;
     push_series(
-        r.a.port,
+        rig.server_a.port,
         "a",
         labels("rc_total", &[("i", "0".to_string())]),
         vec![(late, 1.0)],
     );
-    let ra = l2.send(r.a.port);
-    let rb = l2.send(r.b.port);
+    let ra = l2.send(rig.server_a.port);
+    let rb = l2.send(rig.server_b.port);
     assert_eq!(ra.cache(), "hit");
     assert_eq!(ra.body, before.body, "A's points up to c1 are L2's");
     assert_ne!(rb.body, before.body, "B shows the late sample");
@@ -632,7 +642,7 @@ async fn l4_eviction_lets_late_data_in() {
     let a_port: u16 = 31_430;
     let b_port: u16 = 31_431;
     let c_port: u16 = 31_432;
-    let r = rig(
+    let rig = rig(
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_l4_it")).await,
         a_port,
         b_port,
@@ -641,31 +651,31 @@ async fn l4_eviction_lets_late_data_in() {
     .await;
     // The share is 100 % so that L2's entry, 20 series of 481 points, fits
     // on its own and two such entries do not.
-    let c = Server::spawn(
+    let server_c = Server::spawn(
         c_port,
-        &r.db,
+        &rig.db,
         "300KiB",
         &[("PULSUS_READ_CACHE_TENANT_SHARE", "100")],
     );
     Server::settle_poll();
-    let l2 = r.times.l1("rate(rc_total[5m])").shifted(MINUTE);
-    assert_eq!(l2.send(c.port).cache(), "miss", "C keeps L2");
+    let l2 = rig.times.l1("rate(rc_total[5m])").shifted(MINUTE);
+    assert_eq!(l2.send(server_c.port).cache(), "miss", "C keeps L2");
     push_series(
-        c.port,
+        server_c.port,
         "a",
         labels("rc_total", &[("i", "0".to_string())]),
         vec![(l2.end - HOUR + 2_500, 1.0)],
     );
-    let evictions = c.metric("pulsus_read_cache_evictions_total");
+    let evictions = server_c.metric("pulsus_read_cache_evictions_total");
     // About the size of L2's entry, so the two pass 300 KiB.
-    let other = r.times.l1("rate(rc_total[10m])").shifted(MINUTE);
-    assert_eq!(other.send(c.port).status, 200);
+    let other = rig.times.l1("rate(rc_total[10m])").shifted(MINUTE);
+    assert_eq!(other.send(server_c.port).status, 200);
     assert!(
-        c.metric("pulsus_read_cache_evictions_total") > evictions,
+        server_c.metric("pulsus_read_cache_evictions_total") > evictions,
         "the other query evicted L2's entry"
     );
-    let rc = l2.send(c.port);
-    let rb = l2.send(r.b.port);
+    let rc = l2.send(server_c.port);
+    let rb = l2.send(rig.server_b.port);
     assert_eq!(rc.status, 200);
     assert!(rc.body == rb.body, "C = B after the eviction");
 }
@@ -677,25 +687,25 @@ async fn l5_new_level_rows_are_read_by_the_tail() {
     skip_unless_live!();
     let a_port: u16 = 31_433;
     let b_port: u16 = 31_434;
-    let r = rig(
+    let rig = rig(
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_l5_it")).await,
         a_port,
         b_port,
         &[],
     )
     .await;
-    let t1 = (r.times.now0 - 90 * MINUTE).div_euclid(MINUTE) * MINUTE;
-    let t2 = (r.times.now0 - 30 * MINUTE).div_euclid(MINUTE) * MINUTE;
-    let from = r.times.t0.div_euclid(MINUTE) * MINUTE;
-    write_level(&r.db, from, t1).await;
+    let t1 = (rig.times.now0 - 90 * MINUTE).div_euclid(MINUTE) * MINUTE;
+    let t2 = (rig.times.now0 - 30 * MINUTE).div_euclid(MINUTE) * MINUTE;
+    let from = rig.times.t0.div_euclid(MINUTE) * MINUTE;
+    write_level(&rig.db, from, t1).await;
     Server::settle_poll();
     let end = now_ms().div_euclid(MINUTE) * MINUTE;
-    let q = Range::new("rate(rc_total[5m])", end - 6 * HOUR, end, MINUTE);
-    let first = same(&r.a, &r.b, q, "L5 first");
+    let range = Range::new("rate(rc_total[5m])", end - 6 * HOUR, end, MINUTE);
+    let first = same(&rig.server_a, &rig.server_b, range, "L5 first");
     assert_eq!(first.cache(), "miss");
-    write_level(&r.db, t1, t2).await;
+    write_level(&rig.db, t1, t2).await;
     Server::settle_poll();
-    let second = same(&r.a, &r.b, q, "L5 repeat");
+    let second = same(&rig.server_a, &rig.server_b, range, "L5 repeat");
     assert_eq!(second.cache(), "hit", "L5 repeat");
 }
 
@@ -705,22 +715,27 @@ async fn l6_a_tail_is_routed_as_its_whole_request() {
     skip_unless_live!();
     let a_port: u16 = 31_435;
     let b_port: u16 = 31_436;
-    let r = rig(
+    let rig = rig(
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_l6_it")).await,
         a_port,
         b_port,
         &[],
     )
     .await;
-    let t1 = (r.times.now0 - 30 * MINUTE).div_euclid(MINUTE) * MINUTE;
-    write_level(&r.db, r.times.t0.div_euclid(MINUTE) * MINUTE, t1).await;
+    let t1 = (rig.times.now0 - 30 * MINUTE).div_euclid(MINUTE) * MINUTE;
+    write_level(&rig.db, rig.times.t0.div_euclid(MINUTE) * MINUTE, t1).await;
     Server::settle_poll();
     let end = now_ms().div_euclid(MINUTE) * MINUTE + 7_000;
-    let q = Range::new("rate(rc_total[5m])", end - 6 * HOUR, end, STEP);
-    for n in 0..4 {
-        let resp = same(&r.a, &r.b, q.shifted(n * STEP), &format!("L6 refresh {n}"));
-        if n > 0 {
-            assert_eq!(resp.cache(), "hit", "L6 refresh {n}");
+    let range = Range::new("rate(rc_total[5m])", end - 6 * HOUR, end, STEP);
+    for refresh in 0..4 {
+        let resp = same(
+            &rig.server_a,
+            &rig.server_b,
+            range.shifted(refresh * STEP),
+            &format!("L6 refresh {refresh}"),
+        );
+        if refresh > 0 {
+            assert_eq!(resp.cache(), "hit", "L6 refresh {refresh}");
         }
     }
 }
@@ -731,20 +746,20 @@ async fn l7_at_is_refused() {
     skip_unless_live!();
     let a_port: u16 = 31_437;
     let b_port: u16 = 31_438;
-    let r = rig(
+    let rig = rig(
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_l7_it")).await,
         a_port,
         b_port,
         &[],
     )
     .await;
-    let before = r.a.bypassed("shape");
-    let q = r.times.l1("rate(rc_total[5m] @ end())");
+    let before = rig.server_a.bypassed("shape");
+    let range = rig.times.l1("rate(rc_total[5m] @ end())");
     for n in 0..2 {
-        let resp = same(&r.a, &r.b, q, &format!("L7 {n}"));
+        let resp = same(&rig.server_a, &rig.server_b, range, &format!("L7 {n}"));
         assert_eq!(resp.cache(), "bypass");
     }
-    assert_eq!(r.a.bypassed("shape"), before + 2);
+    assert_eq!(rig.server_a.bypassed("shape"), before + 2);
 }
 
 /// L8: an on-time sample is shown by the refresh, which is a hit.
@@ -753,7 +768,7 @@ async fn l8_an_on_time_sample_is_shown() {
     skip_unless_live!();
     let a_port: u16 = 31_439;
     let b_port: u16 = 31_440;
-    let r = rig(
+    let rig = rig(
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_l8_it")).await,
         a_port,
         b_port,
@@ -761,19 +776,22 @@ async fn l8_an_on_time_sample_is_shown() {
     )
     .await;
     let end = now_ms().div_euclid(STEP) * STEP;
-    let q = Range::new("rate(rc_total[5m])", end - 30 * MINUTE, end, STEP);
-    assert_eq!(same(&r.a, &r.b, q, "L8 first").cache(), "miss");
+    let range = Range::new("rate(rc_total[5m])", end - 30 * MINUTE, end, STEP);
+    assert_eq!(
+        same(&rig.server_a, &rig.server_b, range, "L8 first").cache(),
+        "miss"
+    );
     let at = now_ms() - 30_000;
     for i in 0..20 {
         push_series(
-            r.a.port,
+            rig.server_a.port,
             "a",
             labels("rc_total", &[("i", i.to_string())]),
             vec![(at, 1.0e9)],
         );
     }
-    let refresh = q.shifted(STEP);
-    let resp = same(&r.a, &r.b, refresh, "L8 refresh");
+    let refresh = range.shifted(STEP);
+    let resp = same(&rig.server_a, &rig.server_b, refresh, "L8 refresh");
     assert_eq!(resp.cache(), "hit");
 }
 
@@ -783,20 +801,25 @@ async fn l9_tenants_do_not_share() {
     skip_unless_live!();
     let a_port: u16 = 31_441;
     let b_port: u16 = 31_442;
-    let r = rig(
+    let rig = rig(
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_l9_it")).await,
         a_port,
         b_port,
         &[],
     )
     .await;
-    let l1 = r.times.l1("rate(rc_total[5m])");
-    same(&r.a, &r.b, l1, "L1 a");
-    let a = same(&r.a, &r.b, l1.shifted(MINUTE), "L2 a");
+    let l1 = rig.times.l1("rate(rc_total[5m])");
+    same(&rig.server_a, &rig.server_b, l1, "L1 a");
+    let hit_a = same(&rig.server_a, &rig.server_b, l1.shifted(MINUTE), "L2 a");
     // Control: tenant a's own repeat is served from its entry.
-    assert_eq!(a.cache(), "hit", "L2 a");
-    let b = same(&r.a, &r.b, l1.shifted(MINUTE).tenant("b"), "L2 b");
-    assert_ne!(a.body, b.body, "a and b differ");
+    assert_eq!(hit_a.cache(), "hit", "L2 a");
+    let hit_b = same(
+        &rig.server_a,
+        &rig.server_b,
+        l1.shifted(MINUTE).tenant("b"),
+        "L2 b",
+    );
+    assert_ne!(hit_a.body, hit_b.body, "a and b differ");
 }
 
 /// L10: a recreated database is cleared within 10 s.
@@ -805,7 +828,7 @@ async fn l10_a_recreated_database_is_cleared() {
     skip_unless_live!();
     let a_port: u16 = 31_443;
     let b_port: u16 = 31_444;
-    let r = rig(
+    let rig = rig(
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_l10_it")).await,
         a_port,
         b_port,
@@ -814,14 +837,14 @@ async fn l10_a_recreated_database_is_cleared() {
     .await;
     // `g`, not a rate: the rebuild adds 10 to every value, so a kept answer
     // served after it differs from B's.
-    let l2 = r.times.l1("g").shifted(MINUTE);
-    let before = same(&r.a, &r.b, l2, "L2");
+    let l2 = rig.times.l1("g").shifted(MINUTE);
+    let before = same(&rig.server_a, &rig.server_b, l2, "L2");
     assert_eq!(before.cache(), "miss");
     // L2 put tenant `a` in use on both servers. Each must hold the tenant's
     // 40 series before the drop: the writer registers none of them again,
     // so a tenant first built after the rebuild has no series to answer.
     let deadline = Instant::now() + Duration::from_secs(10);
-    while [&r.a, &r.b]
+    while [&rig.server_a, &rig.server_b]
         .iter()
         .any(|s| s.metric("pulsus_label_cache_series_count") < 40)
     {
@@ -831,15 +854,15 @@ async fn l10_a_recreated_database_is_cleared() {
         );
         std::thread::sleep(Duration::from_millis(250));
     }
-    let clears = r.a.metric("pulsus_read_cache_clears_total");
-    live_db::drop_db(&r.db).await;
-    live_db::build_schema(&r.db).await;
-    stop_levels(&r.db).await;
-    load_fixture(r.b.port, &r.times, 10.0);
+    let clears = rig.server_a.metric("pulsus_read_cache_clears_total");
+    live_db::drop_db(&rig.db).await;
+    live_db::build_schema(&rig.db).await;
+    stop_levels(&rig.db).await;
+    load_fixture(rig.server_b.port, &rig.times, 10.0);
     let passes = |s: &Server| s.metric("pulsus_label_cache_refreshes_total");
-    let (a_passes, b_passes) = (passes(&r.a), passes(&r.b));
+    let (a_passes, b_passes) = (passes(&rig.server_a), passes(&rig.server_b));
     let deadline = Instant::now() + Duration::from_secs(10);
-    while r.a.metric("pulsus_read_cache_clears_total") <= clears {
+    while rig.server_a.metric("pulsus_read_cache_clears_total") <= clears {
         assert!(
             Instant::now() < deadline,
             "A's clears_total did not rise within 10 s"
@@ -851,14 +874,14 @@ async fn l10_a_recreated_database_is_cleared() {
     // still past its recency edge from the rebuild would read the new
     // database's empty lookup instead. Both commit a pass first.
     let deadline = Instant::now() + Duration::from_secs(10);
-    while passes(&r.a) <= a_passes || passes(&r.b) <= b_passes {
+    while passes(&rig.server_a) <= a_passes || passes(&rig.server_b) <= b_passes {
         assert!(
             Instant::now() < deadline,
             "a label cache pass did not commit within 10 s of the rebuild"
         );
         std::thread::sleep(Duration::from_millis(250));
     }
-    let after = same(&r.a, &r.b, l2, "L2 after the rebuild");
+    let after = same(&rig.server_a, &rig.server_b, l2, "L2 after the rebuild");
     assert_ne!(after.cache(), "hit", "the clear left L2's entry");
     assert!(
         after.body.contains(r#""i":"0""#),
@@ -877,7 +900,7 @@ async fn l12_an_answer_with_an_info_is_not_kept() {
     skip_unless_live!();
     let a_port: u16 = 31_445;
     let b_port: u16 = 31_446;
-    let r = rig(
+    let rig = rig(
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_l12_it")).await,
         a_port,
         b_port,
@@ -887,25 +910,25 @@ async fn l12_an_answer_with_an_info_is_not_kept() {
     // `max` over native histograms and one float series of the same name
     // answers the float series and raises the info that histograms were
     // ignored.
-    load_histograms(r.b.port, &r.times);
-    let samples = (r.times.now0 - r.times.t0) / 5_000;
+    load_histograms(rig.server_b.port, &rig.times);
+    let samples = (rig.times.now0 - rig.times.t0) / 5_000;
     push_series(
-        r.b.port,
+        rig.server_b.port,
         "a",
         labels("hh", &[("f", "1".to_string())]),
         (0..=samples)
-            .map(|k| (r.times.t0 + k * 5_000, k as f64))
+            .map(|k| (rig.times.t0 + k * 5_000, k as f64))
             .collect(),
     );
-    let q = r.times.l1("max(hh)");
-    let first = same(&r.a, &r.b, q, "L12 first");
+    let range = rig.times.l1("max(hh)");
+    let first = same(&rig.server_a, &rig.server_b, range, "L12 first");
     assert!(
         first.body.contains("ignored histogram in max aggregation"),
         "L12: the answer has an info: {}",
         cut(&first.body)
     );
     assert!(points_of(&first.body).unwrap_or(0) > 0, "L12: an answer");
-    let second = same(&r.a, &r.b, q, "L12 second");
+    let second = same(&rig.server_a, &rig.server_b, range, "L12 second");
     assert_eq!(second.cache(), "bypass", "L12: nothing was kept");
     assert!(
         second.header("x-pulsus-read-cache-through").is_none(),
@@ -919,18 +942,23 @@ async fn l13_limit_is_applied_after_the_merge() {
     skip_unless_live!();
     let a_port: u16 = 31_447;
     let b_port: u16 = 31_448;
-    let r = rig(
+    let rig = rig(
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_l13_it")).await,
         a_port,
         b_port,
         &[],
     )
     .await;
-    let l1 = r.times.l1("rate(rc_total[5m])");
-    same(&r.a, &r.b, l1.extra("&limit=3"), "L1 limit 3");
+    let l1 = rig.times.l1("rate(rc_total[5m])");
+    same(
+        &rig.server_a,
+        &rig.server_b,
+        l1.extra("&limit=3"),
+        "L1 limit 3",
+    );
     let second = same(
-        &r.a,
-        &r.b,
+        &rig.server_a,
+        &rig.server_b,
         l1.shifted(MINUTE).extra("&limit=5"),
         "L2 limit 5",
     );
@@ -949,16 +977,27 @@ async fn l27_stats_and_limit_notices_are_added_to_a_hit() {
     skip_unless_live!();
     let a_port: u16 = 31_915;
     let b_port: u16 = 31_916;
-    let r = rig(
+    let rig = rig(
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_l27_it")).await,
         a_port,
         b_port,
         &[],
     )
     .await;
-    let l1 = r.times.l1("rate(rc_total[5m])").extra("&stats=all&limit=1");
-    assert_eq!(same(&r.a, &r.b, l1, "L27 first").cache(), "miss");
-    let second = same(&r.a, &r.b, l1.shifted(MINUTE), "L27 second");
+    let l1 = rig
+        .times
+        .l1("rate(rc_total[5m])")
+        .extra("&stats=all&limit=1");
+    assert_eq!(
+        same(&rig.server_a, &rig.server_b, l1, "L27 first").cache(),
+        "miss"
+    );
+    let second = same(
+        &rig.server_a,
+        &rig.server_b,
+        l1.shifted(MINUTE),
+        "L27 second",
+    );
     assert_eq!(second.cache(), "hit", "L27");
     assert!(
         second.body.contains("results truncated due to limit"),
@@ -978,7 +1017,7 @@ async fn l14_data_near_the_retention_floor_bypasses() {
     skip_unless_live!();
     let a_port: u16 = 31_449;
     let b_port: u16 = 31_450;
-    let r = rig_retained(
+    let rig = rig_retained(
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_l14_it")).await,
         a_port,
         b_port,
@@ -986,25 +1025,25 @@ async fn l14_data_near_the_retention_floor_bypasses() {
         Some(2),
     )
     .await;
-    let before = r.a.bypassed("retention");
+    let before = rig.server_a.bypassed("retention");
     let end = now_ms().div_euclid(STEP) * STEP;
     let start = (end - 36 * HOUR).div_euclid(STEP) * STEP;
     let first = same(
-        &r.a,
-        &r.b,
+        &rig.server_a,
+        &rig.server_b,
         Range::new("rate(rc_total[5m])", start, end, MINUTE),
         "L14 first",
     );
     assert_eq!(first.cache(), "bypass");
     let start = (end - 12 * HOUR).div_euclid(STEP) * STEP;
     let second = same(
-        &r.a,
-        &r.b,
+        &rig.server_a,
+        &rig.server_b,
         Range::new("rate(rc_total[30h])", start, end, MINUTE),
         "L14 second",
     );
     assert_eq!(second.cache(), "bypass");
-    assert_eq!(r.a.bypassed("retention"), before + 2);
+    assert_eq!(rig.server_a.bypassed("retention"), before + 2);
 }
 
 /// L15: samples pushed at each refresh's end are shown by the next.
@@ -1013,7 +1052,7 @@ async fn l15_a_sample_at_the_refresh_end_is_shown() {
     skip_unless_live!();
     let a_port: u16 = 31_451;
     let b_port: u16 = 31_452;
-    let r = rig(
+    let rig = rig(
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_l15_it")).await,
         a_port,
         b_port,
@@ -1021,18 +1060,23 @@ async fn l15_a_sample_at_the_refresh_end_is_shown() {
     )
     .await;
     let mut end = now_ms().div_euclid(STEP) * STEP;
-    for n in 0..3 {
-        let q = Range::new("rate(rc_total[5m])", end - 30 * MINUTE, end, STEP);
-        let resp = same(&r.a, &r.b, q, &format!("L15 refresh {n}"));
-        if n > 0 {
-            assert_eq!(resp.cache(), "hit", "L15 refresh {n}");
+    for round in 0..3 {
+        let range = Range::new("rate(rc_total[5m])", end - 30 * MINUTE, end, STEP);
+        let resp = same(
+            &rig.server_a,
+            &rig.server_b,
+            range,
+            &format!("L15 refresh {round}"),
+        );
+        if round > 0 {
+            assert_eq!(resp.cache(), "hit", "L15 refresh {round}");
         }
         for i in 0..20 {
             push_series(
-                r.a.port,
+                rig.server_a.port,
                 "a",
                 labels("rc_total", &[("i", i.to_string())]),
-                vec![(end, 1.0e9 + n as f64)],
+                vec![(end, 1.0e9 + round as f64)],
             );
         }
         std::thread::sleep(Duration::from_secs(15));
@@ -1046,33 +1090,41 @@ async fn l16_a_duration_expression_is_refused() {
     skip_unless_live!();
     let a_port: u16 = 31_453;
     let b_port: u16 = 31_454;
-    let r = rig(
+    let rig = rig(
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_l16_it")).await,
         a_port,
         b_port,
         &[("PULSUS_PROMQL_EXPERIMENTAL_FUNCTIONS", "true")],
     )
     .await;
-    let (lookups, shape) = (r.a.lookups(), r.a.bypassed("shape"));
-    let l1 = r.times.l1("rate(rc_total[range() / 24])");
-    for (n, q) in [l1, l1, Range::new(l1.q, l1.end - 3 * HOUR, l1.end, STEP)]
-        .into_iter()
-        .enumerate()
+    let (lookups, shape) = (rig.server_a.lookups(), rig.server_a.bypassed("shape"));
+    let l1 = rig.times.l1("rate(rc_total[range() / 24])");
+    for (nth, range) in [
+        l1,
+        l1,
+        Range::new(l1.query, l1.end - 3 * HOUR, l1.end, STEP),
+    ]
+    .into_iter()
+    .enumerate()
     {
-        assert_eq!(same(&r.a, &r.b, q, &format!("L16 {n}")).cache(), "bypass");
+        assert_eq!(
+            same(&rig.server_a, &rig.server_b, range, &format!("L16 {nth}")).cache(),
+            "bypass"
+        );
     }
-    assert_eq!(r.a.lookups(), lookups, "A's lookups");
-    assert_eq!(r.a.bypassed("shape"), shape + 3);
+    assert_eq!(rig.server_a.lookups(), lookups, "A's lookups");
+    assert_eq!(rig.server_a.bypassed("shape"), shape + 3);
 }
 
 /// The samples the raw read of `rate(rc_total[5m])` over `(start, end]`
 /// materialises: its fetch window is `(start − 5 m − 5 m lookback, end]`.
 async fn charge_of(db: &str, start: i64, end: i64) -> u64 {
     #[derive(pulsus_clickhouse::Row, serde::Deserialize, serde::Serialize)]
-    struct N {
-        n: u64,
+    struct Counted {
+        #[serde(rename = "n")]
+        count: u64,
     }
-    let c = client(db).await;
+    let ch = client(db).await;
     let sql = format!(
         "SELECT count() AS n FROM {db}.metric_samples WHERE org_id = 'a' \
          AND unix_milli > {} AND unix_milli <= {end} AND fingerprint IN \
@@ -1080,11 +1132,11 @@ async fn charge_of(db: &str, start: i64, end: i64) -> u64 {
         start - 10 * MINUTE
     );
     use futures::StreamExt;
-    let mut s = c
-        .query_stream::<N>(&sql, &QuerySettings::new())
+    let mut rows = ch
+        .query_stream::<Counted>(&sql, &QuerySettings::new())
         .await
         .expect("count");
-    s.next().await.expect("a row").expect("a count").n
+    rows.next().await.expect("a row").expect("a count").count
 }
 
 /// L17 (#835): a hit is limited by the samples of its newest points: A's
@@ -1109,16 +1161,20 @@ async fn l17_a_hit_is_limited_by_its_newest_points() {
     // Just above L1's charge, with room for L2's one-minute tail.
     let cap = (charge + 4_000).to_string();
     let env = [("PULSUS_PROMQL_MAX_SAMPLES", cap.as_str())];
-    let b = Server::spawn(b_port, &db, "0", &env);
-    let a = Server::spawn(a_port, &db, "64MiB", &env);
+    let server_b = Server::spawn(b_port, &db, "0", &env);
+    let server_a = Server::spawn(a_port, &db, "64MiB", &env);
     Server::settle_poll();
-    same(&a, &b, l1, "L1");
-    assert_eq!(same(&a, &b, l1.shifted(MINUTE), "L2").cache(), "hit", "L2");
+    same(&server_a, &server_b, l1, "L1");
+    assert_eq!(
+        same(&server_a, &server_b, l1.shifted(MINUTE), "L2").cache(),
+        "hit",
+        "L2"
+    );
     // 40 more series, 200 samples each, ending now.
     let now = now_ms().div_euclid(5_000) * 5_000;
     for i in 20..60 {
         push_series(
-            a.port,
+            server_a.port,
             "a",
             labels("rc_total", &[("i", i.to_string())]),
             (0..200)
@@ -1127,13 +1183,13 @@ async fn l17_a_hit_is_limited_by_its_newest_points() {
         );
     }
     let refresh = l1.shifted(2 * MINUTE);
-    let ra = refresh.send(a.port);
-    let rb = refresh.send(b.port);
+    let ra = refresh.send(server_a.port);
+    let rb = refresh.send(server_b.port);
     assert_eq!(rb.status, 422, "B refuses: {}", rb.body);
     assert_eq!(ra.status, 200, "A answers: {}", cut(&ra.body));
     assert_eq!(ra.cache(), "hit", "A from its kept points");
-    drop(a);
-    drop(b);
+    drop(server_a);
+    drop(server_b);
 }
 
 /// L28 (#835): a tail past the cap is refused with the usual error, in one
@@ -1157,17 +1213,21 @@ async fn l28_a_tail_past_the_cap_is_a_422() {
     let cap = charge_of(&db, l1.start, l1.end).await;
     let env_cap = cap.to_string();
     let env = [("PULSUS_PROMQL_MAX_SAMPLES", env_cap.as_str())];
-    let b = Server::spawn(b_port, &db, "0", &env);
-    let a = Server::spawn(a_port, &db, "64MiB", &env);
+    let server_b = Server::spawn(b_port, &db, "0", &env);
+    let server_a = Server::spawn(a_port, &db, "64MiB", &env);
     Server::settle_poll();
-    assert_eq!(same(&a, &b, l1, "L1").cache(), "miss", "L28: L1");
+    assert_eq!(
+        same(&server_a, &server_b, l1, "L1").cache(),
+        "miss",
+        "L28: L1"
+    );
     // New series of 200 samples, one second apart, ending at the
     // refresh's end: inside its tail's fetch window, past the cap together.
     let refresh = l1.shifted(MINUTE);
     let series = (cap + 1).div_ceil(200);
     for i in 0..series {
         push_series(
-            a.port,
+            server_a.port,
             "a",
             labels("rc_total", &[("i", (100 + i).to_string())]),
             (0..200)
@@ -1176,8 +1236,8 @@ async fn l28_a_tail_past_the_cap_is_a_422() {
         );
     }
     Server::settle_poll();
-    let ra = refresh.send(a.port);
-    let rb = refresh.send(b.port);
+    let ra = refresh.send(server_a.port);
+    let rb = refresh.send(server_b.port);
     assert_eq!(rb.status, 422, "L28: B refuses: {}", cut(&rb.body));
     assert_eq!(ra.status, 422, "L28: A refuses: {}", cut(&ra.body));
     assert_eq!(ra.body, rb.body, "L28: the same refusal");
@@ -1185,8 +1245,9 @@ async fn l28_a_tail_past_the_cap_is_a_422() {
     // (#835 addendum).
     let sent = statements_of(&db, &query_id(&ra)).await;
     assert_eq!(sent.len(), 1, "L28: A's statements {sent:#?}");
-    let lower = |q: &str| {
-        q.split("unix_milli > ")
+    let lower = |query: &str| {
+        query
+            .split("unix_milli > ")
             .nth(1)
             .and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next())
             .and_then(|n| n.parse::<i64>().ok())
@@ -1196,8 +1257,8 @@ async fn l28_a_tail_past_the_cap_is_a_422() {
             .all(|q| lower(q).is_some_and(|lo| lo > refresh.end - 30 * MINUTE)),
         "L28: a statement reads more than the tail: {sent:#?}"
     );
-    drop(a);
-    drop(b);
+    drop(server_a);
+    drop(server_b);
 }
 
 /// The histogram fixture of L21 and L24, through `port`.
@@ -1209,11 +1270,11 @@ fn load_histograms(port: u16, times: &Times) {
     let samples = (times.now0 - times.t0) / 5_000;
     // L21: a native-histogram counter `hh`.
     let hs: Vec<Histogram> = (0..=samples)
-        .map(|k| {
-            let n = k as u64;
+        .map(|sample| {
+            let count = sample as u64;
             Histogram {
-                count: Some(HistogramCount::Int(3 * n)),
-                sum: 1.5 * n as f64,
+                count: Some(HistogramCount::Int(3 * count)),
+                sum: 1.5 * count as f64,
                 schema: 0,
                 zero_threshold: 0.001,
                 zero_count: Some(HistogramCount::Int(0)),
@@ -1222,8 +1283,8 @@ fn load_histograms(port: u16, times: &Times) {
                     length: 3,
                 }],
                 // Absolute counts n, n, n, delta-encoded.
-                positive_deltas: vec![n as i64, 0, 0],
-                timestamp: times.t0 + k * 5_000,
+                positive_deltas: vec![count as i64, 0, 0],
+                timestamp: times.t0 + sample * 5_000,
                 ..Default::default()
             }
         })
@@ -1250,14 +1311,14 @@ fn load_histograms(port: u16, times: &Times) {
     for (name, broken) in [("hb_ok_bucket", false), ("hb_bucket", true)] {
         for (j, le) in ["0.1", "1", "10", "+Inf"].into_iter().enumerate() {
             let points: Vec<(i64, f64)> = (0..=samples)
-                .map(|k| {
-                    let base = (j as f64 + 1.0) * k as f64;
-                    let v = if broken && j == 2 {
-                        1.5 * k as f64
+                .map(|sample| {
+                    let base = (j as f64 + 1.0) * sample as f64;
+                    let held = if broken && j == 2 {
+                        1.5 * sample as f64
                     } else {
                         base
                     };
-                    (times.t0 + k * 5_000, v)
+                    (times.t0 + sample * 5_000, held)
                 })
                 .collect();
             push_series(port, "a", labels(name, &[("le", le.to_string())]), points);
@@ -1271,19 +1332,24 @@ async fn l21_native_histograms_are_kept() {
     skip_unless_live!();
     let a_port: u16 = 31_458;
     let b_port: u16 = 31_459;
-    let r = rig(
+    let rig = rig(
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_l21_it")).await,
         a_port,
         b_port,
         &[],
     )
     .await;
-    load_histograms(r.b.port, &r.times);
-    for q in ["histogram_quantile(0.9, rate(hh[5m]))", "hh"] {
-        let l1 = r.times.l1(q);
-        same(&r.a, &r.b, l1, &format!("L1 {q}"));
-        let second = same(&r.a, &r.b, l1.shifted(MINUTE), &format!("L2 {q}"));
-        assert_eq!(second.cache(), "hit", "{q}");
+    load_histograms(rig.server_b.port, &rig.times);
+    for query in ["histogram_quantile(0.9, rate(hh[5m]))", "hh"] {
+        let l1 = rig.times.l1(query);
+        same(&rig.server_a, &rig.server_b, l1, &format!("L1 {query}"));
+        let second = same(
+            &rig.server_a,
+            &rig.server_b,
+            l1.shifted(MINUTE),
+            &format!("L2 {query}"),
+        );
+        assert_eq!(second.cache(), "hit", "{query}");
     }
 }
 
@@ -1293,15 +1359,15 @@ async fn l22_refused_shapes_never_touch_the_cache() {
     skip_unless_live!();
     let a_port: u16 = 31_465;
     let b_port: u16 = 31_466;
-    let r = rig(
+    let rig = rig(
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_l22_it")).await,
         a_port,
         b_port,
         &[],
     )
     .await;
-    let (lookups, shape) = (r.a.lookups(), r.a.bypassed("shape"));
-    for q in [
+    let (lookups, shape) = (rig.server_a.lookups(), rig.server_a.bypassed("shape"));
+    for query in [
         "(g > 50) or (g + 1)",
         "rate(rc_total[5m:1m])",
         "rate(rc_total[5m] @ end())",
@@ -1309,13 +1375,18 @@ async fn l22_refused_shapes_never_touch_the_cache() {
         "stddev(g)",
         "time()",
     ] {
-        for n in 0..2 {
-            let resp = same(&r.a, &r.b, r.times.l1(q), &format!("L22 {q} {n}"));
-            assert_eq!(resp.cache(), "bypass", "{q}");
+        for round in 0..2 {
+            let resp = same(
+                &rig.server_a,
+                &rig.server_b,
+                rig.times.l1(query),
+                &format!("L22 {query} {round}"),
+            );
+            assert_eq!(resp.cache(), "bypass", "{query}");
         }
     }
-    assert_eq!(r.a.lookups(), lookups, "A's lookups");
-    assert_eq!(r.a.bypassed("shape"), shape + 12);
+    assert_eq!(rig.server_a.lookups(), lookups, "A's lookups");
+    assert_eq!(rig.server_a.bypassed("shape"), shape + 12);
 }
 
 /// L23: `or`, whose name latch can differ by step, bypasses.
@@ -1324,7 +1395,7 @@ async fn l23_or_bypasses() {
     skip_unless_live!();
     let a_port: u16 = 31_467;
     let b_port: u16 = 31_468;
-    let r = rig(
+    let rig = rig(
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_l23_it")).await,
         a_port,
         b_port,
@@ -1333,21 +1404,24 @@ async fn l23_or_bypasses() {
     .await;
     // `g{i="0"}` is 60 for the fixture's first hour and 40 after; L1 here
     // spans that change.
-    let end = r.times.t0 + HOUR + 30 * MINUTE;
+    let end = rig.times.t0 + HOUR + 30 * MINUTE;
     let l1 = Range::new(
         "(g > 50) or (g + 1)",
         end - 2 * HOUR + 5 * MINUTE,
         end,
         STEP,
     );
-    let shape = r.a.bypassed("shape");
-    assert_eq!(same(&r.a, &r.b, l1, "L23 L1").cache(), "bypass");
+    let shape = rig.server_a.bypassed("shape");
     assert_eq!(
-        same(&r.a, &r.b, l1.shifted(MINUTE), "L23 L2").cache(),
+        same(&rig.server_a, &rig.server_b, l1, "L23 L1").cache(),
+        "bypass"
+    );
+    assert_eq!(
+        same(&rig.server_a, &rig.server_b, l1.shifted(MINUTE), "L23 L2").cache(),
         "bypass"
     );
     // Both by the gate.
-    assert_eq!(r.a.bypassed("shape"), shape + 2);
+    assert_eq!(rig.server_a.bypassed("shape"), shape + 2);
 }
 
 /// L24: an answer carrying the forced-monotonicity info is never kept; the
@@ -1357,24 +1431,29 @@ async fn l24_a_forced_monotonicity_info_is_never_kept() {
     skip_unless_live!();
     let a_port: u16 = 31_469;
     let b_port: u16 = 31_470;
-    let r = rig(
+    let rig = rig(
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_l24_it")).await,
         a_port,
         b_port,
         &[],
     )
     .await;
-    load_histograms(r.b.port, &r.times);
-    let ok = r
+    load_histograms(rig.server_b.port, &rig.times);
+    let ok = rig
         .times
         .l1("histogram_quantile(0.9, rate(hb_ok_bucket[5m]))");
-    same(&r.a, &r.b, ok, "control L1");
-    let second = same(&r.a, &r.b, ok.shifted(MINUTE), "control L2");
+    same(&rig.server_a, &rig.server_b, ok, "control L1");
+    let second = same(
+        &rig.server_a,
+        &rig.server_b,
+        ok.shifted(MINUTE),
+        "control L2",
+    );
     assert_eq!(second.cache(), "hit", "control");
     assert!(second.through().is_some(), "control: Through");
-    let hb = r.times.l1("histogram_quantile(0.9, rate(hb_bucket[5m]))");
+    let hb = rig.times.l1("histogram_quantile(0.9, rate(hb_bucket[5m]))");
     for (n, q) in [hb, hb.shifted(MINUTE)].into_iter().enumerate() {
-        let resp = same(&r.a, &r.b, q, &format!("hb {n}"));
+        let resp = same(&rig.server_a, &rig.server_b, q, &format!("hb {n}"));
         assert!(resp.body.contains("\"infos\""), "hb {n}: the info");
         assert_eq!(resp.cache(), "bypass", "hb {n}");
         assert!(resp.through().is_none(), "hb {n}: no Through");
@@ -1385,8 +1464,8 @@ async fn l24_a_forced_monotonicity_info_is_never_kept() {
 
 /// One count from `sql`, sent with a `log_comment` of its own so it is not
 /// counted among the statements it counts.
-async fn count(c: &ChClient, sql: &str) -> u64 {
-    c.query_strings(sql, &QuerySettings::new().set("log_comment", "l25-count"))
+async fn count(ch: &ChClient, sql: &str) -> u64 {
+    ch.query_strings(sql, &QuerySettings::new().set("log_comment", "l25-count"))
         .await
         .unwrap_or_else(|e| panic!("{sql}: {e}"))
         .remove(0)
@@ -1394,8 +1473,8 @@ async fn count(c: &ChClient, sql: &str) -> u64 {
         .expect("a count")
 }
 
-async fn server_now(c: &ChClient) -> String {
-    c.query_strings(
+async fn server_now(ch: &ChClient) -> String {
+    ch.query_strings(
         "SELECT toString(now64(6)) AS s",
         &QuerySettings::new().set("log_comment", "l25-clock"),
     )
@@ -1412,18 +1491,18 @@ async fn l25_background_statements_name_their_task() {
     skip_unless_live!();
     let a_port: u16 = 31_475;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_l25_it")).await;
-    let c = client(db.name()).await;
-    let started = server_now(&c).await;
+    let ch = client(db.name()).await;
+    let started = server_now(&ch).await;
     let _a = Server::spawn(a_port, &db, "64MiB", &[]);
-    let from = server_now(&c).await;
+    let from = server_now(&ch).await;
     std::thread::sleep(Duration::from_secs(12));
-    let to = server_now(&c).await;
-    exec(&c, "SYSTEM FLUSH LOGS").await;
-    let d = db.name();
+    let to = server_now(&ch).await;
+    exec(&ch, "SYSTEM FLUSH LOGS").await;
+    let db_name = db.name();
     let in_window = |extra: &str| {
         format!(
             "SELECT toString(count()) AS s FROM system.query_log \
-             WHERE type = 'QueryFinish' AND query_kind = 'Select' AND current_database = '{d}' \
+             WHERE type = 'QueryFinish' AND query_kind = 'Select' AND current_database = '{db_name}' \
                AND query_start_time_microseconds > toDateTime64('{from}', 6) \
                AND query_start_time_microseconds < toDateTime64('{to}', 6) AND {extra}"
         )
@@ -1431,19 +1510,23 @@ async fn l25_background_statements_name_their_task() {
     let since_start = |tag: &str| {
         format!(
             "SELECT toString(count()) AS s FROM system.query_log \
-             WHERE type = 'QueryFinish' AND current_database = '{d}' \
+             WHERE type = 'QueryFinish' AND current_database = '{db_name}' \
                AND query_start_time_microseconds > toDateTime64('{started}', 6) \
                AND log_comment = '{tag}'"
         )
     };
-    let poll = count(&c, &in_window("log_comment = 'background:read-cache-poll'")).await;
+    let poll = count(
+        &ch,
+        &in_window("log_comment = 'background:read-cache-poll'"),
+    )
+    .await;
     let unnamed = count(
-        &c,
+        &ch,
         &in_window("is_initial_query AND log_comment = '' AND query != 'SELECT 1'"),
     )
     .await;
-    let sweep = count(&c, &since_start("background:label-cache-sweep")).await;
-    let levels = count(&c, &since_start("background:rollup-levels")).await;
+    let sweep = count(&ch, &since_start("background:label-cache-sweep")).await;
+    let levels = count(&ch, &since_start("background:rollup-levels")).await;
     assert!(poll >= 2, "L25: the poll's statements in 12 s: {poll}");
     assert_eq!(unnamed, 0, "L25: initial SELECTs with no log_comment");
     assert!(sweep >= 1, "L25: the label sweep's statements: {sweep}");
@@ -1465,12 +1548,12 @@ async fn l26_an_empty_answer_is_not_kept() {
     let c_port: u16 = 31_477;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_l26_it")).await;
     stop_levels(&db).await;
-    let b = Server::spawn(b_port, &db, "0", &[]);
-    let c = Server::spawn(c_port, &db, "64MiB", &[("PULSUS_CACHE_TTL", "20s")]);
-    let sweeps = || c.metric("pulsus_label_cache_refreshes_total");
+    let server_b = Server::spawn(b_port, &db, "0", &[]);
+    let server_c = Server::spawn(c_port, &db, "64MiB", &[("PULSUS_CACHE_TTL", "20s")]);
+    let sweeps = || server_c.metric("pulsus_label_cache_refreshes_total");
     // Tenant `a`'s label cache on C is swept from its first request on.
     let warm = http(
-        c.port,
+        server_c.port,
         "GET",
         "/api/v1/query?query=rc_new_total",
         &[("X-Scope-OrgID", "a")],
@@ -1478,7 +1561,7 @@ async fn l26_an_empty_answer_is_not_kept() {
     );
     assert_eq!(warm.status, 200, "L26: C's first request for tenant a");
     let mut attempt = 0;
-    let (q, start, end) = loop {
+    let (query, start, end) = loop {
         attempt += 1;
         assert!(
             attempt <= 4,
@@ -1501,7 +1584,7 @@ async fn l26_an_empty_answer_is_not_kept() {
             .map(|k| (end - 11 * MINUTE + k * STEP, (k * 3) as f64))
             .collect();
         push_series(
-            b.port,
+            server_b.port,
             "a",
             labels(
                 "rc_new_total",
@@ -1509,11 +1592,11 @@ async fn l26_an_empty_answer_is_not_kept() {
             ),
             points,
         );
-        let q = format!("sum by (region) (rate(rc_new_total{{run=\"{run}\"}}[1m]))");
-        let missed = label_misses(&c);
-        let first = Range::new(&q, end - 10 * MINUTE, end, STEP).send(c.port);
+        let query = format!("sum by (region) (rate(rc_new_total{{run=\"{run}\"}}[1m]))");
+        let missed = label_misses(&server_c);
+        let first = Range::new(&query, end - 10 * MINUTE, end, STEP).send(server_c.port);
         assert_eq!(first.status, 200, "L26: C's first request");
-        if sweeps() != swept || label_misses(&c) != missed {
+        if sweeps() != swept || label_misses(&server_c) != missed {
             // C swept during the request, or its label cache did not answer
             // it: the series may be listed. Again with a new series.
             continue;
@@ -1524,12 +1607,12 @@ async fn l26_an_empty_answer_is_not_kept() {
             "L26: C's first answer has no series"
         );
         assert_eq!(first.cache(), "bypass", "L26: C's first header");
-        break (q, end - 10 * MINUTE, end);
+        break (query, end - 10 * MINUTE, end);
     };
-    let range = Range::new(&q, start, end, STEP);
+    let range = Range::new(&query, start, end, STEP);
     let deadline = Instant::now() + Duration::from_secs(30);
     let want = loop {
-        let rb = range.send(b.port);
+        let rb = range.send(server_b.port);
         assert_eq!(rb.status, 200, "L26: B");
         if points_of(&rb.body) == Some(41) {
             break rb.body;
@@ -1539,7 +1622,7 @@ async fn l26_an_empty_answer_is_not_kept() {
     };
     let deadline = Instant::now() + Duration::from_secs(25);
     loop {
-        let rc = range.send(c.port);
+        let rc = range.send(server_c.port);
         if rc.body == want {
             break;
         }
@@ -1554,8 +1637,8 @@ async fn l26_an_empty_answer_is_not_kept() {
 }
 
 /// Every request the label cache did not answer, by any reason.
-fn label_misses(s: &Server) -> u64 {
-    http(s.port, "GET", "/metrics", &[], b"")
+fn label_misses(server: &Server) -> u64 {
+    http(server.port, "GET", "/metrics", &[], b"")
         .body
         .lines()
         .filter(|l| l.starts_with("pulsus_label_cache_misses_total{"))
@@ -1565,8 +1648,8 @@ fn label_misses(s: &Server) -> u64 {
 
 /// The points of a range answer's one series; `None` when it has none.
 fn points_of(body: &str) -> Option<usize> {
-    let v: serde_json::Value = serde_json::from_str(body).expect("a JSON answer");
-    let result = v["data"]["result"].as_array().expect("a result array");
+    let parsed: serde_json::Value = serde_json::from_str(body).expect("a JSON answer");
+    let result = parsed["data"]["result"].as_array().expect("a result array");
     result
         .first()
         .map(|s| s["values"].as_array().map_or(0, Vec::len))
@@ -1576,9 +1659,9 @@ fn points_of(body: &str) -> Option<usize> {
 
 /// The statements one request sent, by its `X-Pulsus-Query-Id`.
 async fn statements_of(db: &str, id: &str) -> Vec<String> {
-    let c = client(db).await;
-    exec(&c, "SYSTEM FLUSH LOGS").await;
-    c.query_strings(
+    let ch = client(db).await;
+    exec(&ch, "SYSTEM FLUSH LOGS").await;
+    ch.query_strings(
         &format!(
             "SELECT query AS s FROM system.query_log \
              WHERE type = 'QueryFinish' AND is_initial_query AND log_comment = '{id}' \
@@ -1590,8 +1673,9 @@ async fn statements_of(db: &str, id: &str) -> Vec<String> {
     .expect("query_log")
 }
 
-fn query_id(r: &Resp) -> String {
-    r.header("x-pulsus-query-id")
+fn query_id(response: &Resp) -> String {
+    response
+        .header("x-pulsus-query-id")
         .expect("an X-Pulsus-Query-Id")
         .to_string()
 }
@@ -1599,9 +1683,9 @@ fn query_id(r: &Resp) -> String {
 /// The result rows of each statement one request sent, by its
 /// `X-Pulsus-Query-Id`.
 async fn result_rows_of(db: &str, id: &str) -> Vec<u64> {
-    let c = client(db).await;
-    exec(&c, "SYSTEM FLUSH LOGS").await;
-    c.query_strings(
+    let ch = client(db).await;
+    exec(&ch, "SYSTEM FLUSH LOGS").await;
+    ch.query_strings(
         &format!(
             "SELECT toString(result_rows) AS s FROM system.query_log \
              WHERE type = 'QueryFinish' AND is_initial_query AND log_comment = '{id}'"
@@ -1624,11 +1708,11 @@ fn push_histogram(port: u16, tenant: &str, labels: Vec<(String, String)>, times:
     };
     let samples = (times.now0 - times.t0) / 5_000;
     let hs: Vec<Histogram> = (1..=samples)
-        .map(|k| {
-            let n = k as u64;
+        .map(|sample| {
+            let count = sample as u64;
             Histogram {
-                count: Some(HistogramCount::Int(3 * n)),
-                sum: 1.5 * n as f64,
+                count: Some(HistogramCount::Int(3 * count)),
+                sum: 1.5 * count as f64,
                 schema: 0,
                 zero_threshold: 0.001,
                 zero_count: Some(HistogramCount::Int(0)),
@@ -1636,8 +1720,8 @@ fn push_histogram(port: u16, tenant: &str, labels: Vec<(String, String)>, times:
                     offset: 0,
                     length: 3,
                 }],
-                positive_deltas: vec![n as i64, 0, 0],
-                timestamp: times.t0 + k * 5_000,
+                positive_deltas: vec![count as i64, 0, 0],
+                timestamp: times.t0 + sample * 5_000,
                 ..Default::default()
             }
         })
@@ -1671,35 +1755,35 @@ async fn a_routed_repeat_with_a_new_info_is_one_statement() {
     skip_unless_live!();
     let a_port: u16 = 31_900;
     let b_port: u16 = 31_901;
-    let r = rig(
+    let rig = rig(
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_t810_20_it")).await,
         a_port,
         b_port,
         &[],
     )
     .await;
-    let samples = (r.times.now0 - r.times.t0) / 5_000;
+    let samples = (rig.times.now0 - rig.times.t0) / 5_000;
     for (j, le) in ["0.5", "1", "+Inf"].into_iter().enumerate() {
         let points: Vec<(i64, f64)> = (0..=samples)
-            .map(|k| (r.times.t0 + k * 5_000, (j as f64 + 1.0) * k as f64))
+            .map(|k| (rig.times.t0 + k * 5_000, (j as f64 + 1.0) * k as f64))
             .collect();
         push_series(
-            r.b.port,
+            rig.server_b.port,
             "a",
             labels("h_bucket", &[("le", le.to_string())]),
             points,
         );
     }
-    let t1 = (r.times.now0 - 30 * MINUTE).div_euclid(MINUTE) * MINUTE;
-    write_level(&r.db, r.times.t0.div_euclid(MINUTE) * MINUTE, t1).await;
+    let t1 = (rig.times.now0 - 30 * MINUTE).div_euclid(MINUTE) * MINUTE;
+    write_level(&rig.db, rig.times.t0.div_euclid(MINUTE) * MINUTE, t1).await;
     Server::settle_poll();
-    let q = Range::new(
+    let range = Range::new(
         "histogram_quantile(0.9, sum by (le) (rate(h_bucket[5m])))",
         t1 - 4 * HOUR,
         t1,
         STEP,
     );
-    let first = same(&r.a, &r.b, q, "T20 first");
+    let first = same(&rig.server_a, &rig.server_b, range, "T20 first");
     assert_eq!(first.cache(), "miss", "T20: the first is kept");
     assert!(first.through().is_some(), "T20: the first has a Through");
     assert!(
@@ -1712,21 +1796,26 @@ async fn a_routed_repeat_with_a_new_info_is_one_statement() {
         .map(|k| (t1 + 2_500 + k * 5_000, 1e9 + k as f64))
         .collect();
     push_series(
-        r.b.port,
+        rig.server_b.port,
         "a",
         labels("h_bucket", &[("le", "0.5".to_string())]),
         jump,
     );
-    write_level(&r.db, t1, t1 + MINUTE).await;
+    write_level(&rig.db, t1, t1 + MINUTE).await;
     Server::settle_poll();
-    let second = same(&r.a, &r.b, q.shifted(MINUTE), "T20 repeat");
+    let second = same(
+        &rig.server_a,
+        &rig.server_b,
+        range.shifted(MINUTE),
+        "T20 repeat",
+    );
     assert_eq!(second.cache(), "hit", "T20: the repeat");
     assert!(
         second.body.contains("\"infos\""),
         "T20: the info: {}",
         cut(&second.body)
     );
-    let sent = statements_of(&r.db, &query_id(&second)).await;
+    let sent = statements_of(&rig.db, &query_id(&second)).await;
     assert_eq!(sent.len(), 1, "T20: the repeat's statements {sent:#?}");
 }
 
@@ -1759,10 +1848,11 @@ async fn a_routed_hit_past_the_sample_cap_is_refused_in_one_statement() {
     let lo = (l1.start + MINUTE - 1).div_euclid(MINUTE) * MINUTE - 10 * MINUTE;
     let charge = {
         #[derive(pulsus_clickhouse::Row, serde::Deserialize, serde::Serialize)]
-        struct N {
-            n: u64,
+        struct Counted {
+            #[serde(rename = "n")]
+            count: u64,
         }
-        let c = client(&db).await;
+        let ch = client(&db).await;
         let sql = format!(
             "SELECT count() AS n FROM {}.metric_samples_60s WHERE kind = 0 AND org_id = 'a' \
              AND t_end > {lo} AND t_end <= {} AND fingerprint IN \
@@ -1772,26 +1862,26 @@ async fn a_routed_hit_past_the_sample_cap_is_refused_in_one_statement() {
             db.name()
         );
         use futures::StreamExt;
-        let mut s = c
-            .query_stream::<N>(&sql, &QuerySettings::new())
+        let mut rows = ch
+            .query_stream::<Counted>(&sql, &QuerySettings::new())
             .await
             .expect("count");
-        s.next().await.expect("a row").expect("a count").n
+        rows.next().await.expect("a row").expect("a count").count
     };
     // Room for L2's tail, 20 series over about 15 buckets; the refresh's
     // tail adds the 40 new series' rows.
     let cap = (charge + 400).to_string();
     let env = [("PULSUS_PROMQL_MAX_SAMPLES", cap.as_str())];
-    let b = Server::spawn(b_port, &db, "0", &env);
-    let a = Server::spawn(a_port, &db, "64MiB", &env);
+    let server_b = Server::spawn(b_port, &db, "0", &env);
+    let server_a = Server::spawn(a_port, &db, "64MiB", &env);
     Server::settle_poll();
-    let first = same(&a, &b, l1, "L1");
+    let first = same(&server_a, &server_b, l1, "L1");
     println!(
         "T22: charge counted {charge}, L1's result rows {:?}",
         result_rows_of(&db, &query_id(&first)).await
     );
     assert_eq!(first.cache(), "miss", "T22: L1");
-    let second = same(&a, &b, l1.shifted(MINUTE), "L2");
+    let second = same(&server_a, &server_b, l1.shifted(MINUTE), "L2");
     println!(
         "T22: L2's result rows {:?}",
         result_rows_of(&db, &query_id(&second)).await
@@ -1801,7 +1891,7 @@ async fn a_routed_hit_past_the_sample_cap_is_refused_in_one_statement() {
     let now = now_ms().div_euclid(5_000) * 5_000;
     for i in 20..60 {
         push_series(
-            a.port,
+            server_a.port,
             "a",
             labels("rc_total", &[("i", i.to_string())]),
             (0..200)
@@ -1817,9 +1907,9 @@ async fn a_routed_hit_past_the_sample_cap_is_refused_in_one_statement() {
     .await;
     // Rows of the new series before `end` too.
     {
-        let c = client(&db).await;
+        let ch = client(&db).await;
         exec(
-            &c,
+            &ch,
             &format!(
                 "INSERT INTO {d}.metric_samples_60s (kind, org_id, fingerprint, t_end, t_last, last, \
                  min, max, sum, count, inc, flags, built_at) \
@@ -1843,8 +1933,8 @@ async fn a_routed_hit_past_the_sample_cap_is_refused_in_one_statement() {
     let shift =
         (2 * MINUTE).max((now_ms() + 5 * MINUTE - l1.end).div_euclid(MINUTE) * MINUTE + MINUTE);
     let refresh = l1.shifted(shift);
-    let ra = refresh.send(a.port);
-    let rb = refresh.send(b.port);
+    let ra = refresh.send(server_a.port);
+    let rb = refresh.send(server_b.port);
     assert_eq!(rb.status, 422, "T22: B refuses: {}", rb.body);
     assert_eq!(ra.status, 200, "T22: A answers: {}", cut(&ra.body));
     assert_eq!(ra.cache(), "hit", "T22: A from its kept points");
@@ -1860,8 +1950,8 @@ async fn a_routed_hit_past_the_sample_cap_is_refused_in_one_statement() {
         !sent[0].contains("LIMIT 257"),
         "T22: A's read, no lookup {sent:#?}"
     );
-    drop(a);
-    drop(b);
+    drop(server_a);
+    drop(server_b);
 }
 
 /// **T23 (issue #810, D14): a query with an unrouted read is never kept.**
@@ -1870,53 +1960,53 @@ async fn a_query_with_an_unrouted_read_is_never_kept() {
     skip_unless_live!();
     let a_port: u16 = 31_905;
     let b_port: u16 = 31_906;
-    let r = rig(
+    let rig = rig(
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_t810_23_it")).await,
         a_port,
         b_port,
         &[],
     )
     .await;
-    let samples = (r.times.now0 - r.times.t0) / 5_000;
+    let samples = (rig.times.now0 - rig.times.t0) / 5_000;
     let counter = |rate: f64| -> Vec<(i64, f64)> {
         (1..=samples)
-            .map(|k| (r.times.t0 + k * 5_000, rate * k as f64))
+            .map(|k| (rig.times.t0 + k * 5_000, rate * k as f64))
             .collect()
     };
     push_series(
-        r.b.port,
+        rig.server_b.port,
         "a",
         labels("a", &[("x", "f".to_string())]),
         counter(1.0),
     );
     push_histogram(
-        r.b.port,
+        rig.server_b.port,
         "a",
         labels("a", &[("x", "h".to_string())]),
-        &r.times,
+        &rig.times,
     );
     push_series(
-        r.b.port,
+        rig.server_b.port,
         "a",
         labels("b", &[("x", "f".to_string())]),
         counter(2.0),
     );
     push_series(
-        r.b.port,
+        rig.server_b.port,
         "a",
         labels("b", &[("x", "h".to_string())]),
         counter(3.0),
     );
-    let end = (r.times.now0 - 30 * MINUTE).div_euclid(MINUTE) * MINUTE;
-    write_level(&r.db, r.times.t0.div_euclid(MINUTE) * MINUTE, end).await;
+    let end = (rig.times.now0 - 30 * MINUTE).div_euclid(MINUTE) * MINUTE;
+    write_level(&rig.db, rig.times.t0.div_euclid(MINUTE) * MINUTE, end).await;
     Server::settle_poll();
-    let q = Range::new("rate(a[5m]) + irate(b[5m])", end - 4 * HOUR, end, MINUTE);
-    let first = same(&r.a, &r.b, q, "T23 first");
+    let range = Range::new("rate(a[5m]) + irate(b[5m])", end - 4 * HOUR, end, MINUTE);
+    let first = same(&rig.server_a, &rig.server_b, range, "T23 first");
     // Both servers sweep the tenant slot their first request created.
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(first.cache(), "bypass", "T23: the first is not kept");
-    let ra = q.shifted(MINUTE).send(r.a.port);
-    let rb = q.shifted(MINUTE).send(r.b.port);
+    let ra = range.shifted(MINUTE).send(rig.server_a.port);
+    let rb = range.shifted(MINUTE).send(rig.server_b.port);
     assert_eq!(
         (ra.status, rb.status),
         (200, 200),
@@ -1938,8 +2028,8 @@ async fn a_query_with_an_unrouted_read_is_never_kept() {
             .collect()
     };
     let (mut sa, mut sb) = (
-        head(statements_of(&r.db, &query_id(&ra)).await),
-        head(statements_of(&r.db, &query_id(&rb)).await),
+        head(statements_of(&rig.db, &query_id(&ra)).await),
+        head(statements_of(&rig.db, &query_id(&rb)).await),
     );
     // The reads of one request run concurrently.
     sa.sort();
@@ -1953,9 +2043,9 @@ async fn a_query_with_an_unrouted_read_is_never_kept() {
 /// The 60 s level for `(from, to]` from the raw samples, as a build writes
 /// it (no offset), and one run row `(from, to]`.
 async fn write_level_exact(db: &str, from: i64, to: i64) {
-    let c = client(db).await;
+    let ch = client(db).await;
     exec(
-        &c,
+        &ch,
         &format!(
             "INSERT INTO {db}.metric_samples_60s (kind, org_id, fingerprint, t_end, t_last, last, \
              min, max, sum, count, inc, flags, built_at) \
@@ -1968,7 +2058,7 @@ async fn write_level_exact(db: &str, from: i64, to: i64) {
     )
     .await;
     exec(
-        &c,
+        &ch,
         &format!(
             "INSERT INTO {db}.metric_samples_60s (kind, org_id, fingerprint, t_last, t_end) \
              VALUES (1, '', 0, {from}, {to})"
@@ -2025,57 +2115,69 @@ async fn a_histogram_at_storage_keeps_the_entry_out() {
     skip_unless_live!();
     let a_port: u16 = 31_907;
     let b_port: u16 = 31_908;
-    let r = rig(
+    let rig = rig(
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_t810_39_it")).await,
         a_port,
         b_port,
         &[],
     )
     .await;
-    let samples = (r.times.now0 - r.times.t0) / 5_000;
+    let samples = (rig.times.now0 - rig.times.t0) / 5_000;
     let floats: Vec<(i64, f64)> = (1..=samples)
-        .map(|k| (r.times.t0 + k * 5_000, (k % 97) as f64))
+        .map(|k| (rig.times.t0 + k * 5_000, (k % 97) as f64))
         .collect();
     push_series(
-        r.b.port,
+        rig.server_b.port,
         "a",
         labels("c", &[("x", "f".to_string())]),
         floats.clone(),
     );
     push_series(
-        r.b.port,
+        rig.server_b.port,
         "a",
         labels("d", &[("x", "f".to_string())]),
         floats,
     );
     push_histogram(
-        r.b.port,
+        rig.server_b.port,
         "a",
         labels("c", &[("x", "h".to_string())]),
-        &r.times,
+        &rig.times,
     );
-    let end = (r.times.now0 - 30 * MINUTE).div_euclid(MINUTE) * MINUTE;
-    write_level_exact(&r.db, r.times.t0.div_euclid(MINUTE) * MINUTE, end).await;
+    let end = (rig.times.now0 - 30 * MINUTE).div_euclid(MINUTE) * MINUTE;
+    write_level_exact(&rig.db, rig.times.t0.div_euclid(MINUTE) * MINUTE, end).await;
     Server::settle_poll();
-    let d = Range::new("last_over_time(d[1m])", end - 4 * HOUR, end, MINUTE);
+    let d_range = Range::new("last_over_time(d[1m])", end - 4 * HOUR, end, MINUTE);
     assert_eq!(
-        same(&r.a, &r.b, d, "T39 d").cache(),
+        same(&rig.server_a, &rig.server_b, d_range, "T39 d").cache(),
         "miss",
         "T39: d is kept"
     );
     assert_eq!(
-        same(&r.a, &r.b, d.shifted(MINUTE), "T39 d repeat").cache(),
+        same(
+            &rig.server_a,
+            &rig.server_b,
+            d_range.shifted(MINUTE),
+            "T39 d repeat"
+        )
+        .cache(),
         "hit",
         "T39: d's repeat"
     );
-    let c = Range::new("last_over_time(c[1m])", end - 4 * HOUR, end, MINUTE);
+    let c_range = Range::new("last_over_time(c[1m])", end - 4 * HOUR, end, MINUTE);
     assert_eq!(
-        same(&r.a, &r.b, c, "T39 c").cache(),
+        same(&rig.server_a, &rig.server_b, c_range, "T39 c").cache(),
         "bypass",
         "T39: c is not kept"
     );
     assert_eq!(
-        same(&r.a, &r.b, c.shifted(MINUTE), "T39 c repeat").cache(),
+        same(
+            &rig.server_a,
+            &rig.server_b,
+            c_range.shifted(MINUTE),
+            "T39 c repeat"
+        )
+        .cache(),
         "bypass",
         "T39: c's repeat"
     );
@@ -2091,61 +2193,71 @@ async fn a_raw_tail_merge_is_answered_but_not_stored() {
     skip_unless_live!();
     let a_port: u16 = 31_909;
     let b_port: u16 = 31_910;
-    let r = rig(
+    let rig = rig(
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_t810_41_it")).await,
         a_port,
         b_port,
         &[],
     )
     .await;
-    let samples = (r.times.now0 - r.times.t0) / 5_000;
+    let samples = (rig.times.now0 - rig.times.t0) / 5_000;
     let floats: Vec<(i64, f64)> = (1..=samples)
-        .map(|k| (r.times.t0 + k * 5_000, (k % 97) as f64))
+        .map(|k| (rig.times.t0 + k * 5_000, (k % 97) as f64))
         .collect();
     push_series(
-        r.b.port,
+        rig.server_b.port,
         "a",
         labels("x", &[("s", "f".to_string())]),
         floats,
     );
-    let built_to = r.times.now0.div_euclid(MINUTE) * MINUTE;
-    write_level_exact(&r.db, r.times.t0.div_euclid(MINUTE) * MINUTE, built_to).await;
+    let built_to = rig.times.now0.div_euclid(MINUTE) * MINUTE;
+    write_level_exact(&rig.db, rig.times.t0.div_euclid(MINUTE) * MINUTE, built_to).await;
     Server::settle_poll();
     let end = built_to;
-    let q = Range::new("last_over_time(x[1m])", end - 4 * HOUR, end, MINUTE);
-    let first = same(&r.a, &r.b, q, "T41 first");
+    let range = Range::new("last_over_time(x[1m])", end - 4 * HOUR, end, MINUTE);
+    let first = same(&rig.server_a, &rig.server_b, range, "T41 first");
     assert_eq!(first.cache(), "miss", "T41: kept");
     let kept = first.through().expect("T41: a Through");
     // In the newer points: after the kept points' windows, before the
     // repeat's end.
     push_one_histogram(
-        r.b.port,
+        rig.server_b.port,
         labels("x", &[("s", "h".to_string())]),
         end + 30_000,
     );
     // Visible before the repeat, so A's tail and B's read see the same
     // samples.
-    let c = client(r.db.name()).await;
+    let ch = client(rig.db.name()).await;
     let landed = format!(
         "SELECT toString(count()) AS s FROM {}.metric_hist_samples WHERE unix_milli = {}",
-        r.db.name(),
+        rig.db.name(),
         end + 30_000
     );
     let deadline = Instant::now() + Duration::from_secs(60);
-    while count(&c, &landed).await == 0 {
+    while count(&ch, &landed).await == 0 {
         assert!(Instant::now() < deadline, "T41: the histogram never landed");
         std::thread::sleep(Duration::from_millis(200));
     }
     // Both servers sweep the new series before the repeat.
     std::thread::sleep(Duration::from_secs(3));
-    let second = same(&r.a, &r.b, q.shifted(MINUTE), "T41 repeat");
+    let second = same(
+        &rig.server_a,
+        &rig.server_b,
+        range.shifted(MINUTE),
+        "T41 repeat",
+    );
     assert_eq!(second.cache(), "hit", "T41: the repeat");
     assert_eq!(second.through(), Some(kept), "T41: the merge is not stored");
     assert!(
         second.body.contains("\"h\""),
         "T41: the histogram is in the answer"
     );
-    let third = same(&r.a, &r.b, q.shifted(2 * MINUTE), "T41 third");
+    let third = same(
+        &rig.server_a,
+        &rig.server_b,
+        range.shifted(2 * MINUTE),
+        "T41 third",
+    );
     assert_eq!(third.cache(), "hit", "T41: the third");
     assert_eq!(third.through(), Some(kept), "T41: still the first entry");
 }
@@ -2154,8 +2266,8 @@ async fn a_raw_tail_merge_is_answered_but_not_stored() {
 
 /// The last step answered in a matrix answer, milliseconds.
 fn last_step(body: &str) -> Option<i64> {
-    let v: serde_json::Value = serde_json::from_str(body).expect("a JSON answer");
-    v["data"]["result"]
+    let parsed: serde_json::Value = serde_json::from_str(body).expect("a JSON answer");
+    parsed["data"]["result"]
         .as_array()
         .expect("a result array")
         .iter()
@@ -2175,34 +2287,39 @@ async fn e4_the_kept_points_end_at_the_answered_steps() {
     skip_unless_live!();
     let a_port: u16 = 31_920;
     let b_port: u16 = 31_921;
-    let r = rig(
+    let rig = rig(
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_t836_e4_it")).await,
         a_port,
         b_port,
         &[],
     )
     .await;
-    let end = r.times.now0.div_euclid(MINUTE) * MINUTE;
-    let w = end - 10 * MINUTE;
-    write_level(&r.db, r.times.t0.div_euclid(MINUTE) * MINUTE, w).await;
+    let end = rig.times.now0.div_euclid(MINUTE) * MINUTE;
+    let built = end - 10 * MINUTE;
+    write_level(&rig.db, rig.times.t0.div_euclid(MINUTE) * MINUTE, built).await;
     Server::settle_poll();
     let panel = Range::new("rate(rc_total[5m])", end - 8 * HOUR, end, MINUTE);
-    let first = same(&r.a, &r.b, panel, "E4 first");
+    let first = same(&rig.server_a, &rig.server_b, panel, "E4 first");
     assert_eq!(first.cache(), "miss", "E4: kept");
     let answered = last_step(&first.body).expect("E4: an answer");
-    assert_eq!(answered, w, "E4: the answer ends at the built bucket");
+    assert_eq!(answered, built, "E4: the answer ends at the built bucket");
     let kept = first.through().expect("E4: a Through header");
     assert!(
         kept <= answered,
         "E4: kept to {kept}, past the last answered step {answered}"
     );
-    write_level(&r.db, w, w + MINUTE).await;
+    write_level(&rig.db, built, built + MINUTE).await;
     Server::settle_poll();
-    let second = same(&r.a, &r.b, panel.shifted(MINUTE), "E4 second");
+    let second = same(
+        &rig.server_a,
+        &rig.server_b,
+        panel.shifted(MINUTE),
+        "E4 second",
+    );
     assert_eq!(second.cache(), "hit", "E4: the repeat");
     assert_eq!(
         last_step(&second.body),
-        Some(w + MINUTE),
+        Some(built + MINUTE),
         "E4: the bucket built since is answered"
     );
 }
@@ -2217,10 +2334,10 @@ const W_LEVELS: [(&str, i64); 2] = [
 
 /// One run row per insert, each a part of its own: merges are stopped on
 /// both levels first.
-async fn write_run_rows(c: &ChClient, db: &str, table: &str, width: i64, ends: &[i64]) {
+async fn write_run_rows(ch: &ChClient, db: &str, table: &str, width: i64, ends: &[i64]) {
     for &end in ends {
         exec(
-            c,
+            ch,
             &format!(
                 "INSERT INTO {db}.{table} (kind, org_id, fingerprint, t_last, t_end) \
                  VALUES (1, '', 0, {}, {end})",
@@ -2234,9 +2351,9 @@ async fn write_run_rows(c: &ChClient, db: &str, table: &str, width: i64, ends: &
 /// The levels stopped and emptied, and their merges stopped.
 async fn quiet_levels(db: &str) {
     stop_levels(db).await;
-    let c = client(db).await;
+    let ch = client(db).await;
     for (t, _) in W_LEVELS {
-        exec(&c, &format!("SYSTEM STOP MERGES {db}.{t}")).await;
+        exec(&ch, &format!("SYSTEM STOP MERGES {db}.{t}")).await;
     }
 }
 
@@ -2244,7 +2361,7 @@ async fn quiet_levels(db: &str) {
 struct PollRig {
     cache: pulsus_read::metrics::read_cache::ReadCache,
     levels: pulsus_read::metrics::rollup::LevelSlot,
-    c: ChClient,
+    ch: ChClient,
     db: String,
 }
 
@@ -2260,7 +2377,7 @@ impl PollRig {
         let rig = PollRig {
             cache,
             levels: pulsus_read::metrics::rollup::LevelSlot::new(),
-            c: client(db).await,
+            ch: client(db).await,
             db: db.to_string(),
         };
         rig.discover().await;
@@ -2268,7 +2385,7 @@ impl PollRig {
     }
 
     async fn discover(&self) {
-        pulsus_read::metrics::rollup::refresh_levels(&self.levels, &self.c, &self.db, "", None)
+        pulsus_read::metrics::rollup::refresh_levels(&self.levels, &self.ch, &self.db, "", None)
             .await
             .expect("the levels");
     }
@@ -2278,7 +2395,7 @@ impl PollRig {
         let failures = self.cache.snapshot().poll_failures_total;
         pulsus_read::metrics::read_cache::poll_once(
             &self.cache,
-            &self.c,
+            &self.ch,
             &self.db,
             None,
             &self.levels,
@@ -2305,7 +2422,7 @@ impl PollRig {
         let sql = pulsus_read::metrics::read_cache::watermark_sql(&self.db, &arms, false)
             .expect("a statement");
         let rows: Vec<(usize, i64)> = self
-            .c
+            .ch
             .query_strings(
                 &format!(
                     "SELECT concat(toString(level), ' ', toString(watermark_ms)) AS s FROM ({sql})"
@@ -2316,8 +2433,11 @@ impl PollRig {
             .expect("today's statement")
             .iter()
             .map(|r| {
-                let (l, w) = r.split_once(' ').expect("two fields");
-                (l.parse().expect("level"), w.parse().expect("watermark"))
+                let (level, watermark) = r.split_once(' ').expect("two fields");
+                (
+                    level.parse().expect("level"),
+                    watermark.parse().expect("watermark"),
+                )
             })
             .collect();
         lv.levels
@@ -2333,9 +2453,9 @@ impl PollRig {
     /// The newest watermark statement the poll sent on this database:
     /// `(text, parts selected, marks selected)`.
     async fn last_statement(&self) -> (String, u64, u64) {
-        exec(&self.c, "SYSTEM FLUSH LOGS").await;
+        exec(&self.ch, "SYSTEM FLUSH LOGS").await;
         let row = self
-            .c
+            .ch
             .query_strings(
                 &format!(
                     "SELECT concat(toString(ProfileEvents['SelectedParts']), '\\t', \
@@ -2351,10 +2471,10 @@ impl PollRig {
             .expect("query_log")
             .pop()
             .expect("a watermark statement");
-        let mut f = row.splitn(3, '\t');
-        let parts = f.next().expect("parts").parse().expect("parts");
-        let marks = f.next().expect("marks").parse().expect("marks");
-        (f.next().expect("text").to_string(), parts, marks)
+        let mut fields = row.splitn(3, '\t');
+        let parts = fields.next().expect("parts").parse().expect("parts");
+        let marks = fields.next().expect("marks").parse().expect("marks");
+        (fields.next().expect("text").to_string(), parts, marks)
     }
 
     /// The active parts of the two levels W2 builds.
@@ -2365,7 +2485,7 @@ impl PollRig {
             .collect::<Vec<_>>()
             .join(", ");
         count(
-            &self.c,
+            &self.ch,
             &format!(
                 "SELECT toString(count()) AS s FROM system.parts \
                  WHERE database = '{}' AND table IN ({tables}) AND active",
@@ -2392,24 +2512,31 @@ async fn w2_the_poll_reads_each_level_from_its_last_watermark() {
     skip_unless_live!();
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_w2_it")).await;
     quiet_levels(db.name()).await;
-    let r = PollRig::new(db.name()).await;
+    let poll_rig = PollRig::new(db.name()).await;
     let t0 = (now_ms() - 20 * HOUR).div_euclid(DAY_W) * DAY_W;
-    for (t, w) in W_LEVELS {
-        write_run_rows(&r.c, db.name(), t, w, &[t0 + w, t0 + 2 * w, t0 + 3 * w]).await;
+    for (table, width) in W_LEVELS {
+        write_run_rows(
+            &poll_rig.ch,
+            db.name(),
+            table,
+            width,
+            &[t0 + width, t0 + 2 * width, t0 + 3 * width],
+        )
+        .await;
     }
-    let first = r.poll().await;
-    assert_eq!(first, r.today().await, "W2: first poll");
+    let first = poll_rig.poll().await;
+    assert_eq!(first, poll_rig.today().await, "W2: first poll");
     for (t, w) in W_LEVELS {
         assert_eq!(wm_of(&first, w), t0 + 3 * w, "W2: first poll, {t}");
-        write_run_rows(&r.c, db.name(), t, w, &[t0 + 4 * w]).await;
+        write_run_rows(&poll_rig.ch, db.name(), t, w, &[t0 + 4 * w]).await;
     }
-    let second = r.poll().await;
-    assert_eq!(second, r.today().await, "W2: second poll");
+    let second = poll_rig.poll().await;
+    assert_eq!(second, poll_rig.today().await, "W2: second poll");
     for (t, w) in W_LEVELS {
         assert_eq!(wm_of(&second, w), t0 + 4 * w, "W2: second poll, {t}");
     }
-    let (text, parts, marks) = r.last_statement().await;
-    let active = r.active_parts().await;
+    let (text, parts, marks) = poll_rig.last_statement().await;
+    let active = poll_rig.active_parts().await;
     assert_eq!(active, 8, "W2: four parts a level");
     assert!(
         parts < active,
@@ -2433,32 +2560,32 @@ async fn w3_a_recreated_database_is_read_whole() {
     skip_unless_live!();
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_w3_it")).await;
     quiet_levels(db.name()).await;
-    let r = PollRig::new(db.name()).await;
+    let poll_rig = PollRig::new(db.name()).await;
     let t0 = (now_ms() - 20 * HOUR).div_euclid(DAY_W) * DAY_W;
     for (t, w) in W_LEVELS {
-        write_run_rows(&r.c, db.name(), t, w, &[t0 + 10 * w]).await;
+        write_run_rows(&poll_rig.ch, db.name(), t, w, &[t0 + 10 * w]).await;
     }
-    let first = r.poll().await;
-    assert_eq!(first, r.today().await, "W3: first poll");
+    let first = poll_rig.poll().await;
+    assert_eq!(first, poll_rig.today().await, "W3: first poll");
     live_db::drop_db(db.name()).await;
     live_db::build_schema(db.name()).await;
     quiet_levels(db.name()).await;
-    r.discover().await;
+    poll_rig.discover().await;
     for (t, w) in W_LEVELS {
-        write_run_rows(&r.c, db.name(), t, w, &[t0 + 2 * w]).await;
+        write_run_rows(&poll_rig.ch, db.name(), t, w, &[t0 + 2 * w]).await;
     }
-    let second = r.poll().await;
+    let second = poll_rig.poll().await;
     assert_eq!(
         second,
-        r.today().await,
+        poll_rig.today().await,
         "W3: the poll that read the new identity"
     );
     for (t, w) in W_LEVELS {
         assert_eq!(wm_of(&second, w), t0 + 2 * w, "W3: second poll, {t}");
     }
-    let third = r.poll().await;
-    assert_eq!(third, r.today().await, "W3: the poll after");
-    let (text, _, _) = r.last_statement().await;
+    let third = poll_rig.poll().await;
+    assert_eq!(third, poll_rig.today().await, "W3: the poll after");
+    let (text, _, _) = poll_rig.last_statement().await;
     assert!(
         !text.contains("t_end >="),
         "W3: the poll after the identity change reads whole: {text}"
@@ -2477,7 +2604,7 @@ async fn l28_explain_only_follows_the_cache() {
     skip_unless_live!();
     let a_port: u16 = 31_561;
     let b_port: u16 = 31_562;
-    let r = rig(
+    let rig = rig(
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_l28e_it")).await,
         a_port,
         b_port,
@@ -2487,7 +2614,7 @@ async fn l28_explain_only_follows_the_cache() {
     let send = |range: Range<'_>, only: bool| {
         let path = format!(
             "/api/v1/query_range?query={}&start={}&end={}&step={}{}",
-            encode(range.q),
+            encode(range.query),
             secs(range.start),
             secs(range.end),
             secs(range.step),
@@ -2497,15 +2624,16 @@ async fn l28_explain_only_follows_the_cache() {
         if only {
             headers.push(("X-Pulsus-Explain", "only"));
         }
-        http(r.a.port, "GET", &path, &headers, b"")
+        http(rig.server_a.port, "GET", &path, &headers, b"")
     };
     let id = |resp: &Resp| {
         resp.header("x-pulsus-query-id")
             .expect("an X-Pulsus-Query-Id")
             .to_string()
     };
-    let without_comment = |l: Vec<explain_only::Listed>| -> Vec<explain_only::Listed> {
-        l.into_iter()
+    let without_comment = |listed: Vec<explain_only::Listed>| -> Vec<explain_only::Listed> {
+        listed
+            .into_iter()
             .map(|mut s| {
                 s.settings.retain(|(k, _)| k != "log_comment");
                 s
@@ -2513,7 +2641,7 @@ async fn l28_explain_only_follows_the_cache() {
             .collect()
     };
 
-    let range = r.times.l1("rate(rc_total[5m])");
+    let range = rig.times.l1("rate(rc_total[5m])");
     // 0: tenant `a` is in use on A and A's label cache lists its 20
     // `rc_total` series. Until a pass has committed for the tenant the
     // cache is cold, and the tail reads by the fallback's one statement,
@@ -2526,7 +2654,7 @@ async fn l28_explain_only_follows_the_cache() {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let probe = http(
-            r.a.port,
+            rig.server_a.port,
             "GET",
             &warm,
             &[("X-Scope-OrgID", "a"), ("X-Pulsus-Explain", "1")],
@@ -2555,7 +2683,7 @@ async fn l28_explain_only_follows_the_cache() {
     assert_eq!(e2["read_cache"], "covered", "step 2: {e2}");
     assert_eq!(listed(&e2), Vec::new(), "step 2");
     assert_eq!(e2["routing"], serde_json::Value::Null, "step 2");
-    assert_eq!(rows_of(&r.db, &id(&covered)).await, 0, "step 2 sent");
+    assert_eq!(rows_of(&rig.db, &id(&covered)).await, 0, "step 2 sent");
 
     // 3 and 4: one step later is a hit, with or without `stats`.
     let shifted = range.shifted(STEP);
@@ -2580,7 +2708,7 @@ async fn l28_explain_only_follows_the_cache() {
         "step 5: the entry is extended past {c1}: {:?}",
         plain.through()
     );
-    let sent = plain_statements(&r.db, &id(&plain)).await;
+    let sent = plain_statements(&rig.db, &id(&plain)).await;
     let listed3 = listed(&e3);
     // The cache lists the tail's series, so the plain tail is one read and
     // the preview lists it with nothing undetermined.
@@ -2633,12 +2761,17 @@ async fn rig_against_base(
 ) -> Rig {
     stop_levels(&db).await;
     let times = Times::new();
-    let b = Server::spawn_bin(base, b_port, &db, "64MiB", env);
-    load_fixture(b.port, &times, 0.0);
-    load_histograms(b.port, &times);
-    let a = Server::spawn(a_port, &db, "64MiB", env);
+    let server_b = Server::spawn_bin(base, b_port, &db, "64MiB", env);
+    load_fixture(server_b.port, &times, 0.0);
+    load_histograms(server_b.port, &times);
+    let server_a = Server::spawn(a_port, &db, "64MiB", env);
     Server::settle_poll();
-    Rig { a, b, times, db }
+    Rig {
+        server_a,
+        server_b,
+        times,
+        db,
+    }
 }
 
 /// `E`: 10 min ahead of now, on a 60 s boundary.
@@ -2647,9 +2780,9 @@ fn ahead() -> i64 {
 }
 
 /// `path` sent to A and B: both statuses, and the bodies byte-equal.
-fn same_get(a: &Server, b: &Server, path: &str, what: &str) -> Resp {
-    let ra = http(a.port, "GET", path, &[("X-Scope-OrgID", "a")], b"");
-    let rb = http(b.port, "GET", path, &[("X-Scope-OrgID", "a")], b"");
+fn same_get(server_a: &Server, server_b: &Server, path: &str, what: &str) -> Resp {
+    let ra = http(server_a.port, "GET", path, &[("X-Scope-OrgID", "a")], b"");
+    let rb = http(server_b.port, "GET", path, &[("X-Scope-OrgID", "a")], b"");
     assert_eq!(ra.status, rb.status, "{what}: A {} B {}", ra.body, rb.body);
     assert!(
         ra.body == rb.body,
@@ -2669,7 +2802,7 @@ async fn s1_a_future_end_is_served_as_main_serves_it() {
     let base = base_bin();
     let a_port: u16 = 31_922;
     let b_port: u16 = 31_923;
-    let r = rig_against_base(
+    let rig = rig_against_base(
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_s1_it")).await,
         a_port,
         b_port,
@@ -2677,21 +2810,26 @@ async fn s1_a_future_end_is_served_as_main_serves_it() {
         &base,
     )
     .await;
-    let e = ahead();
-    let long = Range::new(r#"rc_total{i="1"}"#, e - HOUR, e, MINUTE);
-    for n in 1..=3 {
-        let got = same(&r.a, &r.b, long, &format!("S1 request {n}"));
-        if n > 1 {
-            assert_eq!(got.cache(), "hit", "S1 request {n}");
+    let end = ahead();
+    let long = Range::new(r#"rc_total{i="1"}"#, end - HOUR, end, MINUTE);
+    for request_no in 1..=3 {
+        let got = same(
+            &rig.server_a,
+            &rig.server_b,
+            long,
+            &format!("S1 request {request_no}"),
+        );
+        if request_no > 1 {
+            assert_eq!(got.cache(), "hit", "S1 request {request_no}");
         }
     }
     let mixed = Range::new(
         "sum(rate(rc_total[5m])) + sum(rate(hh[5m]))",
-        e - HOUR,
-        e,
+        end - HOUR,
+        end,
         MINUTE,
     );
-    let got = same(&r.a, &r.b, mixed, "S1 mixed");
+    let got = same(&rig.server_a, &rig.server_b, mixed, "S1 mixed");
     assert!(got.body.contains("(1:1)"), "S1 mixed: {}", cut(&got.body));
 }
 
@@ -2703,7 +2841,7 @@ async fn s2_a_future_regex_name_is_the_same_422() {
     let base = base_bin();
     let a_port: u16 = 31_927;
     let b_port: u16 = 31_928;
-    let r = rig_against_base(
+    let rig = rig_against_base(
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_s2_it")).await,
         a_port,
         b_port,
@@ -2711,23 +2849,23 @@ async fn s2_a_future_regex_name_is_the_same_422() {
         &base,
     )
     .await;
-    let e = ahead();
-    let q = encode(r#"{__name__=~"rc_total",i="1"}"#);
+    let end = ahead();
+    let selector = encode(r#"{__name__=~"rc_total",i="1"}"#);
     for (what, path) in [
         (
             "range",
             format!(
-                "/api/v1/query_range?query={q}&start={}&end={}&step=60",
-                secs(e - HOUR),
-                secs(e)
+                "/api/v1/query_range?query={selector}&start={}&end={}&step=60",
+                secs(end - HOUR),
+                secs(end)
             ),
         ),
         (
             "instant",
-            format!("/api/v1/query?query={q}&time={}", secs(e)),
+            format!("/api/v1/query?query={selector}&time={}", secs(end)),
         ),
     ] {
-        let got = same_get(&r.a, &r.b, &path, &format!("S2 {what}"));
+        let got = same_get(&rig.server_a, &rig.server_b, &path, &format!("S2 {what}"));
         assert_eq!(got.status, 422, "S2 {what}: {}", got.body);
     }
 }
@@ -2740,7 +2878,7 @@ async fn s3_the_point_limit_is_the_same_ahead() {
     let base = base_bin();
     let a_port: u16 = 31_929;
     let b_port: u16 = 31_957;
-    let r = rig_against_base(
+    let rig = rig_against_base(
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_s3_it")).await,
         a_port,
         b_port,
@@ -2748,15 +2886,20 @@ async fn s3_the_point_limit_is_the_same_ahead() {
         &base,
     )
     .await;
-    let e = ahead();
+    let end = ahead();
     for (intervals, status) in [(11_000i64, 200u16), (11_001, 400)] {
         let path = format!(
             "/api/v1/query_range?query={}&start={}&end={}&step=1",
             encode(r#"rc_total{i="1"}"#),
-            secs(e - intervals * 1_000),
-            secs(e)
+            secs(end - intervals * 1_000),
+            secs(end)
         );
-        let got = same_get(&r.a, &r.b, &path, &format!("S3 {intervals}"));
+        let got = same_get(
+            &rig.server_a,
+            &rig.server_b,
+            &path,
+            &format!("S3 {intervals}"),
+        );
         assert_eq!(got.status, status, "S3 {intervals}: {}", cut(&got.body));
         if status == 400 {
             assert!(got.body.contains("bad_data"), "S3: {}", got.body);
@@ -2774,7 +2917,7 @@ async fn s4_discovery_ahead_is_unchanged() {
     let a_port: u16 = 31_958;
     let b_port: u16 = 31_959;
     // `rc_total` has 20 residents per tenant.
-    let r = rig_against_base(
+    let rig = rig_against_base(
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_s4_it")).await,
         a_port,
         b_port,
@@ -2782,14 +2925,14 @@ async fn s4_discovery_ahead_is_unchanged() {
         &base,
     )
     .await;
-    let e = ahead();
+    let end = ahead();
     let start = now_ms() - 30 * MINUTE;
-    let m = encode(r#"{__name__=~"rc_.*",i="1"}"#);
-    let window = format!("start={}&end={}", secs(start), secs(e));
+    let selector = encode(r#"{__name__=~"rc_.*",i="1"}"#);
+    let window = format!("start={}&end={}", secs(start), secs(end));
     let series = same_get(
-        &r.a,
-        &r.b,
-        &format!("/api/v1/series?match[]={m}&{window}"),
+        &rig.server_a,
+        &rig.server_b,
+        &format!("/api/v1/series?match[]={selector}&{window}"),
         "S4 series",
     );
     assert_eq!(series.status, 200, "{}", series.body);
@@ -2799,9 +2942,9 @@ async fn s4_discovery_ahead_is_unchanged() {
         series.body
     );
     let names = same_get(
-        &r.a,
-        &r.b,
-        &format!("/api/v1/labels?match[]={m}&{window}"),
+        &rig.server_a,
+        &rig.server_b,
+        &format!("/api/v1/labels?match[]={selector}&{window}"),
         "S4 labels",
     );
     assert_eq!(names.status, 200, "{}", names.body);
@@ -2811,9 +2954,9 @@ async fn s4_discovery_ahead_is_unchanged() {
         names.body
     );
     let values = same_get(
-        &r.a,
-        &r.b,
-        &format!("/api/v1/label/__name__/values?match[]={m}&{window}"),
+        &rig.server_a,
+        &rig.server_b,
+        &format!("/api/v1/label/__name__/values?match[]={selector}&{window}"),
         "S4 values",
     );
     assert_eq!(values.status, 200, "{}", values.body);
@@ -2823,15 +2966,18 @@ async fn s4_discovery_ahead_is_unchanged() {
 /// The series in a range answer's body, by their `i` label, each as its
 /// `values` JSON.
 fn series_by_i(body: &str) -> std::collections::BTreeMap<String, String> {
-    let v: serde_json::Value = serde_json::from_str(body).expect("a JSON body");
-    v["data"]["result"]
+    let parsed: serde_json::Value = serde_json::from_str(body).expect("a JSON body");
+    parsed["data"]["result"]
         .as_array()
         .expect("a matrix")
         .iter()
-        .map(|s| {
+        .map(|series| {
             (
-                s["metric"]["i"].as_str().unwrap_or_default().to_string(),
-                s["values"].to_string(),
+                series["metric"]["i"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+                series["values"].to_string(),
             )
         })
         .collect()
@@ -2854,52 +3000,58 @@ async fn s5_an_on_time_new_series_appears_after_the_next_pass() {
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_s5_it")).await;
     stop_levels(&db).await;
     let env = [("PULSUS_CACHE_TTL", "900s")];
-    let b = Server::spawn_bin(&base, b_port, &db, "64MiB", &env);
+    let server_b = Server::spawn_bin(&base, b_port, &db, "64MiB", &env);
     let series = |i: &str| labels("rc_new", &[("i", i.to_string())]);
     // The empty tenant, whose label cache each server builds as it starts.
     // 1: `i="0"` over the 10 minutes before A starts.
     let now0 = now_ms().div_euclid(STEP) * STEP;
     push_series(
-        b.port,
+        server_b.port,
         "",
         series("0"),
         (0..=40)
             .map(|k| (now0 - (40 - k) * STEP, k as f64))
             .collect(),
     );
-    let a = Server::spawn(a_port, &db, "64MiB", &env);
-    let passes = || a.metric("pulsus_label_cache_refreshes_total");
+    let server_a = Server::spawn(a_port, &db, "64MiB", &env);
+    let passes = || server_a.metric("pulsus_label_cache_refreshes_total");
     // P0: A's pass, its `/metrics` time less the cache's age.
     let after_p0 = passes();
     assert!(after_p0 >= 1, "S5: A is ready after its first pass");
-    let p0 = now_ms() - i64::try_from(a.metric("pulsus_label_cache_age_ms")).expect("an age");
+    let p0 =
+        now_ms() - i64::try_from(server_a.metric("pulsus_label_cache_age_ms")).expect("an age");
     // 2: from P0 + 10 s, both series on time, every 15 s. `i="1"` starts
     // here: it registers after P0. Each sample is pushed at its time.
     let t1 = p0 + 10_000;
-    let mut k = 0i64;
+    let mut tick = 0i64;
     let mut push_due = |until: i64| {
         loop {
-            let t = t1 + k * STEP;
-            if t > until {
+            let at = t1 + tick * STEP;
+            if at > until {
                 return;
             }
-            let wait = t - now_ms();
+            let wait = at - now_ms();
             if wait > 0 {
                 std::thread::sleep(Duration::from_millis(wait as u64));
             }
-            push_series(a.port, "", series("0"), vec![(t, (41 + k) as f64)]);
-            push_series(a.port, "", series("1"), vec![(t, k as f64)]);
-            k += 1;
+            push_series(
+                server_a.port,
+                "",
+                series("0"),
+                vec![(at, (41 + tick) as f64)],
+            );
+            push_series(server_a.port, "", series("1"), vec![(at, tick as f64)]);
+            tick += 1;
         }
     };
     // 3: at P0 + 12 min, before the next pass, the future-end request R.
     push_due(p0 + 12 * MINUTE);
     assert_eq!(passes(), after_p0, "S5: no pass before P0 + 12 min");
     let now = now_ms();
-    let e = (now + 60 * MINUTE).div_euclid(MINUTE) * MINUTE;
-    let r = Range::new(r#"rc_new{i=~"0|1"}"#, now - 30 * MINUTE, e, MINUTE).tenant("");
-    let first = r.send(a.port);
-    let first_b = r.send(b.port);
+    let end = (now + 60 * MINUTE).div_euclid(MINUTE) * MINUTE;
+    let range = Range::new(r#"rc_new{i=~"0|1"}"#, now - 30 * MINUTE, end, MINUTE).tenant("");
+    let first = range.send(server_a.port);
+    let first_b = range.send(server_b.port);
     assert_eq!(first.status, 200, "S5 first on A: {}", cut(&first.body));
     assert_eq!(first_b.status, 200, "S5 first on B: {}", cut(&first_b.body));
     assert_eq!(first.cache(), "miss", "S5 first");
@@ -2918,8 +3070,8 @@ async fn s5_an_on_time_new_series_appears_after_the_next_pass() {
         push_due(now_ms() + 5_000);
     }
     // 5: R again; no push between A's and B's answers.
-    let again = r.send(a.port);
-    let again_b = r.send(b.port);
+    let again = range.send(server_a.port);
+    let again_b = range.send(server_b.port);
     assert_eq!(again.status, 200, "S5 again on A: {}", cut(&again.body));
     assert_eq!(again.cache(), "hit", "S5 again");
     assert!(
@@ -2933,8 +3085,8 @@ async fn s5_an_on_time_new_series_appears_after_the_next_pass() {
         cut(&again.body),
         cut(&again_b.body)
     );
-    drop(a);
-    drop(b);
+    drop(server_a);
+    drop(server_b);
 }
 
 // -- issue #989 step 0, C3: the PromQL compiler baseline, served -----------
@@ -2952,34 +3104,34 @@ const C3_GOLDEN: &str = include_str!("../../pulsus-read/tests/golden/promql_comp
 /// §3.1's `m_total{job="x",i}` (`t2` with one more, `g`) and `g{job="x",i}`
 /// in both tenants, through `port`, 15 s over the 6 h before `now0`.
 fn c3_load(port: u16, now0: i64) {
-    let n = 6 * HOUR / STEP;
+    let samples = 6 * HOUR / STEP;
     let at = |k: i64| now0 - 6 * HOUR + k * STEP;
-    for (t, org) in ["", "t2"].into_iter().enumerate() {
-        let pods: &[&str] = if t == 0 {
+    for (tenant_no, org) in ["", "t2"].into_iter().enumerate() {
+        let pods: &[&str] = if tenant_no == 0 {
             &["a", "b", "c", "d", "e", "f"]
         } else {
             &["a", "b", "c", "d", "e", "f", "g"]
         };
-        for (s, i) in pods.iter().enumerate() {
-            let s = s as i64;
-            let m = |k: i64| {
-                let k = if k < 400 { k } else { k - 400 };
-                (k * (1 + t as i64 + s)) as f64
+        for (nth, i) in pods.iter().enumerate() {
+            let nth = nth as i64;
+            let counter = |k: i64| {
+                let sample = if k < 400 { k } else { k - 400 };
+                (sample * (1 + tenant_no as i64 + nth)) as f64
             };
             push_series(
                 port,
                 org,
                 labels("m_total", &[("i", i.to_string()), ("job", "x".to_string())]),
-                (1..=n).map(|k| (at(k), m(k))).collect(),
+                (1..=samples).map(|k| (at(k), counter(k))).collect(),
             );
-            if s < 4 {
-                let mul = if t == 0 { 7 } else { 11 };
+            if nth < 4 {
+                let mul = if tenant_no == 0 { 7 } else { 11 };
                 push_series(
                     port,
                     org,
                     labels("g", &[("i", i.to_string()), ("job", "x".to_string())]),
-                    (1..=n)
-                        .map(|k| (at(k), ((mul * k + s) % 50) as f64))
+                    (1..=samples)
+                        .map(|k| (at(k), ((mul * k + nth) % 50) as f64))
                         .collect(),
                 );
             }
@@ -2990,9 +3142,9 @@ fn c3_load(port: u16, now0: i64) {
 /// The 720 s level from the raw samples, as `write_level` writes the 60 s
 /// one: values 1,000 above them, and one run row.
 async fn c3_write_level_720(db: &str, from: i64, to: i64) {
-    let c = client(db).await;
+    let ch = client(db).await;
     exec(
-        &c,
+        &ch,
         &format!(
             "INSERT INTO {db}.metric_samples_720s (kind, org_id, fingerprint, t_end, t_last, last, \
              min, max, sum, count, inc, flags, built_at) \
@@ -3006,7 +3158,7 @@ async fn c3_write_level_720(db: &str, from: i64, to: i64) {
     )
     .await;
     exec(
-        &c,
+        &ch,
         &format!(
             "INSERT INTO {db}.metric_samples_720s (kind, org_id, fingerprint, t_last, t_end) \
              VALUES (1, '', 0, {from}, {to})"
@@ -3017,41 +3169,41 @@ async fn c3_write_level_720(db: &str, from: i64, to: i64) {
 
 /// A range body with every `[t, v]` pair's `t` as its step index, and its
 /// sha256.
-fn c3_digest(body: &str, r: &Range<'_>) -> String {
-    let mut v: serde_json::Value = match serde_json::from_str(body) {
+fn c3_digest(body: &str, range: &Range<'_>) -> String {
+    let mut parsed: serde_json::Value = match serde_json::from_str(body) {
         Ok(v) => v,
         Err(_) => return format!("not JSON: {body}"),
     };
-    if let Some(result) = v["data"]["result"].as_array_mut() {
-        for s in result {
-            if let Some(values) = s["values"].as_array_mut() {
+    if let Some(result) = parsed["data"]["result"].as_array_mut() {
+        for series in result {
+            if let Some(values) = series["values"].as_array_mut() {
                 for pair in values {
                     if let Some(t) = pair[0].as_f64() {
                         let ms = (t * 1000.0).round() as i64;
-                        pair[0] = serde_json::json!((ms - r.start) / r.step);
+                        pair[0] = serde_json::json!((ms - range.start) / range.step);
                     }
                 }
             }
         }
     }
     use sha2::Digest;
-    let digest = sha2::Sha256::digest(v.to_string().as_bytes());
+    let digest = sha2::Sha256::digest(parsed.to_string().as_bytes());
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// One served response's record.
-fn c3_line(test: &str, what: &str, resp: &Resp, r: &Range<'_>) -> String {
+fn c3_line(test: &str, what: &str, resp: &Resp, range: &Range<'_>) -> String {
     let through = resp
         .header("x-pulsus-read-cache-through")
         .map(|v| match v.parse::<i64>() {
-            Ok(ms) => format!("E{:+}", ms - r.end),
+            Ok(ms) => format!("E{:+}", ms - range.end),
             Err(_) => v.to_string(),
         })
         .unwrap_or_else(|| "-".to_string());
     format!(
         "{test}\t{what}\t{}\t{}\tcache={}\tthrough={through}\trecent={}",
         resp.status,
-        c3_digest(&resp.body, r),
+        c3_digest(&resp.body, range),
         resp.header("x-pulsus-read-cache").unwrap_or("-"),
         resp.header("x-pulsus-recent").unwrap_or("-")
     )
@@ -3060,9 +3212,9 @@ fn c3_line(test: &str, what: &str, resp: &Resp, r: &Range<'_>) -> String {
 /// A response must hold a series before it is recorded.
 fn c3_nonempty(resp: &Resp, what: &str) {
     assert_eq!(resp.status, 200, "{what}: {}", cut(&resp.body));
-    let v: serde_json::Value = serde_json::from_str(&resp.body).expect("JSON");
+    let parsed: serde_json::Value = serde_json::from_str(&resp.body).expect("JSON");
     assert!(
-        v["data"]["result"]
+        parsed["data"]["result"]
             .as_array()
             .is_some_and(|r| !r.is_empty()),
         "{what}: no series: {}",
@@ -3106,22 +3258,22 @@ async fn c3_case2() -> Vec<String> {
         loader_port,
     )
     .await;
-    let a = Server::spawn(a_port, &db, "64MiB", &[]);
+    let server_a = Server::spawn(a_port, &db, "64MiB", &[]);
     Server::settle_poll();
     let end = (now0 - 30 * MINUTE).div_euclid(MINUTE) * MINUTE;
     let mut out = Vec::new();
-    for (n, shift) in [(1, 0), (2, MINUTE)] {
+    for (request_no, shift) in [(1, 0), (2, MINUTE)] {
         for org in ["", "t2"] {
-            let r = Range::new(r#"m_total{job="x"}"#, end - 2 * HOUR, end, MINUTE)
+            let range = Range::new(r#"m_total{job="x"}"#, end - 2 * HOUR, end, MINUTE)
                 .shifted(shift)
                 .tenant(org);
-            let resp = r.send(a.port);
+            let resp = range.send(server_a.port);
             c3_nonempty(&resp, "case 2");
             out.push(c3_line(
                 "c3_case2_both_tenants",
-                &format!("request {n} '{org}'"),
+                &format!("request {request_no} '{org}'"),
                 &resp,
-                &r,
+                &range,
             ));
         }
     }
@@ -3141,11 +3293,11 @@ async fn c3_case8() -> Vec<String> {
     )
     .await;
     let end = (now0 - 30 * MINUTE).div_euclid(MINUTE) * MINUTE;
-    let q = r#"sum by (i) (rate(m_total{job="x"}[5m]))"#;
-    let r = Range::new(q, end - 2 * HOUR, end, MINUTE).tenant("t2");
+    let query = r#"sum by (i) (rate(m_total{job="x"}[5m]))"#;
+    let range = Range::new(query, end - 2 * HOUR, end, MINUTE).tenant("t2");
     // The whole request's charge, measured in process: the cap.
     let charge = {
-        let c = client(db.name()).await;
+        let ch = client(db.name()).await;
         let cache = std::sync::Arc::new(pulsus_read::LabelCache::new(
             client(db.name()).await,
             pulsus_read::LabelCacheConfig {
@@ -3167,34 +3319,34 @@ async fn c3_case8() -> Vec<String> {
         )
         .expect("t2");
         cache.refresh_tenant(&t2).await.expect("refresh");
-        let e = pulsus_read::MetricsEngine::new(c, cache, c3_engine_config(db.name()));
-        let p = pulsus_read::MetricQueryParams {
-            start_ms: r.start,
-            end_ms: r.end,
-            step_ms: r.step,
+        let engine = pulsus_read::MetricsEngine::new(ch, cache, c3_engine_config(db.name()));
+        let params = pulsus_read::MetricQueryParams {
+            start_ms: range.start,
+            end_ms: range.end,
+            step_ms: range.step,
             peer_view: None,
         };
-        let (_, _, facts) = e
-            .query_with_facts(&t2, &pulsus_promql::parse(q).expect("parses"), &p)
+        let (_, _, facts) = engine
+            .query_with_facts(&t2, &pulsus_promql::parse(query).expect("parses"), &params)
             .await
             .expect("case 8 answers");
         facts.charged_samples
     };
     let cap = charge.to_string();
     let env = [("PULSUS_PROMQL_MAX_SAMPLES", cap.as_str())];
-    let b = Server::spawn(b_port, &db, "0", &env);
-    let a = Server::spawn(a_port, &db, "64MiB", &env);
+    let server_b = Server::spawn(b_port, &db, "0", &env);
+    let server_a = Server::spawn(a_port, &db, "64MiB", &env);
     Server::settle_poll();
     let mut out = Vec::new();
-    let first = r.send(a.port);
+    let first = range.send(server_a.port);
     c3_nonempty(&first, "case 8 first");
-    out.push(c3_line("c3_case8_tail_under_cap", "first", &first, &r));
+    out.push(c3_line("c3_case8_tail_under_cap", "first", &first, &range));
     // More `m_total` series, before the kept boundary only: they end 40
     // minutes before it, so the whole re-read is over the cap, and the hit's
     // tail does not see them.
     for i in 0..20 {
         push_series(
-            b.port,
+            server_b.port,
             "t2",
             labels(
                 "m_total",
@@ -3206,9 +3358,9 @@ async fn c3_case8() -> Vec<String> {
         );
     }
     Server::settle_poll();
-    let later = r.shifted(MINUTE);
-    let hit = later.send(a.port);
-    let whole = later.send(b.port);
+    let later = range.shifted(MINUTE);
+    let hit = later.send(server_a.port);
+    let whole = later.send(server_b.port);
     assert_eq!(
         whole.status,
         422,
@@ -3258,10 +3410,10 @@ async fn c3_case12() -> Vec<String> {
     let to = (now0 - 10 * MINUTE).div_euclid(720_000) * 720_000;
     write_level(db.name(), from, to).await;
     c3_write_level_720(db.name(), from, to).await;
-    let a = Server::spawn(a_port, &db, "64MiB", &[]);
+    let server_a = Server::spawn(a_port, &db, "64MiB", &[]);
     Server::settle_poll();
     let end = to;
-    let r = Range::new(
+    let range = Range::new(
         r#"sum by (i) (rate(m_total{job="x"}[12m]))"#,
         end - 48 * HOUR,
         end,
@@ -3269,14 +3421,14 @@ async fn c3_case12() -> Vec<String> {
     )
     .tenant("");
     let mut out = Vec::new();
-    for n in 1..=2 {
-        let resp = r.send(a.port);
+    for request_no in 1..=2 {
+        let resp = range.send(server_a.port);
         c3_nonempty(&resp, "case 12");
         out.push(c3_line(
             "c3_case12_level",
-            &format!("request {n}"),
+            &format!("request {request_no}"),
             &resp,
-            &r,
+            &range,
         ));
     }
     out
@@ -3289,36 +3441,36 @@ async fn c3_refusals() -> Vec<String> {
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_c3_refusals_it")).await;
     stop_levels(&db).await;
     let now0 = now_ms().div_euclid(720_000) * 720_000;
-    let a = Server::spawn(
+    let server_a = Server::spawn(
         a_port,
         &db,
         "64MiB",
         &[("PULSUS_PROMQL_MAX_METRIC_FANOUT", "1")],
     );
-    c3_load(a.port, now0);
+    c3_load(server_a.port, now0);
     Server::settle_poll();
     let end = (now0 - 30 * MINUTE).div_euclid(MINUTE) * MINUTE;
     let mut out = Vec::new();
-    for (case, q, instant) in [
+    for (case, query, instant) in [
         ("21", r#"{__name__=~"m_total|g",job="x"}"#, false),
         ("22", r#"{__name__=~"[a--b]"}"#, true),
         ("22b", r#"{__name__="m_total",__name__=~"[a--b]"}"#, true),
     ] {
         let path = if instant {
-            format!("/api/v1/query?query={}&time={}", encode(q), secs(end))
+            format!("/api/v1/query?query={}&time={}", encode(query), secs(end))
         } else {
             format!(
                 "/api/v1/query_range?query={}&start={}&end={}&step=60",
-                encode(q),
+                encode(query),
                 secs(end - 2 * HOUR),
                 secs(end)
             )
         };
-        let resp = http(a.port, "GET", &path, &[], b"");
-        let v: serde_json::Value = serde_json::from_str(&resp.body).unwrap_or_default();
+        let resp = http(server_a.port, "GET", &path, &[], b"");
+        let parsed: serde_json::Value = serde_json::from_str(&resp.body).unwrap_or_default();
         out.push(format!(
             "c3_refusals\tcase {case}\t{}\t{}\t{}",
-            resp.status, v["errorType"], v["error"]
+            resp.status, parsed["errorType"], parsed["error"]
         ));
     }
     out
