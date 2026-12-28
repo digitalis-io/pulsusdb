@@ -1789,7 +1789,7 @@ impl PushedRangeFn {
 /// Issue #989 step P7b: how much later than its window's end an answer over
 /// `sel` stands; `None` under an `@`, whose window no step moves.
 pub(super) fn later_ms(sel: &pulsus_promql::SelectorSpec) -> Option<i64> {
-    sel.at_ms.is_none().then_some(sel.offset_ms)
+    sel.steps_move_it().then_some(sel.offset_ms)
 }
 
 /// Issue #989 step P7b: the request as `sel` reads it, in data time, and
@@ -1802,11 +1802,10 @@ fn shifted(
 ) -> Option<(PlanParams, Option<i64>)> {
     let start_ms = i64::try_from(sel.data_time(params.start_ms)).ok()?;
     let end_ms = i64::try_from(sel.data_time(params.end_ms)).ok()?;
-    let pinned = sel.at_ms.is_some();
     let request = PlanParams {
         start_ms,
         end_ms,
-        step_ms: if pinned { 0 } else { params.step_ms },
+        step_ms: sel.data_step(params.step_ms),
         ..*params
     };
     // An instant query has the one step.

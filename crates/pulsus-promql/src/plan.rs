@@ -222,6 +222,17 @@ impl SelectorSpec {
         i128::from(self.at_ms.unwrap_or(t_ms)) - i128::from(self.offset_ms)
     }
 
+    /// Whether a later step of a query is read at a later time
+    /// ([`Self::data_time`]): not under an `@`.
+    pub fn steps_move_it(&self) -> bool {
+        self.at_ms.is_none()
+    }
+
+    /// How far [`Self::data_time`] moves in a query's step of `step_ms`.
+    pub fn data_step(&self, step_ms: i64) -> i64 {
+        if self.steps_move_it() { step_ms } else { 0 }
+    }
+
     /// The range as written, when `read_ms`, the range of the read in use,
     /// is another: the one test of a rounded range.
     pub fn written_from(&self, read_ms: i64) -> Option<i64> {
