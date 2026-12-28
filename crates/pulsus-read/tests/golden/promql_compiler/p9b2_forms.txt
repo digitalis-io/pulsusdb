@@ -1196,16 +1196,16 @@
     stage rollup_piece [09b062d46b374c69] None
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup false started true plans 4372fbb551b94b65
     undetermined selector 0: what it sends after this statement depends on its rows
-  to 12878: the modes as at its first: true
-  from 12879: answers, charge 24
-    12878 6ca8b7afa2a845a0 "WITH 1764984960000 AS grid_s"
+  to 12857: the modes as at its first: true
+  from 12858: answers, charge 24
+    12857 67d65c9984c392d4 "WITH 1764984960000 AS grid_s"
     1542 f6a237365c15081b "(SELECT toUInt8(3) AS arm, f"
     3669 df3eb2f2be09a598 "WITH ifNull((SELECT count() "
   explained ["[] [(19af21df180, 3f3b2bbcd912d9a5), (19af228ee00, 3f3b2bbcd912d9a5)]"] Annotations { index: {}, items: [] }
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 20 matching series] None
-    stage pushed_aggregate [2307220c94e275a4] None
+    stage pushed_aggregate [abf3d013d231ae12] None
     stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
     stage sample_fetch [d5332489cc8c5f77] None
     stage rollup_piece [09b062d46b374c69] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
@@ -1214,16 +1214,16 @@
     requests, plain and explained: (3, 0) (3, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 6ca8b7afa2a845a0 | f6a237365c15081b df3eb2f2be09a598
+    plain's rounds: 67d65c9984c392d4 | f6a237365c15081b df3eb2f2be09a598
     plain's first round is the listing: true
     budget 24: Ok(()); Ok(())
     budget 23: Err(QueryTooBroad(MetricSamples { cap: 23 })); Err(QueryTooBroad(MetricSamples { cap: 23 }))
   explain-only requests (0, 0)
-    listed 12878 6ca8b7afa2a845a0 "WITH 1764984960000 AS grid_s"
+    listed 12857 67d65c9984c392d4 "WITH 1764984960000 AS grid_s"
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 20 matching series] None
-    stage pushed_aggregate [2307220c94e275a4] None
+    stage pushed_aggregate [abf3d013d231ae12] None
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup false started true plans 4372fbb551b94b65
     undetermined node 0: its selectors are read again if this statement's rows decline it
 === mixed join F6 | Some("t2") | sum(rate(m[12m]) / on(job) irate(n[12m]))
@@ -1288,16 +1288,16 @@
     stage rollup_piece [7a3f2e821c06799b] None
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup false started true plans 4372fbb551b94b65
     undetermined selector 0: what it sends after this statement depends on its rows
-  to 12888: the modes as at its first: true
-  from 12889: answers, charge 24
-    12888 314f90076ffb5c01 "WITH 1764984960000 AS grid_s"
+  to 12867: the modes as at its first: true
+  from 12868: answers, charge 24
+    12867 c5f3501aa351f19d "WITH 1764984960000 AS grid_s"
     1546 6f73c1bb63700b18 "(SELECT toUInt8(3) AS arm, f"
     3677 05d1ada45b314cc5 "WITH ifNull((SELECT count() "
   explained ["[] [(19af21df180, 3f3b2bbcd912d9a5), (19af228ee00, 3f3b2bbcd912d9a5)]"] Annotations { index: {}, items: [] }
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 20 matching series] None
-    stage pushed_aggregate [1a04cf105907431f] None
+    stage pushed_aggregate [7d680f347c169cb9] None
     stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
     stage sample_fetch [d41ba2dc0f39a673] None
     stage rollup_piece [7a3f2e821c06799b] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
@@ -1306,16 +1306,16 @@
     requests, plain and explained: (3, 0) (3, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 314f90076ffb5c01 | 6f73c1bb63700b18 05d1ada45b314cc5
+    plain's rounds: c5f3501aa351f19d | 6f73c1bb63700b18 05d1ada45b314cc5
     plain's first round is the listing: true
     budget 24: Ok(()); Ok(())
     budget 23: Err(QueryTooBroad(MetricSamples { cap: 23 })); Err(QueryTooBroad(MetricSamples { cap: 23 }))
   explain-only requests (0, 0)
-    listed 12888 314f90076ffb5c01 "WITH 1764984960000 AS grid_s"
+    listed 12867 c5f3501aa351f19d "WITH 1764984960000 AS grid_s"
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 20 matching series] None
-    stage pushed_aggregate [1a04cf105907431f] None
+    stage pushed_aggregate [7d680f347c169cb9] None
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup false started true plans 4372fbb551b94b65
     undetermined node 0: its selectors are read again if this statement's rows decline it
 === level join F6 | None | sum(rate(m[12m]) / on(job) rate(n[12m]))
@@ -2251,11 +2251,11 @@
 === names by regex F6 | None | sum(rate({__name__=~"m|n"}[5m]))
   from 1: answers, charge 41
     661 d2be08cea2a78168 "SELECT fingerprint, unix_mil"
-    6800 dc630b6bddf4bafb "WITH 1764984960000 AS grid_s"
+    6779 5c3dd4ed96b2c87a "WITH 1764984960000 AS grid_s"
     824 d416e1c52182e58f "SELECT fingerprint, unix_mil"
   explained ["[] [(19af21df180, 3fa999999999999a), (19af228ee00, 3fa999999999999a)]"] Annotations { index: {}, items: [] }
     stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-    stage pushed_aggregate [5b63412edf1bb74c] None
+    stage pushed_aggregate [b5ac0eb0cbc6cdfd] None
     stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
     stage sample_fetch [abada80e633c92a7] None
     stage hist_sample_fetch [54d4afd26d1762d9] None
@@ -2264,23 +2264,23 @@
     requests, plain and explained: (3, 0) (3, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: dc630b6bddf4bafb | d2be08cea2a78168 d416e1c52182e58f
+    plain's rounds: 5c3dd4ed96b2c87a | d2be08cea2a78168 d416e1c52182e58f
     plain's first round is the listing: true
     budget 41: Ok(()); Ok(())
     budget 40: Err(QueryTooBroad(MetricSamples { cap: 40 })); Err(QueryTooBroad(MetricSamples { cap: 40 }))
   explain-only requests (0, 0)
-    listed 6800 dc630b6bddf4bafb "WITH 1764984960000 AS grid_s"
+    listed 6779 5c3dd4ed96b2c87a "WITH 1764984960000 AS grid_s"
     stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-    stage pushed_aggregate [5b63412edf1bb74c] None
+    stage pushed_aggregate [b5ac0eb0cbc6cdfd] None
     metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
     undetermined node 0: its selectors are read again if this statement's rows decline it
   to 1982: the modes as at its first: true
   from 1983: answers, charge 41
     1982 fc303b6f041c53ae "(SELECT toUInt8(3) AS arm, f"
-    6800 dc630b6bddf4bafb "WITH 1764984960000 AS grid_s"
+    6779 5c3dd4ed96b2c87a "WITH 1764984960000 AS grid_s"
   explained ["[] [(19af21df180, 3fa999999999999a), (19af228ee00, 3fa999999999999a)]"] Annotations { index: {}, items: [] }
     stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-    stage pushed_aggregate [5b63412edf1bb74c] None
+    stage pushed_aggregate [b5ac0eb0cbc6cdfd] None
     stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
     stage sample_fetch [3e3ea0b628c60d84] None
     metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
@@ -2288,24 +2288,24 @@
     requests, plain and explained: (2, 0) (2, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: dc630b6bddf4bafb | fc303b6f041c53ae
+    plain's rounds: 5c3dd4ed96b2c87a | fc303b6f041c53ae
     plain's first round is the listing: true
     budget 41: Ok(()); Ok(())
     budget 40: Err(QueryTooBroad(MetricSamples { cap: 40 })); Err(QueryTooBroad(MetricSamples { cap: 40 }))
   explain-only requests (0, 0)
-    listed 6800 dc630b6bddf4bafb "WITH 1764984960000 AS grid_s"
+    listed 6779 5c3dd4ed96b2c87a "WITH 1764984960000 AS grid_s"
     stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-    stage pushed_aggregate [5b63412edf1bb74c] None
+    stage pushed_aggregate [b5ac0eb0cbc6cdfd] None
     metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
     undetermined node 0: its selectors are read again if this statement's rows decline it
 === names by regex F6 | Some("t2") | sum(rate({__name__=~"m|n"}[5m]))
   from 1: answers, charge 41
     663 390abd20e82e4068 "SELECT fingerprint, unix_mil"
-    6818 1063b1b4dc3b0bf5 "WITH 1764984960000 AS grid_s"
+    6797 8860df17fd258ed2 "WITH 1764984960000 AS grid_s"
     826 e005263df873d574 "SELECT fingerprint, unix_mil"
   explained ["[] [(19af21df180, 3fa999999999999a), (19af228ee00, 3fa999999999999a)]"] Annotations { index: {}, items: [] }
     stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-    stage pushed_aggregate [597bf138f0d1e436] None
+    stage pushed_aggregate [7d729475992fecc3] None
     stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
     stage sample_fetch [443afa52d1a50319] None
     stage hist_sample_fetch [99bdc263a8202d17] None
@@ -2314,23 +2314,23 @@
     requests, plain and explained: (3, 0) (3, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 1063b1b4dc3b0bf5 | 390abd20e82e4068 e005263df873d574
+    plain's rounds: 8860df17fd258ed2 | 390abd20e82e4068 e005263df873d574
     plain's first round is the listing: true
     budget 41: Ok(()); Ok(())
     budget 40: Err(QueryTooBroad(MetricSamples { cap: 40 })); Err(QueryTooBroad(MetricSamples { cap: 40 }))
   explain-only requests (0, 0)
-    listed 6818 1063b1b4dc3b0bf5 "WITH 1764984960000 AS grid_s"
+    listed 6797 8860df17fd258ed2 "WITH 1764984960000 AS grid_s"
     stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-    stage pushed_aggregate [597bf138f0d1e436] None
+    stage pushed_aggregate [7d729475992fecc3] None
     metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
     undetermined node 0: its selectors are read again if this statement's rows decline it
   to 1986: the modes as at its first: true
   from 1987: answers, charge 41
     1986 d9313a5def18e35e "(SELECT toUInt8(3) AS arm, f"
-    6818 1063b1b4dc3b0bf5 "WITH 1764984960000 AS grid_s"
+    6797 8860df17fd258ed2 "WITH 1764984960000 AS grid_s"
   explained ["[] [(19af21df180, 3fa999999999999a), (19af228ee00, 3fa999999999999a)]"] Annotations { index: {}, items: [] }
     stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-    stage pushed_aggregate [597bf138f0d1e436] None
+    stage pushed_aggregate [7d729475992fecc3] None
     stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
     stage sample_fetch [5664b60f3a7ff1d8] None
     metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
@@ -2338,14 +2338,14 @@
     requests, plain and explained: (2, 0) (2, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 1063b1b4dc3b0bf5 | d9313a5def18e35e
+    plain's rounds: 8860df17fd258ed2 | d9313a5def18e35e
     plain's first round is the listing: true
     budget 41: Ok(()); Ok(())
     budget 40: Err(QueryTooBroad(MetricSamples { cap: 40 })); Err(QueryTooBroad(MetricSamples { cap: 40 }))
   explain-only requests (0, 0)
-    listed 6818 1063b1b4dc3b0bf5 "WITH 1764984960000 AS grid_s"
+    listed 6797 8860df17fd258ed2 "WITH 1764984960000 AS grid_s"
     stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-    stage pushed_aggregate [597bf138f0d1e436] None
+    stage pushed_aggregate [7d729475992fecc3] None
     metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
     undetermined node 0: its selectors are read again if this statement's rows decline it
 === kept, the query raw | None | sum(rate(m[12m])) or max_over_time(h[12m])
@@ -2536,7 +2536,7 @@
   to 6968: the modes as at its first: true
   from 6969: answers, charge 2
     3137 a95706f55b3b5f37 "WITH ifNull((SELECT count() "
-    5273 aaf66fd3699eebc6 "WITH 1764984960000 AS grid_s"
+    5252 2a4709d52c51dce0 "WITH 1764984960000 AS grid_s"
     6968 1ade73081f553846 "WITH 1764984960000 AS grid_s"
   explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
@@ -2546,14 +2546,14 @@
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [9dd4ec558c456d58] Some("native histograms: read raw (1764983940000, 1764999360000]")
-    stage pushed_aggregate [3adc1e4e12c70d84] Some("native histograms in the query: pushed again raw")
+    stage pushed_aggregate [f61cbaa81228ffff] Some("native histograms in the query: pushed again raw")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
     undetermined selector 1: what it sends after this statement depends on its rows
     undetermined node 0: its selectors are read again if this statement's rows decline it
     requests, plain and explained: (3, 0) (3, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: a95706f55b3b5f37 1ade73081f553846 | aaf66fd3699eebc6
+    plain's rounds: a95706f55b3b5f37 1ade73081f553846 | 2a4709d52c51dce0
     plain's first round is the listing: true
     budget 2: Ok(()); Ok(())
     budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))
@@ -2573,7 +2573,7 @@
   to 7063: the modes as at its first: true
   from 7064: answers, charge 2
     3137 a95706f55b3b5f37 "WITH ifNull((SELECT count() "
-    5273 aaf66fd3699eebc6 "WITH 1764984960000 AS grid_s"
+    5252 2a4709d52c51dce0 "WITH 1764984960000 AS grid_s"
     7063 0cabb3aaa248b012 "WITH 1764984960000 AS grid_s"
   explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
@@ -2583,14 +2583,14 @@
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [9dd4ec558c456d58] Some("native histograms: read raw (1764983940000, 1764999360000]")
-    stage pushed_aggregate [3adc1e4e12c70d84] Some("native histograms in the query: pushed again raw")
+    stage pushed_aggregate [f61cbaa81228ffff] Some("native histograms in the query: pushed again raw")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
     undetermined selector 1: what it sends after this statement depends on its rows
     undetermined node 0: its selectors are read again if this statement's rows decline it
     requests, plain and explained: (3, 0) (3, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: a95706f55b3b5f37 0cabb3aaa248b012 | aaf66fd3699eebc6
+    plain's rounds: a95706f55b3b5f37 0cabb3aaa248b012 | 2a4709d52c51dce0
     plain's first round is the listing: true
     budget 2: Ok(()); Ok(())
     budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))
@@ -2795,7 +2795,7 @@
   to 6974: the modes as at its first: true
   from 6975: answers, charge 2
     3145 7db791da5413b927 "WITH ifNull((SELECT count() "
-    5277 15eaf7bcba1d6d29 "WITH 1764984960000 AS grid_s"
+    5256 078e7b96c236d3aa "WITH 1764984960000 AS grid_s"
     6974 eec7ae3b92bb4351 "WITH 1764984960000 AS grid_s"
   explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
@@ -2805,14 +2805,14 @@
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [d0599e8681151e99] Some("native histograms: read raw (1764983940000, 1764999360000]")
-    stage pushed_aggregate [a64b3ee53a072ba5] Some("native histograms in the query: pushed again raw")
+    stage pushed_aggregate [c2c29b3000561caa] Some("native histograms in the query: pushed again raw")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
     undetermined selector 1: what it sends after this statement depends on its rows
     undetermined node 0: its selectors are read again if this statement's rows decline it
     requests, plain and explained: (3, 0) (3, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 7db791da5413b927 eec7ae3b92bb4351 | 15eaf7bcba1d6d29
+    plain's rounds: 7db791da5413b927 eec7ae3b92bb4351 | 078e7b96c236d3aa
     plain's first round is the listing: true
     budget 2: Ok(()); Ok(())
     budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))
@@ -2832,7 +2832,7 @@
   to 7069: the modes as at its first: true
   from 7070: answers, charge 2
     3145 7db791da5413b927 "WITH ifNull((SELECT count() "
-    5277 15eaf7bcba1d6d29 "WITH 1764984960000 AS grid_s"
+    5256 078e7b96c236d3aa "WITH 1764984960000 AS grid_s"
     7069 3cf61fb292086349 "WITH 1764984960000 AS grid_s"
   explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
@@ -2842,14 +2842,14 @@
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [d0599e8681151e99] Some("native histograms: read raw (1764983940000, 1764999360000]")
-    stage pushed_aggregate [a64b3ee53a072ba5] Some("native histograms in the query: pushed again raw")
+    stage pushed_aggregate [c2c29b3000561caa] Some("native histograms in the query: pushed again raw")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
     undetermined selector 1: what it sends after this statement depends on its rows
     undetermined node 0: its selectors are read again if this statement's rows decline it
     requests, plain and explained: (3, 0) (3, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 7db791da5413b927 3cf61fb292086349 | 15eaf7bcba1d6d29
+    plain's rounds: 7db791da5413b927 3cf61fb292086349 | 078e7b96c236d3aa
     plain's first round is the listing: true
     budget 2: Ok(()); Ok(())
     budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))

@@ -112,6 +112,12 @@
 //! its longer heading. 42,651 bytes became 42,656, and the digest moved from
 //! `c1971232…` to `fec3932f…`.
 //!
+//! Issue #989 writes each counter restart only to the steps that hold it:
+//! the shape-A entry's windows stage carries `ks`, each step's base and its
+//! restarts, in place of `rs`, the series' list of them. That one statement
+//! moved, and the markers after it. 42,656 bytes became 42,635, and the
+//! digest moved from `fec3932f…` to `8fbf6019…`.
+//!
 //! # Every boundary in this golden is writer-emitted
 //!
 //! The writer emits `-- statement[i]` before each statement, and the live
@@ -179,8 +185,8 @@ const PINNED: &str = include_str!("golden/promql_statements.sha256");
 /// #399, whose fingerprint lists render as literals, and by issue #913,
 /// whose statement 1 holds its lookup in one scalar set.
 const ENTRIES: usize = 30;
-const LINES: usize = 801;
-const BYTES: usize = 42_656;
+const LINES: usize = 800;
+const BYTES: usize = 42_635;
 /// The statements the writer's markers declare. Sixty before issue #549;
 /// four entries now send ONE statement where they sent two, and issue #579
 /// made it five.

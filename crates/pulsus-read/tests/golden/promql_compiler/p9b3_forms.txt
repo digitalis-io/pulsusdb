@@ -214,87 +214,87 @@
 
 === raw range past the cap | None | sum(rate(m[5m]))
   from 1: answers, charge 1
-    6639 289792b6e184fef2 "WITH 1764984960000 AS grid_s"
+    6618 37ea125fb103775f "WITH 1764984960000 AS grid_s"
   explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
     stage series_resolution [label cache: 20 matching series] None
-    stage pushed_aggregate [8396892676c42059] None
+    stage pushed_aggregate [d66850e43bc59a0a] None
     metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
     undetermined node 0: its selectors are read again if this statement's rows decline it
     requests, plain and explained: (1, 0) (1, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 289792b6e184fef2 | 
+    plain's rounds: 37ea125fb103775f | 
     plain's first round is the listing: true
     budget 1: Ok(()); Ok(())
     budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
   explain-only requests (0, 0)
-    listed 6639 289792b6e184fef2 "WITH 1764984960000 AS grid_s"
+    listed 6618 37ea125fb103775f "WITH 1764984960000 AS grid_s"
     stage series_resolution [label cache: 20 matching series] None
-    stage pushed_aggregate [8396892676c42059] None
+    stage pushed_aggregate [d66850e43bc59a0a] None
     metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
     undetermined node 0: its selectors are read again if this statement's rows decline it
-  to 5273: the modes as at its first: true
-  from 5274: answers, charge 1
-    5273 3236d32fd07d0f70 "WITH 1764984960000 AS grid_s"
+  to 5252: the modes as at its first: true
+  from 5253: answers, charge 1
+    5252 88bc242d628c5da9 "WITH 1764984960000 AS grid_s"
   explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
     stage series_resolution [label cache: 20 matching series] None
-    stage pushed_aggregate [ce58a478a5003e4b] None
+    stage pushed_aggregate [6615ae8977559513] None
     metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
     undetermined node 0: its selectors are read again if this statement's rows decline it
     requests, plain and explained: (1, 0) (1, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 3236d32fd07d0f70 | 
+    plain's rounds: 88bc242d628c5da9 | 
     plain's first round is the listing: true
     budget 1: Ok(()); Ok(())
     budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
   explain-only requests (0, 0)
-    listed 5273 3236d32fd07d0f70 "WITH 1764984960000 AS grid_s"
+    listed 5252 88bc242d628c5da9 "WITH 1764984960000 AS grid_s"
     stage series_resolution [label cache: 20 matching series] None
-    stage pushed_aggregate [ce58a478a5003e4b] None
+    stage pushed_aggregate [6615ae8977559513] None
     metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
     undetermined node 0: its selectors are read again if this statement's rows decline it
 
 === raw range past the cap | Some("t2") | sum(rate(m[5m]))
   from 1: answers, charge 1
-    6657 08fdc9782475be6f "WITH 1764984960000 AS grid_s"
+    6636 49ced778ac38919f "WITH 1764984960000 AS grid_s"
   explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
     stage series_resolution [label cache: 20 matching series] None
-    stage pushed_aggregate [7a5dc69c04fc9e0c] None
+    stage pushed_aggregate [61a37aa232ad218d] None
     metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
     undetermined node 0: its selectors are read again if this statement's rows decline it
     requests, plain and explained: (1, 0) (1, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 08fdc9782475be6f | 
+    plain's rounds: 49ced778ac38919f | 
     plain's first round is the listing: true
     budget 1: Ok(()); Ok(())
     budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
   explain-only requests (0, 0)
-    listed 6657 08fdc9782475be6f "WITH 1764984960000 AS grid_s"
+    listed 6636 49ced778ac38919f "WITH 1764984960000 AS grid_s"
     stage series_resolution [label cache: 20 matching series] None
-    stage pushed_aggregate [7a5dc69c04fc9e0c] None
+    stage pushed_aggregate [61a37aa232ad218d] None
     metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
     undetermined node 0: its selectors are read again if this statement's rows decline it
-  to 5277: the modes as at its first: true
-  from 5278: answers, charge 1
-    5277 34afe4c456834ebe "WITH 1764984960000 AS grid_s"
+  to 5256: the modes as at its first: true
+  from 5257: answers, charge 1
+    5256 4c9bdd00d32be2b3 "WITH 1764984960000 AS grid_s"
   explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
     stage series_resolution [label cache: 20 matching series] None
-    stage pushed_aggregate [e2cf9faf8de69568] None
+    stage pushed_aggregate [3c47bca777be3565] None
     metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
     undetermined node 0: its selectors are read again if this statement's rows decline it
     requests, plain and explained: (1, 0) (1, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 34afe4c456834ebe | 
+    plain's rounds: 4c9bdd00d32be2b3 | 
     plain's first round is the listing: true
     budget 1: Ok(()); Ok(())
     budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
   explain-only requests (0, 0)
-    listed 5277 34afe4c456834ebe "WITH 1764984960000 AS grid_s"
+    listed 5256 4c9bdd00d32be2b3 "WITH 1764984960000 AS grid_s"
     stage series_resolution [label cache: 20 matching series] None
-    stage pushed_aggregate [e2cf9faf8de69568] None
+    stage pushed_aggregate [3c47bca777be3565] None
     metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
     undetermined node 0: its selectors are read again if this statement's rows decline it
 
@@ -393,33 +393,33 @@
     stage sample_fetch [6f544ea0a8600f04] None
     stage sample_fetch [75a50b444221faa7] None
     metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
-  to 12154: the modes as at its first: true
-  from 12155: answers, charge 2
-    12154 003b4d8d2a9db2d9 "WITH 1764984960000 AS grid_s"
+  to 12112: the modes as at its first: true
+  from 12113: answers, charge 2
+    12112 69546b934dff0425 "WITH 1764984960000 AS grid_s"
     2805 02675a15d19b5a98 "WITH 1764984960000 AS grid_s"
   explained ["[] [(19af16e2980, 401c000000000000)]", "[(\"i\", \"200\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
     stage series_resolution [label cache: 20 matching series] None
     stage series_resolution [label cache: 20 matching series] None
     stage series_resolution [label cache: 20 matching series] None
     stage grouped_fetch [f2cdafe73134a717] None
-    stage pushed_aggregate [a0f4fbc3421b929c] None
+    stage pushed_aggregate [3564f43c3c32c980] None
     metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
     undetermined node 0: its selectors are read again if this statement's rows decline it
     requests, plain and explained: (2, 0) (2, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 003b4d8d2a9db2d9 02675a15d19b5a98 | 
+    plain's rounds: 69546b934dff0425 02675a15d19b5a98 | 
     plain's first round is the listing: true
     budget 2: Ok(()); Ok(())
     budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))
   explain-only requests (0, 0)
-    listed 12154 003b4d8d2a9db2d9 "WITH 1764984960000 AS grid_s"
+    listed 12112 69546b934dff0425 "WITH 1764984960000 AS grid_s"
     listed 2805 02675a15d19b5a98 "WITH 1764984960000 AS grid_s"
     stage series_resolution [label cache: 20 matching series] None
     stage series_resolution [label cache: 20 matching series] None
     stage series_resolution [label cache: 20 matching series] None
     stage grouped_fetch [f2cdafe73134a717] None
-    stage pushed_aggregate [a0f4fbc3421b929c] None
+    stage pushed_aggregate [3564f43c3c32c980] None
     metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
     undetermined node 0: its selectors are read again if this statement's rows decline it
 
@@ -518,33 +518,33 @@
     stage sample_fetch [dc9666efebe0a694] None
     stage sample_fetch [922c5199f4e685a4] None
     metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
-  to 12164: the modes as at its first: true
-  from 12165: answers, charge 2
-    12164 989c36c095550ace "WITH 1764984960000 AS grid_s"
+  to 12122: the modes as at its first: true
+  from 12123: answers, charge 2
+    12122 a810f447349db18c "WITH 1764984960000 AS grid_s"
     2809 841b514639323eb2 "WITH 1764984960000 AS grid_s"
   explained ["[] [(19af16e2980, 401c000000000000)]", "[(\"i\", \"200\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
     stage series_resolution [label cache: 20 matching series] None
     stage series_resolution [label cache: 20 matching series] None
     stage series_resolution [label cache: 20 matching series] None
     stage grouped_fetch [a6bcb9c69032419e] None
-    stage pushed_aggregate [67df48412a80e8c1] None
+    stage pushed_aggregate [8fdbf677fa85b711] None
     metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
     undetermined node 0: its selectors are read again if this statement's rows decline it
     requests, plain and explained: (2, 0) (2, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 989c36c095550ace 841b514639323eb2 | 
+    plain's rounds: a810f447349db18c 841b514639323eb2 | 
     plain's first round is the listing: true
     budget 2: Ok(()); Ok(())
     budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))
   explain-only requests (0, 0)
-    listed 12164 989c36c095550ace "WITH 1764984960000 AS grid_s"
+    listed 12122 a810f447349db18c "WITH 1764984960000 AS grid_s"
     listed 2809 841b514639323eb2 "WITH 1764984960000 AS grid_s"
     stage series_resolution [label cache: 20 matching series] None
     stage series_resolution [label cache: 20 matching series] None
     stage series_resolution [label cache: 20 matching series] None
     stage grouped_fetch [a6bcb9c69032419e] None
-    stage pushed_aggregate [67df48412a80e8c1] None
+    stage pushed_aggregate [8fdbf677fa85b711] None
     metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
     undetermined node 0: its selectors are read again if this statement's rows decline it
 
