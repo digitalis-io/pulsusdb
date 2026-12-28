@@ -837,6 +837,7 @@ impl<'a> NodeSide<'a> {
             func: self.spec.func,
             range_ms: self.spec.range_ms,
             scale: self.spec.scale,
+            grid: self.spec.grid,
             window: self.window,
             level: self.level,
         }
@@ -1070,6 +1071,7 @@ mod tests {
             step_ms: 60_000,
             points: 5,
             lookback_ms: 300_000,
+            later_ms: Some(0),
         }
     }
 
@@ -1398,6 +1400,7 @@ mod tests {
             func: PushedRangeFn::Rate,
             range_ms: 300_000,
             scale: None,
+            grid: grid(),
             metric_name: "m",
         };
         let side = |series| grouped::SideSql {
@@ -1409,6 +1412,7 @@ mod tests {
             func: PushedRangeFn::Rate,
             range_ms: 300_000,
             scale: None,
+            grid: grid(),
             window: (1_000, 2_000),
             level: Some(level),
         };
@@ -1488,6 +1492,7 @@ mod tests {
             metric_name: metric_name.to_string(),
             range_ms: 300_000,
             scale: None,
+            grid: grid(),
             arm: super::super::grouped::Arm::Raw,
         };
         let join = super::super::grouped::JoinShape {
@@ -1498,7 +1503,6 @@ mod tests {
             bool_modifier: false,
             lhs: join_side("a"),
             rhs: join_side("b"),
-            grid: grid(),
             matching: None,
         };
         let (lhs, rhs) = (listed(false), SideForm::Lookup);
@@ -2020,12 +2024,6 @@ mod tests {
             (lo - 7_200_000, hi - 3_600_000),
         );
         let empty_other = routed::hist_part(Set::List(""), (lo - 7_200_000, hi - 3_600_000));
-        let spec = |name: &'static str, func: PushedRangeFn| SideSpec {
-            func,
-            range_ms: 300_000,
-            scale: None,
-            metric_name: name,
-        };
         let groupings = [
             ("none", None),
             ("by", Some(grouping(false))),
@@ -2047,6 +2045,7 @@ mod tests {
                     step_ms: 60_000,
                     points: 1,
                     lookback_ms: 300_000,
+                    later_ms: Some(0),
                 }
             } else {
                 Grid {
@@ -2054,7 +2053,15 @@ mod tests {
                     step_ms: 60_000,
                     points,
                     lookback_ms: 300_000,
+                    later_ms: Some(0),
                 }
+            };
+            let spec = |name: &'static str, func: PushedRangeFn| SideSpec {
+                func,
+                range_ms: 300_000,
+                scale: None,
+                grid,
+                metric_name: name,
             };
             for (tn, tenant) in &tenants {
                 let cq = compiled_for(&TEST_GRID, tenant);
@@ -2483,6 +2490,7 @@ mod tests {
                         metric_name: name.to_string(),
                         range_ms: 300_000,
                         scale: None,
+                        grid,
                         arm: Arm::Raw,
                     };
                     for (ln, lform, llevel, lname) in kinds {
@@ -2543,7 +2551,6 @@ mod tests {
                                         bool_modifier,
                                         lhs: join_side(lname),
                                         rhs: join_side(rname),
-                                        grid,
                                         matching: None,
                                     };
                                     put(
@@ -2571,7 +2578,6 @@ mod tests {
                                         bool_modifier: false,
                                         lhs: join_side(lname),
                                         rhs: join_side(rname),
-                                        grid,
                                         matching: Some(MatchSpec {
                                             on: true,
                                             labels: vec!["i".into()],

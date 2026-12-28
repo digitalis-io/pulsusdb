@@ -34,26 +34,26 @@ static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
 // SAFETY: delegates to the system allocator; the only side effect is an
 // atomic counter.
 unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if COUNTING.load(Ordering::Relaxed) {
             ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
         }
-        unsafe { System.alloc(l) }
+        unsafe { System.alloc(layout) }
     }
-    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         if COUNTING.load(Ordering::Relaxed) {
             ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
         }
-        unsafe { System.alloc_zeroed(l) }
+        unsafe { System.alloc_zeroed(layout) }
     }
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        unsafe { System.dealloc(p, l) }
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(pointer, layout) }
     }
-    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         if COUNTING.load(Ordering::Relaxed) {
             ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
         }
-        unsafe { System.realloc(p, l, n) }
+        unsafe { System.realloc(pointer, layout, new_size) }
     }
 }
 
@@ -65,35 +65,38 @@ const START_MS: i64 = 1_800_000_000_000 - 6 * 3_600_000;
 const STEP_MS: i64 = 15_000;
 
 /// A step of xorshift64.
-fn next(x: &mut u64) -> u64 {
-    *x ^= *x << 13;
-    *x ^= *x >> 7;
-    *x ^= *x << 17;
-    *x
+fn next(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
 }
 
 /// One node's rows: every group at every step, shuffled with `seed`.
 fn rows(groups: usize, seed: u64) -> Vec<RangeAggRow> {
     let mut out = Vec::with_capacity(groups * STEPS as usize);
-    for g in 0..groups {
+    for group in 0..groups {
         let gid = vec![
-            ("namespace".to_string(), format!("team-{:02}-apps", g % 59)),
+            (
+                "namespace".to_string(),
+                format!("team-{:02}-apps", group % 59),
+            ),
             (
                 "pod".to_string(),
-                format!("svc-{g:03}-{:010x}-{:05x}", g * 7_919, g * 31),
+                format!("svc-{group:03}-{:010x}-{:05x}", group * 7_919, group * 31),
             ),
         ];
         for gi in 0..STEPS {
             out.push(RangeAggRow {
                 gid: gid.clone(),
                 gi,
-                agg: Some((g as f64) * 0.25 + f64::from(gi) / 7.0),
+                agg: Some((group as f64) * 0.25 + f64::from(gi) / 7.0),
             });
         }
     }
-    let mut x = seed | 1;
+    let mut state = seed | 1;
     for i in (1..out.len()).rev() {
-        let j = (next(&mut x) % (i as u64 + 1)) as usize;
+        let j = (next(&mut state) % (i as u64 + 1)) as usize;
         out.swap(i, j);
     }
     out
@@ -111,6 +114,7 @@ fn push() -> RangePush {
             step_ms: STEP_MS,
             points: STEPS,
             lookback_ms: 300_000,
+            later_ms: Some(0),
         },
         range_ms: 6 * 3_600_000,
     }
@@ -118,24 +122,24 @@ fn push() -> RangePush {
 
 /// Each node's steps: labels and value bits.
 fn digest(nodes: &[PushedNode]) -> u64 {
-    let mut h = xxhash_rust::xxh64::Xxh64::new(0);
+    let mut hasher = xxhash_rust::xxh64::Xxh64::new(0);
     for node in nodes {
         for step in &node.vectors() {
-            for s in step {
-                for (k, v) in s.labels.0.iter() {
-                    h.update(k.as_bytes());
-                    h.update(&[0]);
-                    h.update(v.as_bytes());
-                    h.update(&[1]);
+            for sample in step {
+                for (name, value) in sample.labels.0.iter() {
+                    hasher.update(name.as_bytes());
+                    hasher.update(&[0]);
+                    hasher.update(value.as_bytes());
+                    hasher.update(&[1]);
                 }
-                h.update(&s.t_ms.to_le_bytes());
-                h.update(&s.v.to_bits().to_le_bytes());
+                hasher.update(&sample.t_ms.to_le_bytes());
+                hasher.update(&sample.v.to_bits().to_le_bytes());
             }
-            h.update(&[2]);
+            hasher.update(&[2]);
         }
-        h.update(&[3]);
+        hasher.update(&[3]);
     }
-    h.digest()
+    hasher.digest()
 }
 
 fn main() {
@@ -170,12 +174,12 @@ fn main() {
         let start = std::time::Instant::now();
         let nodes = read(input);
         times.push(start.elapsed().as_secs_f64() * 1e3);
-        let d = digest(&nodes);
+        let digested = digest(&nodes);
         assert!(
-            answer.is_none_or(|x| x == d),
+            answer.is_none_or(|x| x == digested),
             "the answer changed between runs"
         );
-        answer = Some(d);
+        answer = Some(digested);
     }
     let input = inputs.clone();
     ALLOCATIONS.store(0, Ordering::Relaxed);

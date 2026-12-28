@@ -1951,9 +1951,9 @@ impl MetricsEngine {
             }
             let (reason, sides) = match fired {
                 Fired::Kept { again, built: at } => {
-                    // P3-cut: a kept node's observed point, already in step
-                    // time (a pushed selector has no offset and no `@`).
-                    if let Some(built_ms) = at {
+                    // P3-cut: a kept node's observed point, in step time;
+                    // a node pinned by `@` cuts no step.
+                    if let Some(built_ms) = at.and_then(|at| node.grid().step_time(at)) {
                         lower_built(&mut built, built_ms);
                     }
                     if let Some(trace) = explain.as_mut() {
@@ -1970,29 +1970,23 @@ impl MetricsEngine {
             // Issue #989 step P2: a matching node whose sides are both read
             // raw asks for its verdict at its first bad step instead of
             // reading its sides in.
-            if let Reason::Matched(at, MatchJoin { shape: join, spec }) = reason
+            if let Reason::Matched(index, MatchJoin { shape: join, spec }) = reason
                 && sides.iter().all(|(_, f)| matches!(f, Fallback::Raw { .. }))
+                && let Some(stmt) = self.render_verdict(cq, join, spec, &sides, index)
+                && self.limits().fits_text(stmt.sql())
             {
-                // The first bad step's one-point grid, built once: the
-                // verdict reads it and the request's errors are ordered by
-                // it.
-                let at = join.grid.point(at);
-                if let Some(stmt) = self.render_verdict(cq, join, spec, &sides, at)
-                    && self.limits().fits_text(stmt.sql())
-                {
-                    if let Some(trace) = explain.as_mut() {
-                        trace.verdict(node.self_pos, reason.record(), &stmt);
-                    }
-                    asks.push(VerdictAsk {
-                        stmt,
-                        self_pos: node.self_pos,
-                        t_ms: at.start_ms,
-                        spec: spec.clone(),
-                        one_name: spec.many_one(&join.lhs, &join.rhs).1.metric_name.clone(),
-                        fallbacks: sides,
-                    });
-                    continue;
+                if let Some(trace) = explain.as_mut() {
+                    trace.verdict(node.self_pos, reason.record(), &stmt);
                 }
+                asks.push(VerdictAsk {
+                    stmt,
+                    self_pos: node.self_pos,
+                    t_ms: join.grid().step_time(join.grid().point(index).start_ms),
+                    spec: spec.clone(),
+                    one_name: spec.many_one(&join.lhs, &join.rhs).1.metric_name.clone(),
+                    fallbacks: sides,
+                });
+                continue;
             }
             // Issue #989 step 7: the node's fallbacks are sent now, so
             // written now.
@@ -2042,7 +2036,7 @@ impl MetricsEngine {
         )?;
         // A node whose step raises nothing on its fallbacks' series reads
         // them in, as before, in a second round.
-        let mut raised: Option<(i64, pulsus_promql::PromqlError)> = None;
+        let mut raised: Option<(Option<i64>, pulsus_promql::PromqlError)> = None;
         let mut gap: Vec<(SelectorId, SelectorFetchPlan)> = Vec::new();
         for (ask, rows) in asks.into_iter().zip(verdicts) {
             match rows?.into_iter().next() {
@@ -2348,8 +2342,8 @@ impl MetricsEngine {
         .await
     }
 
-    /// Issue #989 step P2: a matching node's verdict statement on the
-    /// one-point grid `at`, each side named by its fallback's series: a
+    /// Issue #989 step P2: a matching node's verdict statement at its grid
+    /// index `index`, each side named by its fallback's series: a
     /// listed fallback by its IDs where the ID statement was (step 8's
     /// `ListedIds`, members from the label table), a lookup fallback by its
     /// lookup. `None` when a side's form is not one the verdict can name
@@ -2360,7 +2354,7 @@ impl MetricsEngine {
         join: &super::grouped::JoinShape,
         spec: &super::grouped::MatchSpec,
         fallbacks: &[(SelectorId, Fallback)],
-        at: super::grouped::Grid,
+        index: u32,
     ) -> Option<Statement> {
         use super::render::names::{self, SideForm};
         let named = |sel: SelectorId| -> Option<(SideForm, &str, (i64, i64))> {
@@ -2395,10 +2389,10 @@ impl MetricsEngine {
         };
         let (lf, lids, lw) = named(join.lhs.selector)?;
         let (rf, rids, rw) = named(join.rhs.selector)?;
-        let (ls, rs) = (
-            super::shape::join_spec(&join.lhs),
-            super::shape::join_spec(&join.rhs),
-        );
+        let [ls, rs] = [&join.lhs, &join.rhs].map(|side| SideSpec {
+            grid: side.grid.point(index),
+            ..super::shape::join_spec(side)
+        });
         let side = |form, ids, spec, window| {
             render::NodeSide::new(
                 form,
@@ -2412,6 +2406,7 @@ impl MetricsEngine {
             )
         };
         let sides = [side(&lf, lids, &ls, lw), side(&rf, rids, &rs, rw)];
+        let at = join.grid().point(index);
         Some(render::match_verdict(cq, spec, join.bin, &sides, at))
     }
 
@@ -5346,7 +5341,7 @@ pub(super) fn read_window(
 ) -> (i64, i64) {
     let (lo, hi) = sel.fetch_window(params);
     match read_until {
-        Some(t) => (lo, hi.min(t - sel.offset_ms)),
+        Some(last_ms) => (lo, hi.min(sel.data_time(last_ms) as i64)),
         None => (lo, hi),
     }
 }
@@ -5449,8 +5444,8 @@ fn take_reply(
     // In step time: a selector read with an offset reads its data that much
     // earlier; one pinned by `@` reads the same data at every step, and cuts
     // none.
-    if let Some(built_at) = reply.built.filter(|_| sel.at_ms.is_none()) {
-        lower_built(built, built_at.saturating_add(sel.offset_ms));
+    if let (Some(built_at), Some(later)) = (reply.built, super::grouped::later_ms(sel)) {
+        lower_built(built, built_at.saturating_add(later));
     }
     if let Some(trace) = explain {
         trace.routed_reply(cq, id, reply.built);
@@ -5500,7 +5495,10 @@ struct VerdictAsk {
     stmt: Statement,
     /// The node's place in the plan.
     self_pos: usize,
-    t_ms: i64,
+    /// The step it raises at, by which the request's errors are ordered;
+    /// `None` for a node pinned by `@`, which the evaluator reads before the
+    /// first step.
+    t_ms: Option<i64>,
     spec: super::grouped::MatchSpec,
     one_name: String,
     fallbacks: Vec<(SelectorId, Fallback)>,
@@ -5829,10 +5827,19 @@ pub(super) struct LevelSide {
 
 /// Issue #836, P3-cut: whether a node's level sides read and report their
 /// built point: a grid of more than one point. A one-point grid (an instant
-/// query's, or a one-point range request) keeps main's statement and
-/// reports none. The one owner of that decision.
+/// query's, a one-point range request's, or a side pinned by `@`, which cuts
+/// no step) keeps main's statement and reports none. The one owner of that
+/// decision.
 pub(super) fn reads_built_point(grid: super::grouped::Grid) -> bool {
     grid.points > 1
+}
+
+/// Issue #989 step P7b: whether a node answers the steps of a range query,
+/// from their own windows or from the one window of an `@`: a node read at a
+/// level then has the forms a range query's has (P4b's grouped instant and
+/// P3b's tables).
+pub(super) fn over_steps(grid: super::grouped::Grid) -> bool {
+    reads_built_point(grid) || grid.is_pinned()
 }
 
 /// One side of a [`NodePlan`], in side order.
@@ -5841,6 +5848,8 @@ pub(super) struct SideSpec<'a> {
     pub(super) range_ms: i64,
     pub(super) scale: Option<f64>,
     pub(super) metric_name: &'a str,
+    /// The side's own grid, its selector's.
+    pub(super) grid: super::grouped::Grid,
 }
 
 /// P4b: what [`MetricsEngine::fit_node`] is given of a node, which its form
@@ -6468,16 +6477,19 @@ impl<'e, 'q, 'n> Sided<'e, 'q, 'n> {
                 n.max(1).saturating_mul(grid.points as usize)
                     > super::grouped::LISTED_SPLIT_SERIES_STEPS
             });
-        let level_lo = reads_built_point(grid)
-            .then(|| {
-                sides
-                    .iter()
-                    .filter_map(|s| s.level.as_ref().map(|l| l.window.0))
-                    .min()
+        // Each side's window start, in the node's data time.
+        let specs = form.specs();
+        let level_lo = sides
+            .iter()
+            .zip(&specs)
+            .filter(|(_, spec)| reads_built_point(spec.grid))
+            .filter_map(|(side, spec)| {
+                let level = side.level.as_ref()?;
+                Some(grid.told(spec.grid, level.window.0))
             })
-            .flatten();
+            .min();
         Sided {
-            specs: form.specs(),
+            specs,
             split,
             listed,
             level_lo,
@@ -6493,13 +6505,12 @@ impl<'e, 'q, 'n> Sided<'e, 'q, 'n> {
 
     /// The node's statement, built by `render::node` (issue #989 step
     /// 6.3a). Issue #810: a `Level` side reads its level from the fetch
-    /// window's start to the grid's end, cut at the window's end.
+    /// window's start to its grid's end, cut at the window's end.
     fn render_sides(&self, hist_parts: Option<&str>) -> Statement {
         #[cfg(test)]
         NODE_RENDERS.with(|n| n.set(n.get() + 1));
         let config = &self.at.engine.config;
         let grid = self.form.grid();
-        let grid_end = grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms;
         let node_sides: Vec<render::NodeSide<'_>> = self
             .sides
             .as_slice()
@@ -6519,10 +6530,10 @@ impl<'e, 'q, 'n> Sided<'e, 'q, 'n> {
                         .map(|level| super::render::grouped::LevelRead {
                             table: &level.table,
                             res_ms: level.res_ms,
-                            served: (level.window.0, grid_end.min(level.window.1)),
+                            served: (level.window.0, spec.grid.end_ms().min(level.window.1)),
                             // Issue #836: on a range grid, no step after the
                             // side's built point.
-                            built: reads_built_point(grid).then(|| {
+                            built: reads_built_point(spec.grid).then(|| {
                                 super::render::grouped::BuiltCut {
                                     shard: render::routed::shard_expr(config.distributed),
                                     shards: level.shards,
@@ -6545,11 +6556,11 @@ impl<'e, 'q, 'n> Sided<'e, 'q, 'n> {
 
     /// P3b, try 3: the node's statement with each side read from its
     /// external table; `None` unless the node is the in-cap node with its
-    /// lists moved (no other selector's part offered, a grid that reads its
-    /// built point, every side listed with a first-form fallback) and the
+    /// lists moved (no other selector's part offered, a grid of a range
+    /// query's steps, every side listed with a first-form fallback) and the
     /// text fits a request with tables.
     fn table_form(&mut self) -> Option<Statement> {
-        if self.conditions.droppable || !reads_built_point(self.form.grid()) {
+        if self.conditions.droppable || !over_steps(self.form.grid()) {
             return None;
         }
         let forms: Vec<super::render::names::SideForm> = self
@@ -6665,6 +6676,14 @@ pub(super) enum Rows {
 }
 
 impl NodeRows {
+    /// The node's grid.
+    fn grid(&self) -> super::grouped::Grid {
+        match &self.rows {
+            Rows::Instant { push, .. } => push.grid,
+            Rows::Range { push, .. } => push.grid,
+        }
+    }
+
     /// The node's answer. Its caller took every node whose own rows counted
     /// a histogram sample out ([`Fired::of`]).
     fn answer(
@@ -9269,12 +9288,20 @@ mod tests {
         use super::super::grouped::{
             Arm, Grid, JoinOp, JoinShape, JoinSide, MatchSpec, PushedRangeFn, RangeAggOp,
         };
+        let grid = Grid {
+            start_ms: 0,
+            step_ms: 60_000,
+            points: 3,
+            lookback_ms: 300_000,
+            later_ms: Some(0),
+        };
         let side = |selector: usize, name: &str| JoinSide {
             func: PushedRangeFn::Rate,
             selector,
             metric_name: name.to_string(),
             range_ms: 300_000,
             scale: None,
+            grid,
             arm: Arm::Raw,
         };
         JoinShape {
@@ -9284,12 +9311,6 @@ mod tests {
             bool_modifier: false,
             lhs: side(0, "a"),
             rhs: side(1, "b"),
-            grid: Grid {
-                start_ms: 0,
-                step_ms: 60_000,
-                points: 3,
-                lookback_ms: 300_000,
-            },
             matching: Some(MatchSpec {
                 on: true,
                 labels: vec!["job".to_string()],
@@ -9345,6 +9366,7 @@ mod tests {
             step_ms: 60_000,
             points: 3,
             lookback_ms: 300_000,
+            later_ms: Some(0),
         };
         let push = || GroupedPush {
             op: GroupedOp::Max,
@@ -9445,6 +9467,7 @@ mod tests {
                             step_ms: 60_000,
                             points: 3,
                             lookback_ms: 300_000,
+                            later_ms: Some(0),
                         },
                         range_ms: 300_000,
                     },
@@ -9497,6 +9520,7 @@ mod tests {
                 step_ms: 60_000,
                 points: 3,
                 lookback_ms: 300_000,
+                later_ms: Some(0),
             },
             expr_pos: 0,
             instant: false,
@@ -9585,6 +9609,7 @@ mod tests {
                 step_ms: 60_000,
                 points: 10,
                 lookback_ms: 300_000,
+                later_ms: Some(0),
             },
             expr_pos: 0,
             instant: false,
@@ -9638,6 +9663,7 @@ mod tests {
                 step_ms: 60_000,
                 points: 10,
                 lookback_ms: 300_000,
+                later_ms: Some(0),
             },
             expr_pos: 0,
             instant: false,
@@ -11784,6 +11810,7 @@ mod tests {
                         step_ms: 1,
                         points: 1,
                         lookback_ms: 300_000,
+                        later_ms: Some(0),
                     },
                     expr_pos: 0,
                     instant: true,
@@ -14185,8 +14212,8 @@ pub(super) mod verdict_tests {
             ),
             // A node's rows, told apart here by the evaluator alone; the
             // explain, elsewhere, takes a level instant's selector.
-            ("Rows::Instant {", &["answer", "of_instant"]),
-            ("Rows::Range {", &["run_push", "answer"]),
+            ("Rows::Instant {", &["grid", "answer", "of_instant"]),
+            ("Rows::Range {", &["run_push", "grid", "answer"]),
             (".answer(&token)", &["nodes_offloaded"]),
             // An instant's runs, direct or followed: one reader, given the
             // statement or none.
@@ -14461,6 +14488,7 @@ pub(super) mod verdict_tests {
     /// no larger than step 9b-6's (9b-4: 224 bytes, 8 of them the set its
     /// statement now holds), what it comes back as than step 9a's; and step
     /// 9b-7: a kept node's rows, held until they are evaluated, than theirs.
+    /// Step P7b: each holds a grid, 16 bytes larger.
     #[test]
     fn u9a_3_a_staged_push_is_no_larger() {
         let (pending, sent, kept) = (
@@ -14469,15 +14497,16 @@ pub(super) mod verdict_tests {
             std::mem::size_of::<super::NodeRows>(),
         );
         assert!(
-            pending <= 232 && sent <= 368 && kept <= 304,
+            pending <= 248 && sent <= 376 && kept <= 320,
             "StagedNode {pending} (9b-4 224), Sent {sent} (9a 368), NodeRows {kept} (9a 368)"
         );
     }
 
     /// **U9b4-2** (issue #989 step 9b-4): the staged record borrows
     /// nothing, and one node's dispatch, which holds the record while it
-    /// runs, is no larger than step 9b-3's 2,584 bytes (this toolchain, the
-    /// test profile), so a request of any number of nodes holds no more.
+    /// runs, is no larger than it needs (step 9b-3: 2,584 bytes; step P6a's
+    /// 2,536 and, for the grid of step P7b, 64 more; this toolchain, the test
+    /// profile), so a request of any number of nodes holds no more.
     #[test]
     fn u9b4_2_a_staged_nodes_dispatch_is_no_larger() {
         use super::{MatchJoin, MetricsEngine, SampleBudget, StagedNode};
@@ -14489,7 +14518,7 @@ pub(super) mod verdict_tests {
         }
         owned::<StagedNode>();
         let got = sent(|e, n, j, b| e.run_push(n, j, b));
-        assert!(got <= 2_552, "U9b4-2: {got} (9b-3 2,584)");
+        assert!(got <= 2_600, "U9b4-2: {got} (9b-3 2,584)");
     }
 
     /// **U9b1-1** (issue #989 step 9b-1): `fit_node` is the one fit of a
@@ -15311,7 +15340,9 @@ pub(crate) mod statement_tests {
         assert_eq!(size_of::<Statement>(), size_of::<String>(), "Statement");
         for (name, got, base) in [
             ("SelectorFetchPlan", size_of::<SelectorFetchPlan>(), 120),
-            ("StagedNode", size_of::<StagedNode>(), 240),
+            // Issue #989 steps P6a and P7b: + a fold's number and the grid's
+            // shift (16 bytes each).
+            ("StagedNode", size_of::<StagedNode>(), 248),
             ("RollupFetch", size_of::<RollupFetch>(), 168),
             // Issue #989 step P9: + part W's fact (8 bytes with padding).
             ("Again", size_of::<Again>(), 104),
@@ -15549,6 +15580,7 @@ pub(crate) mod statement_tests {
                 step_ms: 60_000,
                 points: 61,
                 lookback_ms: 300_000,
+                later_ms: Some(0),
             },
             range_ms: 300_000,
         };
@@ -15980,6 +16012,7 @@ pub(crate) mod statement_tests {
                 step_ms: 60_000,
                 points: 2,
                 lookback_ms: 300_000,
+                later_ms: Some(0),
             },
             range_ms: 300_000,
         };

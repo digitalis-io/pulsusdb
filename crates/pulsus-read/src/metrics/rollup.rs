@@ -660,16 +660,11 @@ fn fits(sel: &SelectorSpec, params: &PlanParams, use_: RollupUse, res: i64, buck
 }
 
 /// G2: every window of the selector ends on a bucket end of the level of
-/// width `res`: the `@` time less the offset, or `start` less the offset
-/// and the step, are whole numbers of buckets.
+/// width `res`: the time it is read at for the first step, and how far a
+/// step moves that time, are whole numbers of buckets.
 fn fits_time(sel: &SelectorSpec, params: &PlanParams, res: i64) -> bool {
-    match sel.at_ms {
-        Some(t) => (t - sel.offset_ms).rem_euclid(res) == 0,
-        None => {
-            (params.start_ms - sel.fetch.total_offset_ms).rem_euclid(res) == 0
-                && params.step_ms.rem_euclid(res) == 0
-        }
-    }
+    sel.data_time(params.start_ms).rem_euclid(i128::from(res)) == 0
+        && sel.data_step(params.step_ms).rem_euclid(res) == 0
 }
 
 /// Plan Q5: what keeps a selector on raw whatever its step and range.
@@ -1574,6 +1569,38 @@ mod tests {
             None,
             "under 720 s a rate needs `counter_buckets` buckets"
         );
+    }
+
+    /// **T-P7b-13** (issue #989 step P7b): the level is chosen for the time
+    /// the selector is read at: its first step's, or its `@`, less its
+    /// offset; a step off the buckets is no matter under an `@`.
+    #[test]
+    fn t_p7b_13_a_shifted_selectors_level_is_its_windows() {
+        let lv = defaults(5);
+        let pin = |ms: i64| format!("@ {}", ms / 1_000);
+        for (shift, step, want) in [
+            (String::new(), 12 * MIN, Some(720_000)),
+            ("offset 24m".into(), 12 * MIN, Some(720_000)),
+            ("offset -12m".into(), 12 * MIN, Some(720_000)),
+            ("offset 1m".into(), 12 * MIN, Some(60_000)),
+            ("offset 90s".into(), 12 * MIN, None),
+            ("offset 24m".into(), 90_000, None),
+            (pin(BASE), 90_000, Some(720_000)),
+            (pin(BASE + MIN), 90_000, Some(60_000)),
+            (
+                format!("{} offset 1m", pin(BASE + MIN)),
+                90_000,
+                Some(720_000),
+            ),
+            (format!("{} offset 90s", pin(BASE)), 90_000, None),
+        ] {
+            let query = format!("rate(x[12m] {shift})");
+            assert_eq!(
+                routed(&query, BASE, DAY, step, &lv),
+                want,
+                "{query}, {step}"
+            );
+        }
     }
 
     /// The range `round_counter_range` reads the query's one selector

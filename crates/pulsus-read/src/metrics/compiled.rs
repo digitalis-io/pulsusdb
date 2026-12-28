@@ -936,7 +936,6 @@ pub(crate) mod tests {
         "metrics/compiled.rs: super::rollup::resolution_for_span(params.end_ms - params.start_ms, params.step_ms, lv)",
         "metrics/exec.rs: (self.start_ms, self.end_ms, self.step_ms) == (other.start_ms, other.end_ms, other.step_ms)",
         "metrics/exec.rs: let (width_ms, until_ms) = (route.read_grid.step_ms, route.read_grid.end_ms);",
-        "metrics/exec.rs: let grid_end = grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms;",
         "metrics/exec.rs: pub step_ms: i64,",
         "metrics/exec.rs: step_ms: self.step_ms,",
         "metrics/explain.rs: super::rollup::duration_text(params.step_ms)",
@@ -946,12 +945,22 @@ pub(crate) mod tests {
         "metrics/grouped.rs: instant: params.step_ms == 0,",
         "metrics/grouped.rs: let (end_ms, eval_step) = (params.end_ms, params.step_ms);",
         "metrics/grouped.rs: let (step_ms, points) = if params.step_ms == 0 {",
-        "metrics/grouped.rs: let t_ms = push.grid.start_ms + gi as i64 * push.grid.step_ms;",
         "metrics/grouped.rs: pub step_ms: i64,",
         "metrics/grouped.rs: step_ms,",
-        "metrics/grouped.rs: step_ms: push.grid.step_ms,",
-        "metrics/grouped.rs: step_ms: push.grid.step_ms,",
         "metrics/render/grouped.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, \\",
+        // Issue #989 step P7b: a grid's end, the step its answer is read
+        // at, an `@`'s one point, and a join side's own grid.
+        "metrics/grouped.rs: Some(start_ms) => (start_ms, self.step_ms),",
+        "metrics/grouped.rs: let (start_ms, step_ms) = push.grid.answered();",
+        "metrics/grouped.rs: let (start_ms, step_ms) = push.grid.answered();",
+        "metrics/grouped.rs: let later = match params.step_ms {",
+        "metrics/grouped.rs: let t_ms = start_ms + gi as i64 * step_ms;",
+        "metrics/grouped.rs: self.start_ms + (i64::from(self.points) - 1) * self.step_ms",
+        "metrics/grouped.rs: step_ms: sel.data_step(params.step_ms),",
+        "metrics/grouped.rs: step_ms,",
+        "metrics/grouped.rs: step_ms,",
+        "metrics/render/grouped.rs: step_ms,",
+        "metrics/render/grouped.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n\"",
         // Issue #989 step P2: the one-point grid at a step, and the
         // verdict's header.
         "metrics/grouped.rs: start_ms: self.start_ms + i64::from(index) * self.step_ms,",
@@ -961,7 +970,6 @@ pub(crate) mod tests {
         "metrics/render/grouped.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, {lookback_ms} AS lookback,\\n\\",
         "metrics/render/grouped.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, {range_ms} AS range_ms{with_tail}",
         "metrics/render/grouped.rs: \"{start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n,\\n     {ids}\"",
-        "metrics/render/grouped.rs: grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms,",
         "metrics/render/grouped.rs: let mut with = format!(\"{start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n\");",
         "metrics/render/grouped.rs: step_ms,",
         "metrics/render/grouped.rs: step_ms,",
@@ -989,7 +997,7 @@ pub(crate) mod tests {
         "metrics/read_cache.rs: step_ms: p.step_ms,",
         "metrics/read_cache.rs: step_ms: p.step_ms,",
         "metrics/read_cache.rs: step_ms: p.step_ms,",
-        "metrics/rollup.rs: && params.step_ms.rem_euclid(res) == 0",
+        "metrics/rollup.rs: && sel.data_step(params.step_ms).rem_euclid(res) == 0",
         "metrics/rollup.rs: i128::from(params.step_ms),",
         "metrics/rollup.rs: if step_ms <= 0 || span_ms < 0 {",
         "metrics/rollup.rs: if super::promql_recent::Kind::of(params.step_ms) != super::promql_recent::Kind::Range {",
@@ -1006,7 +1014,6 @@ pub(crate) mod tests {
     const POINT_LINES: &[&str] = &[
         // P3-cut: the one owner of a node's built-point decision.
         "metrics/exec.rs: grid.points > 1",
-        "metrics/exec.rs: let grid_end = grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms;",
         "metrics/exec.rs: n.max(1).saturating_mul(grid.points as usize)",
     ];
 }

@@ -161,6 +161,7 @@ pub fn grouped_fetch(
         step_ms,
         points,
         lookback_ms,
+        ..
     } = grid;
     let (body, _) = run_body(
         tenant,
@@ -1005,6 +1006,7 @@ pub fn level_runs_fetch(
         step_ms,
         points,
         lookback_ms,
+        ..
     } = grid;
     let lit = TenantLit::of(tenant);
     let level = table_read(level_table, None, &lit);
@@ -1236,6 +1238,7 @@ pub fn grouped_fetch_by_mem(
         step_ms,
         points,
         lookback_ms,
+        ..
     } = grid;
     format!(
         "WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, {lookback_ms} AS lookback,\n\
@@ -1869,10 +1872,7 @@ pub fn group_key_expression(grouping: Option<&Grouping>) -> String {
 /// end]` — the oldest sample any of its windows holds, and the last grid
 /// point.
 pub fn range_window(grid: Grid, range_ms: i64) -> (i64, i64) {
-    (
-        grid.start_ms - range_ms,
-        grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms,
-    )
+    (grid.start_ms - range_ms, grid.end_ms())
 }
 
 /// `kahan_inc(inc, s, c)` (`pulsus_promql::math::kahan_inc`) inline: the
@@ -2045,6 +2045,7 @@ fn pick<'a>(
 /// `present`) or, where that side's scan saw no run row, its window start:
 /// [`super::super::grouped::observed`]'s rule, a side at a time.
 fn carrier_point<'a>(
+    grid: Grid,
     sides: [(&'a SideSql<'a>, &'a str, &'a str); 2],
 ) -> impl std::fmt::Display + 'a {
     std::fmt::from_fn(move |formatter| {
@@ -2053,7 +2054,9 @@ fn carrier_point<'a>(
                 .iter()
                 .filter(|(side, ..)| carries(side))
                 .filter_map(|(side, present, value)| {
-                    side.level.as_ref().map(|l| (l.served.0, *present, *value))
+                    let level = side.level.as_ref()?;
+                    let lo = grid.told(side.grid, level.served.0);
+                    Some((lo, *present, *value))
                 });
         let term = |f: &mut std::fmt::Formatter<'_>, (lo, present, value): (i64, &str, &str)| {
             write!(f, "if({present}, {value}, toFloat64({lo}))")
@@ -2260,6 +2263,8 @@ pub struct SideSql<'a> {
     pub range_ms: i64,
     /// A rounded `increase`'s factor, `asked / read`.
     pub scale: Option<f64>,
+    /// The side's own grid: its selector's window ends.
+    pub grid: Grid,
     /// The selector's fetch window `(lo, hi]`, which the histogram count
     /// reads.
     pub window: (i64, i64),
@@ -2341,8 +2346,9 @@ HAVING notEmpty(e)",
 /// by the rows' step indexes `e.5`/`e.6` (issue #913 part 5's scatter), its
 /// resets summed after the `arrayJoin`, and the rate or increase
 /// arithmetic split over two SELECTs. With a built point, no step after
-/// it. A level side is `rate` or `increase`.
-fn level_steps(side: &SideSql<'_>, level: &LevelRead<'_>) -> String {
+/// it. A level side is `rate` or `increase`. `ahead_ms` takes the point to
+/// the node's data time ([`Grid::ahead_of`]).
+fn level_steps(side: &SideSql<'_>, level: &LevelRead<'_>, ahead_ms: i64) -> String {
     let range = side.range_ms.to_string();
     let res = level.res_ms;
     let scan = level_scan(side.tenant, &side.series, level, &range);
@@ -2390,10 +2396,11 @@ fn level_steps(side: &SideSql<'_>, level: &LevelRead<'_>) -> String {
     if carry {
         let last = second.pop().expect("a value line");
         let value_text = last.strip_suffix(" AS v").expect("the value line names v");
-        second.push(format!(
-            "{} AS v",
-            pick(value_text, "toFloat64(built)", CARRIER_GI)
-        ));
+        let point = match ahead_ms {
+            0 => "toFloat64(built)".to_string(),
+            _ => format!("toFloat64(built + {ahead_ms})"),
+        };
+        second.push(format!("{} AS v", pick(value_text, point, CARRIER_GI)));
     }
     let (first, second) = (indent(first), indent(second));
     let zip = "arrayFilter(x -> x.1.1 > 0 AND x.2.1 > x.1.1, arrayZip(
@@ -2468,11 +2475,47 @@ pub fn raw_gather_within(
 /// Issue #579 part 4: `SERIES_STEPS` — one row per series and grid index,
 /// `fingerprint, gi, v`: a level side's from its level's rows
 /// ([`level_steps`], issue #967), a raw side's from its raw samples over the
-/// grid's windows.
-pub fn series_steps(side: &SideSql<'_>, grid: Grid) -> String {
+/// grid's windows. Issue #989 step P7b: a side whose grid is not the node's
+/// is the same text under its own grid's names, `gi` counting the same
+/// steps; one pinned by `@` in a node that is not answers at each of them.
+pub fn series_steps(side: &SideSql<'_>, grid: Grid) -> impl std::fmt::Display {
+    let steps = side_steps(side, side.grid, grid.ahead_of(side.grid));
+    // The text around `steps` is written where the statement is, not copied.
+    let repeated = side.grid.is_pinned() && !grid.is_pinned();
+    let own = (side.grid != grid).then_some(side.grid);
+    std::fmt::from_fn(move |formatter| {
+        if repeated {
+            let points = grid.points;
+            writeln!(
+                formatter,
+                "SELECT fingerprint, toUInt32(arrayJoin(range({points}))) AS gi, v FROM ("
+            )?;
+        }
+        if let Some(Grid {
+            start_ms,
+            step_ms,
+            points,
+            ..
+        }) = own
+        {
+            writeln!(
+                formatter,
+                "WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n"
+            )?;
+        }
+        formatter.write_str(&steps)?;
+        if repeated {
+            formatter.write_str("\n)")?;
+        }
+        Ok(())
+    })
+}
+
+/// [`series_steps`] on the side's own `grid`.
+fn side_steps(side: &SideSql<'_>, grid: Grid, ahead_ms: i64) -> String {
     // Issue #967: a level side works on its level's rows.
     if let Some(level) = &side.level {
-        return level_steps(side, level);
+        return level_steps(side, level, ahead_ms);
     }
     let range = side.range_ms.to_string();
     // Issue #810 (D1): a raw side reads its raw samples over the grid's
@@ -3011,10 +3054,13 @@ pub fn match_aggregate_fetch(
     let texts = match_texts(many, one, grouping, bin, bool_modifier, spec);
     let out = &texts.out;
     let carrier = carries(many) || carries(one);
-    let point = carrier_point([
-        (many, "notEmpty(many)", "many[1].2"),
-        (one, "notEmpty(one)", "one[1].2"),
-    ]);
+    let point = carrier_point(
+        grid,
+        [
+            (many, "notEmpty(many)", "many[1].2"),
+            (one, "notEmpty(one)", "one[1].2"),
+        ],
+    );
     let pairs = std::fmt::from_fn(|formatter| {
         if carrier {
             write!(
@@ -3390,7 +3436,10 @@ pub fn join_aggregate_fetch(
             }
         });
         // The carrier's value: each carrying side's point, the least of them.
-        let point = carrier_point([(lhs, "l.gi = grid_n", "l.v"), (rhs, "r.gi = grid_n", "r.v")]);
+        let point = carrier_point(
+            grid,
+            [(lhs, "l.gi = grid_n", "l.v"), (rhs, "r.gi = grid_n", "r.v")],
+        );
         let carried = carrier.then(|| pick(&val, point, JOIN_CARRIER));
         let head = std::fmt::from_fn(|formatter| match &carried {
             Some(v) => write!(
@@ -3806,6 +3855,7 @@ mod tests {
             step_ms: 15_000,
             points: 241,
             lookback_ms: 300_000,
+            later_ms: Some(0),
         }
     }
 
@@ -3922,6 +3972,7 @@ mod tests {
                 step_ms: 60_000,
                 points: 240,
                 lookback_ms: 300_000,
+                later_ms: Some(0),
             },
             (1_782_906_900_000, 1_782_921_600_000),
             op,
@@ -4211,6 +4262,7 @@ mod tests {
             step_ms: 60_000,
             points: 52,
             lookback_ms: 300_000,
+            later_ms: Some(0),
         }
     }
 
@@ -4573,7 +4625,117 @@ mod tests {
             step_ms: 120_000,
             points: 721,
             lookback_ms: 300_000,
+            later_ms: Some(0),
         }
+    }
+
+    /// **T-P7b-7** (issue #989 step P7b): a join side whose grid is not the
+    /// node's is its own statement under its own grid's names; one pinned in
+    /// a node that is not is repeated at each of the node's steps; the built
+    /// point a shifted side carries is told in the node's data time.
+    #[test]
+    fn t_p7b_7_a_join_side_is_read_on_its_own_grid() {
+        const WEEK: i64 = 604_800_000;
+        let node = t11_grid();
+        let earlier = Grid {
+            start_ms: T11_START - WEEK,
+            later_ms: Some(WEEK),
+            ..node
+        };
+        let pinned = Grid {
+            start_ms: T11_START - 1,
+            step_ms: 1,
+            points: 1,
+            later_ms: None,
+            ..node
+        };
+        let tenant = no_tenant();
+        let side = |grid, level| SideSql {
+            tenant: &tenant,
+            samples_table: "metric_samples",
+            labels_table: "metric_labels",
+            series: SideSeries::Ids { ids: "IDS" },
+            metric_name: "m",
+            func: PushedRangeFn::Rate,
+            range_ms: 300_000,
+            scale: None,
+            grid,
+            window: (grid.start_ms - 600_000, grid.end_ms()),
+            level,
+        };
+        let raw = |grid| side(grid, None);
+        assert!(
+            series_steps(&raw(node), node)
+                .to_string()
+                .starts_with("SELECT fingerprint, toUInt32(st.4)")
+        );
+        assert_eq!(
+            series_steps(&raw(earlier), node).to_string(),
+            format!(
+                "WITH {} AS grid_start, 120000 AS grid_step, 721 AS grid_n\n{}",
+                T11_START - WEEK,
+                series_steps(&raw(earlier), earlier)
+            )
+        );
+        assert_eq!(
+            series_steps(&raw(pinned), node).to_string(),
+            format!(
+                "SELECT fingerprint, toUInt32(arrayJoin(range(721))) AS gi, v FROM (\n\
+                 WITH {} AS grid_start, 1 AS grid_step, 1 AS grid_n\n{}\n)",
+                T11_START - 1,
+                series_steps(&raw(pinned), pinned)
+            )
+        );
+        // A level side's point: `built` in its statement and, where its scan
+        // saw no run row, its window's start.
+        let level = |grid: Grid| {
+            let window = (grid.start_ms - 600_000, grid.end_ms());
+            LevelRead {
+                served: window,
+                built: Some(BuiltCut {
+                    shard: "1",
+                    shards: 1,
+                }),
+                markers_hi: window.1,
+                ..t11_level()
+            }
+        };
+        let (own, moved) = (
+            side(node, Some(level(node))),
+            side(earlier, Some(level(earlier))),
+        );
+        let join = |lhs: &SideSql<'_>, rhs: &SideSql<'_>, grid| {
+            join_aggregate_fetch(
+                lhs,
+                rhs,
+                "metric_hist_samples",
+                None,
+                grid,
+                RangeAggOp::Sum,
+                JoinOp::of(BinOp::Div).expect("a pushed operator"),
+                false,
+                &Counts::default(),
+            )
+        };
+        let sql = join(&own, &moved, node);
+        assert_eq!(sql.matches("toFloat64(built)").count(), 1, "{sql}");
+        assert_eq!(
+            sql.matches("toFloat64(built + 604800000)").count(),
+            1,
+            "{sql}"
+        );
+        let lo = T11_START - 600_000;
+        let point = format!(
+            "least(if(l.gi = grid_n, l.v, toFloat64({lo})), if(r.gi = grid_n, r.v, toFloat64({lo})))"
+        );
+        assert_eq!(sql.matches(&point).count(), 1, "{sql}");
+        let sql = join(&moved, &moved, earlier);
+        assert_eq!(
+            sql.matches("WITH ").count(),
+            1,
+            "one shift is the node's: {sql}"
+        );
+        assert_eq!(sql.matches("toFloat64(built)").count(), 2, "{sql}");
     }
 
     /// The section `key` of the golden, which a script rendered from part
@@ -4654,6 +4816,7 @@ mod tests {
             func: PushedRangeFn::Rate,
             range_ms: 300_000,
             scale: None,
+            grid: t11_grid(),
             window,
             level: None,
         };
@@ -4690,6 +4853,7 @@ mod tests {
             func: PushedRangeFn::Rate,
             range_ms: 300_000,
             scale: None,
+            grid: grid(),
             window: T11_WINDOW,
             level,
         };
@@ -4834,6 +4998,7 @@ mod tests {
             func: PushedRangeFn::Rate,
             range_ms: 300_000,
             scale: None,
+            grid: t11_grid(),
             window: T11_WINDOW,
             level: Some(level),
         }
@@ -4848,7 +5013,7 @@ mod tests {
         let ids = t11_ids("p_rx_total");
         let first = t11_side(&tenant, &ids, t11_level());
         assert_eq!(
-            series_steps(&first, t11_grid()),
+            series_steps(&first, t11_grid()).to_string(),
             join_section("level_steps 60s"),
             "(a)"
         );
@@ -4862,7 +5027,7 @@ mod tests {
             },
         );
         assert_eq!(
-            series_steps(&second, t11_grid()),
+            series_steps(&second, t11_grid()).to_string(),
             join_section("level_steps 720s"),
             "(b)"
         );
@@ -4878,7 +5043,7 @@ mod tests {
             },
         );
         assert_eq!(
-            series_steps(&third, t11_grid()),
+            series_steps(&third, t11_grid()).to_string(),
             join_section("level_steps 60s built"),
             "(c)"
         );
@@ -4913,6 +5078,7 @@ mod tests {
             step_ms: 120_000,
             points: 5,
             lookback_ms: 300_000,
+            later_ms: Some(0),
         };
         let mode = grouping_of("by (mode)");
         let window = (T11_START - 300_000, T11_START + 4 * 120_000);
@@ -4939,6 +5105,7 @@ mod tests {
                 func: PushedRangeFn::Rate,
                 range_ms: 300_000,
                 scale: None,
+                grid: t11_grid(),
                 window,
                 level: Some(LevelRead {
                     table,
@@ -5013,11 +5180,12 @@ mod tests {
             func: PushedRangeFn::Rate,
             range_ms: 300_000,
             scale: None,
+            grid: t11_grid(),
             window: T11_WINDOW,
             level: Some(level),
         };
         assert_eq!(
-            series_steps(&side, t11_grid()),
+            series_steps(&side, t11_grid()).to_string(),
             join_section("series_steps 720s known"),
             "steps"
         );
@@ -5091,6 +5259,7 @@ mod tests {
                 func,
                 range_ms: 300_000,
                 scale: None,
+                grid: t11_grid(),
                 window: T11_WINDOW,
                 level,
             }
@@ -5186,6 +5355,7 @@ mod tests {
                 func: PushedRangeFn::Rate,
                 range_ms: 300_000,
                 scale: None,
+                grid: t11_grid(),
                 window: T11_WINDOW,
                 level: Some(t11_level()),
             }
@@ -5268,6 +5438,7 @@ mod tests {
                 func: PushedRangeFn::Rate,
                 range_ms: 300_000,
                 scale: None,
+                grid: t11_grid(),
                 window: T11_WINDOW,
                 level,
             };
@@ -5356,9 +5527,15 @@ mod tests {
         ];
         for (key, (many, one, lhs, rhs), grouping, op, bin, bool_modifier, spec) in &cases {
             let matched = join_section(key)
-                .replace("{SERIES_STEPS(M)}", &series_steps(many, t11_grid()))
+                .replace(
+                    "{SERIES_STEPS(M)}",
+                    &series_steps(many, t11_grid()).to_string(),
+                )
                 .replace("{MEMBERS(M)}", &members(many))
-                .replace("{SERIES_STEPS(O)}", &series_steps(one, t11_grid()))
+                .replace(
+                    "{SERIES_STEPS(O)}",
+                    &series_steps(one, t11_grid()).to_string(),
+                )
                 .replace("{MEMBERS(O)}", &members(one));
             let sentinel = sides_histograms(lhs, rhs);
             let want = aggregate_over(
@@ -5408,9 +5585,9 @@ mod tests {
                 - 1;
             let relation = lines[from..to]
                 .join("\n")
-                .replace("{SERIES_STEPS(M)}", &series_steps(many, at))
+                .replace("{SERIES_STEPS(M)}", &series_steps(many, at).to_string())
                 .replace("{MEMBERS(M)}", &members(many))
-                .replace("{SERIES_STEPS(O)}", &series_steps(one, at))
+                .replace("{SERIES_STEPS(O)}", &series_steps(one, at).to_string())
                 .replace("{MEMBERS(O)}", &members(one));
             let verdict = format!(
                 "WITH {} AS grid_start, 120000 AS grid_step, 1 AS grid_n\n\
@@ -5473,6 +5650,7 @@ mod tests {
                 step_ms: 15_000,
                 points: 10,
                 lookback_ms: 300_000,
+                later_ms: Some(0),
             },
             1_765_000_000_000 - 300_000,
             1_765_000_000_000 + 9 * 15_000,
@@ -5781,6 +5959,7 @@ mod tests {
                 func: PushedRangeFn::Rate,
                 range_ms: 300_000,
                 scale: None,
+                grid: range,
                 window: T11_WINDOW,
                 level: Some(LevelRead {
                     built,
@@ -6019,6 +6198,7 @@ mod tests {
             step_ms: 15_000,
             points: 1,
             lookback_ms: 300_000,
+            later_ms: Some(0),
         };
         let (lo, hi) = (grid.start_ms - grid.lookback_ms, grid.start_ms);
         for op in P4R_OPS {
@@ -6043,6 +6223,7 @@ mod tests {
             step_ms: 1,
             points: 1,
             lookback_ms: range.lookback_ms,
+            later_ms: Some(0),
         };
         let grids = [
             (
@@ -6163,12 +6344,14 @@ mod tests {
                 step_ms: 60_000,
                 points: 3,
                 lookback_ms: 300_000,
+                later_ms: Some(0),
             },
             Grid {
                 start_ms: 9_100_000_007,
                 step_ms: 1_000,
                 points: 2,
                 lookback_ms: 60_000,
+                later_ms: Some(0),
             },
         ];
         let bounds = |of_grid: &Grid| {
@@ -6235,6 +6418,7 @@ mod tests {
                     step_ms,
                     points,
                     lookback_ms,
+                    ..
                 } = *grid;
                 let gkey =
                     "arrayFilter(kv -> kv.1 IN ('k1'), JSONExtractKeysAndValues(l, 'String'))";
@@ -6355,6 +6539,7 @@ UNION ALL
             step_ms: 60_000,
             points,
             lookback_ms: 300_000,
+            later_ms: Some(0),
         };
         let end = |grid: Grid| grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms;
         let renders = |grid: Grid, lo: i64, hi: i64| {
@@ -6512,6 +6697,7 @@ UNION ALL
             func: PushedRangeFn::Rate,
             range_ms: 1_440_000,
             scale: None,
+            grid: t11_grid(),
             window,
             level: Some(LevelRead {
                 table: "metric_samples_720s_dist",
@@ -6577,6 +6763,7 @@ UNION ALL
             step_ms: 1_440_000,
             points: 5,
             lookback_ms: 300_000,
+            later_ms: Some(0),
         };
         level_aggregate_statement(
             &side,
@@ -6629,6 +6816,7 @@ UNION ALL
                 step_ms: 1_440_000,
                 points: 5,
                 lookback_ms: 300_000,
+                later_ms: Some(0),
             },
             RangeAggOp::Sum,
             &ScalarSteps::NONE,
@@ -6702,6 +6890,7 @@ UNION ALL
             step_ms: 1_440_000,
             points: 5,
             lookback_ms: 300_000,
+            later_ms: Some(0),
         };
         for grouping in [None, grouping_of("by (mode)")] {
             let sql = level_aggregate_fetch(
@@ -6824,6 +7013,7 @@ UNION ALL
             func: PushedRangeFn::Rate,
             range_ms: 300_000,
             scale: None,
+            grid: t11_grid(),
             window: T11_WINDOW,
             level: None,
         };
@@ -6947,6 +7137,7 @@ UNION ALL
                     func: PushedRangeFn::Rate,
                     range_ms: 300_000,
                     scale: None,
+                    grid: t11_grid(),
                     window: T11_WINDOW,
                     level,
                 }

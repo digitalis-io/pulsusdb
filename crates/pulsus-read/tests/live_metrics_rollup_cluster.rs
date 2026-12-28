@@ -1401,6 +1401,137 @@ async fn a_match_node_answers_on_two_shards() {
     .await;
 }
 
+/// **T-P7b-L3** (issue #989 step P7b): a shifted node answers on two shards
+/// as in process, with the label cache warm and never refreshed: a plain
+/// selector and a rate at a level and raw, joins of two shifts, one side
+/// pinned by `@` and carrying no built point; a match the evaluator refuses
+/// is refused with its text, a pinned node's before a later step's.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p7b_l3_a_shifted_node_answers_on_two_shards() {
+    if skipping() {
+        return;
+    }
+    let fixture = fixture(
+        pulsus_testkit::test_db("pulsus_read_it_rollup_cluster_p7b"),
+        &[("m", 0), ("n", 5000)],
+        false,
+    )
+    .await;
+    build_level_to(&fixture, fixture.hi - 2 * MIN).await;
+    let (cache, slot) = warm(&fixture).await;
+    let cold = cold_cache(&fixture).await;
+    let off = level_engine(&fixture, &cache, &slot, false, None).await;
+    let tenant = Tenant::from_header(None, false).expect("the empty tenant");
+    let params = MetricQueryParams {
+        start_ms: fixture.mid - 30 * MIN,
+        end_ms: fixture.hi,
+        step_ms: MIN,
+        peer_view: None,
+    };
+    let queries = [
+        "sum by (s) (rate(m[5m] offset 1h))",
+        "sum by (s) (rate(m[5m] offset 90s))",
+        "avg without (s) (rate(m[5m] offset -1m))",
+        "sum by (s) (rate(m[5m] @ end()))",
+        "sum by (s) (m offset 1h)",
+        "max by (s) (m @ start())",
+        "sum by (s) (rate(m[5m]) / rate(m[5m] offset 1h))",
+        "sum by (s) (rate(m[5m] offset 1h) / rate(n[5m]))",
+        "sum by (s) (rate(m[5m] offset 90s) * on (s) group_left rate(n[5m] offset -1m))",
+        "sum by (s) (rate(m[5m] @ end()) * on (s) group_left rate(n[5m] offset 1m))",
+        "sum by (s) (rate(m[5m]) / rate(n[5m] @ start()))",
+        "sum by (s) (rate(m[5m] @ start()) - rate(n[5m] @ end() offset 1m))",
+        "stddev(m offset 1h)",
+        "stdvar without (s) (rate(m[5m] offset 90s))",
+        "quantile(0.9, rate(m[5m] @ end()))",
+        "quantile(0.5, rate(m[5m]) / rate(m[5m] offset 1h))",
+        "sum(rate(m[5m] offset 5m) + ignoring (s) rate(n[5m]))",
+        "sum(rate(m[5m]) + ignoring (s) rate(n[5m] @ end()))",
+        "sum(rate(m[90s] offset 1s) + on () group_left rate(n[90s] @ end()))",
+        "sum(rate(m[90s] offset 1s) + ignoring (s) rate(n[90s])) \
+         + sum(rate(m[90s] @ end()) + on () rate(m[90s] @ end()))",
+    ];
+    let mut failures = Vec::new();
+    for (state, reader) in [("warm", &cache), ("cold", &cold)] {
+        let on = level_engine(&fixture, reader, &slot, true, None).await;
+        for query in queries {
+            let expr = parse(query).expect("parse");
+            let (pushed, evaluated) = tokio::join!(
+                on.query_explained(&tenant, &expr, &params),
+                off.query_explained(&tenant, &expr, &params)
+            );
+            match (pushed, evaluated) {
+                (Ok((pushed, _, explain)), Ok((evaluated, _, _))) => {
+                    if cells(&evaluated).is_empty() || cells(&pushed) != cells(&evaluated) {
+                        failures.push(format!(
+                            "{state} {query}: {} series pushed, {} in process, not equal",
+                            cells(&pushed).len(),
+                            cells(&evaluated).len()
+                        ));
+                    }
+                    let stages = stages(&explain);
+                    let node = stages.iter().any(|(name, sql)| {
+                        ["pushed_aggregate", "grouped_fetch"].contains(&&**name)
+                            && sql.contains("AS grid_start")
+                    });
+                    // A grouped instant over an unlisted selector at a level
+                    // is read in, shifted or not.
+                    let unlisted = state == "cold" && !query.contains("rate");
+                    if !node && !unlisted {
+                        failures.push(format!("{state} {query}: not pushed: {stages:#?}"));
+                    }
+                }
+                (pushed, evaluated) => {
+                    let (pushed, evaluated) = (
+                        pushed.map(|_| ()).map_err(|error| error.to_string()),
+                        evaluated.map(|_| ()).map_err(|error| error.to_string()),
+                    );
+                    if pushed != evaluated {
+                        failures.push(format!("{state} {query}: {pushed:?}, not {evaluated:?}"));
+                    }
+                }
+            }
+        }
+    }
+    // A series registered since the cache was filled: some of a name's series
+    // are looked up in the statement, which counts it already, read from
+    // the raw samples.
+    let unseen = [CcSeries {
+        metric: "m",
+        index: 90,
+        labels: r#"{"s":"new"}"#.to_string(),
+        value_type: 0,
+        first: fixture.hi - 99 * CC_SCRAPE,
+        last: fixture.hi,
+    }];
+    cc_register(&fixture, "", &unseen).await;
+    cc_land_samples(&fixture, "", &unseen, "toFloat64(n)", "1").await;
+    let instant = MetricQueryParams {
+        start_ms: fixture.hi,
+        step_ms: 0,
+        ..params
+    };
+    let expr = parse(r#"count(rate(m{s=~"1|new"}[5m] offset 90s))"#).expect("parse");
+    for (push, want) in [(true, 2.0), (false, 1.0)] {
+        let engine = level_engine(&fixture, &cache, &slot, push, None).await;
+        let got = engine.query(&tenant, &expr, &instant).await;
+        let counted = matches!(&got, Ok((QueryResult::Vector(samples), _))
+            if samples.len() == 1 && samples[0].value == want);
+        if !counted {
+            failures.push(format!("a new series, {push}: {got:?}, want {want}"));
+        }
+    }
+    exec(
+        &fixture.bootstrap,
+        &format!(
+            "DROP DATABASE IF EXISTS {} ON CLUSTER '{CLUSTER_NAME}' SYNC",
+            fixture.db
+        ),
+    )
+    .await;
+    assert!(failures.is_empty(), "T-P7b-L3:\n{}", failures.join("\n"));
+}
+
 // ------------------------------------------------------ issue #810, T6 / T28
 
 /// The fixture's `s` labels of the series whose first-level rows `node`
@@ -10785,6 +10916,7 @@ fn p4b_node_inputs(
         step_ms: num("AS grid_start, ", " AS grid_step")?,
         points: num("AS grid_step, ", " AS grid_n")? as u32,
         lookback_ms: num("AS grid_n, ", " AS lookback")?,
+        later_ms: Some(0),
     };
     let fps = p4b_between(sql, "CAST([", "], 'Array(UInt128)') AS fps")?
         .split(", ")
