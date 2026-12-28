@@ -27,7 +27,7 @@
 //!
 //! **And it is a characterization of the BUILDERS, not of what the server
 //! sends.** [`render`] calls `pulsus_promql::plan`,
-//! `metrics::grouped::pushed_nodes` and the statement builders directly.
+//! `metrics::stage::node_verdicts` and the statement builders directly.
 //! Measured at issue #548's base: inserting
 //! `let lower_excl = lower_excl + 1;` after `sel.fetch_window(..)` in
 //! `crates/pulsus-read/src/metrics/exec.rs` shifts every fetch window the
@@ -140,7 +140,7 @@ use sha2::{Digest, Sha256};
 use pulsus_model::{Fingerprint, FpLiteral};
 use pulsus_promql::{DEFAULT_LOOKBACK_MS, PlanParams, parse, plan};
 use pulsus_read::metrics::grouped::Grid;
-use pulsus_read::metrics::{grouped, render};
+use pulsus_read::metrics::{grouped, render, stage};
 
 /// The marker the writer emits before every statement, and the prefix the
 /// live corpus check splits on (issue #549).
@@ -287,7 +287,12 @@ fn render() -> String {
         // Issue #549: the same decision `exec` takes, so an eligibility
         // change reaches this golden.
         // Issue #579: any node, either shape.
-        let pushed = grouped::pushed_nodes(&query_plan, &params, true);
+        let no_arms = std::collections::HashMap::new();
+        let pushed: Vec<stage::PushShape> =
+            stage::node_verdicts(&query_plan, &params, true, &no_arms)
+                .into_iter()
+                .filter_map(Result::ok)
+                .collect();
         for (i, sel) in query_plan.selectors.iter().enumerate() {
             let (lo, hi) = sel.fetch_window(&params);
             out.push_str(&format!(
@@ -304,7 +309,7 @@ fn render() -> String {
                 // Issue #579: ONE statement per node, over both tables.
                 // Issue #989 step P8a: its series, numbered, are in the
                 // table sent beside it.
-                (Some(grouped::PushKind::Range(shape)), Some(name)) => {
+                (Some(stage::Stage::Range(shape)), Some(name)) => {
                     out.push_str(&format!(
                         "-- pushed op={:?} func={:?} grouping={:?}\n",
                         shape.op, shape.func, shape.grouping
@@ -337,7 +342,7 @@ fn render() -> String {
                 }
                 // ONE statement, over both tables, with the group ids
                 // stated above.
-                (Some(grouped::PushKind::Instant(shape)), Some(_)) => {
+                (Some(stage::Stage::Instant(shape)), Some(_)) => {
                     out.push_str(&format!("-- grouped op={:?} gids={GIDS:?}\n", shape.op));
                     emit(
                         &mut out,

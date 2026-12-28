@@ -1475,7 +1475,7 @@ impl MetricsEngine {
         // pushed leaves every line below exactly as it was. `node_verdicts`
         // is the sole reader of the engine's push switch and the sole owner
         // of the grid-overflow guard.
-        let mut candidates = Candidates::new(super::grouped::node_verdicts(
+        let mut candidates = Candidates::new(super::stage::node_verdicts(
             plan,
             &plan_params,
             self.push,
@@ -1596,8 +1596,12 @@ impl MetricsEngine {
             }
             // Stage P (design part 1 §4.3): what the selector is read as,
             // chosen once.
-            let Choice { shape } = super::shape::choose(taken, selector_id, &candidates, arms);
+            let Choice { shape, declined } =
+                super::shape::choose(taken, selector_id, &candidates, arms);
             if let Some(trace) = explain.as_mut() {
+                if let Some(why) = declined {
+                    trace.declined(why);
+                }
                 trace.shape(cq, &shape);
             }
             let own = match shape {
@@ -2093,19 +2097,22 @@ impl MetricsEngine {
             let round = Round::Raw;
             // The routing-off verdicts, once when a node is kept; the pushes
             // borrow their shapes.
-            let raw_nodes = if kept_again.is_empty() {
+            let mut raw_nodes = Candidates::new(if kept_again.is_empty() {
                 Vec::new()
             } else {
                 let raw_plan = round.plan(cq);
-                super::grouped::pushed_nodes(raw_plan, &raw_plan.params, self.push)
-            };
+                super::stage::node_verdicts(raw_plan, &raw_plan.params, self.push, &HashMap::new())
+            });
             let mut staged: Vec<StagedNode> = Vec::new();
             let mut raw_back: Vec<(SelectorId, SelectorFetchPlan)> = Vec::new();
             {
                 for (pos, records) in kept_again {
                     // A node the routing-off plan does not push (its grid
-                    // overflows) is read again raw, as before.
-                    let Some(node) = super::shape::node_at(raw_nodes.iter(), pos) else {
+                    // overflows) is read again raw, and says why.
+                    let Some(node) = super::shape::node_at(raw_nodes.nodes(), pos) else {
+                        if let Some(trace) = explain.as_mut() {
+                            trace.not_offered(raw_nodes.refusal(pos));
+                        }
                         again.extend(records.into_iter().map(|(s, r)| (s, r.into_again())));
                         continue;
                     };
@@ -2140,7 +2147,8 @@ impl MetricsEngine {
                 },
             )?;
             let explained = explain.is_some();
-            let pushes = self.run_pushes(&mut cq.nodes, raw_nodes.iter(), budget);
+            raw_nodes.keep_accepted();
+            let pushes = self.run_pushes(&mut cq.nodes, raw_nodes.nodes(), budget);
             let cq = &*cq;
             let selectors: Vec<SelectorId> = again.iter().map(|(selector, _)| *selector).collect();
             let rereads = join_all(again.into_iter().map(|(selector, a)| {
@@ -2621,7 +2629,7 @@ impl MetricsEngine {
     /// whose selector is read by `fallback` if its rows ask for it.
     fn raw_range_node<'n>(
         &self,
-        node: &super::grouped::PushShape,
+        node: &super::stage::PushShape,
         shape: &'n super::grouped::RangeShape,
         table: Arc<SeriesTable>,
         window: (i64, i64),
@@ -2657,7 +2665,7 @@ impl MetricsEngine {
     fn raw_instant_node<'n>(
         &self,
         cq: &CompiledQuery<'_>,
-        node: &super::grouped::PushShape,
+        node: &super::stage::PushShape,
         shape: &'n super::grouped::GroupedShape,
         name: &str,
         instant: super::shape::RawInstant,
@@ -2742,11 +2750,11 @@ impl MetricsEngine {
         &self,
         cq: &CompiledQuery<'_>,
         round: Round<'_>,
-        node: &'n super::grouped::PushShape,
+        node: &'n super::stage::PushShape,
         records: Vec<(SelectorId, KeptRead)>,
         table: Option<Arc<SeriesTable>>,
     ) -> Result<NodePlan<'n>, ReadError> {
-        use super::grouped::PushKind;
+        use super::stage::Stage;
         let selectors = &round.plan(cq).selectors;
         let mut kept = KeptSides::of(records);
         let named = |(naming, whole, (start_ms, end_ms)): Recorded| {
@@ -2754,20 +2762,20 @@ impl MetricsEngine {
             (window, RawNaming::Recorded(naming, whole))
         };
         Ok(match &node.kind {
-            PushKind::Range(shape) => {
+            Stage::Range(shape) => {
                 let (naming, _, window) = kept.take(shape.selector);
                 let table = table.expect("a range node's series");
                 let fallback = Fallback::Raw { naming, window };
                 self.raw_range_node(node, shape, table, window, fallback)
             }
-            PushKind::Join(j) => NodePlan::join(node, j, |id| {
+            Stage::Join(j) => NodePlan::join(node, j, |id| {
                 let (window, series) = named(kept.take(id));
                 self.raw_join_side(cq, &selectors[id], window, series)
             }),
             // P4b's level instant node: raw shape B, as the routing-off
             // request stages it: its list's members, else statement R by
             // its lookup inside it (P4a2's lookup push).
-            PushKind::Instant(shape) => {
+            Stage::Instant(shape) => {
                 let (naming, _, window) = kept.take(shape.selector);
                 let name = concrete_name(&selectors[shape.selector])?;
                 let instant = super::shape::raw_instant(shape, naming, name);
@@ -2784,7 +2792,7 @@ impl MetricsEngine {
         &self,
         cq: &CompiledQuery<'_>,
         round: Round<'_>,
-        node: &super::grouped::PushShape,
+        node: &super::stage::PushShape,
         records: Vec<(SelectorId, KeptRead)>,
         table: Option<Arc<SeriesTable>>,
         explain: Option<&mut Trace>,
@@ -3688,7 +3696,7 @@ impl MetricsEngine {
     /// it was staged from. Step 9b-5: the nodes are the compiled query's,
     /// the only [`StagedNodes`] there is, taken when this is called, so the
     /// query holds none of what is sent and is free to be read meanwhile.
-    fn run_pushes<'e, 'c, C: Iterator<Item = &'c super::grouped::PushShape> + Clone>(
+    fn run_pushes<'e, 'c, C: Iterator<Item = &'c super::stage::PushShape> + Clone>(
         &'e self,
         nodes: &mut StagedNodes,
         candidates: C,
@@ -6105,6 +6113,15 @@ impl OnEmpty<&'static Decline> {
     }
 }
 
+/// A plain metric's node at a level whose series are a lookup inside its
+/// selector's read ([`super::shape::choose`]).
+pub(super) const NODE_NOT_LISTED: Decline = Decline {
+    stage: NODE_STAGE,
+    reason: "declined: SeriesNotListed",
+    note: "the label cache does not list this selector's series; the selector \
+           takes its read at the level",
+};
+
 /// A raw grouped instant past the text cap (issue #904 part 2).
 const INSTANT_TOO_LARGE: Decline = Decline {
     stage: "grouped_push",
@@ -6874,8 +6891,8 @@ struct MatchJoin<'c> {
 
 impl<'c> MatchJoin<'c> {
     /// `node`'s, when it is a join with an explicit match.
-    fn of(node: &'c super::grouped::PushShape) -> Option<Self> {
-        let super::grouped::PushKind::Join(shape) = &node.kind else {
+    fn of(node: &'c super::stage::PushShape) -> Option<Self> {
+        let super::stage::Stage::Join(shape) = &node.kind else {
             return None;
         };
         let spec = shape.matching.as_ref()?;
@@ -13405,7 +13422,7 @@ pub(super) mod verdict_tests {
             ),
             // Issue #989 step P9's rows (plan-P9 §0, 9a's §2.1 layout).
             (
-                "pushed_nodes(raw_plan,",
+                "node_verdicts(raw_plan,",
                 "    async fn continue_reads(",
                 Some(1),
                 1,
@@ -13946,7 +13963,7 @@ pub(super) mod verdict_tests {
             ),
             (
                 product,
-                ".run_pushes(&mut cq.nodes, raw_nodes.iter(), budget)",
+                ".run_pushes(&mut cq.nodes, raw_nodes.nodes(), budget)",
                 &["continue_reads"],
             ),
             // A candidate by its place, for the restage and the dispatch.
@@ -14764,7 +14781,13 @@ pub(crate) mod statement_tests {
                 // `cq.plan` has fewer selectors: what reads it fails here.
                 assert!(cq.plan.selectors.len() < 2 && cq.plan != raw_plan);
                 cq.raw_plan = raw_plan.clone();
-                let nodes = super::super::grouped::pushed_nodes(&raw_plan, &raw_plan.params, true);
+                let raw_nodes = Candidates::new(super::super::stage::node_verdicts(
+                    &raw_plan,
+                    &raw_plan.params,
+                    true,
+                    &HashMap::new(),
+                ));
+                let nodes: Vec<_> = raw_nodes.nodes().collect();
                 let [node] = nodes.as_slice() else {
                     panic!("{query}: one node");
                 };

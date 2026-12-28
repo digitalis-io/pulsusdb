@@ -17,6 +17,7 @@ use super::rollup::Route;
 use super::route::Route as Routing;
 use super::series::{Found, Note, Taken};
 use super::shape::{Shape, StagedKind, StagedNode, StagedNodes};
+use super::stage::NodeDecline;
 use crate::ReadError;
 use crate::logql::explain::{ExplainStage, PlanExplain};
 use crate::logql::plan::{RouteChoice, RoutingDecision};
@@ -139,8 +140,9 @@ impl Trace {
         self.out.rollup = false;
     }
 
-    /// Issue #549: the aggregate nodes not offered to the database.
-    pub(super) fn not_offered(&mut self, reasons: impl Iterator<Item = impl std::fmt::Debug>) {
+    /// Issue #549: the aggregates [`super::stage::Stage::of`] keeps from the
+    /// database.
+    pub(super) fn not_offered(&mut self, reasons: impl IntoIterator<Item = NodeDecline>) {
         for reason in reasons {
             self.stage(
                 NODE_STAGE,
@@ -721,7 +723,11 @@ mod tests {
         for (text, call, want) in [
             (exec, "trace.routed(", &["query_inner_facts"][..]),
             (exec, "trace.evaluated_raw(", &["query_inner_facts"]),
-            (exec, "trace.not_offered(", &["read_selectors"]),
+            (
+                exec,
+                "trace.not_offered(",
+                &["read_selectors", "continue_reads"],
+            ),
             (series, "trace.listed_as_of_now(", &["split"]),
             // Statement 1, and a range node's two lookups (step P8a).
             (series, "trace.lookup(", &["split"; 3]),
@@ -736,7 +742,11 @@ mod tests {
                 &["read_selectors", "stage_round", "decline_node"],
             ),
             (exec, "trace.node(", &["stage_round"]),
-            (exec, "trace.declined(", &["stage_round", "decline_node"]),
+            (
+                exec,
+                "trace.declined(",
+                &["read_selectors", "stage_round", "decline_node"],
+            ),
             (exec, "trace.first_reads(", &["read_selectors"]),
             (exec, "continuation_entry(", &[]),
             (explain, "continuation_entry(", &["first_reads"]),

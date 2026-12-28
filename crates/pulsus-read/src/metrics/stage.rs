@@ -1,16 +1,105 @@
-//! May an aggregate be worked out in the database, and if not, why.
+//! May an aggregate be worked out in the database, and if not, why:
+//! [`Stage::of`], asked once for each aggregate of the query before its
+//! series are looked for. Once they are known a node can still be read in:
+//! those reasons are `exec.rs`'s `Decline` records.
 
-#[cfg(test)]
 use std::collections::HashMap;
 
-#[cfg(test)]
-use pulsus_promql::{PlanExpr, PlanParams, SelectorId, plan::for_each_child};
+use pulsus_promql::eval::binop;
+use pulsus_promql::plan::{RangeSource, for_each_child};
+use pulsus_promql::{Grouping, PlanExpr, PlanParams, QueryPlan, SelectorId, SelectorSpec};
 
-#[cfg(test)]
-use super::grouped::{Arm, Operand};
-pub use super::grouped::{NodeDecline, PushKind as Stage, PushShape, node_verdicts};
+use super::grouped::{
+    Arm, GroupedOp, GroupedShape, JoinOp, JoinShape, JoinSide, MatchSpec, PushedRangeFn,
+    RangeAggOp, RangeShape, ScalarStep, ScalarSteps, by_name, constant_of, grid_of, increase_scale,
+    range_grid_of,
+};
 
-/// What is said of one aggregate of the query.
+/// What the database works out for one aggregate. [`Stage::of`] is the one
+/// place that says so.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stage {
+    /// Shape A: plan section 3.1.
+    Range(RangeShape),
+    /// Shape B: issue #549's grouped instant read, at any node.
+    Instant(GroupedShape),
+    /// Shape C: part 4. Boxed: each side has its own grid (step P7b), and
+    /// a node of another kind does not hold it.
+    Join(Box<JoinShape>),
+}
+
+/// Issue #579: one `Aggregate` node the database can answer, keyed by its
+/// `self_pos` — the key the evaluator looks the answer up by.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PushShape {
+    pub self_pos: usize,
+    pub kind: Stage,
+}
+
+impl PushShape {
+    /// The first selector under this node: shape C's left side.
+    pub fn selector(&self) -> SelectorId {
+        match &self.kind {
+            Stage::Range(r) => r.selector,
+            Stage::Instant(g) => g.selector,
+            Stage::Join(j) => j.lhs.selector,
+        }
+    }
+
+    /// Every selector under this node, in written order, without
+    /// allocating: a join's left side then its right, else the one
+    /// selector.
+    pub fn selector_ids(&self) -> impl Iterator<Item = SelectorId> + '_ {
+        let (first, rhs) = match &self.kind {
+            Stage::Join(j) => {
+                let [lhs, rhs] = j.sides();
+                (lhs.selector, Some(rhs.selector))
+            }
+            _ => (self.selector(), None),
+        };
+        std::iter::once(first).chain(rhs)
+    }
+
+    /// Every selector under this node, in written order.
+    pub fn selectors(&self) -> Vec<SelectorId> {
+        self.selector_ids().collect()
+    }
+}
+
+/// Why an aggregate is read in and worked out in this process, by its name
+/// in explain. [`Stage::of`] gives it, from the query, its times and each
+/// selector's arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeDecline {
+    /// An aggregation no statement computes, `quantile` with a number that
+    /// is not one from 0 to 1 at every step, or one over another aggregate.
+    Aggregation,
+    /// A range function other than `rate`, `irate` or `increase`.
+    RangeFunction,
+    /// A function no statement computes over its series.
+    Function,
+    /// The selector is not plain: a subquery's, `anchored` or `smoothed`,
+    /// `info()`'s, under `histogram_count`, `histogram_sum` or
+    /// `histogram_avg`, a metric name with another matcher on the name, or
+    /// one of a pair without a metric name.
+    Selector,
+    /// `by (__name__)` over a range function.
+    NameGrouping,
+    /// The grid's arithmetic would overflow in the database.
+    GridOverflow,
+    /// An operator no statement computes, or one between two vectors that
+    /// are not both a range function.
+    Operator,
+    /// `fill` in a vector match.
+    Matching,
+    /// An operand that is a number not worked out beforehand: one that can
+    /// change with the step, or `pi()`.
+    Parameter,
+    /// A plain metric read at a level for one point.
+    LevelPoint,
+}
+
+/// What [`Stage::of`] says of one aggregate of the query.
 pub type Verdict = Result<PushShape, Refused>;
 
 /// An aggregate read in: its place in the query (`self_pos`), which
@@ -19,6 +108,366 @@ pub type Verdict = Result<PushShape, Refused>;
 pub struct Refused {
     pub self_pos: Option<usize>,
     pub why: NodeDecline,
+}
+
+/// Issue #989 step P5c: what an aggregate is over: `leaf`, and the numbers
+/// applied to its value, or the decline for an operator no statement
+/// computes.
+struct Operand<'e> {
+    leaf: &'e PlanExpr,
+    steps: Result<ScalarSteps, NodeDecline>,
+}
+
+impl<'e> Operand<'e> {
+    /// The one reader of an aggregate's child. A binary expression with a
+    /// number on one side is a step over the other; one with a number on
+    /// neither side, or on both, is a leaf.
+    fn of(expr: &'e PlanExpr) -> Self {
+        let mut leaf = expr;
+        let mut steps = Vec::new();
+        let mut declined = None;
+        while let PlanExpr::Binary {
+            op: bin,
+            lhs,
+            rhs,
+            bool_modifier,
+            ..
+        } = leaf
+        {
+            let (number, number_on_left, inner) = match (constant_of(lhs), constant_of(rhs)) {
+                (None, Some(number)) => (number, false, lhs),
+                (Some(number), None) => (number, true, rhs),
+                (None, None) | (Some(_), Some(_)) => break,
+            };
+            match JoinOp::of(*bin) {
+                Ok(op) => steps.push(ScalarStep {
+                    op,
+                    number,
+                    number_on_left,
+                    bool_modifier: *bool_modifier,
+                    drops_name: binop::vector_scalar_drops_name(*bin, *bool_modifier),
+                }),
+                Err(decline) => declined = Some(decline),
+            }
+            leaf = inner;
+        }
+        // Read from the outside in; applied from the inside out.
+        steps.reverse();
+        Operand {
+            leaf,
+            steps: match declined {
+                Some(decline) => Err(decline),
+                None => Ok(ScalarSteps::of(steps)),
+            },
+        }
+    }
+}
+
+/// What [`Stage::of`] reads beside the aggregate: the query's selectors and
+/// times, and each selector's arm.
+pub struct Asked<'q> {
+    pub plan: &'q QueryPlan,
+    pub params: &'q PlanParams,
+    pub arms: &'q HashMap<SelectorId, Arm>,
+}
+
+impl<'q> Asked<'q> {
+    /// A selector's arm; one the caller did not decide is `Raw`.
+    fn arm(&self, id: SelectorId) -> Arm {
+        self.arms.get(&id).cloned().unwrap_or(Arm::Raw)
+    }
+
+    /// The plain selector a range function reads.
+    fn ranged(&self, source: &RangeSource) -> Result<Ranged<'q>, NodeDecline> {
+        let RangeSource::Selector(id) = source else {
+            return Err(NodeDecline::Selector);
+        };
+        let selector = &self.plan.selectors[*id];
+        let (metric_name, range_ms) = plain_metric_name(selector)
+            .zip(selector.range_ms)
+            .ok_or(NodeDecline::Selector)?;
+        Ok(Ranged {
+            selector,
+            metric_name,
+            range_ms,
+        })
+    }
+}
+
+/// A plain selector under a range function.
+struct Ranged<'q> {
+    selector: &'q SelectorSpec,
+    metric_name: Option<String>,
+    range_ms: i64,
+}
+
+impl Stage {
+    /// Whether the database works out `node`, and as what, or why it is read
+    /// in, with its place; `None` when `node` is no aggregate. The one place
+    /// that decides it from the query.
+    pub fn of(node: &PlanExpr, asked: &Asked<'_>) -> Option<Verdict> {
+        match node {
+            PlanExpr::Aggregate {
+                op,
+                expr,
+                param,
+                grouping,
+                self_pos,
+                expr_pos,
+                ..
+            } => {
+                let self_pos = *self_pos;
+                let stage = RangeAggOp::of(*op, param.as_deref())
+                    .ok_or(NodeDecline::Aggregation)
+                    .and_then(|op| Self::over(op, expr, grouping.as_ref(), *expr_pos, asked));
+                Some(match stage {
+                    Ok(kind) => Ok(PushShape { self_pos, kind }),
+                    Err(why) => Err(Refused {
+                        self_pos: Some(self_pos),
+                        why,
+                    }),
+                })
+            }
+            // Its groups are made from the values.
+            PlanExpr::CountValues { .. } => Some(Err(Refused {
+                self_pos: None,
+                why: NodeDecline::Aggregation,
+            })),
+            _ => None,
+        }
+    }
+
+    /// `op` over `expr`. **No `_` arm**: what an aggregate over a new kind of
+    /// expression is, is said here before it compiles.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn over(
+        op: RangeAggOp,
+        expr: &PlanExpr,
+        grouping: Option<&Grouping>,
+        expr_pos: usize,
+        asked: &Asked<'_>,
+    ) -> Result<Stage, NodeDecline> {
+        let params = asked.params;
+        let instant = params.step_ms == 0;
+        let Operand { leaf, steps } = Operand::of(expr);
+        match leaf {
+            PlanExpr::Selector(id) => {
+                let selector = &asked.plan.selectors[*id];
+                let metric_name = plain_metric_name(selector)
+                    .filter(|_| selector.range_ms.is_none())
+                    .ok_or(NodeDecline::Selector)?;
+                let steps = steps?;
+                let grid = grid_of(selector, params).ok_or(NodeDecline::GridOverflow)?;
+                let at_level = matches!(asked.arms.get(id), Some(Arm::Level(_)));
+                if at_level && !super::exec::over_steps(grid) {
+                    return Err(NodeDecline::LevelPoint);
+                }
+                Ok(Stage::Instant(GroupedShape {
+                    op: GroupedOp::of(op, !steps.is_empty()),
+                    steps,
+                    selector: *id,
+                    metric_name,
+                    grouping: grouping.cloned(),
+                    grid,
+                    expr_pos,
+                    instant,
+                }))
+            }
+            PlanExpr::RangeFn { func, source, .. } => {
+                let func = PushedRangeFn::of(*func).ok_or(NodeDecline::RangeFunction)?;
+                let Ranged {
+                    selector,
+                    metric_name,
+                    range_ms,
+                } = asked.ranged(source)?;
+                // The output's name channel is the group key's, which the
+                // group's number does not carry.
+                if by_name(grouping) {
+                    return Err(NodeDecline::NameGrouping);
+                }
+                let steps = steps?;
+                let grid =
+                    range_grid_of(selector, params, range_ms).ok_or(NodeDecline::GridOverflow)?;
+                Ok(Stage::Range(RangeShape {
+                    op,
+                    steps,
+                    func,
+                    selector: selector.id,
+                    metric_name,
+                    grouping: grouping.cloned(),
+                    grid,
+                    range_ms,
+                    instant,
+                    arm: asked.arm(selector.id),
+                }))
+            }
+            PlanExpr::Binary {
+                scalar_operand: true,
+                ..
+            } => Err(NodeDecline::Parameter),
+            PlanExpr::Binary {
+                op: operator,
+                lhs,
+                rhs,
+                bool_modifier,
+                matching,
+                group,
+                fill,
+                ..
+            } => {
+                // Two range functions, and no number applied to their result.
+                let (
+                    PlanExpr::RangeFn {
+                        func: lhs_func,
+                        source: lhs_source,
+                        ..
+                    },
+                    PlanExpr::RangeFn {
+                        func: rhs_func,
+                        source: rhs_source,
+                        ..
+                    },
+                    true,
+                ) = (lhs.as_ref(), rhs.as_ref(), steps?.is_empty())
+                else {
+                    return Err(NodeDecline::Operator);
+                };
+                let (lhs_func, rhs_func) = PushedRangeFn::of(*lhs_func)
+                    .zip(PushedRangeFn::of(*rhs_func))
+                    .ok_or(NodeDecline::RangeFunction)?;
+                // A side, or `None` where its grid would overflow: the last
+                // reason of all.
+                let side = |func, source| {
+                    let Ranged {
+                        selector,
+                        metric_name,
+                        range_ms,
+                    } = asked.ranged(source)?;
+                    let metric_name = metric_name.ok_or(NodeDecline::Selector)?;
+                    let grid = range_grid_of(selector, params, range_ms);
+                    Ok(grid.map(|grid| JoinSide {
+                        func,
+                        selector: selector.id,
+                        metric_name,
+                        range_ms,
+                        scale: increase_scale(func, selector),
+                        arm: asked.arm(selector.id),
+                        grid,
+                    }))
+                };
+                let sides = (side(lhs_func, lhs_source)?, side(rhs_func, rhs_source)?);
+                if by_name(grouping) {
+                    return Err(NodeDecline::NameGrouping);
+                }
+                let bin = JoinOp::of(*operator)?;
+                if *fill != pulsus_promql::FillValues::default() {
+                    return Err(NodeDecline::Matching);
+                }
+                let (lhs, rhs) = sides.0.zip(sides.1).ok_or(NodeDecline::GridOverflow)?;
+                // `None` for the default matching.
+                let explicit = matching.on
+                    || !matching.labels.is_empty()
+                    || *group != pulsus_promql::Group::OneToOne;
+                Ok(Stage::Join(Box::new(JoinShape {
+                    op,
+                    grouping: grouping.cloned(),
+                    bin,
+                    bool_modifier: *bool_modifier,
+                    lhs,
+                    rhs,
+                    matching: explicit.then(|| MatchSpec {
+                        on: matching.on,
+                        labels: matching.labels.clone(),
+                        group: group.clone(),
+                    }),
+                })))
+            }
+            PlanExpr::OverTime { .. } | PlanExpr::OverTimeParam { .. } => {
+                Err(NodeDecline::RangeFunction)
+            }
+            PlanExpr::Aggregate { .. } | PlanExpr::CountValues { .. } => {
+                Err(NodeDecline::Aggregation)
+            }
+            PlanExpr::SetOp { .. } => Err(NodeDecline::Operator),
+            PlanExpr::Info { .. } => Err(NodeDecline::Selector),
+            PlanExpr::MathFn { .. }
+            | PlanExpr::DateFn { .. }
+            | PlanExpr::Timestamp { .. }
+            | PlanExpr::Absent { .. }
+            | PlanExpr::AbsentOverTime { .. }
+            | PlanExpr::VectorOf { .. }
+            | PlanExpr::Sort { .. }
+            | PlanExpr::SortByLabel { .. }
+            | PlanExpr::LabelReplace { .. }
+            | PlanExpr::LabelJoin { .. }
+            | PlanExpr::HistogramQuantile { .. }
+            | PlanExpr::HistogramQuantiles { .. }
+            | PlanExpr::HistogramAccessor { .. }
+            | PlanExpr::HistogramFraction { .. } => Err(NodeDecline::Function),
+            // Numbers, a string and a bare range: the parser puts none of
+            // them under an aggregate.
+            PlanExpr::Scalar(_)
+            | PlanExpr::Time
+            | PlanExpr::ScalarFn { .. }
+            | PlanExpr::ScalarOf { .. }
+            | PlanExpr::StringLiteral(_)
+            | PlanExpr::RangeVector { .. } => Err(NodeDecline::Function),
+        }
+    }
+}
+
+/// Every aggregate of the query with what [`Stage::of`] says of it, in the
+/// order [`for_each_child`] meets them, a subquery's inner ones too. One
+/// under an aggregate the database works out is part of that one, and is
+/// not asked about.
+pub fn node_verdicts(
+    plan: &QueryPlan,
+    params: &PlanParams,
+    push: bool,
+    arms: &HashMap<SelectorId, Arm>,
+) -> Vec<Verdict> {
+    // The switch is read HERE and nowhere else in this module or in
+    // `render::grouped`.
+    if !push {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    walk(&plan.root, &Asked { plan, params, arms }, &mut out);
+    out
+}
+
+/// Asks about `parent` and goes on to its children, unless the database
+/// works it out: everything below it is the database's then.
+fn walk(parent: &PlanExpr, asked: &Asked<'_>, out: &mut Vec<Verdict>) {
+    if let Some(verdict) = Stage::of(parent, asked) {
+        let pushed = verdict.is_ok();
+        out.push(verdict);
+        if pushed {
+            return;
+        }
+    }
+    for_each_child(parent, &mut |child| walk(child, asked, out));
+}
+
+/// `None` when the selector is not PLAIN: an enclosing subquery, the
+/// `info()` family, a histogram-stats reduction, either extended-range
+/// modifier, or a concrete name that also carries `__name__` matchers. An
+/// `offset` or an `@` is its grid's ([`grid_of`]). Otherwise its concrete
+/// name, or `Some(None)` for a selector with no concrete name — a `__name__`
+/// regex or label matchers only, which the multi-name fan-out resolves (issue
+/// #579 part 2). The range is the caller's to check.
+fn plain_metric_name(selector: &SelectorSpec) -> Option<Option<String>> {
+    let name = selector.metric_name.clone();
+    if (name.is_some() && !selector.name_matchers.is_empty())
+        || selector.in_subquery
+        || selector.info_family
+        || selector.histogram_stats
+        || selector.anchored
+        || selector.smoothed
+    {
+        return None;
+    }
+    Some(name)
 }
 
 #[cfg(test)]

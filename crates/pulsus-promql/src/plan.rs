@@ -955,6 +955,9 @@ pub enum PlanExpr {
         lhs: Box<PlanExpr>,
         rhs: Box<PlanExpr>,
         bool_modifier: bool,
+        /// Whether an operand is a number, by the parser's type: then the
+        /// matching below is the default one, and says nothing.
+        scalar_operand: bool,
         matching: Matching,
         /// Issue #70 (M6-07): one-to-one (the M2 default) or the
         /// `group_left`/`group_right` many-to-one cardinality with its
@@ -1584,13 +1587,13 @@ fn assign_rollup_use(root: &PlanExpr, selectors: &mut [SelectorSpec]) {
 }
 
 /// Every direct child expression of `expr`, a subquery source's inner
-/// expression included.
-pub fn for_each_child(expr: &PlanExpr, visit: &mut dyn FnMut(&PlanExpr)) {
-    let source = |s: &RangeSource, f: &mut dyn FnMut(&PlanExpr)| {
-        if let RangeSource::Subquery(sq) = s {
-            f(&sq.inner);
+/// expression included: the one list of what stands under an expression.
+pub fn for_each_child<'q>(expr: &'q PlanExpr, visit: &mut dyn FnMut(&'q PlanExpr)) {
+    fn source<'q>(range_source: &'q RangeSource, visit: &mut dyn FnMut(&'q PlanExpr)) {
+        if let RangeSource::Subquery(subquery) = range_source {
+            visit(&subquery.inner);
         }
-    };
+    }
     match expr {
         PlanExpr::Selector(_)
         | PlanExpr::Time
@@ -3465,6 +3468,7 @@ fn plan_binary(planner: &mut Planner, bin: &BinaryExpr) -> Result<PlanExpr, Prom
         lhs: Box::new(lhs),
         rhs: Box::new(rhs),
         bool_modifier,
+        scalar_operand,
         matching,
         group,
         fill,
@@ -3526,6 +3530,7 @@ fn plan_expr(planner: &mut Planner, expr: &Expr) -> Result<PlanExpr, PromqlError
                 lhs: Box::new(operand),
                 rhs: Box::new(PlanExpr::Scalar(-1.0)),
                 bool_modifier: false,
+                scalar_operand: true,
                 matching: Matching::default_ignoring_none(),
                 group: Group::OneToOne,
                 fill: FillValues::default(),
