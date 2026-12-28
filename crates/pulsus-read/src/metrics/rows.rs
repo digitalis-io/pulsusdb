@@ -103,21 +103,21 @@ mod tests {
 
     #[test]
     fn series_row_derives_are_usable() {
-        let a = SeriesRow {
+        let row = SeriesRow {
             fingerprint: Fingerprint::from_raw(1),
             metric_name: "up".to_string(),
             labels: "{}".to_string(),
         };
-        let b = a.clone();
-        assert_eq!(a, b);
+        let copy = row.clone();
+        assert_eq!(row, copy);
     }
 
     #[test]
     fn metric_name_row_derives_are_usable() {
-        let a = MetricNameRow {
+        let row = MetricNameRow {
             metric_name: "up".to_string(),
         };
-        let b = a.clone();
-        assert_eq!(a, b);
+        let copy = row.clone();
+        assert_eq!(row, copy);
     }
 }

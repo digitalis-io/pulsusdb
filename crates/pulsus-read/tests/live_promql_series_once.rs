@@ -155,24 +155,27 @@ struct Spec {
     sampled: bool,
 }
 
-fn pairs(p: &[(&str, String)]) -> Vec<(String, String)> {
-    p.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+fn pairs(given: &[(&str, String)]) -> Vec<(String, String)> {
+    given
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.clone()))
+        .collect()
 }
 
 /// The design's section 6 series.
 fn specs() -> Vec<Spec> {
     let mut out = Vec::new();
-    for s in 0..12u64 {
+    for nth in 0..12u64 {
         let labels = pairs(&[
             ("job", "api".to_string()),
-            ("k", format!("v{}", s % 3)),
-            ("i", s.to_string()),
+            ("k", format!("v{}", nth % 3)),
+            ("i", nth.to_string()),
         ]);
         out.push(Spec {
             name: "f913_total",
             labels: labels.clone(),
             org: "",
-            value: Some((s + 1) as f64),
+            value: Some((nth + 1) as f64),
             sampled: true,
         });
         out.push(Spec {
@@ -183,39 +186,39 @@ fn specs() -> Vec<Spec> {
             sampled: true,
         });
     }
-    for s in 0..6u64 {
+    for nth in 0..6u64 {
         out.push(Spec {
             name: "f913b_total",
             labels: pairs(&[
                 ("job", "api".to_string()),
-                ("k", format!("v{}", s % 3)),
-                ("i", s.to_string()),
+                ("k", format!("v{}", nth % 3)),
+                ("i", nth.to_string()),
             ]),
             org: "",
             value: Some(2.0),
             sampled: true,
         });
     }
-    for s in 0..2u64 {
+    for nth in 0..2u64 {
         out.push(Spec {
             name: "f913_hist",
-            labels: pairs(&[("job", "api".to_string()), ("i", s.to_string())]),
+            labels: pairs(&[("job", "api".to_string()), ("i", nth.to_string())]),
             org: "",
             value: None,
             sampled: true,
         });
     }
-    for s in 0..60_004u64 {
+    for nth in 0..60_004u64 {
         out.push(Spec {
             name: "f913_wide_total",
             labels: pairs(&[
                 ("job", "api".to_string()),
-                ("k", format!("v{}", s % 2)),
-                ("i", s.to_string()),
+                ("k", format!("v{}", nth % 2)),
+                ("i", nth.to_string()),
             ]),
             org: "",
-            value: Some((s + 1) as f64),
-            sampled: s < 4,
+            value: Some((nth + 1) as f64),
+            sampled: nth < 4,
         });
     }
     out
@@ -233,17 +236,17 @@ async fn fixture(db: &str) -> (ChClient, ChClient, i64) {
         .expect("run_init");
     let client = ChClient::new(test_config(db)).await.expect("connect");
     let now = server_now_ms(&client).await;
-    let t = now.div_euclid(MINUTE) * MINUTE - 2 * MINUTE;
+    let end_ms = now.div_euclid(MINUTE) * MINUTE - 2 * MINUTE;
     // Samples at `T − 3 h + 15 s · (n + 1)`, `n` from 0, up to `T`.
     let times: Vec<i64> = (0..3 * HOUR / SCRAPE)
-        .map(|n| t - 3 * HOUR + SCRAPE * (n + 1))
+        .map(|n| end_ms - 3 * HOUR + SCRAPE * (n + 1))
         .collect();
     let mut buckets: Vec<i64> = times
         .iter()
         .map(|x| x.div_euclid(ACTIVITY_BUCKET_MS) * ACTIVITY_BUCKET_MS)
         .collect();
     buckets.dedup();
-    let old_bucket = (t - 3 * DAY).div_euclid(ACTIVITY_BUCKET_MS) * ACTIVITY_BUCKET_MS;
+    let old_bucket = (end_ms - 3 * DAY).div_euclid(ACTIVITY_BUCKET_MS) * ACTIVITY_BUCKET_MS;
 
     let mut rows: Vec<MetricLandingRow> = Vec::new();
     for spec in specs() {
@@ -266,7 +269,7 @@ async fn fixture(db: &str) -> (ChClient, ChClient, i64) {
         for &b in &buckets {
             rows.push(MetricLandingRow::series(&org, now, &series, b, value_type));
         }
-        for (n, &at) in times.iter().enumerate() {
+        for (minute, &at) in times.iter().enumerate() {
             rows.push(match spec.value {
                 Some(per) => MetricLandingRow::float_sample(
                     &org,
@@ -275,7 +278,7 @@ async fn fixture(db: &str) -> (ChClient, ChClient, i64) {
                         metric_name: name.clone(),
                         fingerprint,
                         unix_milli: at,
-                        value: per * n as f64,
+                        value: per * minute as f64,
                     },
                 ),
                 None => {
@@ -306,17 +309,17 @@ async fn fixture(db: &str) -> (ChClient, ChClient, i64) {
             });
         }
     }
-    for (k, block) in rows.chunks(50_000).enumerate() {
+    for (nth_block, block) in rows.chunks(50_000).enumerate() {
         client
             .insert_block_with(
                 "metric_landing",
                 block,
-                &QuerySettings::landing_insert(&format!("{db}_{k}"), 1_048_576),
+                &QuerySettings::landing_insert(&format!("{db}_{nth_block}"), 1_048_576),
             )
             .await
             .expect("the landing insert commits");
     }
-    (bootstrap, client, t)
+    (bootstrap, client, end_ms)
 }
 
 /// An engine over a label cache never swept (every selector takes the SQL
@@ -330,49 +333,49 @@ async fn engine(db: &str, warm: bool, comment: Option<&str>) -> MetricsEngine {
         cache.refresh().await.expect("refresh");
         assert!(cache.is_warm());
     }
-    let mut e = MetricsEngine::new(
+    let mut engine = MetricsEngine::new(
         ChClient::new(test_config(db)).await.expect("connect"),
         cache,
         engine_config(db),
     );
     if let Some(c) = comment {
-        e = e.with_query_log_comment(c);
+        engine = engine.with_query_log_comment(c);
     }
-    e
+    engine
 }
 
-fn range(t: i64) -> MetricQueryParams {
+fn range(end_ms: i64) -> MetricQueryParams {
     MetricQueryParams {
-        start_ms: t - HOUR,
-        end_ms: t,
+        start_ms: end_ms - HOUR,
+        end_ms,
         step_ms: MINUTE,
         peer_view: None,
     }
 }
 
-fn instant(t: i64) -> MetricQueryParams {
+fn instant(at_ms: i64) -> MetricQueryParams {
     MetricQueryParams {
-        start_ms: t,
-        end_ms: t,
+        start_ms: at_ms,
+        end_ms: at_ms,
         step_ms: 0,
         peer_view: None,
     }
 }
 
-async fn ask(engine: &MetricsEngine, query: &str, p: &MetricQueryParams) -> QueryResult {
+async fn ask(engine: &MetricsEngine, query: &str, params: &MetricQueryParams) -> QueryResult {
     let expr = parse(query).expect("parse");
-    let (r, _, _) = engine
-        .query_explained(&no_tenant(), &expr, p)
+    let (result, _, _) = engine
+        .query_explained(&no_tenant(), &expr, params)
         .await
         .unwrap_or_else(|e| panic!("{query}: {e:?}"));
-    r
+    result
 }
 
 /// Labels sorted, as a key.
 fn key(labels: &[(String, String)]) -> Vec<(String, String)> {
-    let mut l = labels.to_vec();
-    l.sort();
-    l
+    let mut sorted = labels.to_vec();
+    sorted.sort();
+    sorted
 }
 
 /// Labels, sorted.
@@ -380,9 +383,9 @@ type Labels = Vec<(String, String)>;
 /// One expected series: its labels and its value at every step.
 type Want<'a> = (&'a [(&'a str, &'a str)], f64);
 
-/// Every series of `r` with its points, `(0, v)` for an instant vector.
-fn series_of(r: &QueryResult) -> Vec<(Labels, Vec<(i64, f64)>)> {
-    let mut out: Vec<_> = match r {
+/// Every series of `outcome` with its points, `(0, v)` for an instant vector.
+fn series_of(outcome: &QueryResult) -> Vec<(Labels, Vec<(i64, f64)>)> {
+    let mut out: Vec<_> = match outcome {
         QueryResult::Vector(v) => v
             .iter()
             .map(|s| (key(&s.labels), vec![(0, s.value)]))
@@ -398,19 +401,19 @@ fn series_of(r: &QueryResult) -> Vec<(Labels, Vec<(i64, f64)>)> {
     out
 }
 
-/// `r` answers exactly `want` — each series by its labels, at every step of
-/// `p`, each value within 1e-12 relative.
-fn assert_answer(what: &str, r: &QueryResult, p: &MetricQueryParams, want: &[Want<'_>]) {
-    let got = series_of(r);
+/// `outcome` answers exactly `want` — each series by its labels, at every step of
+/// `params`, each value within 1e-12 relative.
+fn assert_answer(what: &str, outcome: &QueryResult, params: &MetricQueryParams, want: &[Want<'_>]) {
+    let got = series_of(outcome);
     let mut want: Vec<(Labels, f64)> = want
         .iter()
-        .map(|(l, v)| {
+        .map(|(labels, value)| {
             (
-                key(&l
+                key(&labels
                     .iter()
                     .map(|(k, v)| (k.to_string(), v.to_string()))
                     .collect::<Vec<_>>()),
-                *v,
+                *value,
             )
         })
         .collect();
@@ -420,17 +423,17 @@ fn assert_answer(what: &str, r: &QueryResult, p: &MetricQueryParams, want: &[Wan
         want.iter().map(|(l, _)| l.clone()).collect::<Vec<_>>(),
         "{what}: the series"
     );
-    let steps = if p.step_ms == 0 {
+    let steps = if params.step_ms == 0 {
         1
     } else {
-        ((p.end_ms - p.start_ms) / p.step_ms + 1) as usize
+        ((params.end_ms - params.start_ms) / params.step_ms + 1) as usize
     };
-    for ((labels, points), (_, v)) in got.iter().zip(&want) {
+    for ((labels, points), (_, expected)) in got.iter().zip(&want) {
         assert_eq!(points.len(), steps, "{what} {labels:?}: every step");
         for (at, x) in points {
             assert!(
-                (x - v).abs() <= 1e-12 * v.abs(),
-                "{what} {labels:?} at {at}: {x} where {v}"
+                (x - expected).abs() <= 1e-12 * expected.abs(),
+                "{what} {labels:?} at {at}: {x} where {expected}"
             );
         }
     }
@@ -473,7 +476,7 @@ fn comment(db: &str, what: &str) -> String {
 async fn a_statement_reads_its_labels_once() {
     skip_unless_live!();
     let db = &pulsus_testkit::test_db("pulsus_read_it_promql_series_once_l1");
-    let (bootstrap, client, t) = fixture(db).await;
+    let (bootstrap, client, end_ms) = fixture(db).await;
 
     let r_comment = comment(db, "r");
     client
@@ -485,12 +488,12 @@ async fn a_statement_reads_its_labels_once() {
         )
         .await
         .expect("the lookup alone");
-    let r = logged(&bootstrap, &r_comment).await;
-    assert_eq!(r.len(), 1, "{r:#?}");
-    let r = r[0].read_rows;
-    assert!(r > 0);
+    let own_lookup = logged(&bootstrap, &r_comment).await;
+    assert_eq!(own_lookup.len(), 1, "{own_lookup:#?}");
+    let lookup_rows = own_lookup[0].read_rows;
+    assert!(lookup_rows > 0);
 
-    let p = range(t);
+    let params = range(end_ms);
     for (what, query, heads, want) in [
         (
             "a",
@@ -510,10 +513,10 @@ async fn a_statement_reads_its_labels_once() {
             ][..],
         ),
     ] {
-        let c = comment(db, what);
-        let cold = engine(db, false, Some(&c)).await;
-        assert_answer(what, &ask(&cold, query, &p).await, &p, want);
-        let lookups: Vec<Logged> = logged(&bootstrap, &c)
+        let statement_comment = comment(db, what);
+        let cold = engine(db, false, Some(&statement_comment)).await;
+        assert_answer(what, &ask(&cold, query, &params).await, &params, want);
+        let lookups: Vec<Logged> = logged(&bootstrap, &statement_comment)
             .await
             .into_iter()
             .filter(|s| s.query.contains("JSONExtractString(labels, 'k')"))
@@ -529,13 +532,13 @@ async fn a_statement_reads_its_labels_once() {
                 "{what}: a statement starting {head:?}: {lookups:#?}"
             );
         }
-        for s in &lookups {
+        for one_lookup in &lookups {
             assert!(
-                s.read_rows < 2 * r,
-                "{what}: {} rows read where one lookup reads {r}: the lookup ran more \
+                one_lookup.read_rows < 2 * lookup_rows,
+                "{what}: {} rows read where one lookup reads {lookup_rows}: the lookup ran more \
                  than once\n{}",
-                s.read_rows,
-                s.query
+                one_lookup.read_rows,
+                one_lookup.query
             );
         }
     }
@@ -549,18 +552,18 @@ async fn a_statement_reads_its_labels_once() {
 async fn a_lookup_matching_nothing_answers_empty() {
     skip_unless_live!();
     let db = &pulsus_testkit::test_db("pulsus_read_it_promql_series_once_l3");
-    let (bootstrap, _client, t) = fixture(db).await;
+    let (bootstrap, _client, end_ms) = fixture(db).await;
     let cold = engine(db, false, None).await;
     for query in [
         r#"rate(f913_total{k="none"}[5m])"#,
         r#"sum(rate(f913_total{k="none"}[5m]))"#,
     ] {
-        for p in [instant(t), range(t)] {
-            let r = ask(&cold, query, &p).await;
+        for params in [instant(end_ms), range(end_ms)] {
+            let result = ask(&cold, query, &params).await;
             assert!(
-                series_of(&r).is_empty(),
-                "{query} at step {}: no series, got {r:?}",
-                p.step_ms
+                series_of(&result).is_empty(),
+                "{query} at step {}: no series, got {result:?}",
+                params.step_ms
             );
         }
     }
@@ -574,9 +577,9 @@ async fn a_lookup_matching_nothing_answers_empty() {
 async fn every_shape_answers_its_closed_form_on_both_routes() {
     skip_unless_live!();
     let db = &pulsus_testkit::test_db("pulsus_read_it_promql_series_once_l2");
-    let (bootstrap, _client, t) = fixture(db).await;
-    let v = |k: &'static str| -> &'static [(&'static str, &'static str)] {
-        match k {
+    let (bootstrap, _client, end_ms) = fixture(db).await;
+    let only = |value: &'static str| -> &'static [(&'static str, &'static str)] {
+        match value {
             "v0" => &[("k", "v0")],
             "v1" => &[("k", "v1")],
             _ => &[("k", "v2")],
@@ -586,18 +589,21 @@ async fn every_shape_answers_its_closed_form_on_both_routes() {
     let api = |i: &'static str, k: &'static str| -> Vec<(&'static str, &'static str)> {
         vec![("i", i), ("job", "api"), ("k", k)]
     };
-    let b: Vec<Vec<(&str, &str)>> = ["2", "5", "8", "11"].iter().map(|i| api(i, "v2")).collect();
-    let e: Vec<Vec<(&str, &str)>> = ["0", "3", "6", "9"].iter().map(|i| api(i, "v0")).collect();
+    let with_v2: Vec<Vec<(&str, &str)>> =
+        ["2", "5", "8", "11"].iter().map(|i| api(i, "v2")).collect();
+    let with_v0: Vec<Vec<(&str, &str)>> =
+        ["0", "3", "6", "9"].iter().map(|i| api(i, "v0")).collect();
     let cases: Vec<(&str, &str, Vec<Want<'_>>)> = vec![
         (
             "a",
             r#"sum by (k) (rate(f913_total{k=~"v0|v1"}[5m]))"#,
-            vec![(v("v0"), 22.0 / 15.0), (v("v1"), 26.0 / 15.0)],
+            vec![(only("v0"), 22.0 / 15.0), (only("v1"), 26.0 / 15.0)],
         ),
         (
             "b",
             r#"rate(f913_total{k="v2"}[5m])"#,
-            b.iter()
+            with_v2
+                .iter()
                 .zip([3.0, 6.0, 9.0, 12.0])
                 .map(|(l, n)| (l.as_slice(), n / 15.0))
                 .collect(),
@@ -610,12 +616,12 @@ async fn every_shape_answers_its_closed_form_on_both_routes() {
         (
             "d",
             r#"sum by (k) (rate(f913_total[5m])) / on(k) group_left sum by (k) (rate(f913b_total[5m]))"#,
-            vec![(v("v0"), 5.5), (v("v1"), 6.5), (v("v2"), 7.5)],
+            vec![(only("v0"), 5.5), (only("v1"), 6.5), (only("v2"), 7.5)],
         ),
         (
             "e",
             r#"rate(f913_total{k="v0"}[5m]) / rate(f913_total[5m])"#,
-            e.iter().map(|l| (l.as_slice(), 1.0)).collect(),
+            with_v0.iter().map(|l| (l.as_slice(), 1.0)).collect(),
         ),
         (
             "f",
@@ -638,7 +644,7 @@ async fn every_shape_answers_its_closed_form_on_both_routes() {
     for warm in [true, false] {
         let engine = engine(db, warm, None).await;
         for (what, query, want) in &cases {
-            for p in [instant(t), range(t)] {
+            for p in [instant(end_ms), range(end_ms)] {
                 let label = format!("{what} (warm {warm}, step {})", p.step_ms);
                 assert_answer(&label, &ask(&engine, query, &p).await, &p, want);
             }
@@ -666,22 +672,22 @@ async fn a_small_metric_reads_its_own_label_rows() {
         .expect("run_init");
     let client = ChClient::new(test_config(db)).await.expect("connect");
     let now = server_now_ms(&client).await;
-    let t = now.div_euclid(MINUTE) * MINUTE - 2 * MINUTE;
+    let end_ms = now.div_euclid(MINUTE) * MINUTE - 2 * MINUTE;
     // Samples at `T − 1 h + 15 s · (n + 1)`, `n` from 0, up to `T`.
     let times: Vec<i64> = (0..HOUR / SCRAPE)
-        .map(|n| t - HOUR + SCRAPE * (n + 1))
+        .map(|n| end_ms - HOUR + SCRAPE * (n + 1))
         .collect();
     let mut buckets: Vec<i64> = times
         .iter()
         .map(|x| x.div_euclid(ACTIVITY_BUCKET_MS) * ACTIVITY_BUCKET_MS)
         .collect();
     buckets.dedup();
-    let old_bucket = (t - 3 * DAY).div_euclid(ACTIVITY_BUCKET_MS) * ACTIVITY_BUCKET_MS;
+    let old_bucket = (end_ms - 3 * DAY).div_euclid(ACTIVITY_BUCKET_MS) * ACTIVITY_BUCKET_MS;
 
     let org: Arc<str> = Arc::from("");
-    let series = |name: &'static str, s: u64| {
+    let series = |name: &'static str, nth: u64| {
         let (labels, _) = LabelSet::from_normalized(
-            pairs(&[("k", format!("v{}", s % 2)), ("i", s.to_string())]).into_iter(),
+            pairs(&[("k", format!("v{}", nth % 2)), ("i", nth.to_string())]).into_iter(),
         );
         SeriesRef {
             metric_name: Arc::from(name),
@@ -691,22 +697,22 @@ async fn a_small_metric_reads_its_own_label_rows() {
     };
     let mut rows: Vec<MetricLandingRow> = Vec::new();
     for name in ["f913m_total", "f913o_total"] {
-        for s in 0..20_000u64 {
+        for nth in 0..20_000u64 {
             rows.push(MetricLandingRow::series(
                 &org,
                 now,
-                &series(name, s),
+                &series(name, nth),
                 old_bucket,
                 0,
             ));
         }
     }
-    for s in 0..4u64 {
-        let one = series("f913n_total", s);
+    for nth in 0..4u64 {
+        let one = series("f913n_total", nth);
         for &b in &buckets {
             rows.push(MetricLandingRow::series(&org, now, &one, b, 0));
         }
-        for (n, &at) in times.iter().enumerate() {
+        for (minute, &at) in times.iter().enumerate() {
             rows.push(MetricLandingRow::float_sample(
                 &org,
                 now,
@@ -714,7 +720,7 @@ async fn a_small_metric_reads_its_own_label_rows() {
                     metric_name: one.metric_name.clone(),
                     fingerprint: one.fingerprint,
                     unix_milli: at,
-                    value: (s + 1) as f64 * n as f64,
+                    value: (nth + 1) as f64 * minute as f64,
                 },
             ));
         }
@@ -728,33 +734,33 @@ async fn a_small_metric_reads_its_own_label_rows() {
         .await
         .expect("the landing insert commits");
 
-    let p = MetricQueryParams {
-        start_ms: t - 30 * MINUTE,
-        end_ms: t,
+    let params = MetricQueryParams {
+        start_ms: end_ms - 30 * MINUTE,
+        end_ms,
         step_ms: MINUTE,
         peer_view: None,
     };
-    let c = comment(db, "l4");
-    let cold = engine(db, false, Some(&c)).await;
+    let statement_comment = comment(db, "l4");
+    let cold = engine(db, false, Some(&statement_comment)).await;
     assert_answer(
         "l4",
-        &ask(&cold, r#"sum(rate(f913n_total{k=~".+"}[5m]))"#, &p).await,
-        &p,
+        &ask(&cold, r#"sum(rate(f913n_total{k=~".+"}[5m]))"#, &params).await,
+        &params,
         &[(&[][..], 10.0 / 15.0)],
     );
-    let lookups: Vec<Logged> = logged(&bootstrap, &c)
+    let lookups: Vec<Logged> = logged(&bootstrap, &statement_comment)
         .await
         .into_iter()
         .filter(|s| s.query.contains("JSONExtractString(labels, 'k')"))
         .collect();
     assert!(!lookups.is_empty(), "no statement matched labels");
-    for s in &lookups {
+    for one_lookup in &lookups {
         assert!(
-            s.read_rows < 4096,
+            one_lookup.read_rows < 4096,
             "{} rows read for a 4-series metric: the lookup read the granule around \
              its label rows\n{}",
-            s.read_rows,
-            s.query
+            one_lookup.read_rows,
+            one_lookup.query
         );
     }
 
@@ -793,10 +799,10 @@ async fn a_few_series_read_their_own_sample_rows() {
     .await;
     let client = ChClient::new(test_config(db)).await.expect("connect");
     let now = server_now_ms(&client).await;
-    let t = now.div_euclid(HOUR) * HOUR - HOUR;
+    let end_ms = now.div_euclid(HOUR) * HOUR - HOUR;
     // Samples at `T − 360 s + 15 s · (n + 1)`, `n` from 0 to 23, up to `T`.
     let times: Vec<i64> = (0..24i64)
-        .map(|n| t - 6 * MINUTE + SCRAPE * (n + 1))
+        .map(|n| end_ms - 6 * MINUTE + SCRAPE * (n + 1))
         .collect();
     let mut buckets: Vec<i64> = times
         .iter()
@@ -805,8 +811,8 @@ async fn a_few_series_read_their_own_sample_rows() {
     buckets.dedup();
 
     let org: Arc<str> = Arc::from("");
-    let series = |name: &'static str, s: u64| {
-        let (labels, _) = LabelSet::from_normalized(pairs(&[("i", s.to_string())]).into_iter());
+    let series = |name: &'static str, nth: u64| {
+        let (labels, _) = LabelSet::from_normalized(pairs(&[("i", nth.to_string())]).into_iter());
         SeriesRef {
             metric_name: Arc::from(name),
             fingerprint: pulsus_model::series_fingerprint(name, &labels),
@@ -833,9 +839,9 @@ async fn a_few_series_read_their_own_sample_rows() {
             blocks[0].push(MetricLandingRow::series(&org, now, one, b, 0));
         }
     }
-    for (k, block) in blocks.iter_mut().enumerate() {
-        for (s, one) in targets.iter().enumerate() {
-            for (n, &at) in times.iter().enumerate().skip(4 * k).take(4) {
+    for (nth_block, block) in blocks.iter_mut().enumerate() {
+        for (nth, one) in targets.iter().enumerate() {
+            for (minute, &at) in times.iter().enumerate().skip(4 * nth_block).take(4) {
                 block.push(MetricLandingRow::float_sample(
                     &org,
                     now,
@@ -843,7 +849,7 @@ async fn a_few_series_read_their_own_sample_rows() {
                         metric_name: one.metric_name.clone(),
                         fingerprint: one.fingerprint,
                         unix_milli: at,
-                        value: (s + 1) as f64 * n as f64,
+                        value: (nth + 1) as f64 * minute as f64,
                     },
                 ));
             }
@@ -855,30 +861,30 @@ async fn a_few_series_read_their_own_sample_rows() {
                 &MetricPoint {
                     metric_name: one.metric_name.clone(),
                     fingerprint: one.fingerprint,
-                    unix_milli: times[4 * k],
+                    unix_milli: times[4 * nth_block],
                     value: 1.0,
                 },
             ));
         }
     }
-    for (k, block) in blocks.iter().enumerate() {
+    for (nth_block, block) in blocks.iter().enumerate() {
         client
             .insert_block_with(
                 "metric_landing",
                 block,
-                &QuerySettings::landing_insert(&format!("{db}_{k}"), 1_048_576),
+                &QuerySettings::landing_insert(&format!("{db}_{nth_block}"), 1_048_576),
             )
             .await
             .expect("the landing insert commits");
     }
 
-    let c = comment(db, "l5");
-    let warm = engine(db, true, Some(&c)).await;
-    let p = instant(t);
+    let statement_comment = comment(db, "l5");
+    let warm = engine(db, true, Some(&statement_comment)).await;
+    let params = instant(end_ms);
     assert_answer(
         "l5",
-        &ask(&warm, "rate(f913s_total[5m])", &p).await,
-        &p,
+        &ask(&warm, "rate(f913s_total[5m])", &params).await,
+        &params,
         &[
             (&[("i", "0")][..], 1.0 / 15.0),
             (&[("i", "1")][..], 2.0 / 15.0),
@@ -886,11 +892,16 @@ async fn a_few_series_read_their_own_sample_rows() {
         ],
     );
 
-    settle_query_log(&[&bootstrap], &format!("log_comment = '{c}'"), 1).await;
+    settle_query_log(
+        &[&bootstrap],
+        &format!("log_comment = '{statement_comment}'"),
+        1,
+    )
+    .await;
     let sql = format!(
         "SELECT toString(type) AS kind, query, toUInt64(read_rows) AS read_rows, \
          toUInt64(ProfileEvents['SelectedParts']) AS parts FROM system.query_log \
-         WHERE type != 'QueryStart' AND log_comment = '{c}' \
+         WHERE type != 'QueryStart' AND log_comment = '{statement_comment}' \
          ORDER BY query_start_time_microseconds"
     );
     let mut stream = bootstrap
@@ -906,16 +917,20 @@ async fn a_few_series_read_their_own_sample_rows() {
         1,
         "one statement for the request: {statements:#?}"
     );
-    let s = &statements[0];
-    assert_eq!(s.kind, "QueryFinish", "{s:#?}");
-    assert!(s.query.contains("FROM metric_samples"), "{}", s.query);
-    assert!(s.parts > 0, "{s:#?}");
+    let only_statement = &statements[0];
+    assert_eq!(only_statement.kind, "QueryFinish", "{only_statement:#?}");
     assert!(
-        s.read_rows <= 2_048 * s.parts,
+        only_statement.query.contains("FROM metric_samples"),
+        "{}",
+        only_statement.query
+    );
+    assert!(only_statement.parts > 0, "{only_statement:#?}");
+    assert!(
+        only_statement.read_rows <= 2_048 * only_statement.parts,
         "{} rows read over {} parts for 3 series: more than one 2,048-row granule a part\n{}",
-        s.read_rows,
-        s.parts,
-        s.query
+        only_statement.read_rows,
+        only_statement.parts,
+        only_statement.query
     );
 
     exec(&bootstrap, &format!("DROP DATABASE IF EXISTS {db}")).await;

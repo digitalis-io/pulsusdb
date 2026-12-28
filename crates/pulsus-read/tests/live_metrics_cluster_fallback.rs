@@ -563,11 +563,14 @@ async fn engine_returns_exact_samples_across_shards_via_the_local_product_mode_f
     );
 
     match result {
-        QueryResult::Vector(v) => {
-            assert_eq!(v.len(), 1, "one job=api group, got {v:?}");
-            assert_eq!(v[0].labels, vec![("job".to_string(), "api".to_string())]);
+        QueryResult::Vector(found) => {
+            assert_eq!(found.len(), 1, "one job=api group, got {found:?}");
             assert_eq!(
-                v[0].value,
+                found[0].labels,
+                vec![("job".to_string(), "api".to_string())]
+            );
+            assert_eq!(
+                found[0].value,
                 fps.len() as f64,
                 "count by (job) must count every one of the {} seeded cross-shard series",
                 fps.len()
@@ -706,11 +709,11 @@ async fn label_reads_are_shard_local_and_answer_each_series_once() {
             .await
             .expect("seed a shard's own metric_landing");
     }
-    for (shard, n, what) in [(&shard1, 30u64, "shard 1"), (&shard2, 20, "shard 2")] {
+    for (shard, want_rows, what) in [(&shard1, 30u64, "shard 1"), (&shard2, 20, "shard 2")] {
         for table in ["metric_series", "metric_labels"] {
             assert_eq!(
                 c1_local(shard, db, table).await,
-                (n, n),
+                (want_rows, want_rows),
                 "{what}'s own {table} rows"
             );
         }
@@ -829,7 +832,7 @@ async fn first_and_last_seen_span_shards() {
 
     let db = &pulsus_testkit::test_db("pulsus_read_it_metrics_cluster_seen");
     let shard1_bootstrap = init_clustered_db(db).await;
-    let h = ACTIVITY_BUCKET_MS;
+    let hour_ms = ACTIVITY_BUCKET_MS;
     let day = (historical_bucket() / 86_400_000) * 86_400_000;
     let shard1 = ChClient::new(shard1_config(db))
         .await
@@ -846,7 +849,7 @@ async fn first_and_last_seen_span_shards() {
                          (received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
                          VALUES ({}, 2, 'c2_metric', 77, {}, '{{\"job\":\"api\"}}', 0)",
                         now_ms(),
-                        day + hour * h
+                        day + hour * hour_ms
                     ),
                     &QuerySettings::new(),
                     Idempotency::NonIdempotent,
@@ -857,7 +860,7 @@ async fn first_and_last_seen_span_shards() {
     }
     let sql = "SELECT fingerprint, min(first_seen) AS first_seen, max(last_seen) AS last_seen \
                FROM metric_labels_dist WHERE fingerprint = 77 GROUP BY fingerprint";
-    let want = vec![(77u128, day + 2 * h, day + 9 * h)];
+    let want = vec![(77u128, day + 2 * hour_ms, day + 9 * hour_ms)];
     assert_eq!(seen_rows(&shard1, sql).await, want, "before the merge");
     for shard in [&shard1, &shard2] {
         shard
@@ -901,12 +904,12 @@ struct SeedLabelRow {
 
 fn activity_rows(rows: &[SeedSeriesRow]) -> Vec<SeedActivityRow> {
     rows.iter()
-        .map(|r| SeedActivityRow {
+        .map(|seed| SeedActivityRow {
             org_id: String::new(),
-            day: r.unix_milli.div_euclid(86_400_000) as u16,
-            fingerprint: r.fingerprint,
-            metric_name: r.metric_name.clone(),
-            hours: 1u32 << (r.unix_milli.rem_euclid(86_400_000) / 3_600_000),
+            day: seed.unix_milli.div_euclid(86_400_000) as u16,
+            fingerprint: seed.fingerprint,
+            metric_name: seed.metric_name.clone(),
+            hours: 1u32 << (seed.unix_milli.rem_euclid(86_400_000) / 3_600_000),
         })
         .collect()
 }
@@ -919,13 +922,13 @@ fn activity_rows(rows: &[SeedSeriesRow]) -> Vec<SeedActivityRow> {
 async fn seed_labels_on_every_shard(db: &str, rows: &[SeedSeriesRow]) {
     let labels: Vec<SeedLabelRow> = rows
         .iter()
-        .map(|r| SeedLabelRow {
+        .map(|seed| SeedLabelRow {
             org_id: String::new(),
-            metric_name: r.metric_name.clone(),
-            fingerprint: r.fingerprint,
-            labels: r.labels.clone(),
-            first_seen: r.unix_milli,
-            last_seen: r.unix_milli,
+            metric_name: seed.metric_name.clone(),
+            fingerprint: seed.fingerprint,
+            labels: seed.labels.clone(),
+            first_seen: seed.unix_milli,
+            last_seen: seed.unix_milli,
         })
         .collect();
     for cfg in [shard1_config(db), shard2_config(db)] {
@@ -992,14 +995,14 @@ async fn single_count(client: &ChClient, sql: &str) -> u64 {
         .query_stream::<CountRow>(sql, &QuerySettings::new())
         .await
         .unwrap_or_else(|e| panic!("{e}\n{sql}"));
-    let n = stream
+    let count = stream
         .next()
         .await
         .expect("one row")
         .unwrap_or_else(|e| panic!("{e}\n{sql}"))
         .n;
     assert!(stream.next().await.is_none(), "one row from {sql}");
-    n
+    count
 }
 
 /// The answer as `(labels, value)` pairs, for a vector.
@@ -1024,7 +1027,7 @@ async fn a_metrics_read_answers_completely_over_split_placement_under_a_pruning_
     let shard2 = ChClient::new(shard2_config(db))
         .await
         .expect("connect shard2");
-    let t = now_ms();
+    let at_ms = now_ms();
     let series = |at: i64| {
         format!(
             "({}, 2, 'lmp_metric', 88, {at}, '{{\"job\":\"api\"}}', 0, 0)",
@@ -1035,9 +1038,16 @@ async fn a_metrics_read_answers_completely_over_split_placement_under_a_pruning_
     for (shard, rows) in [
         (
             &shard1,
-            vec![series(t - 120_000), sample(t - 120_000), sample(t - 60_000)],
+            vec![
+                series(at_ms - 120_000),
+                sample(at_ms - 120_000),
+                sample(at_ms - 60_000),
+            ],
         ),
-        (&shard2, vec![series(t - 120_000), sample(t - 90_000)]),
+        (
+            &shard2,
+            vec![series(at_ms - 120_000), sample(at_ms - 90_000)],
+        ),
     ] {
         shard
             .execute(
@@ -1097,8 +1107,8 @@ async fn a_metrics_read_answers_completely_over_split_placement_under_a_pruning_
 
     let expr = parse("sum(count_over_time(lmp_metric[10m]))").expect("parse");
     let params = MetricQueryParams {
-        start_ms: t,
-        end_ms: t,
+        start_ms: at_ms,
+        end_ms: at_ms,
         step_ms: 0,
         peer_view: None,
     };
@@ -1285,7 +1295,7 @@ async fn a_series_landed_through_two_servers_is_read_whole_by_the_fallback() {
     let metric_name = "routed_landing_fallback_metric";
     let name: Arc<str> = Arc::from(metric_name);
     let fingerprint = pulsus_model::Fingerprint::from_raw(777);
-    let t = historical_bucket();
+    let at_ms = historical_bucket();
     let org: Arc<str> = Arc::from("");
     let received_ms = now_ms();
     let series = SeriesRef {
@@ -1306,10 +1316,10 @@ async fn a_series_landed_through_two_servers_is_read_whole_by_the_fallback() {
         )
     };
     let block1 = vec![
-        MetricLandingRow::series(&org, received_ms, &series, t, 0),
-        sample(t),
+        MetricLandingRow::series(&org, received_ms, &series, at_ms, 0),
+        sample(at_ms),
     ];
-    let block2 = vec![sample(t + 15_000)];
+    let block2 = vec![sample(at_ms + 15_000)];
     let table = MetricWriterTables::landing_for(Some("_dist")).landing;
     for (config, block, token) in [
         (shard1_config(db), &block1, "routed-fallback-1"),
@@ -1355,8 +1365,8 @@ async fn a_series_landed_through_two_servers_is_read_whole_by_the_fallback() {
         engine_config_dist(db),
     );
     let params = MetricQueryParams {
-        start_ms: t + 60_000,
-        end_ms: t + 60_000,
+        start_ms: at_ms + 60_000,
+        end_ms: at_ms + 60_000,
         step_ms: 0,
         peer_view: None,
     };
@@ -1409,7 +1419,7 @@ async fn a_series_landed_through_two_servers_is_read_whole_by_the_fallback() {
 /// `cityHash64(fingerprint)`, sends to shard `shard` (1 or 2). The test
 /// asserts the placement afterwards by reading each shard's own table.
 async fn fingerprint_for_shard(client: &ChClient, shard: u64, from: u64) -> u128 {
-    let n = single_count(
+    let count = single_count(
         client,
         &format!(
             "SELECT toUInt64(number) AS n FROM numbers({from}, 256) \
@@ -1418,7 +1428,7 @@ async fn fingerprint_for_shard(client: &ChClient, shard: u64, from: u64) -> u128
         ),
     )
     .await;
-    u128::from(n)
+    u128::from(count)
 }
 
 /// One series' registration through `metric_landing_dist`, sent on to its
@@ -1459,7 +1469,7 @@ async fn a_pushed_name_less_aggregate_over_two_shards() {
     skip_unless_live!();
     let db = &pulsus_testkit::test_db("pulsus_read_it_metrics_cluster_c6");
     let shard1_bootstrap = init_clustered_db(db).await;
-    let t = now_ms() / 60_000 * 60_000;
+    let at_ms = now_ms() / 60_000 * 60_000;
     let mut fps: Vec<u128> = Vec::new();
     for shard in [1u64, 2] {
         let first = fingerprint_for_shard(&shard1_bootstrap, shard, 904_600).await;
@@ -1468,8 +1478,8 @@ async fn a_pushed_name_less_aggregate_over_two_shards() {
         fps.extend([first, second]);
     }
     let writer = ChClient::new(shard1_config(db)).await.expect("connect");
-    for (k, fp) in fps.iter().enumerate() {
-        let i = k + 1;
+    for (nth, fp) in fps.iter().enumerate() {
+        let i = nth + 1;
         register_through_the_wrapper(
             db,
             "c6_total",
@@ -1482,8 +1492,8 @@ async fn a_pushed_name_less_aggregate_over_two_shards() {
              (received_ms, kind, metric_name, fingerprint, unix_milli, value) VALUES \
              ({now}, 0, 'c6_total', {fp}, {a}, 0), ({now}, 0, 'c6_total', {fp}, {b}, {v})",
             now = now_ms(),
-            a = t - 120_000,
-            b = t - 60_000,
+            a = at_ms - 120_000,
+            b = at_ms - 60_000,
             v = 60 * i
         );
         writer
@@ -1531,8 +1541,8 @@ async fn a_pushed_name_less_aggregate_over_two_shards() {
         cache_config_dist(db),
     ));
     let params = MetricQueryParams {
-        start_ms: t,
-        end_ms: t,
+        start_ms: at_ms,
+        end_ms: at_ms,
         step_ms: 0,
         peer_view: None,
     };
@@ -1667,29 +1677,29 @@ async fn the_feed_reads_every_shard() {
     let shard1_bootstrap = init_clustered_db(db).await;
     let shard1 = ChClient::new(shard1_config(db)).await.expect("connect");
     let shard2 = ChClient::new(shard2_config(db)).await.expect("connect");
-    let a = fingerprint_for_shard(&shard1, 1, 1_000).await;
-    let b = fingerprint_for_shard(&shard1, 2, 2_000).await;
+    let first_id = fingerprint_for_shard(&shard1, 1, 1_000).await;
+    let second_id = fingerprint_for_shard(&shard1, 2, 2_000).await;
 
-    register_through_the_wrapper(db, "feed_shards_a", a, JOB_API).await;
+    register_through_the_wrapper(db, "feed_shards_a", first_id, JOB_API).await;
     let cache = LabelCache::new(
         ChClient::new(shard1_config(db)).await.expect("connect"),
         cache_config_dist(db),
     );
     cache.refresh().await.expect("the build");
 
-    register_through_the_wrapper(db, "feed_shards_b", b, JOB_API).await;
+    register_through_the_wrapper(db, "feed_shards_b", second_id, JOB_API).await;
     assert_eq!(
         (
-            landing_rows_on(&shard1, a).await,
-            landing_rows_on(&shard2, a).await
+            landing_rows_on(&shard1, first_id).await,
+            landing_rows_on(&shard2, first_id).await
         ),
         (1, 0),
         "A is on shard 1"
     );
     assert_eq!(
         (
-            landing_rows_on(&shard1, b).await,
-            landing_rows_on(&shard2, b).await
+            landing_rows_on(&shard1, second_id).await,
+            landing_rows_on(&shard2, second_id).await
         ),
         (0, 1),
         "B is on shard 2"
@@ -1698,7 +1708,7 @@ async fn the_feed_reads_every_shard() {
     cache.refresh().await.expect("the feed");
     match cache.resolve(&no_tenant(), "feed_shards_b", &[], recent_window(before)) {
         Resolution::Fingerprints(fps) => assert!(
-            fps.contains(&pulsus_model::Fingerprint::from_raw(b)),
+            fps.contains(&pulsus_model::Fingerprint::from_raw(second_id)),
             "the feed read shard 2: {fps:?}"
         ),
         other => panic!("expected the cache to answer, got {other:?}"),
@@ -1722,8 +1732,8 @@ async fn a_shard_unreadable_past_the_overlap_loses_no_series() {
     let shard1_bootstrap = init_clustered_db(db).await;
     let shard1 = ChClient::new(shard1_config(db)).await.expect("connect");
     let shard2 = ChClient::new(shard2_config(db)).await.expect("connect");
-    let a = fingerprint_for_shard(&shard1, 1, 3_000).await;
-    let b = fingerprint_for_shard(&shard1, 2, 4_000).await;
+    let first_id = fingerprint_for_shard(&shard1, 1, 3_000).await;
+    let second_id = fingerprint_for_shard(&shard1, 2, 4_000).await;
     let user = profile_user(
         &shard1_bootstrap,
         db,
@@ -1732,7 +1742,7 @@ async fn a_shard_unreadable_past_the_overlap_loses_no_series() {
     )
     .await;
 
-    register_through_the_wrapper(db, "feed_down_a", a, JOB_API).await;
+    register_through_the_wrapper(db, "feed_down_a", first_id, JOB_API).await;
     let cache = LabelCache::new(
         client_as(db, &user).await,
         LabelCacheConfig {
@@ -1742,8 +1752,12 @@ async fn a_shard_unreadable_past_the_overlap_loses_no_series() {
     );
     cache.refresh().await.expect("the build");
 
-    register_through_the_wrapper(db, "feed_down_b", b, JOB_API).await;
-    assert_eq!(landing_rows_on(&shard2, b).await, 1, "B is on shard 2");
+    register_through_the_wrapper(db, "feed_down_b", second_id, JOB_API).await;
+    assert_eq!(
+        landing_rows_on(&shard2, second_id).await,
+        1,
+        "B is on shard 2"
+    );
     tokio::time::sleep(Duration::from_secs(3)).await;
     shard2
         .execute(
@@ -1782,7 +1796,7 @@ async fn a_shard_unreadable_past_the_overlap_loses_no_series() {
         .expect("the pass after the table is back");
     assert_eq!(
         cache.resolve(&no_tenant(), "feed_down_b", &[], recent_window(before)),
-        Resolution::Fingerprints(vec![pulsus_model::Fingerprint::from_raw(b)]),
+        Resolution::Fingerprints(vec![pulsus_model::Fingerprint::from_raw(second_id)]),
         "the next pass read B"
     );
 
@@ -1804,10 +1818,12 @@ async fn c913_fixture(db: &str) -> i64 {
     use pulsus_write::{MetricLandingRow, MetricPoint, MetricWriterTables, SeriesRef};
 
     let received_ms = now_ms();
-    let t = received_ms.div_euclid(60_000) * 60_000 - 120_000;
+    let at_ms = received_ms.div_euclid(60_000) * 60_000 - 120_000;
     let org: Arc<str> = Arc::from("");
     let name: Arc<str> = Arc::from("c913_total");
-    let times: Vec<i64> = (0..480).map(|n| t - 7_200_000 + 15_000 * (n + 1)).collect();
+    let times: Vec<i64> = (0..480)
+        .map(|n| at_ms - 7_200_000 + 15_000 * (n + 1))
+        .collect();
     let mut buckets: Vec<i64> = times
         .iter()
         .map(|x| x.div_euclid(ACTIVITY_BUCKET_MS) * ACTIVITY_BUCKET_MS)
@@ -1815,13 +1831,13 @@ async fn c913_fixture(db: &str) -> i64 {
     buckets.dedup();
     let mut rows = Vec::new();
     let mut v0 = Vec::new();
-    for s in 0..8u64 {
+    for series_number in 0..8u64 {
         let (labels, _) = pulsus_model::LabelSet::from_normalized([
-            ("i".to_string(), s.to_string()),
-            ("k".to_string(), format!("v{}", s % 2)),
+            ("i".to_string(), series_number.to_string()),
+            ("k".to_string(), format!("v{}", series_number % 2)),
         ]);
         let fingerprint = pulsus_model::series_fingerprint(&name, &labels);
-        if s % 2 == 0 {
+        if series_number % 2 == 0 {
             v0.push(format!("{fingerprint:?}"));
         }
         let series = SeriesRef {
@@ -1832,7 +1848,7 @@ async fn c913_fixture(db: &str) -> i64 {
         for &b in &buckets {
             rows.push(MetricLandingRow::series(&org, received_ms, &series, b, 0));
         }
-        for (n, &at) in times.iter().enumerate() {
+        for (nth, &at) in times.iter().enumerate() {
             rows.push(MetricLandingRow::float_sample(
                 &org,
                 received_ms,
@@ -1840,7 +1856,7 @@ async fn c913_fixture(db: &str) -> i64 {
                     metric_name: name.clone(),
                     fingerprint,
                     unix_milli: at,
-                    value: (s + 1) as f64 * n as f64,
+                    value: (series_number + 1) as f64 * nth as f64,
                 },
             ));
         }
@@ -1877,8 +1893,9 @@ async fn c913_fixture(db: &str) -> i64 {
     // `Fingerprint`'s `Debug` is `Fingerprint(<decimal>)`.
     let ids = v0
         .iter()
-        .map(|d| {
-            d.strip_prefix("Fingerprint(")
+        .map(|shown| {
+            shown
+                .strip_prefix("Fingerprint(")
                 .and_then(|x| x.strip_suffix(')'))
                 .expect("Fingerprint(<decimal>)")
                 .to_string()
@@ -1888,7 +1905,7 @@ async fn c913_fixture(db: &str) -> i64 {
         .join(", ");
     for cfg in [shard1_config(db), shard2_config(db)] {
         let shard = ChClient::new(cfg).await.expect("connect a shard");
-        let n = single_count(
+        let count = single_count(
             &shard,
             &format!(
                 "SELECT toUInt64(count()) AS n FROM metric_series \
@@ -1896,9 +1913,9 @@ async fn c913_fixture(db: &str) -> i64 {
             ),
         )
         .await;
-        assert!(n > 0, "every shard holds a k=\"v0\" series");
+        assert!(count > 0, "every shard holds a k=\"v0\" series");
     }
-    t
+    at_ms
 }
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
@@ -1918,7 +1935,7 @@ async fn the_label_matchers_run_once_per_shard() {
 
     let db = &pulsus_testkit::test_db("pulsus_read_it_metrics_cluster_c913");
     let shard1_bootstrap = init_clustered_db(db).await;
-    let t = c913_fixture(db).await;
+    let at_ms = c913_fixture(db).await;
 
     let comment = format!("{db}_c1_{}", now_ms());
     let cold = Arc::new(LabelCache::new(
@@ -1932,8 +1949,8 @@ async fn the_label_matchers_run_once_per_shard() {
     )
     .with_query_log_comment(comment.as_str());
     let params = MetricQueryParams {
-        start_ms: t - 3_600_000,
-        end_ms: t,
+        start_ms: at_ms - 3_600_000,
+        end_ms: at_ms,
         step_ms: 60_000,
         peer_view: None,
     };
@@ -1944,10 +1961,10 @@ async fn the_label_matchers_run_once_per_shard() {
         .expect("the query answers");
     let want = 16.0 / 15.0;
     match &result {
-        QueryResult::Matrix(m) => {
-            assert_eq!(m.len(), 1, "one series: {m:?}");
-            assert_eq!(m[0].points.len(), 61, "every step: {m:?}");
-            for (at, v) in &m[0].points {
+        QueryResult::Matrix(series) => {
+            assert_eq!(series.len(), 1, "one series: {series:?}");
+            assert_eq!(series[0].points.len(), 61, "every step: {series:?}");
+            for (at, v) in &series[0].points {
                 assert!(
                     (v - want).abs() <= 1e-12 * want,
                     "at {at}: {v} where {want}"
@@ -1994,19 +2011,19 @@ async fn the_label_matchers_run_once_per_shard() {
         "the statements read remote shards: {shard_queries:#?}"
     );
     let mut per_statement_shard = std::collections::BTreeMap::new();
-    for q in &shard_queries {
-        if !q.query.contains("JSONExtractString(") {
+    for sent in &shard_queries {
+        if !sent.query.contains("JSONExtractString(") {
             continue;
         }
-        let mut read = q.tables.clone();
+        let mut read = sent.tables.clone();
         read.sort();
         assert_eq!(
             read,
             [labels.clone(), series.clone()],
-            "the lookup reads both label tables on the shard: {q:#?}"
+            "the lookup reads both label tables on the shard: {sent:#?}"
         );
         *per_statement_shard
-            .entry((q.initial_query_id.clone(), q.shard.clone()))
+            .entry((sent.initial_query_id.clone(), sent.shard.clone()))
             .or_insert(0u32) += 1;
     }
     assert!(!per_statement_shard.is_empty(), "{shard_queries:#?}");
@@ -2026,7 +2043,7 @@ async fn a_profile_cannot_turn_an_empty_lookup_into_an_error() {
 
     let db = &pulsus_testkit::test_db("pulsus_read_it_metrics_cluster_c913_empty");
     let shard1_bootstrap = init_clustered_db(db).await;
-    let t = c913_fixture(db).await;
+    let at_ms = c913_fixture(db).await;
     let user = profile_user(
         &shard1_bootstrap,
         db,
@@ -2043,8 +2060,8 @@ async fn a_profile_cannot_turn_an_empty_lookup_into_an_error() {
         engine_config_dist(db),
     );
     let params = MetricQueryParams {
-        start_ms: t - 3_600_000,
-        end_ms: t,
+        start_ms: at_ms - 3_600_000,
+        end_ms: at_ms,
         step_ms: 60_000,
         peer_view: None,
     };

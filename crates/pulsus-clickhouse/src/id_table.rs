@@ -153,13 +153,13 @@ mod tests {
             .collect();
         let rows = || input.iter().map(|r| (r.fp, r.rank, r.labels.as_str()));
         // 16 + 8 bytes, the label's length in leb128, then its bytes.
-        let leb = |mut n: usize| {
-            let mut k = 1;
-            while n >= 0x80 {
-                n >>= 7;
-                k += 1;
+        let leb = |mut left: usize| {
+            let mut bytes = 1;
+            while left >= 0x80 {
+                left >>= 7;
+                bytes += 1;
             }
-            k
+            bytes
         };
         let want: usize = input
             .iter()

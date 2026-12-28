@@ -713,9 +713,9 @@ mod tests {
             // Step 9c: a read whose rows are collected goes through it.
             ("Vec::new();self.fetch_each_charged(", "fetch_charged"),
         ] {
-            let owners = blocks(exec, &|l: &str| {
-                l.starts_with(&format!("fn {owner}<"))
-                    || l.starts_with(&format!("async fn {owner}<"))
+            let owners = blocks(exec, &|text_line: &str| {
+                text_line.starts_with(&format!("fn {owner}<"))
+                    || text_line.starts_with(&format!("async fn {owner}<"))
             });
             // Counted over the text with its whitespace removed, so a call
             // rustfmt breaks across lines is still one call.

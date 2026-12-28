@@ -317,8 +317,8 @@ async fn fixture(db: &str, big: bool) -> Fixture {
             .split('\x01')
             .filter(|p| !p.is_empty())
             .map(|p| {
-                let (k, v) = p.split_once('=').expect("k=v");
-                (k.to_string(), v.to_string())
+                let (key_text, value_text) = p.split_once('=').expect("k=v");
+                (key_text.to_string(), value_text.to_string())
             })
             .collect();
         Generated {
@@ -386,54 +386,54 @@ impl Fixture {
         }
     }
 
-    /// The steps of `p`, ascending.
-    fn steps(&self, p: &MetricQueryParams) -> Vec<i64> {
-        if p.step_ms == 0 {
-            return vec![p.start_ms];
+    /// The steps of `params`, ascending.
+    fn steps(&self, params: &MetricQueryParams) -> Vec<i64> {
+        if params.step_ms == 0 {
+            return vec![params.start_ms];
         }
         (0..)
-            .map(|i| p.start_ms + i * p.step_ms)
-            .take_while(|t| *t <= p.end_ms)
+            .map(|i| params.start_ms + i * params.step_ms)
+            .take_while(|t| *t <= params.end_ms)
             .collect()
     }
 
-    /// The answer `matchers` should give over `p`, from the generator.
-    fn expected(&self, matchers: &[(&str, MatchOp, &str)], p: &MetricQueryParams) -> Answer {
+    /// The answer `matchers` should give over `params`, from the generator.
+    fn expected(&self, matchers: &[(&str, MatchOp, &str)], params: &MetricQueryParams) -> Answer {
         let mut out = Answer::new();
-        for g in self
+        for one in self
             .series
             .iter()
             .filter(|g| g.holds != Holds::Nothing && satisfies(&g.labels, matchers))
         {
             let mut points = Vec::new();
-            for t in self.steps(p) {
-                let back = (self.t_end - t) / MINUTE_MS;
-                let value = match g.holds {
+            for at in self.steps(params) {
+                let back = (self.t_end - at) / MINUTE_MS;
+                let value = match one.holds {
                     Holds::Floats => Some(Val::Float((30.0 - back as f64).to_bits())),
                     Holds::Histograms => {
-                        let c = 30.0 - back as f64;
+                        let height = 30.0 - back as f64;
                         Some(Val::Hist {
-                            count: c,
-                            sum: 2.0 * c,
-                            buckets: vec![c],
+                            count: height,
+                            sum: 2.0 * height,
+                            buckets: vec![height],
                         })
                     }
                     Holds::OneEarlyFloat => {
                         let sample = self.t_end - RANGE_MS - 2 * MINUTE_MS;
-                        (sample > t - 5 * MINUTE_MS && sample <= t)
+                        (sample > at - 5 * MINUTE_MS && sample <= at)
                             .then(|| Val::Float(7.0f64.to_bits()))
                     }
                     Holds::Nothing => None,
                 };
                 if let Some(v) = value {
-                    points.push((t, v));
+                    points.push((at, v));
                 }
             }
             if points.is_empty() {
                 continue;
             }
-            let mut labels = g.labels.clone();
-            labels.push(("__name__".to_string(), g.metric_name.clone()));
+            let mut labels = one.labels.clone();
+            labels.push(("__name__".to_string(), one.metric_name.clone()));
             labels.sort();
             out.insert(labels, points);
         }
@@ -463,23 +463,23 @@ type Matcher = (&'static str, MatchOp, &'static str);
 /// Whether `labels` satisfy every matcher, an absent key read as `""`.
 fn satisfies(labels: &[(String, String)], matchers: &[(&str, MatchOp, &str)]) -> bool {
     matchers.iter().all(|(key, op, value)| {
-        let v = labels
+        let have = labels
             .iter()
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.as_str())
             .unwrap_or("");
         let re = || regex::Regex::new(&format!("^(?:{value})$")).expect("a test regex");
         match op {
-            MatchOp::Eq => v == *value,
-            MatchOp::Neq => v != *value,
-            MatchOp::Re => re().is_match(v),
-            MatchOp::Nre => !re().is_match(v),
+            MatchOp::Eq => have == *value,
+            MatchOp::Neq => have != *value,
+            MatchOp::Re => re().is_match(have),
+            MatchOp::Nre => !re().is_match(have),
         }
     })
 }
 
-fn val(v: &HistOrFloat) -> Val {
-    match v {
+fn val(held: &HistOrFloat) -> Val {
+    match held {
         HistOrFloat::Float(f) => Val::Float(f.to_bits()),
         HistOrFloat::Hist(h) => Val::Hist {
             count: h.count,
@@ -490,14 +490,14 @@ fn val(v: &HistOrFloat) -> Val {
 }
 
 fn sorted(labels: &[(String, String)]) -> Vec<(String, String)> {
-    let mut l = labels.to_vec();
-    l.sort();
-    l
+    let mut sorted = labels.to_vec();
+    sorted.sort();
+    sorted
 }
 
-/// `r` as an [`Answer`]; an instant result's points carry `at`.
-fn answer(r: &QueryResult, at: i64) -> Answer {
-    match r {
+/// `outcome` as an [`Answer`]; an instant result's points carry `at`.
+fn answer(outcome: &QueryResult, at: i64) -> Answer {
+    match outcome {
         QueryResult::Vector(v) => v
             .iter()
             .map(|s| (sorted(&s.labels), vec![(at, Val::Float(s.value.to_bits()))]))
@@ -506,24 +506,24 @@ fn answer(r: &QueryResult, at: i64) -> Answer {
             .iter()
             .map(|s| (sorted(&s.labels), vec![(at, val(&s.value))]))
             .collect(),
-        QueryResult::Matrix(m) => m
+        QueryResult::Matrix(matrix) => matrix
             .iter()
-            .map(|s| {
+            .map(|one| {
                 (
-                    sorted(&s.labels),
-                    s.points
+                    sorted(&one.labels),
+                    one.points
                         .iter()
                         .map(|(t, v)| (*t, Val::Float(v.to_bits())))
                         .collect(),
                 )
             })
             .collect(),
-        QueryResult::MatrixHist(m) => m
+        QueryResult::MatrixHist(matrix) => matrix
             .iter()
-            .map(|s| {
+            .map(|one| {
                 (
-                    sorted(&s.labels),
-                    s.points.iter().map(|(t, v)| (*t, val(v))).collect(),
+                    sorted(&one.labels),
+                    one.points.iter().map(|(t, v)| (*t, val(v))).collect(),
                 )
             })
             .collect(),
@@ -539,8 +539,12 @@ struct Ran {
     stages: Vec<(String, String)>,
 }
 
-async fn run(engine: &MetricsEngine, query: &str, p: &MetricQueryParams) -> Result<Ran, ReadError> {
-    run_as(engine, "", query, p).await
+async fn run(
+    engine: &MetricsEngine,
+    query: &str,
+    params: &MetricQueryParams,
+) -> Result<Ran, ReadError> {
+    run_as(engine, "", query, params).await
 }
 
 /// [`run`] in `tenant`.
@@ -548,11 +552,11 @@ async fn run_as(
     engine: &MetricsEngine,
     tenant: &str,
     query: &str,
-    p: &MetricQueryParams,
+    params: &MetricQueryParams,
 ) -> Result<Ran, ReadError> {
     let expr = parse(query).expect("parse");
     let (result, annotations, explain) = engine
-        .query_explained(&tenant_named(tenant), &expr, p)
+        .query_explained(&tenant_named(tenant), &expr, params)
         .await?;
     Ok(Ran {
         result,
@@ -565,28 +569,28 @@ async fn run_as(
     })
 }
 
-/// Asserts `query` answers over `p` exactly as the generator says
+/// Asserts `query` answers over `params` exactly as the generator says
 /// `matchers` should.
 async fn assert_answers(
     fx: &Fixture,
     engine: &MetricsEngine,
     query: &str,
     matchers: &[(&str, MatchOp, &str)],
-    p: &MetricQueryParams,
+    params: &MetricQueryParams,
 ) {
-    let want = fx.expected(matchers, p);
+    let want = fx.expected(matchers, params);
     assert!(!want.is_empty(), "{query}: the corpus selects something");
-    let got = run(engine, query, p)
+    let got = run(engine, query, params)
         .await
-        .unwrap_or_else(|e| panic!("{query} at step {}: {e:?}", p.step_ms));
-    let got = answer(&got.result, p.start_ms);
+        .unwrap_or_else(|e| panic!("{query} at step {}: {e:?}", params.step_ms));
+    let got = answer(&got.result, params.start_ms);
     assert_eq!(
         got.len(),
         want.len(),
         "{query} at step {}: series count",
-        p.step_ms
+        params.step_ms
     );
-    assert_eq!(got, want, "{query} at step {}", p.step_ms);
+    assert_eq!(got, want, "{query} at step {}", params.step_ms);
 }
 
 /// The text after a statement's last `LIMIT`, up to any `FORMAT` clause.
@@ -599,8 +603,8 @@ fn ends_with_limit(sql: &str, limit: u64) -> bool {
     body.ends_with(&format!("\nLIMIT {limit}"))
 }
 
-fn reads_label_index(s: &LoggedStatement) -> bool {
-    s.query.contains("metric_label_index")
+fn reads_label_index(statement: &LoggedStatement) -> bool {
+    statement.query.contains("metric_label_index")
 }
 
 const EXAMPLE: &str = r#"{job="api", status=~"5.."}"#;
@@ -644,27 +648,29 @@ async fn p1_p2_name_less_selectors_answer_through_the_label_index() {
     let statements = fx.statements_since(&marker).await;
     let queries: Vec<&str> = statements.iter().map(|s| s.query.as_str()).collect();
     assert_eq!(statements.len(), 1, "{queries:#?}");
-    for s in &statements {
+    for statement in &statements {
         assert!(
-            reads_label_index(s)
-                && s.query.contains("LIMIT 50001")
-                && s.query.contains("FROM metric_samples")
-                && s.query.contains("FROM metric_hist_samples")
-                && s.query.contains("toUInt8(2)"),
+            reads_label_index(statement)
+                && statement.query.contains("LIMIT 50001")
+                && statement.query.contains("FROM metric_samples")
+                && statement.query.contains("FROM metric_hist_samples")
+                && statement.query.contains("toUInt8(2)"),
             "the one statement: {queries:#?}"
         );
         assert!(
-            s.query.contains("fingerprint IN (\nSELECT fingerprint\n"),
+            statement
+                .query
+                .contains("fingerprint IN (\nSELECT fingerprint\n"),
             "{}",
-            s.query
+            statement.query
         );
         // No ID literal in any spelling (issue #399).
         assert!(
-            !s.query.contains("toUInt128(")
-                && !s.query.contains("fingerprint IN ('")
-                && !s.query.contains("'Array(UInt128)')"),
+            !statement.query.contains("toUInt128(")
+                && !statement.query.contains("fingerprint IN ('")
+                && !statement.query.contains("'Array(UInt128)')"),
             "{}",
-            s.query
+            statement.query
         );
     }
     fx.finish().await;
@@ -736,8 +742,8 @@ async fn p4_more_series_than_the_cap_answers_over_cardinality() {
 const P6_TENANTS: [&str; 2] = ["", "t2"];
 
 /// The series ID of `p6_m{s}` (`s` < 10) or `p6_h` (`s` = 10).
-fn p6_fingerprint(s: u64) -> u64 {
-    960_000 + s
+fn p6_fingerprint(series: u64) -> u64 {
+    960_000 + series
 }
 
 /// Issue #904 part 6: tenants `''` and `t2` each register `p6_m{job="p6",
@@ -748,12 +754,12 @@ fn p6_corpus(t_end: i64) -> Vec<String> {
     let mut out = Vec::new();
     for tenant in P6_TENANTS {
         let mut series: Vec<String> = (0..10u64)
-            .map(|s| {
+            .map(|one| {
                 format!(
                     "('{tenant}', toUnixTimestamp64Milli(now64(3)), 2, 'p6_m', {}, {t_end}, \
-                     '{{\"grp\":\"{}\",\"job\":\"p6\",\"s\":\"{s}\"}}', 0)",
-                    p6_fingerprint(s),
-                    s % 2
+                     '{{\"grp\":\"{}\",\"job\":\"p6\",\"s\":\"{one}\"}}', 0)",
+                    p6_fingerprint(one),
+                    one % 2
                 )
             })
             .collect();
@@ -811,13 +817,13 @@ fn p6_corpus(t_end: i64) -> Vec<String> {
     out
 }
 
-/// `p6_m{s}`'s value `k` minutes before the anchor, in `tenant`.
-fn p6_value(tenant: &str, s: u64, k: i64) -> f64 {
-    let (s, k) = (s as f64, k as f64);
+/// `p6_m{series}`'s value `step` minutes before the anchor, in `tenant`.
+fn p6_value(tenant: &str, series: u64, step: i64) -> f64 {
+    let (series, step) = (series as f64, step as f64);
     if tenant.is_empty() {
-        100.0 * s + (s + 1.0) * (30.0 - k)
+        100.0 * series + (series + 1.0) * (30.0 - step)
     } else {
-        100.0 * s + 2.0 * (s + 1.0) * (30.0 - k) + 10_000.0
+        100.0 * series + 2.0 * (series + 1.0) * (30.0 - step) + 10_000.0
     }
 }
 
@@ -858,9 +864,9 @@ async fn p6_fixture(db: &str) -> Fixture {
 /// A float answer: series labels (sorted) to their points.
 type Floats = BTreeMap<Vec<(String, String)>, Vec<(i64, f64)>>;
 
-/// `r` as [`Floats`]; an instant result's points carry `at`.
-fn floats(r: &QueryResult, at: i64) -> Floats {
-    match r {
+/// `outcome` as [`Floats`]; an instant result's points carry `at`.
+fn floats(outcome: &QueryResult, at: i64) -> Floats {
+    match outcome {
         QueryResult::Vector(v) => v
             .iter()
             .map(|s| (sorted(&s.labels), vec![(at, s.value)]))
@@ -884,16 +890,16 @@ fn labels_of(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
 }
 
 /// The groups of `p6_m` by `grp`: the even and the odd `s`.
-fn p6_grp(g: u64) -> impl Iterator<Item = u64> {
-    (0..10u64).filter(move |s| s % 2 == g)
+fn p6_grp(group: u64) -> impl Iterator<Item = u64> {
+    (0..10u64).filter(move |s| s % 2 == group)
 }
 
-/// L1's expected answer of query `q` in `tenant` at each step `k` minutes
+/// L1's expected answer of `query` in `tenant` at each step `step` minutes
 /// before the anchor.
-fn p6_expected(q: &str, tenant: &str, ks: &[(i64, i64)]) -> Floats {
+fn p6_expected(query: &str, tenant: &str, ks: &[(i64, i64)]) -> Floats {
     let mut out = Floats::new();
-    for &(at, k) in ks {
-        let values: Vec<(Vec<(String, String)>, f64)> = match q {
+    for &(at, step) in ks {
+        let values: Vec<(Vec<(String, String)>, f64)> = match query {
             "count_by_s" => (0..10u64)
                 .map(|s| s.to_string())
                 .chain(["h".to_string()])
@@ -901,7 +907,12 @@ fn p6_expected(q: &str, tenant: &str, ks: &[(i64, i64)]) -> Floats {
                 .collect(),
             // The histogram-only group has no float, so no value.
             "max_by_s" => (0..10u64)
-                .map(|s| (labels_of(&[("s", &s.to_string())]), p6_value(tenant, s, k)))
+                .map(|s| {
+                    (
+                        labels_of(&[("s", &s.to_string())]),
+                        p6_value(tenant, s, step),
+                    )
+                })
                 .collect(),
             "count_by_grp" => vec![
                 (labels_of(&[("grp", "0")]), 6.0),
@@ -909,14 +920,14 @@ fn p6_expected(q: &str, tenant: &str, ks: &[(i64, i64)]) -> Floats {
             ],
             "max_by_grp" | "min_by_grp" => [0u64, 1]
                 .iter()
-                .map(|&g| {
-                    let vs = p6_grp(g).map(|s| p6_value(tenant, s, k));
-                    let v = if q == "max_by_grp" {
+                .map(|&group| {
+                    let vs = p6_grp(group).map(|s| p6_value(tenant, s, step));
+                    let value = if query == "max_by_grp" {
                         vs.fold(f64::MIN, f64::max)
                     } else {
                         vs.fold(f64::MAX, f64::min)
                     };
-                    (labels_of(&[("grp", &g.to_string())]), v)
+                    (labels_of(&[("grp", &group.to_string())]), value)
                 })
                 .collect(),
             "count_by_name" => vec![
@@ -942,8 +953,8 @@ fn p6_expected(q: &str, tenant: &str, ks: &[(i64, i64)]) -> Floats {
         // valued as `s = 0`; the rate's `s=~"[0-9]"` leaves it out.
         let mut values = values;
         if !tenant.is_empty() {
-            let own = p6_value(tenant, 0, k);
-            match q {
+            let own = p6_value(tenant, 0, step);
+            match query {
                 "count_by_s" => values.push((labels_of(&[("s", "t2only")]), 1.0)),
                 "max_by_s" => values.push((labels_of(&[("s", "t2only")]), own)),
                 "count_by_grp" => values.push((labels_of(&[("grp", "2")]), 1.0)),
@@ -966,9 +977,9 @@ fn p6_expected(q: &str, tenant: &str, ks: &[(i64, i64)]) -> Floats {
     out
 }
 
-/// `(step time, minutes before the anchor)` of each step of `p`.
-fn p6_steps(fx: &Fixture, p: &MetricQueryParams) -> Vec<(i64, i64)> {
-    fx.steps(p)
+/// `(step time, minutes before the anchor)` of each step of `params`.
+fn p6_steps(fx: &Fixture, params: &MetricQueryParams) -> Vec<(i64, i64)> {
+    fx.steps(params)
         .into_iter()
         .map(|t| (t, (fx.t_end - t) / MINUTE_MS))
         .collect()
@@ -986,8 +997,8 @@ fn tenant_named(name: &str) -> pulsus_model::Tenant {
 /// P4a2: the statements a pushed name-less node sends: one, and on a range
 /// grid where every group holds one series a second, the listed read of the
 /// IDs the first returned.
-fn statements_sent(one_series_a_group: bool, p: &MetricQueryParams) -> usize {
-    if one_series_a_group && p.step_ms > 0 {
+fn statements_sent(one_series_a_group: bool, params: &MetricQueryParams) -> usize {
+    if one_series_a_group && params.step_ms > 0 {
         2
     } else {
         1
@@ -1018,14 +1029,14 @@ async fn p5_pushed_aggregates_over_a_name_less_selector() {
     ];
     for tenant in P6_TENANTS {
         for (case, query) in cases {
-            for p in [fx.range(), fx.instant()] {
-                let what = format!("tenant {tenant:?}, {query} at step {}", p.step_ms);
+            for params in [fx.range(), fx.instant()] {
+                let what = format!("tenant {tenant:?}, {query} at step {}", params.step_ms);
                 let marker = fx.marker().await;
-                let on = run_as(&fx.pushed, tenant, query, &p)
+                let on = run_as(&fx.pushed, tenant, query, &params)
                     .await
                     .unwrap_or_else(|e| panic!("{what}: {e:?}"));
                 let statements = fx.statements_since(&marker).await;
-                let off = run_as(&fx.unpushed, tenant, query, &p)
+                let off = run_as(&fx.unpushed, tenant, query, &params)
                     .await
                     .unwrap_or_else(|e| panic!("{what}: {e:?}"));
                 let queries: Vec<&str> = statements.iter().map(|s| s.query.as_str()).collect();
@@ -1034,7 +1045,7 @@ async fn p5_pushed_aggregates_over_a_name_less_selector() {
                 let want = if looked_up {
                     2
                 } else {
-                    statements_sent(matches!(case, "count_by_s" | "max_by_s"), &p)
+                    statements_sent(matches!(case, "count_by_s" | "max_by_s"), &params)
                 };
                 assert_eq!(statements.len(), want, "{what}: {queries:#?}");
                 if looked_up {
@@ -1064,8 +1075,8 @@ async fn p5_pushed_aggregates_over_a_name_less_selector() {
                     "{what}: the push on and off differ"
                 );
                 assert_eq!(on.annotations, off.annotations, "{what}");
-                let got = floats(&on.result, p.start_ms);
-                let want = p6_expected(case, tenant, &p6_steps(&fx, &p));
+                let got = floats(&on.result, params.start_ms);
+                let want = p6_expected(case, tenant, &p6_steps(&fx, &params));
                 assert_eq!(
                     got.keys().collect::<Vec<_>>(),
                     want.keys().collect::<Vec<_>>(),
@@ -1074,15 +1085,19 @@ async fn p5_pushed_aggregates_over_a_name_less_selector() {
                 for (labels, points) in &want {
                     let have = &got[labels];
                     assert_eq!(have.len(), points.len(), "{what}: {labels:?}");
-                    for ((t, v), (wt, wv)) in have.iter().zip(points) {
-                        assert_eq!(t, wt, "{what}: {labels:?}");
+                    for ((got_at, got_value), (wt, wv)) in have.iter().zip(points) {
+                        assert_eq!(got_at, wt, "{what}: {labels:?}");
                         if case == "rate_by_grp" {
                             assert!(
-                                ((v - wv) / wv).abs() <= 1e-9,
-                                "{what}: {labels:?} at {t}: {v} against {wv}"
+                                ((got_value - wv) / wv).abs() <= 1e-9,
+                                "{what}: {labels:?} at {got_at}: {got_value} against {wv}"
                             );
                         } else {
-                            assert_eq!(v.to_bits(), wv.to_bits(), "{what}: {labels:?} at {t}");
+                            assert_eq!(
+                                got_value.to_bits(),
+                                wv.to_bits(),
+                                "{what}: {labels:?} at {got_at}"
+                            );
                         }
                     }
                 }
@@ -1124,11 +1139,11 @@ async fn p5_pushed_aggregates_over_a_name_less_selector() {
     )
     .await;
     let query = r#"count by (grp) ({job="p6"})"#;
-    for p in [fx.range(), fx.instant()] {
-        run_as(&capped, "", query, &p)
+    for params in [fx.range(), fx.instant()] {
+        run_as(&capped, "", query, &params)
             .await
             .unwrap_or_else(|e| panic!("tenant '' at cap 11: {e:?}"));
-        match run_as(&capped, "t2", query, &p).await {
+        match run_as(&capped, "t2", query, &params).await {
             Err(ReadError::NamelessSelectorUnresolvable { reason }) => assert!(
                 reason.contains("OverCardinality { matched: 12, cap: 11 }"),
                 "{reason}"
@@ -1178,7 +1193,7 @@ async fn p6b_pushed_aggregates_over_the_cap() {
         },
     )
     .await;
-    for (query, p, aggregate) in [
+    for (query, params, aggregate) in [
         (
             r#"count by (grp) ({job="p6"})"#,
             fx.range(),
@@ -1196,7 +1211,7 @@ async fn p6b_pushed_aggregates_over_the_cap() {
         ),
     ] {
         let marker = fx.marker().await;
-        match run(&capped, query, &p).await {
+        match run(&capped, query, &params).await {
             Err(ReadError::NamelessSelectorUnresolvable { reason }) => assert!(
                 reason.contains("OverCardinality { matched: 6, cap: 5 }"),
                 "{query}: {reason}"
@@ -1225,7 +1240,7 @@ async fn p6b_pushed_aggregates_over_the_cap() {
 async fn p6c_charges_are_todays() {
     skip_unless_live!();
     let fx = p6_fixture(&pulsus_testkit::test_db("pulsus_read_it_nameless_p6c")).await;
-    let t = fx.t_end;
+    let end_ms = fx.t_end;
     // The float and histogram rows of `fps`, tenant `''`, in `(lo, t]`.
     let admin = &fx.admin;
     let rows_in = |fps: Vec<u64>, lo: i64| async move {
@@ -1236,9 +1251,9 @@ async fn p6c_charges_are_todays() {
             .join(", ");
         let sql = format!(
             "SELECT toString(ifNull((SELECT count() FROM metric_samples WHERE org_id = '' \
-               AND fingerprint IN ({list}) AND unix_milli > {lo} AND unix_milli <= {t}), 0) \
+               AND fingerprint IN ({list}) AND unix_milli > {lo} AND unix_milli <= {end_ms}), 0) \
              + ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' \
-               AND fingerprint IN ({list}) AND unix_milli > {lo} AND unix_milli <= {t}), 0)) AS s"
+               AND fingerprint IN ({list}) AND unix_milli > {lo} AND unix_milli <= {end_ms}), 0)) AS s"
         );
         strings(admin, &sql).await[0]
             .parse::<u64>()
@@ -1246,14 +1261,14 @@ async fn p6c_charges_are_todays() {
     };
     let every: Vec<u64> = (0..=10).map(p6_fingerprint).collect();
     let range = MetricQueryParams {
-        start_ms: t - 30 * MINUTE_MS,
-        end_ms: t,
+        start_ms: end_ms - 30 * MINUTE_MS,
+        end_ms,
         step_ms: MINUTE_MS,
         peer_view: None,
     };
-    let n = rows_in(every, t - 5 * MINUTE_MS).await;
-    assert_eq!(n, 55, "the instant's raw rows");
-    for (query, p, answers, series, declined) in [
+    let row_count = rows_in(every, end_ms - 5 * MINUTE_MS).await;
+    assert_eq!(row_count, 55, "the instant's raw rows");
+    for (query, params, answers, series, declined) in [
         (r#"count by (s) ({job="p6"})"#, fx.instant(), 11, 11, false),
         (r#"count by (s) ({job="p6"})"#, range.clone(), 11, 11, false),
         (r#"count by (grp) ({job="p6"})"#, fx.instant(), 2, 2, false),
@@ -1271,7 +1286,7 @@ async fn p6c_charges_are_todays() {
             // one its runs, which the unpushed read does not have.
             let pushes: &[bool] = if declined { &[true, false] } else { &[true] };
             for &push in pushes {
-                let what = format!("{query} at step {}, cap {cap}, push {push}", p.step_ms);
+                let what = format!("{query} at step {}, cap {cap}, push {push}", params.step_ms);
                 let capped = engine(
                     &fx.db,
                     &fx.cache,
@@ -1283,10 +1298,10 @@ async fn p6c_charges_are_todays() {
                 .await;
                 let capped = if push { capped } else { capped.without_push() };
                 let marker = fx.marker().await;
-                let got = run(&capped, query, &p).await;
+                let got = run(&capped, query, &params).await;
                 if cap == answers {
                     let got = got.unwrap_or_else(|e| panic!("{what}: {e:?}"));
-                    assert_eq!(floats(&got.result, t).len(), series, "{what}");
+                    assert_eq!(floats(&got.result, end_ms).len(), series, "{what}");
                 } else {
                     match got {
                         Err(e) => assert!(
@@ -1301,7 +1316,7 @@ async fn p6c_charges_are_todays() {
                     let want = if query.starts_with("sum by (grp) (rate(") {
                         2
                     } else {
-                        statements_sent(query == r#"count by (s) ({job="p6"})"#, &p)
+                        statements_sent(query == r#"count by (s) ({job="p6"})"#, &params)
                     };
                     assert_eq!(statements.len(), want, "{what}: {statements:#?}");
                 }
@@ -1316,7 +1331,7 @@ async fn p6c_charges_are_todays() {
     let all = run(&fx.pushed, query, &range)
         .await
         .unwrap_or_else(|e| panic!("{query}: {e:?}"));
-    let points = floats(&all.result, t);
+    let points = floats(&all.result, end_ms);
     assert_eq!(points.len(), 2, "{query}: two groups");
     assert!(
         points.values().all(|p| p.len() == 30),
@@ -1361,7 +1376,7 @@ async fn p6c_charges_are_todays() {
     let all = run(&fx.pushed, query, &range)
         .await
         .unwrap_or_else(|e| panic!("{query}: {e:?}"));
-    let runs: usize = floats(&all.result, t).values().map(Vec::len).sum();
+    let runs: usize = floats(&all.result, end_ms).values().map(Vec::len).sum();
     assert!(runs > 2, "{runs} runs");
     for cap in [runs as u64, runs as u64 - 1] {
         let capped = engine(
@@ -1417,7 +1432,7 @@ async fn p11_an_instant_run_ends_at_a_stale_marker() {
     )
     .await;
     let at = fx.t_end - 15_000;
-    let p = MetricQueryParams {
+    let params = MetricQueryParams {
         start_ms: at,
         end_ms: at,
         step_ms: 0,
@@ -1428,11 +1443,11 @@ async fn p11_an_instant_run_ends_at_a_stale_marker() {
         r#"max by (grp) ({job="p6"})"#,
     ] {
         let marker = fx.marker().await;
-        let on = run(&fx.pushed, query, &p)
+        let on = run(&fx.pushed, query, &params)
             .await
             .unwrap_or_else(|e| panic!("{query}: {e:?}"));
         let statements = fx.statements_since(&marker).await;
-        let off = run(&fx.unpushed, query, &p)
+        let off = run(&fx.unpushed, query, &params)
             .await
             .unwrap_or_else(|e| panic!("{query}: {e:?}"));
         assert_eq!(statements.len(), 1, "{query}");
@@ -1568,14 +1583,15 @@ async fn p8_p9_p10_histograms_the_lookback_and_the_fallback() {
     );
     assert_eq!(canonical(&on.result), canonical(&off.result));
     match &on.result {
-        QueryResult::MatrixHist(m) => {
-            assert_eq!(m.len(), 1, "{m:?}");
-            assert!(!m[0].points.is_empty());
+        QueryResult::MatrixHist(matrix) => {
+            assert_eq!(matrix.len(), 1, "{matrix:?}");
+            assert!(!matrix[0].points.is_empty());
             assert!(
-                m[0].points
+                matrix[0]
+                    .points
                     .iter()
                     .all(|(_, v)| matches!(v, HistOrFloat::Hist(_))),
-                "{m:?}"
+                "{matrix:?}"
             );
         }
         other => panic!("expected a histogram rate, got {other:?}"),

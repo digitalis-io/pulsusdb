@@ -74,22 +74,22 @@ static GLOBAL: CountingAlloc = CountingAlloc;
 const GROUPS: u32 = 4_000;
 const STEPS: u32 = 600;
 
-/// The peak bytes allocated while `f` runs.
-fn peak_of<T>(f: impl FnOnce() -> T) -> (T, i64) {
+/// The peak bytes allocated while `run` runs.
+fn peak_of<T>(run: impl FnOnce() -> T) -> (T, i64) {
     LIVE.with(|c| c.set(0));
     PEAK.with(|c| c.set(0));
     COUNTING.with(|c| c.set(true));
-    let out = black_box(f());
+    let out = black_box(run());
     COUNTING.with(|c| c.set(false));
     (out, PEAK.with(Cell::get))
 }
 
-/// Group `g`'s key: `w904_land`'s labels less `instance`, nine pairs.
-fn key(g: u32) -> Vec<(String, String)> {
+/// `group`'s key: `w904_land`'s labels less `instance`, nine pairs.
+fn key(group: u32) -> Vec<(String, String)> {
     let mut out = vec![("job".to_string(), "api".to_string())];
     for (k, m) in [3u32, 5, 7, 11, 13, 17, 19, 23].into_iter().enumerate() {
         let letter = (b'a' + k as u8) as char;
-        out.push((format!("k{}", k + 1), format!("{letter}{}", g % m)));
+        out.push((format!("k{}", k + 1), format!("{letter}{}", group % m)));
     }
     out
 }
@@ -118,11 +118,11 @@ fn bound() -> i64 {
 fn plain() -> RangeRows {
     let mut rows = RangeRows::default();
     for gi in 0..STEPS {
-        for g in 0..GROUPS {
+        for group in 0..GROUPS {
             rows.push_plain(RangeAggRow {
-                gid: key(g),
+                gid: key(group),
                 gi,
-                agg: Some(f64::from(g)),
+                agg: Some(f64::from(group)),
             });
         }
     }

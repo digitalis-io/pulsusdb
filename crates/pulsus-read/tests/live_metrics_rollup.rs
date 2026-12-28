@@ -2831,9 +2831,9 @@ async fn a_panel_reads_the_level_its_range_selects() {
         } else {
             "metric_samples_720s, use".to_string()
         };
-        let routed_ok = route
-            .iter()
-            .any(|n| n.starts_with(&head) && (query == "g" || n.contains("step 12m, range 12m")));
+        let routed_ok = route.iter().any(|note| {
+            note.starts_with(&head) && (query == "g" || note.contains("step 12m, range 12m"))
+        });
         if !lattice_stage || !routed_ok {
             failures.push(format!(
                 "{query} (ii): rollup_lattice {lattice_stage}, routes {route:?}"

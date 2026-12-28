@@ -290,10 +290,10 @@ impl Read<'_, '_> {
             if !self.text.word(j, "OR") {
                 return Ok((i, holds));
             }
-            let (k, h) = self.and(j + 2)?;
-            i = k;
-            holds.constrained &= h.constrained;
-            holds.bounded &= h.bounded;
+            let (next, conjunct) = self.and(j + 2)?;
+            i = next;
+            holds.constrained &= conjunct.constrained;
+            holds.bounded &= conjunct.bounded;
         }
     }
 
@@ -332,9 +332,13 @@ impl Read<'_, '_> {
     /// Whether an atom ends at `j`: at `AND`, `OR`, a closing bracket, a
     /// boundary or the end.
     fn atom_ends(&self, j: usize) -> bool {
-        let t = self.text;
-        let j = t.ws(j);
-        j >= t.len() || t.bytes[j] == b')' || t.word(j, "AND") || t.word(j, "OR") || t.boundary(j)
+        let text = self.text;
+        let j = text.ws(j);
+        j >= text.len()
+            || text.bytes[j] == b')'
+            || text.word(j, "AND")
+            || text.word(j, "OR")
+            || text.boundary(j)
     }
 
     /// `atom := ( expr ) | predicate`. A bracket is a nested condition only
@@ -502,9 +506,9 @@ fn read(
     if alias_from > name_end && text.word(alias_from, "AS") {
         let alias_start = text.ws(alias_from + 2);
         if alias_start > alias_from + 2 && text.ident_start(alias_start) {
-            let e = text.ident_end(alias_start);
-            alias = Some(text.str(alias_start, e));
-            name_end = e;
+            let alias_end = text.ident_end(alias_start);
+            alias = Some(text.str(alias_start, alias_end));
+            name_end = alias_end;
         }
     }
     if text.called(name_end) || kind == TableKind::External {

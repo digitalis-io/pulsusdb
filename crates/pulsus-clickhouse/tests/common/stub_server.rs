@@ -109,8 +109,8 @@ impl Recorded {
             .split('&')
             .filter(|kv| !kv.is_empty())
             .map(|kv| {
-                let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
-                (percent_decode(k), percent_decode(v))
+                let (name, value) = kv.split_once('=').unwrap_or((kv, ""));
+                (percent_decode(name), percent_decode(value))
             })
             .collect()
     }
@@ -118,8 +118,9 @@ impl Recorded {
     /// The value of header `name`, matched without regard to case.
     pub fn header(&self, name: &str) -> Option<String> {
         self.headers.iter().find_map(|line| {
-            let (k, v) = line.split_once(':')?;
-            k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_string())
         })
     }
 }
@@ -307,8 +308,8 @@ impl Drop for StubServer {
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    match m.lock() {
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match mutex.lock() {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
     }
@@ -329,9 +330,9 @@ fn read_request(
         match sock.read(&mut tmp) {
             Ok(0) => return None,
             Ok(n) => pending.extend_from_slice(&tmp[..n]),
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.kind() == std::io::ErrorKind::TimedOut =>
             {
                 if shared.stop.load(Ordering::Relaxed) {
                     return None;
@@ -355,9 +356,9 @@ fn read_request(
         match sock.read(&mut tmp) {
             Ok(0) => return None,
             Ok(n) => pending.extend_from_slice(&tmp[..n]),
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.kind() == std::io::ErrorKind::TimedOut =>
             {
                 if shared.stop.load(Ordering::Relaxed) {
                     return None;
@@ -406,8 +407,8 @@ fn read_request(
     Some((query.trim().to_string(), recorded))
 }
 
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
+fn percent_decode(encoded: &str) -> String {
+    let bytes = encoded.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -505,12 +506,12 @@ fn serve_connection(mut sock: TcpStream, shared: &Shared) {
 }
 
 /// LEB128, which is what RowBinary uses for lengths.
-fn varint(mut n: usize) -> Vec<u8> {
+fn varint(mut value: usize) -> Vec<u8> {
     let mut out = Vec::new();
     loop {
-        let byte = (n & 0x7f) as u8;
-        n >>= 7;
-        if n == 0 {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
             out.push(byte);
             return out;
         }
@@ -661,8 +662,8 @@ fn fold_reply(query: &str, reply: Reply) -> Reply {
         .and_then(|(head, _)| head.rsplit([' ', ',']).next())
         .and_then(|text| text.parse().ok())
         .expect("a grid");
-    fn take<'a>(rows: &mut &'a [u8], n: usize) -> &'a [u8] {
-        let (head, tail) = rows.split_at(n);
+    fn take<'a>(rows: &mut &'a [u8], count: usize) -> &'a [u8] {
+        let (head, tail) = rows.split_at(count);
         *rows = tail;
         head
     }
@@ -683,8 +684,8 @@ fn fold_reply(query: &str, reply: Reply) -> Reply {
     while !rest.is_empty() {
         let pairs = len(&mut rest);
         let mut text = || {
-            let n = len(&mut rest);
-            String::from_utf8(take(&mut rest, n).to_vec()).expect("text")
+            let size = len(&mut rest);
+            String::from_utf8(take(&mut rest, size).to_vec()).expect("text")
         };
         let gid: Key = (0..pairs).map(|_| (text(), text())).collect();
         let gi = u32::from_le_bytes(take(&mut rest, 4).try_into().expect("4"));

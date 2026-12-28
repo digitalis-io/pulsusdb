@@ -54,12 +54,12 @@ pub use value::{
 /// the evaluator's value/label order survives on the wire; every other
 /// query keeps the label-sorted output.
 pub fn expr_is_sort_root(expr: &parser::Expr) -> bool {
-    let mut e = expr;
-    while let parser::Expr::Paren(p) = e {
-        e = &p.expr;
+    let mut inner = expr;
+    while let parser::Expr::Paren(p) = inner {
+        inner = &p.expr;
     }
     matches!(
-        e,
+        inner,
         parser::Expr::Call(call) if matches!(
             call.func.name,
             "sort" | "sort_desc" | "sort_by_label" | "sort_by_label_desc"

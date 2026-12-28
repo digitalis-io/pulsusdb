@@ -894,7 +894,7 @@ fn t6_2_every_read_of_the_t2_statements_names_its_tenant() {
     let tables = |rest: &str| -> bool {
         let name: String = rest
             .chars()
-            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .take_while(|letter| letter.is_alphanumeric() || *letter == '_')
             .collect();
         matches!(
             name.as_str(),
