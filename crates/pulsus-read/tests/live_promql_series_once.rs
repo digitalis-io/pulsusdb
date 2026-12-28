@@ -495,7 +495,7 @@ async fn a_statement_reads_its_labels_once() {
         (
             "a",
             r#"sum by (k) (rate(f913_wide_total{k="v0"}[5m]))"#,
-            &["WITH"][..],
+            &["SELECT fingerprint, '' AS metric_name"][..],
             &[(&[("k", "v0")][..], 4.0 / 15.0)][..],
         ),
         (

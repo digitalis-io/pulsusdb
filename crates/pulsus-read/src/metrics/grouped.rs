@@ -1424,9 +1424,17 @@ pub struct RangeRows {
     built: Option<i64>,
     /// A data row came with no value: refused when the node is read.
     null_agg: bool,
+    /// Issue #989 step P8a: the runs of a statement written from stages, and
+    /// each number's place among them.
+    spans: Vec<pulsus_promql::Span>,
+    places: Vec<(u32, std::ops::Range<u32>)>,
 }
 
 impl RangeRows {
+    /// Issue #989 step P8a: takes one number's runs, or the facts, of a node
+    /// of `points` steps.
+    pub fn push_runs(&mut self, _row: super::grouped_rows::RunsRow, _points: u32) {}
+
     /// Takes one `gid, gi, agg` row: a sentinel's count, or a data cell in
     /// its key's group, the key interned the first time it is seen.
     pub fn push_plain(&mut self, row: super::grouped_rows::RangeAggRow) {
@@ -4755,5 +4763,31 @@ mod tests {
             5_000,
             "(c) the carrier's point"
         );
+    }
+
+    /// **T-P8a-7: facts go to their places and runs to their numbers.** The
+    /// least built time of the rows, each count apart, and no fact among the
+    /// runs.
+    #[test]
+    fn t_p8a_7_facts_and_runs_are_told_apart() {
+        use super::super::grouped_rows::RunsRow;
+        let mut read = RangeRows::default();
+        for (sn, points) in [
+            (0, vec![(3, 120.), (4, 2.)]),
+            (2, vec![(0, 5.), (1, 5.), (2, 6.)]),
+            (0, vec![(3, 100.), (5, 7.)]),
+            (1, vec![(1, 9.)]),
+        ] {
+            read.push_runs(RunsRow { sn, points }, 3);
+        }
+        assert_eq!(read.built, Some(100));
+        assert_eq!((read.histograms, read.hist_n), (2., 7.));
+        assert_eq!(read.places, [(2, 0..2), (1, 2..3)]);
+        let spans: Vec<_> = read
+            .spans
+            .iter()
+            .map(|run| (run.start, run.end, run.value))
+            .collect();
+        assert_eq!(spans, [(0, 1, 5.), (2, 2, 6.), (1, 1, 9.)]);
     }
 }

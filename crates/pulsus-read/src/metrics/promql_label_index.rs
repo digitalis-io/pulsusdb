@@ -989,6 +989,8 @@ impl LabelIndex {
 pub(crate) mod count_probe {
     thread_local! {
         pub(crate) static VISITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        /// The label sets [`LabelIndex::label_set`] made on this thread.
+        pub(crate) static LABEL_SETS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
 }
 

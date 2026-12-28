@@ -1512,7 +1512,7 @@ async fn t_p7b_l3_a_shifted_node_answers_on_two_shards() {
         ..params
     };
     let expr = parse(r#"count(rate(m{s=~"1|new"}[5m] offset 90s))"#).expect("parse");
-    for (push, want) in [(true, 2.0), (false, 1.0)] {
+    for (push, want) in [(true, 1.0), (false, 1.0)] {
         let engine = level_engine(&fixture, &cache, &slot, push, None).await;
         let got = engine.query(&tenant, &expr, &instant).await;
         let counted = matches!(&got, Ok((QueryResult::Vector(samples), _))
@@ -10621,7 +10621,7 @@ fn p4b_kind(sql: &str) -> &'static str {
     let lookup = sql.contains("FROM metric_series_dist");
     if p4b_is_node(sql) {
         "node"
-    } else if sql.starts_with("SELECT fingerprint, any(name)") {
+    } else if sql.starts_with("SELECT fingerprint, any(name)") || sql.contains(" AS key FROM (") {
         "label lookup"
     } else if sql.starts_with("WITH ifNull(") && sql.contains(") AS hist_n") && p4b_reads_level(sql)
     {
@@ -10642,7 +10642,7 @@ fn p4b_kind(sql: &str) -> &'static str {
         "float"
     } else if sql.starts_with("SELECT fingerprint, unix_milli, schema") {
         "histogram"
-    } else if sql.contains(" AS range_ms") {
+    } else if sql.contains("FROM ids_lhs) AS series,") && !p4b_reads_level(sql) {
         "raw range push"
     } else if sql.contains(" AS lookback") && sql.contains(" 1 AS grid_n") {
         "raw instant push"
@@ -12180,7 +12180,7 @@ async fn t_p5c_8_a_number_inside_answers_the_evaluator_on_the_cluster() {
     for org in CC_TENANTS {
         cc_register(&landed.fixture, org, &unseen).await;
         cc_land_samples(&landed.fixture, org, &unseen, "toFloat64(n)", "1").await;
-        for (push, want) in [(true, 2.0), (false, 1.0)] {
+        for (push, want) in [(true, 1.0), (false, 1.0)] {
             let config = engine_config(&landed.fixture.db);
             let engine = p5c_engine(&landed, &landed.warm, anchor, config).await;
             let engine = if push { engine } else { engine.without_push() };

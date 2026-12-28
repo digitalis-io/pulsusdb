@@ -10,6 +10,7 @@ pub mod routed;
 pub mod sample;
 pub mod series;
 pub mod series_where;
+pub mod stages;
 pub mod tenancy;
 
 pub mod check;
@@ -78,6 +79,7 @@ impl Facts {
             Some(ChargeRule::RangeSentinels) => 7,
             Some(ChargeRule::PerCopy) => 8,
             Some(ChargeRule::LevelRuns) => 9,
+            Some(ChargeRule::Runs) => 10,
         };
         let form = |one_form: Form| match one_form {
             Form::Inline => 0,

@@ -108,6 +108,7 @@ mod route;
 pub mod rows;
 pub mod sample_rows;
 mod series;
+pub mod series_table;
 mod shape;
 pub mod sql;
 pub mod stats;

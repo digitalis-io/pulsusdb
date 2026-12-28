@@ -506,12 +506,13 @@ mod compile_once {
         assert_eq!(
             (a.sent, b.sent, c.sent),
             V2_1_SENT,
-            "statements, as on the base: {a:?} {b:?} {c:?}"
+            "statements: {a:?} {b:?} {c:?}"
         );
     }
 
-    /// V2-1: the statements each request sent on the base (1187979d).
-    const V2_1_SENT: (usize, usize, usize) = (1, 1, 2);
+    /// V2-1: the statements each request sent on the base (1187979d), 1, 1 and
+    /// 2, and in the first two the node's lookup, sent first (step P8a).
+    const V2_1_SENT: (usize, usize, usize) = (2, 2, 2);
 
     /// **V2-7 (a)–(d)**: the shape gate is decided once per plan: a miss
     /// once, a hit for the whole request and for its tail, a bypass once,

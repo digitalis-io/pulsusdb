@@ -123,6 +123,22 @@ impl GroupedCountRow {
     }
 }
 
+/// Issue #989 step P8a: one row of an aggregate's statement
+/// ([`super::render::stages`]): a number's points in step order. Number 0:
+/// facts.
+#[derive(Debug, Clone, Row, Serialize, Deserialize)]
+pub struct RunsRow {
+    pub sn: u32,
+    pub points: Vec<(u32, f64)>,
+}
+
+impl RunsRow {
+    /// The runs of consecutive steps with one value.
+    pub fn runs(&self) -> impl Iterator<Item = pulsus_promql::Span> + '_ {
+        std::iter::empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

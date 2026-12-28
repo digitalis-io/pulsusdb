@@ -4,7 +4,7 @@ q=w_sum	route=pushed	[]	73	40a7840000000001	3010.0000000000005
 q=w_sum	route=pushed	[]	74	40a7840000000001	3010.0000000000005
 q=w_sum	route=pushed	[]	75	40a7840000000001	3010.0000000000005
 q=w_sum	route=pushed	annotations	([], [])
-q=w_sum	route=pushed	facts	charged 6
+q=w_sum	route=pushed	facts	charged 2
 q=w_sum	route=inproc	[]	71	40a7454aaaaaaaab	2978.6458333333335
 q=w_sum	route=inproc	[]	72	40a7840000000001	3010.0000000000005
 q=w_sum	route=inproc	[]	73	40a7840000000001	3010.0000000000005
@@ -122,7 +122,7 @@ q=v_sum	route=pushed	[]	73	4094f00000000000	1340.0
 q=v_sum	route=pushed	[]	74	4094f00000000000	1340.0
 q=v_sum	route=pushed	[]	75	4094f00000000000	1340.0
 q=v_sum	route=pushed	annotations	([], [])
-q=v_sum	route=pushed	facts	charged 6
+q=v_sum	route=pushed	facts	charged 2
 q=v_sum	route=inproc	[]	71	4094b82aaaaaaaab	1326.0416666666667
 q=v_sum	route=inproc	[]	72	4094f00000000000	1340.0
 q=v_sum	route=inproc	[]	73	4094f00000000000	1340.0

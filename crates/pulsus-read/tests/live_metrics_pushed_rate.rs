@@ -64,7 +64,7 @@ fn assert_pushed(query: &str, step_ms: i64, routed: &Routed) {
         routed.stages
     );
     assert!(
-        statements.iter().all(|s| s.contains("AS range_ms")),
+        statements.iter().all(|s| s.contains(" AS grouped")),
         "{query}: {statements:?}"
     );
 }
@@ -414,6 +414,17 @@ async fn histogram_samples_fall_back() {
             }
         }
     }
+    // The one histogram is 293 s before the instant: past a window of four
+    // minutes, though not past its lookback. The node is not read in for it.
+    let query = format!("sum(rate({MIXED_METRIC}[4m]))");
+    let routed = harness.agree(&query, &harness.instant()).await;
+    assert!(!routed.answer.is_empty(), "{query}");
+    assert_eq!(
+        pushed_declines(&routed).len(),
+        0,
+        "{query}: {:?}",
+        routed.stages
+    );
     harness.finish().await;
 }
 
@@ -854,7 +865,10 @@ async fn what_a_fold_sees_of_new_series_and_histograms() {
         let (pushed, listed) = harness.both(&aggregated(agg, "", part), &params).await;
         assert_pushed(agg, params.step_ms, &pushed);
         assert!(!listed.answer.is_empty(), "{agg}: the cache's list answers");
-        assert_ne!(pushed.answer, listed.answer, "{agg}: the new series counts");
+        assert_eq!(
+            pushed.answer, listed.answer,
+            "{agg}: the new series counts from the next refresh"
+        );
         seen.push(pushed.answer);
     }
     harness
@@ -864,7 +878,7 @@ async fn what_a_fold_sees_of_new_series_and_histograms() {
         .expect("refresh");
     for (agg, before) in folds.into_iter().zip(seen) {
         let after = harness.agree(&aggregated(agg, "", part), &params).await;
-        assert_eq!(told(agg, &after.answer), told(agg, &before), "{agg}");
+        assert_ne!(told(agg, &after.answer), told(agg, &before), "{agg}");
     }
     harness.finish().await;
 

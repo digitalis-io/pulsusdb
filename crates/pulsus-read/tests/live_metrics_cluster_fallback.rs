@@ -1566,7 +1566,14 @@ async fn a_pushed_name_less_aggregate_over_two_shards() {
                 ),
             )
             .await;
-            assert_eq!(sent, 1, "{query}: the request's statements");
+            // P8a: a range node's series are looked up first; one over the
+            // cap sends the lookup alone.
+            let want = if query.starts_with("sum(") && got.is_ok() {
+                2
+            } else {
+                1
+            };
+            assert_eq!(sent, want, "{query}: the request's statements");
             got.map(|(result, _)| result)
         }
     };
@@ -1902,9 +1909,9 @@ struct ShardQuery {
     query: String,
 }
 
-/// **C1 (issue #913).** The label matchers run once per statement: no shard
-/// query that reads `metric_series` matches labels, and per statement at most
-/// one shard query per remote shard does, reading `metric_labels` alone.
+/// **C1 (issue #913).** The label matchers run once per statement: the
+/// lookup, sent before the aggregate's statement (step P8a), is one query on
+/// each remote shard, and no other query there matches labels.
 #[tokio::test]
 async fn the_label_matchers_run_once_per_shard() {
     skip_unless_live!();
@@ -1991,19 +1998,18 @@ async fn the_label_matchers_run_once_per_shard() {
         if !q.query.contains("JSONExtractString(") {
             continue;
         }
-        assert!(
-            !q.tables.contains(&series),
-            "a shard query reading metric_series matches labels: {q:#?}"
-        );
+        let mut read = q.tables.clone();
+        read.sort();
         assert_eq!(
-            q.tables,
-            vec![labels.clone()],
-            "a shard query that matches labels reads metric_labels alone: {q:#?}"
+            read,
+            [labels.clone(), series.clone()],
+            "the lookup reads both label tables on the shard: {q:#?}"
         );
         *per_statement_shard
             .entry((q.initial_query_id.clone(), q.shard.clone()))
             .or_insert(0u32) += 1;
     }
+    assert!(!per_statement_shard.is_empty(), "{shard_queries:#?}");
     for (k, n) in &per_statement_shard {
         assert!(*n <= 1, "{k:?}: the labels matched {n} times on one shard");
     }

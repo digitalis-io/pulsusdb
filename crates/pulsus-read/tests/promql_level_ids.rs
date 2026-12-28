@@ -619,9 +619,9 @@ fn pushes(explain: &pulsus_read::logql::PlanExplain) -> (usize, Vec<String>) {
 /// **L1: every answer is today's.** Queries 1–8h, both tenants (query 8
 /// and 8h for `""` alone), windows A and B, the in-process and pushed
 /// engines: each response equals the golden lines, series, order, step
-/// index, bits and annotations. In `query_log`, window A's level statements
-/// over more than 256 series name their IDs once; the one-series `h983`
-/// statement does not.
+/// index, bits and annotations. In `query_log`, each level statement reads
+/// its series once, from the table sent beside it; in window A it counts the
+/// other selector's histograms by their IDs.
 #[tokio::test(flavor = "multi_thread")]
 async fn every_answer_is_todays() {
     skip_unless_live!();
@@ -669,7 +669,6 @@ async fn every_answer_is_todays() {
                         ));
                     }
                     let (pushed, declines) = pushes(&explain);
-                    let histogram = qn.starts_with('8');
                     let want_push = match (push, qn) {
                         (false, _) => (0, Vec::new()),
                         // Issue #989 step P9: `m983_total`'s kept node is
@@ -696,10 +695,9 @@ async fn every_answer_is_todays() {
                     if !push {
                         continue;
                     }
-                    // The pushed level statements sent: h983's, told by its
-                    // one ID in its body (after `hist_n`), listed in both
-                    // windows (in B by the split lookup), and the large
-                    // selector's, every other.
+                    // The pushed level statements sent: each reads its own
+                    // series from the table sent beside it (step P8a), and
+                    // names another selector's where the cache listed them.
                     let sent: Vec<String> = fixture
                         .sent(&comment)
                         .await
@@ -710,50 +708,26 @@ async fn every_answer_is_todays() {
                                 && statement.contains("AS hist_n")
                         })
                         .collect();
-                    let small_of = |statement: &&String| {
-                        statement[statement.find("AS hist_n").expect("hist_n")..]
-                            .contains(h983.as_str())
-                    };
-                    let list = if qn == "7" { &g983 } else { &m983 };
-                    let big: Vec<&String> = sent
-                        .iter()
-                        .filter(|statement| !small_of(statement))
-                        .collect();
-                    if qn != "8h" && big.len() != 1 {
+                    let own_table = sent.iter().all(|statement| {
+                        statement.matches("AS series_ids").count() == 1
+                            && statement.matches("FROM ids_lhs").count() == 1
+                    });
+                    let want_sent = if qn == "8" { 2 } else { 1 };
+                    if sent.len() != want_sent || !own_table {
                         failures.push(format!(
-                            "{tag}: {} level statements for the large selector, want 1",
-                            big.len()
+                            "{tag}: {} level statements, want {want_sent}, each over its table: {own_table}",
+                            sent.len()
                         ));
                     }
-                    if window == "A" {
-                        for statement in &big {
-                            if statement.matches("AS series_ids").count() != 1
-                                || statement.matches(list.as_str()).count() != 1
-                            {
-                                failures.push(format!(
-                                    "{tag}: the level statement has `AS series_ids` {} times and the list {} times, want 1 and 1",
-                                    statement.matches("AS series_ids").count(),
-                                    statement.matches(list.as_str()).count()
-                                ));
-                            }
-                        }
-                    }
-                    if histogram {
-                        let small: Vec<&String> = sent.iter().filter(small_of).collect();
-                        if small.len() != 1 || small[0].contains("series_ids") {
+                    for (name, list) in [("m983", &m983), ("g983", &g983), ("h983", &h983)] {
+                        let naming = sent
+                            .iter()
+                            .filter(|statement| statement.contains(list.as_str()))
+                            .count();
+                        let want_naming = usize::from(qn == "8" && window == "A" && name != "g983");
+                        if naming != want_naming {
                             failures.push(format!(
-                                "{tag}: {} h983 statements, want 1 without `series_ids`",
-                                small.len()
-                            ));
-                        }
-                    }
-                    if qn == "8" && big.len() == 1 {
-                        let cond = &big[0][..big[0].find("AS hist_n").unwrap_or(0)];
-                        if cond.contains(h983.as_str()) != (window == "A") {
-                            failures.push(format!(
-                                "{tag}: h983's ID in the m983 statement's hist_n condition: {}, want {}",
-                                cond.contains(h983.as_str()),
-                                window == "A"
+                                "{tag}: {naming} level statements name {name}'s IDs, want {want_naming}"
                             ));
                         }
                     }
@@ -765,22 +739,27 @@ async fn every_answer_is_todays() {
     assert!(failures.is_empty(), "L1:\n{}", failures.join("\n"));
 }
 
-/// **L2: the sample limit charges the same rows.** Query 1, tenant `""`,
-/// pushed: 53 (window A) or 78 (B) answers, one fewer refuses with the
-/// sample budget's error. Passes on today by design: it pins the charge at
-/// numbers fixed by the fixture.
+/// **L2: the sample limit charges the node's runs.** Query 1, tenant `""`,
+/// pushed: at either window 5, the runs of its one group, answers, and one
+/// fewer refuses with the sample budget's error. The number is fixed by the
+/// fixture.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_sample_limit_charges_the_same_rows() {
     skip_unless_live!();
     let fixture = fixture().await;
     let expr = parse("sum(rate(m983_total[24m]))").expect("parse");
     let mut failures = Vec::new();
-    for (window, limit) in [("A", 53u64), ("B", 78)] {
+    for (window, limit) in [("A", 5u64), ("B", 5)] {
         let params = fixture.window(window);
         let comment = format!("{}_l2_{}_{window}", fixture.db, run_id());
         let ok = fixture.engine(true, limit, &comment).await;
-        if let Err(err) = ok.query_explained(&tenant(""), &expr, &params).await {
-            failures.push(format!("{window}: at {limit}: {err:?}"));
+        match ok.query_with_facts(&tenant(""), &expr, &params).await {
+            Ok((_, _, facts)) if facts.charged_samples == limit => {}
+            Ok((_, _, facts)) => failures.push(format!(
+                "{window}: at {limit}: charged {}",
+                facts.charged_samples
+            )),
+            Err(err) => failures.push(format!("{window}: at {limit}: {err:?}")),
         }
         let under = fixture.engine(true, limit - 1, &comment).await;
         match under.query_explained(&tenant(""), &expr, &params).await {
@@ -803,60 +782,44 @@ async fn the_sample_limit_charges_the_same_rows() {
     assert!(failures.is_empty(), "L2:\n{}", failures.join("\n"));
 }
 
-#[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
-struct LookupRow {
-    lookups: u64,
-    sets: u64,
-}
-
-/// **L3: the lookup is read once.** Queries 1 and 2, window B (the Ids
-/// side), pushed: the executed level statement reads `metric_series_dist`
-/// once for `sum` and twice for `sum by`, and builds at most 4 and 6 sets
-/// from subqueries. Today: 4 lookups.
+/// **L3: the lookup is read once.** Queries 1 and 2, window B, where the
+/// cache does not list the series, pushed: the request reads
+/// `metric_series_dist` once, in the lookup it sends first, whatever the
+/// grouping, and never in the level statement.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_lookup_is_read_once() {
     skip_unless_live!();
     let fixture = fixture().await;
     let params = fixture.window("B");
     let mut failures = Vec::new();
-    for (query, lookups, sets) in [
-        ("sum(rate(m983_total[24m]))", 1u64, 4u64),
-        ("sum by (k) (rate(m983_total[24m]))", 2, 6),
-    ] {
-        let comment = format!("{}_l3_{}_{lookups}", fixture.db, run_id());
+    for (number, query) in [
+        "sum(rate(m983_total[24m]))",
+        "sum by (k) (rate(m983_total[24m]))",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let comment = format!("{}_l3_{}_{number}", fixture.db, run_id());
         let engine = fixture.engine(true, 50_000_000, &comment).await;
         engine
             .query_explained(&tenant(""), &parse(query).expect("parse"), &params)
             .await
             .unwrap_or_else(|err| panic!("{query}: {err:?}"));
-        fixture.sent(&comment).await;
-        let mut stream = fixture
-            .shard1
-            .query_stream::<LookupRow>(
-                &format!(
-                    "SELECT toUInt64(countSubstrings(query, 'FROM metric_series_dist')) AS lookups, \
-                            toUInt64(ProfileEvents['SetsBuiltFromSubquery']) AS sets \
-                     FROM system.query_log \
-                     WHERE type = 'QueryFinish' AND is_initial_query AND log_comment = '{comment}' \
-                       AND query LIKE '%FROM metric_samples_720s_dist%'"
-                ),
-                &QuerySettings::new(),
-            )
+        let mut reads: Vec<(bool, usize)> = fixture
+            .sent(&comment)
             .await
-            .expect("query_log");
-        let mut rows = Vec::new();
-        while let Some(row) = stream.next().await {
-            rows.push(row.expect("decode"));
-        }
-        if rows.len() != 1 {
-            failures.push(format!("{query}: {} level statements, want 1", rows.len()));
-            continue;
-        }
-        if rows[0].lookups != lookups || rows[0].sets > sets {
-            failures.push(format!(
-                "{query}: {} lookups and {} sets from subqueries; want {lookups} and at most {sets}",
-                rows[0].lookups, rows[0].sets
-            ));
+            .iter()
+            .map(|statement| {
+                (
+                    statement.contains("FROM metric_samples_720s_dist"),
+                    statement.matches("FROM metric_series_dist").count(),
+                )
+            })
+            .collect();
+        reads.sort_unstable();
+        // (a level statement, its reads of the series table)
+        if reads != [(false, 1), (true, 0)] {
+            failures.push(format!("{query}: {reads:?}"));
         }
     }
     release(&fixture).await;
@@ -865,12 +828,12 @@ async fn the_lookup_is_read_once() {
 
 /// **L5: a refresh's one-step tail names its IDs once.** One read cache,
 /// its clock at `T + 10 min` and its 720 s watermark at `T`, shared by
-/// three engines whose sample limits are 1,000,000, 3 and 2, each built
+/// three engines whose sample limits are 1,000,000, 1 and 0, each built
 /// for the whole request (as the server's `with_request`). Query 1 over
 /// window A: (1) a miss, kept through step 49; (2) a hit whose one-step
 /// tail is one level statement, `1 AS grid_n`, with `series_ids` and the
-/// list once each, answering as the golden lines and as (1); (3) at 2
-/// samples, the tail's charge — one data row and two sentinels — refuses.
+/// table once each, answering as the golden lines and as (1); (3) at 0
+/// samples, the tail's charge, one run, refuses.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refresh_tail_names_its_ids_once() {
     skip_unless_live!();
@@ -935,7 +898,7 @@ async fn a_refresh_tail_names_its_ids_once() {
     }
 
     // (2) A hit with a one-step tail.
-    let (e2, c2) = engine(3, 2).await;
+    let (e2, c2) = engine(1, 2).await;
     let (w2, r2) = request(&e2);
     let second = answer_range_on(&cache, &e2, &te, &expr, &w2, r2).await;
     match &second {
@@ -954,7 +917,6 @@ async fn a_refresh_tail_names_its_ids_once() {
             }
         }
     }
-    let list = fixture.list("", "m983_total").await;
     let sent = fixture.sent(&c2).await;
     let level: Vec<&String> = sent
         .iter()
@@ -963,29 +925,29 @@ async fn a_refresh_tail_names_its_ids_once() {
     if level.len() != 1
         || !level[0].contains("1 AS grid_n")
         || level[0].matches("AS series_ids").count() != 1
-        || level[0].matches(list.as_str()).count() != 1
+        || level[0].matches("FROM ids_lhs").count() != 1
     {
         failures.push(format!(
-            "request 2: {} level statements; want one with `1 AS grid_n`, `AS series_ids` and the list once: {:?}",
+            "request 2: {} level statements; want one with `1 AS grid_n`, `AS series_ids` and `FROM ids_lhs` once: {:?}",
             level.len(),
             level
                 .iter()
                 .map(|statement| (
                     statement.contains("1 AS grid_n"),
                     statement.matches("AS series_ids").count(),
-                    statement.matches(list.as_str()).count()
+                    statement.matches("FROM ids_lhs").count()
                 ))
                 .collect::<Vec<_>>()
         ));
     }
 
-    // (3) The tail's charge at a limit of 2.
-    let (e3, _) = engine(2, 3).await;
+    // (3) The tail's charge at a limit of 0.
+    let (e3, _) = engine(0, 3).await;
     let (w3, r3) = request(&e3);
     match answer_range_on(&cache, &e3, &te, &expr, &w3, r3).await {
-        Err(ReadError::QueryTooBroad(TooBroadReason::MetricSamples { cap: 2 })) => {}
+        Err(ReadError::QueryTooBroad(TooBroadReason::MetricSamples { cap: 0 })) => {}
         other => failures.push(format!(
-            "request 3: {:?}, want the sample budget's error at 2",
+            "request 3: {:?}, want the sample budget's error at 0",
             other.map(|answer| answer.header)
         )),
     }

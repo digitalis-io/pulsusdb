@@ -1029,18 +1029,33 @@ async fn p5_pushed_aggregates_over_a_name_less_selector() {
                     .await
                     .unwrap_or_else(|e| panic!("{what}: {e:?}"));
                 let queries: Vec<&str> = statements.iter().map(|s| s.query.as_str()).collect();
-                let want = statements_sent(matches!(case, "count_by_s" | "max_by_s"), &p);
+                // A range node's series are looked up first, then folded.
+                let looked_up = case == "rate_by_grp";
+                let want = if looked_up {
+                    2
+                } else {
+                    statements_sent(matches!(case, "count_by_s" | "max_by_s"), &p)
+                };
                 assert_eq!(statements.len(), want, "{what}: {queries:#?}");
+                if looked_up {
+                    assert!(
+                        statements[0].query.contains("\nLIMIT 50001\n")
+                            && statements[1].query.contains(" AS grouped"),
+                        "{what}: {queries:#?}"
+                    );
+                }
                 assert!(
-                    !ends_with_limit(&statements[0].query, 50_001)
-                        && statements[0].query.contains("series_n"),
+                    looked_up
+                        || !ends_with_limit(&statements[0].query, 50_001)
+                            && statements[0].query.contains("series_n"),
                     "{what}: {queries:#?}"
                 );
                 assert!(
-                    statements[1..]
-                        .iter()
-                        .all(|s| s.query.contains("arraySort(groupArray((lo")
-                            && !s.query.contains("series_n")),
+                    looked_up
+                        || statements[1..]
+                            .iter()
+                            .all(|s| s.query.contains("arraySort(groupArray((lo")
+                                && !s.query.contains("series_n")),
                     "{what}: {queries:#?}"
                 );
                 assert_eq!(
@@ -1177,7 +1192,7 @@ async fn p6b_pushed_aggregates_over_the_cap() {
         (
             r#"sum(rate({job="p6", s=~"[0-9]"}[5m]))"#,
             fx.instant(),
-            "AS range_ms",
+            "AS key",
         ),
     ] {
         let marker = fx.marker().await;
@@ -1192,7 +1207,9 @@ async fn p6b_pushed_aggregates_over_the_cap() {
         let statements = started_since(&fx, &marker).await;
         assert_eq!(statements.len(), 1, "{query}: {statements:#?}");
         assert!(
-            statements[0].contains("series_n <= 5") && statements[0].contains(aggregate),
+            (aggregate == "AS key" && statements[0].contains("\nLIMIT 6\n")
+                || statements[0].contains("series_n <= 5"))
+                && statements[0].contains(aggregate),
             "{query}: {statements:#?}"
         );
     }
@@ -1243,7 +1260,7 @@ async fn p6c_charges_are_todays() {
         (
             r#"sum by (grp) (rate({job="p6", s=~"[0-9]"}[5m]))"#,
             fx.instant(),
-            3,
+            2,
             2,
             false,
         ),
@@ -1281,7 +1298,11 @@ async fn p6c_charges_are_todays() {
                 }
                 if push {
                     let statements = started_since(&fx, &marker).await;
-                    let want = statements_sent(query == r#"count by (s) ({job="p6"})"#, &p);
+                    let want = if query.starts_with("sum by (grp) (rate(") {
+                        2
+                    } else {
+                        statements_sent(query == r#"count by (s) ({job="p6"})"#, &p)
+                    };
                     assert_eq!(statements.len(), want, "{what}: {statements:#?}");
                 }
             }

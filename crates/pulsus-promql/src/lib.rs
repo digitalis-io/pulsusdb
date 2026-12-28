@@ -44,7 +44,7 @@ pub use plan::{
 pub use re2_syntax::re2_pattern_to_rust;
 pub use value::{
     FetchedSeries, InstantSample, Labels, NodeAnswer, NodeCursor, NodeCursors, Point, PushedNode,
-    QueryValue, RangeSeries, RawOverlay, Sample, SeriesData, SpanSeries,
+    QueryValue, RangeSeries, RawOverlay, Sample, SeriesData, Span, SpanSeries,
 };
 
 /// True iff the (paren-stripped) root of `expr` is a call to one of the

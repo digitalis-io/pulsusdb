@@ -34,9 +34,11 @@ use pulsus_read::metrics::render::grouped::{
     BuiltCut, Counts, LevelRead, RowFormat, SideSeries, SideSql, level_aggregate_fetch,
     level_aggregate_statement, level_members, members_known, range_agg_expression, series_steps,
 };
-use pulsus_read::metrics::render::names::Set;
+use pulsus_read::metrics::render::names::{self, Set};
 use pulsus_read::metrics::render::routed::hist_part;
 use pulsus_read::metrics::render::sample::render_fingerprint_list;
+use pulsus_read::metrics::render::stages;
+use pulsus_read::metrics::series_table::{Numbering, SeriesTable};
 use pulsus_schema::RenderCtx;
 use pulsus_schema_testkit::run_init;
 use pushed_rate_corpus::{drop_database, now_ms, test_config};
@@ -138,6 +140,27 @@ where
 {
     let mut stream = client
         .query_stream::<R>(sql, &QuerySettings::new())
+        .await
+        .unwrap_or_else(|e| panic!("query failed: {e}\nSQL:\n{sql}"));
+    let mut out = Vec::new();
+    while let Some(row) = stream.next().await {
+        out.push(row.expect("decode"));
+    }
+    out
+}
+
+/// [`rows`] of a statement that reads its series from `lists`, sent with it.
+async fn rows_beside<R>(client: &ChClient, sql: &str, lists: Option<&SeriesTable>) -> Vec<R>
+where
+    R: pulsus_clickhouse::ChRow,
+{
+    let name = names::TableName::Lhs.as_str();
+    let tables = lists
+        .map(|table| table.external(name))
+        .into_iter()
+        .collect();
+    let mut stream = client
+        .query_stream_with_tables::<R>(sql, &QuerySettings::new(), tables)
         .await
         .unwrap_or_else(|e| panic!("query failed: {e}\nSQL:\n{sql}"));
     let mut out = Vec::new();
@@ -1552,6 +1575,249 @@ async fn gate(fx: &Fixture) -> (Vec<String>, Vec<String>) {
     (failures, table)
 }
 
+/// One case as stages (issue #989 step P8a), and its series.
+fn staged(fx: &Fixture, case: &Case) -> (String, SeriesTable) {
+    let tenant = Tenant::from_header(None, false).expect("the empty tenant");
+    let mut table = Numbering::new(case.grouping.as_ref(), 0);
+    for &number in &case.series {
+        let values = [
+            ((number / 8) % 16).to_string(),
+            format!("i{}", number / 128),
+            "node".to_string(),
+            MODES[(number % 8) as usize].to_string(),
+        ];
+        let names = ["cpu", "instance", "job", "mode"];
+        table.meet(
+            "",
+            Fingerprint::from_raw(fx.fps[&number]),
+            names.into_iter().zip(values.iter().map(String::as_str)),
+        );
+    }
+    let table = table.finish();
+    let start = fx.end - case.back;
+    let window = (
+        start - case.range,
+        start + i64::from(case.points - 1) * case.step,
+    );
+    let suffix = if case.dist { "_dist" } else { "" };
+    let level = format!("metric_samples_{}s{suffix}", case.res / 1000);
+    let hist_parts = hist_part(Set::SeriesIds, window);
+    let text = stages::fold_statement(&stages::FoldSql {
+        side: SideSql {
+            tenant: &tenant,
+            samples_table: "metric_samples",
+            labels_table: "",
+            series: SideSeries::Ids {
+                ids: names::SERIES_IDS_SELECT,
+            },
+            metric_name: "node_cpu_seconds_total",
+            func: case.func,
+            range_ms: case.range,
+            scale: case.scale,
+            grid: Grid {
+                start_ms: start,
+                step_ms: case.step,
+                points: case.points,
+                lookback_ms: 300_000,
+                later_ms: Some(0),
+            },
+            window,
+            level: Some(LevelRead {
+                table: &level,
+                res_ms: case.res,
+                served: window,
+                built: (case.points > 1).then_some(BuiltCut {
+                    shard: if case.dist { "_shard_num" } else { "1" },
+                    shards: 1,
+                }),
+                markers_hi: window.1,
+            }),
+        },
+        lists: names::TableName::Lhs,
+        op: case.op,
+        steps: &pulsus_read::metrics::grouped::ScalarSteps::NONE,
+        hist_samples_table: &format!("metric_hist_samples{suffix}"),
+        hist_parts: Some(&hist_parts),
+    });
+    assert!(
+        text.contains("FROM ids_lhs"),
+        "the fold reads its series from the table beside it: {text:?}"
+    );
+    (text, table)
+}
+
+#[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
+struct NumberRow {
+    sn: u32,
+    points: Vec<(u32, u64)>,
+}
+
+/// An answer of a case as T-P8a-3 records it: a group's label pairs, or a
+/// fact's name, the step and the value's bits.
+type Told = Vec<(String, u32, u64)>;
+
+/// A group's labels as [`Told`] names them.
+fn group_text(labels: &[(String, String)]) -> String {
+    let pairs: Vec<String> = labels
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
+    pairs.join(",")
+}
+
+/// The answer's line: how many rows it has and the digest of them, sorted.
+fn told_line(case: usize, mut told: Told) -> String {
+    use sha2::Digest;
+    told.sort();
+    let rows = told.len();
+    let mut digest = sha2::Sha256::new();
+    for (what, step, bits) in told {
+        digest.update(format!("{what}\t{step}\t{bits:016x}\n"));
+    }
+    let hash: String = digest
+        .finalize()
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{case}\t{rows}\t{hash}")
+}
+
+/// Fact `what`, of the value `bits`: the built time as its distance from the
+/// fixture's end, so the day it is made on does not show; a count of no
+/// histograms left out, which the aggregate's statement does not send.
+fn fact(fx: &Fixture, what: &str, bits: u64) -> Option<(String, u32, u64)> {
+    let bits = match what {
+        "built" => (fx.end - f64::from_bits(bits) as i64) as u64,
+        _ if f64::from_bits(bits) == 0.0 => return None,
+        _ => bits,
+    };
+    Some((what.to_string(), 0, bits))
+}
+
+/// Issue #967's 68 cases and #983's `increase`, each with its rows of groups.
+fn p8a_cases() -> Vec<(Case, usize)> {
+    let mut all = cases();
+    all.push((
+        Case {
+            func: PushedRangeFn::Increase,
+            scale: Some(30.0 * MIN as f64 / (3 * TWELVE_MIN) as f64),
+            ..Case::new(
+                edge(),
+                TWELVE_MIN,
+                3 * TWELVE_MIN,
+                48 * HOUR,
+                TWELVE_MIN,
+                241,
+            )
+        },
+        1_912,
+    ));
+    all
+}
+
+/// Writes T-P8a-3's expected answers to `P8A_WRITE`, from the level statement
+/// the aggregate's replaces: a line a case, the same on both fixtures.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "writes the expected answers"]
+async fn write_p8a_rows() {
+    let guard = fixtures().await;
+    let mut written: Vec<String> = Vec::new();
+    for fx in guard.iter() {
+        let mut lines = String::new();
+        for (at, (case, _)) in p8a_cases().iter().enumerate() {
+            let sql = format!(
+                "SELECT gid, gi, reinterpretAsUInt64(agg) AS bits FROM (\n{}\n)",
+                level_statement(fx, case, false).sql
+            );
+            let mut told = Told::new();
+            for row in rows::<AggRow>(&fx.client, &sql).await {
+                let bits = row.bits.expect("a value");
+                match &row.gid[..] {
+                    [(name, what)] if name.is_empty() => {
+                        let what = match what.as_str() {
+                            "" => "own",
+                            "hist_n" => "scope",
+                            "built" => "built",
+                            other => panic!("a row of no name: {other}"),
+                        };
+                        told.extend(fact(fx, what, bits));
+                    }
+                    labels => told.push((group_text(labels), row.gi, bits)),
+                }
+            }
+            lines.push_str(&told_line(at + 1, told));
+            lines.push('\n');
+        }
+        written.push(lines);
+    }
+    assert_eq!(written[0], written[1], "merged and unmerged parts");
+    std::fs::write(std::env::var("P8A_WRITE").expect("P8A_WRITE"), &written[0]).expect("write");
+}
+
+/// **T-P8a-3: the aggregate's statement answers as the level statement it
+/// replaced.** Each case, on both fixtures: its groups, steps and values by
+/// their bits, and its facts, against what the first commit's `write_p8a_rows`
+/// recorded of that statement; each series' steps rise as they are sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p8a_3_the_fold_answers_as_the_level_statement() {
+    skip_unless_live!();
+    let recorded: Vec<&str> = include_str!("golden/promql_compiler/p8a_level_rows.tsv")
+        .lines()
+        .collect();
+    let guard = fixtures().await;
+    let all = p8a_cases();
+    assert_eq!((all.len(), recorded.len()), (69, 69), "the cases");
+    let mut failures = Vec::new();
+    for fx in guard.iter() {
+        for (at, ((case, want_rows), want)) in all.iter().zip(&recorded).enumerate() {
+            let tag = format!("{} case {}", fx.state, at + 1);
+            let (text, table) = staged(fx, case);
+            let groups: Vec<String> = table.groups().map(|labels| group_text(&labels.0)).collect();
+            let sql = format!(
+                "SELECT sn, arrayMap(p -> (p.1, reinterpretAsUInt64(p.2)), points) AS points \
+                 FROM (\n{text}\n)"
+            );
+            let mut told = Told::new();
+            let mut group_rows = 0;
+            for row in rows_beside::<NumberRow>(&fx.client, &sql, Some(&table)).await {
+                if !row.points.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+                    failures.push(format!("{tag}: points out of order"));
+                }
+                if row.sn > 0 {
+                    let group = &groups[row.sn as usize - 1];
+                    group_rows += row.points.len();
+                    told.extend(
+                        row.points
+                            .into_iter()
+                            .map(|(gi, bits)| (group.clone(), gi, bits)),
+                    );
+                    continue;
+                }
+                for (gi, bits) in row.points {
+                    let what = match gi.wrapping_sub(case.points) {
+                        0 => "built",
+                        1 => "own",
+                        2 => "scope",
+                        _ => "a fact of no name",
+                    };
+                    told.extend(fact(fx, what, bits));
+                }
+            }
+            if group_rows != *want_rows {
+                failures.push(format!(
+                    "{tag}: {group_rows} rows of groups, want {want_rows}"
+                ));
+            }
+            let got = told_line(at + 1, told);
+            if got != *want {
+                failures.push(format!("{tag}: {got}, want {want}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "T-P8a-3:\n{}", failures.join("\n"));
+}
+
 // ------------------------------------------- issue #983, L4: the fold order
 
 static DB_L4: pulsus_testkit::TestDb =
@@ -1616,18 +1882,14 @@ async fn l4_runs(client: &ChClient, db: &str, level: u32) -> String {
 
 /// **L4 (issue #983): the fold order.** Six series rising `i × 60` a
 /// sample, and 300 with samples only before the window; the 720 s level
-/// built. Each statement — the Known side (all 306 IDs) and the Ids side,
-/// each with its IDs named once and as today — has its `sum` replaced by a
-/// fold that writes each member's rounded rate as one decimal digit, in
-/// the order the statement folds them. Every step must read 526341: the
-/// members in ID order, `i` = 1, 4, 3, 6, 2, 5. Rank by label gives
-/// 654321, reverse ID order 143625. Today's text passes, deliberately: it
-/// is the reference.
+/// built, and the series met in reverse (T-P8a-4). The statement has its
+/// `sum` replaced by a fold that writes each member's rounded rate as one
+/// decimal digit, in the order the statement folds them. Every step must
+/// read 526341: the members in ID order, `i` = 1, 4, 3, 6, 2, 5. Rank by
+/// label gives 654321, reverse ID order 143625.
 #[tokio::test(flavor = "multi_thread")]
 async fn l4_every_statement_folds_its_members_in_id_order() {
     skip_unless_live!();
-    // Held throughout, so the CPU gate never runs beside this build.
-    let _quiet = FIXTURE.lock().await;
     let db = DB_L4.name().to_string();
     let bootstrap = ChClient::new(test_config("default"))
         .await
@@ -1755,32 +2017,10 @@ async fn l4_every_statement_folds_its_members_in_id_order() {
             .is_some_and(|(fp, _)| fp.to_string().starts_with("32948318")),
         "the plan's IDs: {ids:?}"
     );
-    let sets: Vec<LabelSet> = ids
-        .iter()
-        .map(|(_, i)| LabelSet::from_verbatim([("i".to_string(), i.clone())]))
-        .collect();
-    let lits: Vec<FpLiteral> = ids
-        .iter()
-        .map(|(fp, _)| Fingerprint::from_raw(*fp).sql_literal())
-        .collect();
-    let pairs: Vec<(FpLiteral, &LabelSet)> = lits.iter().cloned().zip(sets.iter()).collect();
-    let list = render_fingerprint_list(&lits);
-
     let tenant = Tenant::from_header(None, false).expect("the empty tenant");
     let step = 1_440_000;
     let start = anchor_ms - 20 * HOUR;
     let window = (start - step, anchor_ms);
-    let ids_sql = pulsus_read::metrics::render::series::historical_series_subquery(
-        &tenant,
-        "metric_series",
-        "metric_labels",
-        "o983_total",
-        pulsus_read::metrics::matcher::DataWindow {
-            start_ms: window.0,
-            end_ms: window.1,
-        },
-        &[],
-    );
     let grid = Grid {
         start_ms: start,
         step_ms: step,
@@ -1791,85 +2031,65 @@ async fn l4_every_statement_folds_its_members_in_id_order() {
     let fold =
         "  arraySum(arrayMap((x, j) -> round(x) * pow(10, j - 1), vs, arrayEnumerate(vs))) AS agg";
     let sum = range_agg_expression(RangeAggOp::Sum);
-    let mut failures = Vec::new();
-    for known in [true, false] {
-        for ids_once in [true, false] {
-            let members = if ids_once {
-                level_members(&pairs, None)
-            } else {
-                members_known(&pairs)
-            };
-            let (series, names) = if known {
-                (
-                    SideSeries::Known {
-                        list: &list,
-                        members: &members,
-                    },
-                    Set::List(&list),
-                )
-            } else {
-                (SideSeries::Ids { ids: &ids_sql }, Set::Lookup(&ids_sql))
-            };
-            let names = if ids_once { Set::SeriesIds } else { names };
-            let hist_parts = hist_part(names, window);
-            let side = SideSql {
-                tenant: &tenant,
-                samples_table: "metric_samples",
-                labels_table: "metric_labels",
-                series,
-                metric_name: "o983_total",
-                func: PushedRangeFn::Rate,
-                range_ms: step,
-                scale: None,
-                grid,
-                window,
-                level: Some(LevelRead {
-                    table: "metric_samples_720s",
-                    res_ms: 720_000,
-                    served: window,
-                    built: Some(BuiltCut {
-                        shard: "1",
-                        shards: 1,
-                    }),
-                    markers_hi: window.1,
-                }),
-            };
-            let sql = level_aggregate_fetch(
-                &side,
-                "metric_hist_samples",
-                None,
-                grid,
-                RangeAggOp::Sum,
-                &pulsus_read::metrics::grouped::ScalarSteps::NONE,
-                &Counts {
-                    hist_parts: Some(&hist_parts),
-                },
-                ids_once,
-            );
-            let label = format!("known {known}, ids_once {ids_once}");
-            assert_eq!(sql.matches(&sum).count(), 1, "{label}: the sum, once");
-            let sql = sql.replacen(&sum, fold, 1);
-            let got: Result<Vec<StrRow>, String> = try_rows(
-                &client,
-                &format!(
-                    "SELECT concat(toString(count()), ' ', toString(countIf(agg = 526341)), ' ', \
-                            toString(groupUniqArray(toString(agg)))) AS s \
-                     FROM (\n{sql}\n) WHERE NOT (length(gid) = 1 AND gid[1].1 = '')"
-                ),
-            )
-            .await;
-            let got = match got {
-                Ok(r) => r[0].text.clone(),
-                Err(e) => {
-                    failures.push(format!("{label}: {e}"));
-                    continue;
-                }
-            };
-            if !got.starts_with("51 51 ") {
-                failures.push(format!("{label}: steps, steps at 526341, values: {got}"));
-            }
-        }
+    let mut table = Numbering::new(None, ids.len());
+    for (fp, i) in ids.iter().rev() {
+        table.meet(
+            "",
+            Fingerprint::from_raw(*fp),
+            [("i", i.as_str())].into_iter(),
+        );
     }
+    let table = table.finish();
+    let hist_parts = hist_part(Set::SeriesIds, window);
+    let sql = stages::fold_statement(&stages::FoldSql {
+        side: SideSql {
+            tenant: &tenant,
+            samples_table: "metric_samples",
+            labels_table: "",
+            series: SideSeries::Ids {
+                ids: names::SERIES_IDS_SELECT,
+            },
+            metric_name: "o983_total",
+            func: PushedRangeFn::Rate,
+            range_ms: step,
+            scale: None,
+            grid,
+            window,
+            level: Some(LevelRead {
+                table: "metric_samples_720s",
+                res_ms: 720_000,
+                served: window,
+                built: Some(BuiltCut {
+                    shard: "1",
+                    shards: 1,
+                }),
+                markers_hi: window.1,
+            }),
+        },
+        lists: names::TableName::Lhs,
+        op: RangeAggOp::Sum,
+        steps: &pulsus_read::metrics::grouped::ScalarSteps::NONE,
+        hist_samples_table: "metric_hist_samples",
+        hist_parts: Some(&hist_parts),
+    });
+    let sum = format!("{sum}0");
+    assert_eq!(sql.matches(&sum).count(), 1, "the sum, once");
+    let sql = sql.replacen(&sum, &format!("{fold}0"), 1);
+    let got: StrRow = rows_beside(
+        &client,
+        &format!(
+            "SELECT concat(toString(count()), ' ', toString(countIf(point.2 = 526341)), ' ', \
+                    toString(groupUniqArray(toString(point.2)))) AS s \
+             FROM (SELECT arrayJoin(points) AS point FROM (\n{sql}\n) WHERE sn = 1)"
+        ),
+        Some(&table),
+    )
+    .await
+    .remove(0);
     drop_database(&bootstrap, &db).await;
-    assert!(failures.is_empty(), "L4:\n{}", failures.join("\n"));
+    assert!(
+        got.text.starts_with("51 51 "),
+        "L4: steps, steps at 526341, values: {}",
+        got.text
+    );
 }
