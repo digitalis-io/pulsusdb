@@ -342,7 +342,7 @@ WHERE day BETWEEN {first day} AND {last day}
   )
 ```
 
-— statement 1 of §2.1; the samples that return are hydrated with statement 4, over their own IDs.
+— statement 1 of §2.1; the samples that return are hydrated with statement 4, over their own IDs. An aggregate over `rate`, `irate` or `increase` does not nest that read (issue #989): statement 1 is sent first, with the labels its groups are told by, and the IDs it returns go to the aggregate's statement as a table beside it, as the cache's list does.
 
 **Two details in that regex predicate.** ClickHouse's `match()` compiles with RE2's `dot_nl` option set, so `.` matches a newline there and does not in RE2 — and therefore not in the reference, which compiles matchers with Go's `regexp`. Every pattern this path renders is prefixed with RE2's own `(?-s)` flag group to restore the reference reading; a `(?s)` the user wrote still overrides it. And because ClickHouse compiles a pattern only when it evaluates `match()` on a row, a selector naming a metric with **no rows in the window** would never reach RE2 at all and an invalid pattern would answer an empty `200` instead of the reference's `400`. The activity read therefore carries one `0 * match('', <pattern>) = 0` line per regex matcher: ClickHouse folds the constant during query analysis and rejects an uncompilable pattern before reading a part (issue #315). The patterns themselves run on the lookup rows, inside the activity read's `IN` set, so no activity row evaluates one. A matcher set with no regex renders no probe at all.
 

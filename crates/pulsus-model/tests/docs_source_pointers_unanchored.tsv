@@ -773,7 +773,6 @@ docs/query-lowering.md	plan.rs:2648	ambiguous_basename
 docs/query-lowering.md	plan.rs:2649	ambiguous_basename
 docs/query-lowering.md	plan.rs:3629	ambiguous_basename
 docs/query-lowering.md	plan.rs:3636	ambiguous_basename
-docs/query-lowering.md	plan.rs:3645	ambiguous_basename
 docs/query-lowering.md	plan.rs:3663	ambiguous_basename
 docs/query-lowering.md	plan.rs:3672	ambiguous_basename
 docs/query-lowering.md	plan.rs:4084	ambiguous_basename
@@ -957,7 +956,6 @@ docs/query-to-sql.md	pkg/util/marshal/query.go:322-324	not_in_this_repository
 docs/query-to-sql.md	plan.rs:1538	ambiguous_basename
 docs/query-to-sql.md	plan.rs:1647	ambiguous_basename
 docs/query-to-sql.md	plan.rs:1665	ambiguous_basename
-docs/query-to-sql.md	plan.rs:1679-1685	ambiguous_basename
 docs/query-to-sql.md	plan.rs:1720	ambiguous_basename
 docs/query-to-sql.md	plan.rs:1744	ambiguous_basename
 docs/query-to-sql.md	plan.rs:1745	ambiguous_basename
