@@ -1259,11 +1259,12 @@ async fn the_window_edges_answer_identically() {
 
 /// **T-restarts-1**: a series' falls count in the steps whose window holds
 /// them, each once and in their order: `rate`, `increase` and `irate`, alone,
-/// grouped and joined, answer to the bit as in process. The series fall never,
-/// once an hour, every five minutes, at every other sample (one with
-/// fractions far apart in size, where the order of adding shows, one through
-/// 0), on and 1 ms beside a window's ends, and beside NaN, `+Inf`, stale
-/// markers and equal times. Labels listed and looked up; a second tenant holds
+/// grouped and joined, and shifted by `offset` and `@`, answer to the bit as
+/// in process. The series fall never, once an hour, every five minutes, at
+/// random samples, about every other one (one series with fractions far apart
+/// in size, where the order of adding shows, one through 0), on and 1 ms
+/// beside a window's ends, and beside NaN, `+Inf`, stale markers and equal
+/// times. Labels listed and looked up; a second tenant holds
 /// each value negated, so it falls where the first rises.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn t_restarts_1_each_fall_counts_in_the_steps_that_hold_it() {
@@ -1284,7 +1285,8 @@ async fn t_restarts_1_each_fall_counts_in_the_steps_that_hold_it() {
         let size = if index % 7 == 0 { 1e16 } else { 1.0 };
         series[4].push((time, random.uniform(0.1, 0.9) * size));
         series[5].push((time, random.uniform(-50.0, 50.0)));
-        // A fall at each whole minute, or 1 ms to a side of it.
+        // At each whole minute, or 1 ms to a side of it, a rise; a fall in the
+        // second tenant, whose values are negated.
         let beside = time + index / 4 % 3 - 1;
         series[6].push((beside, (3 - index % 4) as f64 + 0.3));
         let value = match index % 23 {
@@ -1356,6 +1358,7 @@ async fn t_restarts_1_each_fall_counts_in_the_steps_that_hold_it() {
         (300_000, 0, 0),
         (7_200_000, 0, 0),
     ];
+    let edge = anchor - 60_000;
     let mut cases = Vec::new();
     for (range_ms, span_ms, step_ms) in grids {
         let of = |name: &str| format!("{name}(falls_total[{range_ms}ms])");
@@ -1366,18 +1369,39 @@ async fn t_restarts_1_each_fall_counts_in_the_steps_that_hold_it() {
                 format!("sum by (s) ({} / {})", of(name), of("increase")),
                 format!("sum by (s) ({} - on (s) {})", of("rate"), of(name)),
             ] {
-                cases.push((query, span_ms, step_ms));
+                cases.push((query, edge, span_ms, step_ms));
+            }
+        }
+    }
+    // Shifted: the windows' ends are whole minutes, where the seventh series
+    // falls on them and beside them, or 1 ms from them.
+    let pinned = |ms: i64| format!("@ {}.{:03}", ms.div_euclid(1_000), ms.rem_euclid(1_000));
+    let shifts = [
+        ("offset 1h".to_string(), edge + 3_600_000, 60_000),
+        ("offset 1ms".to_string(), edge, 60_000),
+        ("offset -20m".to_string(), edge - 1_200_000, 15_000),
+        (pinned(edge), edge, 60_000),
+        (format!("{} offset 1h", pinned(edge + 3_600_001)), edge, 0),
+    ];
+    for (shift, end_ms, step_ms) in shifts {
+        let span_ms = if step_ms == 0 { 0 } else { 3_600_000 };
+        for name in ["rate", "increase", "irate"] {
+            let of = |range: &str| format!("{name}(falls_total[{range}] {shift})");
+            for query in [
+                format!("max by (s) ({})", of("1m")),
+                format!("sum by (s) ({} / increase(falls_total[2h]))", of("5m")),
+            ] {
+                cases.push((query, end_ms, span_ms, step_ms));
             }
         }
     }
     let (engines, tenants) = (&engines, &tenants);
-    let edge = anchor - 60_000;
     let answers: Vec<_> = futures::stream::iter(&cases)
-        .map(|(query, span_ms, step_ms)| async move {
+        .map(|(query, end_ms, span_ms, step_ms)| async move {
             let expr = pulsus_promql::parse(query).expect("parse");
             let params = MetricQueryParams {
-                start_ms: edge - span_ms,
-                end_ms: edge,
+                start_ms: end_ms - span_ms,
+                end_ms: *end_ms,
                 step_ms: *step_ms,
                 peer_view: None,
             };
@@ -1412,7 +1436,7 @@ async fn t_restarts_1_each_fall_counts_in_the_steps_that_hold_it() {
                 }
                 told.push(want.clone());
             }
-            (failed, told[0] != told[1], told[0].is_empty())
+            (failed, told[0] != told[1], told.iter().any(Vec::is_empty))
         })
         .buffer_unordered(PAIRS)
         .collect()
@@ -1430,8 +1454,8 @@ async fn t_restarts_1_each_fall_counts_in_the_steps_that_hold_it() {
 }
 
 /// **T-restarts-2**: a series' falls are not copied to every step: 25 series
-/// that fall at every other sample, over two hours at a step of 1 s, are
-/// answered within 400 MB. With every fall beside every step it took 1.5 GB.
+/// of random values, which fall at about every other sample, over two hours at
+/// a step of 1 s, are answered within 400 MB. With every fall beside every step it took 1.5 GB.
 #[tokio::test(flavor = "multi_thread")]
 async fn t_restarts_2_the_falls_of_a_series_take_little_memory() {
     skip_unless_live!();
