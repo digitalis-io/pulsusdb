@@ -11462,7 +11462,17 @@ async fn t_p5a_6_a_pushed_fold_answers_the_evaluator_on_the_cluster() {
                     named.count()
                 };
                 let holds = name.contains("histogram") || name.contains("mixed");
-                let want = (push && name != "looked up level", push && holds);
+                // Looked up inside its read, a level's selector is no node, and
+                // the aggregate says so.
+                let looked_up = push && name == "looked up level";
+                let not_listed = explain
+                    .stages
+                    .iter()
+                    .filter(|stage| stage.sql == "declined: SeriesNotListed");
+                if not_listed.count() != usize::from(looked_up) {
+                    failures.push(format!("{name} '{org}' {push}: {:?}", explain.stages));
+                }
+                let want = (push && !looked_up, push && holds || looked_up);
                 if (stages("grouped_fetch") > 0, stages("pushed_aggregate") > 0) != want {
                     failures.push(format!("{name} '{org}' {push}: {:?}", explain.stages));
                 }

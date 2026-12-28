@@ -111,6 +111,7 @@ mod series;
 pub mod series_table;
 mod shape;
 pub mod sql;
+pub mod stage;
 pub mod stats;
 
 #[cfg(test)]

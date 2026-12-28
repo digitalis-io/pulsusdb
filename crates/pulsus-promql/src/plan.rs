@@ -1585,7 +1585,7 @@ fn assign_rollup_use(root: &PlanExpr, selectors: &mut [SelectorSpec]) {
 
 /// Every direct child expression of `expr`, a subquery source's inner
 /// expression included.
-pub(crate) fn for_each_child(expr: &PlanExpr, visit: &mut dyn FnMut(&PlanExpr)) {
+pub fn for_each_child(expr: &PlanExpr, visit: &mut dyn FnMut(&PlanExpr)) {
     let source = |s: &RangeSource, f: &mut dyn FnMut(&PlanExpr)| {
         if let RangeSource::Subquery(sq) = s {
             f(&sq.inner);

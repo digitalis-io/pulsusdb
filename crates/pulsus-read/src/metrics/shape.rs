@@ -10,23 +10,24 @@ use super::exec::{
     Fallback, KeptRead, LevelSide, MemMembers, OwnRead, PushSide, RoutedRead, SideSpec,
 };
 use super::grouped::{
-    Arm, GroupedPush, GroupedShape, JoinShape, NodeDecline, PushKind, PushShape, RangePush,
-    RangeShape, members_of, members_of_groups,
+    Arm, GroupedPush, GroupedShape, JoinShape, PushKind, PushShape, RangePush, RangeShape,
+    members_of, members_of_groups,
 };
 use super::labels::MetricGroups;
 use super::render::{Statement, Then};
 use super::series::{ByIndex, Naming, NamingRef, SelectorSeries, Taken};
 use super::series_table::SeriesTable;
+use super::stage::Verdict;
 
 /// The candidate nodes (design part 1 §4.3): `node_verdicts`' output,
 /// wrapped once, before stage S. It owns the vector the verdicts are built
 /// in, and answers every ownership question stage S and stage P ask.
 pub(super) struct Candidates {
-    verdicts: Vec<(usize, Result<PushShape, NodeDecline>)>,
+    verdicts: Vec<Verdict>,
 }
 
 impl Candidates {
-    pub(super) fn new(verdicts: Vec<(usize, Result<PushShape, NodeDecline>)>) -> Self {
+    pub(super) fn new(verdicts: Vec<Verdict>) -> Self {
         Candidates { verdicts }
     }
 
@@ -57,7 +58,9 @@ impl Candidates {
 
     /// The accepted nodes, in verdict (written) order.
     pub(super) fn nodes(&self) -> impl DoubleEndedIterator<Item = &PushShape> + Clone {
-        self.verdicts.iter().filter_map(|(_, v)| v.as_ref().ok())
+        self.verdicts
+            .iter()
+            .filter_map(|verdict| verdict.as_ref().ok())
     }
 
     /// The accepted joins, in the same order.
@@ -70,13 +73,21 @@ impl Candidates {
 
     /// Why each declined node is not offered, in verdict order.
     pub(super) fn declined(&self) -> impl Iterator<Item = impl std::fmt::Debug> {
-        self.verdicts.iter().filter_map(|(_, v)| v.as_ref().err())
+        self.verdicts
+            .iter()
+            .filter_map(|verdict| Some(verdict.as_ref().err()?.why))
+    }
+
+    /// Why the node at `self_pos` is declined, if it is.
+    #[cfg(test)]
+    pub(super) fn refusal(&self, _self_pos: usize) -> Option<super::stage::NodeDecline> {
+        None
     }
 
     /// The declined entries dropped, so only accepted nodes are held through
     /// the read loop.
     pub(super) fn keep_accepted(&mut self) {
-        self.verdicts.retain(|(_, v)| v.is_ok());
+        self.verdicts.retain(Result::is_ok);
         // With no accepted node left, the allocation is released, as the
         // base released the verdicts it consumed.
         if self.verdicts.is_empty() {
@@ -854,6 +865,38 @@ mod tests {
             ));
         }
         assert!(failures.is_empty(), "T4-5:\n{}", failures.join("\n"));
+    }
+
+    /// **T-P8s-5**: the aggregates that are read in take no room through the
+    /// read, however many are beside one that is worked out.
+    #[test]
+    fn t_p8s_5_a_refused_aggregate_takes_no_room_in_the_read() {
+        for (query, kept) in [
+            (
+                "sum(m) + sum(m / n) + sum(m or n) + sum(abs(m)) + sum(m * time())",
+                1,
+            ),
+            ("sum(m / n)", 0),
+        ] {
+            let params = pulsus_promql::PlanParams {
+                start_ms: 0,
+                end_ms: 3_600_000,
+                step_ms: 60_000,
+                experimental_functions: false,
+                lookback_ms: 300_000,
+            };
+            let expr = pulsus_promql::parse(query).expect("parses");
+            let plan = pulsus_promql::plan(&expr, params).expect("plans");
+            let mut candidates = super::Candidates::new(super::super::stage::node_verdicts(
+                &plan,
+                &plan.params,
+                true,
+                &std::collections::HashMap::new(),
+            ));
+            candidates.keep_accepted();
+            assert_eq!(candidates.verdicts.len(), kept, "{query}");
+            assert_eq!(candidates.verdicts.capacity(), kept, "{query}");
+        }
     }
 
     /// **T4-6**: the candidates answer ownership: a join's two sides are

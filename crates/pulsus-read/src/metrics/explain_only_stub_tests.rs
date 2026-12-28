@@ -2164,6 +2164,36 @@ mod split_lookup {
         }
     }
 
+    /// **T-P8s-7**: once its reads are planned a request holds nothing of a
+    /// refused aggregate, alone or beside one the database works out. Before
+    /// refusals had an entry it held 14,593 and 27,148 bytes.
+    #[tokio::test]
+    async fn t_p8s_7_a_refusal_is_let_go_before_the_read() {
+        for (query, most) in [
+            ("sum(m / n)", 14_593),
+            ("sum(rate(m[5m])) + sum(m / n)", 26_492),
+        ] {
+            let held_series = (0..25).map(|k| ("m", k));
+            let case = MeterCase {
+                stub: Mode::Needles {
+                    routes: vec![("toUInt8(3) AS arm", Reply::Empty(paired_header()))],
+                    otherwise: Reply::Empty(vec![
+                        ("sn", "UInt32"),
+                        ("points", "Array(Tuple(UInt32, Float64))"),
+                    ]),
+                },
+                residents: held_series.chain((100..125).map(|k| ("n", k))).collect(),
+                labels: &[("job", "x")],
+                cap: 1_000,
+                levels: None,
+                query,
+                params: range(NOW_MS - HOUR, NOW_MS),
+            };
+            let (held, _) = phased(case).await;
+            assert!(held.after_loop <= most, "{query}: {held:?}, at most {most}");
+        }
+    }
+
     const S3_Q: &str = "rate(m[5m]) / rate(n[5m])";
 
     /// **S3-3**: a request resolves each cached selector once; its
@@ -5303,23 +5333,26 @@ mod split_lookup {
     /// 13,966,807 → 12,357,028, 3,557,146 → 2,289,990, and live after the
     /// loop, the numbers held, 274,917 → 334,719. The drain's meter 32 bytes
     /// smaller: SF's, SFS's and SB's bytes −64, SF's and SB's peak −48.
+    /// Issue #989 step P8a, second part: a verdict holds its place once: A and
+    /// AS bytes, the first two phases and live after the loop −32, A's peak
+    /// too, in both tenants; count unchanged.
     const WHOLE_A: [WholeWant; 2] = [
         want(
             None,
             15_830,
-            25_840_228,
-            3_864_317,
-            [320_422, 312_538, 3_864_317],
-            366_419,
+            25_840_196,
+            3_864_285,
+            [320_390, 312_506, 3_864_285],
+            366_387,
             "series=200 points=72200 digest=c650259d1e065f02",
         ),
         want(
             Some("t2"),
             15_830,
-            25_840_258,
-            3_864_317,
-            [320_422, 312_538, 3_864_317],
-            366_423,
+            25_840_226,
+            3_864_285,
+            [320_390, 312_506, 3_864_285],
+            366_391,
             "series=200 points=72200 digest=7bdb0f8dbbab9988",
         ),
     ];
@@ -5327,19 +5360,19 @@ mod split_lookup {
         want(
             None,
             26_560,
-            12_357_028,
+            12_356_996,
             2_289_990,
-            [217_522, 209_638, 2_289_990],
-            334_719,
+            [217_490, 209_606, 2_289_990],
+            334_687,
             "series=1999 points=28443 digest=b1e99c826a630e31",
         ),
         want(
             Some("t2"),
             26_560,
-            12_357_058,
+            12_357_026,
             2_289_990,
-            [217_522, 209_638, 2_289_990],
-            334_723,
+            [217_490, 209_606, 2_289_990],
+            334_691,
             "series=1999 points=28443 digest=88bef2e16714bddd",
         ),
     ];
@@ -6451,6 +6484,257 @@ mod split_lookup {
             }
         }
 
+        /// **T-P8s-4**: every aggregate read in has an entry that says why, in
+        /// written order and before the stages of the read made in its place;
+        /// one the database works out has none.
+        #[tokio::test]
+        async fn t_p8s_4_an_aggregate_read_in_says_why() {
+            let instant = || MetricQueryParams {
+                start_ms: ROUTED_END,
+                step_ms: 0,
+                ..grid()
+            };
+            // The cache holds series of `m`; this window begins before what it
+            // covers, so it lists none.
+            let early = || MetricQueryParams {
+                start_ms: ROUTED_END + 720_000 - 30 * HOUR,
+                end_ms: ROUTED_END + 720_000,
+                ..grid()
+            };
+            // Whether the metric is read at a level, the series of `m` held,
+            // the text limit, and the entries.
+            let of = |why: &str| format!("pushed_aggregate declined: {why}");
+            for (query, params, level, held, text_cap, want) in [
+                (
+                    "sum by (job) (abs(m))",
+                    grid(),
+                    true,
+                    200,
+                    None,
+                    vec![of("Function")],
+                ),
+                (
+                    "topk(5, sum by (job) (m / n))",
+                    grid(),
+                    true,
+                    200,
+                    None,
+                    vec![of("Aggregation"), of("Operator")],
+                ),
+                (
+                    "max_over_time(sum(m)[1h:12m])",
+                    grid(),
+                    true,
+                    200,
+                    None,
+                    vec![of("Selector")],
+                ),
+                (
+                    r#"count_values("v", m)"#,
+                    grid(),
+                    false,
+                    200,
+                    None,
+                    vec![of("Aggregation")],
+                ),
+                ("sum(m)", instant(), true, 200, None, vec![of("LevelPoint")]),
+                (
+                    "sum(m)",
+                    early(),
+                    true,
+                    200,
+                    None,
+                    vec![of("SeriesNotListed")],
+                ),
+                // No series: the entry stands, though nothing is read.
+                (
+                    "sum(abs(none))",
+                    grid(),
+                    false,
+                    200,
+                    None,
+                    vec![of("Function")],
+                ),
+                // Known once the statement is written.
+                (
+                    "sum(m)",
+                    grid(),
+                    true,
+                    200,
+                    Some(1),
+                    vec![of("StatementTooLarge")],
+                ),
+                (
+                    "sum(m)",
+                    grid(),
+                    false,
+                    200,
+                    Some(1),
+                    vec!["grouped_push declined: StatementTooLarge".to_string()],
+                ),
+                // Worked out in the database.
+                ("sum(m)", grid(), true, 200, None, vec![]),
+                ("sum(m)", grid(), false, 200, None, vec![]),
+                ("sum(m)", instant(), false, 200, None, vec![]),
+                ("sum(rate(m[12m]))", early(), true, 200, None, vec![]),
+                ("sum(none)", grid(), false, 200, None, vec![]),
+                // Explain only stops at a lookup, and shows it alone.
+                ("sum(abs(m))", early(), true, 100, None, vec![]),
+                ("sum(delta(m[12m]))", early(), true, 100, None, vec![]),
+            ] {
+                for org in [None, Some("t2")] {
+                    let server = StubServer::start(Mode::Code(60));
+                    let cache_server = StubServer::start(Mode::Code(60));
+                    let mut engine = engine_over(
+                        &server,
+                        cache(&cache_server, 1_000, held).await,
+                        metrics_config(),
+                    )
+                    .await
+                    .explain_only();
+                    if level {
+                        let slot = LevelSlot::new();
+                        slot.set(levels());
+                        engine = engine.with_rollup_levels(Arc::new(slot));
+                    }
+                    if let Some(cap) = text_cap {
+                        engine = engine.with_statement_cap(cap);
+                    }
+                    let expr = pulsus_promql::parse(query).expect("parses");
+                    let answer = engine
+                        .query_explain_only(&tenant(org), &expr, &params, None, false)
+                        .await
+                        .expect("lists");
+                    let stages = &answer.explain.stages;
+                    let told: Vec<String> = stages
+                        .iter()
+                        .map(|stage| format!("{} {}", stage.name, stage.sql))
+                        .collect();
+                    let declined: Vec<&String> = told
+                        .iter()
+                        .filter(|one| one.contains(" declined: "))
+                        .collect();
+                    assert_eq!(
+                        declined,
+                        want.iter().collect::<Vec<_>>(),
+                        "{query} {org:?}: {stages:#?}"
+                    );
+                    // `Stage::of`'s before every stage but the lattice's,
+                    // `SeriesNotListed` right after its selector's series.
+                    let names = |upto: usize| -> Vec<&str> {
+                        let before = stages[..upto].iter();
+                        before
+                            .filter(|stage| !stage.sql.starts_with("declined: "))
+                            .map(|stage| stage.name)
+                            .filter(|name| *name != "rollup_lattice")
+                            .collect()
+                    };
+                    for (at, stage) in stages.iter().enumerate() {
+                        match stage.sql.strip_prefix("declined: ") {
+                            None | Some("StatementTooLarge") => {}
+                            Some("SeriesNotListed") => {
+                                assert_eq!(names(at).last(), Some(&"series_resolution"), "{query}");
+                                assert_eq!(
+                                    stage.note.as_deref(),
+                                    Some(
+                                        "the label cache does not list this selector's series; \
+                                         the selector takes its read at the level"
+                                    ),
+                                    "{query}"
+                                );
+                            }
+                            Some(_) => {
+                                assert!(names(at).is_empty(), "{query}: {stages:#?}");
+                                assert_eq!(
+                                    stage.note.as_deref(),
+                                    Some(
+                                        "issue #579: this node is evaluated over the sample fetch"
+                                    ),
+                                    "{query}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        /// **T-P8s-6**: where a selector is looked up first and the lookup
+        /// answers, the entry stands between it and the read; a lookup that
+        /// finds more series than a statement lists says `SeriesNotListed`.
+        #[tokio::test]
+        async fn t_p8s_6_an_entry_stands_between_the_lookup_and_the_read() {
+            let early = MetricQueryParams {
+                start_ms: ROUTED_END - 30 * HOUR,
+                ..grid()
+            };
+            for (query, level, found, reads, want) in [
+                (
+                    "sum(abs(m))",
+                    false,
+                    2,
+                    paired_header(),
+                    vec![
+                        ("series_resolution", "SELECT fingerprint"),
+                        ("pushed_aggregate", "declined: Function"),
+                        ("sample_fetch", "(SELECT toUInt8(3) AS arm"),
+                    ],
+                ),
+                (
+                    "sum(m)",
+                    true,
+                    257,
+                    routed_header(),
+                    vec![
+                        ("rollup_lattice", ""),
+                        ("series_resolution", "SELECT fingerprint"),
+                        (
+                            "series_resolution",
+                            "label lookup: made inside a statement below",
+                        ),
+                        ("pushed_aggregate", "declined: SeriesNotListed"),
+                        ("rollup_route", ""),
+                        ("rollup_piece", "WITH ifNull((SELECT count()"),
+                    ],
+                ),
+            ] {
+                for org in [None, Some("t2")] {
+                    let server = StubServer::start(Mode::Needles {
+                        routes: vec![
+                            (" AS arm", Reply::Empty(reads.clone())),
+                            ("SELECT fingerprint, any(name)", lookup_rows(0..found, 0)),
+                        ],
+                        otherwise: Reply::Empty(paired_header()),
+                    });
+                    let cache_server = StubServer::start(Mode::Code(60));
+                    let label_cache = cache(&cache_server, 1_000, 0).await;
+                    let mut engine = engine_over(&server, label_cache, metrics_config()).await;
+                    if level {
+                        let slot = LevelSlot::new();
+                        slot.set(levels());
+                        engine = engine.with_rollup_levels(Arc::new(slot));
+                    }
+                    let expr = pulsus_promql::parse(query).expect("parses");
+                    let (_, _, explain) = engine
+                        .query_explained(&tenant(org), &expr, &early)
+                        .await
+                        .expect("answers");
+                    let told: Vec<(&str, &str)> = explain
+                        .stages
+                        .iter()
+                        .map(|stage| {
+                            let starts = stage.sql.split(',').next().unwrap_or_default();
+                            (
+                                stage.name,
+                                starts.split(" FROM ").next().unwrap_or_default(),
+                            )
+                        })
+                        .collect();
+                    assert_eq!(told, want, "{query} {org:?}");
+                }
+            }
+        }
+
         /// **T-P9-7**: the explained run of T-P9-1's range case: the raw
         /// push's `pushed_aggregate` stage, its statement the one sent and
         /// its note P9's, after the read stages; no `rollup_piece` stage
@@ -6498,6 +6782,72 @@ mod split_lookup {
                 }
             }
             assert!(failures.is_empty(), "T-P9-7:\n{}", failures.join("\n"));
+        }
+
+        /// **T-P8s-8**: a node worked out at the level, asked again raw for
+        /// `h`'s histograms, whose raw times the database cannot count: read
+        /// in, and it says why. The level's last bucket ends before the
+        /// request does, 500 s before the last time there is.
+        #[tokio::test]
+        async fn t_p8s_8_a_level_node_refused_on_the_raw_grid_says_why() {
+            let step_ms = 3_000_000;
+            let end_ms = i64::MAX - 500_000;
+            let late = MetricQueryParams {
+                start_ms: end_ms - 5 * step_ms - 2_900_000,
+                end_ms,
+                step_ms,
+                peer_view: None,
+            };
+            for org in [None, Some("t2")] {
+                let server = StubServer::start(p9_1_mode());
+                let cache_server = StubServer::start(Mode::Code(60));
+                let slot = LevelSlot::new();
+                slot.set(levels());
+                let label_cache = cache(&cache_server, 1_000, 200).await;
+                let engine = engine_over(&server, label_cache, metrics_config())
+                    .await
+                    .with_rollup_levels(Arc::new(slot));
+                let expr = pulsus_promql::parse(P9_1_Q).expect("parses");
+                let (_, _, explain) = engine
+                    .query_explained(&tenant(org), &expr, &late)
+                    .await
+                    .expect("answers");
+                let nodes: Vec<(usize, &str)> = explain
+                    .stages
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, stage)| stage.name == "pushed_aggregate")
+                    .map(|(at, stage)| (at, stage.sql.as_ref()))
+                    .collect();
+                let [(_, level), (refused, why)] = nodes[..] else {
+                    panic!("{org:?}: {:#?}", explain.stages);
+                };
+                assert!(level.contains("FROM metric_samples_720s"), "{org:?}");
+                assert_eq!(why, "declined: GridOverflow", "{org:?}");
+                // `h`'s read, whose histogram is counted, then the refusal,
+                // then the one raw read.
+                let read = |at: usize, starts: &str, says: &str| {
+                    let stage = &explain.stages[at];
+                    assert_eq!(stage.name, "rollup_piece", "{org:?}");
+                    assert!(stage.sql.starts_with(starts), "{org:?}: {}", stage.sql);
+                    let note = stage.note.as_deref().unwrap_or_default();
+                    assert!(note.starts_with(says), "{org:?}: {note}");
+                };
+                read(
+                    refused - 1,
+                    "WITH ifNull((SELECT count() FROM metric_hist_samples",
+                    "native histograms: read raw",
+                );
+                read(
+                    refused + 1,
+                    "SELECT arm,",
+                    "native histograms: read again raw",
+                );
+                let raw = &explain.stages[refused + 1].sql;
+                assert!(raw.contains("FROM metric_samples"), "{org:?}: {raw}");
+                assert!(!raw.contains("_720s"), "{org:?}: {raw}");
+                assert_eq!(explain.stages.len(), refused + 2, "{org:?}");
+            }
         }
 
         fn level_runs_header() -> Vec<(&'static str, &'static str)> {
@@ -6925,7 +7275,7 @@ mod split_lookup {
                 ("count by (job) (m offset 24m * 8)", 1, None),
                 ("sum by (job) (-m)", 1, None),
                 ("sum by (job) (m % 2)", 0, Some("declined: Operator")),
-                ("sum by (job) (m * time())", 0, None),
+                ("sum by (job) (m * time())", 0, Some("declined: Parameter")),
             ] {
                 let answering = StubServer::start(Mode::Code(60));
                 let labels = StubServer::start(Mode::Code(60));
@@ -14783,7 +15133,7 @@ mod shapes {
         )
         .expect("plans");
         let arms = HashMap::new();
-        let owners = super::super::shape::Candidates::new(super::super::grouped::node_verdicts(
+        let owners = super::super::shape::Candidates::new(super::super::stage::node_verdicts(
             &plan,
             &plan.params,
             true,
@@ -14792,7 +15142,7 @@ mod shapes {
         assert!(
             owners
                 .owner(0)
-                .is_some_and(|node| matches!(node.kind, super::super::grouped::PushKind::Join(_))),
+                .is_some_and(|node| matches!(node.kind, super::super::stage::Stage::Join(_))),
             "a join candidate owns selector 0"
         );
         let index = choose(

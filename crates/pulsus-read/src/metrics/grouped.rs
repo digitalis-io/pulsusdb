@@ -90,6 +90,8 @@ use pulsus_promql::{
 
 use pulsus_model::{Fingerprint, LabelSet};
 
+use super::stage::{Refused, Verdict};
+
 /// P4r: how a range run statement turns its members' readings into runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunForm {
@@ -600,6 +602,9 @@ pub enum NodeDecline {
     Operator,
     /// Part 4, D7: shape C names `on`, `ignoring (…)`, `group_*` or `fill`.
     Matching,
+    Function,
+    Parameter,
+    LevelPoint,
 }
 
 /// The operator of a pushed join (shape C) or of a number inside an
@@ -713,8 +718,8 @@ impl ScalarSteps {
 /// Issue #989 step P5c: what an aggregate is over: `leaf`, and the numbers
 /// applied to its value, or the decline for an operator no statement
 /// computes.
-struct Operand<'e> {
-    leaf: &'e PlanExpr,
+pub(super) struct Operand<'e> {
+    pub(super) leaf: &'e PlanExpr,
     steps: Result<ScalarSteps, NodeDecline>,
 }
 
@@ -722,7 +727,7 @@ impl<'e> Operand<'e> {
     /// The one reader of an aggregate's child. A binary expression with a
     /// number on one side is a step over the other; one with a number on
     /// neither side, or on both, is a leaf.
-    fn of(expr: &'e PlanExpr) -> Self {
+    pub(super) fn of(expr: &'e PlanExpr) -> Self {
         let mut leaf = expr;
         let mut steps = Vec::new();
         let mut declined = None;
@@ -819,7 +824,7 @@ pub fn node_verdicts(
     params: &PlanParams,
     push: bool,
     arms: &HashMap<SelectorId, Arm>,
-) -> Vec<(usize, Result<PushShape, NodeDecline>)> {
+) -> Vec<Verdict> {
     // The switch is read HERE and nowhere else in this module or in
     // `render::grouped`.
     if !push {
@@ -837,7 +842,7 @@ fn walk(
     plan: &QueryPlan,
     params: &PlanParams,
     arms: &HashMap<SelectorId, Arm>,
-    out: &mut Vec<(usize, Result<PushShape, NodeDecline>)>,
+    out: &mut Vec<Verdict>,
 ) {
     if let PlanExpr::Aggregate {
         op,
@@ -860,13 +865,14 @@ fn walk(
         )
     {
         let pushed = verdict.is_ok();
-        out.push((
-            *self_pos,
-            verdict.map(|kind| PushShape {
-                self_pos: *self_pos,
-                kind,
+        let self_pos = *self_pos;
+        out.push(match verdict {
+            Ok(kind) => Ok(PushShape { self_pos, kind }),
+            Err(why) => Err(Refused {
+                self_pos: Some(self_pos),
+                why,
             }),
-        ));
+        });
         if pushed {
             return;
         }
@@ -1201,7 +1207,7 @@ pub fn members_of_groups(groups: &[super::labels::MetricSeriesGroup]) -> Vec<Mem
 pub fn pushed_nodes(plan: &QueryPlan, params: &PlanParams, push: bool) -> Vec<PushShape> {
     node_verdicts(plan, params, push, &HashMap::new())
         .into_iter()
-        .filter_map(|(_, v)| v.ok())
+        .filter_map(Result::ok)
         .collect()
 }
 
@@ -2034,7 +2040,22 @@ fn emits(op: GroupedOp, cell: &Cell) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::stage::*;
     use super::*;
+    use pulsus_promql::QueryPlan;
+
+    /// Why a verdict reads its aggregate in.
+    fn refused(verdict: &Verdict) -> Option<NodeDecline> {
+        verdict.as_ref().err().map(|refused| refused.why)
+    }
+
+    /// The nodes the database works out, whatever the arms: raw.
+    fn pushed_nodes(plan: &QueryPlan, params: &PlanParams, push: bool) -> Vec<PushShape> {
+        node_verdicts(plan, params, push, &HashMap::new())
+            .into_iter()
+            .filter_map(Result::ok)
+            .collect()
+    }
 
     use pulsus_promql::{DEFAULT_LOOKBACK_MS, Point, QueryValue, RangeSeries, parse};
 
@@ -2059,8 +2080,8 @@ mod tests {
         let mut instant: Vec<GroupedShape> = pushed_nodes(&plan, &plan_params, on)
             .into_iter()
             .filter_map(|n| match n.kind {
-                PushKind::Instant(g) => Some(g),
-                PushKind::Range(_) | PushKind::Join(_) => None,
+                Stage::Instant(g) => Some(g),
+                Stage::Range(_) | Stage::Join(_) => None,
             })
             .collect();
         (instant.len() == 1).then(|| instant.remove(0))
@@ -2245,7 +2266,7 @@ mod tests {
                 let offered = nodes(&query, range_params());
                 let [
                     PushShape {
-                        kind: PushKind::Range(range),
+                        kind: Stage::Range(range),
                         ..
                     },
                 ] = &offered[..]
@@ -2281,17 +2302,23 @@ mod tests {
         ] {
             assert_declines(queries, want);
         }
-        for query in [
-            "sum(m * time())",
-            "sum(m * scalar(n))",
-            "sum(m * pi())",
-            "sum(abs(m) * 2)",
-            "sum(m * 8 * n)",
-            "sum((rate(m[5m]) / rate(n[5m])) * 100)",
-            "sum(rate(m[5m]) * 8 / rate(n[5m]))",
+        for (query, want) in [
+            ("sum(m * time())", NodeDecline::Parameter),
+            ("sum(m * scalar(n))", NodeDecline::Parameter),
+            ("sum(m * pi())", NodeDecline::Parameter),
+            ("sum(abs(m) * 2)", NodeDecline::Function),
+            ("sum(m * 8 * n)", NodeDecline::Operator),
+            (
+                "sum((rate(m[5m]) / rate(n[5m])) * 100)",
+                NodeDecline::Operator,
+            ),
+            ("sum(rate(m[5m]) * 8 / rate(n[5m]))", NodeDecline::Operator),
         ] {
-            let found = verdicts(query, range_params());
-            assert!(found.is_empty(), "{query}: {found:?}");
+            assert_eq!(
+                verdict_of_query(query, &[]).map(|_| ()),
+                Err(want),
+                "{query}"
+            );
         }
         // `step()` and its kind are numbers once the query is planned.
         let experimental = PlanParams {
@@ -2329,7 +2356,7 @@ mod tests {
                 let offered = nodes(&query("m"), range_params());
                 let [
                     PushShape {
-                        kind: PushKind::Instant(instant),
+                        kind: Stage::Instant(instant),
                         ..
                     },
                 ] = &offered[..]
@@ -2341,7 +2368,7 @@ mod tests {
                     let offered = nodes(&query(over), params(1_000, 1_000, 0));
                     let [
                         PushShape {
-                            kind: PushKind::Range(range),
+                            kind: Stage::Range(range),
                             ..
                         },
                     ] = &offered[..]
@@ -3389,10 +3416,7 @@ mod tests {
         pushed_nodes(&plan_of(query, plan_params), &plan_params, true)
     }
 
-    fn verdicts(
-        query: &str,
-        plan_params: PlanParams,
-    ) -> Vec<(usize, Result<PushShape, NodeDecline>)> {
+    fn verdicts(query: &str, plan_params: PlanParams) -> Vec<Verdict> {
         node_verdicts(
             &plan_of(query, plan_params),
             &plan_params,
@@ -3409,7 +3433,7 @@ mod tests {
         let got = nodes(ISSUE_QUERY, range_params());
         assert_eq!(got.len(), 2, "{got:?}");
         assert_eq!(got[0].self_pos, 0, "sum is the first node in written order");
-        let PushKind::Range(range_shape) = &got[0].kind else {
+        let Stage::Range(range_shape) = &got[0].kind else {
             panic!("sum over rate is shape A: {got:?}");
         };
         assert_eq!(
@@ -3428,7 +3452,7 @@ mod tests {
         assert_eq!(range_shape.grid, range_grid());
         let inner = ISSUE_QUERY.find("count by (cpu)").expect("inner count");
         assert_eq!(got[1].self_pos, inner);
-        let PushKind::Instant(instant_shape) = &got[1].kind else {
+        let Stage::Instant(instant_shape) = &got[1].kind else {
             panic!("the inner count is shape B: {got:?}");
         };
         assert_eq!(
@@ -3458,7 +3482,7 @@ mod tests {
                     let query = format!("{agg} {grouping}({name}(m[5m]))");
                     let got = nodes(&query, range_params());
                     assert_eq!(got.len(), 1, "{query}: {got:?}");
-                    let PushKind::Range(range_shape) = &got[0].kind else {
+                    let Stage::Range(range_shape) = &got[0].kind else {
                         panic!("{query}: {got:?}");
                     };
                     assert_eq!((range_shape.op, range_shape.func), (op, func), "{query}");
@@ -3474,7 +3498,7 @@ mod tests {
         assert_eq!(got.len(), 2, "{got:?}");
         assert!(got.iter().all(|node| matches!(
             node.kind,
-            PushKind::Instant(GroupedShape {
+            Stage::Instant(GroupedShape {
                 op: GroupedOp::Max,
                 ..
             })
@@ -3504,9 +3528,9 @@ mod tests {
         let mut found = nodes(query, plan_params);
         assert_eq!(found.len(), 1, "{query}: {found:?}");
         match found.remove(0).kind {
-            PushKind::Instant(shape) => (shape.grid, vec![shape.grid]),
-            PushKind::Range(shape) => (shape.grid, vec![shape.grid]),
-            PushKind::Join(join) => (join.grid(), join.sides().map(|side| side.grid).to_vec()),
+            Stage::Instant(shape) => (shape.grid, vec![shape.grid]),
+            Stage::Range(shape) => (shape.grid, vec![shape.grid]),
+            Stage::Join(join) => (join.grid(), join.sides().map(|side| side.grid).to_vec()),
         }
     }
 
@@ -3679,7 +3703,7 @@ mod tests {
             let told = verdicts(query, request);
             assert!(
                 told.iter()
-                    .any(|(_, verdict)| *verdict == Err(NodeDecline::GridOverflow)),
+                    .any(|verdict| refused(verdict) == Some(NodeDecline::GridOverflow)),
                 "{query}: {told:?}"
             );
         }
@@ -3730,7 +3754,7 @@ mod tests {
             assert!(nodes(query, plan_params).is_empty(), "{query} was pushed");
             let told = verdicts(query, plan_params);
             assert!(
-                told.iter().any(|(_, r)| *r == Err(want)),
+                told.iter().any(|verdict| refused(verdict) == Some(want)),
                 "{query}: the verdicts {told:?} do not name {want:?}"
             );
         }
@@ -3807,7 +3831,7 @@ mod tests {
         assert!(
             verdicts(query, plan_params)
                 .iter()
-                .any(|(_, r)| *r == Err(NodeDecline::GridOverflow)),
+                .any(|verdict| refused(verdict) == Some(NodeDecline::GridOverflow)),
             "{query}: {:?}",
             verdicts(query, plan_params)
         );
@@ -3831,7 +3855,7 @@ mod tests {
             .next()
             .map(|n| n.kind)
         {
-            Some(PushKind::Range(r)) => r,
+            Some(Stage::Range(r)) => r,
             other => panic!("{query} is not shape A: {other:?}"),
         }
     }
@@ -4100,7 +4124,7 @@ mod tests {
             let got = nodes(query, plan_params);
             assert_eq!(got.len(), 1, "{query}: {got:?}");
             assert!(
-                matches!(got[0].kind, PushKind::Instant(_)),
+                matches!(got[0].kind, Stage::Instant(_)),
                 "{query} is shape B: {got:?}"
             );
         }
@@ -4108,7 +4132,7 @@ mod tests {
         let got = nodes(query, plan_params);
         assert_eq!(got.len(), 1, "{query}: {got:?}");
         assert!(
-            matches!(got[0].kind, PushKind::Range(_)),
+            matches!(got[0].kind, Stage::Range(_)),
             "{query} is shape A: {got:?}"
         );
         assert_declines(
@@ -4144,7 +4168,7 @@ mod tests {
             .next()
             .map(|n| n.kind)
         {
-            Some(PushKind::Instant(g)) => g,
+            Some(Stage::Instant(g)) => g,
             other => panic!("not shape B: {other:?}"),
         };
         let push = decide(&by_name, &members, by_name.grid);
@@ -4189,10 +4213,7 @@ mod tests {
         })
     }
 
-    fn verdicts_at(
-        plan: &QueryPlan,
-        arms: &[(SelectorId, Arm)],
-    ) -> Vec<(usize, Result<PushShape, NodeDecline>)> {
+    fn verdicts_at(plan: &QueryPlan, arms: &[(SelectorId, Arm)]) -> Vec<Verdict> {
         let plan_params = range_params();
         node_verdicts(plan, &plan_params, true, &arms.iter().cloned().collect())
     }
@@ -4201,12 +4222,15 @@ mod tests {
     fn verdict_of_query(query: &str, arms: &[(SelectorId, Arm)]) -> Result<PushShape, NodeDecline> {
         let told = verdicts_at(&plan_of(query, range_params()), arms);
         assert_eq!(told.len(), 1, "{query}: {told:?}");
-        told.into_iter().next().expect("one verdict").1
+        told.into_iter()
+            .next()
+            .expect("one verdict")
+            .map_err(|refused| refused.why)
     }
 
     fn join_of(query: &str, arms: &[(SelectorId, Arm)]) -> JoinShape {
         match verdict_of_query(query, arms).map(|n| n.kind) {
-            Ok(PushKind::Join(join)) => *join,
+            Ok(Stage::Join(join)) => *join,
             other => panic!("{query} is not shape C: {other:?}"),
         }
     }
@@ -4276,7 +4300,7 @@ mod tests {
             &[],
         ));
         let node = candidates.owner(0).expect("the join owns its left side");
-        assert!(matches!(node.kind, PushKind::Join(_)), "{node:?}");
+        assert!(matches!(node.kind, Stage::Join(_)), "{node:?}");
         assert!(
             candidates.owner(1).is_some_and(|n| std::ptr::eq(n, node)),
             "the join owns its right side"
@@ -4292,8 +4316,11 @@ mod tests {
             "the range node owns its selector"
         );
         assert!(candidates.owner(1).is_none(), "nothing else is owned");
-        // A child that is not two range functions is not a candidate.
-        assert!(verdicts_at(&plan_of("sum(abs(rate(rx[5m])))", range_params()), &[]).is_empty());
+        // A child that is not two range functions is read in.
+        assert_eq!(
+            verdict_of_query("sum(abs(rate(rx[5m])))", &[]).map(|_| ()),
+            Err(NodeDecline::Function)
+        );
     }
 
     /// T8: a rounded `increase` side carries the evaluator's `asked / read`
@@ -4305,13 +4332,10 @@ mod tests {
             sel.range_ms = Some(300_000);
         }
         let told = verdicts_at(&plan, &[]);
-        let Some((
-            _,
-            Ok(PushShape {
-                kind: PushKind::Join(join),
-                ..
-            }),
-        )) = told.first()
+        let Some(Ok(PushShape {
+            kind: Stage::Join(join),
+            ..
+        })) = told.first()
         else {
             panic!("not shape C: {told:?}");
         };
@@ -4394,7 +4418,7 @@ mod tests {
         );
         assert!(
             told.iter()
-                .any(|(_, r)| *r == Err(NodeDecline::GridOverflow)),
+                .any(|verdict| refused(verdict) == Some(NodeDecline::GridOverflow)),
             "{query}: {told:?}"
         );
     }
@@ -4445,7 +4469,7 @@ mod tests {
     fn a_finest_level_arm_is_pushed() {
         let fine = level_arm(0, 60_000);
         match verdict_of_query("sum(rate(rx[5m]))", &[(0, fine.clone())]).map(|n| n.kind) {
-            Ok(PushKind::Range(r)) => assert_eq!(r.arm, fine),
+            Ok(Stage::Range(r)) => assert_eq!(r.arm, fine),
             other => panic!("not shape A: {other:?}"),
         }
         let join = join_of(
@@ -4462,13 +4486,13 @@ mod tests {
     fn every_arm_is_pushable() {
         for arm in [level_arm(1, 720_000), level_arm(1, 60_000)] {
             match verdict_of_query("sum(rate(rx[1h]))", &[(0, arm.clone())]).map(|n| n.kind) {
-                Ok(PushKind::Range(r)) => assert_eq!(r.arm, arm, "shape A"),
+                Ok(Stage::Range(r)) => assert_eq!(r.arm, arm, "shape A"),
                 other => panic!("sum(rate(rx[1h])) under {arm:?}: {other:?}"),
             }
             for side in [0, 1] {
                 let query = "sum(rate(rx[1h]) + rate(tx[1h]))";
                 match verdict_of_query(query, &[(side, arm.clone())]).map(|n| n.kind) {
-                    Ok(PushKind::Join(j)) => {
+                    Ok(Stage::Join(j)) => {
                         let carried = if side == 0 { j.lhs.arm } else { j.rhs.arm };
                         assert_eq!(carried, arm, "{query}, side {side}");
                     }
@@ -4526,7 +4550,7 @@ mod tests {
         ];
         for (query, want) in cases {
             match verdict_of_query(query, &[]).map(|n| n.kind) {
-                Ok(PushKind::Join(j)) => assert_eq!(j.matching, Some(want), "{query}"),
+                Ok(Stage::Join(j)) => assert_eq!(j.matching, Some(want), "{query}"),
                 other => panic!("{query}: {other:?}"),
             }
         }
