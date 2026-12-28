@@ -619,7 +619,7 @@ mod tests {
             .to_string()
     }
 
-    fn m(key: &str, op: MatchOp, value: &str) -> LabelMatcher {
+    fn matching(key: &str, op: MatchOp, value: &str) -> LabelMatcher {
         LabelMatcher {
             key: key.to_string(),
             op,
@@ -646,8 +646,8 @@ mod tests {
                 label_values: Some("metric_label_values"),
             },
             &[
-                m("job", MatchOp::Eq, "api"),
-                m("status", MatchOp::Re, "5.."),
+                matching("job", MatchOp::Eq, "api"),
+                matching("status", MatchOp::Re, "5.."),
             ],
             window(),
         )
@@ -728,7 +728,11 @@ mod tests {
             "metric_labels",
             "m_total",
             window(),
-            &[m("job", MatchOp::Eq, "a FROM metric_samples WHERE b")],
+            &[matching(
+                "job",
+                MatchOp::Eq,
+                "a FROM metric_samples WHERE b",
+            )],
             256,
         )
         .into_sql();

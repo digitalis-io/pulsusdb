@@ -1009,7 +1009,7 @@ mod tests {
     use super::*;
     use crate::metrics::labels::RegexCache;
 
-    const H: i64 = ACTIVITY_BUCKET_MS;
+    const HOUR_MS: i64 = ACTIVITY_BUCKET_MS;
 
     fn labels(pairs: &[(&str, &str)]) -> LabelSet {
         LabelSet::from_verbatim(
@@ -1132,9 +1132,13 @@ mod tests {
         let mut ix = LabelIndex::default();
         // 2 % of the series first arrive an hour earlier, age out, and
         // arrive again.
-        let now_hour = 500_000 * H;
+        let now_hour = 500_000 * HOUR_MS;
         for (i, (m, fp, ls)) in series.iter().enumerate() {
-            let bucket = if i % 50 == 0 { now_hour - H } else { now_hour };
+            let bucket = if i % 50 == 0 {
+                now_hour - HOUR_MS
+            } else {
+                now_hour
+            };
             ix.apply(*fp, m, bucket, 0, || ls.clone());
         }
         let before = ix.len();
@@ -1198,17 +1202,17 @@ mod tests {
     /// **T2.**
     #[test]
     fn age_out_removes_exactly_the_series_behind_the_edge() {
-        let now_hour = 400_000 * H;
+        let now_hour = 400_000 * HOUR_MS;
         let mut ix = LabelIndex::default();
         let old = labels(&[("job", "api"), ("only", "the-oldest")]);
         let mid = labels(&[("job", "api"), ("pod", "p1")]);
         let new = labels(&[("job", "web"), ("pod", "p2")]);
-        put(&mut ix, 1, "up", now_hour - 2 * H, &old);
-        put(&mut ix, 2, "up", now_hour - H, &mid);
+        put(&mut ix, 1, "up", now_hour - 2 * HOUR_MS, &old);
+        put(&mut ix, 2, "up", now_hour - HOUR_MS, &mid);
         put(&mut ix, 3, "up", now_hour, &new);
         assert_eq!(ix.len(), 3);
 
-        assert_eq!(ix.age_out(now_hour - H), 1);
+        assert_eq!(ix.age_out(now_hour - HOUR_MS), 1);
         assert_eq!(ix.len(), 2);
         for list in ix.postings.values().chain(ix.by_metric.values()) {
             assert!(list.iter().all(|&id| (id as usize) < ix.len()), "{list:?}");
@@ -1242,31 +1246,31 @@ mod tests {
     /// **T3.**
     #[test]
     fn a_touch_never_lowers_the_hour_and_a_row_behind_the_edge_is_ignored() {
-        let now_hour = 400_000 * H;
+        let now_hour = 400_000 * HOUR_MS;
         let mut ix = LabelIndex::default();
         let ls = labels(&[("job", "api")]);
         ix.apply(
             Fingerprint::from_raw(1),
             "up",
             now_hour,
-            now_hour - H,
+            now_hour - HOUR_MS,
             || ls.clone(),
         );
         ix.apply(
             Fingerprint::from_raw(1),
             "up",
-            now_hour - H,
-            now_hour - H,
+            now_hour - HOUR_MS,
+            now_hour - HOUR_MS,
             || ls.clone(),
         );
         assert_eq!(ix.len(), 1, "one series, touched once");
         let id = ix.find(Fingerprint::from_raw(1)).expect("resident");
-        assert_eq!(i64::from(ix.last_hour.get(id as usize)) * H, now_hour);
+        assert_eq!(i64::from(ix.last_hour.get(id as usize)) * HOUR_MS, now_hour);
         ix.apply(
             Fingerprint::from_raw(2),
             "up",
-            now_hour - 2 * H,
-            now_hour - H,
+            now_hour - 2 * HOUR_MS,
+            now_hour - HOUR_MS,
             || ls.clone(),
         );
         assert_eq!(ix.len(), 1);
@@ -1300,9 +1304,9 @@ mod tests {
     /// count, and the count stops at 257.
     #[test]
     fn u1_the_count_takes_only_the_windows_hours() {
-        let hour = 490_000 * H;
+        let hour = 490_000 * HOUR_MS;
         let window = DataWindow {
-            start_ms: hour - 30 * H,
+            start_ms: hour - 30 * HOUR_MS,
             end_ms: hour + 30 * 60_000,
         };
         let job = [matcher("job", MatchOp::Eq, "x")];
@@ -1310,10 +1314,10 @@ mod tests {
         // (in the window's last hour, outside it and when, the count, the
         // candidates visited): the walk stops at the 257th match.
         for (inside, outside, at, want, visited) in [
-            (300usize, 10usize, hour + 2 * H, Some(257), 257u64),
-            (256, 50, hour + 2 * H, Some(256), 306),
+            (300usize, 10usize, hour + 2 * HOUR_MS, Some(257), 257u64),
+            (256, 50, hour + 2 * HOUR_MS, Some(256), 306),
             // Active only in the hour before the window's first.
-            (256, 1, hour - 31 * H, Some(256), 257),
+            (256, 1, hour - 31 * HOUR_MS, Some(256), 257),
         ] {
             let mut ix = LabelIndex::default();
             residents(&mut ix, 0, inside, hour);
@@ -1337,9 +1341,9 @@ mod tests {
     /// **U2**: the walk stops after 10,000 candidates with no answer.
     #[test]
     fn u2_the_walk_is_bounded() {
-        let hour = 490_000 * H;
+        let hour = 490_000 * HOUR_MS;
         let window = DataWindow {
-            start_ms: hour - 30 * H,
+            start_ms: hour - 30 * HOUR_MS,
             end_ms: hour,
         };
         let one = [matcher("i", MatchOp::Re, "5000")];

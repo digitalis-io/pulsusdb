@@ -4669,7 +4669,7 @@ impl MetricsEngine {
         let counts: Vec<super::rows::ExemplarCountRow> = self
             .fetch_text(exemplar_count_query(tenant, tables, filters, window))
             .await?;
-        let Some(count) = counts.into_iter().next().filter(|c| c.n > 0) else {
+        let Some(count) = counts.into_iter().next().filter(|c| c.exemplar_count > 0) else {
             return Ok(Vec::new());
         };
         let mut budget = AnswerBudget::new(self.exemplar_answer_bytes);

@@ -129,7 +129,8 @@ async fn exec(client: &ChClient, sql: &str) {
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct NowRow {
-    t: i64,
+    #[serde(rename = "t")]
+    now_ms: i64,
 }
 
 /// The server's clock, in milliseconds.
@@ -139,7 +140,12 @@ async fn server_now_ms(client: &ChClient) -> i64 {
         .query_stream::<NowRow>(sql, &QuerySettings::new())
         .await
         .expect("read the server clock");
-    stream.next().await.expect("one row").expect("decode").t
+    stream
+        .next()
+        .await
+        .expect("one row")
+        .expect("decode")
+        .now_ms
 }
 
 // ------------------------------------------------------------ the fixture

@@ -248,7 +248,8 @@ async fn seed_dist(db: &str, metric_name: &str, fps: &[u64], unix_milli: i64) {
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct CountRow {
-    n: u64,
+    #[serde(rename = "n")]
+    row_count: u64,
 }
 
 /// The LOCAL (non-`_dist`) row count of `table` on one shard, restricted
@@ -280,7 +281,12 @@ async fn local_count(
         .query_stream::<CountRow>(&sql, &QuerySettings::new())
         .await
         .unwrap_or_else(|e| panic!("query local {table} count: {e}"));
-    stream.next().await.expect("one row").expect("decode").n
+    stream
+        .next()
+        .await
+        .expect("one row")
+        .expect("decode")
+        .row_count
 }
 
 /// Polls both shards (asynchronous Distributed forwarding,
@@ -1000,7 +1006,7 @@ async fn single_count(client: &ChClient, sql: &str) -> u64 {
         .await
         .expect("one row")
         .unwrap_or_else(|e| panic!("{e}\n{sql}"))
-        .n;
+        .row_count;
     assert!(stream.next().await.is_none(), "one row from {sql}");
     count
 }
@@ -1490,11 +1496,11 @@ async fn a_pushed_name_less_aggregate_over_two_shards() {
         let sql = format!(
             "INSERT INTO metric_landing_dist \
              (received_ms, kind, metric_name, fingerprint, unix_milli, value) VALUES \
-             ({now}, 0, 'c6_total', {fp}, {a}, 0), ({now}, 0, 'c6_total', {fp}, {b}, {v})",
+             ({now}, 0, 'c6_total', {fp}, {first_ms}, 0), ({now}, 0, 'c6_total', {fp}, {second_ms}, {value})",
             now = now_ms(),
-            a = at_ms - 120_000,
-            b = at_ms - 60_000,
-            v = 60 * i
+            first_ms = at_ms - 120_000,
+            second_ms = at_ms - 60_000,
+            value = 60 * i
         );
         writer
             .execute(

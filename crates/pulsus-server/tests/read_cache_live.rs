@@ -1911,17 +1911,17 @@ async fn a_routed_hit_past_the_sample_cap_is_refused_in_one_statement() {
         exec(
             &ch,
             &format!(
-                "INSERT INTO {d}.metric_samples_60s (kind, org_id, fingerprint, t_end, t_last, last, \
+                "INSERT INTO {db_name}.metric_samples_60s (kind, org_id, fingerprint, t_end, t_last, last, \
                  min, max, sum, count, inc, flags, built_at) \
                  SELECT 0, org_id, fingerprint, (intDiv(unix_milli - 1, 60000) + 1) * 60000 AS te, \
                  max(unix_milli), argMax(value, unix_milli), min(value), max(value), sum(value), \
                  toUInt32(count()), max(value) - min(value), 0, 0 \
-                 FROM {d}.metric_samples WHERE unix_milli <= {e} AND fingerprint IN \
-                 (SELECT fingerprint FROM {d}.metric_labels WHERE org_id = 'a' AND metric_name = 'rc_total' \
+                 FROM {db_name}.metric_samples WHERE unix_milli <= {end_ms} AND fingerprint IN \
+                 (SELECT fingerprint FROM {db_name}.metric_labels WHERE org_id = 'a' AND metric_name = 'rc_total' \
                   AND toUInt32OrZero(JSONExtractString(labels, 'i')) >= 20) \
                  GROUP BY org_id, fingerprint, te",
-                d = db.name(),
-                e = end.div_euclid(MINUTE) * MINUTE
+                db_name = db.name(),
+                end_ms = end.div_euclid(MINUTE) * MINUTE
             ),
         )
         .await;

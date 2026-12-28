@@ -3838,16 +3838,16 @@ mod tests {
     /// **This test alone is vacuous against a regressed pre-loop
     /// `keys().collect() + sort` — a broken implementation that restores
     /// that O(N) step but keeps this loop counter reports the identical
-    /// `examined == B + 1`.** The primary, non-vacuous proof of the fix is
+    /// `examined == BUDGET + 1`.** The primary, non-vacuous proof of the fix is
     /// the bytes allocation gate in
     /// `crates/pulsus-read/tests/multi_metric_scan_alloc.rs` (round-2 plan
     /// review finding); this unit test is retained only as a cheap,
     /// hermetic secondary bound.
     #[test]
     fn multi_metric_scan_budget_is_scale_invariant_over_the_name_universe() {
-        const B: u64 = 4;
+        const BUDGET: u64 = 4;
         let nomatch = name_re("nomatch.*");
-        for names in [2 * B as usize, 4 * B as usize] {
+        for names in [2 * BUDGET as usize, 4 * BUDGET as usize] {
             match resolve_multi(
                 &many_metric_snapshot(names),
                 &config(),
@@ -3855,11 +3855,11 @@ mod tests {
                 &[],
                 window(0, 1_000),
                 1_000,
-                B,
+                BUDGET,
             ) {
                 MultiMetricResolution::ScanBudgetExceeded { examined, cap } => {
-                    assert_eq!(examined, (B + 1) as usize, "universe size {names}");
-                    assert_eq!(cap, B);
+                    assert_eq!(examined, (BUDGET + 1) as usize, "universe size {names}");
+                    assert_eq!(cap, BUDGET);
                 }
                 other => panic!("expected ScanBudgetExceeded for universe {names}, got {other:?}"),
             }

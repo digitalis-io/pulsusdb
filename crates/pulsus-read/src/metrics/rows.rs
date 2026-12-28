@@ -69,7 +69,8 @@ pub struct LabelValueRow {
 /// series in the request window, and the earliest and latest of them.
 #[derive(Debug, Clone, PartialEq, Eq, Row, Serialize, Deserialize)]
 pub struct ExemplarCountRow {
-    pub n: u64,
+    #[serde(rename = "n")]
+    pub exemplar_count: u64,
     pub lo: i64,
     pub hi: i64,
 }

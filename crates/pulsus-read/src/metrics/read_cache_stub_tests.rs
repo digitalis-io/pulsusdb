@@ -25,7 +25,7 @@ use super::read_cache::{
 use super::rollup::{Level, LevelSlot, Levels};
 use super::stub_server::{Mode, Reply, StubServer};
 
-const T: i64 = 10_000_000_000;
+const NOW_MS: i64 = 10_000_000_000;
 
 fn e_lag() -> Reply {
     Reply::Empty(vec![("lag_s", "UInt64")])
@@ -44,14 +44,14 @@ fn e_ids() -> Reply {
 }
 
 /// The poll's cache and level slot: clustered, one 60 s level, a saved
-/// read from 5 s before `T`.
+/// read from 5 s before `NOW_MS`.
 fn poll_rig() -> (ReadCache, LevelSlot) {
     let cache = ReadCache::new(ReadCacheConfig {
         budget_bytes: 1 << 20,
         tenant_share_pct: 50,
         clustered: true,
     })
-    .with_clock(|| T);
+    .with_clock(|| NOW_MS);
     let levels = LevelSlot::new();
     levels.set(Levels {
         levels: vec![Level {
@@ -63,10 +63,10 @@ fn poll_rig() -> (ReadCache, LevelSlot) {
         counter_buckets: 0,
     });
     cache.commit_poll(PollRead {
-        lag: Some((T - 5_000, 3)),
-        watermarks: Some((T - 5_000, vec![(60_000, 777)])),
+        lag: Some((NOW_MS - 5_000, 3)),
+        watermarks: Some((NOW_MS - 5_000, vec![(60_000, 777)])),
         shard_watermarks: Vec::new(),
-        identity: (T - 5_000, vec!["db".to_string()]),
+        identity: (NOW_MS - 5_000, vec!["db".to_string()]),
     });
     (cache, levels)
 }
@@ -112,12 +112,16 @@ async fn a_poll_that_fails_over_saves_only_the_second_servers_reads() {
     let view = cache.poll_view();
     assert_eq!(
         view.lag,
-        vec![(T - 5_000, 3), (T, 0)],
+        vec![(NOW_MS - 5_000, 3), (NOW_MS, 0)],
         "one lag entry added"
     );
-    assert_eq!(view.watermarks, Some((T, vec![(60_000, 0)])), "watermarks");
+    assert_eq!(
+        view.watermarks,
+        Some((NOW_MS, vec![(60_000, 0)])),
+        "watermarks"
+    );
     assert_eq!(view.identity, Some(Vec::new()), "identity");
-    assert_eq!(view.identity_ok_at, Some(T), "identity_ok_at");
+    assert_eq!(view.identity_ok_at, Some(NOW_MS), "identity_ok_at");
     assert_eq!(
         cache.generation(),
         generation_before + 1,
@@ -218,16 +222,16 @@ async fn w1_case(fail: bool) -> (Header, u64, usize) {
         tenant_share_pct: 50,
         clustered: false,
     })
-    .with_clock(|| T);
+    .with_clock(|| NOW_MS);
     cache.commit_poll(PollRead {
         lag: None,
         watermarks: None,
         shard_watermarks: Vec::new(),
-        identity: (T, vec!["db".to_string()]),
+        identity: (NOW_MS, vec!["db".to_string()]),
     });
     let tenant = Tenant::from_header(None, false).expect("the empty tenant");
     let expr = pulsus_promql::parse("1").expect("parse");
-    let end = (T - 1_800_000).div_euclid(15_000) * 15_000;
+    let end = (NOW_MS - 1_800_000).div_euclid(15_000) * 15_000;
     let params = MetricQueryParams {
         start_ms: end - 7_200_000,
         end_ms: end,
@@ -283,9 +287,9 @@ mod compile_once {
         shape_probe,
     };
     use super::super::stub_server::{Mode, Reply, StubServer};
-    use super::{T, metrics_config};
+    use super::{NOW_MS, metrics_config};
 
-    const Q: &str = "sum(rate(m[5m]))";
+    const QUERY: &str = "sum(rate(m[5m]))";
 
     fn leb(out: &mut Vec<u8>, mut len: usize) {
         loop {
@@ -304,7 +308,7 @@ mod compile_once {
         out.extend_from_slice(text.as_bytes());
     }
 
-    /// The series lookup `Q`'s selector sends: one series `m{i="1"}`
+    /// The series lookup `QUERY`'s selector sends: one series `m{i="1"}`
     /// ([`super::super::rows::RegistrationRow`]).
     fn series() -> Reply {
         let (labels, _) =
@@ -313,7 +317,7 @@ mod compile_once {
         out.extend_from_slice(&7_000_001u128.to_le_bytes());
         string(&mut out, "m");
         out.extend_from_slice(
-            &(T - 3_600_000)
+            &(NOW_MS - 3_600_000)
                 .div_euclid(3_600_000)
                 .wrapping_mul(3_600_000)
                 .to_le_bytes(),
@@ -330,7 +334,7 @@ mod compile_once {
         )
     }
 
-    /// The pushed `sum`'s rows: `Q`'s second statement, one group with a
+    /// The pushed `sum`'s rows: `QUERY`'s second statement, one group with a
     /// value at every step of the request.
     fn agg() -> Reply {
         let points = (request().end_ms - request().start_ms) / request().step_ms + 1;
@@ -384,7 +388,7 @@ mod compile_once {
         tenant: Tenant,
     }
 
-    /// `Q`'s statements: the series lookup, then the pushed `sum`.
+    /// `QUERY`'s statements: the series lookup, then the pushed `sum`.
     fn q_stub() -> Mode {
         Mode::Route {
             prefix: "WITH",
@@ -414,12 +418,12 @@ mod compile_once {
             tenant_share_pct: 50,
             clustered: false,
         })
-        .with_clock(|| T);
+        .with_clock(|| NOW_MS);
         cache.commit_poll(PollRead {
             lag: None,
             watermarks: None,
             shard_watermarks: Vec::new(),
-            identity: (T, vec!["db".to_string()]),
+            identity: (NOW_MS, vec!["db".to_string()]),
         });
         let tenant = Tenant::from_header(None, false).expect("the empty tenant");
         Rig {
@@ -433,7 +437,7 @@ mod compile_once {
     /// Two hours at 15 s ending 60 s before the cache's clock: inside the
     /// settling window, so a hit evaluates a tail.
     fn request() -> MetricQueryParams {
-        let end = (T - 60_000).div_euclid(15_000) * 15_000;
+        let end = (NOW_MS - 60_000).div_euclid(15_000) * 15_000;
         MetricQueryParams {
             start_ms: end - 7_200_000,
             end_ms: end,
@@ -481,15 +485,15 @@ mod compile_once {
 
     /// (a) a miss, (b) the same request again: a hit with a tail, (c) a
     /// shape bypass (`@`), on a stub of its own that answers its statement,
-    /// and (d) `Q` uncached, on a current-thread runtime.
+    /// and (d) `QUERY` uncached, on a current-thread runtime.
     async fn run() -> (Seen, Seen, Seen, u64) {
         let warm_rig = rig(q_stub()).await;
         let params = request();
-        let first = warm_rig.ask(Q, &params).await;
-        let second = warm_rig.ask(Q, &params).await;
+        let first = warm_rig.ask(QUERY, &params).await;
+        let second = warm_rig.ask(QUERY, &params).await;
         let at_answer = rig(at_stub()).await.ask("m @ 100", &params).await;
         shape_probe::reset();
-        let expr = pulsus_promql::parse(Q).expect("parses");
+        let expr = pulsus_promql::parse(QUERY).expect("parses");
         warm_rig
             .engine
             .query(&warm_rig.tenant, &expr, &params)
@@ -560,20 +564,20 @@ mod t19 {
     };
     use super::super::rollup::{Level, LevelSlot, Levels};
     use super::super::stub_server::{Mode, StubServer};
-    use super::{T, e_ids, e_lag, e_wm};
+    use super::{NOW_MS, e_ids, e_lag, e_wm};
     use crate::logql::{MatrixSeries, QueryResult};
 
-    const Q: &str = "rate(x[5m])";
+    const QUERY: &str = "rate(x[5m])";
 
     /// A single-node cache with a fresh identity and the 60 s level built to
-    /// 10 minutes before `T`.
+    /// 10 minutes before `NOW_MS`.
     fn cache() -> ReadCache {
         let kept_cache = ReadCache::new(ReadCacheConfig {
             budget_bytes: 64 * 1024 * 1024,
             tenant_share_pct: 50,
             clustered: false,
         })
-        .with_clock(|| T);
+        .with_clock(|| NOW_MS);
         commit(&kept_cache);
         kept_cache
     }
@@ -581,15 +585,15 @@ mod t19 {
     fn commit(kept_cache: &ReadCache) {
         kept_cache.commit_poll(PollRead {
             lag: None,
-            watermarks: Some((T, vec![(60_000, T - 600_000)])),
+            watermarks: Some((NOW_MS, vec![(60_000, NOW_MS - 600_000)])),
             shard_watermarks: Vec::new(),
-            identity: (T, vec!["db".to_string()]),
+            identity: (NOW_MS, vec!["db".to_string()]),
         });
     }
 
-    /// Two hours at 15 s ending 30 minutes before `T`, shifted by `by`.
+    /// Two hours at 15 s ending 30 minutes before `NOW_MS`, shifted by `by`.
     fn window(by: i64) -> MetricQueryParams {
-        let end = (T - 1_800_000).div_euclid(15_000) * 15_000 + by;
+        let end = (NOW_MS - 1_800_000).div_euclid(15_000) * 15_000 + by;
         MetricQueryParams {
             start_ms: end - 7_200_000,
             end_ms: end,
@@ -601,8 +605,8 @@ mod t19 {
     fn request(params: MetricQueryParams) -> RangeRequest<'static> {
         let tenant = pulsus_model::Tenant::from_header(None, false).expect("the empty tenant");
         RangeRequest {
-            key: CacheKey::new(tenant, Q, &params, 300_000, Some(60_000)),
-            query: Q,
+            key: CacheKey::new(tenant, QUERY, &params, 300_000, Some(60_000)),
+            query: QUERY,
             params,
             facts: PlanFacts {
                 shape_allowed: true,
@@ -648,7 +652,7 @@ mod t19 {
         tail: AtomicUsize,
     }
 
-    type R = Result<Evaluated, ()>;
+    type Evaluation = Result<Evaluated, ()>;
 
     /// One request through `cache`: `full` answers `base` 1,000 with
     /// `full_ann`; `tail` answers `base` 0 with `tail_ann` and `tail_facts`,
@@ -664,12 +668,12 @@ mod t19 {
     ) -> Answer {
         let full = |q: MetricQueryParams| {
             calls.full.fetch_add(1, Ordering::SeqCst);
-            async move { R::Ok((matrix(&q, 1_000.0), full_ann, routed(false))) }
+            async move { Evaluation::Ok((matrix(&q, 1_000.0), full_ann, routed(false))) }
         };
         let tail = |q: MetricQueryParams| {
             calls.tail.fetch_add(1, Ordering::SeqCst);
             during_tail();
-            async move { R::Ok((matrix(&q, 0.0), tail_ann, tail_facts)) }
+            async move { Evaluation::Ok((matrix(&q, 0.0), tail_ann, tail_facts)) }
         };
         answer_range(cache, request(params), full, tail, &|| true)
             .await
@@ -834,7 +838,7 @@ mod t19 {
         assert!(all_full(&outcome, &p2), "(e) the full answer");
 
         // (f) The identity read is 10 s old.
-        let clock = Arc::new(std::sync::atomic::AtomicI64::new(T));
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(NOW_MS));
         let at = Arc::clone(&clock);
         let kept_cache = ReadCache::new(ReadCacheConfig {
             budget_bytes: 64 * 1024 * 1024,
@@ -844,7 +848,7 @@ mod t19 {
         .with_clock(move || at.load(Ordering::SeqCst));
         commit(&kept_cache);
         kept(&kept_cache).await;
-        clock.store(T + 10_000, Ordering::SeqCst);
+        clock.store(NOW_MS + 10_000, Ordering::SeqCst);
         let calls = Calls::default();
         let outcome = run(
             &kept_cache,
@@ -929,7 +933,7 @@ mod t19 {
     ) -> Result<Answer, ()> {
         let full = |q: MetricQueryParams| {
             calls.full.fetch_add(1, Ordering::SeqCst);
-            async move { R::Ok((matrix(&q, 1_000.0), Annotations::new(), routed(false))) }
+            async move { Evaluation::Ok((matrix(&q, 1_000.0), Annotations::new(), routed(false))) }
         };
         let tail = |tail_params: MetricQueryParams| {
             calls.tail.fetch_add(1, Ordering::SeqCst);
@@ -941,7 +945,7 @@ mod t19 {
                     charged: tail_charge,
                     ..routed(false)
                 };
-                R::Ok((matrix(&tail_params, 0.0), Annotations::new(), facts))
+                Evaluation::Ok((matrix(&tail_params, 0.0), Annotations::new(), facts))
             }
         };
         answer_range(cache, request(params), full, tail, &|| true).await

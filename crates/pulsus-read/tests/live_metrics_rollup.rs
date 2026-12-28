@@ -3595,7 +3595,7 @@ fn corpus_p_land(db: &str, end: i64, p2: bool) -> Vec<String> {
            FROM ( \
              SELECT s.metric AS metric, s.fp AS fp, s.key AS key, s.seed AS seed, toInt64(n.number) AS i, \
                     toInt64({lo}) + 15000 * i + (100 + (7919 * seed) % 14800) + (toInt64((7 * seed + 13 * i) % 201) - 100) AS t \
-             FROM {db}.rp_series AS s, numbers({n}) AS n) \
+             FROM {db}.rp_series AS s, numbers({sample_count}) AS n) \
            WHERE t <= {end} \
              AND NOT (key = 'rxi0d0' AND t < {e1}) \
              AND NOT (key = 'rxi0d2' AND t > {e3} - 60000 AND t <= {e3}) \
@@ -3614,7 +3614,7 @@ fn corpus_p_land(db: &str, end: i64, p2: bool) -> Vec<String> {
         e8 = end - 3 * HOUR,
         e12 = end - 15 * HOUR + 351 * MIN + 30_000,
         e13 = end - DAY - 8 * MIN,
-        n = 50 * HOUR / SCRAPE,
+        sample_count = 50 * HOUR / SCRAPE,
         reset = if p2 {
             format!(
                 "key = 'rxi3d1', toUInt8(t >= {}) + toUInt8(t >= {}), ",
@@ -5842,14 +5842,14 @@ fn corpus_q_land(db: &str, end: i64) -> Vec<String> {
            FROM ( \
              SELECT s.metric AS metric, s.fp AS fp, s.key AS key, s.seed AS seed, toInt64(n.number) AS i, \
                     toInt64({lo}) + 15000 * i + (100 + (7919 * seed) % 14800) + (toInt64((7 * seed + 13 * i) % 201) - 100) AS t \
-             FROM {db}.rq_series AS s, numbers({n}) AS n) \
+             FROM {db}.rq_series AS s, numbers({sample_count}) AS n) \
            WHERE t <= {end} \
              AND NOT (metric = 'q_many_total' AND t > {gap_lo} AND t <= {gap_hi}) \
              AND NOT (key = 'oi0a' AND t >= {a_end}) \
              AND NOT (key = 'oi0a2' AND t < {a2_from}) \
              AND NOT (key = 'oi1b' AND t >= {b_end}) \
              AND NOT (key = 'oi1b2' AND t < {b2_from}))",
-        n = 50 * HOUR / SCRAPE,
+        sample_count = 50 * HOUR / SCRAPE,
         gap_lo = end - 12 * HOUR - 20 * MIN,
         gap_hi = end - 11 * HOUR - 40 * MIN,
         a_end = end - 12 * HOUR + 2 * MIN,
