@@ -160,38 +160,61 @@ fn at(t: i64, k: i64) -> i64 {
 /// The fixture: `w{job="x", i}` for 300 `i` and `v{job="x", i}` for 200,
 /// sample `k` of series `i` worth `(i + 1) × k`, each registered in every
 /// hour it has samples in; and the label cache, refreshed once.
-struct Fixture {
+#[derive(Clone)]
+struct Corpus {
     db: String,
-    client: ChClient,
     t: i64,
     cache: Arc<LabelCache>,
 }
 
-static FIXTURE: tokio::sync::Mutex<(Option<Arc<Fixture>>, usize)> =
+/// The corpus as one test reads it, over a client of that test's own. A
+/// client's connections are driven by the runtime that opened them, and each
+/// test has its own runtime: a client shared by the tests can send on a
+/// connection another test opened, and fails when that test ends first.
+struct Fixture {
+    corpus: Corpus,
+    client: ChClient,
+}
+
+impl std::ops::Deref for Fixture {
+    type Target = Corpus;
+
+    fn deref(&self) -> &Corpus {
+        &self.corpus
+    }
+}
+
+static CORPUS: tokio::sync::Mutex<(Option<Corpus>, usize)> =
     tokio::sync::Mutex::const_new((None, 0));
 
-/// The binary's tests that read [`FIXTURE`]; the last drops the database.
+/// The binary's tests that read [`CORPUS`]; the last drops the database.
 const READERS: usize = 3;
 
-async fn fixture() -> Arc<Fixture> {
-    let mut guard = FIXTURE.lock().await;
+async fn fixture() -> Fixture {
+    let mut guard = CORPUS.lock().await;
     if guard.0.is_none() {
-        guard.0 = Some(Arc::new(build().await));
+        guard.0 = Some(build().await);
     }
-    Arc::clone(guard.0.as_ref().expect("built"))
+    let corpus = guard.0.clone().expect("built");
+    let client = ChClient::new(test_config(&corpus.db))
+        .await
+        .expect("connect");
+    Fixture { corpus, client }
 }
 
-async fn release() {
-    let mut guard = FIXTURE.lock().await;
+async fn release(fixture: &Fixture) {
+    let mut guard = CORPUS.lock().await;
     guard.1 += 1;
-    if guard.1 == READERS
-        && let Some(f) = guard.0.take()
-    {
-        exec(&f.client, &format!("DROP DATABASE IF EXISTS {}", f.db)).await;
+    if guard.1 == READERS && guard.0.take().is_some() {
+        exec(
+            &fixture.client,
+            &format!("DROP DATABASE IF EXISTS {}", fixture.db),
+        )
+        .await;
     }
 }
 
-async fn build() -> Fixture {
+async fn build() -> Corpus {
     let db = DB.name().to_string();
     let bootstrap = ChClient::new(test_config("default"))
         .await
@@ -255,12 +278,7 @@ async fn build() -> Fixture {
         cache_config(&db),
     ));
     cache.refresh_tenant(&tenant()).await.expect("refresh");
-    Fixture {
-        db,
-        client,
-        t,
-        cache,
-    }
+    Corpus { db, t, cache }
 }
 
 impl Fixture {
@@ -400,7 +418,7 @@ async fn every_answer_is_todays() {
             }
         }
     }
-    release().await;
+    release(&f).await;
     assert!(failures.is_empty(), "L1:\n{}", failures.join("\n"));
 }
 
@@ -427,7 +445,7 @@ async fn the_spent_lookup_is_not_sent() {
     let e = f.engine(&f.cache, false, &comment).await;
     e.query(&tenant(), &q, &p).await.expect("the request");
     let sent = f.sent(&comment).await;
-    release().await;
+    release(&f).await;
     assert_eq!(today.len(), 2, "today's route: {today:#?}");
     assert!(today[0].ends_with("LIMIT 257"), "{}", today[0]);
     assert!(
@@ -468,6 +486,6 @@ async fn a_lookup_that_is_used_is_still_sent() {
             ));
         }
     }
-    release().await;
+    release(&f).await;
     assert!(failures.is_empty(), "L3:\n{}", failures.join("\n"));
 }
