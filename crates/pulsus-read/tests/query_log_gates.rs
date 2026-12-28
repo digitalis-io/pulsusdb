@@ -8434,6 +8434,12 @@ async fn a_metrics_samples_are_one_key_range() {
     drop_db_623(&admin, &db).await;
 }
 
+/// Whether `query` is a range aggregate's statement written from its stages:
+/// it reads the numbered series sent beside it (issue #989 step P8a).
+fn reads_sent_series(query: &str) -> bool {
+    query.contains("FROM ids_lhs")
+}
+
 /// Issue #579, T2 (item 2): the issue's query over 24 h at 60 s sends two
 /// statements — the shape-A statement, at most one row per group per step
 /// plus the sentinel row, and the run template for the inner
@@ -8461,7 +8467,7 @@ async fn the_cpu_query_sends_groups_not_samples() {
     assert_eq!(sent.len(), 2, "exactly two statements: {summary:?}");
     let shape_a: Vec<_> = sent
         .iter()
-        .filter(|s| s.query.contains("AS range_ms") && s.query.contains("UNION ALL"))
+        .filter(|s| reads_sent_series(&s.query))
         .collect();
     let runs: Vec<_> = sent
         .iter()
@@ -8557,16 +8563,17 @@ async fn multi_name_rate_is_one_statement() {
         .collect();
     assert_eq!(sent.len(), 1, "one statement for the node: {summary:?}");
     assert!(
-        sent.iter().all(|s| s.query.contains("AS range_ms")),
+        sent.iter().all(|s| reads_sent_series(&s.query)),
         "the statement is shape A: {summary:?}"
     );
     harness.finish().await;
 }
 
 /// Issue #579 part 3, T2: at 100,000 series, above the label cache's cap,
-/// a shape-A node reads its series through the selector's ID statement: no
-/// ID literal, and its statement under 64 KiB. Issue #904 part 3: one
-/// statement over the whole grid, and no series count sent before it.
+/// a shape-A node looks up its series first and sends them beside its
+/// statement (issue #989 step P8a): no ID literal, and each statement under
+/// 64 KiB. Issue #904 part 3: one statement over the whole grid, and no
+/// series count sent before it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shape_a_sends_no_id_list() {
     skip_unless_live!();
@@ -8595,12 +8602,15 @@ async fn shape_a_sends_no_id_list() {
             .collect();
         assert_eq!(
             sent.len(),
-            1,
-            "{query}: 100,000 series x 11 steps is one statement: {summary:?}"
+            2,
+            "{query}: 100,000 series x 11 steps is the lookup, then one statement: {summary:?}"
         );
         assert!(
-            sent[0].query.contains("AS range_ms"),
-            "{query}: the statement is shape A: {summary:?}"
+            sent[0].result_rows == 100_000
+                && sent[0].query.starts_with("SELECT fingerprint, ")
+                && !reads_sent_series(&sent[0].query)
+                && reads_sent_series(&sent[1].query),
+            "{query}: the lookup, then shape A: {summary:?}"
         );
         for statement in &sent {
             assert!(
@@ -8654,7 +8664,7 @@ async fn a_listed_rate_node_is_one_statement_at_any_size() {
             "{query}: 40,000 series x 31 steps is one statement: {summary:?}"
         );
         assert!(
-            sent[0].query.contains("AS range_ms"),
+            reads_sent_series(&sent[0].query),
             "{query}: the statement is shape A: {summary:?}"
         );
         let unpushed = pushed_rate_corpus::Harness::run(&harness.unpushed, query, &params).await;
@@ -16944,7 +16954,7 @@ mod one_raw_statement {
         record("R8", base_ns, &answer);
         assert_eq!(statements.len(), 2, "R8: {:#?}", brief(&statements));
         assert!(
-            statements[0].query.contains("AS range_ms")
+            super::reads_sent_series(&statements[0].query)
                 && statements[1].query.contains("UNION ALL"),
             "R8: the node, then its fallback's paired statement: {:#?}",
             brief(&statements)

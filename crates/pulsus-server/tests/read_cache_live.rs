@@ -3189,8 +3189,9 @@ async fn c3_case8() -> Vec<String> {
     let first = r.send(a.port);
     c3_nonempty(&first, "case 8 first");
     out.push(c3_line("c3_case8_tail_under_cap", "first", &first, &r));
-    // More `m_total` series, before the kept boundary only: the whole
-    // re-read is over the cap, and the hit's tail does not see them.
+    // More `m_total` series, before the kept boundary only: they end 40
+    // minutes before it, so the whole re-read is over the cap, and the hit's
+    // tail does not see them.
     for i in 0..20 {
         push_series(
             b.port,
@@ -3199,7 +3200,7 @@ async fn c3_case8() -> Vec<String> {
                 "m_total",
                 &[("i", format!("z{i}")), ("job", "x".to_string())],
             ),
-            (0..400)
+            (0..200)
                 .map(|k| (end - 90 * MINUTE + k * STEP, k as f64))
                 .collect(),
         );
