@@ -5,7 +5,7 @@ err	Promql(BadMatching { detail: "found duplicate series for the match group {jo
 -- statements 3
 a793ac463f88	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 5303551ad9e4	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-52acdf014650	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+d00302a6d050	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case p1	tenant 't2'	-
 err	Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"n_total\", i=\"d\", job=\"x\"}, {__name__=\"n_total\", i=\"e\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
 -- explain
@@ -13,7 +13,7 @@ err	Promql(BadMatching { detail: "found duplicate series for the match group {jo
 -- statements 3
 e945ad7955b1	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 2816bdfbd48e	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-e238f54c18a7	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+ec5573006c36	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case p1by	tenant ''	-
 err	Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"n_total\", i=\"d\", job=\"x\"}, {__name__=\"n_total\", i=\"e\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
 -- explain
@@ -21,7 +21,7 @@ err	Promql(BadMatching { detail: "found duplicate series for the match group {jo
 -- statements 3
 a793ac463f88	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 5303551ad9e4	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-35cc6f28f3ae	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+68f5f3f5cde4	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case p1by	tenant 't2'	-
 err	Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"n_total\", i=\"d\", job=\"x\"}, {__name__=\"n_total\", i=\"e\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
 -- explain
@@ -29,7 +29,7 @@ err	Promql(BadMatching { detail: "found duplicate series for the match group {jo
 -- statements 3
 e945ad7955b1	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 2816bdfbd48e	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-a4ad9133f4ad	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+881aab747e08	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case p1i	tenant ''	-
 err	Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"n_total\", i=\"d\", job=\"x\"}, {__name__=\"n_total\", i=\"e\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
 -- explain
@@ -37,7 +37,7 @@ err	Promql(BadMatching { detail: "found duplicate series for the match group {jo
 -- statements 3
 a793ac463f88	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 5303551ad9e4	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-945b3e923778	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+4ff1acab5646	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case p1i	tenant 't2'	-
 err	Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"n_total\", i=\"d\", job=\"x\"}, {__name__=\"n_total\", i=\"e\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
 -- explain
@@ -45,7 +45,7 @@ err	Promql(BadMatching { detail: "found duplicate series for the match group {jo
 -- statements 3
 e945ad7955b1	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 2816bdfbd48e	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-f4a85ff4015e	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+e577e28692e4	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case p1inst	tenant ''	-
 err	Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"n_total\", i=\"d\", job=\"x\"}, {__name__=\"n_total\", i=\"e\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
 -- explain
@@ -53,7 +53,7 @@ err	Promql(BadMatching { detail: "found duplicate series for the match group {jo
 -- statements 3
 007173d42075	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 b5ef6cacf082	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-851db77011e5	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+4448dc5c3eeb	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case p1inst	tenant 't2'	-
 err	Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"n_total\", i=\"d\", job=\"x\"}, {__name__=\"n_total\", i=\"e\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
 -- explain
@@ -61,7 +61,7 @@ err	Promql(BadMatching { detail: "found duplicate series for the match group {jo
 -- statements 3
 e984c5731d89	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 c08d326f2dbb	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-5642da78e3f7	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+7fb2938a6ba7	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case p1irate	tenant ''	-
 err	Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"n_total\", i=\"d\", job=\"x\"}, {__name__=\"n_total\", i=\"e\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
 -- explain
@@ -69,7 +69,7 @@ err	Promql(BadMatching { detail: "found duplicate series for the match group {jo
 -- statements 3
 a793ac463f88	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 5303551ad9e4	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-e310904fff39	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+506baf4fdaf2	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case p1irate	tenant 't2'	-
 err	Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"n_total\", i=\"d\", job=\"x\"}, {__name__=\"n_total\", i=\"e\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
 -- explain
@@ -77,7 +77,7 @@ err	Promql(BadMatching { detail: "found duplicate series for the match group {jo
 -- statements 3
 e945ad7955b1	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 2816bdfbd48e	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-0a09f18defbd	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+f87cbac202f3	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case p1l	tenant ''	-
 err	Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"n_total\", i=\"d\", job=\"x\"}, {__name__=\"n_total\", i=\"e\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
 -- explain
@@ -85,7 +85,7 @@ err	Promql(BadMatching { detail: "found duplicate series for the match group {jo
 -- statements 3
 a793ac463f88	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 5303551ad9e4	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-16ec48dff82c	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+4b581da31aa8	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case p1l	tenant 't2'	-
 err	Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"n_total\", i=\"d\", job=\"x\"}, {__name__=\"n_total\", i=\"e\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
 -- explain
@@ -93,7 +93,7 @@ err	Promql(BadMatching { detail: "found duplicate series for the match group {jo
 -- statements 3
 e945ad7955b1	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 2816bdfbd48e	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-88139955d3da	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+08fb1e10343a	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case p1lvl	tenant ''	-
 err	Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"n_total\", i=\"d\", job=\"x\"}, {__name__=\"n_total\", i=\"e\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
 -- explain
@@ -117,7 +117,7 @@ err	Promql(BadMatching { detail: "found duplicate series for the match group {jo
 -- statements 3
 a793ac463f88	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 5303551ad9e4	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-aac7a6646009	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+2bf27628fc16	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case p1r	tenant 't2'	-
 err	Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the left hand-side of the operation: [{__name__=\"m_total\", i=\"b\", job=\"x\"}, {__name__=\"m_total\", i=\"e\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
 -- explain
@@ -125,7 +125,7 @@ err	Promql(BadMatching { detail: "found duplicate series for the match group {jo
 -- statements 3
 e945ad7955b1	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 2816bdfbd48e	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-33bf791e6b32	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+4887748e2a9e	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case p1short	tenant ''	-
 err	Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"n_total\", i=\"d\", job=\"x\"}, {__name__=\"n_total\", i=\"e\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
 -- explain
@@ -133,7 +133,7 @@ err	Promql(BadMatching { detail: "found duplicate series for the match group {jo
 -- statements 3
 a9e2153ce813	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 1a0e57d1e6f6	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-77e6db9793ec	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+282b57613c7a	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case p1short	tenant 't2'	-
 err	Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"n_total\", i=\"d\", job=\"x\"}, {__name__=\"n_total\", i=\"e\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
 -- explain
@@ -141,7 +141,7 @@ err	Promql(BadMatching { detail: "found duplicate series for the match group {jo
 -- statements 3
 161152a6b50d	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 dccb8f4ac1f4	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-1231c4e326c9	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+cc769f3de946	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case p2	tenant ''	-
 err	Promql(BadMatching { detail: "multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)" })
 -- explain
@@ -149,7 +149,7 @@ err	Promql(BadMatching { detail: "multiple matches for labels: many-to-one match
 -- statements 3
 3cae23862f8d	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 5303551ad9e4	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-e07d9779d4e7	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+8dde2f663280	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case p2	tenant 't2'	-
 err	Promql(BadMatching { detail: "multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)" })
 -- explain
@@ -157,7 +157,7 @@ err	Promql(BadMatching { detail: "multiple matches for labels: many-to-one match
 -- statements 3
 5d3de7ae0df0	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 2816bdfbd48e	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-ed7b0efdae35	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+3c4b1737183f	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case p2b	tenant ''	-
 err	Promql(BadMatching { detail: "multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)" })
 -- explain
@@ -165,7 +165,7 @@ err	Promql(BadMatching { detail: "multiple matches for labels: many-to-one match
 -- statements 3
 3cae23862f8d	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 5303551ad9e4	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-8a049d2ecec3	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+68125b9c1faa	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case p2b	tenant 't2'	-
 err	Promql(BadMatching { detail: "multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)" })
 -- explain
@@ -173,7 +173,7 @@ err	Promql(BadMatching { detail: "multiple matches for labels: many-to-one match
 -- statements 3
 5d3de7ae0df0	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 2816bdfbd48e	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-ac7ac1de3a68	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+ba1c8552b2bb	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case p2c	tenant ''	-
 err	Promql(BadMatching { detail: "multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)" })
 -- explain
@@ -181,7 +181,7 @@ err	Promql(BadMatching { detail: "multiple matches for labels: many-to-one match
 -- statements 3
 3cae23862f8d	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 5303551ad9e4	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-ecc6eef8329f	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+91edee853fdd	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case p2c	tenant 't2'	-
 err	Promql(BadMatching { detail: "multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)" })
 -- explain
@@ -189,7 +189,7 @@ err	Promql(BadMatching { detail: "multiple matches for labels: many-to-one match
 -- statements 3
 5d3de7ae0df0	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 2816bdfbd48e	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-cc789bae8017	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+fd0a86779a88	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case p2inst	tenant ''	-
 err	Promql(BadMatching { detail: "multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)" })
 -- explain
@@ -197,7 +197,7 @@ err	Promql(BadMatching { detail: "multiple matches for labels: many-to-one match
 -- statements 3
 a60ee36ef7d2	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 b5ef6cacf082	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-e83113aedf5b	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+7a1afb46eade	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case p2inst	tenant 't2'	-
 err	Promql(BadMatching { detail: "multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)" })
 -- explain
@@ -205,7 +205,7 @@ err	Promql(BadMatching { detail: "multiple matches for labels: many-to-one match
 -- statements 3
 bc3f7608ebe3	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 c08d326f2dbb	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-205c7b18d41e	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+25dddadf2306	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case p2t	tenant ''	-
 ok	122
 matrix
@@ -214,9 +214,9 @@ matrix
 -- explain
 series_resolution	947027eb9fc1	label cache: 1 matching series
 series_resolution	947027eb9fc1	label cache: 1 matching series
-pushed_aggregate	ef4ee3c9cced	WITH {A-7200000} AS grid_start, 60000 AS
+pushed_aggregate	99fa2a98d8e0	WITH {A-7200000} AS grid_start, 60000 AS
 -- statements 1
-ef4ee3c9cced	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+99fa2a98d8e0	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case p2t	tenant 't2'	-
 err	Promql(BadMatching { detail: "multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)" })
 -- explain
@@ -224,7 +224,7 @@ err	Promql(BadMatching { detail: "multiple matches for labels: many-to-one match
 -- statements 3
 9b43f366bf9e	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 165db0f953b4	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-f41eab522d57	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+0c9c42d81674	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case p3	tenant ''	-
 err	Promql(BadMatching { detail: "multiple matches for labels: grouping labels must ensure unique matches" })
 -- explain
@@ -232,7 +232,7 @@ err	Promql(BadMatching { detail: "multiple matches for labels: grouping labels m
 -- statements 3
 3cae23862f8d	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 5303551ad9e4	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-9d7e5e5ef294	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+f815458f5cc3	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case p3	tenant 't2'	-
 err	Promql(BadMatching { detail: "multiple matches for labels: grouping labels must ensure unique matches" })
 -- explain
@@ -240,7 +240,7 @@ err	Promql(BadMatching { detail: "multiple matches for labels: grouping labels m
 -- statements 3
 5d3de7ae0df0	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 2816bdfbd48e	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-c0369ecba305	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+36808d16f06d	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case p3r	tenant ''	-
 err	Promql(BadMatching { detail: "multiple matches for labels: grouping labels must ensure unique matches" })
 -- explain
@@ -248,7 +248,7 @@ err	Promql(BadMatching { detail: "multiple matches for labels: grouping labels m
 -- statements 3
 e82600c9d9dc	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 a793ac463f88	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-0c34edef9c83	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+688a9d3d404c	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case p3r	tenant 't2'	-
 err	Promql(BadMatching { detail: "multiple matches for labels: grouping labels must ensure unique matches" })
 -- explain
@@ -256,7 +256,7 @@ err	Promql(BadMatching { detail: "multiple matches for labels: grouping labels m
 -- statements 3
 b6eda6403b00	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 e945ad7955b1	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-f4a435a43411	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+8f5be9253cc6	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case pg	tenant ''	-
 ok	1162
 matrix
@@ -265,14 +265,14 @@ matrix
 -- explain
 series_resolution	947027eb9fc1	label cache: 1 matching series
 series_resolution	947027eb9fc1	label cache: 1 matching series
-pushed_aggregate	50fe216dbde8	WITH {A-7200000} AS grid_start, 60000 AS
+pushed_aggregate	5861073e0181	WITH {A-7200000} AS grid_start, 60000 AS
 pushed_aggregate	90b8a386f4e8	declined: MatchCardinality
 sample_fetch	e82600c9d9dc	(SELECT toUInt8(3) AS arm, fingerprint, 
 sample_fetch	7747677d948f	(SELECT toUInt8(3) AS arm, fingerprint, 
 -- statements 3
 7747677d948f	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 e82600c9d9dc	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-50fe216dbde8	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+5861073e0181	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case pg	tenant 't2'	-
 ok	1162
 matrix
@@ -281,14 +281,14 @@ matrix
 -- explain
 series_resolution	947027eb9fc1	label cache: 1 matching series
 series_resolution	947027eb9fc1	label cache: 1 matching series
-pushed_aggregate	3d45aacb441b	WITH {A-7200000} AS grid_start, 60000 AS
+pushed_aggregate	bccead776566	WITH {A-7200000} AS grid_start, 60000 AS
 pushed_aggregate	90b8a386f4e8	declined: MatchCardinality
 sample_fetch	b6eda6403b00	(SELECT toUInt8(3) AS arm, fingerprint, 
 sample_fetch	f3773d9639cc	(SELECT toUInt8(3) AS arm, fingerprint, 
 -- statements 3
 f3773d9639cc	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 b6eda6403b00	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-3d45aacb441b	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+bccead776566	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case pg2	tenant ''	-
 ok	2324
 matrix
@@ -299,8 +299,8 @@ series_resolution	947027eb9fc1	label cache: 1 matching series
 series_resolution	947027eb9fc1	label cache: 1 matching series
 series_resolution	947027eb9fc1	label cache: 1 matching series
 series_resolution	947027eb9fc1	label cache: 1 matching series
-pushed_aggregate	50fe216dbde8	WITH {A-7200000} AS grid_start, 60000 AS
-pushed_aggregate	e2fa16ceaf6a	WITH {A-7200000} AS grid_start, 60000 AS
+pushed_aggregate	5861073e0181	WITH {A-7200000} AS grid_start, 60000 AS
+pushed_aggregate	07496ca88187	WITH {A-7200000} AS grid_start, 60000 AS
 pushed_aggregate	90b8a386f4e8	declined: MatchCardinality
 sample_fetch	e82600c9d9dc	(SELECT toUInt8(3) AS arm, fingerprint, 
 sample_fetch	7747677d948f	(SELECT toUInt8(3) AS arm, fingerprint, 
@@ -312,8 +312,8 @@ sample_fetch	3cae23862f8d	(SELECT toUInt8(3) AS arm, fingerprint,
 7747677d948f	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 e82600c9d9dc	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 3cae23862f8d	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-e2fa16ceaf6a	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-50fe216dbde8	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+07496ca88187	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+5861073e0181	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case pg2	tenant 't2'	-
 ok	2324
 matrix
@@ -324,8 +324,8 @@ series_resolution	947027eb9fc1	label cache: 1 matching series
 series_resolution	947027eb9fc1	label cache: 1 matching series
 series_resolution	947027eb9fc1	label cache: 1 matching series
 series_resolution	947027eb9fc1	label cache: 1 matching series
-pushed_aggregate	3d45aacb441b	WITH {A-7200000} AS grid_start, 60000 AS
-pushed_aggregate	182dca44501e	WITH {A-7200000} AS grid_start, 60000 AS
+pushed_aggregate	bccead776566	WITH {A-7200000} AS grid_start, 60000 AS
+pushed_aggregate	702ae7e2f64c	WITH {A-7200000} AS grid_start, 60000 AS
 pushed_aggregate	90b8a386f4e8	declined: MatchCardinality
 sample_fetch	b6eda6403b00	(SELECT toUInt8(3) AS arm, fingerprint, 
 sample_fetch	f3773d9639cc	(SELECT toUInt8(3) AS arm, fingerprint, 
@@ -337,8 +337,8 @@ f3773d9639cc	max_memory_usage=8589934592,max_replica_delay_for_distributed_queri
 f3773d9639cc	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 b6eda6403b00	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 5d3de7ae0df0	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-182dca44501e	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-3d45aacb441b	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+702ae7e2f64c	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+bccead776566	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case pgL	tenant ''	-
 ok	1162
 matrix
@@ -347,14 +347,14 @@ matrix
 -- explain
 series_resolution	947027eb9fc1	label cache: 1 matching series
 series_resolution	947027eb9fc1	label cache: 1 matching series
-pushed_aggregate	e2fa16ceaf6a	WITH {A-7200000} AS grid_start, 60000 AS
+pushed_aggregate	07496ca88187	WITH {A-7200000} AS grid_start, 60000 AS
 pushed_aggregate	90b8a386f4e8	declined: MatchCardinality
 sample_fetch	7747677d948f	(SELECT toUInt8(3) AS arm, fingerprint, 
 sample_fetch	3cae23862f8d	(SELECT toUInt8(3) AS arm, fingerprint, 
 -- statements 3
 7747677d948f	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 3cae23862f8d	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-e2fa16ceaf6a	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+07496ca88187	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case pgL	tenant 't2'	-
 ok	1162
 matrix
@@ -363,14 +363,14 @@ matrix
 -- explain
 series_resolution	947027eb9fc1	label cache: 1 matching series
 series_resolution	947027eb9fc1	label cache: 1 matching series
-pushed_aggregate	182dca44501e	WITH {A-7200000} AS grid_start, 60000 AS
+pushed_aggregate	702ae7e2f64c	WITH {A-7200000} AS grid_start, 60000 AS
 pushed_aggregate	90b8a386f4e8	declined: MatchCardinality
 sample_fetch	f3773d9639cc	(SELECT toUInt8(3) AS arm, fingerprint, 
 sample_fetch	5d3de7ae0df0	(SELECT toUInt8(3) AS arm, fingerprint, 
 -- statements 3
 f3773d9639cc	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 5d3de7ae0df0	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-182dca44501e	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+702ae7e2f64c	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case pgLR	tenant ''	-
 ok	1162
 matrix
@@ -379,14 +379,14 @@ matrix
 -- explain
 series_resolution	947027eb9fc1	label cache: 1 matching series
 series_resolution	947027eb9fc1	label cache: 1 matching series
-pushed_aggregate	a265ad4bc763	WITH {A-7200000} AS grid_start, 60000 AS
+pushed_aggregate	a53ce4246e11	WITH {A-7200000} AS grid_start, 60000 AS
 pushed_aggregate	90b8a386f4e8	declined: MatchCardinality
 sample_fetch	7747677d948f	(SELECT toUInt8(3) AS arm, fingerprint, 
 sample_fetch	7747677d948f	(SELECT toUInt8(3) AS arm, fingerprint, 
 -- statements 3
 7747677d948f	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 7747677d948f	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-a265ad4bc763	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+a53ce4246e11	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case pgLR	tenant 't2'	-
 ok	1162
 matrix
@@ -395,14 +395,14 @@ matrix
 -- explain
 series_resolution	947027eb9fc1	label cache: 1 matching series
 series_resolution	947027eb9fc1	label cache: 1 matching series
-pushed_aggregate	9378a4f8e419	WITH {A-7200000} AS grid_start, 60000 AS
+pushed_aggregate	54104f527a1f	WITH {A-7200000} AS grid_start, 60000 AS
 pushed_aggregate	90b8a386f4e8	declined: MatchCardinality
 sample_fetch	f3773d9639cc	(SELECT toUInt8(3) AS arm, fingerprint, 
 sample_fetch	f3773d9639cc	(SELECT toUInt8(3) AS arm, fingerprint, 
 -- statements 3
 f3773d9639cc	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 f3773d9639cc	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-9378a4f8e419	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+54104f527a1f	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case pgb	tenant ''	-
 ok	0
 matrix
@@ -429,12 +429,12 @@ matrix
 -- explain
 series_resolution	77cb8e069019	label cache: 0 matching series
 series_resolution	da6b3b52c182	label cache: 2 matching series
-pushed_aggregate	9a853ad35687	WITH {A-7200000} AS grid_start, 60000 AS
+pushed_aggregate	7c5414cb6dbc	WITH {A-7200000} AS grid_start, 60000 AS
 pushed_aggregate	90b8a386f4e8	declined: MatchCardinality
 sample_fetch	d64bd4aa0eb3	(SELECT toUInt8(3) AS arm, fingerprint, 
 -- statements 2
 d64bd4aa0eb3	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-9a853ad35687	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+7c5414cb6dbc	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case pge	tenant 't2'	-
 ok	1071
 matrix
@@ -443,12 +443,12 @@ matrix
 -- explain
 series_resolution	77cb8e069019	label cache: 0 matching series
 series_resolution	da6b3b52c182	label cache: 2 matching series
-pushed_aggregate	9282e50113e4	WITH {A-7200000} AS grid_start, 60000 AS
+pushed_aggregate	fcfb977574c0	WITH {A-7200000} AS grid_start, 60000 AS
 pushed_aggregate	90b8a386f4e8	declined: MatchCardinality
 sample_fetch	1f03dd9a911d	(SELECT toUInt8(3) AS arm, fingerprint, 
 -- statements 2
 1f03dd9a911d	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-9282e50113e4	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+fcfb977574c0	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case pgr	tenant ''	-
 ok	551
 matrix
@@ -457,12 +457,12 @@ matrix
 -- explain
 series_resolution	947027eb9fc1	label cache: 1 matching series
 series_resolution	77cb8e069019	label cache: 0 matching series
-pushed_aggregate	98ca829fc2b9	WITH {A-7200000} AS grid_start, 60000 AS
+pushed_aggregate	ef784e60832c	WITH {A-7200000} AS grid_start, 60000 AS
 pushed_aggregate	90b8a386f4e8	declined: MatchCardinality
 sample_fetch	e82600c9d9dc	(SELECT toUInt8(3) AS arm, fingerprint, 
 -- statements 2
 e82600c9d9dc	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-98ca829fc2b9	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+ef784e60832c	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case pgr	tenant 't2'	-
 ok	551
 matrix
@@ -471,12 +471,12 @@ matrix
 -- explain
 series_resolution	947027eb9fc1	label cache: 1 matching series
 series_resolution	77cb8e069019	label cache: 0 matching series
-pushed_aggregate	431a289c38f9	WITH {A-7200000} AS grid_start, 60000 AS
+pushed_aggregate	7aae4ce806ec	WITH {A-7200000} AS grid_start, 60000 AS
 pushed_aggregate	90b8a386f4e8	declined: MatchCardinality
 sample_fetch	b6eda6403b00	(SELECT toUInt8(3) AS arm, fingerprint, 
 -- statements 2
 b6eda6403b00	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-431a289c38f9	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+7aae4ce806ec	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case pgx	tenant ''	-
 err	Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"gx_total\", i=\"b\", job=\"x\"}, {__name__=\"gx_total\", i=\"a\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
 -- explain
@@ -484,7 +484,7 @@ err	Promql(BadMatching { detail: "found duplicate series for the match group {jo
 -- statements 3
 5ca22f58d93c	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 e82600c9d9dc	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-10100b50b985	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+da523b92561d	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case pgx	tenant 't2'	-
 err	Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"gx_total\", i=\"b\", job=\"x\"}, {__name__=\"gx_total\", i=\"a\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
 -- explain
@@ -492,7 +492,7 @@ err	Promql(BadMatching { detail: "found duplicate series for the match group {jo
 -- statements 3
 64f49a86bb1f	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 b6eda6403b00	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-5f66095536a1	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+b047c8e7e001	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case ph	tenant ''	-
 err	Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"n_total\", i=\"d\", job=\"x\"}, {__name__=\"n_total\", i=\"e\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
 -- explain
@@ -500,7 +500,7 @@ err	Promql(BadMatching { detail: "found duplicate series for the match group {jo
 -- statements 3
 a793ac463f88	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 891a6720812b	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-5d72468d04f0	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+d444da2d5abd	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case ph	tenant 't2'	-
 err	Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"n_total\", i=\"d\", job=\"x\"}, {__name__=\"n_total\", i=\"e\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
 -- explain
@@ -508,7 +508,7 @@ err	Promql(BadMatching { detail: "found duplicate series for the match group {jo
 -- statements 3
 e945ad7955b1	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 7a97c907da39	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-5fa52f17c245	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+5b8947894930	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case pk	tenant ''	-
 err	Promql(BadMatching { detail: "found duplicate series for the match group {k=\"2\"} on the right hand-side of the operation: [{__name__=\"qm_total\", i=\"y\", k=\"2\"}, {__name__=\"qm_total\", i=\"z\", k=\"2\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
 -- explain
@@ -516,7 +516,7 @@ err	Promql(BadMatching { detail: "found duplicate series for the match group {k=
 -- statements 3
 65ad32d2c360	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 d87174d29eae	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-f015f233031e	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+8306a5f15366	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case pk	tenant 't2'	-
 err	Promql(BadMatching { detail: "found duplicate series for the match group {k=\"2\"} on the right hand-side of the operation: [{__name__=\"qm_total\", i=\"y\", k=\"2\"}, {__name__=\"qm_total\", i=\"z\", k=\"2\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
 -- explain
@@ -524,7 +524,7 @@ err	Promql(BadMatching { detail: "found duplicate series for the match group {k=
 -- statements 3
 205efc0a4949	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 ae96a686f4b6	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-cfca0dbf0338	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+6a12d5a1cb72	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case pk2	tenant ''	-
 err	Promql(BadMatching { detail: "found duplicate series for the match group {k=\"2\"} on the right hand-side of the operation: [{__name__=\"qn_total\", i=\"y\", k=\"2\"}, {__name__=\"qn_total\", i=\"z\", k=\"2\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
 -- explain
@@ -532,7 +532,7 @@ err	Promql(BadMatching { detail: "found duplicate series for the match group {k=
 -- statements 3
 65ad32d2c360	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 be8a0a5c388e	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-245f1481b52d	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+a80507bebd3b	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case pk2	tenant 't2'	-
 err	Promql(BadMatching { detail: "found duplicate series for the match group {k=\"2\"} on the right hand-side of the operation: [{__name__=\"qn_total\", i=\"y\", k=\"2\"}, {__name__=\"qn_total\", i=\"z\", k=\"2\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
 -- explain
@@ -540,7 +540,7 @@ err	Promql(BadMatching { detail: "found duplicate series for the match group {k=
 -- statements 3
 205efc0a4949	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 bad8dfb90dca	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-c61d1b739813	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+5bc7f5e80ea8	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case pl	tenant ''	-
 err	Promql(BadMatching { detail: "multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)" })
 -- explain
@@ -548,7 +548,7 @@ err	Promql(BadMatching { detail: "multiple matches for labels: many-to-one match
 -- statements 3
 c27e6543bce6	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 abb93f0d2223	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-b13b2a311309	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+3da63da12288	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case pl	tenant 't2'	-
 err	Promql(BadMatching { detail: "multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)" })
 -- explain
@@ -556,7 +556,7 @@ err	Promql(BadMatching { detail: "multiple matches for labels: many-to-one match
 -- statements 3
 b1d2f65b787c	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 f1f887191d3d	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-1b298421ef82	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+64861879e4eb	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case plk	tenant ''	-
 err	Promql(BadMatching { detail: "found duplicate series for the match group {} on the right hand-side of the operation: [{__name__=\"w_total\", i=\"3\", job=\"w\"}, {__name__=\"w_total\", i=\"185\", job=\"w\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
 -- explain
@@ -564,7 +564,7 @@ err	Promql(BadMatching { detail: "found duplicate series for the match group {} 
 -- statements 3
 e82600c9d9dc	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 fed80d942cb0	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-24f60cfb783c	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+70e70c3bc586	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case plk	tenant 't2'	-
 err	Promql(BadMatching { detail: "found duplicate series for the match group {} on the right hand-side of the operation: [{__name__=\"w_total\", i=\"3\", job=\"w\"}, {__name__=\"w_total\", i=\"185\", job=\"w\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
 -- explain
@@ -572,7 +572,7 @@ err	Promql(BadMatching { detail: "found duplicate series for the match group {} 
 -- statements 3
 b6eda6403b00	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 58ae00139707	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-721eec77f748	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+b6214eda520c	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case pn2	tenant ''	-
 err	Promql(BadMatching { detail: "multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)" })
 -- explain
@@ -582,8 +582,8 @@ e7152cd5c99c	max_memory_usage=8589934592,max_replica_delay_for_distributed_queri
 bf645c7534a6	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 c27e6543bce6	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 abb93f0d2223	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-3bcd26a0c768	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-b13b2a311309	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+fbb172e843a6	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+3da63da12288	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case pn2	tenant 't2'	-
 err	Promql(BadMatching { detail: "multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)" })
 -- explain
@@ -593,8 +593,8 @@ err	Promql(BadMatching { detail: "multiple matches for labels: many-to-one match
 434ff87050d7	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 b1d2f65b787c	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 f1f887191d3d	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-ac2361252278	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-1b298421ef82	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+77d8237848c7	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+64861879e4eb	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case pnp	tenant ''	-
 err	Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"n_total\", i=\"d\", job=\"x\"}, {__name__=\"n_total\", i=\"e\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
 -- explain
@@ -620,9 +620,9 @@ matrix
 -- explain
 series_resolution	e1a0d3ae2543	label cache: 6 matching series
 series_resolution	e1a0d3ae2543	label cache: 6 matching series
-pushed_aggregate	a76969be142b	WITH {A-7200000} AS grid_start, 60000 AS
+pushed_aggregate	356ff35a6110	WITH {A-7200000} AS grid_start, 60000 AS
 -- statements 1
-a76969be142b	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+356ff35a6110	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case pok	tenant 't2'	-
 ok	848
 matrix
@@ -637,9 +637,9 @@ matrix
 -- explain
 series_resolution	396cdbfbc352	label cache: 7 matching series
 series_resolution	396cdbfbc352	label cache: 7 matching series
-pushed_aggregate	d5118606eacb	WITH {A-7200000} AS grid_start, 60000 AS
+pushed_aggregate	d1a3893586fc	WITH {A-7200000} AS grid_start, 60000 AS
 -- statements 1
-d5118606eacb	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+d1a3893586fc	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case pok2	tenant ''	-
 err	Promql(BadMatching { detail: "multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)" })
 -- explain
@@ -647,8 +647,8 @@ err	Promql(BadMatching { detail: "multiple matches for labels: many-to-one match
 -- statements 4
 3cae23862f8d	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 5303551ad9e4	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-5215fba4b1d7	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-e07d9779d4e7	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+cad9034d0bf0	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+8dde2f663280	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case pok2	tenant 't2'	-
 err	Promql(BadMatching { detail: "multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)" })
 -- explain
@@ -656,8 +656,8 @@ err	Promql(BadMatching { detail: "multiple matches for labels: many-to-one match
 -- statements 4
 5d3de7ae0df0	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 2816bdfbd48e	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-598616c68e1e	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-ed7b0efdae35	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+5c1a89fc4009	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+3c4b1737183f	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case pokl	tenant ''	-
 ok	122
 matrix
@@ -666,9 +666,9 @@ matrix
 -- explain
 series_resolution	e1a0d3ae2543	label cache: 6 matching series
 series_resolution	947027eb9fc1	label cache: 1 matching series
-pushed_aggregate	f701a7c718fd	WITH {A-7200000} AS grid_start, 60000 AS
+pushed_aggregate	b671b7e79204	WITH {A-7200000} AS grid_start, 60000 AS
 -- statements 1
-f701a7c718fd	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+b671b7e79204	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case pokl	tenant 't2'	-
 ok	122
 matrix
@@ -677,9 +677,9 @@ matrix
 -- explain
 series_resolution	396cdbfbc352	label cache: 7 matching series
 series_resolution	947027eb9fc1	label cache: 1 matching series
-pushed_aggregate	ddc7653e6bf1	WITH {A-7200000} AS grid_start, 60000 AS
+pushed_aggregate	083631ca0fa0	WITH {A-7200000} AS grid_start, 60000 AS
 -- statements 1
-ddc7653e6bf1	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+083631ca0fa0	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case ps	tenant ''	-
 err	Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"sl_total\", i=\"a\", job=\"x\"}, {__name__=\"sl_total\", i=\"b\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
 -- explain
@@ -687,7 +687,7 @@ err	Promql(BadMatching { detail: "found duplicate series for the match group {jo
 -- statements 3
 e7152cd5c99c	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 bf645c7534a6	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-3bcd26a0c768	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+fbb172e843a6	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case ps	tenant 't2'	-
 err	Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"sl_total\", i=\"a\", job=\"x\"}, {__name__=\"sl_total\", i=\"b\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
 -- explain
@@ -695,7 +695,7 @@ err	Promql(BadMatching { detail: "found duplicate series for the match group {jo
 -- statements 3
 1efeaab4abbf	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 434ff87050d7	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-ac2361252278	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+77d8237848c7	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case pw	tenant ''	-
 err	Promql(BadMatching { detail: "found duplicate series for the match group {job=\"w\"} on the right hand-side of the operation: [{__name__=\"w_total\", i=\"3\", job=\"w\"}, {__name__=\"w_total\", i=\"185\", job=\"w\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
 -- explain
@@ -703,7 +703,7 @@ err	Promql(BadMatching { detail: "found duplicate series for the match group {jo
 -- statements 3
 684551068bf9	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 684551068bf9	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-09048fd8da72	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+54a7ccc60206	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case pw	tenant 't2'	-
 err	Promql(BadMatching { detail: "found duplicate series for the match group {job=\"w\"} on the right hand-side of the operation: [{__name__=\"w_total\", i=\"3\", job=\"w\"}, {__name__=\"w_total\", i=\"185\", job=\"w\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
 -- explain
@@ -711,4 +711,4 @@ err	Promql(BadMatching { detail: "found duplicate series for the match group {jo
 -- statements 3
 3509fc6d438a	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 3509fc6d438a	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-89c727844f37	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+10868d706b37	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592

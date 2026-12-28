@@ -26,10 +26,11 @@ pub struct GroupedRunRow {
     pub gi_end: u32,
     pub agg: f64,
     /// Bit 0: the group had a float member at this grid index. Bit 1: it
-    /// had a histogram member. `min`/`max` ignore histogram members, so
-    /// bit 0 clear is the reference's not-seen rule and the reader drops
-    /// the group there. A `sum` or `avg` with bit 1 set in any run is read
-    /// again from its samples.
+    /// had a histogram member. A plain `min`/`max` ignores histogram
+    /// members, so bit 0 clear is the reference's not-seen rule and the
+    /// reader drops the group there. Every other op with flags, `min`/`max`
+    /// with a number applied first among them, is read again from its
+    /// samples when bit 1 is set in any run.
     pub flags: u8,
 }
 
@@ -85,7 +86,7 @@ pub struct KeyedAggRow {
 }
 
 /// P4b: one row of a level node's statement: arm 5 a run, arm 0 the built
-/// point the scan observed (in `agg`), arm 4 `hist_n` (in `t`).
+/// point the scan observed (in `agg`), arm 4 `hist_n` (in the column `t`).
 #[derive(Debug, Clone, Copy, Row, Serialize, Deserialize)]
 pub struct LevelRunRow {
     pub arm: u8,
@@ -94,7 +95,8 @@ pub struct LevelRunRow {
     pub gi_end: u32,
     pub agg: f64,
     pub flags: u8,
-    pub t: i64,
+    #[serde(rename = "t")]
+    pub hist_n: i64,
 }
 
 impl GroupedRunRow {
