@@ -800,9 +800,9 @@ static P2: Shared = Shared::new(
         "a_week_reads_the_two_hour_level_pushed",
         "a_pushed_node_reads_no_more_than_in_process",
         "a_side_the_cache_cannot_answer_keeps_its_series_statement",
-        "an_empty_cold_side_is_refused_as_before",
+        "an_empty_cold_side_is_charged_nothing",
         "the_lag_guard_reaches_every_statement",
-        "a_statement_at_the_cap_declines_and_one_below_pushes",
+        "a_statement_with_its_series_beside_is_pushed_at_any_cap",
     ],
 );
 
@@ -2566,6 +2566,15 @@ async fn a_cold_cache_routed_read_answers_as_the_warm_one() {
         .filter(|q| q.contains("FROM metric_series"))
         .collect();
     assert!(!reads.is_empty(), "the cold route read by SQL: {sent:#?}");
+    // Issue #989 step P8a: the aggregate's lookup is a statement of its own.
+    let (own, reads): (Vec<&String>, Vec<&String>) = reads
+        .into_iter()
+        .partition(|text| text.contains(" AS key FROM (\n"));
+    assert_eq!(
+        own.len(),
+        1,
+        "the aggregate's lookup is sent once: {own:#?}"
+    );
     for read_text in reads {
         assert!(
             read_text.contains("groupUniqArray(fingerprint) FROM ("),
@@ -2822,9 +2831,9 @@ async fn a_panel_reads_the_level_its_range_selects() {
         } else {
             "metric_samples_720s, use".to_string()
         };
-        let routed_ok = route
-            .iter()
-            .any(|n| n.starts_with(&head) && (query == "g" || n.contains("step 12m, range 12m")));
+        let routed_ok = route.iter().any(|note| {
+            note.starts_with(&head) && (query == "g" || note.contains("step 12m, range 12m"))
+        });
         if !lattice_stage || !routed_ok {
             failures.push(format!(
                 "{query} (ii): rollup_lattice {lattice_stage}, routes {route:?}"
@@ -3586,7 +3595,7 @@ fn corpus_p_land(db: &str, end: i64, p2: bool) -> Vec<String> {
            FROM ( \
              SELECT s.metric AS metric, s.fp AS fp, s.key AS key, s.seed AS seed, toInt64(n.number) AS i, \
                     toInt64({lo}) + 15000 * i + (100 + (7919 * seed) % 14800) + (toInt64((7 * seed + 13 * i) % 201) - 100) AS t \
-             FROM {db}.rp_series AS s, numbers({n}) AS n) \
+             FROM {db}.rp_series AS s, numbers({sample_count}) AS n) \
            WHERE t <= {end} \
              AND NOT (key = 'rxi0d0' AND t < {e1}) \
              AND NOT (key = 'rxi0d2' AND t > {e3} - 60000 AND t <= {e3}) \
@@ -3605,7 +3614,7 @@ fn corpus_p_land(db: &str, end: i64, p2: bool) -> Vec<String> {
         e8 = end - 3 * HOUR,
         e12 = end - 15 * HOUR + 351 * MIN + 30_000,
         e13 = end - DAY - 8 * MIN,
-        n = 50 * HOUR / SCRAPE,
+        sample_count = 50 * HOUR / SCRAPE,
         reset = if p2 {
             format!(
                 "key = 'rxi3d1', toUInt8(t >= {}) + toUInt8(t >= {}), ",
@@ -4930,10 +4939,15 @@ async fn a_pushed_node_reads_no_more_than_in_process() {
         }
         // (b1), plan r12: the data statements read no more than the
         // in-process level and raw fetches, plus three a statement.
-        let data: Vec<&LoggedRead> = son
+        let mut data: Vec<LoggedRead> = son
             .iter()
             .filter(|r| r.query.starts_with("WITH "))
+            .cloned()
             .collect();
+        for read in &mut data {
+            read.query = with_its_table(&built.admin, db, &read.query, "p_rx_total").await;
+        }
+        let data: Vec<&LoggedRead> = data.iter().collect();
         let with = data.len() as u64;
         let fetches: Vec<&LoggedRead> = soff
             .iter()
@@ -5203,15 +5217,14 @@ async fn a_series_registered_after_the_sweep_is_left_out_by_both_routes() {
     assert!(failures.is_empty(), "T64:\n{}", failures.join("\n"));
 }
 
-/// **T65 (issue #18 part 2c): a statement at the cap declines, and one
-/// byte below it pushes.** P3b (T-P3b-4): at the cap the node is pushed with
-/// its list as a table; at a cap its fallback's list does not fit either
-/// (1) it declines.
+/// **T65 (issue #18 part 2c, issue #989 step P8a): the cap does not judge a
+/// statement whose series are sent beside it.** At its own length, one byte
+/// over it and at 1 the node is pushed by the same text, with no decline.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_statement_at_the_cap_declines_and_one_below_pushes() {
+async fn a_statement_with_its_series_beside_is_pushed_at_any_cap() {
     skip_unless_live!();
     let (built, end) = P2
-        .lease("a_statement_at_the_cap_declines_and_one_below_pushes")
+        .lease("a_statement_with_its_series_beside_is_pushed_at_any_cap")
         .await;
     let off = built.engine(true, None).await;
     let tenant = no_tenant();
@@ -5228,65 +5241,19 @@ async fn a_statement_at_the_cap_declines_and_one_below_pushes() {
     let statement_bytes = escaped(&text);
     let off_answer = ask(&off, &tenant, query, &params).await;
     let mut failures = Vec::new();
-    let at = ask(
-        &built
-            .pushed_engine(None)
-            .await
-            .with_statement_cap(statement_bytes),
-        &tenant,
-        query,
-        &params,
-    )
-    .await;
-    let tabled = at.pushed().len() == 1 && at.pushed()[0].contains("FROM ids_lhs");
-    if !at.declines().is_empty() || !tabled {
-        failures.push(format!(
-            "at the cap: declines {:?}, {} pushed, with a table {tabled}",
-            at.declines(),
-            at.pushed().len()
-        ));
-    }
-    if vector_or_matrix(&at) != vector_or_matrix(&off_answer) {
-        failures.push("at the cap: cells differ from push off".to_string());
-    }
-    let one = ask(
-        &built.pushed_engine(None).await.with_statement_cap(1),
-        &tenant,
-        query,
-        &params,
-    )
-    .await;
-    if one.declines() != ["declined: StatementTooLarge"] || !one.pushed().is_empty() {
-        failures.push(format!(
-            "at cap 1: declines {:?}, {} pushed",
-            one.declines(),
-            one.pushed().len()
-        ));
-    }
-    if vector_or_matrix(&one) != vector_or_matrix(&off_answer) {
-        failures.push("at cap 1: cells differ from push off".to_string());
-    }
-    let below = ask(
-        &built
-            .pushed_engine(None)
-            .await
-            .with_statement_cap(statement_bytes + 1),
-        &tenant,
-        query,
-        &params,
-    )
-    .await;
-    if !below.declines().is_empty()
-        || below.pushed().first().map(|s| escaped(s)) != Some(statement_bytes)
-    {
-        failures.push(format!(
-            "one byte below: declines {:?}, {} pushed",
-            below.declines(),
-            below.pushed().len()
-        ));
-    }
-    if vector_or_matrix(&below) != vector_or_matrix(&off_answer) {
-        failures.push("one byte below: cells differ from push off".to_string());
+    for cap in [1, statement_bytes, statement_bytes + 1] {
+        let capped = built.pushed_engine(None).await.with_statement_cap(cap);
+        let answer = ask(&capped, &tenant, query, &params).await;
+        if !answer.declines().is_empty() || answer.pushed() != [text.as_str()] {
+            failures.push(format!(
+                "at {cap}: declines {:?}, {} pushed",
+                answer.declines(),
+                answer.pushed().len()
+            ));
+        }
+        if vector_or_matrix(&answer) != vector_or_matrix(&off_answer) {
+            failures.push(format!("at {cap}: cells differ from push off"));
+        }
     }
     built.finish().await;
     assert!(failures.is_empty(), "T65:\n{}", failures.join("\n"));
@@ -5875,14 +5842,14 @@ fn corpus_q_land(db: &str, end: i64) -> Vec<String> {
            FROM ( \
              SELECT s.metric AS metric, s.fp AS fp, s.key AS key, s.seed AS seed, toInt64(n.number) AS i, \
                     toInt64({lo}) + 15000 * i + (100 + (7919 * seed) % 14800) + (toInt64((7 * seed + 13 * i) % 201) - 100) AS t \
-             FROM {db}.rq_series AS s, numbers({n}) AS n) \
+             FROM {db}.rq_series AS s, numbers({sample_count}) AS n) \
            WHERE t <= {end} \
              AND NOT (metric = 'q_many_total' AND t > {gap_lo} AND t <= {gap_hi}) \
              AND NOT (key = 'oi0a' AND t >= {a_end}) \
              AND NOT (key = 'oi0a2' AND t < {a2_from}) \
              AND NOT (key = 'oi1b' AND t >= {b_end}) \
              AND NOT (key = 'oi1b2' AND t < {b2_from}))",
-        n = 50 * HOUR / SCRAPE,
+        sample_count = 50 * HOUR / SCRAPE,
         gap_lo = end - 12 * HOUR - 20 * MIN,
         gap_hi = end - 11 * HOUR - 40 * MIN,
         a_end = end - 12 * HOUR + 2 * MIN,
@@ -6417,11 +6384,13 @@ fn reads_table(read: &LoggedRead, table: &str) -> bool {
 }
 
 /// The tables of every logged statement, one line each.
-/// Issue #980 part 2: statement 1, the lookup a selector the label cache
-/// cannot list sends before its read.
+/// The lookup a selector the label cache cannot list sends before its read:
+/// statement 1 (issue #980 part 2), or a pushed aggregate's, which names no
+/// limit (issue #989 step P8a).
 fn is_lookup(query: &str) -> bool {
-    query.starts_with("SELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels")
-        && query.contains("\nLIMIT 257")
+    query.starts_with("SELECT fingerprint, ")
+        && query.contains("SELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels")
+        && (query.contains("\nLIMIT 257") || query.contains(" AS key FROM (\n"))
 }
 
 fn brief(sent: &[LoggedRead]) -> Vec<String> {
@@ -6441,6 +6410,30 @@ fn brief(sent: &[LoggedRead]) -> Vec<String> {
 /// `1`: the level reads' `hist_n = 0` and the raw arms' `hist_n > 0`.
 fn ungated(sql: &str) -> String {
     sql.replace("hist_n = 0", "1").replace("hist_n > 0", "1")
+}
+
+#[derive(Row, serde::Serialize, serde::Deserialize)]
+struct ListText {
+    text: String,
+}
+
+/// `sql`, a range node's, able to run on its own: the table sent beside it
+/// written in its place, the series of `metric` numbered by ID, in one group.
+async fn with_its_table(admin: &ChClient, db: &str, sql: &str, metric: &str) -> String {
+    let ids = format!(
+        "SELECT toString(arraySort(groupUniqArray(toString(fingerprint)))) AS text \
+         FROM {db}.metric_labels WHERE metric_name = '{metric}'"
+    );
+    let mut found = admin
+        .query_stream::<ListText>(&ids, &QuerySettings::new())
+        .await
+        .expect("the series");
+    let list = found.next().await.expect("a row").expect("decode").text;
+    let table = format!(
+        "(SELECT row.1 AS fp, row.2 AS rank, '1' AS labels FROM (SELECT arrayJoin(arrayZip(\
+         CAST({list}, 'Array(UInt128)'), arrayEnumerate({list}))) AS row))"
+    );
+    sql.replace("FROM ids_lhs", &format!("FROM {table}"))
 }
 
 /// The rows `sql` reads, sent on its own under the settings a routed
@@ -6941,8 +6934,9 @@ async fn an_instant_query_reads_the_level_as_of_its_built_bucket() {
         start_ms: tail.end_ms - 10 * HOUR,
         ..tail.clone()
     };
-    // A moving node is charged a value a step, one with `@` one value; each
-    // its raw statement's count of histograms too.
+    // A node is charged its groups' runs (step P8a): over one series whose
+    // rate does not move, one, whatever the step. With no histogram to count,
+    // nothing else is charged.
     let hour = MetricQueryParams {
         start_ms: watermark - HOUR,
         end_ms: watermark,
@@ -6950,9 +6944,9 @@ async fn an_instant_query_reads_the_level_as_of_its_built_bucket() {
         peer_view: None,
     };
     for (query, charge) in [
-        ("sum(rate(g[5m]))", 61 + 1),
-        ("sum(rate(g[5m] offset 1m))", 61 + 1),
-        ("sum(rate(g[5m] @ end()))", 1 + 1),
+        ("sum(rate(g[5m]))", 1),
+        ("sum(rate(g[5m] offset 1m))", 1),
+        ("sum(rate(g[5m] @ end()))", 1),
         ("sum(rate(g[5m]) / rate(g[5m] @ end()))", 61 + 1),
     ] {
         let expr = parse(query).expect("parse");
@@ -7417,7 +7411,7 @@ async fn a_pushed_node_over_histograms_reads_raw() {
         let (_, _, found) = gate_check(
             &built.admin,
             &db,
-            &sent[0].query,
+            &with_its_table(&built.admin, &db, &sent[0].query, "c").await,
             "metric_samples_60s",
             level_reads,
         )
@@ -8323,17 +8317,14 @@ fn d9_hist_land(db: &str, end: i64) -> Vec<String> {
     ]
 }
 
-/// Issue #989 step 1: the charges of L1's queries over `pl` on main's
-/// pushed route, derived on the base (416e1932) before the change: each
-/// query on the cold-cache engine (L1 (g)'s construction, the same node
-/// pushed from the lookup), `charged_samples` recorded. Command and values
-/// in the implementation notes.
-const S1_SUM_CHARGE: u64 = 348;
-const S1_BY_K1_CHARGE: u64 = 1_040;
-const S1_WITHOUT_INSTANCE_CHARGE: u64 = 1_384_002;
+/// The charges of L1's queries over `pl` on the pushed route: each group's
+/// runs of equal steps (issue #989 step P8a).
+const S1_SUM_CHARGE: u64 = 271;
+const S1_BY_K1_CHARGE: u64 = 874;
+const S1_WITHOUT_INSTANCE_CHARGE: u64 = 44_822;
 /// Issue #989 step P9: L1-d9's charge with the node pushed again raw: the
-/// level node's rows, `c`'s read and the raw push's rows (prototype run).
-const D9_P9_TOTAL: u64 = 1_753;
+/// level node's runs, `c`'s read and the raw push's runs.
+const D9_P9_TOTAL: u64 = 1_727;
 
 /// `query`'s charge on `engine` over `params`, or its error.
 async fn charged(
@@ -8437,12 +8428,7 @@ async fn step1_checks(built: &Built, db: &str, pl: &MetricQueryParams, end: i64)
         failures.push(format!("{q9}: at {D9_P9_TOTAL}: not the in-process answer"));
     }
     let sent = statements(&built.admin, &c9).await;
-    let pushes = sent
-        .iter()
-        // The log keeps a statement's first 100,000 characters: the raw
-        // push is the one whose head declares its range.
-        .filter(|(q, _)| q.lines().next().is_some_and(|l| l.contains(" AS range_ms")))
-        .count();
+    let pushes = sent.iter().filter(|(q, _)| is_raw_push(q)).count();
     if sent.len() != 3 || pushes != 1 || sent.iter().any(|(q, _)| is_raw_again(q)) {
         failures.push(format!(
             "{q9}: {} statements, {pushes} raw pushes",
@@ -8454,17 +8440,16 @@ async fn step1_checks(built: &Built, db: &str, pl: &MetricQueryParams, end: i64)
 
 /// **L1 (issue #904, part 1): a known side past the syntax tree limit
 /// answers as in process.** 4,000 listed series of 10 labels over 4 h at
-/// 60 s, routed to the 60 s level, where a members list of tuples would
-/// pass the server's 50,000-node limit. (a) three aggregates answer
+/// 60 s, routed to the 60 s level, where a list in the text would pass the
+/// server's 50,000-node limit: the series are in the table beside it. (a) three aggregates answer
 /// bit-equal to the in-process route; (b) `count by (k3)` has its literal
-/// answer; (c) each is one statement and the two-aggregate query two, all
-/// naming their members by the JSON form; (d) over 1,048,576 series x
+/// answer; (c) each is one statement and the two-aggregate query two, none
+/// naming a series or a member; (d) over 1,048,576 series x
 /// steps a node this large takes today's route, one statement (part 1's
 /// rule, kept); (e) a node under the limit at that size is pushed in one
 /// statement, where two were sent before issue #904 part 3; (g) a node the
-/// label cache cannot list is one statement, uncounted; (f) at and just
-/// over the text cap, one statement each and no more rows read when
-/// pushed.
+/// label cache cannot list is its lookup and one statement; (f) at and just
+/// over the text's length as the cap, the same statement each.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
     skip_unless_live!();
@@ -8479,7 +8464,6 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
     let off = built.engine(true, None).await;
     let params = range(end - 4 * HOUR - MIN, end - MIN, MIN);
     let tenant = no_tenant();
-    let json_members = "JSONExtractKeysAndValues(m.3, 'String')";
     let mut failures = Vec::new();
 
     // (a) answers, (b) the literal count.
@@ -8487,20 +8471,13 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
     let count_q = "count by (k3) (increase(w904_total[5m]))";
     let mut sum_answers = None;
     let mut count_answer = None;
-    // The pushed statements' whole text: the query log keeps only the
-    // first 100,000 characters, before the members. Each with whether its
-    // node groups.
-    let mut full: Vec<(bool, String)> = Vec::new();
+    // Each pushed statement's text.
+    let mut full: Vec<String> = Vec::new();
     for query in [sum_q, "sum by (k1) (rate(w904_total[5m]))", count_q] {
         let (on_answer, off_answer, found) =
             pushed_against_in_process(&on, &off, query, &params).await;
         failures.extend(found);
-        full.extend(
-            on_answer
-                .pushed()
-                .iter()
-                .map(|s| (query != sum_q, s.to_string())),
-        );
+        full.extend(on_answer.pushed().into_iter().map(str::to_string));
         if query == sum_q {
             sum_answers = Some((on_answer, off_answer));
         } else if query == count_q {
@@ -8521,9 +8498,13 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
         ));
     }
 
-    // (c) one statement per aggregate; the grouped ones with the JSON
-    // members, and (issue #983) the ungrouped ones with their IDs named
-    // once, as `series_ids`, and no members.
+    // (c) one statement per aggregate, its series and both its sets read from
+    // the table beside it, and neither they nor their members in the text.
+    let reads_its_table = |text: &str| {
+        text.matches("FROM ids_lhs").count() == 3
+            && text.matches("AS series_ids").count() == 1
+            && !text.contains("JSONExtract")
+    };
     let (ratio, _, found) = pushed_against_in_process(
         &on,
         &off,
@@ -8532,7 +8513,7 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
     )
     .await;
     failures.extend(found);
-    full.extend(ratio.pushed().iter().map(|s| (false, s.to_string())));
+    full.extend(ratio.pushed().into_iter().map(str::to_string));
     let sent = statements(&built.admin, &comment).await;
     if sent.len() != 5 || full.len() != 5 {
         failures.push(format!(
@@ -8541,18 +8522,9 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
             full.len()
         ));
     }
-    if let Some((_, query)) = full.iter().find(|(g, q)| *g && !q.contains(json_members)) {
+    if let Some(query) = full.iter().find(|text| !reads_its_table(text)) {
         failures.push(format!(
-            "(c) a grouped statement without the JSON members: {}",
-            query.lines().next().unwrap_or("")
-        ));
-    }
-    if let Some((_, query)) = full
-        .iter()
-        .find(|(g, q)| !*g && (q.contains(json_members) || q.matches("AS series_ids").count() != 1))
-    {
-        failures.push(format!(
-            "(c) an ungrouped statement with members or without one `series_ids`: {}",
+            "(c) a statement does not read its series once from its table: {}",
             query.lines().next().unwrap_or("")
         ));
     }
@@ -8563,8 +8535,8 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
     let off_pl = ask(&off, &tenant, sum_q, &pl).await;
 
     // (d) listed, large and past the series-steps limit: (issue #989 step
-    // 1) pushed in one statement that names its IDs once, as the same node
-    // unlisted is (g), charged its pushed rows.
+    // 1) pushed in one statement that reads its table once, as the same node
+    // unlisted is (g), charged its runs.
     let c_d = format!("{db}_w904d_{}", now_ms());
     let d_engine = built.pushed_engine(Some(&c_d)).await;
     let d_answer = ask(&d_engine, &tenant, sum_q, &pl).await;
@@ -8578,13 +8550,13 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
     }
     let sent = statements(&built.admin, &c_d).await;
     let d_pushed = d_answer.pushed();
-    if sent.len() != 1 || d_pushed.len() != 1 || d_pushed[0].matches("AS series_ids").count() != 1 {
+    if sent.len() != 1 || d_pushed.len() != 1 || !reads_its_table(d_pushed[0]) {
         let heads: Vec<&str> = sent
             .iter()
             .map(|(q, _)| q.lines().next().unwrap_or(""))
             .collect();
         failures.push(format!(
-            "(d) statements {heads:?}, {} pushed, want one pushed with `AS series_ids` once",
+            "(d) statements {heads:?}, {} pushed, want one pushed over its table",
             d_pushed.len()
         ));
     }
@@ -8594,24 +8566,17 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
     }
 
     // (e) listed, under the member limit, past the series-steps limit:
-    // pushed in one statement, ungrouped, so (issue #983) with its IDs
-    // named once and no members.
+    // pushed in one statement over its table, which the explain notes.
     let c_e = format!("{db}_w904e_{}", now_ms());
     let e_engine = built.pushed_engine(Some(&c_e)).await;
     let e_q = "sum(rate(w904_total{k2!=\"b0\"}[5m]))";
     let (e_on, _, found) = pushed_against_in_process(&e_engine, &off, e_q, &pl).await;
     failures.extend(found.into_iter().map(|f| format!("(e) {f}")));
-    // The members from the explain's whole text: the query log keeps only
-    // the first 100,000 characters, before them.
     let sent = statements(&built.admin, &c_e).await;
     let e_pushed = e_on.pushed();
-    if sent.len() != 1
-        || e_pushed.len() != 1
-        || e_pushed[0].contains(json_members)
-        || e_pushed[0].matches("AS series_ids").count() != 1
-    {
+    if sent.len() != 1 || e_pushed.len() != 1 || !reads_its_table(e_pushed[0]) {
         failures.push(format!(
-            "(e) {} statements, {} pushed, want 1 with one `series_ids` and no members",
+            "(e) {} statements, {} pushed, want 1 over its table",
             sent.len(),
             e_pushed.len()
         ));
@@ -8623,12 +8588,14 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
         .filter(|s| s.name == "pushed_aggregate")
         .filter_map(|s| s.note.as_ref())
         .collect();
-    if !notes.is_empty() {
+    if notes
+        != ["the series are sent beside the statement as an external table: ids_lhs (3200 rows)"]
+    {
         failures.push(format!("(e) pushed_aggregate notes {notes:?}"));
     }
 
     // (g) the label cache never refreshed: the lookup (issue #980 part 2),
-    // then one statement, no series count.
+    // then one statement over what it listed.
     let c_g = format!("{db}_w904g_{}", now_ms());
     let cold = Arc::new(LabelCache::new(
         ChClient::new(test_config(db)).await.expect("connect"),
@@ -8642,18 +8609,18 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
         failures.push("(g) differs from the in-process answer".to_string());
     }
     let sent = statements(&built.admin, &c_g).await;
-    if sent.len() != 2 || !is_lookup(&sent[0].0) || sent[1].0.contains("series_n") {
+    if sent.len() != 2 || !is_lookup(&sent[0].0) || !reads_its_table(&sent[1].0) {
         let heads: Vec<&str> = sent
             .iter()
             .map(|(q, _)| q.lines().next().unwrap_or(""))
             .collect();
         failures.push(format!(
-            "(g) {} statements, want the lookup and one without series_n: {heads:?}",
+            "(g) {} statements, want the lookup and one over its table: {heads:?}",
             sent.len()
         ));
     }
 
-    // (f) the text cap: declined at it, pushed just over it, no more rows.
+    // (f) the text cap at the text's length and just over it: both pushed.
     let len = sum_on.pushed().first().map_or(0, |s| s.len()) as u64;
     let c_at = format!("{db}_w904at_{}", now_ms());
     let c_over = format!("{db}_w904over_{}", now_ms());
@@ -8667,26 +8634,20 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
         .with_statement_cap(len + 1);
     let a_at = ask(&at, &tenant, sum_q, &params).await;
     let a_over = ask(&over, &tenant, sum_q, &params).await;
-    if !a_at.pushed().is_empty() || a_at.declines().is_empty() {
-        failures.push(format!(
-            "(f) at the cap, not declined: {:?}",
-            a_at.declines()
-        ));
-    }
-    if a_over.pushed().is_empty() {
-        failures.push(format!(
-            "(f) over the cap, not pushed: {:?}",
-            a_over.declines()
-        ));
-    }
     for (name, answered) in [("at", &a_at), ("over", &a_over)] {
+        if answered.pushed() != sum_on.pushed() || !answered.declines().is_empty() {
+            failures.push(format!(
+                "(f) {name} the cap: {} pushed, declines {:?}",
+                answered.pushed().len(),
+                answered.declines()
+            ));
+        }
         if vector_or_matrix(answered) != vector_or_matrix(&sum_off) {
             failures.push(format!(
                 "(f) {name} the cap: differs from the in-process answer"
             ));
         }
     }
-    let mut rows = BTreeMap::new();
     for case_comment in [&c_at, &c_over] {
         let sent = statements(&built.admin, case_comment).await;
         if sent.len() != 1 {
@@ -8695,19 +8656,6 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
                 sent.len()
             ));
         }
-        let read = ints(
-            &built.admin,
-            &format!(
-                "SELECT toInt64(sum(read_rows)) AS v FROM system.query_log \
-                 WHERE type = 'QueryFinish' AND log_comment = '{case_comment}'"
-            ),
-        )
-        .await[0];
-        rows.insert(case_comment.clone(), read);
-    }
-    let (r_at, r_over) = (rows[&c_at], rows[&c_over]);
-    if r_over > r_at + r_at / 1000 {
-        failures.push(format!("(f) pushed read {r_over} rows, declined {r_at}"));
     }
 
     failures.extend(step1_checks(&built, db, &pl, end).await);
@@ -9479,19 +9427,19 @@ async fn refused_by_the_cap(
     }
 }
 
-/// **T80 (issue #980 part 2): an empty side the cache cannot list is
-/// refused as before.** A pushed level aggregate over a selector that
-/// matches nothing charges its statement's two histogram-count rows, so a
-/// cap of 1 refuses it and a cap of 2 answers empty, as before the lookup.
+/// **T80 (issue #980 part 2; #989 step P8a): an empty side the cache cannot
+/// list is charged nothing.** A pushed level aggregate over a selector that
+/// matches nothing returns no run and counts no histogram, so it answers
+/// empty at a cap of 1, where its two zero counts were charged before.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_empty_cold_side_is_refused_as_before() {
+async fn an_empty_cold_side_is_charged_nothing() {
     skip_unless_live!();
-    let (built, end) = P2.lease("an_empty_cold_side_is_refused_as_before").await;
+    let (built, end) = P2.lease("an_empty_cold_side_is_charged_nothing").await;
     let db = built.db().to_string();
     let query = r#"sum(rate(p_rx_total{instance="absent"}[12m]))"#;
     let params = range(end - DAY, end, 12 * MIN);
     let mut got = Vec::new();
-    for cap in [1u64, 2] {
+    for cap in [0u64, 1] {
         let cold = Arc::new(LabelCache::new(
             ChClient::new(test_config(&db)).await.expect("connect"),
             cache_config(&db),
@@ -9503,13 +9451,13 @@ async fn an_empty_cold_side_is_refused_as_before() {
         got.push((cap, refused_by_the_cap(&engine, query, &params).await));
     }
     built.finish().await;
-    assert_eq!(got, [(1, true), (2, false)], "T80");
+    assert_eq!(got, [(0, false), (1, false)], "T80");
 }
 
 /// **T81 (issue #980 part 2): a kept node is refused as before.** T37's
 /// query, with `c` unlisted: its histograms send `d`'s kept node back to
-/// raw after its level rows were charged, so the cap that answers it and
-/// the one below that refuses it are those before the lookup.
+/// raw after its level rows were charged: the cap that answers it is its
+/// charge, and the one below refuses it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_kept_node_is_refused_as_before() {
     skip_unless_live!();
@@ -9519,6 +9467,7 @@ async fn a_kept_node_is_refused_as_before() {
     let db = built.db().to_string();
     let params = h_range(end);
     let mut got = Vec::new();
+    let mut charge = Err("not run".to_string());
     for cap in [T81_CHARGE - 1, T81_CHARGE] {
         let mut cfg = cache_config(&db);
         cfg.window_ms = 16 * DAY;
@@ -9533,14 +9482,16 @@ async fn a_kept_node_is_refused_as_before() {
         let engine = MetricsEngine::new(built.client().await, cache, ecfg)
             .with_rollup_levels(Arc::clone(&built.slot));
         got.push((cap, refused_by_the_cap(&engine, T37_QUERY, &params).await));
+        charge = charged(&engine, T37_QUERY, &params).await;
     }
     built.finish().await;
+    assert_eq!(charge, Ok(T81_CHARGE), "T81");
     assert_eq!(got, [(T81_CHARGE - 1, true), (T81_CHARGE, false)], "T81");
 }
 
-/// T81's charge: what the query charged before the lookup (issue #980
-/// part 2), the cap at which it is answered.
-const T81_CHARGE: u64 = 3_137;
+/// T81's charge, the cap at which the query is answered: the kept node's runs
+/// (issue #989 step P8a) and the raw reads after it.
+const T81_CHARGE: u64 = 2_234;
 
 // ------------------------------------- issue #983, T1: the text cap judges
 // the statement sent
@@ -9632,110 +9583,76 @@ fn t1_grid(sql: &str) -> ((i64, i64, u32), (i64, i64)) {
     ((start, step, points), (lo, hi))
 }
 
-/// The 720 s level statement for `sum(rate(<metric>[24m]))` over `own`,
-/// with the IDs once or as today, and `others`' histogram parts.
-#[allow(clippy::too_many_arguments)]
+/// The 720 s level statement for `sum(rate(<metric>[24m]))`, whose series
+/// are in the table sent beside it, with `others`' histogram parts.
 fn t1_render(
     metric: &str,
-    own: &[(u128, pulsus_model::LabelSet)],
     others: &[&[(u128, pulsus_model::LabelSet)]],
     grid: (i64, i64, u32),
     window: (i64, i64),
-    ids_once: bool,
 ) -> String {
-    use pulsus_model::{Fingerprint, FpLiteral, LabelSet};
+    use pulsus_model::{Fingerprint, FpLiteral};
     use pulsus_read::metrics::grouped::{Grid, PushedRangeFn, RangeAggOp};
-    use pulsus_read::metrics::render::grouped::{
-        BuiltCut, Counts, LevelRead, SideSeries, SideSql, level_aggregate_fetch, level_members,
-        members_known,
-    };
-    use pulsus_read::metrics::render::names::Set;
+    use pulsus_read::metrics::render::grouped::{BuiltCut, LevelRead, SideSeries, SideSql};
+    use pulsus_read::metrics::render::names::{Set, TableName};
     use pulsus_read::metrics::render::routed::hist_part;
     use pulsus_read::metrics::render::sample::render_fingerprint_list;
-    let list_of = |pairs: &[(u128, LabelSet)]| {
-        let lits: Vec<FpLiteral> = pairs
+    use pulsus_read::metrics::render::stages::{FoldSql, fold_statement};
+    let other_lists: Vec<String> = others
+        .iter()
+        .map(|pairs| {
+            let lits: Vec<FpLiteral> = pairs
+                .iter()
+                .map(|(fp, _)| Fingerprint::from_raw(*fp).sql_literal())
+                .collect();
+            render_fingerprint_list(&lits)
+        })
+        .collect();
+    let mut parts = vec![hist_part(Set::Table(TableName::Lhs), window)];
+    parts.extend(
+        other_lists
             .iter()
-            .map(|(fp, _)| Fingerprint::from_raw(*fp).sql_literal())
-            .collect();
-        render_fingerprint_list(&lits)
-    };
-    let lits: Vec<FpLiteral> = own
-        .iter()
-        .map(|(fp, _)| Fingerprint::from_raw(*fp).sql_literal())
-        .collect();
-    let pairs: Vec<(FpLiteral, &LabelSet)> = lits
-        .iter()
-        .cloned()
-        .zip(own.iter().map(|(_, l)| l))
-        .collect();
-    let members = if ids_once {
-        level_members(&pairs, None)
-    } else {
-        members_known(&pairs)
-    };
-    let list = list_of(own);
-    let own_names = if ids_once {
-        Set::SeriesIds
-    } else {
-        Set::List(&list)
-    };
-    let other_lists: Vec<String> = others.iter().map(|o| list_of(o)).collect();
-    let mut parts = vec![hist_part(own_names, window)];
-    parts.extend(other_lists.iter().map(|l| hist_part(Set::List(l), window)));
-    let hist_parts = parts.join(" OR ");
-    let tenant = no_tenant();
+            .map(|list| hist_part(Set::List(list), window)),
+    );
     let (start, step, points) = grid;
     let grid_end = start + (i64::from(points) - 1) * step;
-    let node_grid = Grid {
-        start_ms: start,
-        step_ms: step,
-        points,
-        lookback_ms: 300_000,
-        later_ms: Some(0),
-    };
-    let side = SideSql {
-        tenant: &tenant,
-        samples_table: "metric_samples",
-        labels_table: "metric_labels",
-        series: SideSeries::Known {
-            list: &list,
-            members: &members,
-        },
-        metric_name: metric,
-        func: PushedRangeFn::Rate,
-        range_ms: 24 * MIN,
-        scale: None,
-        grid: node_grid,
-        window,
-        level: Some(LevelRead {
-            table: "metric_samples_720s",
-            res_ms: 720_000,
-            served: (window.0, grid_end.min(window.1)),
-            built: Some(BuiltCut {
-                shard: "1",
-                shards: 1,
+    fold_statement(&FoldSql {
+        side: SideSql {
+            tenant: &no_tenant(),
+            samples_table: "metric_samples",
+            labels_table: "metric_labels",
+            series: SideSeries::Table {
+                name: TableName::Lhs,
+                ids: "",
+            },
+            metric_name: metric,
+            func: PushedRangeFn::Rate,
+            range_ms: 24 * MIN,
+            scale: None,
+            grid: Grid {
+                start_ms: start,
+                step_ms: step,
+                points,
+                lookback_ms: 300_000,
+                later_ms: Some(0),
+            },
+            window,
+            level: Some(LevelRead {
+                table: "metric_samples_720s",
+                res_ms: 720_000,
+                served: (window.0, grid_end.min(window.1)),
+                built: Some(BuiltCut {
+                    shard: "1",
+                    shards: 1,
+                }),
+                markers_hi: window.1,
             }),
-            markers_hi: window.1,
-        }),
-    };
-    level_aggregate_fetch(
-        &side,
-        "metric_hist_samples",
-        None,
-        node_grid,
-        RangeAggOp::Sum,
-        &pulsus_read::metrics::grouped::ScalarSteps::NONE,
-        &Counts {
-            hist_parts: Some(&hist_parts),
         },
-        ids_once,
-    )
-}
-
-/// The length the cap is checked against: the text with each `?` doubled
-/// (`escape_query_placeholders`).
-fn t1_len(sql: &str) -> usize {
-    sql.len() + sql.matches('?').count()
+        op: RangeAggOp::Sum,
+        steps: &pulsus_read::metrics::grouped::ScalarSteps::NONE,
+        hist_samples_table: "metric_hist_samples",
+        hist_parts: Some(&parts.join(" OR ")),
+    })
 }
 
 /// T1's anchor: the hour before this one, and the request over the 20 h
@@ -9745,13 +9662,13 @@ fn t1_request() -> (i64, MetricQueryParams) {
     (end_ms, range(end_ms - 20 * HOUR, end_ms, 1_440_000))
 }
 
-/// **T1a (issue #983, plan section 6): the cap judges the statement sent.**
-/// `t983_total`, 300 series of ten 20-character labels: today's statement
-/// is over the 100,000-byte cap and declines; the one that names its IDs
-/// once is under it and is pushed. `v983_total`, 3,000 series, is over it
-/// from its IDs alone and declines, answering as in process.
+/// **T1a (issue #983, plan section 6; #989 step P8a): the cap does not judge
+/// the series sent beside the statement.** `t983_total`, 300 series of ten
+/// 20-character labels, and `v983_total`, 3,000 series whose IDs alone are
+/// over the 100,000-byte cap: each is pushed at the cap by the same text,
+/// which names no series, and answers as in process.
 #[tokio::test(flavor = "multi_thread")]
-async fn t1a_the_cap_judges_the_statement_sent() {
+async fn t1a_the_cap_does_not_judge_the_series_sent_beside() {
     skip_unless_live!();
     let db = DB_T1A.name();
     let (end_ms, params) = t1_request();
@@ -9777,48 +9694,7 @@ async fn t1a_the_cap_judges_the_statement_sent() {
         .pushed_engine(None)
         .await
         .with_statement_cap(T1_CAP as u64);
-    let query = "sum(rate(t983_total[24m]))";
-    let mut failures = Vec::new();
-
-    // The renderer, held to the statement the engine sends without a cap.
-    let own = t1_pairs(&built.admin, db, "t983_total").await;
-    assert_eq!(own.len(), 300);
-    let sent = ask(&wide, &no_tenant(), query, &params).await;
-    let sent = sent
-        .pushed()
-        .first()
-        .expect("pushed with no cap")
-        .to_string();
-    let (grid, window) = t1_grid(&sent);
-    let today = t1_render("t983_total", &own, &[], grid, window, false);
-    let once = t1_render("t983_total", &own, &[], grid, window, true);
-    assert!(
-        sent == today || sent == once,
-        "the renderer is not the engine's:\nsent:\n{sent}\ntoday:\n{today}"
-    );
-    assert!(
-        t1_len(&today) >= T1_CAP,
-        "today's text is under the cap: {}",
-        t1_len(&today)
-    );
-
-    // Pushed at the cap, and the answer the in-process route gives.
-    let (on_answer, _, found) = pushed_against_in_process(&capped, &off, query, &params).await;
-    failures.extend(found);
-    if !on_answer.declines().is_empty() {
-        failures.push(format!("{query}: declines {:?}", on_answer.declines()));
-    }
-    if t1_len(&once) >= T1_CAP {
-        failures.push(format!(
-            "the text with the IDs once is not under the cap: {}",
-            t1_len(&once)
-        ));
-    }
-
-    // Over the cap from its IDs alone: declined, answering as in process.
-    let wide_query = "sum(rate(v983_total[24m]))";
     let v_pairs = t1_pairs(&built.admin, db, "v983_total").await;
-    let v_once = t1_render("v983_total", &v_pairs, &[], grid, window, true);
     let v_list = {
         let lits: Vec<pulsus_model::FpLiteral> = v_pairs
             .iter()
@@ -9827,30 +9703,46 @@ async fn t1a_the_cap_judges_the_statement_sent() {
         pulsus_read::metrics::render::sample::render_fingerprint_list(&lits)
     };
     assert!(v_list.len() >= T1_CAP, "v983's IDs: {}", v_list.len());
-    assert!(t1_len(&v_once) >= T1_CAP);
-    let (va, vb) = (
-        ask(&capped, &no_tenant(), wide_query, &params).await,
-        ask(&off, &no_tenant(), wide_query, &params).await,
-    );
-    if va.declines() != ["declined: StatementTooLarge"] || !va.pushed().is_empty() {
-        failures.push(format!(
-            "{wide_query}: declines {:?}, {} pushed",
-            va.declines(),
-            va.pushed().len()
-        ));
-    }
-    if vector_or_matrix(&va) != vector_or_matrix(&vb) || vector_or_matrix(&vb).is_empty() {
-        failures.push(format!("{wide_query}: differs from the in-process answer"));
+    let mut failures = Vec::new();
+    for (metric, series) in [("t983_total", 300), ("v983_total", 3_000)] {
+        let query = format!("sum(rate({metric}[24m]))");
+        // The renderer, held to the statement the engine sends without a cap.
+        let uncapped = ask(&wide, &no_tenant(), &query, &params).await;
+        let sent = uncapped
+            .pushed()
+            .first()
+            .expect("pushed with no cap")
+            .to_string();
+        let (grid, window) = t1_grid(&sent);
+        assert_eq!(sent, t1_render(metric, &[], grid, window), "{query}");
+        // Pushed at the cap, and the answer the in-process route gives.
+        let (at_cap, _, found) = pushed_against_in_process(&capped, &off, &query, &params).await;
+        failures.extend(found);
+        let note = format!(
+            "the series are sent beside the statement as an external table: ids_lhs ({series} rows)"
+        );
+        let beside = at_cap
+            .explain
+            .stages
+            .iter()
+            .any(|stage| stage.note.as_ref() == Some(&note));
+        if at_cap.pushed() != [sent.as_str()] || !beside || !at_cap.declines().is_empty() {
+            failures.push(format!(
+                "{query}: declines {:?}, stages {:#?}",
+                at_cap.declines(),
+                at_cap.explain.stages
+            ));
+        }
     }
     built.finish().await;
     assert!(failures.is_empty(), "T1a:\n{}", failures.join("\n"));
 }
 
 /// **T1b (issue #983, plan section 6): the drop check judges the statement
-/// sent.** `sum(rate(t983s_total[24m])) + sum(rate(u983_total[24m]))`:
-/// today `t983s`'s statement with `u983`'s histogram part is over the cap
-/// and drops the part; with its IDs once it is under the cap and keeps it,
-/// so `u983`'s smallest ID is inside `hist_n`'s condition.
+/// sent.** `sum(rate(t983s_total[24m])) + sum(rate(u983_total[24m]))` at the
+/// 100,000-byte cap: `t983s`'s statement, whose own series are beside it,
+/// keeps `u983`'s histogram part, so `u983`'s smallest ID is inside
+/// `hist_n`'s condition.
 #[tokio::test(flavor = "multi_thread")]
 async fn t1b_the_drop_check_judges_the_statement_sent() {
     skip_unless_live!();
@@ -9880,16 +9772,11 @@ async fn t1b_the_drop_check_judges_the_statement_sent() {
         .await
         .with_statement_cap(T1_CAP as u64);
     let query = "sum(rate(t983s_total[24m])) + sum(rate(u983_total[24m]))";
-    let own = t1_pairs(&built.admin, db, "t983s_total").await;
     let other = t1_pairs(&built.admin, db, "u983_total").await;
-    assert_eq!((own.len(), other.len()), (300, 930));
-    // As a list names an ID.
+    assert_eq!(other.len(), 930);
+    // As a list names an ID; `u983`'s own statement names none of its own.
     let smallest = format!("'{}'", other[0].0);
-    let is_own = |sql: &&str| {
-        let at = sql.find("AS hist_n").expect("hist_n");
-        let own_id = format!("'{}'", own[0].0);
-        sql.contains(&own_id) && !sql[at..].contains(&smallest)
-    };
+    let is_own = |sql: &&str| sql.contains(&smallest);
 
     // The renderer, held to the statement the engine sends without a cap.
     let sent = ask(&wide, &no_tenant(), query, &params).await;
@@ -9897,37 +9784,10 @@ async fn t1b_the_drop_check_judges_the_statement_sent() {
         .pushed()
         .into_iter()
         .find(is_own)
-        .unwrap_or_else(|| {
-            panic!(
-                "t983s's statement, with no cap: declines {:?}, pushed heads {:?}",
-                sent.declines(),
-                sent.pushed()
-                    .iter()
-                    .map(|s| (s.len(), s.matches(&smallest).count()))
-                    .collect::<Vec<_>>()
-            )
-        })
+        .unwrap_or_else(|| panic!("t983s's statement, with no cap: {:?}", sent.declines()))
         .to_string();
     let (grid, window) = t1_grid(&sent);
-    let render = |others: &[&[(u128, pulsus_model::LabelSet)]], ids_once| {
-        t1_render("t983s_total", &own, others, grid, window, ids_once)
-    };
-    let (today_with, today_without) = (render(&[&other], false), render(&[], false));
-    let once_with = render(&[&other], true);
-    assert!(
-        sent == today_with || sent == once_with,
-        "the renderer is not the engine's:\nsent:\n{sent}\ntoday:\n{today_with}"
-    );
-    assert!(
-        t1_len(&today_with) >= T1_CAP,
-        "today's text with the part: {}",
-        t1_len(&today_with)
-    );
-    assert!(
-        t1_len(&today_without) < T1_CAP,
-        "today's text without the part: {}",
-        t1_len(&today_without)
-    );
+    assert_eq!(sent, t1_render("t983s_total", &[&other], grid, window));
 
     // At the cap: u983's smallest ID inside hist_n's condition.
     let answer = ask(&capped, &no_tenant(), query, &params).await;
@@ -9938,19 +9798,13 @@ async fn t1b_the_drop_check_judges_the_statement_sent() {
             answer.declines()
         )),
         Some(sql) => {
-            let cond = &sql[..sql.find("AS hist_n").expect("hist_n")];
-            if !cond.contains(&smallest) {
+            let condition = &sql[..sql.find("AS hist_n").expect("hist_n")];
+            if sql != sent || !condition.contains(&smallest) {
                 failures.push(format!(
                     "t983s's statement: u983's smallest ID {smallest} is not in hist_n's condition"
                 ));
             }
         }
-    }
-    if t1_len(&once_with) >= T1_CAP {
-        failures.push(format!(
-            "the text with the IDs once and the part is not under the cap: {}",
-            t1_len(&once_with)
-        ));
     }
     built.finish().await;
     assert!(failures.is_empty(), "T1b:\n{}", failures.join("\n"));

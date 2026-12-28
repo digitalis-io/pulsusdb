@@ -968,11 +968,11 @@ pub(crate) mod tests {
         "metrics/render/grouped.rs: step_ms,",
         "metrics/render/grouped.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, {lookback_ms} AS lookback,\\n\\",
         "metrics/render/grouped.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, {lookback_ms} AS lookback,\\n\\",
-        "metrics/render/grouped.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, {range_ms} AS range_ms{with_tail}",
-        "metrics/render/grouped.rs: \"{start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n,\\n     {ids}\"",
+        // P8a: an aggregate's one statement, and the reading of its runs.
+        "metrics/render/stages.rs: step = grid.step_ms,",
+        "metrics/grouped.rs: let (start_ms, step_ms) = push.grid.answered();",
+        "metrics/grouped.rs: step_ms,",
         "metrics/render/grouped.rs: let mut with = format!(\"{start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n\");",
-        "metrics/render/grouped.rs: step_ms,",
-        "metrics/render/grouped.rs: step_ms,",
         "metrics/render/grouped.rs: step_ms,",
         "metrics/render/grouped.rs: step_ms,",
         "metrics/render/grouped.rs: step_ms,",
@@ -1015,5 +1015,8 @@ pub(crate) mod tests {
         // P3-cut: the one owner of a node's built-point decision.
         "metrics/exec.rs: grid.points > 1",
         "metrics/exec.rs: n.max(1).saturating_mul(grid.points as usize)",
+        // P8a: where a node's facts stand, past its steps, for its two sends.
+        "metrics/exec.rs: Box::pin(self.range_rows(sql, push.grid.points, budget, tables)).await?",
+        "metrics/exec.rs: push.grid.points,",
     ];
 }

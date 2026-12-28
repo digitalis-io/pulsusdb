@@ -211,7 +211,7 @@ org=	route=pushed	q=2	[]	32	4009000000000001	3.1250000000000004
 org=	route=pushed	q=2	[]	33	4001000000000000	2.125
 org=	route=pushed	q=2	[]	34	3ff2000000000000	1.125
 org=	route=pushed	q=2	annotations	([], [])
-org=	route=pushed	q=2	facts	charged 36	reads Unrouted	raw false
+org=	route=pushed	q=2	facts	charged 5	reads Unrouted	raw false
 org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	0	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 360.0, sum: 359.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
 org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	1	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 364.0, sum: 363.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
 org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	2	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 368.0, sum: 367.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
@@ -325,7 +325,7 @@ org=	route=pushed	q=6	[]	34	40bda10000000000	7585.0
 org=	route=pushed	q=6	annotations	([], [])
 org=	route=pushed	q=6	facts	charged 31	reads Unrouted	raw false
 org=	route=pushed	q=7	annotations	([], ["PromQL info: incompatible sample types encountered for binary operator \"+\": float + histogram"])
-org=	route=pushed	q=7	facts	charged 197	reads Unrouted	raw false
+org=	route=pushed	q=7	facts	charged 165	reads Unrouted	raw false
 org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	0	40b5090000000000	5385.0
 org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	1	40b5450000000000	5445.0
 org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	2	40b5810000000000	5505.0
@@ -902,7 +902,7 @@ org=t2	route=pushed	q=2	[]	32	400e000000000002	3.750000000000001
 org=t2	route=pushed	q=2	[]	33	4004666666666666	2.55
 org=t2	route=pushed	q=2	[]	34	3ff599999999999a	1.35
 org=t2	route=pushed	q=2	annotations	([], [])
-org=t2	route=pushed	q=2	facts	charged 36	reads Unrouted	raw false
+org=t2	route=pushed	q=2	facts	charged 5	reads Unrouted	raw false
 org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	0	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1360.0, sum: 359.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
 org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	1	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1364.0, sum: 363.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
 org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	2	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1368.0, sum: 367.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
@@ -1016,7 +1016,7 @@ org=t2	route=pushed	q=6	[]	34	40c0f68000000000	8685.0
 org=t2	route=pushed	q=6	annotations	([], [])
 org=t2	route=pushed	q=6	facts	charged 31	reads Unrouted	raw false
 org=t2	route=pushed	q=7	annotations	([], ["PromQL info: incompatible sample types encountered for binary operator \"+\": float + histogram"])
-org=t2	route=pushed	q=7	facts	charged 197	reads Unrouted	raw false
+org=t2	route=pushed	q=7	facts	charged 165	reads Unrouted	raw false
 org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	0	40b8f10000000000	6385.0
 org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	1	40b92d0000000000	6445.0
 org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	2	40b9690000000000	6505.0

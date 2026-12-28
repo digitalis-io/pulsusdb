@@ -165,8 +165,8 @@ impl Uncompiled {
 }
 
 /// [`pulsus_re2::compile_user_regex_anchored`]'s refusal, as [`Uncompiled`].
-fn uncompiled(e: pulsus_re2::RegexCompileError) -> Uncompiled {
-    match e {
+fn uncompiled(error: pulsus_re2::RegexCompileError) -> Uncompiled {
+    match error {
         e @ pulsus_re2::RegexCompileError::TooLarge { .. } => Uncompiled::TooLarge(e.to_string()),
         pulsus_re2::RegexCompileError::Engine(_) => Uncompiled::Unsupported,
     }
@@ -303,15 +303,17 @@ pub(crate) fn concrete_name_matches(
     name_matchers: &[LabelMatcher],
     name: &str,
 ) -> Result<bool, FallbackReason> {
-    for m in name_matchers {
-        let ok = match m.op {
-            MatchOp::Eq => name == m.value,
-            MatchOp::Neq => name != m.value,
+    for matcher in name_matchers {
+        let ok = match matcher.op {
+            MatchOp::Eq => name == matcher.value,
+            MatchOp::Neq => name != matcher.value,
             MatchOp::Re | MatchOp::Nre => {
                 // Issue #309: the same screen the cached path applies —
                 // this site compiles directly, so it must ask on its own.
-                if pattern_requires_re2_authority(&m.value) {
-                    return Err(FallbackReason::RegexUnsupported { key: m.key.clone() });
+                if pattern_requires_re2_authority(&matcher.value) {
+                    return Err(FallbackReason::RegexUnsupported {
+                        key: matcher.key.clone(),
+                    });
                 }
                 // Issue #317: RE2's reading of the pattern (the storage
                 // path's own), never the Rust crate's superset grammar.
@@ -319,10 +321,11 @@ pub(crate) fn concrete_name_matches(
                 // over-budget pattern falls back to the storage engine
                 // exactly like an uncompilable one, which is this site's
                 // existing behaviour for every compile failure.
-                let re = pulsus_re2::compile_user_regex_anchored(&re2_pattern_to_rust(&m.value))
-                    .map_err(|e| uncompiled(e).reason(&m.key))?;
+                let re =
+                    pulsus_re2::compile_user_regex_anchored(&re2_pattern_to_rust(&matcher.value))
+                        .map_err(|e| uncompiled(e).reason(&matcher.key))?;
                 let is_match = re.is_match(name);
-                if m.op == MatchOp::Re {
+                if matcher.op == MatchOp::Re {
                     is_match
                 } else {
                     !is_match
@@ -344,18 +347,18 @@ fn cached_name_matches(
     name_matchers: &[LabelMatcher],
     name: &str,
 ) -> Result<bool, FallbackReason> {
-    for m in name_matchers {
-        let ok = match m.op {
-            MatchOp::Eq => name == m.value,
-            MatchOp::Neq => name != m.value,
+    for matcher in name_matchers {
+        let ok = match matcher.op {
+            MatchOp::Eq => name == matcher.value,
+            MatchOp::Neq => name != matcher.value,
             MatchOp::Re => regex_cache
-                .compiled(&m.value)
+                .compiled(&matcher.value)
                 .map(|re| re.is_match(name))
-                .map_err(|u| u.reason(&m.key))?,
+                .map_err(|u| u.reason(&matcher.key))?,
             MatchOp::Nre => !regex_cache
-                .compiled(&m.value)
+                .compiled(&matcher.value)
                 .map(|re| re.is_match(name))
-                .map_err(|u| u.reason(&m.key))?,
+                .map_err(|u| u.reason(&matcher.key))?,
         };
         if !ok {
             return Ok(false);
@@ -784,11 +787,13 @@ fn re2_authority_fallback(
     matchers: &[LabelMatcher],
     metrics: &CacheMetrics,
 ) -> Option<FallbackReason> {
-    let m = first_matcher_requiring_re2_authority(matchers)?;
+    let matcher = first_matcher_requiring_re2_authority(matchers)?;
     metrics
         .miss_regex_unsupported_total
         .fetch_add(1, Ordering::Relaxed);
-    Some(FallbackReason::RegexUnsupported { key: m.key.clone() })
+    Some(FallbackReason::RegexUnsupported {
+        key: matcher.key.clone(),
+    })
 }
 
 fn sql_fallback(
@@ -1139,8 +1144,8 @@ impl TenantCache {
 
     /// When this tenant's last pass failed, if it has not committed since.
     pub(crate) fn failed_at(&self) -> Option<i64> {
-        let t = self.failed_at_ms.load(Ordering::Relaxed);
-        (t != i64::MIN).then_some(t)
+        let failed_ms = self.failed_at_ms.load(Ordering::Relaxed);
+        (failed_ms != i64::MIN).then_some(failed_ms)
     }
 
     /// The index for reading. Never held across an `.await`.
@@ -1375,11 +1380,14 @@ impl LabelCache {
     /// stamps the tenant's failure, so it is not retried within a TTL.
     pub async fn pass_for_cold_askers(&self, req: &super::promql_label_peer::LabelsRequest) {
         let ttl_ms = self.config.ttl.as_millis() as i64;
-        let eligible = |r: &super::promql_label_peer::ReqTenant, now_ms: i64| {
-            if !r.wants_pass || self.config.window_ms != req.window_ms || r.watermark_ms > now_ms {
+        let eligible = |asked: &super::promql_label_peer::ReqTenant, now_ms: i64| {
+            if !asked.wants_pass
+                || self.config.window_ms != req.window_ms
+                || asked.watermark_ms > now_ms
+            {
                 return false;
             }
-            let slot = self.tenant_cache(&r.tenant);
+            let slot = self.tenant_cache(&asked.tenant);
             if slot
                 .failed_at()
                 .is_some_and(|t| now_ms < t.saturating_add(ttl_ms))
@@ -1387,7 +1395,7 @@ impl LabelCache {
                 return false;
             }
             let index = slot.read_index();
-            index.generation >= 1 && index.watermark_ms < r.watermark_ms
+            index.generation >= 1 && index.watermark_ms < asked.watermark_ms
         };
         let now_ms = super::refresh::now_unix_ms();
         if !req.tenants.iter().any(|r| eligible(r, now_ms)) {
@@ -1760,10 +1768,14 @@ impl LabelCache {
         self.resolve_labelled_in(Access::Serve, tenant, metric_name, matchers, window)
     }
 
-    /// Issue #917: runs `f` over `tenant`'s index under one read guard, so
-    /// every resolution and listing `f` makes reads one snapshot.
-    pub fn with_snapshot<R>(&self, tenant: &Tenant, f: impl FnOnce(&LabelSnapshot<'_>) -> R) -> R {
-        self.with_snapshot_in(Access::Serve, tenant, f)
+    /// Issue #917: runs `read` over `tenant`'s index under one read guard, so
+    /// every resolution and listing `read` makes reads one snapshot.
+    pub fn with_snapshot<R>(
+        &self,
+        tenant: &Tenant,
+        read: impl FnOnce(&LabelSnapshot<'_>) -> R,
+    ) -> R {
+        self.with_snapshot_in(Access::Serve, tenant, read)
     }
 
     /// Issue #85 (M6-08c): resolves a name-less/regex-`__name__` selector
@@ -1827,19 +1839,19 @@ impl LabelCache {
         }
     }
 
-    /// Issue #914: `f` over `slot`'s index with the counters and patterns of
+    /// Issue #914: `read` over `slot`'s index with the counters and patterns of
     /// `access`: the cache's own for `Serve`; for `Preview`, counters of
     /// the call's own and [`PreviewPatterns`] over the tenant's table.
     fn read_with<R>(
         &self,
         slot: &TenantCache,
         access: Access,
-        f: impl FnOnce(&LabelIndex, &(dyn RegexSource + Sync), &CacheMetrics) -> R,
+        read: impl FnOnce(&LabelIndex, &(dyn RegexSource + Sync), &CacheMetrics) -> R,
     ) -> R {
         let index = slot.read_index();
         match access {
-            Access::Serve => f(&index, &slot.regex_cache, &self.metrics),
-            Access::Preview => f(
+            Access::Serve => read(&index, &slot.regex_cache, &self.metrics),
+            Access::Preview => read(
                 &index,
                 &PreviewPatterns::new(&slot.regex_cache),
                 &CacheMetrics::default(),
@@ -1878,11 +1890,11 @@ impl LabelCache {
         &self,
         access: Access,
         tenant: &Tenant,
-        f: impl FnOnce(&LabelSnapshot<'_>) -> R,
+        read: impl FnOnce(&LabelSnapshot<'_>) -> R,
     ) -> R {
         let slot = self.slot(tenant, access);
         self.read_with(&slot, access, |index, patterns, metrics| {
-            f(&LabelSnapshot {
+            read(&LabelSnapshot {
                 index,
                 regex_cache: patterns,
                 metrics,
@@ -1993,10 +2005,7 @@ impl LabelCache {
 
     /// Issue #980 part 3: the resident series of `metric_name` that
     /// `matchers` select, as `(fingerprint, labels)` sorted by fingerprint,
-    /// when the cache can list them for a window ending at `window.end_ms`
-    /// and the walk finds 1 to `max_matches` of them in at most
-    /// `max_candidates` candidates. `None` otherwise. One read of one
-    /// snapshot; moves no counter.
+    /// under [`Self::resident_each_upto`]'s limits.
     #[allow(clippy::too_many_arguments)]
     pub fn resident_list_upto(
         &self,
@@ -2008,6 +2017,43 @@ impl LabelCache {
         max_candidates: usize,
         max_matches: usize,
     ) -> Option<Vec<(Fingerprint, LabelSet)>> {
+        self.resident_each_upto(
+            access,
+            tenant,
+            metric_name,
+            matchers,
+            window,
+            max_candidates,
+            max_matches,
+            |index, ids| {
+                let mut pairs: Vec<(Fingerprint, LabelSet)> = ids
+                    .iter()
+                    .map(|&id| (index.fingerprint(id), index.label_set(id)))
+                    .collect();
+                pairs.sort_unstable_by_key(|(fp, _)| *fp);
+                pairs
+            },
+        )
+    }
+
+    /// `take` over the resident series of `metric_name` that `matchers`
+    /// select, in the cache's order and by its own label texts, when the
+    /// cache can list them for a window ending at `window.end_ms` and the
+    /// walk finds 1 to `max_matches` of them in at most `max_candidates`
+    /// candidates. `None` otherwise. One read of one snapshot; moves no
+    /// counter.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn resident_each_upto<R>(
+        &self,
+        access: Access,
+        tenant: &Tenant,
+        metric_name: &str,
+        matchers: &[LabelMatcher],
+        window: DataWindow,
+        max_candidates: usize,
+        max_matches: usize,
+        take: impl FnOnce(&LabelIndex, &[super::promql_label_index::SeriesId]) -> R,
+    ) -> Option<R> {
         let slot = self.slot(tenant, access);
         self.read_with(&slot, access, |index, patterns, _| {
             if index.generation == 0 || window.start_ms < index.covered_from_ms {
@@ -2024,12 +2070,7 @@ impl LabelCache {
             let ids = index
                 .select_bounded(metric_name, matchers, patterns, max_candidates, max_matches)
                 .ok()??;
-            let mut pairs: Vec<(Fingerprint, LabelSet)> = ids
-                .iter()
-                .map(|&id| (index.fingerprint(id), index.label_set(id)))
-                .collect();
-            pairs.sort_unstable_by_key(|(fp, _)| *fp);
-            Some(pairs)
+            Some(take(index, &ids))
         })
     }
 
@@ -2053,7 +2094,7 @@ impl LabelCache {
 /// `CacheMetrics`, `LabelCacheConfig` construction) stay `pub(crate)`/
 /// private; only the two opaque entry points below are public.
 impl LabelIndex {
-    /// `n` one-series metrics (`m000000`..), each with an empty
+    /// `names` one-series metrics (`m000000`..), each with an empty
     /// [`LabelSet`] — mirrors the `#[cfg(test)]` `many_metric_snapshot`
     /// helper, but public so the isolated alloc-gate binary can build a
     /// large resident-cache fixture with no `ChClient`/network dependency.
@@ -2061,9 +2102,9 @@ impl LabelIndex {
     /// sweep timestamp far in the future) so control reaches the walk
     /// rather than one of the cold/stale/out-of-window short-circuits.
     #[doc(hidden)]
-    pub fn with_distinct_metric_names_for_test(n: usize) -> LabelIndex {
+    pub fn with_distinct_metric_names_for_test(names: usize) -> LabelIndex {
         let mut index = LabelIndex::default();
-        for i in 0..n {
+        for i in 0..names {
             index.apply(
                 Fingerprint::from_raw(i as u128),
                 &format!("m{i:06}"),
@@ -2163,12 +2204,12 @@ impl LabelSnapshot<'_> {
     ) -> Result<CompiledMatchers<'m>, FallbackReason> {
         let regexes = matchers
             .iter()
-            .map(|m| match m.op {
+            .map(|matcher| match matcher.op {
                 MatchOp::Re | MatchOp::Nre => self
                     .regex_cache
-                    .compiled(&m.value)
+                    .compiled(&matcher.value)
                     .map(Some)
-                    .map_err(|u| u.reason(&m.key)),
+                    .map_err(|u| u.reason(&matcher.key)),
                 MatchOp::Eq | MatchOp::Neq => Ok(None),
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -2222,7 +2263,7 @@ impl LabelSnapshot<'_> {
         }
     }
 
-    /// Issue #917: calls `f` with every series of `metric_name` the
+    /// Issue #917: calls `each` with every series of `metric_name` the
     /// snapshot at `mark` listed. Valid only while this snapshot's age-out
     /// count is `mark`'s: the caller checks [`LabelSnapshot::mark`] first.
     /// A series that snapshot listed and did not resolve for a selector is
@@ -2232,10 +2273,10 @@ impl LabelSnapshot<'_> {
         &self,
         metric_name: &str,
         mark: ListingMark,
-        f: &mut dyn FnMut(Fingerprint),
+        each: &mut dyn FnMut(Fingerprint),
     ) {
         self.index
-            .for_each_metric_fingerprint_before(metric_name, mark.len, f);
+            .for_each_metric_fingerprint_before(metric_name, mark.len, each);
     }
 
     /// The symbol [`LabelSnapshot::excluded_one`] takes for `metric_name`;
@@ -2506,7 +2547,7 @@ mod tests {
         cfg: &LabelCacheConfig,
         metric_name: &str,
         matchers: &[LabelMatcher],
-        w: DataWindow,
+        data_window: DataWindow,
     ) -> Resolution {
         let regex_cache = RegexCache::new(REGEX_CACHE_CAPACITY);
         let metrics = CacheMetrics::default();
@@ -2518,7 +2559,7 @@ mod tests {
             &Tenant::from_header(None, false).expect("the empty tenant"),
             metric_name,
             matchers,
-            w,
+            data_window,
         )
     }
 
@@ -2572,12 +2613,12 @@ mod tests {
             BASE_SWEEP_MS,
             1,
         );
-        let m = LabelMatcher {
+        let matcher = LabelMatcher {
             key: "job".to_string(),
             op: MatchOp::Eq,
             value: "api".to_string(),
         };
-        match resolve(&snap, &config(), "up", &[m], window(0, 1_000)) {
+        match resolve(&snap, &config(), "up", &[matcher], window(0, 1_000)) {
             Resolution::Fingerprints(fps) => assert_eq!(fps, [1].map(Fingerprint::from_raw)),
             other => panic!("expected Fingerprints, got {other:?}"),
         }
@@ -2597,12 +2638,12 @@ mod tests {
             BASE_SWEEP_MS,
             1,
         );
-        let m = LabelMatcher {
+        let matcher = LabelMatcher {
             key: "job".to_string(),
             op: MatchOp::Neq,
             value: "api".to_string(),
         };
-        match resolve(&snap, &config(), "up", &[m], window(0, 1_000)) {
+        match resolve(&snap, &config(), "up", &[matcher], window(0, 1_000)) {
             Resolution::Fingerprints(fps) => assert_eq!(fps, [2].map(Fingerprint::from_raw)),
             other => panic!("expected Fingerprints, got {other:?}"),
         }
@@ -2632,7 +2673,7 @@ mod tests {
             BASE_SWEEP_MS,
             1,
         );
-        let m = LabelMatcher {
+        let matcher = LabelMatcher {
             key: "status".to_string(),
             op: MatchOp::Re,
             value: "5..".to_string(),
@@ -2641,7 +2682,7 @@ mod tests {
             &snap,
             &config(),
             "http_requests_total",
-            &[m],
+            &[matcher],
             window(0, 1_000),
         ) {
             Resolution::Fingerprints(fps) => assert_eq!(fps, [10, 30].map(Fingerprint::from_raw)),
@@ -2668,7 +2709,7 @@ mod tests {
             BASE_SWEEP_MS,
             1,
         );
-        let m = LabelMatcher {
+        let matcher = LabelMatcher {
             key: "status".to_string(),
             op: MatchOp::Nre,
             value: "5..".to_string(),
@@ -2677,7 +2718,7 @@ mod tests {
             &snap,
             &config(),
             "http_requests_total",
-            &[m],
+            &[matcher],
             window(0, 1_000),
         ) {
             Resolution::Fingerprints(fps) => assert_eq!(fps, [2].map(Fingerprint::from_raw)),
@@ -2693,12 +2734,12 @@ mod tests {
             BASE_SWEEP_MS,
             1,
         );
-        let m = LabelMatcher {
+        let matcher = LabelMatcher {
             key: "job".to_string(),
             op: MatchOp::Re,
             value: "(unclosed".to_string(),
         };
-        match resolve(&snap, &config(), "up", &[m], window(0, 1_000)) {
+        match resolve(&snap, &config(), "up", &[matcher], window(0, 1_000)) {
             Resolution::SqlFallback { reason, sql } => {
                 assert_eq!(
                     reason,
@@ -2730,7 +2771,7 @@ mod tests {
             "premise: the Rust `regex` crate must ACCEPT {UNDECIDABLE:?}, \
              or this test guards nothing"
         );
-        let m = LabelMatcher {
+        let matcher = LabelMatcher {
             key: "job".to_string(),
             op: MatchOp::Re,
             value: UNDECIDABLE.to_string(),
@@ -2752,7 +2793,7 @@ mod tests {
                 snap,
                 &config(),
                 "up",
-                std::slice::from_ref(&m),
+                std::slice::from_ref(&matcher),
                 window(0, 1_000),
             ) {
                 Resolution::SqlFallback { reason, sql } => {
@@ -2765,7 +2806,7 @@ mod tests {
                 snap,
                 &config(),
                 "up",
-                std::slice::from_ref(&m),
+                std::slice::from_ref(&matcher),
                 window(0, 1_000),
             ) {
                 LabelledResolution::SqlFallback { reason, .. } => {
@@ -2799,7 +2840,7 @@ mod tests {
             &resident,
             &config(),
             &[],
-            std::slice::from_ref(&m),
+            std::slice::from_ref(&matcher),
             window(0, 1_000),
             1_000,
             u64::MAX,
@@ -2840,12 +2881,12 @@ mod tests {
             1,
         );
         for pattern in ["ap.*", r"(?i)API", r"\d+|api", "a{1,1000}pi"] {
-            let m = LabelMatcher {
+            let matcher = LabelMatcher {
                 key: "job".to_string(),
                 op: MatchOp::Re,
                 value: pattern.to_string(),
             };
-            match resolve(&snap, &config(), "up", &[m], window(0, 1_000)) {
+            match resolve(&snap, &config(), "up", &[matcher], window(0, 1_000)) {
                 Resolution::Fingerprints(fps) => {
                     assert_eq!(fps, [1].map(Fingerprint::from_raw), "{pattern}")
                 }
@@ -2860,19 +2901,19 @@ mod tests {
         // answered in-process, correctly, as a pattern matching neither
         // `api` nor `web`.
         for pattern in ["a{bbb}c", "a{,5}", r"a\{bbb\}c"] {
-            let m = LabelMatcher {
+            let matcher = LabelMatcher {
                 key: "job".to_string(),
                 op: MatchOp::Re,
                 value: pattern.to_string(),
             };
-            match resolve(&snap, &config(), "up", &[m], window(0, 1_000)) {
+            match resolve(&snap, &config(), "up", &[matcher], window(0, 1_000)) {
                 Resolution::Fingerprints(fps) => assert!(fps.is_empty(), "{pattern}: {fps:?}"),
                 other => panic!("{pattern}: expected in-process Fingerprints, got {other:?}"),
             }
         }
         // …and `a{bbb}c` really does match the literal string, both here
         // and (per the live differential) in RE2.
-        let m = LabelMatcher {
+        let matcher = LabelMatcher {
             key: "job".to_string(),
             op: MatchOp::Re,
             value: "a{bbb}c".to_string(),
@@ -2883,7 +2924,7 @@ mod tests {
             BASE_SWEEP_MS,
             1,
         );
-        match resolve(&literal, &config(), "up", &[m], window(0, 1_000)) {
+        match resolve(&literal, &config(), "up", &[matcher], window(0, 1_000)) {
             Resolution::Fingerprints(fps) => assert_eq!(fps, [7].map(Fingerprint::from_raw)),
             other => panic!("expected in-process Fingerprints, got {other:?}"),
         }
@@ -3080,12 +3121,12 @@ mod tests {
             BASE_SWEEP_MS,
             1,
         );
-        let m = LabelMatcher {
+        let matcher = LabelMatcher {
             key: "job".to_string(),
             op: MatchOp::Eq,
             value: "api".to_string(),
         };
-        match resolve(&snap, &cfg, "up", &[m], window(0, 1_000)) {
+        match resolve(&snap, &cfg, "up", &[matcher], window(0, 1_000)) {
             Resolution::SqlFallback { reason, sql } => {
                 assert_eq!(
                     reason,
@@ -3168,7 +3209,7 @@ mod tests {
         cfg: &LabelCacheConfig,
         metric_name: &str,
         matchers: &[LabelMatcher],
-        w: DataWindow,
+        data_window: DataWindow,
     ) -> LabelledResolution {
         let regex_cache = RegexCache::new(REGEX_CACHE_CAPACITY);
         let metrics = CacheMetrics::default();
@@ -3180,7 +3221,7 @@ mod tests {
             &Tenant::from_header(None, false).expect("the empty tenant"),
             metric_name,
             matchers,
-            w,
+            data_window,
         )
     }
 
@@ -3219,12 +3260,12 @@ mod tests {
             BASE_SWEEP_MS,
             1,
         );
-        let m = LabelMatcher {
+        let matcher = LabelMatcher {
             key: "job".to_string(),
             op: MatchOp::Eq,
             value: "api".to_string(),
         };
-        match resolve_labelled(&snap, &config(), "up", &[m], window(0, 1_000)) {
+        match resolve_labelled(&snap, &config(), "up", &[matcher], window(0, 1_000)) {
             LabelledResolution::Series { pairs: series, .. } => {
                 assert_eq!(
                     series,
@@ -3285,12 +3326,12 @@ mod tests {
             BASE_SWEEP_MS,
             1,
         );
-        let m = LabelMatcher {
+        let matcher = LabelMatcher {
             key: "job".to_string(),
             op: MatchOp::Eq,
             value: "api".to_string(),
         };
-        match resolve_labelled(&snap, &cfg, "up", &[m], window(0, 1_000)) {
+        match resolve_labelled(&snap, &cfg, "up", &[matcher], window(0, 1_000)) {
             LabelledResolution::SqlFallback { reason, .. } => {
                 assert_eq!(
                     reason,
@@ -3328,7 +3369,7 @@ mod tests {
             BASE_SWEEP_MS,
             1,
         );
-        let m = LabelMatcher {
+        let matcher = LabelMatcher {
             key: "status".to_string(),
             op: MatchOp::Re,
             value: "5..".to_string(),
@@ -3338,10 +3379,16 @@ mod tests {
             &snap,
             &cfg,
             "http_requests_total",
-            std::slice::from_ref(&m),
+            std::slice::from_ref(&matcher),
             window(0, 1_000),
         );
-        let labelled = resolve_labelled(&snap, &cfg, "http_requests_total", &[m], window(0, 1_000));
+        let labelled = resolve_labelled(
+            &snap,
+            &cfg,
+            "http_requests_total",
+            &[matcher],
+            window(0, 1_000),
+        );
         match (plain, labelled) {
             (Resolution::Fingerprints(fps), LabelledResolution::Series { pairs: series, .. }) => {
                 let labelled_fps: Vec<Fingerprint> = series.iter().map(|(fp, _)| *fp).collect();
@@ -3416,7 +3463,7 @@ mod tests {
         cfg: &LabelCacheConfig,
         name_matchers: &[LabelMatcher],
         matchers: &[LabelMatcher],
-        w: DataWindow,
+        data_window: DataWindow,
         fanout_cap: u64,
         scan_budget: u64,
     ) -> MultiMetricResolution {
@@ -3429,7 +3476,7 @@ mod tests {
             cfg,
             name_matchers,
             matchers,
-            w,
+            data_window,
             fanout_cap,
             scan_budget,
         )
@@ -3447,7 +3494,7 @@ mod tests {
             BASE_SWEEP_MS,
             1,
         );
-        let m = LabelMatcher {
+        let matcher = LabelMatcher {
             key: "job".to_string(),
             op: MatchOp::Eq,
             value: "api".to_string(),
@@ -3456,7 +3503,7 @@ mod tests {
             &snap,
             &config(),
             &[],
-            &[m],
+            &[matcher],
             window(0, 1_000),
             1_000,
             u64::MAX,
@@ -3540,11 +3587,11 @@ mod tests {
         }
     }
 
-    /// A snapshot with `n` one-series metrics (`m0000`..), for the cap
+    /// A snapshot with `names` one-series metrics (`m0000`..), for the cap
     /// boundary tests.
-    fn many_metric_snapshot(n: usize) -> LabelIndex {
+    fn many_metric_snapshot(names: usize) -> LabelIndex {
         let mut index = LabelIndex::default();
-        for i in 0..n {
+        for i in 0..names {
             index.apply(
                 Fingerprint::from_raw(i as u128),
                 &format!("m{i:04}"),
@@ -3707,11 +3754,11 @@ mod tests {
 
     // --- scan-budget bound (issue #89, retroactive re-review) ---
 
-    /// One metric name with `n` fingerprints, for the fingerprint-dimension
+    /// One metric name with `series_count` fingerprints, for the fingerprint-dimension
     /// scan-budget tests.
-    fn many_fingerprint_snapshot(name: &str, n: usize) -> LabelIndex {
+    fn many_fingerprint_snapshot(name: &str, series_count: usize) -> LabelIndex {
         let mut index = LabelIndex::default();
-        for i in 0..n {
+        for i in 0..series_count {
             index.apply(Fingerprint::from_raw(i as u128), name, 0, 0, || labels(&[]));
         }
         index.sweep_time_ms = BASE_SWEEP_MS;
@@ -3765,12 +3812,20 @@ mod tests {
             BASE_SWEEP_MS,
             1,
         );
-        let m = LabelMatcher {
+        let matcher = LabelMatcher {
             key: "job".to_string(),
             op: MatchOp::Eq,
             value: "api".to_string(),
         };
-        match resolve_multi(&snap, &config(), &[], &[m], window(0, 1_000), 1_000, 10) {
+        match resolve_multi(
+            &snap,
+            &config(),
+            &[],
+            &[matcher],
+            window(0, 1_000),
+            1_000,
+            10,
+        ) {
             MultiMetricResolution::Groups(groups) => assert_eq!(groups.names_len(), 2),
             other => panic!("expected Groups under budget, got {other:?}"),
         }
@@ -3783,30 +3838,30 @@ mod tests {
     /// **This test alone is vacuous against a regressed pre-loop
     /// `keys().collect() + sort` — a broken implementation that restores
     /// that O(N) step but keeps this loop counter reports the identical
-    /// `examined == B + 1`.** The primary, non-vacuous proof of the fix is
+    /// `examined == BUDGET + 1`.** The primary, non-vacuous proof of the fix is
     /// the bytes allocation gate in
     /// `crates/pulsus-read/tests/multi_metric_scan_alloc.rs` (round-2 plan
     /// review finding); this unit test is retained only as a cheap,
     /// hermetic secondary bound.
     #[test]
     fn multi_metric_scan_budget_is_scale_invariant_over_the_name_universe() {
-        const B: u64 = 4;
+        const BUDGET: u64 = 4;
         let nomatch = name_re("nomatch.*");
-        for n in [2 * B as usize, 4 * B as usize] {
+        for names in [2 * BUDGET as usize, 4 * BUDGET as usize] {
             match resolve_multi(
-                &many_metric_snapshot(n),
+                &many_metric_snapshot(names),
                 &config(),
                 std::slice::from_ref(&nomatch),
                 &[],
                 window(0, 1_000),
                 1_000,
-                B,
+                BUDGET,
             ) {
                 MultiMetricResolution::ScanBudgetExceeded { examined, cap } => {
-                    assert_eq!(examined, (B + 1) as usize, "universe size {n}");
-                    assert_eq!(cap, B);
+                    assert_eq!(examined, (BUDGET + 1) as usize, "universe size {names}");
+                    assert_eq!(cap, BUDGET);
                 }
-                other => panic!("expected ScanBudgetExceeded for universe {n}, got {other:?}"),
+                other => panic!("expected ScanBudgetExceeded for universe {names}, got {other:?}"),
             }
         }
     }
@@ -3817,7 +3872,7 @@ mod tests {
     #[test]
     fn concrete_name_matches_evaluates_every_operator_anchored() {
         let name = "http_requests_total";
-        for (m, want) in [
+        for (matcher, want) in [
             (name_re("http_.*"), true),
             (name_re("http"), false), // anchored: no substring match
             (
@@ -3846,9 +3901,9 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                concrete_name_matches(std::slice::from_ref(&m), name).unwrap(),
+                concrete_name_matches(std::slice::from_ref(&matcher), name).unwrap(),
                 want,
-                "{m:?}"
+                "{matcher:?}"
             );
         }
         assert!(matches!(
@@ -3976,13 +4031,13 @@ mod tests {
     /// metric's id, or a selected id is not.
     #[test]
     fn excluded_holds_only_listed_unselected_ids_of_the_metric() {
-        let m = |i: u128| Fingerprint::from_raw(100 + i);
+        let metric_id = |i: u128| Fingerprint::from_raw(100 + i);
         let n0 = Fingerprint::from_raw(200);
         let index = snapshot(
             vec![
-                ("m", m(0), &[("i", "0")]),
-                ("m", m(1), &[("i", "1")]),
-                ("m", m(2), &[("i", "2")]),
+                ("m", metric_id(0), &[("i", "0")]),
+                ("m", metric_id(1), &[("i", "1")]),
+                ("m", metric_id(2), &[("i", "2")]),
                 ("n", n0, &[("i", "0")]),
             ],
             0,
@@ -4007,11 +4062,11 @@ mod tests {
         }];
         let ms = snap.compile(&ms).expect("compiles");
         assert!(
-            snap.excluded("m", &ms, &[m(1), m(2)]),
+            snap.excluded("m", &ms, &[metric_id(1), metric_id(2)]),
             "listed, not selected"
         );
-        assert!(!snap.excluded("m", &ms, &[m(0)]), "selected");
-        assert!(!snap.excluded("m", &ms, &[m(9)]), "not listed");
+        assert!(!snap.excluded("m", &ms, &[metric_id(0)]), "selected");
+        assert!(!snap.excluded("m", &ms, &[metric_id(9)]), "not listed");
         assert!(!snap.excluded("m", &ms, &[n0]), "another metric's id");
         assert!(snap.excluded("m", &ms, &[]), "nothing to check");
     }
@@ -4074,11 +4129,14 @@ mod tests {
 
         let stub = StubServer::start(Mode::Code(60));
         let cache = LabelCache::new(stub_client(&[&stub]).await, cache_config());
-        let t = tenant_named("t914");
-        let slot = cache.tenant_cache(&t);
-        let (a, b) = (Fingerprint::from_raw(1), Fingerprint::from_raw(2));
+        let tenant = tenant_named("t914");
+        let slot = cache.tenant_cache(&tenant);
+        let (first_id, second_id) = (Fingerprint::from_raw(1), Fingerprint::from_raw(2));
         *slot.write_index() = snapshot(
-            vec![("m", a, &[("job", "a")]), ("m", b, &[("job", "b")])],
+            vec![
+                ("m", first_id, &[("job", "a")]),
+                ("m", second_id, &[("job", "b")]),
+            ],
             0,
             BASE_SWEEP_MS,
             1,
@@ -4096,21 +4154,26 @@ mod tests {
             value: v.to_string(),
         };
 
-        let previewed =
-            cache.resolve_labelled_in(Access::Preview, &t, "m", &[re("a|x")], window(0, 1_000));
+        let previewed = cache.resolve_labelled_in(
+            Access::Preview,
+            &tenant,
+            "m",
+            &[re("a|x")],
+            window(0, 1_000),
+        );
         match previewed {
             LabelledResolution::Series { pairs, .. } => {
-                assert_eq!(pairs, vec![(a, labels(&[("job", "a")]))])
+                assert_eq!(pairs, vec![(first_id, labels(&[("job", "a")]))])
             }
             other => panic!("the preview answers in process: {other:?}"),
         }
         assert_eq!(kept(), REGEX_CACHE_CAPACITY - 1, "one free place left");
 
         let served =
-            cache.resolve_labelled_in(Access::Serve, &t, "m", &[re("b|y")], window(0, 1_000));
+            cache.resolve_labelled_in(Access::Serve, &tenant, "m", &[re("b|y")], window(0, 1_000));
         match served {
             LabelledResolution::Series { pairs, .. } => {
-                assert_eq!(pairs, vec![(b, labels(&[("job", "b")]))])
+                assert_eq!(pairs, vec![(second_id, labels(&[("job", "b")]))])
             }
             other => panic!("the served read answers in process: {other:?}"),
         }
@@ -4150,14 +4213,14 @@ mod tests {
             BASE_SWEEP_MS,
             1,
         );
-        let m = |key: &str, op: MatchOp, value: &str| LabelMatcher {
+        let matcher_of = |key: &str, op: MatchOp, value: &str| LabelMatcher {
             key: key.to_string(),
             op,
             value: value.to_string(),
         };
-        let a = (fp(1), labels(&[("i", "a"), ("job", "x")]));
-        let b = (fp(2), labels(&[("i", "b"), ("job", "x")]));
-        let c = (fp(3), labels(&[("i", "c"), ("job", "y")]));
+        let series_a = (fp(1), labels(&[("i", "a"), ("job", "x")]));
+        let series_b = (fp(2), labels(&[("i", "b"), ("job", "x")]));
+        let series_c = (fp(3), labels(&[("i", "c"), ("job", "y")]));
         // (tenant, metric, matchers, pairs, whole)
         type Row<'r> = (
             &'r Tenant,
@@ -4167,50 +4230,62 @@ mod tests {
             bool,
         );
         let rows: Vec<Row<'_>> = vec![
-            (&default, "m", vec![], vec![a.clone(), b.clone()], true),
-            (
-                &t2,
-                "m",
-                vec![],
-                vec![a.clone(), b.clone(), c.clone()],
-                true,
-            ),
             (
                 &default,
                 "m",
-                vec![m("job", MatchOp::Eq, "x")],
-                vec![a.clone(), b.clone()],
+                vec![],
+                vec![series_a.clone(), series_b.clone()],
                 true,
             ),
             (
                 &t2,
                 "m",
-                vec![m("job", MatchOp::Eq, "x")],
-                vec![a.clone(), b.clone()],
+                vec![],
+                vec![series_a.clone(), series_b.clone(), series_c.clone()],
+                true,
+            ),
+            (
+                &default,
+                "m",
+                vec![matcher_of("job", MatchOp::Eq, "x")],
+                vec![series_a.clone(), series_b.clone()],
+                true,
+            ),
+            (
+                &t2,
+                "m",
+                vec![matcher_of("job", MatchOp::Eq, "x")],
+                vec![series_a.clone(), series_b.clone()],
                 false,
             ),
             (
                 &default,
                 "m",
-                vec![m("i", MatchOp::Re, "a|c")],
-                vec![a.clone()],
+                vec![matcher_of("i", MatchOp::Re, "a|c")],
+                vec![series_a.clone()],
                 false,
             ),
             (
                 &t2,
                 "m",
-                vec![m("i", MatchOp::Re, "a|c")],
-                vec![a.clone(), c.clone()],
+                vec![matcher_of("i", MatchOp::Re, "a|c")],
+                vec![series_a.clone(), series_c.clone()],
                 false,
             ),
             (
                 &default,
                 "m",
-                vec![m("i", MatchOp::Eq, "none")],
+                vec![matcher_of("i", MatchOp::Eq, "none")],
                 vec![],
                 false,
             ),
-            (&t2, "m", vec![m("i", MatchOp::Eq, "none")], vec![], false),
+            (
+                &t2,
+                "m",
+                vec![matcher_of("i", MatchOp::Eq, "none")],
+                vec![],
+                false,
+            ),
             (&default, "absent", vec![], vec![], true),
             (&t2, "absent", vec![], vec![], true),
         ];

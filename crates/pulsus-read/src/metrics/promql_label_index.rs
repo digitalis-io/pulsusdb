@@ -58,14 +58,14 @@ impl<T> Default for SegVec<T> {
 }
 
 impl<T: Copy> SegVec<T> {
-    fn push(&mut self, v: T) {
+    fn push(&mut self, value: T) {
         if self.len == self.segs.len() * SEG_LEN {
             // A new segment, filled with the value being pushed: every
             // entry past `len` is unread.
-            self.segs.push(vec![v; SEG_LEN].into_boxed_slice());
+            self.segs.push(vec![value; SEG_LEN].into_boxed_slice());
         }
         let i = self.len;
-        self.segs[i >> SEG_BITS][i & (SEG_LEN - 1)] = v;
+        self.segs[i >> SEG_BITS][i & (SEG_LEN - 1)] = value;
         self.len += 1;
     }
 
@@ -75,13 +75,13 @@ impl<T: Copy> SegVec<T> {
     }
 
     #[inline]
-    fn set(&mut self, i: usize, v: T) {
-        self.segs[i >> SEG_BITS][i & (SEG_LEN - 1)] = v;
+    fn set(&mut self, i: usize, value: T) {
+        self.segs[i >> SEG_BITS][i & (SEG_LEN - 1)] = value;
     }
 
-    fn truncate(&mut self, n: usize) {
-        self.len = n;
-        self.segs.truncate(n.div_ceil(SEG_LEN));
+    fn truncate(&mut self, len: usize) {
+        self.len = len;
+        self.segs.truncate(len.div_ceil(SEG_LEN));
         self.segs.shrink_to_fit();
     }
 }
@@ -104,17 +104,17 @@ impl Arena {
                 .push(Vec::with_capacity(bytes.len().max(ARENA_SEG_BYTES)));
         }
         let seg = self.segs.len() - 1;
-        let s = &mut self.segs[seg];
-        let offset = s.len();
-        s.extend_from_slice(bytes);
+        let segment = &mut self.segs[seg];
+        let offset = segment.len();
+        segment.extend_from_slice(bytes);
         ((seg as u32) << ARENA_OFFSET_BITS) | offset as u32
     }
 
     #[inline]
     fn get(&self, at: u32, len: u32) -> &[u8] {
-        let s = &self.segs[(at >> ARENA_OFFSET_BITS) as usize];
-        let o = (at & ((1 << ARENA_OFFSET_BITS) - 1)) as usize;
-        &s[o..o + len as usize]
+        let segment = &self.segs[(at >> ARENA_OFFSET_BITS) as usize];
+        let offset = (at & ((1 << ARENA_OFFSET_BITS) - 1)) as usize;
+        &segment[offset..offset + len as usize]
     }
 }
 
@@ -130,37 +130,37 @@ struct Symbols {
 }
 
 impl Symbols {
-    fn lookup(&self, s: &str) -> Option<u32> {
-        let h = self.hasher.hash_one(s);
+    fn lookup(&self, text: &str) -> Option<u32> {
+        let hash = self.hasher.hash_one(text);
         self.table
-            .find(h, |&id| self.strs[id as usize].as_deref() == Some(s))
+            .find(hash, |&id| self.strs[id as usize].as_deref() == Some(text))
             .copied()
     }
 
-    /// `s`'s symbol, holding one more reference on it.
-    fn intern(&mut self, s: &str) -> u32 {
-        let h = self.hasher.hash_one(s);
+    /// `text`'s symbol, holding one more reference on it.
+    fn intern(&mut self, text: &str) -> u32 {
+        let hash = self.hasher.hash_one(text);
         if let Some(&id) = self
             .table
-            .find(h, |&id| self.strs[id as usize].as_deref() == Some(s))
+            .find(hash, |&id| self.strs[id as usize].as_deref() == Some(text))
         {
             self.refs[id as usize] += 1;
             return id;
         }
         let id = match self.free.pop() {
             Some(id) => {
-                self.strs[id as usize] = Some(s.into());
+                self.strs[id as usize] = Some(text.into());
                 self.refs[id as usize] = 1;
                 id
             }
             None => {
-                self.strs.push(Some(s.into()));
+                self.strs.push(Some(text.into()));
                 self.refs.push(1);
                 (self.strs.len() - 1) as u32
             }
         };
         let (strs, hasher) = (&self.strs, &self.hasher);
-        self.table.insert_unique(h, id, |&i| {
+        self.table.insert_unique(hash, id, |&i| {
             hasher.hash_one(strs[i as usize].as_deref().unwrap_or_default())
         });
         id
@@ -173,9 +173,9 @@ impl Symbols {
         if *refs > 0 {
             return;
         }
-        if let Some(s) = self.strs[id as usize].take() {
-            let h = self.hasher.hash_one(&*s);
-            if let Ok(entry) = self.table.find_entry(h, |&i| i == id) {
+        if let Some(text) = self.strs[id as usize].take() {
+            let hash = self.hasher.hash_one(&*text);
+            if let Ok(entry) = self.table.find_entry(hash, |&i| i == id) {
                 entry.remove();
             }
             self.free.push(id);
@@ -188,24 +188,24 @@ impl Symbols {
     }
 }
 
-fn put_varint(out: &mut Vec<u8>, mut v: u32) {
-    while v >= 0x80 {
-        out.push((v as u8) | 0x80);
-        v >>= 7;
+fn put_varint(out: &mut Vec<u8>, mut value: u32) {
+    while value >= 0x80 {
+        out.push((value as u8) | 0x80);
+        value >>= 7;
     }
-    out.push(v as u8);
+    out.push(value as u8);
 }
 
 #[inline]
-fn get_varint(b: &[u8], i: &mut usize) -> u32 {
-    let mut v = 0u32;
+fn get_varint(bytes: &[u8], i: &mut usize) -> u32 {
+    let mut value = 0u32;
     let mut shift = 0;
     loop {
-        let x = b[*i];
+        let byte = bytes[*i];
         *i += 1;
-        v |= u32::from(x & 0x7f) << shift;
-        if x < 0x80 {
-            return v;
+        value |= u32::from(byte & 0x7f) << shift;
+        if byte < 0x80 {
+            return value;
         }
         shift += 7;
     }
@@ -227,28 +227,32 @@ fn push_id(list: &mut Vec<SeriesId>, id: SeriesId) {
 
 /// The sorted intersection of two sorted lists: each element of the shorter
 /// is found in the longer by a galloping search from where the last ended.
-pub(crate) fn intersect(a: &[SeriesId], b: &[SeriesId]) -> Vec<SeriesId> {
-    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+pub(crate) fn intersect(left: &[SeriesId], right: &[SeriesId]) -> Vec<SeriesId> {
+    let (short, long) = if left.len() <= right.len() {
+        (left, right)
+    } else {
+        (right, left)
+    };
     let mut out = Vec::with_capacity(short.len());
     let mut lo = 0usize;
-    for &x in short {
+    for &wanted in short {
         if lo >= long.len() {
             break;
         }
-        // Every element before `lo` is below `x`. Gallop until `long[hi]`
-        // is at least `x` or `hi` passes the end; the search range then
+        // Every element before `lo` is below `wanted`. Gallop until `long[hi]`
+        // is at least `wanted` or `hi` passes the end; the search range then
         // includes `hi` itself.
         let mut hi = lo;
         let mut step = 1usize;
-        while hi < long.len() && long[hi] < x {
+        while hi < long.len() && long[hi] < wanted {
             lo = hi + 1;
             hi += step;
             step *= 2;
         }
         let end = (hi + 1).min(long.len());
-        match long[lo..end].binary_search(&x) {
+        match long[lo..end].binary_search(&wanted) {
             Ok(p) => {
-                out.push(x);
+                out.push(wanted);
                 lo += p + 1;
             }
             Err(p) => lo += p,
@@ -357,9 +361,9 @@ impl LabelIndex {
 
     /// The series ID of `fp`, if resident.
     pub(crate) fn find(&self, fp: Fingerprint) -> Option<SeriesId> {
-        let h = self.fp_hash(fp);
-        self.by_fp[(h >> 58) as usize]
-            .find(h, |&id| self.fps.get(id as usize) == fp)
+        let hash = self.fp_hash(fp);
+        self.by_fp[(hash >> 58) as usize]
+            .find(hash, |&id| self.fps.get(id as usize) == fp)
             .copied()
     }
 
@@ -400,12 +404,17 @@ impl LabelIndex {
         let id = self.fps.len as SeriesId;
         let metric = self.symbols.intern(metric_name);
         let mut packed = Vec::with_capacity(labels.len() * 6);
-        for (k, v) in labels.iter() {
-            let k = self.symbols.intern(k);
-            let v = self.symbols.intern(v);
-            put_varint(&mut packed, k);
-            put_varint(&mut packed, v);
-            push_id(self.postings.entry(pair_key(k, v)).or_default(), id);
+        for (name, value) in labels.iter() {
+            let name_id = self.symbols.intern(name);
+            let value_id = self.symbols.intern(value);
+            put_varint(&mut packed, name_id);
+            put_varint(&mut packed, value_id);
+            push_id(
+                self.postings
+                    .entry(pair_key(name_id, value_id))
+                    .or_default(),
+                id,
+            );
         }
         let at = self.lab.alloc(&packed);
         self.lab_at.push(at);
@@ -418,10 +427,10 @@ impl LabelIndex {
         self.added_gen.push(tag);
         self.changed_gen.push(tag);
         push_id(self.by_metric.entry(metric).or_default(), id);
-        let h = self.fp_hash(fp);
+        let hash = self.fp_hash(fp);
         let (fps, hasher) = (&self.fps, &self.fp_hasher);
-        self.by_fp[(h >> 58) as usize]
-            .insert_unique(h, id, |&i| hasher.hash_one(fps.get(i as usize)));
+        self.by_fp[(hash >> 58) as usize]
+            .insert_unique(hash, id, |&i| hasher.hash_one(fps.get(i as usize)));
     }
 
     /// The packed bytes of `id`'s labels.
@@ -433,15 +442,15 @@ impl LabelIndex {
 
     /// `id`'s `(name, value)` symbol pairs, in stored order.
     fn pairs(&self, id: SeriesId) -> impl Iterator<Item = (u32, u32)> + '_ {
-        let b = self.packed(id);
+        let packed = self.packed(id);
         let mut i = 0;
         std::iter::from_fn(move || {
-            if i >= b.len() {
+            if i >= packed.len() {
                 return None;
             }
-            let k = get_varint(b, &mut i);
-            let v = get_varint(b, &mut i);
-            Some((k, v))
+            let name_id = get_varint(packed, &mut i);
+            let value_id = get_varint(packed, &mut i);
+            Some((name_id, value_id))
         })
     }
 
@@ -500,11 +509,10 @@ impl LabelIndex {
     /// `id`'s labels, as the [`LabelSet`] its registration carried.
     pub(crate) fn label_set(&self, id: SeriesId) -> LabelSet {
         let mut pairs = Vec::with_capacity(usize::from(self.lab_n.get(id as usize)));
-        for (k, v) in self.pairs(id) {
-            pairs.push((
-                self.symbols.get(k).to_string(),
-                self.symbols.get(v).to_string(),
-            ));
+        #[cfg(test)]
+        count_probe::LABEL_SETS.with(|made| made.set(made.get() + 1));
+        for (name, value) in self.label_pairs(id) {
+            pairs.push((name.to_string(), value.to_string()));
         }
         LabelSet::from_verbatim(pairs)
     }
@@ -532,19 +540,19 @@ impl LabelIndex {
         regexes: &[Option<std::sync::Arc<Regex>>],
     ) -> bool {
         MATCHER_EVALUATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        for (m, re) in matchers.iter().zip(regexes) {
-            let stored = self.value_of(id, self.symbols.lookup(&m.key));
-            let ok = match (m.op, re) {
+        for (matcher, re) in matchers.iter().zip(regexes) {
+            let stored = self.value_of(id, self.symbols.lookup(&matcher.key));
+            let ok = match (matcher.op, re) {
                 (MatchOp::Eq | MatchOp::Neq, _) => {
                     let equal = match stored {
-                        Some(s) => Some(s) == self.symbols.lookup(&m.value),
-                        None => m.value.is_empty(),
+                        Some(s) => Some(s) == self.symbols.lookup(&matcher.value),
+                        None => matcher.value.is_empty(),
                     };
-                    equal == (m.op == MatchOp::Eq)
+                    equal == (matcher.op == MatchOp::Eq)
                 }
                 (MatchOp::Re | MatchOp::Nre, Some(re)) => {
                     let text = stored.map_or("", |s| self.symbols.get(s));
-                    re.is_match(text) == (m.op == MatchOp::Re)
+                    re.is_match(text) == (matcher.op == MatchOp::Re)
                 }
                 // The caller compiled every regex matcher.
                 (MatchOp::Re | MatchOp::Nre, None) => return false,
@@ -556,14 +564,14 @@ impl LabelIndex {
         true
     }
 
-    /// Calls `f` with every series of `metric_name` whose id is below
+    /// Calls `each` with every series of `metric_name` whose id is below
     /// `limit`: the ones the index listed when it held `limit` series, as
     /// long as no pass has committed since. Allocates nothing.
     pub(crate) fn for_each_metric_fingerprint_before(
         &self,
         metric_name: &str,
         limit: usize,
-        f: &mut dyn FnMut(Fingerprint),
+        each: &mut dyn FnMut(Fingerprint),
     ) {
         let Some(ids) = self
             .symbols
@@ -576,7 +584,7 @@ impl LabelIndex {
             if id as usize >= limit {
                 break;
             }
-            f(self.fingerprint(id));
+            each(self.fingerprint(id));
         }
     }
 
@@ -676,20 +684,20 @@ impl LabelIndex {
         };
         lists.sort_by_key(|l| l.len());
         let (walk, others) = lists.split_first().expect("the metric's own list");
-        let mut n = 0usize;
+        let mut taken = 0usize;
         for &id in walk.iter() {
             #[cfg(test)]
             count_probe::VISITED.with(|v| v.set(v.get() + 1));
             if others.iter().all(|l| l.binary_search(&id).is_ok())
                 && self.residual_ok(id, &mut residual, regex_cache)?
             {
-                n += 1;
-                if n > limit {
+                taken += 1;
+                if taken > limit {
                     break;
                 }
             }
         }
-        Ok(n)
+        Ok(taken)
     }
 
     /// Issue #983 part 2: how many series of `metric_name` every matcher
@@ -721,25 +729,25 @@ impl LabelIndex {
         };
         lists.sort_by_key(|l| l.len());
         let (walk, others) = lists.split_first().expect("the metric's own list");
-        let mut n = 0usize;
+        let mut taken = 0usize;
         for (visited, &id) in walk.iter().enumerate() {
             if visited == max_candidates {
                 return None;
             }
             #[cfg(test)]
             count_probe::VISITED.with(|v| v.set(v.get() + 1));
-            let h = i64::from(self.hour(id));
-            if (first..=last).contains(&h)
+            let registered = i64::from(self.hour(id));
+            if (first..=last).contains(&registered)
                 && others.iter().all(|l| l.binary_search(&id).is_ok())
                 && self.residual_ok(id, &mut residual, regex_cache).ok()?
             {
-                n += 1;
-                if n > limit {
-                    return Some(n);
+                taken += 1;
+                if taken > limit {
+                    return Some(taken);
                 }
             }
         }
-        Some(n)
+        Some(taken)
     }
 
     /// Issue #980 part 3: the series of `metric_name` every matcher
@@ -797,19 +805,20 @@ impl LabelIndex {
     ) -> Option<(Vec<&'s [SeriesId]>, Vec<Residual<'m>>)> {
         let mut lists: Vec<&[SeriesId]> = vec![base];
         let mut residual: Vec<Residual<'_>> = Vec::new();
-        for m in matchers {
-            let key = self.symbols.lookup(&m.key);
-            if m.op == MatchOp::Eq && !m.value.is_empty() {
-                let (Some(k), Some(v)) = (key, self.symbols.lookup(&m.value)) else {
+        for matcher in matchers {
+            let key = self.symbols.lookup(&matcher.key);
+            if matcher.op == MatchOp::Eq && !matcher.value.is_empty() {
+                let (Some(name_id), Some(value_id)) = (key, self.symbols.lookup(&matcher.value))
+                else {
                     return None;
                 };
-                let list = self.postings.get(&pair_key(k, v))?;
+                let list = self.postings.get(&pair_key(name_id, value_id))?;
                 lists.push(list);
             } else {
                 residual.push(Residual {
-                    matcher: m,
+                    matcher,
                     key,
-                    value: self.symbols.lookup(&m.value),
+                    value: self.symbols.lookup(&matcher.value),
                     compiled: None,
                     verdicts: HashMap::new(),
                 });
@@ -826,34 +835,35 @@ impl LabelIndex {
         residual: &mut [Residual<'_>],
         regex_cache: &dyn RegexSource,
     ) -> Result<bool, FallbackReason> {
-        for r in residual.iter_mut() {
-            let stored = self.value_of(id, r.key);
-            let ok = match r.matcher.op {
+        for rule in residual.iter_mut() {
+            let stored = self.value_of(id, rule.key);
+            let ok = match rule.matcher.op {
                 MatchOp::Eq | MatchOp::Neq => {
                     let equal = match stored {
-                        Some(s) => Some(s) == r.value,
-                        None => r.matcher.value.is_empty(),
+                        Some(s) => Some(s) == rule.value,
+                        None => rule.matcher.value.is_empty(),
                     };
-                    equal == (r.matcher.op == MatchOp::Eq)
+                    equal == (rule.matcher.op == MatchOp::Eq)
                 }
                 MatchOp::Re | MatchOp::Nre => {
                     let memo = stored.unwrap_or(ABSENT);
-                    let verdict = match r.verdicts.get(&memo) {
+                    let verdict = match rule.verdicts.get(&memo) {
                         Some(&v) => v,
                         None => {
-                            if r.compiled.is_none() {
-                                match regex_cache.compiled(&r.matcher.value) {
-                                    Ok(re) => r.compiled = Some(re),
-                                    Err(u) => return Err(u.reason(&r.matcher.key)),
+                            if rule.compiled.is_none() {
+                                match regex_cache.compiled(&rule.matcher.value) {
+                                    Ok(re) => rule.compiled = Some(re),
+                                    Err(u) => return Err(u.reason(&rule.matcher.key)),
                                 }
                             }
                             let text = stored.map_or("", |s| self.symbols.get(s));
-                            let v = r.compiled.as_ref().is_some_and(|re| re.is_match(text));
-                            r.verdicts.insert(memo, v);
-                            v
+                            let matches =
+                                rule.compiled.as_ref().is_some_and(|re| re.is_match(text));
+                            rule.verdicts.insert(memo, matches);
+                            matches
                         }
                     };
-                    verdict == (r.matcher.op == MatchOp::Re)
+                    verdict == (rule.matcher.op == MatchOp::Re)
                 }
             };
             if !ok {
@@ -868,9 +878,9 @@ impl LabelIndex {
     /// order, and shrinks every list to its length. Returns how many were
     /// removed.
     pub(crate) fn age_out(&mut self, lower_bound_ms: i64) -> usize {
-        let n = self.len();
-        let mut remap: Vec<u32> = vec![u32::MAX; n];
-        let mut w = 0usize;
+        let total = self.len();
+        let mut remap: Vec<u32> = vec![u32::MAX; total];
+        let mut kept = 0usize;
         // The arena's write position: segment and offset.
         let (mut wseg, mut woff) = (0usize, 0usize);
         for (i, slot) in remap.iter_mut().enumerate() {
@@ -885,14 +895,14 @@ impl LabelIndex {
                 self.symbols.release(self.metric.get(i));
                 continue;
             }
-            *slot = w as u32;
-            if w != i {
-                self.fps.set(w, self.fps.get(i));
-                self.metric.set(w, self.metric.get(i));
-                self.last_hour.set(w, self.last_hour.get(i));
-                self.added_gen.set(w, self.added_gen.get(i));
-                self.changed_gen.set(w, self.changed_gen.get(i));
-                self.lab_n.set(w, self.lab_n.get(i));
+            *slot = kept as u32;
+            if kept != i {
+                self.fps.set(kept, self.fps.get(i));
+                self.metric.set(kept, self.metric.get(i));
+                self.last_hour.set(kept, self.last_hour.get(i));
+                self.added_gen.set(kept, self.added_gen.get(i));
+                self.changed_gen.set(kept, self.changed_gen.get(i));
+                self.lab_n.set(kept, self.lab_n.get(i));
             }
             let rseg = (at >> ARENA_OFFSET_BITS) as usize;
             let roff = (at & ((1 << ARENA_OFFSET_BITS) - 1)) as usize;
@@ -927,20 +937,20 @@ impl LabelIndex {
                 woff - len
             };
             self.lab_at
-                .set(w, ((wseg as u32) << ARENA_OFFSET_BITS) | start as u32);
-            self.lab_len.set(w, len as u32);
-            w += 1;
+                .set(kept, ((wseg as u32) << ARENA_OFFSET_BITS) | start as u32);
+            self.lab_len.set(kept, len as u32);
+            kept += 1;
         }
-        let removed = n - w;
-        self.fps.truncate(w);
-        self.metric.truncate(w);
-        self.last_hour.truncate(w);
-        self.added_gen.truncate(w);
-        self.changed_gen.truncate(w);
-        self.lab_at.truncate(w);
-        self.lab_len.truncate(w);
-        self.lab_n.truncate(w);
-        if w == 0 {
+        let removed = total - kept;
+        self.fps.truncate(kept);
+        self.metric.truncate(kept);
+        self.last_hour.truncate(kept);
+        self.added_gen.truncate(kept);
+        self.changed_gen.truncate(kept);
+        self.lab_at.truncate(kept);
+        self.lab_len.truncate(kept);
+        self.lab_n.truncate(kept);
+        if kept == 0 {
             self.lab.segs.clear();
         } else {
             self.lab.segs.truncate(wseg + 1);
@@ -949,9 +959,9 @@ impl LabelIndex {
         self.lab.segs.shrink_to_fit();
         let rewrite = |list: &mut Vec<SeriesId>| {
             list.retain_mut(|id| {
-                let r = remap[*id as usize];
-                *id = r;
-                r != u32::MAX
+                let new_id = remap[*id as usize];
+                *id = new_id;
+                new_id != u32::MAX
             });
             list.shrink_to_fit();
             !list.is_empty()
@@ -960,9 +970,9 @@ impl LabelIndex {
         self.by_metric.retain(|_, list| rewrite(list));
         for shard in &mut self.by_fp {
             shard.retain(|id| {
-                let r = remap[*id as usize];
-                *id = r;
-                r != u32::MAX
+                let new_id = remap[*id as usize];
+                *id = new_id;
+                new_id != u32::MAX
             });
         }
         removed
@@ -989,6 +999,8 @@ impl LabelIndex {
 pub(crate) mod count_probe {
     thread_local! {
         pub(crate) static VISITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        /// The label sets [`LabelIndex::label_set`] made on this thread.
+        pub(crate) static LABEL_SETS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
 }
 
@@ -997,7 +1009,7 @@ mod tests {
     use super::*;
     use crate::metrics::labels::RegexCache;
 
-    const H: i64 = ACTIVITY_BUCKET_MS;
+    const HOUR_MS: i64 = ACTIVITY_BUCKET_MS;
 
     fn labels(pairs: &[(&str, &str)]) -> LabelSet {
         LabelSet::from_verbatim(
@@ -1033,8 +1045,8 @@ mod tests {
             self.0 ^= self.0 << 17;
             self.0
         }
-        fn below(&mut self, n: u64) -> u64 {
-            self.next() % n
+        fn below(&mut self, bound: u64) -> u64 {
+            self.next() % bound
         }
     }
 
@@ -1050,12 +1062,12 @@ mod tests {
     /// a regex anchored as the resolver anchors it (`compiled[i]` is
     /// matcher `i`'s).
     fn brute_matches(ls: &LabelSet, matchers: &[LabelMatcher], compiled: &[Option<Regex>]) -> bool {
-        matchers.iter().zip(compiled).all(|(m, re)| {
-            let v = ls.get(&m.key).unwrap_or("");
-            match (m.op, re) {
-                (MatchOp::Eq, _) => v == m.value,
-                (MatchOp::Neq, _) => v != m.value,
-                (op, Some(re)) => re.is_match(v) == (op == MatchOp::Re),
+        matchers.iter().zip(compiled).all(|(one, re)| {
+            let value = ls.get(&one.key).unwrap_or("");
+            match (one.op, re) {
+                (MatchOp::Eq, _) => value == one.value,
+                (MatchOp::Neq, _) => value != one.value,
+                (op, Some(re)) => re.is_match(value) == (op == MatchOp::Re),
                 (_, None) => unreachable!("every regex matcher is compiled"),
             }
         })
@@ -1088,23 +1100,23 @@ mod tests {
         let mut series: Vec<(String, Fingerprint, LabelSet)> = Vec::with_capacity(20_000);
         for i in 0..20_000u64 {
             let metric = names[rng.below(300) as usize].clone();
-            let n = 12 + rng.below(5) as usize;
+            let bound = 12 + rng.below(5) as usize;
             let mut pairs: Vec<(String, String)> = Vec::new();
-            for k in keys.iter().take(n) {
-                if *k == "opt" && i % 3 == 0 {
+            for name in keys.iter().take(bound) {
+                if *name == "opt" && i % 3 == 0 {
                     // Absent on a third of the series.
                     continue;
                 }
-                let v = match *k {
+                let value = match *name {
                     // A stored empty value.
                     "zone" if i % 7 == 0 => String::new(),
                     // A value equal to another series' key, and one equal
                     // to a metric name.
                     "zone" if i % 7 == 1 => "pod".to_string(),
                     "zone" if i % 7 == 2 => "m_007".to_string(),
-                    _ => format!("{k}-{}", rng.below(12)),
+                    _ => format!("{name}-{}", rng.below(12)),
                 };
-                pairs.push((k.to_string(), v));
+                pairs.push((name.to_string(), value));
             }
             if i % 5 == 0 {
                 pairs.push(("opt".to_string(), String::new()));
@@ -1120,17 +1132,21 @@ mod tests {
         let mut ix = LabelIndex::default();
         // 2 % of the series first arrive an hour earlier, age out, and
         // arrive again.
-        let h = 500_000 * H;
+        let now_hour = 500_000 * HOUR_MS;
         for (i, (m, fp, ls)) in series.iter().enumerate() {
-            let bucket = if i % 50 == 0 { h - H } else { h };
+            let bucket = if i % 50 == 0 {
+                now_hour - HOUR_MS
+            } else {
+                now_hour
+            };
             ix.apply(*fp, m, bucket, 0, || ls.clone());
         }
         let before = ix.len();
-        assert_eq!(ix.age_out(h), series.len().div_ceil(50));
+        assert_eq!(ix.age_out(now_hour), series.len().div_ceil(50));
         assert_eq!(ix.len() + series.len().div_ceil(50), before);
         for (i, (m, fp, ls)) in series.iter().enumerate() {
             if i % 50 == 0 {
-                ix.apply(*fp, m, h, h, || ls.clone());
+                ix.apply(*fp, m, now_hour, now_hour, || ls.clone());
             }
         }
         assert_eq!(ix.len(), series.len());
@@ -1186,17 +1202,17 @@ mod tests {
     /// **T2.**
     #[test]
     fn age_out_removes_exactly_the_series_behind_the_edge() {
-        let h = 400_000 * H;
+        let now_hour = 400_000 * HOUR_MS;
         let mut ix = LabelIndex::default();
         let old = labels(&[("job", "api"), ("only", "the-oldest")]);
         let mid = labels(&[("job", "api"), ("pod", "p1")]);
         let new = labels(&[("job", "web"), ("pod", "p2")]);
-        put(&mut ix, 1, "up", h - 2 * H, &old);
-        put(&mut ix, 2, "up", h - H, &mid);
-        put(&mut ix, 3, "up", h, &new);
+        put(&mut ix, 1, "up", now_hour - 2 * HOUR_MS, &old);
+        put(&mut ix, 2, "up", now_hour - HOUR_MS, &mid);
+        put(&mut ix, 3, "up", now_hour, &new);
         assert_eq!(ix.len(), 3);
 
-        assert_eq!(ix.age_out(h - H), 1);
+        assert_eq!(ix.age_out(now_hour - HOUR_MS), 1);
         assert_eq!(ix.len(), 2);
         for list in ix.postings.values().chain(ix.by_metric.values()) {
             assert!(list.iter().all(|&id| (id as usize) < ix.len()), "{list:?}");
@@ -1230,17 +1246,33 @@ mod tests {
     /// **T3.**
     #[test]
     fn a_touch_never_lowers_the_hour_and_a_row_behind_the_edge_is_ignored() {
-        let h = 400_000 * H;
+        let now_hour = 400_000 * HOUR_MS;
         let mut ix = LabelIndex::default();
         let ls = labels(&[("job", "api")]);
-        ix.apply(Fingerprint::from_raw(1), "up", h, h - H, || ls.clone());
-        ix.apply(Fingerprint::from_raw(1), "up", h - H, h - H, || ls.clone());
+        ix.apply(
+            Fingerprint::from_raw(1),
+            "up",
+            now_hour,
+            now_hour - HOUR_MS,
+            || ls.clone(),
+        );
+        ix.apply(
+            Fingerprint::from_raw(1),
+            "up",
+            now_hour - HOUR_MS,
+            now_hour - HOUR_MS,
+            || ls.clone(),
+        );
         assert_eq!(ix.len(), 1, "one series, touched once");
         let id = ix.find(Fingerprint::from_raw(1)).expect("resident");
-        assert_eq!(i64::from(ix.last_hour.get(id as usize)) * H, h);
-        ix.apply(Fingerprint::from_raw(2), "up", h - 2 * H, h - H, || {
-            ls.clone()
-        });
+        assert_eq!(i64::from(ix.last_hour.get(id as usize)) * HOUR_MS, now_hour);
+        ix.apply(
+            Fingerprint::from_raw(2),
+            "up",
+            now_hour - 2 * HOUR_MS,
+            now_hour - HOUR_MS,
+            || ls.clone(),
+        );
         assert_eq!(ix.len(), 1);
         assert_eq!(ix.find(Fingerprint::from_raw(2)), None);
     }
@@ -1272,9 +1304,9 @@ mod tests {
     /// count, and the count stops at 257.
     #[test]
     fn u1_the_count_takes_only_the_windows_hours() {
-        let hour = 490_000 * H;
+        let hour = 490_000 * HOUR_MS;
         let window = DataWindow {
-            start_ms: hour - 30 * H,
+            start_ms: hour - 30 * HOUR_MS,
             end_ms: hour + 30 * 60_000,
         };
         let job = [matcher("job", MatchOp::Eq, "x")];
@@ -1282,10 +1314,10 @@ mod tests {
         // (in the window's last hour, outside it and when, the count, the
         // candidates visited): the walk stops at the 257th match.
         for (inside, outside, at, want, visited) in [
-            (300usize, 10usize, hour + 2 * H, Some(257), 257u64),
-            (256, 50, hour + 2 * H, Some(256), 306),
+            (300usize, 10usize, hour + 2 * HOUR_MS, Some(257), 257u64),
+            (256, 50, hour + 2 * HOUR_MS, Some(256), 306),
             // Active only in the hour before the window's first.
-            (256, 1, hour - 31 * H, Some(256), 257),
+            (256, 1, hour - 31 * HOUR_MS, Some(256), 257),
         ] {
             let mut ix = LabelIndex::default();
             residents(&mut ix, 0, inside, hour);
@@ -1309,26 +1341,28 @@ mod tests {
     /// **U2**: the walk stops after 10,000 candidates with no answer.
     #[test]
     fn u2_the_walk_is_bounded() {
-        let hour = 490_000 * H;
+        let hour = 490_000 * HOUR_MS;
         let window = DataWindow {
-            start_ms: hour - 30 * H,
+            start_ms: hour - 30 * HOUR_MS,
             end_ms: hour,
         };
         let one = [matcher("i", MatchOp::Re, "5000")];
         let rc = RegexCache::new(16);
-        for (n, want, visited) in [(10_001usize, None, 10_000u64), (10_000, Some(1), 10_000)] {
+        for (candidates, want, visited) in
+            [(10_001usize, None, 10_000u64), (10_000, Some(1), 10_000)]
+        {
             let mut ix = LabelIndex::default();
-            residents(&mut ix, 0, n, hour);
+            residents(&mut ix, 0, candidates, hour);
             count_probe::VISITED.with(|v| v.set(0));
             assert_eq!(
                 ix.count_in_hours_bounded("m", &one, &rc, window, 10_000, 256),
                 want,
-                "{n} residents"
+                "{candidates} residents"
             );
             assert_eq!(
                 count_probe::VISITED.with(|v| v.get()),
                 visited,
-                "{n} residents"
+                "{candidates} residents"
             );
         }
     }

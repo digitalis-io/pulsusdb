@@ -1494,8 +1494,7 @@ async fn t_p7b_l3_a_shifted_node_answers_on_two_shards() {
         }
     }
     // A series registered since the cache was filled: some of a name's series
-    // are looked up in the statement, which counts it already, read from
-    // the raw samples.
+    // are listed, so neither way counts it yet, read from the raw samples.
     let unseen = [CcSeries {
         metric: "m",
         index: 90,
@@ -1512,13 +1511,13 @@ async fn t_p7b_l3_a_shifted_node_answers_on_two_shards() {
         ..params
     };
     let expr = parse(r#"count(rate(m{s=~"1|new"}[5m] offset 90s))"#).expect("parse");
-    for (push, want) in [(true, 2.0), (false, 1.0)] {
+    for push in [true, false] {
         let engine = level_engine(&fixture, &cache, &slot, push, None).await;
         let got = engine.query(&tenant, &expr, &instant).await;
         let counted = matches!(&got, Ok((QueryResult::Vector(samples), _))
-            if samples.len() == 1 && samples[0].value == want);
+            if samples.len() == 1 && samples[0].value == 1.0);
         if !counted {
-            failures.push(format!("a new series, {push}: {got:?}, want {want}"));
+            failures.push(format!("a new series, {push}: {got:?}, want 1"));
         }
     }
     exec(
@@ -4828,16 +4827,16 @@ static PC_RECORD: tokio::sync::OnceCell<(String, String, String)> =
 
 /// T-Pcut-1's committed lines.
 const PC_CUT_WANT: &str = "\
-full\tc12\t''\tok\t182\t1\t6\td42682f3815f964d\n\
-full\tc12\t't2'\tok\t212\t1\t7\tab6bbb65b5b2a7b3\n\
-full\tc12or\t''\tok\t182\t1\t7\te891642ee76f3225\n\
-full\tc12or\t't2'\tok\t212\t1\t8\ta247ee73b4e87a32\n\
-full\tc12n\t''\tok\t32\t1\t1\t028c9f5b985181f1\n\
-full\tc12n\t't2'\tok\t32\t1\t1\ta6b71a509fae2a28\n\
-full\tc12cnt\t''\tok\t182\t1\t7\te9eec5bdcf7b75ac\n\
-full\tc12cnt\t't2'\tok\t212\t1\t8\tea81aeb8903c15cd\n\
-full\tcwk\t''\tok\t32\t1\t2\td972d8d29840c356\n\
-full\tcwk\t't2'\tok\t32\t1\t2\tc75b5cfb5b79f819\n\
+full\tc12\t''\tok\t24\t1\t6\td42682f3815f964d\n\
+full\tc12\t't2'\tok\t28\t1\t7\tab6bbb65b5b2a7b3\n\
+full\tc12or\t''\tok\t24\t1\t7\te891642ee76f3225\n\
+full\tc12or\t't2'\tok\t28\t1\t8\ta247ee73b4e87a32\n\
+full\tc12n\t''\tok\t4\t1\t1\t028c9f5b985181f1\n\
+full\tc12n\t't2'\tok\t4\t1\t1\ta6b71a509fae2a28\n\
+full\tc12cnt\t''\tok\t6\t1\t7\te9eec5bdcf7b75ac\n\
+full\tc12cnt\t't2'\tok\t7\t1\t8\tea81aeb8903c15cd\n\
+full\tcwk\t''\tok\t3\t1\t2\td972d8d29840c356\n\
+full\tcwk\t't2'\tok\t3\t1\t2\tc75b5cfb5b79f819\n\
 full\tcjor\t''\tok\t32\t1\t1\t1a813a631b111d40\n\
 full\tcjor\t't2'\tok\t32\t1\t1\ta091f0a28705d2db\n\
 full\tcjgt\t''\tok\t2\t1\t1\t4b4c49b9bff48215\n\
@@ -4856,32 +4855,32 @@ full\tc12miss\t''\tok\t0\t1\t1\t4b4c49b9bff48215\n\
 full\tc12miss\t't2'\tok\t0\t1\t1\t4b4c49b9bff48215\n\
 full\tcee\t''\tok\t0\t2\t1\t4b4c49b9bff48215\n\
 full\tcee\t't2'\tok\t0\t2\t1\t4b4c49b9bff48215\n\
-full\tcdead\t''\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
-full\tcdead\t't2'\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
-full\tc12tail\t''\tok\t8\t1\t7\ta7524f8f0c9b1dff\n\
-full\tc12tail\t't2'\tok\t9\t1\t8\t862023381da63653\n\
-full\tc12ctail\t''\tok\t8\t1\t6\t1d043d616073c388\n\
-full\tc12ctail\t't2'\tok\t9\t1\t7\tc4678b03571806b1\n\
-full\tc1hctail\t''\tok\t8\t1\t6\tb646bad27b48201d\n\
-full\tc1hctail\t't2'\tok\t9\t1\t7\ted2de753feaacbcb\n\
+full\tcdead\t''\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
+full\tcdead\t't2'\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
+full\tc12tail\t''\tok\t6\t1\t7\ta7524f8f0c9b1dff\n\
+full\tc12tail\t't2'\tok\t7\t1\t8\t862023381da63653\n\
+full\tc12ctail\t''\tok\t6\t1\t6\t1d043d616073c388\n\
+full\tc12ctail\t't2'\tok\t7\t1\t7\tc4678b03571806b1\n\
+full\tc1hctail\t''\tok\t6\t1\t6\tb646bad27b48201d\n\
+full\tc1hctail\t't2'\tok\t7\t1\t7\ted2de753feaacbcb\n\
 full\tcjtail\t''\tok\t3\t1\t1\te03a5581a8761ba4\n\
 full\tcjtail\t't2'\tok\t3\t1\t1\t3dc746687db9baa6\n\
-full\tc12p5tail\t''\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
+full\tc12p5tail\t''\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
 full\tc12p5tail\t''\tmax_samples 2\tok\n\
-full\tc12p5tail\t''\tmax_samples 1\tMetricSamples { cap: 1 }\n\
-full\tc12p5tail\t't2'\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
+full\tc12p5tail\t''\tmax_samples 1\tok\n\
+full\tc12p5tail\t't2'\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
 full\tc12p5tail\t't2'\tmax_samples 2\tok\n\
-full\tc12p5tail\t't2'\tmax_samples 1\tMetricSamples { cap: 1 }\n\
-cut\tc12\t''\tok\t158\t1\t6\t3618ae8a47a76daa\n\
-cut\tc12\t't2'\tok\t184\t1\t7\t4623a7d6ebab30db\n\
-cut\tc12or\t''\tok\t158\t1\t7\t99cc1f8b4285ebc1\n\
-cut\tc12or\t't2'\tok\t184\t1\t8\tc456315b798f92bf\n\
-cut\tc12n\t''\tok\t28\t1\t1\t6e327014a6a03302\n\
-cut\tc12n\t't2'\tok\t28\t1\t1\t99478f5ff8ec198e\n\
-cut\tc12cnt\t''\tok\t158\t1\t7\t55529c466f9dfd66\n\
-cut\tc12cnt\t't2'\tok\t184\t1\t8\t5f057bf418bb57c8\n\
-cut\tcwk\t''\tok\t28\t1\t2\tf87bb97146d9bea2\n\
-cut\tcwk\t't2'\tok\t28\t1\t2\t9831e869e1393445\n\
+full\tc12p5tail\t't2'\tmax_samples 1\tok\n\
+cut\tc12\t''\tok\t24\t1\t6\t3618ae8a47a76daa\n\
+cut\tc12\t't2'\tok\t28\t1\t7\t4623a7d6ebab30db\n\
+cut\tc12or\t''\tok\t24\t1\t7\t99cc1f8b4285ebc1\n\
+cut\tc12or\t't2'\tok\t28\t1\t8\tc456315b798f92bf\n\
+cut\tc12n\t''\tok\t4\t1\t1\t6e327014a6a03302\n\
+cut\tc12n\t't2'\tok\t4\t1\t1\t99478f5ff8ec198e\n\
+cut\tc12cnt\t''\tok\t6\t1\t7\t55529c466f9dfd66\n\
+cut\tc12cnt\t't2'\tok\t7\t1\t8\t5f057bf418bb57c8\n\
+cut\tcwk\t''\tok\t3\t1\t2\tf87bb97146d9bea2\n\
+cut\tcwk\t't2'\tok\t3\t1\t2\t9831e869e1393445\n\
 cut\tcjor\t''\tok\t28\t1\t1\tee038e363b1ce5a8\n\
 cut\tcjor\t't2'\tok\t28\t1\t1\t1a0acd7fbf71d6fd\n\
 cut\tcjgt\t''\tok\t2\t1\t1\tb7baa855e73839e5\n\
@@ -4900,85 +4899,85 @@ cut\tc12miss\t''\tok\t0\t1\t1\tb7baa855e73839e5\n\
 cut\tc12miss\t't2'\tok\t0\t1\t1\tb7baa855e73839e5\n\
 cut\tcee\t''\tok\t0\t2\t1\tb7baa855e73839e5\n\
 cut\tcee\t't2'\tok\t0\t2\t1\tb7baa855e73839e5\n\
-cut\tcdead\t''\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
-cut\tcdead\t't2'\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
-cut\tc12tail\t''\tok\t2\t1\t1\t82d43e36d0b240f5\n\
-cut\tc12tail\t't2'\tok\t2\t1\t1\t82d43e36d0b240f5\n\
-cut\tc12ctail\t''\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
-cut\tc12ctail\t't2'\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
-cut\tc1hctail\t''\tok\t8\t1\t6\te1001f78073c061d\n\
-cut\tc1hctail\t't2'\tok\t9\t1\t7\ta7f95a04877d0c42\n\
+cut\tcdead\t''\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
+cut\tcdead\t't2'\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
+cut\tc12tail\t''\tok\t0\t1\t1\t82d43e36d0b240f5\n\
+cut\tc12tail\t't2'\tok\t0\t1\t1\t82d43e36d0b240f5\n\
+cut\tc12ctail\t''\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
+cut\tc12ctail\t't2'\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
+cut\tc1hctail\t''\tok\t6\t1\t6\te1001f78073c061d\n\
+cut\tc1hctail\t't2'\tok\t7\t1\t7\ta7f95a04877d0c42\n\
 cut\tcjtail\t''\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
 cut\tcjtail\t't2'\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
-cut\tc12p5tail\t''\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
+cut\tc12p5tail\t''\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
 cut\tc12p5tail\t''\tmax_samples 2\tok\n\
-cut\tc12p5tail\t''\tmax_samples 1\tMetricSamples { cap: 1 }\n\
-cut\tc12p5tail\t't2'\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
+cut\tc12p5tail\t''\tmax_samples 1\tok\n\
+cut\tc12p5tail\t't2'\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
 cut\tc12p5tail\t't2'\tmax_samples 2\tok\n\
-cut\tc12p5tail\t't2'\tmax_samples 1\tMetricSamples { cap: 1 }\n";
+cut\tc12p5tail\t't2'\tmax_samples 1\tok\n";
 
-/// T-Pcut-6's committed lines. P3b (T-P3b-16): `c12band`'s node, over the
-/// text cap with its fallback in its first form, is pushed with its list as
-/// a table, so its lines are the in-cap push's.
+/// T-Pcut-6's committed lines. Issue #989 step P8a: a node over `rate` has
+/// its list as a table at every text cap, so `c12band`'s and `c12htry2`'s
+/// lines are those of the default cap.
 /// Issue #989 step P9: `c12hdrop`'s kept node is pushed again raw, its
 /// stage last.
 const PC_BAND_WANT: &str = "\
-full\tc12band\t''\tok\t182\t1\t6\td42682f3815f964d\trollup_lattice,series_resolution,rollup_route,pushed_aggregate\n\
-full\tc12band\t''\tmax_samples 182\tok\n\
-full\tc12band\t''\tmax_samples 181\tMetricSamples { cap: 181 }\n\
-full\tc12band\t't2'\tok\t212\t1\t7\tab6bbb65b5b2a7b3\trollup_lattice,series_resolution,rollup_route,pushed_aggregate\n\
-full\tc12band\t't2'\tmax_samples 212\tok\n\
-full\tc12band\t't2'\tmax_samples 211\tMetricSamples { cap: 211 }\n\
-full\tc12hdrop\t''\tok\t1503\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
-full\tc12hdrop\t''\tmax_samples 1503\tok\n\
-full\tc12hdrop\t''\tmax_samples 1502\tMetricSamples { cap: 1502 }\n\
-full\tc12hdrop\t't2'\tok\t1503\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
-full\tc12hdrop\t't2'\tmax_samples 1503\tok\n\
-full\tc12hdrop\t't2'\tmax_samples 1502\tMetricSamples { cap: 1502 }\n\
-full\tc12htry2\t''\tok\t10080\t2\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate[declined: StatementTooLarge],series_resolution,rollup_route,rollup_piece,rollup_piece\n\
-full\tc12htry2\t''\tmax_samples 10080\tok\n\
-full\tc12htry2\t''\tmax_samples 10079\tMetricSamples { cap: 10079 }\n\
-full\tc12htry2\t't2'\tok\t11520\t2\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate[declined: StatementTooLarge],series_resolution,rollup_route,rollup_piece,rollup_piece\n\
-full\tc12htry2\t't2'\tmax_samples 11520\tok\n\
-full\tc12htry2\t't2'\tmax_samples 11519\tMetricSamples { cap: 11519 }\n\
-cut\tc12band\t''\tok\t158\t1\t6\t3618ae8a47a76daa\trollup_lattice,series_resolution,rollup_route,pushed_aggregate\n\
-cut\tc12band\t''\tmax_samples 158\tok\n\
-cut\tc12band\t''\tmax_samples 157\tMetricSamples { cap: 157 }\n\
-cut\tc12band\t't2'\tok\t184\t1\t7\t4623a7d6ebab30db\trollup_lattice,series_resolution,rollup_route,pushed_aggregate\n\
-cut\tc12band\t't2'\tmax_samples 184\tok\n\
-cut\tc12band\t't2'\tmax_samples 183\tMetricSamples { cap: 183 }\n\
-cut\tc12hdrop\t''\tok\t1499\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
-cut\tc12hdrop\t''\tmax_samples 1499\tok\n\
-cut\tc12hdrop\t''\tmax_samples 1498\tMetricSamples { cap: 1498 }\n\
-cut\tc12hdrop\t't2'\tok\t1499\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
-cut\tc12hdrop\t't2'\tmax_samples 1499\tok\n\
-cut\tc12hdrop\t't2'\tmax_samples 1498\tMetricSamples { cap: 1498 }\n\
-cut\tc12htry2\t''\tok\t10080\t2\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate[declined: StatementTooLarge],series_resolution,rollup_route,rollup_piece,rollup_piece\n\
-cut\tc12htry2\t''\tmax_samples 10080\tok\n\
-cut\tc12htry2\t''\tmax_samples 10079\tMetricSamples { cap: 10079 }\n\
-cut\tc12htry2\t't2'\tok\t11520\t2\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate[declined: StatementTooLarge],series_resolution,rollup_route,rollup_piece,rollup_piece\n\
-cut\tc12htry2\t't2'\tmax_samples 11520\tok\n\
-cut\tc12htry2\t't2'\tmax_samples 11519\tMetricSamples { cap: 11519 }\n\
+full\tc12band\t''\tok\t24\t1\t6\td42682f3815f964d\trollup_lattice,series_resolution,rollup_route,pushed_aggregate\n\
+full\tc12band\t''\tmax_samples 24\tok\n\
+full\tc12band\t''\tmax_samples 23\tMetricSamples { cap: 23 }\n\
+full\tc12band\t't2'\tok\t28\t1\t7\tab6bbb65b5b2a7b3\trollup_lattice,series_resolution,rollup_route,pushed_aggregate\n\
+full\tc12band\t't2'\tmax_samples 28\tok\n\
+full\tc12band\t't2'\tmax_samples 27\tMetricSamples { cap: 27 }\n\
+full\tc12hdrop\t''\tok\t1443\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+full\tc12hdrop\t''\tmax_samples 1443\tok\n\
+full\tc12hdrop\t''\tmax_samples 1442\tMetricSamples { cap: 1442 }\n\
+full\tc12hdrop\t't2'\tok\t1443\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+full\tc12hdrop\t't2'\tmax_samples 1443\tok\n\
+full\tc12hdrop\t't2'\tmax_samples 1442\tMetricSamples { cap: 1442 }\n\
+full\tc12htry2\t''\tok\t1443\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+full\tc12htry2\t''\tmax_samples 1443\tok\n\
+full\tc12htry2\t''\tmax_samples 1442\tMetricSamples { cap: 1442 }\n\
+full\tc12htry2\t't2'\tok\t1443\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+full\tc12htry2\t't2'\tmax_samples 1443\tok\n\
+full\tc12htry2\t't2'\tmax_samples 1442\tMetricSamples { cap: 1442 }\n\
+cut\tc12band\t''\tok\t24\t1\t6\t3618ae8a47a76daa\trollup_lattice,series_resolution,rollup_route,pushed_aggregate\n\
+cut\tc12band\t''\tmax_samples 24\tok\n\
+cut\tc12band\t''\tmax_samples 23\tMetricSamples { cap: 23 }\n\
+cut\tc12band\t't2'\tok\t28\t1\t7\t4623a7d6ebab30db\trollup_lattice,series_resolution,rollup_route,pushed_aggregate\n\
+cut\tc12band\t't2'\tmax_samples 28\tok\n\
+cut\tc12band\t't2'\tmax_samples 27\tMetricSamples { cap: 27 }\n\
+cut\tc12hdrop\t''\tok\t1443\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+cut\tc12hdrop\t''\tmax_samples 1443\tok\n\
+cut\tc12hdrop\t''\tmax_samples 1442\tMetricSamples { cap: 1442 }\n\
+cut\tc12hdrop\t't2'\tok\t1443\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+cut\tc12hdrop\t't2'\tmax_samples 1443\tok\n\
+cut\tc12hdrop\t't2'\tmax_samples 1442\tMetricSamples { cap: 1442 }\n\
+cut\tc12htry2\t''\tok\t1443\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+cut\tc12htry2\t''\tmax_samples 1443\tok\n\
+cut\tc12htry2\t''\tmax_samples 1442\tMetricSamples { cap: 1442 }\n\
+cut\tc12htry2\t't2'\tok\t1443\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+cut\tc12htry2\t't2'\tmax_samples 1443\tok\n\
+cut\tc12htry2\t't2'\tmax_samples 1442\tMetricSamples { cap: 1442 }\n\
 ";
 
 /// T-Pcut-11's committed lines.
 const PC_INSTANT_WANT: &str = "\
-full\tc27\t''\tok\t3\t1\t1\td649dc06c604ac8c\tseries_resolution,rollup_route,pushed_aggregate\n\
-full\tc27\t't2'\tok\t3\t1\t1\tf41c105d39d7a251\tseries_resolution,rollup_route,pushed_aggregate\n\
-full\tc27or\t''\tok\t3\t1\t1\td649dc06c604ac8c\tseries_resolution,rollup_route,pushed_aggregate\n\
-full\tc27or\t't2'\tok\t3\t1\t1\tf41c105d39d7a251\tseries_resolution,rollup_route,pushed_aggregate\n\
-full\tc27miss\t''\tok\t3\t1\t1\td649dc06c604ac8c\tseries_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route\n\
-full\tc27miss\t't2'\tok\t3\t1\t1\tf41c105d39d7a251\tseries_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route\n\
+full\tc27\t''\tok\t1\t1\t1\td649dc06c604ac8c\tseries_resolution,rollup_route,pushed_aggregate\n\
+full\tc27\t't2'\tok\t1\t1\t1\tf41c105d39d7a251\tseries_resolution,rollup_route,pushed_aggregate\n\
+full\tc27or\t''\tok\t1\t1\t1\td649dc06c604ac8c\tseries_resolution,rollup_route,pushed_aggregate\n\
+full\tc27or\t't2'\tok\t1\t1\t1\tf41c105d39d7a251\tseries_resolution,rollup_route,pushed_aggregate\n\
+full\tc27miss\t''\tok\t1\t1\t1\td649dc06c604ac8c\tseries_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route\n\
+full\tc27miss\t't2'\tok\t1\t1\t1\tf41c105d39d7a251\tseries_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route\n\
 full\tc27j\t''\tok\t3\t1\t1\td9c3702489b671de\tseries_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate\n\
 full\tc27j\t't2'\tok\t3\t1\t1\t74da62ce6c2a69ce\tseries_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate\n\
 full\tc27ee\t''\tok\t0\t0\t1\t0d1e9f7facc939cd\tseries_resolution,rollup_route\n\
 full\tc27ee\t't2'\tok\t0\t0\t1\t0d1e9f7facc939cd\tseries_resolution,rollup_route\n\
-cut\tc27\t''\tok\t3\t1\t1\t2a5affd699f06fab\tseries_resolution,rollup_route,pushed_aggregate\n\
-cut\tc27\t't2'\tok\t3\t1\t1\t60dbb52803e6d4fa\tseries_resolution,rollup_route,pushed_aggregate\n\
-cut\tc27or\t''\tok\t3\t1\t1\t2a5affd699f06fab\tseries_resolution,rollup_route,pushed_aggregate\n\
-cut\tc27or\t't2'\tok\t3\t1\t1\t60dbb52803e6d4fa\tseries_resolution,rollup_route,pushed_aggregate\n\
-cut\tc27miss\t''\tok\t3\t1\t1\t2a5affd699f06fab\tseries_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route\n\
-cut\tc27miss\t't2'\tok\t3\t1\t1\t60dbb52803e6d4fa\tseries_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route\n\
+cut\tc27\t''\tok\t1\t1\t1\t2a5affd699f06fab\tseries_resolution,rollup_route,pushed_aggregate\n\
+cut\tc27\t't2'\tok\t1\t1\t1\t60dbb52803e6d4fa\tseries_resolution,rollup_route,pushed_aggregate\n\
+cut\tc27or\t''\tok\t1\t1\t1\t2a5affd699f06fab\tseries_resolution,rollup_route,pushed_aggregate\n\
+cut\tc27or\t't2'\tok\t1\t1\t1\t60dbb52803e6d4fa\tseries_resolution,rollup_route,pushed_aggregate\n\
+cut\tc27miss\t''\tok\t1\t1\t1\t2a5affd699f06fab\tseries_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route\n\
+cut\tc27miss\t't2'\tok\t1\t1\t1\t60dbb52803e6d4fa\tseries_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route\n\
 cut\tc27j\t''\tok\t3\t1\t1\td9c3702489b671de\tseries_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate\n\
 cut\tc27j\t't2'\tok\t3\t1\t1\t74da62ce6c2a69ce\tseries_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate\n\
 cut\tc27ee\t''\tok\t0\t0\t1\t0d1e9f7facc939cd\tseries_resolution,rollup_route\n\
@@ -4987,8 +4986,8 @@ cut\tc27ee\t't2'\tok\t0\t0\t1\t0d1e9f7facc939cd\tseries_resolution,rollup_route\
 
 /// **T-Pcut-1**: on both databases and tenants, every case answers main's
 /// in-process answer, bit for bit, at the plan's charge and statement
-/// count; the one-point tail c12p5tail answers at a cap of 2 and refuses
-/// at 1.
+/// count; the one-point tail c12p5tail has no point, so it is charged
+/// nothing and answers at a cap of 2 and of 1.
 #[tokio::test(flavor = "multi_thread")]
 async fn t_pcut_1_a_pushed_level_node_reports_its_built_point() {
     if skipping() {
@@ -5047,7 +5046,11 @@ async fn regenerate_p3cut_lines() {
 // names, both tenants. The expected lines are the base's (b3a34008), in
 // `golden/promql_compiler/p3b_answers.tsv`, written by
 // `regenerate_p3b_lines` on that build and never from the run under test,
-// but for 7b's text and settings, which step P5a's parentheses change.
+// but for 7b's text and settings, which step P5a's parentheses change, and
+// for the cases whose aggregate over `rate` stands by itself, which step
+// P8a sends with its series beside it at every cap: their charges,
+// statements and stages were recorded again there, with every answer the
+// base's but `late12`'s at cap 1 (T-P3b-2b).
 
 /// The database a P3b case reads.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -5120,8 +5123,6 @@ enum P3Want {
     Default,
     /// The base at the same cap.
     Same,
-    /// Its own test's values.
-    Own,
 }
 
 /// The sample caps a case runs at.
@@ -5251,7 +5252,7 @@ fn p3_golden() -> std::collections::BTreeMap<String, Vec<String>> {
 /// P3b's cases (plan-P3b §3, §4).
 fn p3_cases(end: i64) -> Vec<P3Case> {
     use P3Cap::{Fixed, HistDrop, Len, NoOthers, One, Over, Under};
-    use P3Want::{Default, Own, Same};
+    use P3Want::{Default, Same};
     let days = || cc_range(end, 48 * HOUR, 12 * MIN);
     let three = || cc_range(end, 72 * HOUR, 24 * MIN);
     let two_h = || cc_range(end, 2 * HOUR, MIN);
@@ -5512,15 +5513,14 @@ fn p3_cases(end: i64) -> Vec<P3Case> {
             matrix(),
             Listed([&[359, 360, 391, 392], &[419, 420, 451, 452]]),
         ),
-        // T-P3b-19: a listed node beside a lookup-backed one, the cap under
-        // both nodes and over the listed node's fallback; the sibling alone.
+        // T-P3b-19: two nodes, each with a list of its own; the second alone.
         new_case(
             "Sib",
             r#"sum by (i) (rate(m_total{job="x"}[24m])) or sum(rate(w_total[24m]))"#,
             three(),
             Short,
-            vec![(Under, Own)],
-            Listed([&[9_091, 9_092], &[9_106, 9_107]]),
+            vec![(Under, Same)],
+            Listed([&[25, 26], &[29, 30]]),
         ),
         new_case(
             "SibW",
@@ -6150,7 +6150,6 @@ fn p3_check(sel: &[(&str, &[&str])], what: &str) {
             .find(|(c, _)| c.label() == line.cap)
             .map_or(P3Want::Same, |(_, w)| *w);
         let base_cap = match want {
-            P3Want::Own => continue,
             P3Want::Default => "default",
             P3Want::Same => line.cap,
         };
@@ -6252,7 +6251,7 @@ fn p3_pushed(outcome: &P3Out) -> Vec<(&str, &str)> {
         .collect()
 }
 
-/// **T-P3b-1**: 12, 12j, 14 and 13p at `len`: the base's in-cap push
+/// **T-P3b-1**: 12, 12j, 14 and 13p at `len`: the push at the default cap
 /// (answers, charge, statements, stages), its node with its lists as
 /// tables, no decline, and the note naming each table with its rows;
 /// explain-only's `undetermined` holds the node's entry and no
@@ -6273,30 +6272,20 @@ async fn t_p3b_1_a_listed_node_over_the_cap_is_pushed_with_tables() {
         "T-P3b-1",
     );
     let mut failures = Vec::new();
-    for (id, holds, rows) in [
-        (
-            "12",
-            "fingerprint IN (SELECT fp FROM ids_lhs)",
-            ["ids_lhs (6 rows)", "ids_lhs (7 rows)"],
-        ),
-        (
-            "14",
-            "fingerprint IN (SELECT fp FROM ids_lhs)",
-            ["ids_lhs (6 rows)", "ids_lhs (7 rows)"],
-        ),
+    let one_list = "the series are sent beside the statement as an external table";
+    let each_list = "P3b: the series lists are sent beside the statement as external tables";
+    for (id, wording, rows) in [
+        ("12", one_list, ["ids_lhs (6 rows)", "ids_lhs (7 rows)"]),
+        ("14", one_list, ["ids_lhs (6 rows)", "ids_lhs (7 rows)"]),
         (
             "12j",
-            "fingerprint IN (SELECT fp FROM ids_lhs)",
+            each_list,
             [
                 "ids_lhs (6 rows), ids_rhs (6 rows)",
                 "ids_lhs (7 rows), ids_rhs (7 rows)",
             ],
         ),
-        (
-            "13p",
-            "(SELECT groupArray(fp) FROM ids_lhs) AS series_ids",
-            ["ids_lhs (300 rows)"; 2],
-        ),
+        ("13p", one_list, ["ids_lhs (300 rows)"; 2]),
     ] {
         if p3_left_out(id) {
             continue;
@@ -6304,13 +6293,10 @@ async fn t_p3b_1_a_listed_node_over_the_cap_is_pushed_with_tables() {
         for (tenant_index, org) in CC_TENANTS.iter().enumerate() {
             let outcome = p3_line(lines, id, "len", org);
             let pushed = p3_pushed(outcome);
-            let note = format!(
-                "P3b: the series lists are sent beside the statement as external tables: {}",
-                rows[tenant_index]
-            );
+            let note = format!("{wording}: {}", rows[tenant_index]);
             if outcome.stages.contains("declined") || pushed.len() != 1 {
                 failures.push(format!("{id} '{org}': stages {}", outcome.stages));
-            } else if !pushed[0].0.contains(holds) || pushed[0].1 != note {
+            } else if !pushed[0].0.contains("FROM ids_lhs") || pushed[0].1 != note {
                 failures.push(format!("{id} '{org}': note {:?}", pushed[0].1));
             }
         }
@@ -6340,9 +6326,10 @@ async fn t_p3b_1_a_listed_node_over_the_cap_is_pushed_with_tables() {
     assert!(failures.is_empty(), "T-P3b-1:\n{}", failures.join("\n"));
 }
 
-/// **T-P3b-2**: the same cases at cap 1, the lookup-backed, instant, raw
-/// and shape-B cases at `len`, and 12h at its node's no-others length keep
-/// the base's decline, charges and answers.
+/// **T-P3b-2**: at cap 1, or at `len`, a node with two sides, a raw one and
+/// an instant one over no function keep the base's decline, charges and
+/// answers; an aggregate over `rate` is sent with its series beside it,
+/// whatever finds them and whatever its grouping.
 #[tokio::test(flavor = "multi_thread")]
 async fn t_p3b_2_every_other_node_keeps_its_decline() {
     if skipping() {
@@ -6367,26 +6354,27 @@ async fn t_p3b_2_every_other_node_keeps_its_decline() {
         "T-P3b-2",
     );
     let mut failures = Vec::new();
-    for (id, cap) in [
-        ("12", "one"),
-        ("12j", "one"),
-        ("14", "one"),
-        ("13p", "one"),
-        ("13b", "len"),
-        ("13w", "len"),
-        ("13q", "len"),
-        ("15", "len"),
-        ("27", "len"),
-        ("11", "len"),
-        ("7b", "len"),
-        ("12h", "noothers"),
+    for (id, cap, declined) in [
+        ("12", "one", false),
+        ("12j", "one", true),
+        ("14", "one", false),
+        ("13p", "one", false),
+        ("13b", "len", false),
+        ("13w", "len", false),
+        ("13q", "len", false),
+        ("15", "len", false),
+        ("27", "len", false),
+        ("11", "len", true),
+        ("7b", "len", true),
+        ("12h", "noothers", false),
     ] {
         if p3_left_out(id) {
             continue;
         }
         for org in CC_TENANTS {
             let outcome = p3_line(lines, id, cap, org);
-            if !p3_too_large(outcome) || outcome.sent.iter().any(|s| s.starts_with('T')) {
+            let tabled = outcome.sent.iter().any(|sent| sent.starts_with('T'));
+            if p3_too_large(outcome) != declined || tabled == declined {
                 failures.push(format!("{id} {cap} '{org}': {}", outcome.stages));
             }
         }
@@ -6396,7 +6384,8 @@ async fn t_p3b_2_every_other_node_keeps_its_decline() {
 
 /// **T-P3b-2b**: on `late`, a list answers without the series landed after
 /// the cache's pass and a lookup with it: at `len` the table push is the
-/// base's in-cap list; at cap 1 the base's lookup.
+/// base's in-cap list; at cap 1 a node with two sides is the base's lookup,
+/// and an aggregate over `rate` keeps its list.
 #[tokio::test(flavor = "multi_thread")]
 async fn t_p3b_2b_a_table_holds_the_list_not_the_lookup() {
     if skipping() {
@@ -6408,7 +6397,7 @@ async fn t_p3b_2b_a_table_holds_the_list_not_the_lookup() {
         "T-P3b-2b",
     );
     let mut failures = Vec::new();
-    for id in ["late12", "late12j"] {
+    for (id, looked_up) in [("late12", false), ("late12j", true)] {
         if p3_left_out(id) {
             continue;
         }
@@ -6417,7 +6406,7 @@ async fn t_p3b_2b_a_table_holds_the_list_not_the_lookup() {
                 p3_line(lines, id, "len", org),
                 p3_line(lines, id, "one", org),
             );
-            if len.digest == one.digest || !p3_too_large(one) {
+            if (len.digest != one.digest) != looked_up || p3_too_large(one) != looked_up {
                 failures.push(format!(
                     "{id} '{org}': len {} one {}",
                     len.digest, one.digest
@@ -6429,7 +6418,7 @@ async fn t_p3b_2b_a_table_holds_the_list_not_the_lookup() {
 }
 
 /// **T-P3b-3**: the refusal moves with the charge: 12 `''` at `len` is
-/// refused at 181 and answered at 182; 12j `t2` at 31 and 32.
+/// refused at 23 and answered at 24; 12j `t2` at 31 and 32.
 #[tokio::test(flavor = "multi_thread")]
 async fn t_p3b_3_a_table_push_is_charged_as_the_in_cap_push() {
     if skipping() {
@@ -6437,15 +6426,15 @@ async fn t_p3b_3_a_table_push_is_charged_as_the_in_cap_push() {
     }
     let (lines, _) = p3_subject().await;
     let got = [
-        p3_budget(lines, "12", "len", "", 181),
-        p3_budget(lines, "12", "len", "", 182),
+        p3_budget(lines, "12", "len", "", 23),
+        p3_budget(lines, "12", "len", "", 24),
         p3_budget(lines, "12j", "len", "t2", 31),
         p3_budget(lines, "12j", "len", "t2", 32),
     ];
     assert_eq!(
         got,
         [
-            "MetricSamples { cap: 181 }",
+            "MetricSamples { cap: 23 }",
             "ok",
             "MetricSamples { cap: 31 }",
             "ok"
@@ -6454,7 +6443,7 @@ async fn t_p3b_3_a_table_push_is_charged_as_the_in_cap_push() {
     );
 }
 
-/// **T-P3b-12**: §3.2's rows at `len` are the base's in-cap push in both
+/// **T-P3b-12**: §3.2's rows at `len` are the push at the default cap in both
 /// tenants (status, charge, statements, stages, answers) and refused
 /// where it is at each budget; EE declines at staging at a cap of 4,000.
 #[tokio::test(flavor = "multi_thread")]
@@ -6491,7 +6480,7 @@ async fn t_p3b_12_each_side_kind_is_its_in_cap_push() {
 }
 
 /// **T-P3b-13**: with the levels 48 minutes behind, the table pushes
-/// answer as the base's in-cap pushes: no point after the built point,
+/// answer as the pushes at the default cap: no point after the built point,
 /// `or vector(0)` included.
 #[tokio::test(flavor = "multi_thread")]
 async fn t_p3b_13_a_table_push_is_cut_at_the_built_point() {
@@ -6581,9 +6570,9 @@ async fn t_p3b_15_the_match_error_follows_the_in_cap_node() {
     assert!(failures.is_empty(), "T-P3b-15:\n{}", failures.join("\n"));
 }
 
-/// **T-P3b-18**: beside a raw node the level node is pushed with its table
-/// and the raw node's statement and settings are the base's; beside a
-/// routed, listed selector it keeps the base's route.
+/// **T-P3b-18**: a level node beside a raw node, and beside a routed, listed
+/// selector: each node is one statement with its own series beside it, at
+/// `len` as at the default cap.
 #[tokio::test(flavor = "multi_thread")]
 async fn t_p3b_18_a_node_beside_another_selector() {
     if skipping() {
@@ -6591,82 +6580,50 @@ async fn t_p3b_18_a_node_beside_another_selector() {
     }
     let (lines, _) = p3_subject().await;
     p3_check(&[("Sraw", &["len"]), ("Sout", &["len"])], "T-P3b-18");
-    let golden = p3_golden();
     let mut failures = Vec::new();
-    for org in CC_TENANTS {
-        let outcome = p3_line(lines, "Sraw", "len", org);
-        let base = golden
-            .get(&p3_key("c2", "Sraw", "default", org, None))
-            .and_then(|f| f.get(6))
-            .cloned()
-            .unwrap_or_default();
-        let raw = |sent: &mut dyn Iterator<Item = String>| {
-            sent.filter(|s| s.starts_with('R')).collect::<Vec<_>>()
-        };
-        let got_raw = raw(&mut outcome.sent.iter().cloned());
-        let base_raw = raw(&mut base.split(',').map(str::to_string));
-        if got_raw != base_raw
-            || got_raw.len() != 1
-            || !outcome.sent.iter().any(|s| s.starts_with('T'))
-        {
-            failures.push(format!("Sraw '{org}': {:?}, base {base}", outcome.sent));
+    for id in ["Sraw", "Sout"] {
+        if p3_left_out(id) {
+            continue;
+        }
+        for org in CC_TENANTS {
+            let outcome = p3_line(lines, id, "len", org);
+            let tabled = outcome.sent.iter().filter(|sent| sent.starts_with('T'));
+            if tabled.count() != 2 || outcome.sent.len() != 2 {
+                failures.push(format!("{id} '{org}': {:?}", outcome.sent));
+            }
         }
     }
     assert!(failures.is_empty(), "T-P3b-18:\n{}", failures.join("\n"));
 }
 
-/// **T-P3b-19**: a listed node beside a lookup-backed one, the cap under
-/// both and over the listed node's fallback: the listed node is its in-cap
-/// push and the sibling keeps its decline (9,092 / 9,107 charged, three
-/// statements); refused one below; the sibling alone is the base's.
+/// **T-P3b-19**: two nodes the cache cannot list, at a cap under both: each
+/// looks its series up once and is sent with them beside it (26 / 30
+/// charged, four statements); refused one below; the second alone is as at
+/// the default cap.
 #[tokio::test(flavor = "multi_thread")]
 async fn t_p3b_19_each_node_takes_its_own_route() {
     if skipping() {
         return;
     }
     let (lines, _) = p3_subject().await;
-    p3_check(&[("Sib", &[]), ("SibW", &["under", "over"])], "T-P3b-19");
-    let golden = p3_golden();
+    p3_check(
+        &[("Sib", &["under"]), ("SibW", &["under", "over"])],
+        "T-P3b-19",
+    );
     let mut failures = Vec::new();
-    for (org, charge) in [("", 9_092u64), ("t2", 9_107)] {
+    for (org, charge) in [("", 26u64), ("t2", 30)] {
         let outcome = p3_line(lines, "Sib", "under", org);
-        let base = golden
-            .get(&p3_key("c2", "Sib", "under", org, None))
-            .cloned()
-            .unwrap_or_default();
-        let base_sent: Vec<&str> = base
-            .get(6)
-            .map(|s| s.split(',').collect())
-            .unwrap_or_default();
-        let pushed = p3_pushed(outcome);
-        let declines = outcome
-            .stages
-            .matches("pushed_aggregate[declined: StatementTooLarge]")
-            .count();
-        let pieces = outcome.stages.matches("rollup_piece").count();
-        let tabled = pushed.len() == 1 && pushed[0].1.starts_with("P3b: the series lists");
-        let others: Vec<&String> = outcome
-            .sent
-            .iter()
-            .filter(|s| !s.starts_with('T'))
-            .collect();
-        let kept = others.iter().all(|s| base_sent.contains(&s.as_str()));
-        if (outcome.status.as_str(), outcome.charge, outcome.statements) != ("ok", charge, 3)
-            || base.get(4).map(String::as_str) != Some(outcome.digest.as_str())
-            || declines != 1
-            || pieces != 1
-            || !tabled
-            || others.len() != 2
-            || !kept
+        let sent_as = |kind: char| {
+            let of_kind = outcome.sent.iter().filter(|sent| sent.starts_with(kind));
+            of_kind.count()
+        };
+        if (outcome.status.as_str(), outcome.charge) != ("ok", charge)
+            || (sent_as('R'), sent_as('T'), outcome.statements) != (2, 2, 4)
+            || outcome.stages.contains("declined")
         {
             failures.push(format!(
-                "Sib '{org}': {} {}/{} {} stages {} sent {:?}, base {base:?}",
-                outcome.status,
-                outcome.charge,
-                outcome.statements,
-                outcome.digest,
-                outcome.stages,
-                outcome.sent
+                "Sib '{org}': {} {} stages {} sent {:?}",
+                outcome.status, outcome.charge, outcome.stages, outcome.sent
             ));
         }
         let (below, at) = (
@@ -6698,8 +6655,8 @@ async fn regenerate_p3b_lines() {
 // ===== P4e: the push flag removed ==========================================
 
 /// **T-P4e-8**: the default engine pushes: `sum(rate(m_total{job="x"}[5m]))`
-/// over 1 h at 60 s is one pushed statement charging 62 in both tenants,
-/// refused at `max_samples` 61 and answered at 62.
+/// over 1 h at 60 s is one pushed statement charging 1 in both tenants, its
+/// one run of points, refused at `max_samples` 0 and answered at 1.
 #[tokio::test(flavor = "multi_thread")]
 async fn t_p4e_8_the_default_engine_pushes() {
     if skipping() {
@@ -6714,7 +6671,7 @@ async fn t_p4e_8_the_default_engine_pushes() {
     let mut failures = Vec::new();
     for org in CC_TENANTS {
         let tenant = cc_tenant(org);
-        for (cap, answers) in [(None, true), (Some(61u64), false), (Some(62), true)] {
+        for (cap, answers) in [(None, true), (Some(0u64), false), (Some(1), true)] {
             let mut cfg = engine_config(&fixture.db);
             if let Some(c) = cap {
                 cfg.max_samples = c;
@@ -6740,7 +6697,7 @@ async fn t_p4e_8_the_default_engine_pushes() {
                     }
                 }
                 (Err(e), false) => {
-                    if !format!("{e:?}").contains("MetricSamples { cap: 61 }") {
+                    if !format!("{e:?}").contains("MetricSamples { cap: 0 }") {
                         failures.push(format!("'{org}' {cap:?}: {e:?}"));
                     }
                 }
@@ -6758,7 +6715,7 @@ async fn t_p4e_8_the_default_engine_pushes() {
         .query_with_facts(&tenant, &expr, &params)
         .await
         .expect("the default answers");
-        if facts.charged_samples != 62 {
+        if facts.charged_samples != 1 {
             failures.push(format!("'{org}': charge {}", facts.charged_samples));
         }
     }
@@ -10615,13 +10572,14 @@ fn p4b_reads_level(sql: &str) -> bool {
 
 /// A statement's kind (sweep §5): `node`, `routed list`, `routed lookup`,
 /// `re-read list`, `re-read lookup`, `label lookup`, a sample read
-/// (`float`, `histogram`, `paired`), main's raw pushes (`raw instant push`,
-/// `raw range push`), or `other`.
+/// (`float`, `histogram`, `paired`), the raw pushes (`raw instant push`,
+/// `raw range push`), an aggregate over `rate` at a level (`level range
+/// push`), or `other`.
 fn p4b_kind(sql: &str) -> &'static str {
     let lookup = sql.contains("FROM metric_series_dist");
     if p4b_is_node(sql) {
         "node"
-    } else if sql.starts_with("SELECT fingerprint, any(name)") {
+    } else if sql.starts_with("SELECT fingerprint, any(name)") || sql.contains(" AS key FROM (") {
         "label lookup"
     } else if sql.starts_with("WITH ifNull(") && sql.contains(") AS hist_n") && p4b_reads_level(sql)
     {
@@ -10642,8 +10600,12 @@ fn p4b_kind(sql: &str) -> &'static str {
         "float"
     } else if sql.starts_with("SELECT fingerprint, unix_milli, schema") {
         "histogram"
-    } else if sql.contains(" AS range_ms") {
-        "raw range push"
+    } else if sql.contains("FROM ids_lhs) AS series,") {
+        if p4b_reads_level(sql) {
+            "level range push"
+        } else {
+            "raw range push"
+        }
     } else if sql.contains(" AS lookback") && sql.contains(" 1 AS grid_n") {
         "raw instant push"
     } else if sql.starts_with("WITH ") && sql.contains(" AS lookback") && !p4b_reads_level(sql) {
@@ -11096,7 +11058,8 @@ fn p4b_declared(db: &str, id: &str, org: &str) -> Option<(u64, usize)> {
         "b4gaptail" => (4, 1),
         "b2one" | "b11" => (1, 1),
         "b11i" => (4, 1),
-        "b11c" => (3, 2),
+        // Issue #989 step P8a: its aggregate over `rate` is charged its runs.
+        "b11c" => (2, 2),
         // Issue #989 step P9: a kept level instant pushed again raw
         // (plan-P9 §F).
         "b9" => (1, 2),
@@ -11781,7 +11744,7 @@ fn p5c_cases(anchor: i64) -> Vec<P5cCase> {
             "avg by (i) (rate(w_total[5m]) * 60)",
             raw(),
             true,
-            1,
+            2,
             Some("groupArray((v * 60.0))"),
         ),
         (
@@ -11813,7 +11776,7 @@ fn p5c_cases(anchor: i64) -> Vec<P5cCase> {
             "sum(1 / rate(w_total[12m]))",
             level(),
             true,
-            1,
+            2,
             Some("(1.0 / v)"),
         ),
         (
@@ -11821,7 +11784,7 @@ fn p5c_cases(anchor: i64) -> Vec<P5cCase> {
             r#"sum by (i) (rate({job="x",i=~".+"}[5m]) * 8)"#,
             raw(),
             false,
-            1,
+            2,
             Some("groupArray((v * 8.0))"),
         ),
         (
@@ -11851,14 +11814,13 @@ fn p5c_cases(anchor: i64) -> Vec<P5cCase> {
             4,
             Some("(v * 2.0) AS v"),
         ),
-        // The members looked up in the statement, where a read in asks for
-        // them first.
+        // The lookup first, the node, then the read in.
         (
             "rate looked up, histogram",
             "count(rate(h[5m]) * 8)",
             raw(),
             true,
-            2,
+            3,
             Some("groupArray((v * 8.0))"),
         ),
         // At most 256 series: a lookup, the listed node, the read in.
@@ -11870,7 +11832,7 @@ fn p5c_cases(anchor: i64) -> Vec<P5cCase> {
             3,
             Some("(v * 2.0) AS v"),
         ),
-        // Some of a name's series: looked up in the statement, not written.
+        // Some of a name's series: listed, as all of them are.
         (
             "rate raw, some of the series",
             r#"sum(rate(gs{i="a"}[5m]) * 8)"#,
@@ -12055,7 +12017,7 @@ async fn p5c_ask(
         // Explain says where the members are looked up.
         let looked_up = match *name {
             "no name" => "read in the pushed statement",
-            "rate raw looked up" => "lookup inside: pushed raw aggregate",
+            "rate raw looked up" => "label lookup: ",
             _ => "",
         };
         let told = explain.stages.iter().any(|stage| {
@@ -12130,11 +12092,11 @@ async fn t_p5c_8_a_number_inside_answers_the_evaluator_on_the_cluster() {
             "one number, one none" => [nodes.len(), holding(text)] == [2, 1],
             _ => !nodes.is_empty() && holding(text) == nodes.len(),
         });
-        // Members looked up in it: such a statement waits for no replica.
+        // Its series are listed, so the statement waits for a replica.
         let waits = sent
             .iter()
             .any(|statement| statement.settings.contains("max_replica_delay"));
-        let settled = *name != "rate raw, some of the series" || !waits;
+        let settled = *name != "rate raw, some of the series" || waits;
         if sent.len() != *statements || !held || !settled {
             let texts: Vec<&str> = sent.iter().map(|one| one.query.as_str()).collect();
             failures.push(format!(
@@ -12144,30 +12106,29 @@ async fn t_p5c_8_a_number_inside_answers_the_evaluator_on_the_cluster() {
             ));
         }
     }
-    // A range function at a level: two rows that count histogram samples,
-    // the level's and the window's end, also when a filter leaves no other.
+    // A range function at a level: the counts of histogram samples and the
+    // built time are charged nothing, so a filter that leaves no point is
+    // answered at any cap.
     let level = cc_range(anchor, 4 * HOUR, MIN);
     for query in [
         "sum(rate(w_total[12m]) * 8 > Inf)",
         "count without (job) (increase(w_total[12m]) > Inf)",
     ] {
         let expr = parse(query).expect("parses");
-        for (org, cap) in CC_TENANTS.iter().flat_map(|org| [(org, 2), (org, 1)]) {
+        for (org, cap) in CC_TENANTS.iter().flat_map(|org| [(org, 1), (org, 0)]) {
             let mut config = engine_config(&landed.fixture.db);
             config.max_samples = cap;
             let answer = p5c_engine(&landed, &landed.warm, anchor, config)
                 .await
                 .query(&cc_tenant(org), &expr, &level)
                 .await;
-            let told = format!("MetricSamples {{ cap: {cap} }}");
-            let refused = matches!(&answer, Err(error) if format!("{error:?}").contains(&told));
-            if (cap == 2 && answer.is_err()) || (cap == 1 && !refused) {
+            if answer.is_err() {
                 failures.push(format!("{query} '{org}' at {cap}: {answer:?}"));
             }
         }
     }
     // A series registered since the cache was filled: some of a name's
-    // series are looked up in the statement, which counts it already.
+    // series are listed, so neither way counts it yet.
     let expr = parse(r#"count(rate(gs{i=~"a|e"}[5m]) * 8)"#).expect("parses");
     let unseen = [CcSeries {
         metric: "gs",
@@ -12180,7 +12141,7 @@ async fn t_p5c_8_a_number_inside_answers_the_evaluator_on_the_cluster() {
     for org in CC_TENANTS {
         cc_register(&landed.fixture, org, &unseen).await;
         cc_land_samples(&landed.fixture, org, &unseen, "toFloat64(n)", "1").await;
-        for (push, want) in [(true, 2.0), (false, 1.0)] {
+        for push in [true, false] {
             let config = engine_config(&landed.fixture.db);
             let engine = p5c_engine(&landed, &landed.warm, anchor, config).await;
             let engine = if push { engine } else { engine.without_push() };
@@ -12188,7 +12149,7 @@ async fn t_p5c_8_a_number_inside_answers_the_evaluator_on_the_cluster() {
                 .query(&cc_tenant(org), &expr, &cc_instant(anchor))
                 .await;
             let counted = matches!(&answer, Ok((QueryResult::Vector(samples), _))
-                if samples.len() == 1 && samples[0].value == want);
+                if samples.len() == 1 && samples[0].value == 1.0);
             if !counted {
                 failures.push(format!("a new series '{org}' {push}: {answer:?}"));
             }
@@ -12363,14 +12324,14 @@ const P4B_LAG_SET: [&str; 3] = [
 ];
 
 /// Whether a statement of `kind` keeps the lag settings (plan-P4b §6,
-/// settings by kind): a routed list, a node, a listed raw push, a listed re-read
+/// settings by kind): a routed list, a node, a listed push, a listed re-read
 /// and the sample reads do; a routed lookup, a lookup re-read and a label lookup
 /// carry none.
 fn p4b_keeps_lag(kind: &str, sql: &str) -> Option<bool> {
     match kind {
         "node" | "routed list" | "re-read list" | "float" | "histogram" | "paired" => Some(true),
         "routed lookup" | "re-read lookup" | "label lookup" => Some(false),
-        "raw range push" | "raw instant push" => Some(true),
+        "raw range push" | "level range push" | "raw instant push" => Some(true),
         // Listed, its series are a literal set; looked up inside, they come
         // from a nested read of the series table (docs/configuration.md).
         "raw grouped push" => Some(!sql.contains("metric_series")),
@@ -12426,6 +12387,7 @@ async fn t_p4b_4_each_statement_kind_keeps_its_settings() {
         "float",
         "histogram",
         "paired",
+        "raw range push",
     ] {
         if p4b_only().is_none() && kinds.get(kind).copied().unwrap_or(0) == 0 {
             failures.push(format!("no {kind} statement was sent"));
@@ -14077,16 +14039,18 @@ const P9_CASES: [(&str, &str, bool, P4Db); 16] = [
 
 /// plan-P9 §A, a case's uncapped charge, statement count and lag record
 /// (each statement's `max_replica_delay_for_distributed_queries`, `-`
-/// when not sent, sorted), on the base and after the change, by tenant.
+/// when not sent, sorted), on the base and after the change, by tenant. The
+/// charges after are step P8a's: an aggregate over `rate` is charged its
+/// runs.
 #[allow(clippy::type_complexity)]
 fn p9_declared(id: &str, org: &str) -> ((u64, usize, &'static str), (u64, usize, &'static str)) {
     let t2 = org == "t2";
     match id {
         "k1" | "k12" => (
             (if t2 { 11_362 } else { 9_942 }, 3, "5,5,5"),
-            (1_769, 3, "5,5,5"),
+            (1_423, 3, "5,5,5"),
         ),
-        "k3" => ((1_421_422, 3, "5,5,5"), (1_769, 3, "5,5,5")),
+        "k3" => ((1_421_422, 3, "5,5,5"), (1_623, 3, "5,5,5")),
         "k5" => ((2_841_422, 4, "5,5,5,5"), (1_769, 3, "-,5,5")),
         "k6" => (
             (if t2 { 21_302 } else { 18_462 }, 4, "-,5,5,5"),
@@ -14098,22 +14062,22 @@ fn p9_declared(id: &str, org: &str) -> ((u64, usize, &'static str), (u64, usize,
         ),
         "k8" => (
             (if t2 { 11_364 } else { 9_944 }, 4, "5,5,5,5"),
-            (1_771, 4, "5,5,5,5"),
+            (1_423, 4, "5,5,5,5"),
         ),
-        "k7" => ((1_422, 2, "5,5"), (1_422, 2, "5,5")),
-        "k9" => ((42, 2, "5,5"), (42, 2, "5,5")),
+        "k7" => ((1_422, 2, "5,5"), (1_420, 2, "5,5")),
+        "k9" => ((42, 2, "5,5"), (41, 2, "5,5")),
         "k10" => {
             let charge = if t2 { 2_833 } else { 2_478 };
-            ((charge, 2, "5,5"), (charge, 2, "5,5"))
+            ((charge, 2, "5,5"), (charge - 302, 2, "5,5"))
         }
         "k2b" => (
             (if t2 { 11_362 } else { 9_942 }, 3, "5,5,5"),
-            (if t2 { 3_845 } else { 3_499 }, 3, "5,5,5"),
+            (if t2 { 1_441 } else { 1_438 }, 3, "5,5,5"),
         ),
-        "k4b" => ((1_421_422, 3, "5,5,5"), (2_461, 3, "5,5,5")),
+        "k4b" => ((1_421_422, 3, "5,5,5"), (2_043, 3, "5,5,5")),
         "k13b" => (
             (if t2 { 21_304 } else { 18_464 }, 5, "5,5,5,5,5"),
-            (if t2 { 4_194 } else { 3_848 }, 5, "5,5,5,5,5"),
+            (if t2 { 1_442 } else { 1_439 }, 5, "5,5,5,5,5"),
         ),
         "k14b" => ((7_020, 3, "5,5,5"), (2_804, 3, "5,5,5")),
         "k15" => ((1_400, 2, "5,5"), (1, 2, "5,5")),
@@ -14121,12 +14085,6 @@ fn p9_declared(id: &str, org: &str) -> ((u64, usize, &'static str), (u64, usize,
         other => panic!("{other}: not a P9 case"),
     }
 }
-
-/// The cases whose request reads no native histogram's routed statement
-/// or none that turns it raw: every field equal to the base's (k7's node
-/// declines on its own histograms, as on the base; k9 is an instant; k10
-/// has no histogram).
-const P9_UNMOVED: [&str; 3] = ["k7", "k9", "k10"];
 
 /// plan-P9 §A.1's statement caps that apply to a case, by tenant, beside
 /// the default: each band edge's two sides. The one edge §A's cases reach
@@ -14503,6 +14461,34 @@ fn p9_lines<'b>(block: &'b str, prefix: &str) -> Vec<&'b str> {
     block.lines().filter(|l| l.starts_with(prefix)).collect()
 }
 
+/// What `block`'s lines starting `prefix` hold, a phase's statements each
+/// apart.
+fn p9_parts<'b>(block: &'b str, prefix: &str) -> Vec<&'b str> {
+    p9_lines(block, prefix)
+        .into_iter()
+        .flat_map(|line| line.trim_start_matches(prefix).split("; "))
+        .collect()
+}
+
+/// Whether `change` is `base` but for the aggregates over `rate`, which step
+/// P8a writes: each is one part for one, called `other` or a raw push in the
+/// base's lines.
+fn p9_alike_beside_ranges(base: &[&str], change: &[&str]) -> bool {
+    let mut left = base.to_vec();
+    let mut ranges = 0;
+    for part in change {
+        match left.iter().position(|before| before == part) {
+            Some(at) => drop(left.remove(at)),
+            None if part.contains(" range push:") => ranges += 1,
+            None => return false,
+        }
+    }
+    left.len() == ranges
+        && left
+            .iter()
+            .all(|before| before.contains("other:") || before.contains("raw range push:"))
+}
+
 /// Writes the record's lines, tagged `P9_TAG` (`base` or `p9`), to
 /// `P9_OUT`: `p9_statements.tsv` is the base's lines (recorded on step
 /// 9a) then the change's.
@@ -14531,9 +14517,9 @@ async fn regenerate_p9_lines() {
 /// every run the explained request's status and statements are the plain
 /// request's. Against the base's committed lines (recorded on step 9a):
 /// the answers, the explain-only listing and both requests' first phase
-/// are the base's in every run; the charge, statement count and lag record move
-/// as §A declares, both builds pinned; k7, k9 and k10 equal the base's
-/// field for field.
+/// are the base's in every run, but for the aggregates over `rate`, whose
+/// statement and charge are step P8a's; the charge, statement count and lag
+/// record move as §A declares, both builds pinned.
 #[tokio::test(flavor = "multi_thread")]
 async fn t_p9_9_each_case_against_the_base() {
     if skipping() {
@@ -14617,15 +14603,6 @@ async fn t_p9_9_each_case_against_the_base() {
                 .collect()
         };
         let (hb, hw) = (head(base_block), head(want_block));
-        if P9_UNMOVED.contains(&id) {
-            if base_block != want_block {
-                failures.push(format!(
-                    "{key}: not the base's: {}",
-                    p4a_first_diff(want_block, base_block).unwrap_or_default()
-                ));
-            }
-            continue;
-        }
         // Status, series count and answer digest: the base's (a capped
         // run at the build's own charge, or one below it, whose cap is the
         // build's own).
@@ -14640,8 +14617,11 @@ async fn t_p9_9_each_case_against_the_base() {
             "phase\t0\t",
             "explain_phase\t0\t",
         ] {
-            if p9_lines(base_block, prefix) != p9_lines(want_block, prefix) {
-                failures.push(format!("{key}: `{prefix}` lines differ from the base's"));
+            let (before, change) = (p9_parts(base_block, prefix), p9_parts(want_block, prefix));
+            if !p9_alike_beside_ranges(&before, &change) {
+                failures.push(format!(
+                    "{key}: `{prefix}` lines differ from the base's: {before:?} / {change:?}"
+                ));
             }
         }
         if let (Some(eb), Some(ew)) = (

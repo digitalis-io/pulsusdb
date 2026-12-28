@@ -1502,8 +1502,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "c0330450f5f7\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
-            note: None,
+            sql: "0f09aae2d8cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (6 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -1600,7 +1602,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-c0330450f5f7	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+0f09aae2d8cb	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 8	tenant 't2': sum by (i) (rate(m_total{job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -1613,8 +1615,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "93a74b69ddd2\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
-            note: None,
+            sql: "8ac319d122d4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (7 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -1711,7 +1715,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-93a74b69ddd2	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+8ac319d122d4	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["'t2'", "'t2'"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 9	tenant '': sum by (i) (rate(m_total{job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -1719,15 +1723,17 @@ PlanExplain {
     stages: [
         ExplainStage {
             name: "series_resolution",
-            sql: "098341da9a0c\tlabel lookup: made inside a statement below",
+            sql: "cf354449bf88\tSELECT fingerprint, '?' AS metric_name, arrayFilter(kv -> kv.0 IN ('?'), JSONExt",
             note: Some(
-                "OutOfWindow; lookup inside: pushed raw aggregate",
+                "OutOfWindow; label lookup: 6 series",
             ),
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "f4ca27233286\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
-            note: None,
+            sql: "0f09aae2d8cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (6 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -1823,8 +1829,9 @@ PlanExplain {
     ],
     fetch_started: true,
 }
--- statements 1
-f4ca27233286	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+-- statements 2
+0f09aae2d8cb	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+cf354449bf88	SELECT fingerprint, '?' AS metric_name, arrayFilter(kv -> kv.0 IN ('?'), JSONExt	["''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 9	tenant 't2': sum by (i) (rate(m_total{job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -1832,15 +1839,17 @@ PlanExplain {
     stages: [
         ExplainStage {
             name: "series_resolution",
-            sql: "098341da9a0c\tlabel lookup: made inside a statement below",
+            sql: "1e18d4fd39cb\tSELECT fingerprint, '?' AS metric_name, arrayFilter(kv -> kv.0 IN ('?'), JSONExt",
             note: Some(
-                "OutOfWindow; lookup inside: pushed raw aggregate",
+                "OutOfWindow; label lookup: 7 series",
             ),
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "63d954a8b1f8\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
-            note: None,
+            sql: "8ac319d122d4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (7 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -1936,8 +1945,9 @@ PlanExplain {
     ],
     fetch_started: true,
 }
--- statements 1
-63d954a8b1f8	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+-- statements 2
+1e18d4fd39cb	SELECT fingerprint, '?' AS metric_name, arrayFilter(kv -> kv.0 IN ('?'), JSONExt	["'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+8ac319d122d4	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["'t2'", "'t2'"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 10	tenant '': sum(rate(w_total[5m]))
 -- explain
 PlanExplain {
@@ -1950,8 +1960,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "6df2d69022d2\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], ",
-            note: None,
+            sql: "0f09aae2d8cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -2048,7 +2060,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-6df2d69022d2	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], 	["''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+0f09aae2d8cb	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 10	tenant 't2': sum(rate(w_total[5m]))
 -- explain
 PlanExplain {
@@ -2061,8 +2073,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "bc43f8143e2f\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], ",
-            note: None,
+            sql: "8ac319d122d4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -2159,7 +2173,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-bc43f8143e2f	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], 	["'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+8ac319d122d4	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["'t2'", "'t2'"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 11	tenant '': sum(rate(m_total{job="x"}[5m]) / rate(n_total{job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -2530,8 +2544,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "c23b129c294f\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      ifNull((SELECT count() F",
-            note: None,
+            sql: "2813229a3eb0\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (6 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -2549,7 +2565,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-c23b129c294f	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      ifNull((SELECT count() F	["''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+2813229a3eb0	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["''", "''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 12	tenant 't2': sum by (i) (rate(m_total{job="x"}[12m]))
 -- explain
 PlanExplain {
@@ -2576,8 +2592,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "64cb7c89aebf\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      ifNull((SELECT count() F",
-            note: None,
+            sql: "76f5521e8a6b\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (7 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -2595,7 +2613,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-64cb7c89aebf	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      ifNull((SELECT count() F	["'t2'", "'t2'", "''", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+76f5521e8a6b	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["'t2'", "'t2'", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 13	tenant '': sum(rate(w_total[24m]))
 -- explain
 PlanExplain {
@@ -2622,8 +2640,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "3f59f5ad8e35\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      CAST(['?'], '?') AS seri",
-            note: None,
+            sql: "2813229a3eb0\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -2641,7 +2661,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-3f59f5ad8e35	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      CAST(['?'], '?') AS seri	["''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+2813229a3eb0	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["''", "''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 13	tenant 't2': sum(rate(w_total[24m]))
 -- explain
 PlanExplain {
@@ -2668,8 +2688,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "67e41d569360\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      CAST(['?'], '?') AS seri",
-            note: None,
+            sql: "76f5521e8a6b\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -2687,7 +2709,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-67e41d569360	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      CAST(['?'], '?') AS seri	["'t2'", "'t2'", "''", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+76f5521e8a6b	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["'t2'", "'t2'", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 14	tenant '': sum by (i) (rate(m_total{job="x"}[12m]))
 -- explain
 PlanExplain {
@@ -2702,7 +2724,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "series_resolution",
-            sql: "4c0117182edb\tSELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels FROM (  ",
+            sql: "cf354449bf88\tSELECT fingerprint, '?' AS metric_name, arrayFilter(kv -> kv.0 IN ('?'), JSONExt",
             note: Some(
                 "OutOfWindow; label lookup: 6 series",
             ),
@@ -2716,8 +2738,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "c23b129c294f\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      ifNull((SELECT count() F",
-            note: None,
+            sql: "2813229a3eb0\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (6 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -2735,8 +2759,8 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 2
-4c0117182edb	SELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels FROM (  	["''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-c23b129c294f	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      ifNull((SELECT count() F	["''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+2813229a3eb0	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["''", "''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+cf354449bf88	SELECT fingerprint, '?' AS metric_name, arrayFilter(kv -> kv.0 IN ('?'), JSONExt	["''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 14	tenant 't2': sum by (i) (rate(m_total{job="x"}[12m]))
 -- explain
 PlanExplain {
@@ -2751,7 +2775,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "series_resolution",
-            sql: "ab324788d8a2\tSELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels FROM (  ",
+            sql: "1e18d4fd39cb\tSELECT fingerprint, '?' AS metric_name, arrayFilter(kv -> kv.0 IN ('?'), JSONExt",
             note: Some(
                 "OutOfWindow; label lookup: 7 series",
             ),
@@ -2765,8 +2789,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "64cb7c89aebf\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      ifNull((SELECT count() F",
-            note: None,
+            sql: "76f5521e8a6b\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (7 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -2784,8 +2810,8 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 2
-64cb7c89aebf	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      ifNull((SELECT count() F	["'t2'", "'t2'", "''", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-ab324788d8a2	SELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels FROM (  	["'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+1e18d4fd39cb	SELECT fingerprint, '?' AS metric_name, arrayFilter(kv -> kv.0 IN ('?'), JSONExt	["'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+76f5521e8a6b	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["'t2'", "'t2'", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 15	tenant '': sum(rate(w_total[24m]))
 -- explain
 PlanExplain {
@@ -2800,9 +2826,9 @@ PlanExplain {
         },
         ExplainStage {
             name: "series_resolution",
-            sql: "098341da9a0c\tlabel lookup: made inside a statement below",
+            sql: "65498baf00a8\tSELECT fingerprint, '?' AS metric_name, CAST([], '?') AS key FROM ( SELECT finge",
             note: Some(
-                "OutOfWindow; lookup inside: over 128 held",
+                "OutOfWindow; label lookup: 300 series",
             ),
         },
         ExplainStage {
@@ -2814,8 +2840,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "8c6b8e3c133c\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      (SELECT groupUniqArray(f",
-            note: None,
+            sql: "2813229a3eb0\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -2832,8 +2860,9 @@ PlanExplain {
     ],
     fetch_started: true,
 }
--- statements 1
-8c6b8e3c133c	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      (SELECT groupUniqArray(f	["''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+-- statements 2
+2813229a3eb0	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["''", "''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+65498baf00a8	SELECT fingerprint, '?' AS metric_name, CAST([], '?') AS key FROM ( SELECT finge	["''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 15	tenant 't2': sum(rate(w_total[24m]))
 -- explain
 PlanExplain {
@@ -2848,9 +2877,9 @@ PlanExplain {
         },
         ExplainStage {
             name: "series_resolution",
-            sql: "098341da9a0c\tlabel lookup: made inside a statement below",
+            sql: "3d753fcf6d37\tSELECT fingerprint, '?' AS metric_name, CAST([], '?') AS key FROM ( SELECT finge",
             note: Some(
-                "OutOfWindow; lookup inside: over 128 held",
+                "OutOfWindow; label lookup: 300 series",
             ),
         },
         ExplainStage {
@@ -2862,8 +2891,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "049239b0f608\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      (SELECT groupUniqArray(f",
-            note: None,
+            sql: "76f5521e8a6b\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -2880,8 +2911,9 @@ PlanExplain {
     ],
     fetch_started: true,
 }
--- statements 1
-049239b0f608	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      (SELECT groupUniqArray(f	["'t2'", "'t2'", "'t2'", "'t2'", "''", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+-- statements 2
+3d753fcf6d37	SELECT fingerprint, '?' AS metric_name, CAST([], '?') AS key FROM ( SELECT finge	["'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+76f5521e8a6b	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["'t2'", "'t2'", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 16	tenant '': g{job="x"}
 -- explain
 PlanExplain {
@@ -3086,8 +3118,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "6a8904f803d3\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
-            note: None,
+            sql: "0f09aae2d8cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (1 rows)",
+            ),
         },
         ExplainStage {
             name: "pushed_aggregate",
@@ -3196,8 +3230,8 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 2
+0f09aae2d8cb	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 160c680c91d6	(SELECT toUInt8(0) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], '?	["''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-6a8904f803d3	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 18	tenant 't2': sum(rate(h[5m]))
 -- explain
 PlanExplain {
@@ -3210,8 +3244,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "98f41a4205d8\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
-            note: None,
+            sql: "8ac319d122d4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (1 rows)",
+            ),
         },
         ExplainStage {
             name: "pushed_aggregate",
@@ -3321,7 +3357,7 @@ PlanExplain {
 }
 -- statements 2
 03394ba81784	(SELECT toUInt8(0) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], '?	["'t2'", "'t2'"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-98f41a4205d8	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+8ac319d122d4	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["'t2'", "'t2'"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 19	tenant '': info(m_total{job="x"})
 -- statements 0
 === case 19	tenant 't2': info(m_total{job="x"})
@@ -3372,8 +3408,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "b0e8a2252b37\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      CAST(['?'], '?') AS seri",
-            note: None,
+            sql: "33e8641ab676\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (4000 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -3391,7 +3429,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-8ce4a67f0afd	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      CAST(['?'	[]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+33e8641ab676	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["''", "''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 24	tenant 't2': sum(rate(w904_total[5m]))
 -- explain
 PlanExplain {
@@ -3418,8 +3456,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "b73426029d20\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      CAST(['?'], '?') AS seri",
-            note: None,
+            sql: "dfda7dfbcdab\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (4000 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -3437,7 +3477,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-8ce4a67f0afd	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      CAST(['?'	[]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+dfda7dfbcdab	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["'t2'", "'t2'", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 26	tenant '': m_total{job="x"}
 -- explain
 PlanExplain {
@@ -3617,8 +3657,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "9964fd239fe4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      ifNull((SELECT count() F",
-            note: None,
+            sql: "46416c9e1237\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (6 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -3636,7 +3678,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-9964fd239fe4	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      ifNull((SELECT count() F	["''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+46416c9e1237	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["''", "''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 27	tenant 't2': sum(rate(m_total{job="x"}[3h]))
 -- explain
 PlanExplain {
@@ -3656,8 +3698,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "6d56060cd6d1\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      ifNull((SELECT count() F",
-            note: None,
+            sql: "373eb2b1556b\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (7 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -3675,7 +3719,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-6d56060cd6d1	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      ifNull((SELECT count() F	["'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+373eb2b1556b	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["'t2'", "'t2'", "'t2'"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 28	tenant '': sum(rate({job="w"}[5m]))
 -- explain
 PlanExplain {
@@ -3683,13 +3727,17 @@ PlanExplain {
     stages: [
         ExplainStage {
             name: "series_resolution",
-            sql: "0d4723843efc\tlabel index: read in the pushed statement (name-less selector, cap 0)",
-            note: None,
+            sql: "7f860633926f\tSELECT fingerprint, metric_name, CAST([], '?') AS key FROM ( SELECT fingerprint,",
+            note: Some(
+                "label lookup: 300 series",
+            ),
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "d5700e2f2837\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   (SELECT (gro",
-            note: None,
+            sql: "0f09aae2d8cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -3785,8 +3833,9 @@ PlanExplain {
     ],
     fetch_started: true,
 }
--- statements 1
-d5700e2f2837	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   (SELECT (gro	["''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+-- statements 2
+0f09aae2d8cb	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+7f860633926f	SELECT fingerprint, metric_name, CAST([], '?') AS key FROM ( SELECT fingerprint,	["''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 28	tenant 't2': sum(rate({job="w"}[5m]))
 -- explain
 PlanExplain {
@@ -3794,13 +3843,17 @@ PlanExplain {
     stages: [
         ExplainStage {
             name: "series_resolution",
-            sql: "0d4723843efc\tlabel index: read in the pushed statement (name-less selector, cap 0)",
-            note: None,
+            sql: "85c4a5a03c7c\tSELECT fingerprint, metric_name, CAST([], '?') AS key FROM ( SELECT fingerprint,",
+            note: Some(
+                "label lookup: 300 series",
+            ),
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "ad904f34e2d7\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   (SELECT (gro",
-            note: None,
+            sql: "8ac319d122d4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -3896,14 +3949,15 @@ PlanExplain {
     ],
     fetch_started: true,
 }
--- statements 1
-ad904f34e2d7	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   (SELECT (gro	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+-- statements 2
+85c4a5a03c7c	SELECT fingerprint, metric_name, CAST([], '?') AS key FROM ( SELECT fingerprint,	["'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+8ac319d122d4	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["'t2'", "'t2'"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 28-299	tenant '': sum(rate({job="w"}[5m]))
 -- statements 1
-d5700e2f2837	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   (SELECT (gro	["''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+7f860633926f	SELECT fingerprint, metric_name, CAST([], '?') AS key FROM ( SELECT fingerprint,	["''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 28-299	tenant 't2': sum(rate({job="w"}[5m]))
 -- statements 1
-ad904f34e2d7	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   (SELECT (gro	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+85c4a5a03c7c	SELECT fingerprint, metric_name, CAST([], '?') AS key FROM ( SELECT fingerprint,	["'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 36	tenant '': sum(rate(m_total{job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -3911,15 +3965,17 @@ PlanExplain {
     stages: [
         ExplainStage {
             name: "series_resolution",
-            sql: "098341da9a0c\tlabel lookup: made inside a statement below",
+            sql: "596fe9e9a24f\tSELECT fingerprint, '?' AS metric_name, CAST([], '?') AS key FROM ( SELECT finge",
             note: Some(
-                "OutOfWindow; lookup inside: pushed raw aggregate",
+                "OutOfWindow; label lookup: 6 series",
             ),
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "e55d2e730837\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
-            note: None,
+            sql: "0f09aae2d8cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (6 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -4015,8 +4071,9 @@ PlanExplain {
     ],
     fetch_started: true,
 }
--- statements 1
-e55d2e730837	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+-- statements 2
+0f09aae2d8cb	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+596fe9e9a24f	SELECT fingerprint, '?' AS metric_name, CAST([], '?') AS key FROM ( SELECT finge	["''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 36	tenant 't2': sum(rate(m_total{job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -4024,15 +4081,17 @@ PlanExplain {
     stages: [
         ExplainStage {
             name: "series_resolution",
-            sql: "098341da9a0c\tlabel lookup: made inside a statement below",
+            sql: "fc5b66b0c3c9\tSELECT fingerprint, '?' AS metric_name, CAST([], '?') AS key FROM ( SELECT finge",
             note: Some(
-                "OutOfWindow; lookup inside: pushed raw aggregate",
+                "OutOfWindow; label lookup: 7 series",
             ),
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "c5be322cf1c0\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
-            note: None,
+            sql: "8ac319d122d4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (7 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -4128,8 +4187,9 @@ PlanExplain {
     ],
     fetch_started: true,
 }
--- statements 1
-c5be322cf1c0	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+-- statements 2
+8ac319d122d4	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["'t2'", "'t2'"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+fc5b66b0c3c9	SELECT fingerprint, '?' AS metric_name, CAST([], '?') AS key FROM ( SELECT finge	["'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 37	tenant '': sum by (i) (rate(w_total[5m]))
 -- explain
 PlanExplain {
@@ -4142,8 +4202,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "277c6f03baed\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], ",
-            note: None,
+            sql: "0f09aae2d8cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -4240,7 +4302,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-277c6f03baed	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], 	["''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+0f09aae2d8cb	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 37	tenant 't2': sum by (i) (rate(w_total[5m]))
 -- explain
 PlanExplain {
@@ -4253,8 +4315,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "150c33f54d5f\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], ",
-            note: None,
+            sql: "8ac319d122d4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -4351,7 +4415,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-150c33f54d5f	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], 	["'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+8ac319d122d4	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["'t2'", "'t2'"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 38	tenant '': sum without (i) (rate(m_total{job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -4364,8 +4428,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "f791ccf55c2a\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
-            note: None,
+            sql: "0f09aae2d8cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (6 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -4462,7 +4528,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-f791ccf55c2a	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+0f09aae2d8cb	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 38	tenant 't2': sum without (i) (rate(m_total{job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -4475,8 +4541,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "a812e6157a15\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
-            note: None,
+            sql: "8ac319d122d4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (7 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -4573,7 +4641,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-a812e6157a15	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+8ac319d122d4	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["'t2'", "'t2'"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 39	tenant '': sum without (i) (rate(w_total[5m]))
 -- explain
 PlanExplain {
@@ -4586,8 +4654,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "06fb49a1bd93\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], ",
-            note: None,
+            sql: "0f09aae2d8cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -4684,7 +4754,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-06fb49a1bd93	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], 	["''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+0f09aae2d8cb	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 39	tenant 't2': sum without (i) (rate(w_total[5m]))
 -- explain
 PlanExplain {
@@ -4697,8 +4767,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "ba742aba6f00\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], ",
-            note: None,
+            sql: "8ac319d122d4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -4795,7 +4867,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-ba742aba6f00	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   CAST(['?'], 	["'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+8ac319d122d4	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["'t2'", "'t2'"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 40	tenant '': sum(rate(w_total[5m]))
 -- explain
 PlanExplain {
@@ -4808,8 +4880,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "fb4b15c210af\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
-            note: None,
+            sql: "0f09aae2d8cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -4906,7 +4980,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-fb4b15c210af	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+0f09aae2d8cb	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 40	tenant 't2': sum(rate(w_total[5m]))
 -- explain
 PlanExplain {
@@ -4919,8 +4993,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "774a551aafe4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
-            note: None,
+            sql: "8ac319d122d4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -5017,7 +5093,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-774a551aafe4	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+8ac319d122d4	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["'t2'", "'t2'"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 41	tenant '': sum(rate({__name__=~"m_total|n_total",job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -5030,8 +5106,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "78963572c445\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
-            note: None,
+            sql: "0f09aae2d8cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (12 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -5128,7 +5206,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-78963572c445	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+0f09aae2d8cb	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 41	tenant 't2': sum(rate({__name__=~"m_total|n_total",job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -5141,8 +5219,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "4e1e9ed31d07\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
-            note: None,
+            sql: "8ac319d122d4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (14 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -5239,7 +5319,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-4e1e9ed31d07	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+8ac319d122d4	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["'t2'", "'t2'"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 42	tenant '': sum by (i) (rate(m_total{job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -5252,8 +5332,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "c0330450f5f7\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
-            note: None,
+            sql: "0f09aae2d8cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (6 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -5350,7 +5432,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-c0330450f5f7	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+0f09aae2d8cb	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 42	tenant 't2': sum by (i) (rate(m_total{job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -5363,8 +5445,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "93a74b69ddd2\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
-            note: None,
+            sql: "8ac319d122d4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (7 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -5461,7 +5545,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-93a74b69ddd2	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+8ac319d122d4	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["'t2'", "'t2'"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 43	tenant '': sum by (i) (rate(w_total[5m]))
 -- explain
 PlanExplain {
@@ -5469,15 +5553,17 @@ PlanExplain {
     stages: [
         ExplainStage {
             name: "series_resolution",
-            sql: "098341da9a0c\tlabel lookup: made inside a statement below",
+            sql: "eb5abe965d58\tSELECT fingerprint, '?' AS metric_name, arrayFilter(kv -> kv.0 IN ('?'), JSONExt",
             note: Some(
-                "OutOfWindow; lookup inside: pushed raw aggregate",
+                "OutOfWindow; label lookup: 300 series",
             ),
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "e94f6abdabf5\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
-            note: None,
+            sql: "0f09aae2d8cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -5573,8 +5659,9 @@ PlanExplain {
     ],
     fetch_started: true,
 }
--- statements 1
-e94f6abdabf5	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+-- statements 2
+0f09aae2d8cb	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+eb5abe965d58	SELECT fingerprint, '?' AS metric_name, arrayFilter(kv -> kv.0 IN ('?'), JSONExt	["''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 43	tenant 't2': sum by (i) (rate(w_total[5m]))
 -- explain
 PlanExplain {
@@ -5582,15 +5669,17 @@ PlanExplain {
     stages: [
         ExplainStage {
             name: "series_resolution",
-            sql: "098341da9a0c\tlabel lookup: made inside a statement below",
+            sql: "55bddb68b0ee\tSELECT fingerprint, '?' AS metric_name, arrayFilter(kv -> kv.0 IN ('?'), JSONExt",
             note: Some(
-                "OutOfWindow; lookup inside: pushed raw aggregate",
+                "OutOfWindow; label lookup: 300 series",
             ),
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "13619feef10d\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
-            note: None,
+            sql: "8ac319d122d4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -5686,8 +5775,9 @@ PlanExplain {
     ],
     fetch_started: true,
 }
--- statements 1
-13619feef10d	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+-- statements 2
+55bddb68b0ee	SELECT fingerprint, '?' AS metric_name, arrayFilter(kv -> kv.0 IN ('?'), JSONExt	["'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+8ac319d122d4	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["'t2'", "'t2'"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 44	tenant '': sum without (i) (rate(m_total{job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -5695,15 +5785,17 @@ PlanExplain {
     stages: [
         ExplainStage {
             name: "series_resolution",
-            sql: "098341da9a0c\tlabel lookup: made inside a statement below",
+            sql: "b9e327b02c9a\tSELECT fingerprint, '?' AS metric_name, arrayFilter(kv -> kv.0 NOT IN ('?'), JSO",
             note: Some(
-                "OutOfWindow; lookup inside: pushed raw aggregate",
+                "OutOfWindow; label lookup: 6 series",
             ),
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "f73abce39b4c\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
-            note: None,
+            sql: "0f09aae2d8cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (6 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -5799,8 +5891,9 @@ PlanExplain {
     ],
     fetch_started: true,
 }
--- statements 1
-f73abce39b4c	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+-- statements 2
+0f09aae2d8cb	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+b9e327b02c9a	SELECT fingerprint, '?' AS metric_name, arrayFilter(kv -> kv.0 NOT IN ('?'), JSO	["''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 44	tenant 't2': sum without (i) (rate(m_total{job="x"}[5m]))
 -- explain
 PlanExplain {
@@ -5808,15 +5901,17 @@ PlanExplain {
     stages: [
         ExplainStage {
             name: "series_resolution",
-            sql: "098341da9a0c\tlabel lookup: made inside a statement below",
+            sql: "3fa2e3222e1e\tSELECT fingerprint, '?' AS metric_name, arrayFilter(kv -> kv.0 NOT IN ('?'), JSO",
             note: Some(
-                "OutOfWindow; lookup inside: pushed raw aggregate",
+                "OutOfWindow; label lookup: 7 series",
             ),
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "f6b2c12cb41a\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
-            note: None,
+            sql: "8ac319d122d4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (7 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -5912,8 +6007,9 @@ PlanExplain {
     ],
     fetch_started: true,
 }
--- statements 1
-f6b2c12cb41a	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+-- statements 2
+3fa2e3222e1e	SELECT fingerprint, '?' AS metric_name, arrayFilter(kv -> kv.0 NOT IN ('?'), JSO	["'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+8ac319d122d4	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["'t2'", "'t2'"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 37s	tenant '': sum by (i) (rate(w_total{i=~"1."}[5m]))
 -- explain
 PlanExplain {
@@ -5926,8 +6022,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "dbb8da3c87a2\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
-            note: None,
+            sql: "0f09aae2d8cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (10 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -6024,7 +6122,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-dbb8da3c87a2	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+0f09aae2d8cb	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 37s	tenant 't2': sum by (i) (rate(w_total{i=~"1."}[5m]))
 -- explain
 PlanExplain {
@@ -6037,8 +6135,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "d99f495d0f71\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
-            note: None,
+            sql: "8ac319d122d4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (10 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -6135,7 +6235,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-d99f495d0f71	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+8ac319d122d4	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["'t2'", "'t2'"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 10s	tenant '': sum(rate(w_total{i=~"1."}[5m]))
 -- explain
 PlanExplain {
@@ -6148,8 +6248,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "f5669b80049a\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
-            note: None,
+            sql: "0f09aae2d8cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (10 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -6246,7 +6348,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-f5669b80049a	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+0f09aae2d8cb	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 10s	tenant 't2': sum(rate(w_total{i=~"1."}[5m]))
 -- explain
 PlanExplain {
@@ -6259,8 +6361,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "90164b8a82e7\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
-            note: None,
+            sql: "8ac319d122d4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (10 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -6357,7 +6461,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-90164b8a82e7	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+8ac319d122d4	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["'t2'", "'t2'"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 8s	tenant '': sum by (i) (rate(m_total{job="x",i=~"a|b"}[5m]))
 -- explain
 PlanExplain {
@@ -6370,8 +6474,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "ef54327da4e7\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
-            note: None,
+            sql: "0f09aae2d8cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (2 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -6468,7 +6574,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-ef54327da4e7	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+0f09aae2d8cb	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 8s	tenant 't2': sum by (i) (rate(m_total{job="x",i=~"a|b"}[5m]))
 -- explain
 PlanExplain {
@@ -6481,8 +6587,10 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "5143ca7e609a\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
-            note: None,
+            sql: "8ac319d122d4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "the series are sent beside the statement as an external table: ids_lhs (2 rows)",
+            ),
         },
     ],
     routing: Some(
@@ -6579,7 +6687,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-5143ca7e609a	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+8ac319d122d4	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["'t2'", "'t2'"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 45	tenant '': sum by (i) (rate(m_total{job="x"}[5m]) / rate(n_total{job="x"}[5m]))
 -- explain
 PlanExplain {

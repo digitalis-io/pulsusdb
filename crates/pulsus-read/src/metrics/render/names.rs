@@ -8,18 +8,9 @@ use pulsus_model::FpLiteral;
 
 use super::grouped::SideSeries;
 
-/// The statement's array of its side's IDs (issue #983).
+/// The statement's array of its side's IDs (issue #983): it gives the numbers
+/// of the series, never their set.
 pub const SERIES_IDS: &str = "series_ids";
-/// The set over [`SERIES_IDS`] a statement's named side reads on its own
-/// lines, as a lookup.
-pub const SERIES_IDS_SELECT: &str = "SELECT arrayJoin(series_ids)";
-/// Issue #983: above this many listed series a range side names its IDs
-/// once, in [`SERIES_IDS`].
-pub const SERIES_IDS_KNOWN_ABOVE: usize = 256;
-/// Issue #989 step 7: above this many series a raw range side keeps its ID
-/// statement even when the label cache lists its whole metric: the
-/// database's work on the literal list then outweighs the lookups it saves.
-pub const RAW_LISTED_AT_MOST: usize = 4_000;
 /// Issue #989 step 8: above this many series a raw join side keeps its ID
 /// statement: the join writes each side's list three times, and the
 /// database's work on those literals then outweighs the lookups they save.
@@ -58,8 +49,6 @@ pub enum Set<'a> {
     Literals(&'a [FpLiteral]),
     /// An ID statement on its own lines: `{col} [GLOBAL ]IN (\n{q}\n{close})`.
     Lookup(&'a str),
-    /// The statement's `series_ids` array: `{col} IN (SELECT arrayJoin(series_ids))`.
-    SeriesIds,
     /// P3b: an external table sent beside the statement:
     /// `{col} IN (SELECT fp FROM {table})`.
     Table(TableName),
@@ -98,40 +87,6 @@ pub fn members_from(table: TableName) -> String {
         "SELECT fp AS fingerprint, rank, JSONExtractKeysAndValues(labels, 'String') AS kv\nFROM {}",
         table.as_str()
     )
-}
-
-/// P3b: the labels a listed member carries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Projection<'a> {
-    /// Every label but `__name__`.
-    All,
-    /// Only these (a `by` grouping's).
-    Keep(&'a [String]),
-    /// None: the statement reads no member label text.
-    None,
-}
-
-/// P3b: the one rule for the labels a listed member carries. In a level
-/// statement (`level`): a `Listed` side every label; a `ListedOnce` side
-/// grouped `by` its labels; grouped `without` (the keyed form reads the
-/// label table) or ungrouped, none. In a raw range statement (issue #989
-/// step 7): ungrouped none (the statement has no join); `by` its labels;
-/// `without` every label.
-pub fn member_projection(
-    kind: FormKind,
-    grouping: Option<&pulsus_promql::Grouping>,
-    level: bool,
-) -> Projection<'_> {
-    match (level, kind, grouping) {
-        (true, FormKind::ListedOnce, Some(g)) if !g.without => {
-            Projection::Keep(g.labels.as_slice())
-        }
-        (true, FormKind::ListedOnce, _) => Projection::None,
-        (true, _, _) => Projection::All,
-        (false, _, None) => Projection::None,
-        (false, _, Some(g)) if !g.without => Projection::Keep(g.labels.as_slice()),
-        (false, _, Some(_)) => Projection::All,
-    }
 }
 
 /// One membership test, `<col> [GLOBAL ]IN <set>`.
@@ -204,7 +159,6 @@ impl Member<'_> {
             Set::List(list) => ("(", Body::Text(list), [")", "", ""]),
             Set::Literals(fps) => ("(", Body::Ids(fps), [")", "", ""]),
             Set::Lookup(q) => ("(\n", Body::Text(q), ["\n", self.close, ")"]),
-            Set::SeriesIds => ("(", Body::Text(SERIES_IDS_SELECT), [")", "", ""]),
             Set::Table(t) => ("(SELECT fp FROM ", Body::Text(t.as_str()), [")", "", ""]),
         };
         ([self.col.name(), op, open], body, after)
@@ -267,40 +221,6 @@ impl fmt::Display for Scope<'_> {
     }
 }
 
-/// Where a statement's [`SERIES_IDS`] come from.
-#[derive(Debug, Clone, Copy)]
-pub enum IdsFrom<'a> {
-    /// A list already rendered.
-    List(&'a str),
-    /// An ID statement.
-    Lookup(&'a str),
-    /// P3b: an external table.
-    Table(TableName),
-}
-
-/// The `AS series_ids` declaration.
-pub fn series_ids_decl(from: IdsFrom<'_>) -> impl fmt::Display + '_ {
-    fmt::from_fn(move |formatter| match from {
-        IdsFrom::List(list) => {
-            write!(
-                formatter,
-                "CAST([{list}], 'Array(UInt128)') AS {SERIES_IDS}"
-            )
-        }
-        IdsFrom::Lookup(q) => write!(
-            formatter,
-            "(SELECT groupUniqArray(fingerprint) FROM (\n{q}\n)) AS {SERIES_IDS}"
-        ),
-        IdsFrom::Table(table) => {
-            write!(
-                formatter,
-                "(SELECT groupArray(fp) FROM {}) AS {SERIES_IDS}",
-                table.as_str()
-            )
-        }
-    })
-}
-
 /// `has(ids{window}, {col})`, the merged read's test of that window.
 pub fn has(window: usize, col: Col) -> impl fmt::Display {
     fmt::from_fn(move |f| write!(f, "has(ids{window}, {})", col.name()))
@@ -315,12 +235,6 @@ pub fn has_decl(window: usize, array: &str) -> impl fmt::Display + '_ {
 /// step 4.2's `raw_side`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SideRole {
-    /// The one side of a range node read at a level.
-    Range,
-    /// The one side of a range node read raw (issue #989 step 7); `whole`:
-    /// its list is every series the label cache holds for the metric
-    /// (part W).
-    RawRange { whole: bool },
     /// A raw side of a join node (issue #989 step 8): `whole`, part W's
     /// fact; `list_len`, the text length of its listed IDs (0 when not
     /// listed); `ids_len`, its ID statement's.
@@ -335,18 +249,13 @@ pub enum SideRole {
     /// its fallback's series: its listed IDs where the ID statement was,
     /// at most [`RAW_JOIN_LISTED_AT_MOST`] of them, or its lookup.
     Verdict,
-    /// A range node's side over a `__name__` regex: today's ID statement,
-    /// whose members join ranks by name, then ID.
-    NameRegex,
 }
 
 /// A side form's kind, before its builder writes the list and members.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FormKind {
     Lookup,
-    LookupOnce,
     Listed,
-    ListedOnce,
     /// Issue #989 step 8: the cache's IDs written where the ID statement
     /// was; the members still read from the label table.
     ListedIds,
@@ -357,88 +266,54 @@ pub enum FormKind {
 pub enum SideForm {
     /// Named by its ID statement.
     Lookup,
-    /// Named by its ID statement, once, in [`SERIES_IDS`].
-    LookupOnce,
     /// The cache's list and members, written out.
     Listed { list: String, members: String },
-    /// The cache's list, named once in [`SERIES_IDS`], and compact members.
-    ListedOnce { list: String, members: String },
     /// Issue #989 step 8: a raw join side's listed IDs, written in each
     /// place its ID statement was; its members read from the label table
     /// over them.
     ListedIds { list: String },
     /// P3b: a listed side whose list and members are read from the
-    /// external table `name`; `once` as `ListedOnce`.
-    Table { once: bool, name: TableName },
+    /// external table `name`.
+    Table { name: TableName },
 }
 
-/// The one comparison against [`SERIES_IDS_KNOWN_ABOVE`] (issue #983),
-/// [`RAW_LISTED_AT_MOST`] and [`RAW_JOIN_LISTED_AT_MOST`]: a level range
-/// side names its IDs once, as a list above the threshold and always as a
-/// lookup; a raw range side the same when its list is whole and at most
-/// [`RAW_LISTED_AT_MOST`] series, else by its ID statement (issue #989 step
-/// 7, part W); a level join side names them in place; a raw join side by
-/// its IDs where its ID statement was when its list is whole, at most
-/// [`RAW_JOIN_LISTED_AT_MOST`] series and its text no longer than the
-/// statement's (step 8), else by the ID statement, as a `__name__` regex.
+/// The one comparison against [`RAW_JOIN_LISTED_AT_MOST`]: a level join side
+/// names its listed series in place; a raw join side by its IDs where its ID
+/// statement was when its list is whole, at most [`RAW_JOIN_LISTED_AT_MOST`]
+/// series and its text no longer than the statement's (issue #989 step 8),
+/// else by the ID statement. Step P2: a verdict's side names its fallback's
+/// list whatever its text, so the verdict reads the series the fallback reads.
 pub fn side_form(role: SideRole, listed: Option<usize>) -> FormKind {
-    // Issue #989 part W: a raw side names a list only when it is the
-    // metric's whole cached set; any other raw side keeps its ID statement,
-    // which each shard evaluates over its own series.
-    match (role, listed) {
-        (SideRole::RawRange { whole: true }, Some(n)) if n > RAW_LISTED_AT_MOST => FormKind::Lookup,
-        // Issue #989 step 8: a raw join side writes its IDs where its ID
-        // statement was when they are few enough and their text is no
-        // longer than the statement's.
-        // Step P2: a verdict's side names its fallback's list whatever its
-        // text, so the verdict reads the series the fallback reads.
-        (role @ (SideRole::RawJoin { .. } | SideRole::Verdict), Some(count))
-            if count <= RAW_JOIN_LISTED_AT_MOST
-                && match role {
-                    SideRole::RawJoin {
-                        whole,
-                        list_len,
-                        ids_len,
-                    } => whole && list_len <= ids_len,
-                    _ => true,
-                } =>
-        {
-            FormKind::ListedIds
-        }
-        (SideRole::Range | SideRole::RawRange { whole: true }, Some(n))
-            if n > SERIES_IDS_KNOWN_ABOVE =>
-        {
-            FormKind::ListedOnce
-        }
-        (SideRole::Range | SideRole::RawRange { whole: true } | SideRole::LevelJoin, Some(_)) => {
-            FormKind::Listed
-        }
-        (SideRole::Range, None) => FormKind::LookupOnce,
-        (SideRole::LevelJoin, None)
-        | (
-            SideRole::RawRange { .. }
-            | SideRole::RawJoin { .. }
-            | SideRole::NameRegex
-            | SideRole::Verdict,
-            _,
-        ) => FormKind::Lookup,
+    let Some(count) = listed else {
+        return FormKind::Lookup;
+    };
+    let few = count <= RAW_JOIN_LISTED_AT_MOST;
+    match role {
+        SideRole::LevelJoin => FormKind::Listed,
+        // Issue #989 part W: a raw side names a list only when it is the
+        // metric's whole cached set; any other keeps its ID statement, which
+        // each shard evaluates over its own series.
+        SideRole::RawJoin {
+            whole,
+            list_len,
+            ids_len,
+        } if few && whole && list_len <= ids_len => FormKind::ListedIds,
+        SideRole::Verdict if few => FormKind::ListedIds,
+        SideRole::RawJoin { .. } | SideRole::Verdict => FormKind::Lookup,
     }
 }
 
 impl FormKind {
     /// Whether the form writes the cache's list.
     pub fn is_listed(self) -> bool {
-        matches!(
-            self,
-            FormKind::Listed | FormKind::ListedOnce | FormKind::ListedIds
-        )
+        matches!(self, FormKind::Listed | FormKind::ListedIds)
     }
 }
 
 /// What a side's builder wrote for a listed kind ([`FormKind::is_listed`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Written {
-    /// The list and the members (`Listed`, `ListedOnce`).
+    /// The list and the members (`Listed`).
     Known { list: String, members: String },
     /// Issue #989 step 8: the list alone (`ListedIds`).
     Ids { list: String },
@@ -452,58 +327,40 @@ impl SideForm {
             (FormKind::Listed, Some(Written::Known { list, members })) => {
                 SideForm::Listed { list, members }
             }
-            (FormKind::ListedOnce, Some(Written::Known { list, members })) => {
-                SideForm::ListedOnce { list, members }
-            }
             (FormKind::ListedIds, Some(Written::Ids { list })) => SideForm::ListedIds { list },
-            (FormKind::ListedOnce | FormKind::LookupOnce, _) => SideForm::LookupOnce,
             (FormKind::Listed | FormKind::ListedIds | FormKind::Lookup, _) => SideForm::Lookup,
         }
     }
 
     /// Issue #989 step 6.3a: the form a pushed statement names this side
-    /// in: the list written out, the IDs named once in `series_ids`, or the
-    /// lookup.
+    /// in: the list written out, the table sent beside it, or the lookup.
     pub fn form(&self) -> Form {
         match self {
             SideForm::Listed { .. } | SideForm::ListedIds { .. } => Form::Inline,
-            SideForm::ListedOnce { .. } | SideForm::LookupOnce => Form::Array,
             SideForm::Lookup => Form::Lookup,
-            SideForm::Table { once, .. } => Form::Table { once: *once },
+            SideForm::Table { name } => Form::Table {
+                name: *name,
+                once: false,
+            },
         }
     }
 
     /// How the side's statements name its series.
     pub fn series<'a>(&'a self, ids_sql: &'a str) -> SideSeries<'a> {
         match self {
-            SideForm::Listed { list, members } | SideForm::ListedOnce { list, members } => {
-                SideSeries::Known { list, members }
-            }
+            SideForm::Listed { list, members } => SideSeries::Known { list, members },
             SideForm::ListedIds { list } => SideSeries::ListedIds { list, ids: ids_sql },
-            SideForm::Lookup | SideForm::LookupOnce => SideSeries::Ids { ids: ids_sql },
-            SideForm::Table { name, .. } => SideSeries::Table {
+            SideForm::Lookup => SideSeries::Ids { ids: ids_sql },
+            SideForm::Table { name } => SideSeries::Table {
                 name: *name,
                 ids: ids_sql,
             },
         }
     }
 
-    /// Whether a statement names the side's IDs once, in [`SERIES_IDS`].
-    pub fn series_ids(&self) -> bool {
-        matches!(
-            self,
-            SideForm::LookupOnce | SideForm::ListedOnce { .. } | SideForm::Table { once: true, .. }
-        )
-    }
-
-    /// The set the statement's histogram count reads: `series_ids` exactly
-    /// when [`SideForm::series_ids`] declares it (issue #989 step 7: the
-    /// declaration and its readers follow one decision). Otherwise the set
+    /// The set the statement's histogram count reads: the one
     /// [`SideSeries::set`] names, the one source mapping (step 8).
     pub fn count_set<'a>(&'a self, ids_sql: &'a str) -> Set<'a> {
-        if self.series_ids() {
-            return Set::SeriesIds;
-        }
         self.series(ids_sql).set()
     }
 
@@ -512,12 +369,7 @@ impl SideForm {
     /// (`fallback_first`); `None` otherwise, and for a lookup side.
     pub fn to_table(&self, fallback_first: bool, name: TableName) -> Option<SideForm> {
         match self {
-            SideForm::Listed { .. } if fallback_first => {
-                Some(SideForm::Table { once: false, name })
-            }
-            SideForm::ListedOnce { .. } if fallback_first => {
-                Some(SideForm::Table { once: true, name })
-            }
+            SideForm::Listed { .. } if fallback_first => Some(SideForm::Table { name }),
             _ => None,
         }
     }
@@ -540,13 +392,14 @@ pub enum Form {
     Inline,
     Lookup,
     /// Issue #989 step 6.3a: an array declared once and read by name:
-    /// `series_ids`, the merged read's `ids<w>`, the grouped read's `fps`.
+    /// the merged read's `ids<w>`, the grouped read's `fps`.
     Array,
     /// Issue #989 step 6.3a: statement R inside a scalar tuple.
     Tuple,
-    /// P3b: an external table sent beside the statement; `once` when the
-    /// statement names it once, in `series_ids`.
+    /// P3b: the external table `name`, sent beside the statement; `once`
+    /// when the statement names it once, in `series_ids`.
     Table {
+        name: TableName,
         once: bool,
     },
 }
@@ -725,11 +578,6 @@ mod tests {
                 "hs.fingerprint IN (\nSELECT 1\n  )",
             ),
             (
-                "level ids",
-                member(Col::Fp, Set::SeriesIds).to_string(),
-                "fingerprint IN (SELECT arrayJoin(series_ids))",
-            ),
-            (
                 "array",
                 member(Col::Fp, Set::List("fps")).to_string(),
                 "fingerprint IN (fps)",
@@ -756,18 +604,8 @@ mod tests {
             ),
             (
                 "scope inline",
-                scope(Some("'m'"), Set::SeriesIds, None).to_string(),
-                "metric_name = 'm' AND fingerprint IN (SELECT arrayJoin(series_ids))",
-            ),
-            (
-                "series_ids from a list",
-                series_ids_decl(IdsFrom::List("'1', '2'")).to_string(),
-                "CAST(['1', '2'], 'Array(UInt128)') AS series_ids",
-            ),
-            (
-                "series_ids from a lookup",
-                series_ids_decl(IdsFrom::Lookup("SELECT 1")).to_string(),
-                "(SELECT groupUniqArray(fingerprint) FROM (\nSELECT 1\n)) AS series_ids",
+                scope(Some("'m'"), Set::Table(TableName::Lhs), None).to_string(),
+                "metric_name = 'm' AND fingerprint IN (SELECT fp FROM ids_lhs)",
             ),
             ("has", has(0, Col::Fp).to_string(), "has(ids0, fingerprint)"),
             (
@@ -797,7 +635,6 @@ mod tests {
             member(Col::Fp, Set::Literals(&lits)),
             member(Col::Fp, Set::Lookup("SELECT 1")).close("  "),
             member(Col::Hs, Set::List("'1'")),
-            member(Col::Fp, Set::SeriesIds),
             member(Col::Series, Set::List("fps")).global(),
             // P3b: the table set, both names, `global()` ignored, another column.
             member(Col::Fp, Set::Table(TableName::Lhs)),
@@ -828,12 +665,10 @@ mod tests {
     }
 
     /// **T-P3b-5** (plan-P3b §2.1–§2.2): a table side's texts, each table
-    /// member's exact length and capacity, a table side's methods, the one
-    /// eligibility check, and the one rule for the labels a listed member
-    /// carries.
+    /// member's exact length and capacity, a table side's methods and the
+    /// one eligibility check.
     #[test]
     fn t_p3b_5_a_table_side_is_read_from_its_table() {
-        use pulsus_promql::Grouping;
         let mut failures = Vec::new();
         let texts = [
             (
@@ -852,11 +687,6 @@ mod tests {
                 "hs member lhs",
                 member(Col::Hs, Set::Table(TableName::Lhs)).to_string(),
                 "hs.fingerprint IN (SELECT fp FROM ids_lhs)",
-            ),
-            (
-                "series_ids from a table",
-                series_ids_decl(IdsFrom::Table(TableName::Lhs)).to_string(),
-                "(SELECT groupArray(fp) FROM ids_lhs) AS series_ids",
             ),
             (
                 "members from a table",
@@ -887,56 +717,33 @@ mod tests {
             }
         }
         // A table side's methods.
-        for once in [false, true] {
-            for name in [TableName::Lhs, TableName::Rhs] {
-                let side = SideForm::Table { once, name };
-                if side.series_ids() != once {
-                    failures.push(format!("{side:?}: series_ids {}", side.series_ids()));
-                }
-                let set = format!("{:?}", side.count_set("Q"));
-                let want = if once {
-                    format!("{:?}", Set::SeriesIds)
-                } else {
-                    format!("{:?}", Set::Table(name))
-                };
-                if set != want {
-                    failures.push(format!("{side:?}: count_set {set}, want {want}"));
-                }
-                if side.form() != (Form::Table { once }) {
-                    failures.push(format!("{side:?}: form {:?}", side.form()));
-                }
+        for name in [TableName::Lhs, TableName::Rhs] {
+            let side = SideForm::Table { name };
+            let set = format!("{:?}", side.count_set("Q"));
+            let want = format!("{:?}", Set::Table(name));
+            if set != want {
+                failures.push(format!("{side:?}: count_set {set}, want {want}"));
+            }
+            if side.form() != (Form::Table { name, once: false }) {
+                failures.push(format!("{side:?}: form {:?}", side.form()));
             }
         }
         // The one eligibility check.
-        let (list, members) = ("L".to_string(), "M".to_string());
         let listed = SideForm::Listed {
-            list: list.clone(),
-            members: members.clone(),
+            list: "L".to_string(),
+            members: "M".to_string(),
         };
-        let once = SideForm::ListedOnce { list, members };
         for (what, side, first, want) in [
             (
                 "Listed, first form",
                 &listed,
                 true,
                 Some(SideForm::Table {
-                    once: false,
-                    name: TableName::Rhs,
-                }),
-            ),
-            (
-                "ListedOnce, first form",
-                &once,
-                true,
-                Some(SideForm::Table {
-                    once: true,
                     name: TableName::Rhs,
                 }),
             ),
             ("Listed, a later form", &listed, false, None),
-            ("ListedOnce, a later form", &once, false, None),
             ("Lookup", &SideForm::Lookup, true, None),
-            ("LookupOnce", &SideForm::LookupOnce, true, None),
         ] {
             let got = side.to_table(first, TableName::Rhs);
             if got != want {
@@ -946,259 +753,13 @@ mod tests {
         if (TableName::of_side(0), TableName::of_side(1)) != (TableName::Lhs, TableName::Rhs) {
             failures.push("of_side".to_string());
         }
-        // The one projection rule, and the literal members it chooses.
-        let by = Grouping {
-            without: false,
-            labels: vec!["i".to_string()],
-        };
-        let without = Grouping {
-            without: true,
-            labels: vec!["i".to_string()],
-        };
-        let keep = by.labels.as_slice();
-        let label_set = pulsus_model::LabelSet::from_verbatim([
-            ("__name__".to_string(), "m".to_string()),
-            ("i".to_string(), "a".to_string()),
-            ("job".to_string(), "x".to_string()),
-        ]);
-        let lits = lits();
-        let pairs: Vec<(FpLiteral, &pulsus_model::LabelSet)> =
-            vec![(lits[0], &label_set), (lits[1], &label_set)];
-        use crate::metrics::render::grouped::{listed_members, members_known, members_known_for};
-        // `(kind, grouping, level)`: the projection and the members text.
-        // Issue #989 step 7: a raw range statement (`level` false) carries
-        // none ungrouped, the `by` labels, or every label for `without`.
-        let ids = Some(SERIES_IDS);
-        for (kind, gn, grouping, level, want, members) in [
-            (
-                FormKind::Listed,
-                "by",
-                Some(&by),
-                true,
-                Projection::All,
-                members_known(&pairs),
-            ),
-            (
-                FormKind::Listed,
-                "without",
-                Some(&without),
-                true,
-                Projection::All,
-                members_known(&pairs),
-            ),
-            (
-                FormKind::Listed,
-                "none",
-                None,
-                true,
-                Projection::All,
-                members_known(&pairs),
-            ),
-            (
-                FormKind::ListedOnce,
-                "by",
-                Some(&by),
-                true,
-                Projection::Keep(keep),
-                members_known_for(&pairs, Some(keep), ids),
-            ),
-            (
-                FormKind::ListedOnce,
-                "without",
-                Some(&without),
-                true,
-                Projection::None,
-                String::new(),
-            ),
-            (
-                FormKind::ListedOnce,
-                "none",
-                None,
-                true,
-                Projection::None,
-                String::new(),
-            ),
-            (
-                FormKind::Listed,
-                "by",
-                Some(&by),
-                false,
-                Projection::Keep(keep),
-                members_known_for(&pairs, Some(keep), None),
-            ),
-            (
-                FormKind::Listed,
-                "without",
-                Some(&without),
-                false,
-                Projection::All,
-                members_known(&pairs),
-            ),
-            (
-                FormKind::Listed,
-                "none",
-                None,
-                false,
-                Projection::None,
-                String::new(),
-            ),
-            (
-                FormKind::ListedOnce,
-                "by",
-                Some(&by),
-                false,
-                Projection::Keep(keep),
-                members_known_for(&pairs, Some(keep), ids),
-            ),
-            (
-                FormKind::ListedOnce,
-                "without",
-                Some(&without),
-                false,
-                Projection::All,
-                members_known_for(&pairs, None, ids),
-            ),
-            (
-                FormKind::ListedOnce,
-                "none",
-                None,
-                false,
-                Projection::None,
-                String::new(),
-            ),
-        ] {
-            let got = member_projection(kind, grouping, level);
-            if got != want {
-                failures.push(format!(
-                    "member_projection {kind:?} {gn} level={level}: {got:?}, want {want:?}"
-                ));
-            }
-            let text = listed_members(&pairs, kind, grouping, level);
-            if text != members {
-                failures.push(format!(
-                    "listed_members {kind:?} {gn} level={level}: {text:?}, want {members:?}"
-                ));
-            }
-        }
         assert!(failures.is_empty(), "T-P3b-5:\n{}", failures.join("\n"));
-    }
-
-    /// **T7-O** (issue #989 step 7): whether a statement declares
-    /// `series_ids` has one owner, [`SideForm::series_ids`], and what it is
-    /// declared from one, `SideSeries::ids_from`: outside names.rs every
-    /// `series_ids_decl(` call passes `ids_from()`, in a function that asks
-    /// `series_ids()` or takes its answer, and `range_aggregate_text` asks
-    /// `form.series_ids()` and binds no `ListedOnce` list of its own.
-    #[test]
-    fn t7_o_one_owner_declares_the_ids_once() {
-        use crate::metrics::tests::fn_spans;
-        let mut failures = Vec::new();
-        let mut calls = 0;
-        for (name, text) in product() {
-            if name == "render/names.rs" {
-                continue;
-            }
-            for (at, _) in text.match_indices("series_ids_decl(") {
-                calls += 1;
-                let line_end = text[at..].find(";\n").map_or(text.len(), |e| at + e);
-                if !text[at..line_end].contains(".ids_from()") {
-                    failures.push(format!(
-                        "{name}: `series_ids_decl(` without `ids_from()` at byte {at}"
-                    ));
-                }
-            }
-            if name == "render/grouped.rs" {
-                for (from, until) in fn_spans(&text, "range_aggregate_text") {
-                    let body = &text[from..until];
-                    if body.contains("ListedOnce { list") || !body.contains("form.series_ids()") {
-                        failures.push(
-                            "range_aggregate_text decides the declaration itself".to_string(),
-                        );
-                    }
-                }
-            }
-        }
-        if calls != 2 {
-            failures.push(format!(
-                "{calls} `series_ids_decl(` calls outside names.rs, want 2"
-            ));
-        }
-        assert!(failures.is_empty(), "T7-O:\n{}", failures.join("\n"));
-    }
-
-    /// **T-P3b-5** (B5): the labels a listed member carries are chosen in
-    /// one place: outside names.rs `member_projection(` is called only in
-    /// `listed_members` and `node_tables`, and `level_side` and
-    /// `concrete_raw_side` write their members through `listed_side`
-    /// (issue #989 step 7).
-    #[test]
-    fn t_p3b_5_one_place_chooses_a_members_labels() {
-        use crate::metrics::tests::{fn_spans, inside};
-        let files = product();
-        let mut failures = Vec::new();
-        let mut callers = 0;
-        for (name, text) in &files {
-            if name == "render/names.rs" {
-                continue;
-            }
-            let spans: Vec<(usize, usize)> = ["listed_members", "node_tables"]
-                .iter()
-                .flat_map(|f| fn_spans(text, f))
-                .collect();
-            for (at, _) in text.match_indices("member_projection(") {
-                if inside(&spans, at) {
-                    callers += 1;
-                } else {
-                    failures.push(format!("{name}: `member_projection(` at byte {at}"));
-                }
-            }
-        }
-        if callers != 2 {
-            failures.push(format!(
-                "{callers} calls in listed_members and node_tables, want 2"
-            ));
-        }
-        let exec = &files
-            .iter()
-            .find(|(name, _)| name == "exec.rs")
-            .expect("exec.rs")
-            .1;
-        // Issue #989 step 7: a level side and a raw range side write their
-        // list and members through `listed_side`, the one caller of
-        // `listed_members` outside the tests.
-        for owner in ["level_side", "concrete_raw_side"] {
-            let spans = fn_spans(exec, owner);
-            let calls = exec
-                .match_indices("listed_side(")
-                .filter(|(at, _)| inside(&spans, *at))
-                .count();
-            if spans.len() != 1 || calls != 1 {
-                failures.push(format!(
-                    "{owner}: {} spans, {calls} calls of listed_side",
-                    spans.len()
-                ));
-            }
-        }
-        if exec.contains("listed_members(") {
-            failures.push("exec.rs calls listed_members".to_string());
-        }
-        let sides = fn_spans(exec, "level_side");
-        for (at, _) in exec.match_indices("level_members(") {
-            if inside(&sides, at) {
-                failures.push("level_side calls level_members".to_string());
-            }
-        }
-        assert!(
-            failures.is_empty(),
-            "T-P3b-5 (B5):\n{}",
-            failures.join("\n")
-        );
     }
 
     /// **U8-5** (issue #989 step 8): every mapping of the `ListedIds` form
     /// in this module, each asserted directly: what its builder wrote,
-    /// whether it writes a list, its recorded form, its table form, its
-    /// ID declaration and its count set.
+    /// whether it writes a list, its recorded form, its table form and its
+    /// count set.
     #[test]
     fn u8_5_every_listed_ids_mapping() {
         let ids = |list: &str| Written::Ids {
@@ -1220,7 +781,6 @@ mod tests {
             (FormKind::ListedIds, None, SideForm::Lookup),
             (FormKind::ListedIds, Some(known()), SideForm::Lookup),
             (FormKind::Listed, Some(ids("L")), SideForm::Lookup),
-            (FormKind::ListedOnce, Some(ids("L")), SideForm::LookupOnce),
         ] {
             let got = SideForm::new(kind, written.clone());
             if got != want {
@@ -1237,9 +797,6 @@ mod tests {
         };
         if form.form() != Form::Inline {
             failures.push(format!("form {:?}", form.form()));
-        }
-        if form.series_ids() {
-            failures.push("series_ids true".to_string());
         }
         for first in [false, true] {
             if let Some(t) = form.to_table(first, TableName::Lhs) {
@@ -1286,7 +843,9 @@ mod tests {
     /// **T62-2**: every series-set text a PromQL read writes is written in
     /// names.rs. The lookup and label-API texts (series_where.rs) and the
     /// exemplar statements (sql.rs's `exemplar_selection` and
-    /// `exemplar_series_query`) are left to their own writers (plan §6).
+    /// `exemplar_series_query`) are left to their own writers (plan §6), and
+    /// [`SERIES_IDS`] is declared by the one statement that reads it, an
+    /// aggregate's (step P8a).
     #[test]
     fn t62_2_every_series_set_is_written_in_names() {
         let tokens = [
@@ -1309,6 +868,11 @@ mod tests {
                     .into_iter()
                     .chain(fn_spans(&text, "exemplar_series_query"))
                     .collect()
+            } else if name == "render/stages.rs" {
+                text.match_indices("AS {SERIES_IDS}")
+                    .take(1)
+                    .map(|(at, declared)| (at - 1, at + declared.len()))
+                    .collect()
             } else {
                 Vec::new()
             };
@@ -1324,7 +888,7 @@ mod tests {
         assert!(failures.is_empty(), "T62-2:\n{}", failures.join("\n"));
     }
 
-    /// **T62-3**: the side form's decision table, its 256 boundary, and
+    /// **T62-3**: the side form's decision table, its 500 boundary, and
     /// what each form names.
     #[test]
     fn t62_3_the_side_form_is_decided_once() {
@@ -1335,43 +899,8 @@ mod tests {
         };
         let mut failures = Vec::new();
         for (role, listed, want) in [
-            (SideRole::Range, Some(256), FormKind::Listed),
-            (SideRole::Range, Some(257), FormKind::ListedOnce),
-            (SideRole::Range, None, FormKind::LookupOnce),
             (SideRole::LevelJoin, Some(300), FormKind::Listed),
             (SideRole::LevelJoin, None, FormKind::Lookup),
-            // Issue #989 step 7: a raw range side's list when whole (part W).
-            (
-                SideRole::RawRange { whole: true },
-                Some(256),
-                FormKind::Listed,
-            ),
-            (
-                SideRole::RawRange { whole: true },
-                Some(257),
-                FormKind::ListedOnce,
-            ),
-            (
-                SideRole::RawRange { whole: true },
-                Some(4_000),
-                FormKind::ListedOnce,
-            ),
-            (
-                SideRole::RawRange { whole: true },
-                Some(4_001),
-                FormKind::Lookup,
-            ),
-            (
-                SideRole::RawRange { whole: false },
-                Some(3),
-                FormKind::Lookup,
-            ),
-            (
-                SideRole::RawRange { whole: false },
-                Some(257),
-                FormKind::Lookup,
-            ),
-            (SideRole::RawRange { whole: false }, None, FormKind::Lookup),
             // Issue #989 step 8: a raw join side's IDs when whole, no
             // longer than its ID statement and at most 500.
             (join(true, 8, 9), Some(3), FormKind::ListedIds),
@@ -1388,7 +917,6 @@ mod tests {
             (SideRole::Verdict, Some(500), FormKind::ListedIds),
             (SideRole::Verdict, Some(501), FormKind::Lookup),
             (SideRole::Verdict, None, FormKind::Lookup),
-            (SideRole::NameRegex, Some(3), FormKind::Lookup),
         ] {
             let got = side_form(role, listed);
             if got != want {
@@ -1398,34 +926,20 @@ mod tests {
         let strings = || ("'1'".to_string(), "M".to_string());
         let forms = [
             SideForm::Lookup,
-            SideForm::LookupOnce,
             {
                 let (list, members) = strings();
                 SideForm::Listed { list, members }
-            },
-            {
-                let (list, members) = strings();
-                SideForm::ListedOnce { list, members }
             },
             SideForm::ListedIds {
                 list: "'1'".to_string(),
             },
         ];
         let wants = [
-            (false, "fingerprint IN (\nIDS\n)", "Ids"),
-            (true, "fingerprint IN (SELECT arrayJoin(series_ids))", "Ids"),
-            (false, "fingerprint IN ('1')", "Known"),
-            (
-                true,
-                "fingerprint IN (SELECT arrayJoin(series_ids))",
-                "Known",
-            ),
-            (false, "fingerprint IN ('1')", "ListedIds"),
+            ("fingerprint IN (\nIDS\n)", "Ids"),
+            ("fingerprint IN ('1')", "Known"),
+            ("fingerprint IN ('1')", "ListedIds"),
         ];
-        for (form, (once, count, series)) in forms.iter().zip(wants) {
-            if form.series_ids() != once {
-                failures.push(format!("{form:?}: series_ids {}", form.series_ids()));
-            }
+        for (form, (count, series)) in forms.iter().zip(wants) {
             let set = member(Col::Fp, form.count_set("IDS")).to_string();
             if set != count {
                 failures.push(format!("{form:?}: count set {set:?}, want {count:?}"));
@@ -1447,8 +961,8 @@ mod tests {
     }
 
     /// **T62-4**: the side's form is read, never re-derived: exec.rs holds
-    /// no `ids_once()`, `MemberForm`, `member_form`, `sql_series(` or
-    /// `SERIES_IDS_KNOWN_ABOVE`, and render/grouped.rs no `fn filter(`.
+    /// no `ids_once()`, `MemberForm`, `member_form` or `sql_series(`, and
+    /// render/grouped.rs no `fn filter(`.
     #[test]
     fn t62_4_no_consumer_re_derives_the_form() {
         let files = product();
@@ -1465,19 +979,16 @@ mod tests {
             ("exec.rs", "MemberForm"),
             ("exec.rs", "member_form"),
             ("exec.rs", "sql_series("),
-            ("exec.rs", "SERIES_IDS_KNOWN_ABOVE"),
             ("render/grouped.rs", "fn filter("),
             // Step 6.3b: exec.rs's statement items moved here.
             ("render/sample.rs", "ids_once()"),
             ("render/sample.rs", "MemberForm"),
             ("render/sample.rs", "member_form"),
             ("render/sample.rs", "sql_series("),
-            ("render/sample.rs", "SERIES_IDS_KNOWN_ABOVE"),
             ("render/series.rs", "ids_once()"),
             ("render/series.rs", "MemberForm"),
             ("render/series.rs", "member_form"),
             ("render/series.rs", "sql_series("),
-            ("render/series.rs", "SERIES_IDS_KNOWN_ABOVE"),
         ] {
             let found = file(name).matches(token).count();
             if found != 0 {
@@ -1494,13 +1005,7 @@ mod tests {
         if shard.is_empty() {
             failures.push("render/routed.rs: no `fn shard_expr`".to_string());
         }
-        for token in [
-            "ids_once()",
-            "MemberForm",
-            "member_form",
-            "sql_series(",
-            "SERIES_IDS_KNOWN_ABOVE",
-        ] {
+        for token in ["ids_once()", "MemberForm", "member_form", "sql_series("] {
             if shard.contains(token) {
                 failures.push(format!("render/routed.rs: `{token}` in `shard_expr`"));
             }

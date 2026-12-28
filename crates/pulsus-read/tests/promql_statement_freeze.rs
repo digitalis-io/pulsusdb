@@ -118,6 +118,12 @@
 //! moved, and the markers after it. 42,656 bytes became 42,635, and the
 //! digest moved from `fec3932f…` to `8fbf6019…`.
 //!
+//! Issue #989 step P8a writes an aggregate over a range function from
+//! stages, its series numbered in a table sent beside the statement: the
+//! shape-A entry is that statement, whose sets are read from that table, and
+//! the markers after it moved. 42,635 bytes became 40,576, and the digest
+//! moved from `8fbf6019…` to `7f663927…`.
+//!
 //! # Every boundary in this golden is writer-emitted
 //!
 //! The writer emits `-- statement[i]` before each statement, and the live
@@ -134,7 +140,6 @@ use sha2::{Digest, Sha256};
 use pulsus_model::{Fingerprint, FpLiteral};
 use pulsus_promql::{DEFAULT_LOOKBACK_MS, PlanParams, parse, plan};
 use pulsus_read::metrics::grouped::Grid;
-use pulsus_read::metrics::matcher::DataWindow;
 use pulsus_read::metrics::{grouped, render};
 
 /// The marker the writer emits before every statement, and the prefix the
@@ -185,8 +190,8 @@ const PINNED: &str = include_str!("golden/promql_statements.sha256");
 /// #399, whose fingerprint lists render as literals, and by issue #913,
 /// whose statement 1 holds its lookup in one scalar set.
 const ENTRIES: usize = 30;
-const LINES: usize = 800;
-const BYTES: usize = 42_635;
+const LINES: usize = 746;
+const BYTES: usize = 40_576;
 /// The statements the writer's markers declare. Sixty before issue #549;
 /// four entries now send ONE statement where they sent two, and issue #579
 /// made it five.
@@ -297,40 +302,37 @@ fn render() -> String {
                 .map(|n| &n.kind);
             match (owner, &sel.metric_name) {
                 // Issue #579: ONE statement per node, over both tables.
-                // Issue #579 part 3: over the selector's ID statement, with
-                // the group key computed in the statement.
+                // Issue #989 step P8a: its series, numbered, are in the
+                // table sent beside it.
                 (Some(grouped::PushKind::Range(shape)), Some(name)) => {
                     out.push_str(&format!(
                         "-- pushed op={:?} func={:?} grouping={:?}\n",
                         shape.op, shape.func, shape.grouping
                     ));
-                    let ids_sql = render::series::historical_series_subquery(
-                        &no_tenant(),
-                        "metric_series",
-                        "metric_labels",
-                        name,
-                        DataWindow {
-                            start_ms: lo,
-                            end_ms: hi,
-                        },
-                        &sel.matchers,
-                    );
                     emit(
                         &mut out,
-                        &render::grouped::range_aggregate_fetch(
-                            &no_tenant(),
-                            SAMPLES,
-                            HIST,
-                            "metric_labels",
-                            &ids_sql,
-                            Some(name),
-                            shape.grouping.as_ref(),
-                            shape.grid,
-                            shape.range_ms,
-                            shape.op,
-                            &pulsus_read::metrics::grouped::ScalarSteps::NONE,
-                            shape.func,
-                        ),
+                        &render::stages::fold_statement(&render::stages::FoldSql {
+                            side: render::grouped::SideSql {
+                                tenant: &no_tenant(),
+                                samples_table: SAMPLES,
+                                labels_table: "metric_labels",
+                                series: render::grouped::SideSeries::Table {
+                                    name: render::names::TableName::Lhs,
+                                    ids: "",
+                                },
+                                metric_name: name,
+                                func: shape.func,
+                                range_ms: shape.range_ms,
+                                scale: None,
+                                grid: shape.grid,
+                                window: (lo, hi),
+                                level: None,
+                            },
+                            op: shape.op,
+                            steps: &pulsus_read::metrics::grouped::ScalarSteps::NONE,
+                            hist_samples_table: HIST,
+                            hist_parts: None,
+                        }),
                     );
                 }
                 // ONE statement, over both tables, with the group ids

@@ -19,6 +19,15 @@ pub struct SeriesRow {
     pub labels: String,
 }
 
+/// Issue #989 step P8a: a pushed node's series, with its group's labels.
+#[derive(Debug, Clone, PartialEq, Eq, Row, Serialize, Deserialize)]
+pub struct NodeSeriesRow {
+    pub fingerprint: Fingerprint,
+    /// `''` where the selector names one metric.
+    pub metric_name: String,
+    pub key: Vec<(String, String)>,
+}
+
 /// One series registration the label cache reads (issue #880): from
 /// `metric_labels` at start ([`super::sql::label_index_build_query`], its
 /// `last_seen`) and from `metric_landing`'s kind-2 rows after
@@ -60,7 +69,8 @@ pub struct LabelValueRow {
 /// series in the request window, and the earliest and latest of them.
 #[derive(Debug, Clone, PartialEq, Eq, Row, Serialize, Deserialize)]
 pub struct ExemplarCountRow {
-    pub n: u64,
+    #[serde(rename = "n")]
+    pub exemplar_count: u64,
     pub lo: i64,
     pub hi: i64,
 }
@@ -94,21 +104,21 @@ mod tests {
 
     #[test]
     fn series_row_derives_are_usable() {
-        let a = SeriesRow {
+        let row = SeriesRow {
             fingerprint: Fingerprint::from_raw(1),
             metric_name: "up".to_string(),
             labels: "{}".to_string(),
         };
-        let b = a.clone();
-        assert_eq!(a, b);
+        let copy = row.clone();
+        assert_eq!(row, copy);
     }
 
     #[test]
     fn metric_name_row_derives_are_usable() {
-        let a = MetricNameRow {
+        let row = MetricNameRow {
             metric_name: "up".to_string(),
         };
-        let b = a.clone();
-        assert_eq!(a, b);
+        let copy = row.clone();
+        assert_eq!(row, copy);
     }
 }

@@ -253,7 +253,7 @@ mod split_lookup {
     use super::super::read_cache_stub_tests::metrics_config;
     use super::super::rollup::{Level, LevelSlot, Levels};
     use super::super::series::{Note, SeriesPlans};
-    use super::super::stub_server::{Mode, Reply, StubServer};
+    use super::super::stub_server::{Mode, Reply, StubServer, statement_of};
     use super::NOW_MS;
     use pulsus_recent::promql::{PromqlStore, StoreConfig};
 
@@ -644,13 +644,14 @@ mod split_lookup {
             .collect()
     }
 
-    /// **E4, E4b**: a raw side of a pushed range or join aggregate keeps
-    /// today's one statement, and its stage says why.
+    /// **E4, E4b**: a raw side of a pushed join aggregate keeps today's one
+    /// statement, and its stage says why; a range aggregate's series are
+    /// looked up first (step P8a).
     #[tokio::test(flavor = "multi_thread")]
     async fn e4_a_raw_side_of_a_pushed_aggregate_keeps_its_statement() {
-        for (query, sides) in [
-            (r#"sum by (i) (rate(m{job="x"}[5m]))"#, 1usize),
-            (r#"sum(rate(m{job="x"}[5m]) / rate(m{job="y"}[5m]))"#, 2),
+        for (query, statements, sides) in [
+            (r#"sum by (i) (rate(m{job="x"}[5m]))"#, 2, 0usize),
+            (r#"sum(rate(m{job="x"}[5m]) / rate(m{job="y"}[5m]))"#, 1, 2),
         ] {
             let server = StubServer::start(Mode::Script(vec![range_agg_header()]));
             let cache_server = StubServer::start(Mode::Code(60));
@@ -667,7 +668,7 @@ mod split_lookup {
                 .query_explained(&tenant, &expr, &thirty_hours())
                 .await;
             let sent = since(&server, from);
-            assert_eq!(sent.len(), 1, "{query}: {sent:#?}");
+            assert_eq!(sent.len(), statements, "{query}: {sent:#?}");
             let (_, _, explain) = got.unwrap_or_else(|err| panic!("{query}: {err:?}"));
             let notes = resolution_notes(&explain);
             assert_eq!(
@@ -995,6 +996,157 @@ mod split_lookup {
         );
     }
 
+    /// **T-P8a-9**: past now, a range node's series are the label cache's as
+    /// of now, whatever their number, and no list with its labels is made of
+    /// them; past the 10,000 candidates that recheck walks, or the cache's
+    /// own cap, they are looked up first.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t_p8a_9_a_range_node_past_now_is_listed_whatever_its_size() {
+        let now = now();
+        let cap = |cache_max_series| super::super::labels::LabelCacheConfig {
+            cache_max_series,
+            ..cache_config()
+        };
+        let (all, none, untested) = (r#"job="x""#, r#"job="y""#, r#"job=~"\\p{L}""#);
+        for (residents, config, matcher, from_cache) in [
+            (257, cap(20_000), all, true),
+            (REASK_AT_MOST, cap(20_000), all, true),
+            (REASK_AT_MOST + 1, cap(20_000), all, false),
+            (257, cap(257), all, true),
+            (257, cap(256), all, false),
+            // Within both limits, but it lists nothing.
+            (25, cap(20_000), none, false),
+            (25, cap(20_000), r#"job!="x""#, false),
+            (25, cap(20_000), untested, false),
+        ] {
+            let query = &format!("sum by (i) (rate(m{{{matcher}}}[5m]))");
+            let (sent, explain) = listed(held(residents), now, config, query, &future(now)).await;
+            let stages: Vec<(&str, Option<&str>)> = explain
+                .stages
+                .iter()
+                .filter(|stage| stage.name == "series_resolution")
+                .map(|stage| (stage.sql.as_str(), stage.note.as_deref()))
+                .collect();
+            assert_eq!(sent.len(), 1, "{residents} {matcher}: {sent:#?}");
+            if from_cache {
+                assert!(sent[0].contains("FROM ids_lhs"), "{}", sent[0]);
+                assert!(rows_sent(&explain.stages, residents), "{explain:#?}");
+                assert!(!sent[0].contains("metric_series"), "{}", sent[0]);
+                let stage = format!("label cache: {residents} matching series (end after now)");
+                assert_eq!(stages, [(stage.as_str(), None)]);
+            } else {
+                // An explain-only run stops at the lookup.
+                assert!(sent[0].contains(" AS key FROM ("), "{}", sent[0]);
+                assert_eq!(stages.len(), 1, "{stages:#?}");
+                assert_eq!(stages[0].0, sent[0]);
+            }
+        }
+    }
+
+    /// **T-P8a-10**: a range node's series from the label cache, a whole
+    /// metric, a part of one or by a name regex, at and past every number
+    /// another selector turns at: one statement that names them all. Past
+    /// the cache's cap a metric by name is looked up first, a regex refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t_p8a_10_no_number_of_cached_series_changes_the_form() {
+        let now = now();
+        let config = super::super::labels::LabelCacheConfig {
+            cache_max_series: 10_001,
+            ..cache_config()
+        };
+        let params = range(now - HOUR, now);
+        for query in [
+            "sum by (i) (rate(m[5m]))",
+            r#"sum by (i) (rate(m{i!="none"}[5m]))"#,
+            r#"sum by (i) (rate({__name__=~"m"}[5m]))"#,
+        ] {
+            for residents in [128, 129, 256, 257, 4_000, 4_001, 10_000, 10_001, 10_002] {
+                let server = StubServer::start(Mode::Code(60));
+                let cache_server = StubServer::start(Mode::Code(60));
+                let tenant = tenant(None);
+                let cache =
+                    cache_at(&cache_server, held(residents), &tenant, now, config.clone()).await;
+                let only = engine_over(&server, cache, metrics_config())
+                    .await
+                    .explain_only();
+                let expr = pulsus_promql::parse(query).expect("parses");
+                let answer = only
+                    .query_explain_only(&tenant, &expr, &params, None, false)
+                    .await;
+                let tag = format!("{query}, {residents}");
+                if residents > 10_001 && query.contains("=~") {
+                    assert!(
+                        matches!(
+                            answer,
+                            Err(crate::ReadError::NamelessSelectorUnresolvable { .. })
+                        ),
+                        "{tag}"
+                    );
+                    continue;
+                }
+                let answer = answer.expect("lists");
+                let sent = &answer.statements;
+                assert_eq!(sent.len(), 1, "{tag}");
+                let sql = &sent[0].sql;
+                if residents > 10_001 {
+                    assert!(sql.contains(" AS key FROM ("), "{tag}: {sql}");
+                } else {
+                    assert!(sql.contains("FROM ids_lhs"), "{tag}: {sql}");
+                    assert!(rows_sent(&answer.explain.stages, residents), "{tag}");
+                    assert!(!sql.contains("metric_labels"), "{tag}");
+                }
+            }
+        }
+    }
+
+    /// **T-P8a-11**: past now, a range node's series are numbered with no
+    /// list of their labels made: what its samples would be read by is the
+    /// lookup. A plain read's list stands in place of its miss.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t_p8a_11_no_label_list_is_held_for_a_node_past_now() {
+        let now = now();
+        for (query, listed, made) in [("sum(rate(m[5m]))", false, 0), ("m", true, 3)] {
+            let server = StubServer::start(Mode::Code(60));
+            let cache_server = StubServer::start(Mode::Code(60));
+            let tenant = tenant(None);
+            let cache = cache_at(&cache_server, held(3), &tenant, now, cache_config()).await;
+            let engine = engine_over(&server, cache, metrics_config()).await;
+            let expr = pulsus_promql::parse(query).expect("parses");
+            let before = server.answered();
+            count_probe::LABEL_SETS.with(|sets| sets.set(0));
+            let series = engine
+                .series_for(&tenant, &expr, &future(now))
+                .await
+                .expect("stage S");
+            assert_eq!(server.answered(), before, "{query}: no statement");
+            let sets = count_probe::LABEL_SETS.with(|sets| sets.get());
+            assert_eq!(sets, made, "{query}: label sets made");
+            let naming = series.naming_for_test(0).expect("a concrete name");
+            assert_eq!(
+                matches!(naming, LabelledResolution::Series { .. }),
+                listed,
+                "{query}"
+            );
+        }
+    }
+
+    /// Whether the node's one table holds `series` rows.
+    fn rows_sent(stages: &[crate::logql::explain::ExplainStage], series: usize) -> bool {
+        let sent = format!(
+            "the series are sent beside the statement as an external table: ids_lhs ({series} rows)"
+        );
+        let mut nodes = stages
+            .iter()
+            .filter(|stage| stage.name == "pushed_aggregate");
+        nodes
+            .next()
+            .is_some_and(|stage| stage.note.as_ref() == Some(&sent))
+            && nodes.next().is_none()
+    }
+
+    /// The candidates the recheck walks (`REASK_MAX_CANDIDATES`).
+    const REASK_AT_MOST: usize = 10_000;
+
     /// **P3-E4**: a cache whose last pass is stale at now too sends
     /// statement 1, as today.
     #[tokio::test(flavor = "multi_thread")]
@@ -1287,10 +1439,12 @@ mod split_lookup {
 
     /// S3-1's setups, (a)–(f): each case's stage S of `m{job="x"}`.
     /// (a) the cache lists the selector; (b) a cold selector whose lookup
-    /// lists two series; (c) a raw side of a pushed aggregate, which keeps
-    /// the lookup inside; (d) a cache holding over 128 series for it; (e) a
+    /// lists two series; (c) a raw side of a pushed join, which keeps the
+    /// lookup inside; (d) a cache holding over 128 series for it; (e) a
     /// stale miss ending after now, asked again at now; (f) a lookup over
-    /// its cap, which keeps the miss.
+    /// its cap, which keeps the miss; (r) a pushed range aggregate, whose
+    /// series are looked up and numbered: what its samples would be read by
+    /// stays the lookup (step P8a).
     async fn stage_s_cases() -> Vec<(&'static str, SeriesPlans)> {
         let tenant = tenant(None);
         let query = r#"m{job="x"}"#;
@@ -1322,7 +1476,7 @@ mod split_lookup {
             metrics_config(),
         )
         .await;
-        let pushed = r#"sum by (i) (rate(m{job="x"}[5m]))"#;
+        let pushed = r#"sum by (i) (rate(m{job="x"}[5m]) / rate(m{job="y"}[5m]))"#;
         out.push((
             "c",
             stage_s(&engine, &tenant, pushed, &thirty_hours()).await,
@@ -1350,10 +1504,22 @@ mod split_lookup {
         )
         .await;
         out.push(("f", stage_s(&engine, &tenant, query, &thirty_hours()).await));
+        let server = StubServer::start(Mode::Script(vec![series_rows(&n_series(2))]));
+        let engine = engine_over(
+            &server,
+            cache(&cache_server, None, &tenant).await,
+            metrics_config(),
+        )
+        .await;
+        let ranged = r#"sum by (i) (rate(m{job="x"}[5m]))"#;
+        out.push((
+            "r",
+            stage_s(&engine, &tenant, ranged, &thirty_hours()).await,
+        ));
         out
     }
 
-    /// **S3-1 (a)–(f)**: each selector's series plan after stage S, over the
+    /// **S3-1 (a)–(f), (r)**: each selector's series plan after stage S, over the
     /// split tests' setups.
     #[tokio::test(flavor = "multi_thread")]
     async fn s3_1_stage_s_plans_each_selector() {
@@ -1412,7 +1578,7 @@ mod split_lookup {
         shown_note(sel.note())
     }
 
-    /// **S3-9**: each selector's explain note, over S3-1's setups (a)–(f);
+    /// **S3-9**: each selector's explain note, over S3-1's setups;
     /// (g) is in `trailing_end`.
     #[tokio::test(flavor = "multi_thread")]
     async fn s3_9_each_selector_notes_its_series() {
@@ -2425,8 +2591,9 @@ mod split_lookup {
     /// peak is 1,710,209. Step 5.1 re-recorded it, 20 runs agreeing:
     /// 1,714,885 → 1,709,982; step 6.1, 20 runs agreeing: → 1,709,980;
     /// step 6.2a, 20 runs agreeing: → 1,707,830; step 6.3a, 20 runs
-    /// agreeing: → 1,706,911; step 9c: → 1,704,531; step 10: → 1,704,467.
-    const S3_5_ROUTED_PEAK: i64 = 1_704_467;
+    /// agreeing: → 1,706,911; step 9c: → 1,704,531; step 10: → 1,704,467; step P8a, a staged
+    /// node 48 bytes larger: → 1,704,515.
+    const S3_5_ROUTED_PEAK: i64 = 1_704_515;
 
     /// What one S3-7 run saw: its allocations, its peak, each phase's peak
     /// (first answers, the split, the loop and the reads), and the live
@@ -2886,12 +3053,13 @@ mod split_lookup {
         // P3-cut: a pending range push holds one `Option<i64>` more
         // (`level_lo`): peak 116,720 on b26d5c50. Step 9b-2: its fan-out's
         // statement is not written: 2,154 allocations, peak 116,528, 75,945
-        // held after the loop on 2a3333f1.
+        // held after the loop on 2a3333f1. Step P8a: its lookup first, its
+        // series numbered: 1,646 allocations, peak 91,861, 58,117 held before.
         Phased {
-            count: 1_646,
-            peak: 91_861,
-            phases: [3_610, 3_726, 91_861],
-            after_loop: 58_117,
+            count: 1_597,
+            peak: 98_257,
+            phases: [2_906, 3_022, 98_257],
+            after_loop: 63_776,
         },
         // (f), added for code review r1's note 1: recorded on 5395d7e3,
         // whose S3-10 values (a) to (e) are the base's, 20 runs agreeing.
@@ -3960,9 +4128,7 @@ mod split_lookup {
                     s == T4_3_JOIN && s.contains("INNER JOIN") && s.contains("USING (fingerprint)")
                 }),
                 "c" => sent.iter().any(|s| {
-                    s == T4_3_LEVEL
-                        && s.contains("FROM metric_samples_720s")
-                        && s.contains("gid, gi, agg")
+                    statement_of(s) == T4_3_LEVEL && s.contains("FROM metric_samples_720s")
                 }),
                 "f" => sent.len() == 1,
                 // Issue #989 step 8: one statement, the join of two raw
@@ -4105,7 +4271,7 @@ mod split_lookup {
     /// T4-3 (c): the level node's statement on the base (5395d7e3), and
     /// (e): the level join's on 96a4aea1; P3-cut: each with its carrier.
     const T4_3_LEVEL_JOIN: &str = "WITH 1764984960000 AS grid_start, 720000 AS grid_step, 21 AS grid_n,\n     ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND ((fingerprint IN ('9060001', '9060002', '9060003', '9060004', '9060005', '9060006', '9060007', '9060008', '9060009', '9060010', '9060011', '9060012', '9060013', '9060014', '9060015', '9060016', '9060017', '9060018', '9060019', '9060020', '9060021', '9060022', '9060023', '9060024', '9060025', '9060026', '9060027', '9060028', '9060029', '9060030', '9060031', '9060032', '9060033', '9060034', '9060035', '9060036', '9060037', '9060038', '9060039', '9060040', '9060041', '9060042', '9060043', '9060044', '9060045', '9060046', '9060047', '9060048', '9060049', '9060050', '9060051', '9060052', '9060053', '9060054', '9060055', '9060056', '9060057', '9060058', '9060059', '9060060', '9060061', '9060062', '9060063', '9060064', '9060065', '9060066', '9060067', '9060068', '9060069', '9060070', '9060071', '9060072', '9060073', '9060074', '9060075', '9060076', '9060077', '9060078', '9060079', '9060080', '9060081', '9060082', '9060083', '9060084', '9060085', '9060086', '9060087', '9060088', '9060089', '9060090', '9060091', '9060092', '9060093', '9060094', '9060095', '9060096', '9060097', '9060098', '9060099', '9060100', '9060101', '9060102', '9060103', '9060104', '9060105', '9060106', '9060107', '9060108', '9060109', '9060110', '9060111', '9060112', '9060113', '9060114', '9060115', '9060116', '9060117', '9060118', '9060119', '9060120', '9060121', '9060122', '9060123', '9060124', '9060125', '9060126', '9060127', '9060128', '9060129', '9060130', '9060131', '9060132', '9060133', '9060134', '9060135', '9060136', '9060137', '9060138', '9060139', '9060140', '9060141', '9060142', '9060143', '9060144', '9060145', '9060146', '9060147', '9060148', '9060149', '9060150', '9060151', '9060152', '9060153', '9060154', '9060155', '9060156', '9060157', '9060158', '9060159', '9060160', '9060161', '9060162', '9060163', '9060164', '9060165', '9060166', '9060167', '9060168', '9060169', '9060170', '9060171', '9060172', '9060173', '9060174', '9060175', '9060176', '9060177', '9060178', '9060179', '9060180', '9060181', '9060182', '9060183', '9060184', '9060185', '9060186', '9060187', '9060188', '9060189', '9060190', '9060191', '9060192', '9060193', '9060194', '9060195', '9060196', '9060197', '9060198', '9060199', '9060200') AND unix_milli > 1764983940000 AND unix_milli <= 1764999360000) OR (fingerprint IN ('9060201', '9060202', '9060203', '9060204', '9060205', '9060206', '9060207', '9060208', '9060209', '9060210', '9060211', '9060212', '9060213', '9060214', '9060215', '9060216', '9060217', '9060218', '9060219', '9060220', '9060221', '9060222', '9060223', '9060224', '9060225', '9060226', '9060227', '9060228', '9060229', '9060230', '9060231', '9060232', '9060233', '9060234', '9060235', '9060236', '9060237', '9060238', '9060239', '9060240', '9060241', '9060242', '9060243', '9060244', '9060245', '9060246', '9060247', '9060248', '9060249', '9060250', '9060251', '9060252', '9060253', '9060254', '9060255', '9060256', '9060257', '9060258', '9060259', '9060260', '9060261', '9060262', '9060263', '9060264', '9060265', '9060266', '9060267', '9060268', '9060269', '9060270', '9060271', '9060272', '9060273', '9060274', '9060275', '9060276', '9060277', '9060278', '9060279', '9060280', '9060281', '9060282', '9060283', '9060284', '9060285', '9060286', '9060287', '9060288', '9060289', '9060290', '9060291', '9060292', '9060293', '9060294', '9060295', '9060296', '9060297', '9060298', '9060299', '9060300', '9060301', '9060302', '9060303', '9060304', '9060305', '9060306', '9060307', '9060308', '9060309', '9060310', '9060311', '9060312', '9060313', '9060314', '9060315', '9060316', '9060317', '9060318', '9060319', '9060320', '9060321', '9060322', '9060323', '9060324', '9060325', '9060326', '9060327', '9060328', '9060329', '9060330', '9060331', '9060332', '9060333', '9060334', '9060335', '9060336', '9060337', '9060338', '9060339', '9060340', '9060341', '9060342', '9060343', '9060344', '9060345', '9060346', '9060347', '9060348', '9060349', '9060350', '9060351', '9060352', '9060353', '9060354', '9060355', '9060356', '9060357', '9060358', '9060359', '9060360', '9060361', '9060362', '9060363', '9060364', '9060365', '9060366', '9060367', '9060368', '9060369', '9060370', '9060371', '9060372', '9060373', '9060374', '9060375', '9060376', '9060377', '9060378', '9060379', '9060380', '9060381', '9060382', '9060383', '9060384', '9060385', '9060386', '9060387', '9060388', '9060389', '9060390', '9060391', '9060392', '9060393', '9060394', '9060395', '9060396', '9060397', '9060398', '9060399', '9060400') AND unix_milli > 1764983940000 AND unix_milli <= 1764999360000))), 0) AS hist_n\nSELECT gid, gi, agg FROM (\nSELECT gid, gi,\n  arrayCumSum(arrayPushFront(vs, 0.)) AS t,\n  arrayLastIndex(x -> isInfinite(x), t) AS inf_at,\n  arrayMap((p, x, s, j) -> if(j <= inf_at, 0., if(abs(p) >= abs(x), (p - s) + x, (x - s) + p)),\n           arrayPopBack(t), vs, arrayPopFront(t), arrayEnumerate(vs)) AS terms,\n  t[-1] + arrayCumSum(arrayPushFront(terms, 0.))[-1] AS agg0,\n  [agg0, arrayMin(vs)][(gi = grid_n) + 1] AS agg\nFROM (\n  SELECT gid, gi, arraySort((x, r) -> r, groupArray(v), groupArray(rank)) AS vs\n  FROM (\n    SELECT o.1 AS gid, o.2 AS rank, gi, o.3 AS v\n    FROM (\n      SELECT gi, sig, many, one, any_many, (length(one) >= 2 AND any_many = 1) OR (length(many) >= 2 AND notEmpty(one)) AS bad\n      FROM (\n        SELECT sig, gi, many, one, max(notEmpty(many)) OVER (PARTITION BY gi) AS any_many\n        FROM (\n          SELECT sig, gi,\n            groupArrayIf((rank, v, kv), side = 0) AS many,\n            groupArrayIf((rank, v, kv), side = 1) AS one\n          FROM (\n            SELECT toUInt8(0) AS side, s.gi AS gi, m.rank AS rank, s.v AS v, m.kv AS kv, if(s.gi = grid_n, CAST([('', 'built')], 'Array(Tuple(String, String))'), arrayFilter(k -> k.1 IN ('i'), m.kv)) AS sig\n            FROM (\nSELECT fingerprint, gi,\n  avg_dur * 1.1 AS threshold,\n  if(d_start_raw >= threshold, avg_dur / 2., d_start_raw) AS d_start_1,\n  if(result > 0. AND y_f >= 0., sampled * (y_f / result), d_start_1) AS d_zero,\n  if(d_zero < d_start_1, d_zero, d_start_1) AS d_start,\n  if(d_end_raw >= threshold, avg_dur / 2., d_end_raw) AS d_end,\n  ((sampled + d_start + d_end) / sampled) / (toFloat64(720000) / 1000.) AS factor,\n  [result * factor, toFloat64(built)][(gi = grid_n) + 1] AS v\nFROM (\n  SELECT fingerprint, built, gi, i_f, t_f, y_f, i_l, t_l, y_l,\n    if(y_f < 0., (y_l - y_f) + 0., y_l - y_f) AS base,\n    if(empty(rs), base, arrayCumSum(arrayPushFront(arrayMap(x -> x.2, arrayFilter(x -> x.1 > i_f AND x.1 <= i_l, rs)), base))[-1]) AS result,\n  i_l - i_f + 1 AS n,\n  toFloat64(t_f - (grid_start + gi * grid_step - 720000)) / 1000. AS d_start_raw,\n  toFloat64((grid_start + gi * grid_step) - t_l) / 1000. AS d_end_raw,\n  toFloat64(t_l - t_f) / 1000. AS sampled,\n  sampled / toFloat64(n - 1) AS avg_dur\n  FROM (\n    SELECT fingerprint, built, rs, toUInt32(st.3) AS gi,\n      st.1.1 AS i_f, st.1.2 AS t_f, st.1.3 AS y_f, st.2.1 AS i_l, st.2.2 AS t_l, st.2.3 AS y_l\n    FROM (\n      SELECT fingerprint, built,\n      arrayMap((y, l, t, p, x) -> toUInt32(if(isNaN(y) OR l = t - 720000 + 1 AND reinterpretAsUInt64(p) = reinterpretAsUInt64(x), 1, 2)),\n               e.3, e.2, e.1, P, c) AS np,\n      arrayCumSum(np) AS N,\n      arrayZip(N, e.2, cv) AS lt,\n      arrayZip(arrayCumSum(arrayPushFront(arrayPopBack(np), toUInt32(1))), arrayMap((y, l, t) -> if(isNaN(y), l, t - 720000 + 1), e.3, e.2, e.1), P) AS ft,\n      arrayFilter(x -> x.1 > 0, arrayMap((p, x, k) -> if(x < p, (k, p), (toUInt32(0), 0.)), P, cv, N)) AS rs,\n      arrayJoin(if(fingerprint = 0, [((toUInt32(0), toInt64(0), 0.), (toUInt32(0), toInt64(0), 0.), grid_n)], arrayFilter(x -> x.1.1 > 0 AND x.2.1 > x.1.1, arrayZip(\n        arrayConcat(arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), ft, arrayPushFront(arrayPopBack(e.6), toUInt32(0)), e.6)),\n                    arrayWithConstant(grid_n - e.6[-1], (toUInt32(0), toInt64(0), 0.))),\n        arrayConcat(arrayWithConstant(e.5[1], (toUInt32(0), toInt64(0), 0.)),\n                    arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), lt, e.5, arrayPushBack(arrayPopFront(e.5), toUInt32(grid_n))))),\n        range(grid_n))))) AS st\n      FROM (\n      SELECT fingerprint, built, e,\n      arrayFirstIndex(y -> NOT isNaN(y), e.3) AS s,\n      arrayCumSum(arrayMap((y, x, i) -> if(i < s, 0., if(i = s, y, x)), e.3, e.4, arrayEnumerate(e.3))) AS c,\n      arrayMap((y, x) -> if(isNaN(y), y, x), e.3, c) AS cv,\n      arrayMap((y, x, i, p, inc) -> if(isNaN(y), x, if(i = s, y - inc, p)), e.3, cv, arrayEnumerate(cv), arrayPushFront(arrayPopBack(c), 0.), e.4) AS P\n      FROM (\nSELECT fingerprint, e, built FROM (\nSELECT fingerprint, e, ifNull(max(b0) OVER (), toInt64(1764983940000)) AS built FROM (\nSELECT fingerprint, arraySort(groupArrayIf((t_end, t_last, last, inc,\n    toUInt32(if(t_end <= grid_start, 0, least(intDiv(t_end - grid_start + grid_step - 1, grid_step), grid_n))),\n    toUInt32(if(t_end <= grid_start - 720000, 0, least(intDiv(t_end - (grid_start - 720000) + grid_step - 1, grid_step), grid_n)))), t_last > 0)) AS e,\n  if(length(maxMapIf([shard], [t_end], fingerprint = 0).1) < 1, toInt64(1764983940000), arrayMin(maxMapIf([shard], [t_end], fingerprint = 0).2)) AS b0\nFROM (\n  SELECT fingerprint, t_end, t_last, last, inc, toUInt32(1) AS shard\n  FROM metric_samples_720s\n  WHERE kind = 0 AND org_id = '' AND t_end > 1764983940000 AND t_end <= 1764999360000 AND fingerprint IN ('9060001', '9060002', '9060003', '9060004', '9060005', '9060006', '9060007', '9060008', '9060009', '9060010', '9060011', '9060012', '9060013', '9060014', '9060015', '9060016', '9060017', '9060018', '9060019', '9060020', '9060021', '9060022', '9060023', '9060024', '9060025', '9060026', '9060027', '9060028', '9060029', '9060030', '9060031', '9060032', '9060033', '9060034', '9060035', '9060036', '9060037', '9060038', '9060039', '9060040', '9060041', '9060042', '9060043', '9060044', '9060045', '9060046', '9060047', '9060048', '9060049', '9060050', '9060051', '9060052', '9060053', '9060054', '9060055', '9060056', '9060057', '9060058', '9060059', '9060060', '9060061', '9060062', '9060063', '9060064', '9060065', '9060066', '9060067', '9060068', '9060069', '9060070', '9060071', '9060072', '9060073', '9060074', '9060075', '9060076', '9060077', '9060078', '9060079', '9060080', '9060081', '9060082', '9060083', '9060084', '9060085', '9060086', '9060087', '9060088', '9060089', '9060090', '9060091', '9060092', '9060093', '9060094', '9060095', '9060096', '9060097', '9060098', '9060099', '9060100', '9060101', '9060102', '9060103', '9060104', '9060105', '9060106', '9060107', '9060108', '9060109', '9060110', '9060111', '9060112', '9060113', '9060114', '9060115', '9060116', '9060117', '9060118', '9060119', '9060120', '9060121', '9060122', '9060123', '9060124', '9060125', '9060126', '9060127', '9060128', '9060129', '9060130', '9060131', '9060132', '9060133', '9060134', '9060135', '9060136', '9060137', '9060138', '9060139', '9060140', '9060141', '9060142', '9060143', '9060144', '9060145', '9060146', '9060147', '9060148', '9060149', '9060150', '9060151', '9060152', '9060153', '9060154', '9060155', '9060156', '9060157', '9060158', '9060159', '9060160', '9060161', '9060162', '9060163', '9060164', '9060165', '9060166', '9060167', '9060168', '9060169', '9060170', '9060171', '9060172', '9060173', '9060174', '9060175', '9060176', '9060177', '9060178', '9060179', '9060180', '9060181', '9060182', '9060183', '9060184', '9060185', '9060186', '9060187', '9060188', '9060189', '9060190', '9060191', '9060192', '9060193', '9060194', '9060195', '9060196', '9060197', '9060198', '9060199', '9060200') AND hist_n = 0\n     OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > 1764983940000 AND t_last < 1764999360000 AND hist_n = 0\n)\nGROUP BY fingerprint\n)\n)\nWHERE fingerprint = 0 OR notEmpty(e)\n      )\n      )\n    )\n  )\n  WHERE gi = grid_n OR grid_start + gi * grid_step <= built\n)\n            ) AS s\n            LEFT JOIN (\nSELECT m.1 AS fingerprint, toUInt64(m.2) AS rank, JSONExtractKeysAndValues(m.3, 'String') AS kv\nFROM (SELECT arrayJoin(arrayZip(f, arrayEnumerate(f), CAST(['{\"i\":\"0\",\"job\":\"x\"}', '{\"i\":\"1\",\"job\":\"x\"}', '{\"i\":\"2\",\"job\":\"x\"}', '{\"i\":\"3\",\"job\":\"x\"}', '{\"i\":\"4\",\"job\":\"x\"}', '{\"i\":\"5\",\"job\":\"x\"}', '{\"i\":\"6\",\"job\":\"x\"}', '{\"i\":\"7\",\"job\":\"x\"}', '{\"i\":\"8\",\"job\":\"x\"}', '{\"i\":\"9\",\"job\":\"x\"}', '{\"i\":\"10\",\"job\":\"x\"}', '{\"i\":\"11\",\"job\":\"x\"}', '{\"i\":\"12\",\"job\":\"x\"}', '{\"i\":\"13\",\"job\":\"x\"}', '{\"i\":\"14\",\"job\":\"x\"}', '{\"i\":\"15\",\"job\":\"x\"}', '{\"i\":\"16\",\"job\":\"x\"}', '{\"i\":\"17\",\"job\":\"x\"}', '{\"i\":\"18\",\"job\":\"x\"}', '{\"i\":\"19\",\"job\":\"x\"}', '{\"i\":\"20\",\"job\":\"x\"}', '{\"i\":\"21\",\"job\":\"x\"}', '{\"i\":\"22\",\"job\":\"x\"}', '{\"i\":\"23\",\"job\":\"x\"}', '{\"i\":\"24\",\"job\":\"x\"}', '{\"i\":\"25\",\"job\":\"x\"}', '{\"i\":\"26\",\"job\":\"x\"}', '{\"i\":\"27\",\"job\":\"x\"}', '{\"i\":\"28\",\"job\":\"x\"}', '{\"i\":\"29\",\"job\":\"x\"}', '{\"i\":\"30\",\"job\":\"x\"}', '{\"i\":\"31\",\"job\":\"x\"}', '{\"i\":\"32\",\"job\":\"x\"}', '{\"i\":\"33\",\"job\":\"x\"}', '{\"i\":\"34\",\"job\":\"x\"}', '{\"i\":\"35\",\"job\":\"x\"}', '{\"i\":\"36\",\"job\":\"x\"}', '{\"i\":\"37\",\"job\":\"x\"}', '{\"i\":\"38\",\"job\":\"x\"}', '{\"i\":\"39\",\"job\":\"x\"}', '{\"i\":\"40\",\"job\":\"x\"}', '{\"i\":\"41\",\"job\":\"x\"}', '{\"i\":\"42\",\"job\":\"x\"}', '{\"i\":\"43\",\"job\":\"x\"}', '{\"i\":\"44\",\"job\":\"x\"}', '{\"i\":\"45\",\"job\":\"x\"}', '{\"i\":\"46\",\"job\":\"x\"}', '{\"i\":\"47\",\"job\":\"x\"}', '{\"i\":\"48\",\"job\":\"x\"}', '{\"i\":\"49\",\"job\":\"x\"}', '{\"i\":\"50\",\"job\":\"x\"}', '{\"i\":\"51\",\"job\":\"x\"}', '{\"i\":\"52\",\"job\":\"x\"}', '{\"i\":\"53\",\"job\":\"x\"}', '{\"i\":\"54\",\"job\":\"x\"}', '{\"i\":\"55\",\"job\":\"x\"}', '{\"i\":\"56\",\"job\":\"x\"}', '{\"i\":\"57\",\"job\":\"x\"}', '{\"i\":\"58\",\"job\":\"x\"}', '{\"i\":\"59\",\"job\":\"x\"}', '{\"i\":\"60\",\"job\":\"x\"}', '{\"i\":\"61\",\"job\":\"x\"}', '{\"i\":\"62\",\"job\":\"x\"}', '{\"i\":\"63\",\"job\":\"x\"}', '{\"i\":\"64\",\"job\":\"x\"}', '{\"i\":\"65\",\"job\":\"x\"}', '{\"i\":\"66\",\"job\":\"x\"}', '{\"i\":\"67\",\"job\":\"x\"}', '{\"i\":\"68\",\"job\":\"x\"}', '{\"i\":\"69\",\"job\":\"x\"}', '{\"i\":\"70\",\"job\":\"x\"}', '{\"i\":\"71\",\"job\":\"x\"}', '{\"i\":\"72\",\"job\":\"x\"}', '{\"i\":\"73\",\"job\":\"x\"}', '{\"i\":\"74\",\"job\":\"x\"}', '{\"i\":\"75\",\"job\":\"x\"}', '{\"i\":\"76\",\"job\":\"x\"}', '{\"i\":\"77\",\"job\":\"x\"}', '{\"i\":\"78\",\"job\":\"x\"}', '{\"i\":\"79\",\"job\":\"x\"}', '{\"i\":\"80\",\"job\":\"x\"}', '{\"i\":\"81\",\"job\":\"x\"}', '{\"i\":\"82\",\"job\":\"x\"}', '{\"i\":\"83\",\"job\":\"x\"}', '{\"i\":\"84\",\"job\":\"x\"}', '{\"i\":\"85\",\"job\":\"x\"}', '{\"i\":\"86\",\"job\":\"x\"}', '{\"i\":\"87\",\"job\":\"x\"}', '{\"i\":\"88\",\"job\":\"x\"}', '{\"i\":\"89\",\"job\":\"x\"}', '{\"i\":\"90\",\"job\":\"x\"}', '{\"i\":\"91\",\"job\":\"x\"}', '{\"i\":\"92\",\"job\":\"x\"}', '{\"i\":\"93\",\"job\":\"x\"}', '{\"i\":\"94\",\"job\":\"x\"}', '{\"i\":\"95\",\"job\":\"x\"}', '{\"i\":\"96\",\"job\":\"x\"}', '{\"i\":\"97\",\"job\":\"x\"}', '{\"i\":\"98\",\"job\":\"x\"}', '{\"i\":\"99\",\"job\":\"x\"}', '{\"i\":\"100\",\"job\":\"x\"}', '{\"i\":\"101\",\"job\":\"x\"}', '{\"i\":\"102\",\"job\":\"x\"}', '{\"i\":\"103\",\"job\":\"x\"}', '{\"i\":\"104\",\"job\":\"x\"}', '{\"i\":\"105\",\"job\":\"x\"}', '{\"i\":\"106\",\"job\":\"x\"}', '{\"i\":\"107\",\"job\":\"x\"}', '{\"i\":\"108\",\"job\":\"x\"}', '{\"i\":\"109\",\"job\":\"x\"}', '{\"i\":\"110\",\"job\":\"x\"}', '{\"i\":\"111\",\"job\":\"x\"}', '{\"i\":\"112\",\"job\":\"x\"}', '{\"i\":\"113\",\"job\":\"x\"}', '{\"i\":\"114\",\"job\":\"x\"}', '{\"i\":\"115\",\"job\":\"x\"}', '{\"i\":\"116\",\"job\":\"x\"}', '{\"i\":\"117\",\"job\":\"x\"}', '{\"i\":\"118\",\"job\":\"x\"}', '{\"i\":\"119\",\"job\":\"x\"}', '{\"i\":\"120\",\"job\":\"x\"}', '{\"i\":\"121\",\"job\":\"x\"}', '{\"i\":\"122\",\"job\":\"x\"}', '{\"i\":\"123\",\"job\":\"x\"}', '{\"i\":\"124\",\"job\":\"x\"}', '{\"i\":\"125\",\"job\":\"x\"}', '{\"i\":\"126\",\"job\":\"x\"}', '{\"i\":\"127\",\"job\":\"x\"}', '{\"i\":\"128\",\"job\":\"x\"}', '{\"i\":\"129\",\"job\":\"x\"}', '{\"i\":\"130\",\"job\":\"x\"}', '{\"i\":\"131\",\"job\":\"x\"}', '{\"i\":\"132\",\"job\":\"x\"}', '{\"i\":\"133\",\"job\":\"x\"}', '{\"i\":\"134\",\"job\":\"x\"}', '{\"i\":\"135\",\"job\":\"x\"}', '{\"i\":\"136\",\"job\":\"x\"}', '{\"i\":\"137\",\"job\":\"x\"}', '{\"i\":\"138\",\"job\":\"x\"}', '{\"i\":\"139\",\"job\":\"x\"}', '{\"i\":\"140\",\"job\":\"x\"}', '{\"i\":\"141\",\"job\":\"x\"}', '{\"i\":\"142\",\"job\":\"x\"}', '{\"i\":\"143\",\"job\":\"x\"}', '{\"i\":\"144\",\"job\":\"x\"}', '{\"i\":\"145\",\"job\":\"x\"}', '{\"i\":\"146\",\"job\":\"x\"}', '{\"i\":\"147\",\"job\":\"x\"}', '{\"i\":\"148\",\"job\":\"x\"}', '{\"i\":\"149\",\"job\":\"x\"}', '{\"i\":\"150\",\"job\":\"x\"}', '{\"i\":\"151\",\"job\":\"x\"}', '{\"i\":\"152\",\"job\":\"x\"}', '{\"i\":\"153\",\"job\":\"x\"}', '{\"i\":\"154\",\"job\":\"x\"}', '{\"i\":\"155\",\"job\":\"x\"}', '{\"i\":\"156\",\"job\":\"x\"}', '{\"i\":\"157\",\"job\":\"x\"}', '{\"i\":\"158\",\"job\":\"x\"}', '{\"i\":\"159\",\"job\":\"x\"}', '{\"i\":\"160\",\"job\":\"x\"}', '{\"i\":\"161\",\"job\":\"x\"}', '{\"i\":\"162\",\"job\":\"x\"}', '{\"i\":\"163\",\"job\":\"x\"}', '{\"i\":\"164\",\"job\":\"x\"}', '{\"i\":\"165\",\"job\":\"x\"}', '{\"i\":\"166\",\"job\":\"x\"}', '{\"i\":\"167\",\"job\":\"x\"}', '{\"i\":\"168\",\"job\":\"x\"}', '{\"i\":\"169\",\"job\":\"x\"}', '{\"i\":\"170\",\"job\":\"x\"}', '{\"i\":\"171\",\"job\":\"x\"}', '{\"i\":\"172\",\"job\":\"x\"}', '{\"i\":\"173\",\"job\":\"x\"}', '{\"i\":\"174\",\"job\":\"x\"}', '{\"i\":\"175\",\"job\":\"x\"}', '{\"i\":\"176\",\"job\":\"x\"}', '{\"i\":\"177\",\"job\":\"x\"}', '{\"i\":\"178\",\"job\":\"x\"}', '{\"i\":\"179\",\"job\":\"x\"}', '{\"i\":\"180\",\"job\":\"x\"}', '{\"i\":\"181\",\"job\":\"x\"}', '{\"i\":\"182\",\"job\":\"x\"}', '{\"i\":\"183\",\"job\":\"x\"}', '{\"i\":\"184\",\"job\":\"x\"}', '{\"i\":\"185\",\"job\":\"x\"}', '{\"i\":\"186\",\"job\":\"x\"}', '{\"i\":\"187\",\"job\":\"x\"}', '{\"i\":\"188\",\"job\":\"x\"}', '{\"i\":\"189\",\"job\":\"x\"}', '{\"i\":\"190\",\"job\":\"x\"}', '{\"i\":\"191\",\"job\":\"x\"}', '{\"i\":\"192\",\"job\":\"x\"}', '{\"i\":\"193\",\"job\":\"x\"}', '{\"i\":\"194\",\"job\":\"x\"}', '{\"i\":\"195\",\"job\":\"x\"}', '{\"i\":\"196\",\"job\":\"x\"}', '{\"i\":\"197\",\"job\":\"x\"}', '{\"i\":\"198\",\"job\":\"x\"}', '{\"i\":\"199\",\"job\":\"x\"}'], 'Array(String)'))) AS m\n      FROM (SELECT CAST(['9060001', '9060002', '9060003', '9060004', '9060005', '9060006', '9060007', '9060008', '9060009', '9060010', '9060011', '9060012', '9060013', '9060014', '9060015', '9060016', '9060017', '9060018', '9060019', '9060020', '9060021', '9060022', '9060023', '9060024', '9060025', '9060026', '9060027', '9060028', '9060029', '9060030', '9060031', '9060032', '9060033', '9060034', '9060035', '9060036', '9060037', '9060038', '9060039', '9060040', '9060041', '9060042', '9060043', '9060044', '9060045', '9060046', '9060047', '9060048', '9060049', '9060050', '9060051', '9060052', '9060053', '9060054', '9060055', '9060056', '9060057', '9060058', '9060059', '9060060', '9060061', '9060062', '9060063', '9060064', '9060065', '9060066', '9060067', '9060068', '9060069', '9060070', '9060071', '9060072', '9060073', '9060074', '9060075', '9060076', '9060077', '9060078', '9060079', '9060080', '9060081', '9060082', '9060083', '9060084', '9060085', '9060086', '9060087', '9060088', '9060089', '9060090', '9060091', '9060092', '9060093', '9060094', '9060095', '9060096', '9060097', '9060098', '9060099', '9060100', '9060101', '9060102', '9060103', '9060104', '9060105', '9060106', '9060107', '9060108', '9060109', '9060110', '9060111', '9060112', '9060113', '9060114', '9060115', '9060116', '9060117', '9060118', '9060119', '9060120', '9060121', '9060122', '9060123', '9060124', '9060125', '9060126', '9060127', '9060128', '9060129', '9060130', '9060131', '9060132', '9060133', '9060134', '9060135', '9060136', '9060137', '9060138', '9060139', '9060140', '9060141', '9060142', '9060143', '9060144', '9060145', '9060146', '9060147', '9060148', '9060149', '9060150', '9060151', '9060152', '9060153', '9060154', '9060155', '9060156', '9060157', '9060158', '9060159', '9060160', '9060161', '9060162', '9060163', '9060164', '9060165', '9060166', '9060167', '9060168', '9060169', '9060170', '9060171', '9060172', '9060173', '9060174', '9060175', '9060176', '9060177', '9060178', '9060179', '9060180', '9060181', '9060182', '9060183', '9060184', '9060185', '9060186', '9060187', '9060188', '9060189', '9060190', '9060191', '9060192', '9060193', '9060194', '9060195', '9060196', '9060197', '9060198', '9060199', '9060200'], 'Array(UInt128)') AS f))\n            ) AS m USING (fingerprint)\n            WHERE s.gi = grid_n OR m.rank != 0\n            UNION ALL\n            SELECT toUInt8(1) AS side, s.gi AS gi, m.rank AS rank, s.v AS v, m.kv AS kv, if(s.gi = grid_n, CAST([('', 'built')], 'Array(Tuple(String, String))'), arrayFilter(k -> k.1 IN ('i'), m.kv)) AS sig\n            FROM (\nSELECT fingerprint, gi,\n  avg_dur * 1.1 AS threshold,\n  if(d_start_raw >= threshold, avg_dur / 2., d_start_raw) AS d_start_1,\n  if(result > 0. AND y_f >= 0., sampled * (y_f / result), d_start_1) AS d_zero,\n  if(d_zero < d_start_1, d_zero, d_start_1) AS d_start,\n  if(d_end_raw >= threshold, avg_dur / 2., d_end_raw) AS d_end,\n  ((sampled + d_start + d_end) / sampled) / (toFloat64(720000) / 1000.) AS factor,\n  [result * factor, toFloat64(built)][(gi = grid_n) + 1] AS v\nFROM (\n  SELECT fingerprint, built, gi, i_f, t_f, y_f, i_l, t_l, y_l,\n    if(y_f < 0., (y_l - y_f) + 0., y_l - y_f) AS base,\n    if(empty(rs), base, arrayCumSum(arrayPushFront(arrayMap(x -> x.2, arrayFilter(x -> x.1 > i_f AND x.1 <= i_l, rs)), base))[-1]) AS result,\n  i_l - i_f + 1 AS n,\n  toFloat64(t_f - (grid_start + gi * grid_step - 720000)) / 1000. AS d_start_raw,\n  toFloat64((grid_start + gi * grid_step) - t_l) / 1000. AS d_end_raw,\n  toFloat64(t_l - t_f) / 1000. AS sampled,\n  sampled / toFloat64(n - 1) AS avg_dur\n  FROM (\n    SELECT fingerprint, built, rs, toUInt32(st.3) AS gi,\n      st.1.1 AS i_f, st.1.2 AS t_f, st.1.3 AS y_f, st.2.1 AS i_l, st.2.2 AS t_l, st.2.3 AS y_l\n    FROM (\n      SELECT fingerprint, built,\n      arrayMap((y, l, t, p, x) -> toUInt32(if(isNaN(y) OR l = t - 720000 + 1 AND reinterpretAsUInt64(p) = reinterpretAsUInt64(x), 1, 2)),\n               e.3, e.2, e.1, P, c) AS np,\n      arrayCumSum(np) AS N,\n      arrayZip(N, e.2, cv) AS lt,\n      arrayZip(arrayCumSum(arrayPushFront(arrayPopBack(np), toUInt32(1))), arrayMap((y, l, t) -> if(isNaN(y), l, t - 720000 + 1), e.3, e.2, e.1), P) AS ft,\n      arrayFilter(x -> x.1 > 0, arrayMap((p, x, k) -> if(x < p, (k, p), (toUInt32(0), 0.)), P, cv, N)) AS rs,\n      arrayJoin(if(fingerprint = 0, [((toUInt32(0), toInt64(0), 0.), (toUInt32(0), toInt64(0), 0.), grid_n)], arrayFilter(x -> x.1.1 > 0 AND x.2.1 > x.1.1, arrayZip(\n        arrayConcat(arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), ft, arrayPushFront(arrayPopBack(e.6), toUInt32(0)), e.6)),\n                    arrayWithConstant(grid_n - e.6[-1], (toUInt32(0), toInt64(0), 0.))),\n        arrayConcat(arrayWithConstant(e.5[1], (toUInt32(0), toInt64(0), 0.)),\n                    arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), lt, e.5, arrayPushBack(arrayPopFront(e.5), toUInt32(grid_n))))),\n        range(grid_n))))) AS st\n      FROM (\n      SELECT fingerprint, built, e,\n      arrayFirstIndex(y -> NOT isNaN(y), e.3) AS s,\n      arrayCumSum(arrayMap((y, x, i) -> if(i < s, 0., if(i = s, y, x)), e.3, e.4, arrayEnumerate(e.3))) AS c,\n      arrayMap((y, x) -> if(isNaN(y), y, x), e.3, c) AS cv,\n      arrayMap((y, x, i, p, inc) -> if(isNaN(y), x, if(i = s, y - inc, p)), e.3, cv, arrayEnumerate(cv), arrayPushFront(arrayPopBack(c), 0.), e.4) AS P\n      FROM (\nSELECT fingerprint, e, built FROM (\nSELECT fingerprint, e, ifNull(max(b0) OVER (), toInt64(1764983940000)) AS built FROM (\nSELECT fingerprint, arraySort(groupArrayIf((t_end, t_last, last, inc,\n    toUInt32(if(t_end <= grid_start, 0, least(intDiv(t_end - grid_start + grid_step - 1, grid_step), grid_n))),\n    toUInt32(if(t_end <= grid_start - 720000, 0, least(intDiv(t_end - (grid_start - 720000) + grid_step - 1, grid_step), grid_n)))), t_last > 0)) AS e,\n  if(length(maxMapIf([shard], [t_end], fingerprint = 0).1) < 1, toInt64(1764983940000), arrayMin(maxMapIf([shard], [t_end], fingerprint = 0).2)) AS b0\nFROM (\n  SELECT fingerprint, t_end, t_last, last, inc, toUInt32(1) AS shard\n  FROM metric_samples_720s\n  WHERE kind = 0 AND org_id = '' AND t_end > 1764983940000 AND t_end <= 1764999360000 AND fingerprint IN ('9060201', '9060202', '9060203', '9060204', '9060205', '9060206', '9060207', '9060208', '9060209', '9060210', '9060211', '9060212', '9060213', '9060214', '9060215', '9060216', '9060217', '9060218', '9060219', '9060220', '9060221', '9060222', '9060223', '9060224', '9060225', '9060226', '9060227', '9060228', '9060229', '9060230', '9060231', '9060232', '9060233', '9060234', '9060235', '9060236', '9060237', '9060238', '9060239', '9060240', '9060241', '9060242', '9060243', '9060244', '9060245', '9060246', '9060247', '9060248', '9060249', '9060250', '9060251', '9060252', '9060253', '9060254', '9060255', '9060256', '9060257', '9060258', '9060259', '9060260', '9060261', '9060262', '9060263', '9060264', '9060265', '9060266', '9060267', '9060268', '9060269', '9060270', '9060271', '9060272', '9060273', '9060274', '9060275', '9060276', '9060277', '9060278', '9060279', '9060280', '9060281', '9060282', '9060283', '9060284', '9060285', '9060286', '9060287', '9060288', '9060289', '9060290', '9060291', '9060292', '9060293', '9060294', '9060295', '9060296', '9060297', '9060298', '9060299', '9060300', '9060301', '9060302', '9060303', '9060304', '9060305', '9060306', '9060307', '9060308', '9060309', '9060310', '9060311', '9060312', '9060313', '9060314', '9060315', '9060316', '9060317', '9060318', '9060319', '9060320', '9060321', '9060322', '9060323', '9060324', '9060325', '9060326', '9060327', '9060328', '9060329', '9060330', '9060331', '9060332', '9060333', '9060334', '9060335', '9060336', '9060337', '9060338', '9060339', '9060340', '9060341', '9060342', '9060343', '9060344', '9060345', '9060346', '9060347', '9060348', '9060349', '9060350', '9060351', '9060352', '9060353', '9060354', '9060355', '9060356', '9060357', '9060358', '9060359', '9060360', '9060361', '9060362', '9060363', '9060364', '9060365', '9060366', '9060367', '9060368', '9060369', '9060370', '9060371', '9060372', '9060373', '9060374', '9060375', '9060376', '9060377', '9060378', '9060379', '9060380', '9060381', '9060382', '9060383', '9060384', '9060385', '9060386', '9060387', '9060388', '9060389', '9060390', '9060391', '9060392', '9060393', '9060394', '9060395', '9060396', '9060397', '9060398', '9060399', '9060400') AND hist_n = 0\n     OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > 1764983940000 AND t_last < 1764999360000 AND hist_n = 0\n)\nGROUP BY fingerprint\n)\n)\nWHERE fingerprint = 0 OR notEmpty(e)\n      )\n      )\n    )\n  )\n  WHERE gi = grid_n OR grid_start + gi * grid_step <= built\n)\n            ) AS s\n            LEFT JOIN (\nSELECT m.1 AS fingerprint, toUInt64(m.2) AS rank, JSONExtractKeysAndValues(m.3, 'String') AS kv\nFROM (SELECT arrayJoin(arrayZip(f, arrayEnumerate(f), CAST(['{\"i\":\"200\",\"job\":\"x\"}', '{\"i\":\"201\",\"job\":\"x\"}', '{\"i\":\"202\",\"job\":\"x\"}', '{\"i\":\"203\",\"job\":\"x\"}', '{\"i\":\"204\",\"job\":\"x\"}', '{\"i\":\"205\",\"job\":\"x\"}', '{\"i\":\"206\",\"job\":\"x\"}', '{\"i\":\"207\",\"job\":\"x\"}', '{\"i\":\"208\",\"job\":\"x\"}', '{\"i\":\"209\",\"job\":\"x\"}', '{\"i\":\"210\",\"job\":\"x\"}', '{\"i\":\"211\",\"job\":\"x\"}', '{\"i\":\"212\",\"job\":\"x\"}', '{\"i\":\"213\",\"job\":\"x\"}', '{\"i\":\"214\",\"job\":\"x\"}', '{\"i\":\"215\",\"job\":\"x\"}', '{\"i\":\"216\",\"job\":\"x\"}', '{\"i\":\"217\",\"job\":\"x\"}', '{\"i\":\"218\",\"job\":\"x\"}', '{\"i\":\"219\",\"job\":\"x\"}', '{\"i\":\"220\",\"job\":\"x\"}', '{\"i\":\"221\",\"job\":\"x\"}', '{\"i\":\"222\",\"job\":\"x\"}', '{\"i\":\"223\",\"job\":\"x\"}', '{\"i\":\"224\",\"job\":\"x\"}', '{\"i\":\"225\",\"job\":\"x\"}', '{\"i\":\"226\",\"job\":\"x\"}', '{\"i\":\"227\",\"job\":\"x\"}', '{\"i\":\"228\",\"job\":\"x\"}', '{\"i\":\"229\",\"job\":\"x\"}', '{\"i\":\"230\",\"job\":\"x\"}', '{\"i\":\"231\",\"job\":\"x\"}', '{\"i\":\"232\",\"job\":\"x\"}', '{\"i\":\"233\",\"job\":\"x\"}', '{\"i\":\"234\",\"job\":\"x\"}', '{\"i\":\"235\",\"job\":\"x\"}', '{\"i\":\"236\",\"job\":\"x\"}', '{\"i\":\"237\",\"job\":\"x\"}', '{\"i\":\"238\",\"job\":\"x\"}', '{\"i\":\"239\",\"job\":\"x\"}', '{\"i\":\"240\",\"job\":\"x\"}', '{\"i\":\"241\",\"job\":\"x\"}', '{\"i\":\"242\",\"job\":\"x\"}', '{\"i\":\"243\",\"job\":\"x\"}', '{\"i\":\"244\",\"job\":\"x\"}', '{\"i\":\"245\",\"job\":\"x\"}', '{\"i\":\"246\",\"job\":\"x\"}', '{\"i\":\"247\",\"job\":\"x\"}', '{\"i\":\"248\",\"job\":\"x\"}', '{\"i\":\"249\",\"job\":\"x\"}', '{\"i\":\"250\",\"job\":\"x\"}', '{\"i\":\"251\",\"job\":\"x\"}', '{\"i\":\"252\",\"job\":\"x\"}', '{\"i\":\"253\",\"job\":\"x\"}', '{\"i\":\"254\",\"job\":\"x\"}', '{\"i\":\"255\",\"job\":\"x\"}', '{\"i\":\"256\",\"job\":\"x\"}', '{\"i\":\"257\",\"job\":\"x\"}', '{\"i\":\"258\",\"job\":\"x\"}', '{\"i\":\"259\",\"job\":\"x\"}', '{\"i\":\"260\",\"job\":\"x\"}', '{\"i\":\"261\",\"job\":\"x\"}', '{\"i\":\"262\",\"job\":\"x\"}', '{\"i\":\"263\",\"job\":\"x\"}', '{\"i\":\"264\",\"job\":\"x\"}', '{\"i\":\"265\",\"job\":\"x\"}', '{\"i\":\"266\",\"job\":\"x\"}', '{\"i\":\"267\",\"job\":\"x\"}', '{\"i\":\"268\",\"job\":\"x\"}', '{\"i\":\"269\",\"job\":\"x\"}', '{\"i\":\"270\",\"job\":\"x\"}', '{\"i\":\"271\",\"job\":\"x\"}', '{\"i\":\"272\",\"job\":\"x\"}', '{\"i\":\"273\",\"job\":\"x\"}', '{\"i\":\"274\",\"job\":\"x\"}', '{\"i\":\"275\",\"job\":\"x\"}', '{\"i\":\"276\",\"job\":\"x\"}', '{\"i\":\"277\",\"job\":\"x\"}', '{\"i\":\"278\",\"job\":\"x\"}', '{\"i\":\"279\",\"job\":\"x\"}', '{\"i\":\"280\",\"job\":\"x\"}', '{\"i\":\"281\",\"job\":\"x\"}', '{\"i\":\"282\",\"job\":\"x\"}', '{\"i\":\"283\",\"job\":\"x\"}', '{\"i\":\"284\",\"job\":\"x\"}', '{\"i\":\"285\",\"job\":\"x\"}', '{\"i\":\"286\",\"job\":\"x\"}', '{\"i\":\"287\",\"job\":\"x\"}', '{\"i\":\"288\",\"job\":\"x\"}', '{\"i\":\"289\",\"job\":\"x\"}', '{\"i\":\"290\",\"job\":\"x\"}', '{\"i\":\"291\",\"job\":\"x\"}', '{\"i\":\"292\",\"job\":\"x\"}', '{\"i\":\"293\",\"job\":\"x\"}', '{\"i\":\"294\",\"job\":\"x\"}', '{\"i\":\"295\",\"job\":\"x\"}', '{\"i\":\"296\",\"job\":\"x\"}', '{\"i\":\"297\",\"job\":\"x\"}', '{\"i\":\"298\",\"job\":\"x\"}', '{\"i\":\"299\",\"job\":\"x\"}', '{\"i\":\"300\",\"job\":\"x\"}', '{\"i\":\"301\",\"job\":\"x\"}', '{\"i\":\"302\",\"job\":\"x\"}', '{\"i\":\"303\",\"job\":\"x\"}', '{\"i\":\"304\",\"job\":\"x\"}', '{\"i\":\"305\",\"job\":\"x\"}', '{\"i\":\"306\",\"job\":\"x\"}', '{\"i\":\"307\",\"job\":\"x\"}', '{\"i\":\"308\",\"job\":\"x\"}', '{\"i\":\"309\",\"job\":\"x\"}', '{\"i\":\"310\",\"job\":\"x\"}', '{\"i\":\"311\",\"job\":\"x\"}', '{\"i\":\"312\",\"job\":\"x\"}', '{\"i\":\"313\",\"job\":\"x\"}', '{\"i\":\"314\",\"job\":\"x\"}', '{\"i\":\"315\",\"job\":\"x\"}', '{\"i\":\"316\",\"job\":\"x\"}', '{\"i\":\"317\",\"job\":\"x\"}', '{\"i\":\"318\",\"job\":\"x\"}', '{\"i\":\"319\",\"job\":\"x\"}', '{\"i\":\"320\",\"job\":\"x\"}', '{\"i\":\"321\",\"job\":\"x\"}', '{\"i\":\"322\",\"job\":\"x\"}', '{\"i\":\"323\",\"job\":\"x\"}', '{\"i\":\"324\",\"job\":\"x\"}', '{\"i\":\"325\",\"job\":\"x\"}', '{\"i\":\"326\",\"job\":\"x\"}', '{\"i\":\"327\",\"job\":\"x\"}', '{\"i\":\"328\",\"job\":\"x\"}', '{\"i\":\"329\",\"job\":\"x\"}', '{\"i\":\"330\",\"job\":\"x\"}', '{\"i\":\"331\",\"job\":\"x\"}', '{\"i\":\"332\",\"job\":\"x\"}', '{\"i\":\"333\",\"job\":\"x\"}', '{\"i\":\"334\",\"job\":\"x\"}', '{\"i\":\"335\",\"job\":\"x\"}', '{\"i\":\"336\",\"job\":\"x\"}', '{\"i\":\"337\",\"job\":\"x\"}', '{\"i\":\"338\",\"job\":\"x\"}', '{\"i\":\"339\",\"job\":\"x\"}', '{\"i\":\"340\",\"job\":\"x\"}', '{\"i\":\"341\",\"job\":\"x\"}', '{\"i\":\"342\",\"job\":\"x\"}', '{\"i\":\"343\",\"job\":\"x\"}', '{\"i\":\"344\",\"job\":\"x\"}', '{\"i\":\"345\",\"job\":\"x\"}', '{\"i\":\"346\",\"job\":\"x\"}', '{\"i\":\"347\",\"job\":\"x\"}', '{\"i\":\"348\",\"job\":\"x\"}', '{\"i\":\"349\",\"job\":\"x\"}', '{\"i\":\"350\",\"job\":\"x\"}', '{\"i\":\"351\",\"job\":\"x\"}', '{\"i\":\"352\",\"job\":\"x\"}', '{\"i\":\"353\",\"job\":\"x\"}', '{\"i\":\"354\",\"job\":\"x\"}', '{\"i\":\"355\",\"job\":\"x\"}', '{\"i\":\"356\",\"job\":\"x\"}', '{\"i\":\"357\",\"job\":\"x\"}', '{\"i\":\"358\",\"job\":\"x\"}', '{\"i\":\"359\",\"job\":\"x\"}', '{\"i\":\"360\",\"job\":\"x\"}', '{\"i\":\"361\",\"job\":\"x\"}', '{\"i\":\"362\",\"job\":\"x\"}', '{\"i\":\"363\",\"job\":\"x\"}', '{\"i\":\"364\",\"job\":\"x\"}', '{\"i\":\"365\",\"job\":\"x\"}', '{\"i\":\"366\",\"job\":\"x\"}', '{\"i\":\"367\",\"job\":\"x\"}', '{\"i\":\"368\",\"job\":\"x\"}', '{\"i\":\"369\",\"job\":\"x\"}', '{\"i\":\"370\",\"job\":\"x\"}', '{\"i\":\"371\",\"job\":\"x\"}', '{\"i\":\"372\",\"job\":\"x\"}', '{\"i\":\"373\",\"job\":\"x\"}', '{\"i\":\"374\",\"job\":\"x\"}', '{\"i\":\"375\",\"job\":\"x\"}', '{\"i\":\"376\",\"job\":\"x\"}', '{\"i\":\"377\",\"job\":\"x\"}', '{\"i\":\"378\",\"job\":\"x\"}', '{\"i\":\"379\",\"job\":\"x\"}', '{\"i\":\"380\",\"job\":\"x\"}', '{\"i\":\"381\",\"job\":\"x\"}', '{\"i\":\"382\",\"job\":\"x\"}', '{\"i\":\"383\",\"job\":\"x\"}', '{\"i\":\"384\",\"job\":\"x\"}', '{\"i\":\"385\",\"job\":\"x\"}', '{\"i\":\"386\",\"job\":\"x\"}', '{\"i\":\"387\",\"job\":\"x\"}', '{\"i\":\"388\",\"job\":\"x\"}', '{\"i\":\"389\",\"job\":\"x\"}', '{\"i\":\"390\",\"job\":\"x\"}', '{\"i\":\"391\",\"job\":\"x\"}', '{\"i\":\"392\",\"job\":\"x\"}', '{\"i\":\"393\",\"job\":\"x\"}', '{\"i\":\"394\",\"job\":\"x\"}', '{\"i\":\"395\",\"job\":\"x\"}', '{\"i\":\"396\",\"job\":\"x\"}', '{\"i\":\"397\",\"job\":\"x\"}', '{\"i\":\"398\",\"job\":\"x\"}', '{\"i\":\"399\",\"job\":\"x\"}'], 'Array(String)'))) AS m\n      FROM (SELECT CAST(['9060201', '9060202', '9060203', '9060204', '9060205', '9060206', '9060207', '9060208', '9060209', '9060210', '9060211', '9060212', '9060213', '9060214', '9060215', '9060216', '9060217', '9060218', '9060219', '9060220', '9060221', '9060222', '9060223', '9060224', '9060225', '9060226', '9060227', '9060228', '9060229', '9060230', '9060231', '9060232', '9060233', '9060234', '9060235', '9060236', '9060237', '9060238', '9060239', '9060240', '9060241', '9060242', '9060243', '9060244', '9060245', '9060246', '9060247', '9060248', '9060249', '9060250', '9060251', '9060252', '9060253', '9060254', '9060255', '9060256', '9060257', '9060258', '9060259', '9060260', '9060261', '9060262', '9060263', '9060264', '9060265', '9060266', '9060267', '9060268', '9060269', '9060270', '9060271', '9060272', '9060273', '9060274', '9060275', '9060276', '9060277', '9060278', '9060279', '9060280', '9060281', '9060282', '9060283', '9060284', '9060285', '9060286', '9060287', '9060288', '9060289', '9060290', '9060291', '9060292', '9060293', '9060294', '9060295', '9060296', '9060297', '9060298', '9060299', '9060300', '9060301', '9060302', '9060303', '9060304', '9060305', '9060306', '9060307', '9060308', '9060309', '9060310', '9060311', '9060312', '9060313', '9060314', '9060315', '9060316', '9060317', '9060318', '9060319', '9060320', '9060321', '9060322', '9060323', '9060324', '9060325', '9060326', '9060327', '9060328', '9060329', '9060330', '9060331', '9060332', '9060333', '9060334', '9060335', '9060336', '9060337', '9060338', '9060339', '9060340', '9060341', '9060342', '9060343', '9060344', '9060345', '9060346', '9060347', '9060348', '9060349', '9060350', '9060351', '9060352', '9060353', '9060354', '9060355', '9060356', '9060357', '9060358', '9060359', '9060360', '9060361', '9060362', '9060363', '9060364', '9060365', '9060366', '9060367', '9060368', '9060369', '9060370', '9060371', '9060372', '9060373', '9060374', '9060375', '9060376', '9060377', '9060378', '9060379', '9060380', '9060381', '9060382', '9060383', '9060384', '9060385', '9060386', '9060387', '9060388', '9060389', '9060390', '9060391', '9060392', '9060393', '9060394', '9060395', '9060396', '9060397', '9060398', '9060399', '9060400'], 'Array(UInt128)') AS f))\n            ) AS m USING (fingerprint)\n            WHERE s.gi = grid_n OR m.rank != 0\n          )\n          GROUP BY sig, gi\n        )\n      )\n    )\n    ARRAY JOIN if(gi = grid_n, [(CAST([('', 'built')], 'Array(Tuple(String, String))'), toUInt64(0), least(if(notEmpty(many), many[1].2, toFloat64(1764983940000)), if(notEmpty(one), one[1].2, toFloat64(1764983940000))))], if(bad, [(CAST([('', 'match')], 'Array(Tuple(String, String))'), toUInt64(0), nan)], if(length(one) = 1, arrayMap(x -> (CAST([], 'Array(Tuple(String, String))'), x.1, x.2 / one[1].2), arrayFilter(x -> 1, many)), CAST([], 'Array(Tuple(Array(Tuple(String, String)), UInt64, Float64))')))) AS o\n  )\n  GROUP BY gid, gi\n)\n)\nUNION ALL\nSELECT CAST([('', '')], 'Array(Tuple(String, String))') AS gid, toUInt32(0) AS gi,\n  toFloat64((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND ((unix_milli > 1764983940000 AND unix_milli <= 1764999360000 AND fingerprint IN ('9060001', '9060002', '9060003', '9060004', '9060005', '9060006', '9060007', '9060008', '9060009', '9060010', '9060011', '9060012', '9060013', '9060014', '9060015', '9060016', '9060017', '9060018', '9060019', '9060020', '9060021', '9060022', '9060023', '9060024', '9060025', '9060026', '9060027', '9060028', '9060029', '9060030', '9060031', '9060032', '9060033', '9060034', '9060035', '9060036', '9060037', '9060038', '9060039', '9060040', '9060041', '9060042', '9060043', '9060044', '9060045', '9060046', '9060047', '9060048', '9060049', '9060050', '9060051', '9060052', '9060053', '9060054', '9060055', '9060056', '9060057', '9060058', '9060059', '9060060', '9060061', '9060062', '9060063', '9060064', '9060065', '9060066', '9060067', '9060068', '9060069', '9060070', '9060071', '9060072', '9060073', '9060074', '9060075', '9060076', '9060077', '9060078', '9060079', '9060080', '9060081', '9060082', '9060083', '9060084', '9060085', '9060086', '9060087', '9060088', '9060089', '9060090', '9060091', '9060092', '9060093', '9060094', '9060095', '9060096', '9060097', '9060098', '9060099', '9060100', '9060101', '9060102', '9060103', '9060104', '9060105', '9060106', '9060107', '9060108', '9060109', '9060110', '9060111', '9060112', '9060113', '9060114', '9060115', '9060116', '9060117', '9060118', '9060119', '9060120', '9060121', '9060122', '9060123', '9060124', '9060125', '9060126', '9060127', '9060128', '9060129', '9060130', '9060131', '9060132', '9060133', '9060134', '9060135', '9060136', '9060137', '9060138', '9060139', '9060140', '9060141', '9060142', '9060143', '9060144', '9060145', '9060146', '9060147', '9060148', '9060149', '9060150', '9060151', '9060152', '9060153', '9060154', '9060155', '9060156', '9060157', '9060158', '9060159', '9060160', '9060161', '9060162', '9060163', '9060164', '9060165', '9060166', '9060167', '9060168', '9060169', '9060170', '9060171', '9060172', '9060173', '9060174', '9060175', '9060176', '9060177', '9060178', '9060179', '9060180', '9060181', '9060182', '9060183', '9060184', '9060185', '9060186', '9060187', '9060188', '9060189', '9060190', '9060191', '9060192', '9060193', '9060194', '9060195', '9060196', '9060197', '9060198', '9060199', '9060200')) OR (unix_milli > 1764983940000 AND unix_milli <= 1764999360000 AND fingerprint IN ('9060201', '9060202', '9060203', '9060204', '9060205', '9060206', '9060207', '9060208', '9060209', '9060210', '9060211', '9060212', '9060213', '9060214', '9060215', '9060216', '9060217', '9060218', '9060219', '9060220', '9060221', '9060222', '9060223', '9060224', '9060225', '9060226', '9060227', '9060228', '9060229', '9060230', '9060231', '9060232', '9060233', '9060234', '9060235', '9060236', '9060237', '9060238', '9060239', '9060240', '9060241', '9060242', '9060243', '9060244', '9060245', '9060246', '9060247', '9060248', '9060249', '9060250', '9060251', '9060252', '9060253', '9060254', '9060255', '9060256', '9060257', '9060258', '9060259', '9060260', '9060261', '9060262', '9060263', '9060264', '9060265', '9060266', '9060267', '9060268', '9060269', '9060270', '9060271', '9060272', '9060273', '9060274', '9060275', '9060276', '9060277', '9060278', '9060279', '9060280', '9060281', '9060282', '9060283', '9060284', '9060285', '9060286', '9060287', '9060288', '9060289', '9060290', '9060291', '9060292', '9060293', '9060294', '9060295', '9060296', '9060297', '9060298', '9060299', '9060300', '9060301', '9060302', '9060303', '9060304', '9060305', '9060306', '9060307', '9060308', '9060309', '9060310', '9060311', '9060312', '9060313', '9060314', '9060315', '9060316', '9060317', '9060318', '9060319', '9060320', '9060321', '9060322', '9060323', '9060324', '9060325', '9060326', '9060327', '9060328', '9060329', '9060330', '9060331', '9060332', '9060333', '9060334', '9060335', '9060336', '9060337', '9060338', '9060339', '9060340', '9060341', '9060342', '9060343', '9060344', '9060345', '9060346', '9060347', '9060348', '9060349', '9060350', '9060351', '9060352', '9060353', '9060354', '9060355', '9060356', '9060357', '9060358', '9060359', '9060360', '9060361', '9060362', '9060363', '9060364', '9060365', '9060366', '9060367', '9060368', '9060369', '9060370', '9060371', '9060372', '9060373', '9060374', '9060375', '9060376', '9060377', '9060378', '9060379', '9060380', '9060381', '9060382', '9060383', '9060384', '9060385', '9060386', '9060387', '9060388', '9060389', '9060390', '9060391', '9060392', '9060393', '9060394', '9060395', '9060396', '9060397', '9060398', '9060399', '9060400'))))) AS agg\nUNION ALL\nSELECT CAST([('', 'hist_n')], 'Array(Tuple(String, String))') AS gid, toUInt32(0) AS gi, toFloat64(hist_n) AS agg\nORDER BY gid, gi";
-    const T4_3_LEVEL: &str = "WITH 1764984960000 AS grid_start, 720000 AS grid_step, 21 AS grid_n,\n     ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND ((fingerprint IN ('9060001', '9060002', '9060003', '9060004', '9060005', '9060006', '9060007', '9060008', '9060009', '9060010', '9060011', '9060012', '9060013', '9060014', '9060015', '9060016', '9060017', '9060018', '9060019', '9060020', '9060021', '9060022', '9060023', '9060024', '9060025', '9060026', '9060027', '9060028', '9060029', '9060030', '9060031', '9060032', '9060033', '9060034', '9060035', '9060036', '9060037', '9060038', '9060039', '9060040', '9060041', '9060042', '9060043', '9060044', '9060045', '9060046', '9060047', '9060048', '9060049', '9060050', '9060051', '9060052', '9060053', '9060054', '9060055', '9060056', '9060057', '9060058', '9060059', '9060060', '9060061', '9060062', '9060063', '9060064', '9060065', '9060066', '9060067', '9060068', '9060069', '9060070', '9060071', '9060072', '9060073', '9060074', '9060075', '9060076', '9060077', '9060078', '9060079', '9060080', '9060081', '9060082', '9060083', '9060084', '9060085', '9060086', '9060087', '9060088', '9060089', '9060090', '9060091', '9060092', '9060093', '9060094', '9060095', '9060096', '9060097', '9060098', '9060099', '9060100', '9060101', '9060102', '9060103', '9060104', '9060105', '9060106', '9060107', '9060108', '9060109', '9060110', '9060111', '9060112', '9060113', '9060114', '9060115', '9060116', '9060117', '9060118', '9060119', '9060120', '9060121', '9060122', '9060123', '9060124', '9060125', '9060126', '9060127', '9060128', '9060129', '9060130', '9060131', '9060132', '9060133', '9060134', '9060135', '9060136', '9060137', '9060138', '9060139', '9060140', '9060141', '9060142', '9060143', '9060144', '9060145', '9060146', '9060147', '9060148', '9060149', '9060150', '9060151', '9060152', '9060153', '9060154', '9060155', '9060156', '9060157', '9060158', '9060159', '9060160', '9060161', '9060162', '9060163', '9060164', '9060165', '9060166', '9060167', '9060168', '9060169', '9060170', '9060171', '9060172', '9060173', '9060174', '9060175', '9060176', '9060177', '9060178', '9060179', '9060180', '9060181', '9060182', '9060183', '9060184', '9060185', '9060186', '9060187', '9060188', '9060189', '9060190', '9060191', '9060192', '9060193', '9060194', '9060195', '9060196', '9060197', '9060198', '9060199', '9060200') AND unix_milli > 1764983940000 AND unix_milli <= 1764999360000))), 0) AS hist_n\nSELECT gid, gi, agg FROM (\nSELECT gid, gi,\n  arrayCumSum(arrayPushFront(vs, 0.)) AS t,\n  arrayLastIndex(x -> isInfinite(x), t) AS inf_at,\n  arrayMap((p, x, s, j) -> if(j <= inf_at, 0., if(abs(p) >= abs(x), (p - s) + x, (x - s) + p)),\n           arrayPopBack(t), vs, arrayPopFront(t), arrayEnumerate(vs)) AS terms,\n  t[-1] + arrayCumSum(arrayPushFront(terms, 0.))[-1] AS agg0,\n  [agg0, arrayMin(vs)][(gi = grid_n) + 1] AS agg\nFROM (\n  SELECT gid, gi, arraySort((x, r) -> r, groupArray(v), groupArray(rank)) AS vs\n  FROM (\n    SELECT if(s.gi = grid_n, CAST([('', 'built')], 'Array(Tuple(String, String))'), arrayFilter(kv -> kv.1 IN ('i'), m.kv)) AS gid, m.rank AS rank, s.gi AS gi, s.v AS v\n    FROM (\nSELECT fingerprint, gi,\n  avg_dur * 1.1 AS threshold,\n  if(d_start_raw >= threshold, avg_dur / 2., d_start_raw) AS d_start_1,\n  if(result > 0. AND y_f >= 0., sampled * (y_f / result), d_start_1) AS d_zero,\n  if(d_zero < d_start_1, d_zero, d_start_1) AS d_start,\n  if(d_end_raw >= threshold, avg_dur / 2., d_end_raw) AS d_end,\n  ((sampled + d_start + d_end) / sampled) / (toFloat64(720000) / 1000.) AS factor,\n  [result * factor, toFloat64(built)][(gi = grid_n) + 1] AS v\nFROM (\n  SELECT fingerprint, built, gi, i_f, t_f, y_f, i_l, t_l, y_l,\n    if(y_f < 0., (y_l - y_f) + 0., y_l - y_f) AS base,\n    if(empty(rs), base, arrayCumSum(arrayPushFront(arrayMap(x -> x.2, arrayFilter(x -> x.1 > i_f AND x.1 <= i_l, rs)), base))[-1]) AS result,\n  i_l - i_f + 1 AS n,\n  toFloat64(t_f - (grid_start + gi * grid_step - 720000)) / 1000. AS d_start_raw,\n  toFloat64((grid_start + gi * grid_step) - t_l) / 1000. AS d_end_raw,\n  toFloat64(t_l - t_f) / 1000. AS sampled,\n  sampled / toFloat64(n - 1) AS avg_dur\n  FROM (\n    SELECT fingerprint, built, rs, toUInt32(st.3) AS gi,\n      st.1.1 AS i_f, st.1.2 AS t_f, st.1.3 AS y_f, st.2.1 AS i_l, st.2.2 AS t_l, st.2.3 AS y_l\n    FROM (\n      SELECT fingerprint, built,\n      arrayMap((y, l, t, p, x) -> toUInt32(if(isNaN(y) OR l = t - 720000 + 1 AND reinterpretAsUInt64(p) = reinterpretAsUInt64(x), 1, 2)),\n               e.3, e.2, e.1, P, c) AS np,\n      arrayCumSum(np) AS N,\n      arrayZip(N, e.2, cv) AS lt,\n      arrayZip(arrayCumSum(arrayPushFront(arrayPopBack(np), toUInt32(1))), arrayMap((y, l, t) -> if(isNaN(y), l, t - 720000 + 1), e.3, e.2, e.1), P) AS ft,\n      arrayFilter(x -> x.1 > 0, arrayMap((p, x, k) -> if(x < p, (k, p), (toUInt32(0), 0.)), P, cv, N)) AS rs,\n      arrayJoin(if(fingerprint = 0, [((toUInt32(0), toInt64(0), 0.), (toUInt32(0), toInt64(0), 0.), grid_n)], arrayFilter(x -> x.1.1 > 0 AND x.2.1 > x.1.1, arrayZip(\n        arrayConcat(arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), ft, arrayPushFront(arrayPopBack(e.6), toUInt32(0)), e.6)),\n                    arrayWithConstant(grid_n - e.6[-1], (toUInt32(0), toInt64(0), 0.))),\n        arrayConcat(arrayWithConstant(e.5[1], (toUInt32(0), toInt64(0), 0.)),\n                    arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), lt, e.5, arrayPushBack(arrayPopFront(e.5), toUInt32(grid_n))))),\n        range(grid_n))))) AS st\n      FROM (\n      SELECT fingerprint, built, e,\n      arrayFirstIndex(y -> NOT isNaN(y), e.3) AS s,\n      arrayCumSum(arrayMap((y, x, i) -> if(i < s, 0., if(i = s, y, x)), e.3, e.4, arrayEnumerate(e.3))) AS c,\n      arrayMap((y, x) -> if(isNaN(y), y, x), e.3, c) AS cv,\n      arrayMap((y, x, i, p, inc) -> if(isNaN(y), x, if(i = s, y - inc, p)), e.3, cv, arrayEnumerate(cv), arrayPushFront(arrayPopBack(c), 0.), e.4) AS P\n      FROM (\nSELECT fingerprint, e, built FROM (\nSELECT fingerprint, e, ifNull(max(b0) OVER (), toInt64(1764983940000)) AS built FROM (\nSELECT fingerprint, arraySort(groupArrayIf((t_end, t_last, last, inc,\n    toUInt32(if(t_end <= grid_start, 0, least(intDiv(t_end - grid_start + grid_step - 1, grid_step), grid_n))),\n    toUInt32(if(t_end <= grid_start - 720000, 0, least(intDiv(t_end - (grid_start - 720000) + grid_step - 1, grid_step), grid_n)))), t_last > 0)) AS e,\n  if(length(maxMapIf([shard], [t_end], fingerprint = 0).1) < 1, toInt64(1764983940000), arrayMin(maxMapIf([shard], [t_end], fingerprint = 0).2)) AS b0\nFROM (\n  SELECT fingerprint, t_end, t_last, last, inc, toUInt32(1) AS shard\n  FROM metric_samples_720s\n  WHERE kind = 0 AND org_id = '' AND t_end > 1764983940000 AND t_end <= 1764999360000 AND fingerprint IN ('9060001', '9060002', '9060003', '9060004', '9060005', '9060006', '9060007', '9060008', '9060009', '9060010', '9060011', '9060012', '9060013', '9060014', '9060015', '9060016', '9060017', '9060018', '9060019', '9060020', '9060021', '9060022', '9060023', '9060024', '9060025', '9060026', '9060027', '9060028', '9060029', '9060030', '9060031', '9060032', '9060033', '9060034', '9060035', '9060036', '9060037', '9060038', '9060039', '9060040', '9060041', '9060042', '9060043', '9060044', '9060045', '9060046', '9060047', '9060048', '9060049', '9060050', '9060051', '9060052', '9060053', '9060054', '9060055', '9060056', '9060057', '9060058', '9060059', '9060060', '9060061', '9060062', '9060063', '9060064', '9060065', '9060066', '9060067', '9060068', '9060069', '9060070', '9060071', '9060072', '9060073', '9060074', '9060075', '9060076', '9060077', '9060078', '9060079', '9060080', '9060081', '9060082', '9060083', '9060084', '9060085', '9060086', '9060087', '9060088', '9060089', '9060090', '9060091', '9060092', '9060093', '9060094', '9060095', '9060096', '9060097', '9060098', '9060099', '9060100', '9060101', '9060102', '9060103', '9060104', '9060105', '9060106', '9060107', '9060108', '9060109', '9060110', '9060111', '9060112', '9060113', '9060114', '9060115', '9060116', '9060117', '9060118', '9060119', '9060120', '9060121', '9060122', '9060123', '9060124', '9060125', '9060126', '9060127', '9060128', '9060129', '9060130', '9060131', '9060132', '9060133', '9060134', '9060135', '9060136', '9060137', '9060138', '9060139', '9060140', '9060141', '9060142', '9060143', '9060144', '9060145', '9060146', '9060147', '9060148', '9060149', '9060150', '9060151', '9060152', '9060153', '9060154', '9060155', '9060156', '9060157', '9060158', '9060159', '9060160', '9060161', '9060162', '9060163', '9060164', '9060165', '9060166', '9060167', '9060168', '9060169', '9060170', '9060171', '9060172', '9060173', '9060174', '9060175', '9060176', '9060177', '9060178', '9060179', '9060180', '9060181', '9060182', '9060183', '9060184', '9060185', '9060186', '9060187', '9060188', '9060189', '9060190', '9060191', '9060192', '9060193', '9060194', '9060195', '9060196', '9060197', '9060198', '9060199', '9060200') AND hist_n = 0\n     OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > 1764983940000 AND t_last < 1764999360000 AND hist_n = 0\n)\nGROUP BY fingerprint\n)\n)\nWHERE fingerprint = 0 OR notEmpty(e)\n      )\n      )\n    )\n  )\n  WHERE gi = grid_n OR grid_start + gi * grid_step <= built\n)\n    ) AS s\n    LEFT JOIN (\nSELECT m.1 AS fingerprint, toUInt64(m.2) AS rank, JSONExtractKeysAndValues(m.3, 'String') AS kv\nFROM (SELECT arrayJoin(arrayZip(f, arrayEnumerate(f), CAST(['{\"i\":\"0\",\"job\":\"x\"}', '{\"i\":\"1\",\"job\":\"x\"}', '{\"i\":\"2\",\"job\":\"x\"}', '{\"i\":\"3\",\"job\":\"x\"}', '{\"i\":\"4\",\"job\":\"x\"}', '{\"i\":\"5\",\"job\":\"x\"}', '{\"i\":\"6\",\"job\":\"x\"}', '{\"i\":\"7\",\"job\":\"x\"}', '{\"i\":\"8\",\"job\":\"x\"}', '{\"i\":\"9\",\"job\":\"x\"}', '{\"i\":\"10\",\"job\":\"x\"}', '{\"i\":\"11\",\"job\":\"x\"}', '{\"i\":\"12\",\"job\":\"x\"}', '{\"i\":\"13\",\"job\":\"x\"}', '{\"i\":\"14\",\"job\":\"x\"}', '{\"i\":\"15\",\"job\":\"x\"}', '{\"i\":\"16\",\"job\":\"x\"}', '{\"i\":\"17\",\"job\":\"x\"}', '{\"i\":\"18\",\"job\":\"x\"}', '{\"i\":\"19\",\"job\":\"x\"}', '{\"i\":\"20\",\"job\":\"x\"}', '{\"i\":\"21\",\"job\":\"x\"}', '{\"i\":\"22\",\"job\":\"x\"}', '{\"i\":\"23\",\"job\":\"x\"}', '{\"i\":\"24\",\"job\":\"x\"}', '{\"i\":\"25\",\"job\":\"x\"}', '{\"i\":\"26\",\"job\":\"x\"}', '{\"i\":\"27\",\"job\":\"x\"}', '{\"i\":\"28\",\"job\":\"x\"}', '{\"i\":\"29\",\"job\":\"x\"}', '{\"i\":\"30\",\"job\":\"x\"}', '{\"i\":\"31\",\"job\":\"x\"}', '{\"i\":\"32\",\"job\":\"x\"}', '{\"i\":\"33\",\"job\":\"x\"}', '{\"i\":\"34\",\"job\":\"x\"}', '{\"i\":\"35\",\"job\":\"x\"}', '{\"i\":\"36\",\"job\":\"x\"}', '{\"i\":\"37\",\"job\":\"x\"}', '{\"i\":\"38\",\"job\":\"x\"}', '{\"i\":\"39\",\"job\":\"x\"}', '{\"i\":\"40\",\"job\":\"x\"}', '{\"i\":\"41\",\"job\":\"x\"}', '{\"i\":\"42\",\"job\":\"x\"}', '{\"i\":\"43\",\"job\":\"x\"}', '{\"i\":\"44\",\"job\":\"x\"}', '{\"i\":\"45\",\"job\":\"x\"}', '{\"i\":\"46\",\"job\":\"x\"}', '{\"i\":\"47\",\"job\":\"x\"}', '{\"i\":\"48\",\"job\":\"x\"}', '{\"i\":\"49\",\"job\":\"x\"}', '{\"i\":\"50\",\"job\":\"x\"}', '{\"i\":\"51\",\"job\":\"x\"}', '{\"i\":\"52\",\"job\":\"x\"}', '{\"i\":\"53\",\"job\":\"x\"}', '{\"i\":\"54\",\"job\":\"x\"}', '{\"i\":\"55\",\"job\":\"x\"}', '{\"i\":\"56\",\"job\":\"x\"}', '{\"i\":\"57\",\"job\":\"x\"}', '{\"i\":\"58\",\"job\":\"x\"}', '{\"i\":\"59\",\"job\":\"x\"}', '{\"i\":\"60\",\"job\":\"x\"}', '{\"i\":\"61\",\"job\":\"x\"}', '{\"i\":\"62\",\"job\":\"x\"}', '{\"i\":\"63\",\"job\":\"x\"}', '{\"i\":\"64\",\"job\":\"x\"}', '{\"i\":\"65\",\"job\":\"x\"}', '{\"i\":\"66\",\"job\":\"x\"}', '{\"i\":\"67\",\"job\":\"x\"}', '{\"i\":\"68\",\"job\":\"x\"}', '{\"i\":\"69\",\"job\":\"x\"}', '{\"i\":\"70\",\"job\":\"x\"}', '{\"i\":\"71\",\"job\":\"x\"}', '{\"i\":\"72\",\"job\":\"x\"}', '{\"i\":\"73\",\"job\":\"x\"}', '{\"i\":\"74\",\"job\":\"x\"}', '{\"i\":\"75\",\"job\":\"x\"}', '{\"i\":\"76\",\"job\":\"x\"}', '{\"i\":\"77\",\"job\":\"x\"}', '{\"i\":\"78\",\"job\":\"x\"}', '{\"i\":\"79\",\"job\":\"x\"}', '{\"i\":\"80\",\"job\":\"x\"}', '{\"i\":\"81\",\"job\":\"x\"}', '{\"i\":\"82\",\"job\":\"x\"}', '{\"i\":\"83\",\"job\":\"x\"}', '{\"i\":\"84\",\"job\":\"x\"}', '{\"i\":\"85\",\"job\":\"x\"}', '{\"i\":\"86\",\"job\":\"x\"}', '{\"i\":\"87\",\"job\":\"x\"}', '{\"i\":\"88\",\"job\":\"x\"}', '{\"i\":\"89\",\"job\":\"x\"}', '{\"i\":\"90\",\"job\":\"x\"}', '{\"i\":\"91\",\"job\":\"x\"}', '{\"i\":\"92\",\"job\":\"x\"}', '{\"i\":\"93\",\"job\":\"x\"}', '{\"i\":\"94\",\"job\":\"x\"}', '{\"i\":\"95\",\"job\":\"x\"}', '{\"i\":\"96\",\"job\":\"x\"}', '{\"i\":\"97\",\"job\":\"x\"}', '{\"i\":\"98\",\"job\":\"x\"}', '{\"i\":\"99\",\"job\":\"x\"}', '{\"i\":\"100\",\"job\":\"x\"}', '{\"i\":\"101\",\"job\":\"x\"}', '{\"i\":\"102\",\"job\":\"x\"}', '{\"i\":\"103\",\"job\":\"x\"}', '{\"i\":\"104\",\"job\":\"x\"}', '{\"i\":\"105\",\"job\":\"x\"}', '{\"i\":\"106\",\"job\":\"x\"}', '{\"i\":\"107\",\"job\":\"x\"}', '{\"i\":\"108\",\"job\":\"x\"}', '{\"i\":\"109\",\"job\":\"x\"}', '{\"i\":\"110\",\"job\":\"x\"}', '{\"i\":\"111\",\"job\":\"x\"}', '{\"i\":\"112\",\"job\":\"x\"}', '{\"i\":\"113\",\"job\":\"x\"}', '{\"i\":\"114\",\"job\":\"x\"}', '{\"i\":\"115\",\"job\":\"x\"}', '{\"i\":\"116\",\"job\":\"x\"}', '{\"i\":\"117\",\"job\":\"x\"}', '{\"i\":\"118\",\"job\":\"x\"}', '{\"i\":\"119\",\"job\":\"x\"}', '{\"i\":\"120\",\"job\":\"x\"}', '{\"i\":\"121\",\"job\":\"x\"}', '{\"i\":\"122\",\"job\":\"x\"}', '{\"i\":\"123\",\"job\":\"x\"}', '{\"i\":\"124\",\"job\":\"x\"}', '{\"i\":\"125\",\"job\":\"x\"}', '{\"i\":\"126\",\"job\":\"x\"}', '{\"i\":\"127\",\"job\":\"x\"}', '{\"i\":\"128\",\"job\":\"x\"}', '{\"i\":\"129\",\"job\":\"x\"}', '{\"i\":\"130\",\"job\":\"x\"}', '{\"i\":\"131\",\"job\":\"x\"}', '{\"i\":\"132\",\"job\":\"x\"}', '{\"i\":\"133\",\"job\":\"x\"}', '{\"i\":\"134\",\"job\":\"x\"}', '{\"i\":\"135\",\"job\":\"x\"}', '{\"i\":\"136\",\"job\":\"x\"}', '{\"i\":\"137\",\"job\":\"x\"}', '{\"i\":\"138\",\"job\":\"x\"}', '{\"i\":\"139\",\"job\":\"x\"}', '{\"i\":\"140\",\"job\":\"x\"}', '{\"i\":\"141\",\"job\":\"x\"}', '{\"i\":\"142\",\"job\":\"x\"}', '{\"i\":\"143\",\"job\":\"x\"}', '{\"i\":\"144\",\"job\":\"x\"}', '{\"i\":\"145\",\"job\":\"x\"}', '{\"i\":\"146\",\"job\":\"x\"}', '{\"i\":\"147\",\"job\":\"x\"}', '{\"i\":\"148\",\"job\":\"x\"}', '{\"i\":\"149\",\"job\":\"x\"}', '{\"i\":\"150\",\"job\":\"x\"}', '{\"i\":\"151\",\"job\":\"x\"}', '{\"i\":\"152\",\"job\":\"x\"}', '{\"i\":\"153\",\"job\":\"x\"}', '{\"i\":\"154\",\"job\":\"x\"}', '{\"i\":\"155\",\"job\":\"x\"}', '{\"i\":\"156\",\"job\":\"x\"}', '{\"i\":\"157\",\"job\":\"x\"}', '{\"i\":\"158\",\"job\":\"x\"}', '{\"i\":\"159\",\"job\":\"x\"}', '{\"i\":\"160\",\"job\":\"x\"}', '{\"i\":\"161\",\"job\":\"x\"}', '{\"i\":\"162\",\"job\":\"x\"}', '{\"i\":\"163\",\"job\":\"x\"}', '{\"i\":\"164\",\"job\":\"x\"}', '{\"i\":\"165\",\"job\":\"x\"}', '{\"i\":\"166\",\"job\":\"x\"}', '{\"i\":\"167\",\"job\":\"x\"}', '{\"i\":\"168\",\"job\":\"x\"}', '{\"i\":\"169\",\"job\":\"x\"}', '{\"i\":\"170\",\"job\":\"x\"}', '{\"i\":\"171\",\"job\":\"x\"}', '{\"i\":\"172\",\"job\":\"x\"}', '{\"i\":\"173\",\"job\":\"x\"}', '{\"i\":\"174\",\"job\":\"x\"}', '{\"i\":\"175\",\"job\":\"x\"}', '{\"i\":\"176\",\"job\":\"x\"}', '{\"i\":\"177\",\"job\":\"x\"}', '{\"i\":\"178\",\"job\":\"x\"}', '{\"i\":\"179\",\"job\":\"x\"}', '{\"i\":\"180\",\"job\":\"x\"}', '{\"i\":\"181\",\"job\":\"x\"}', '{\"i\":\"182\",\"job\":\"x\"}', '{\"i\":\"183\",\"job\":\"x\"}', '{\"i\":\"184\",\"job\":\"x\"}', '{\"i\":\"185\",\"job\":\"x\"}', '{\"i\":\"186\",\"job\":\"x\"}', '{\"i\":\"187\",\"job\":\"x\"}', '{\"i\":\"188\",\"job\":\"x\"}', '{\"i\":\"189\",\"job\":\"x\"}', '{\"i\":\"190\",\"job\":\"x\"}', '{\"i\":\"191\",\"job\":\"x\"}', '{\"i\":\"192\",\"job\":\"x\"}', '{\"i\":\"193\",\"job\":\"x\"}', '{\"i\":\"194\",\"job\":\"x\"}', '{\"i\":\"195\",\"job\":\"x\"}', '{\"i\":\"196\",\"job\":\"x\"}', '{\"i\":\"197\",\"job\":\"x\"}', '{\"i\":\"198\",\"job\":\"x\"}', '{\"i\":\"199\",\"job\":\"x\"}'], 'Array(String)'))) AS m\n      FROM (SELECT CAST(['9060001', '9060002', '9060003', '9060004', '9060005', '9060006', '9060007', '9060008', '9060009', '9060010', '9060011', '9060012', '9060013', '9060014', '9060015', '9060016', '9060017', '9060018', '9060019', '9060020', '9060021', '9060022', '9060023', '9060024', '9060025', '9060026', '9060027', '9060028', '9060029', '9060030', '9060031', '9060032', '9060033', '9060034', '9060035', '9060036', '9060037', '9060038', '9060039', '9060040', '9060041', '9060042', '9060043', '9060044', '9060045', '9060046', '9060047', '9060048', '9060049', '9060050', '9060051', '9060052', '9060053', '9060054', '9060055', '9060056', '9060057', '9060058', '9060059', '9060060', '9060061', '9060062', '9060063', '9060064', '9060065', '9060066', '9060067', '9060068', '9060069', '9060070', '9060071', '9060072', '9060073', '9060074', '9060075', '9060076', '9060077', '9060078', '9060079', '9060080', '9060081', '9060082', '9060083', '9060084', '9060085', '9060086', '9060087', '9060088', '9060089', '9060090', '9060091', '9060092', '9060093', '9060094', '9060095', '9060096', '9060097', '9060098', '9060099', '9060100', '9060101', '9060102', '9060103', '9060104', '9060105', '9060106', '9060107', '9060108', '9060109', '9060110', '9060111', '9060112', '9060113', '9060114', '9060115', '9060116', '9060117', '9060118', '9060119', '9060120', '9060121', '9060122', '9060123', '9060124', '9060125', '9060126', '9060127', '9060128', '9060129', '9060130', '9060131', '9060132', '9060133', '9060134', '9060135', '9060136', '9060137', '9060138', '9060139', '9060140', '9060141', '9060142', '9060143', '9060144', '9060145', '9060146', '9060147', '9060148', '9060149', '9060150', '9060151', '9060152', '9060153', '9060154', '9060155', '9060156', '9060157', '9060158', '9060159', '9060160', '9060161', '9060162', '9060163', '9060164', '9060165', '9060166', '9060167', '9060168', '9060169', '9060170', '9060171', '9060172', '9060173', '9060174', '9060175', '9060176', '9060177', '9060178', '9060179', '9060180', '9060181', '9060182', '9060183', '9060184', '9060185', '9060186', '9060187', '9060188', '9060189', '9060190', '9060191', '9060192', '9060193', '9060194', '9060195', '9060196', '9060197', '9060198', '9060199', '9060200'], 'Array(UInt128)') AS f))\n    ) AS m USING (fingerprint)\n    WHERE s.gi = grid_n OR m.rank != 0\n  )\n  GROUP BY gid, gi\n)\n)\nUNION ALL\nSELECT CAST([('', '')], 'Array(Tuple(String, String))') AS gid, toUInt32(0) AS gi,\n  toFloat64((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND unix_milli > 1764983940000 AND unix_milli <= 1764999360000\n             AND fingerprint IN ('9060001', '9060002', '9060003', '9060004', '9060005', '9060006', '9060007', '9060008', '9060009', '9060010', '9060011', '9060012', '9060013', '9060014', '9060015', '9060016', '9060017', '9060018', '9060019', '9060020', '9060021', '9060022', '9060023', '9060024', '9060025', '9060026', '9060027', '9060028', '9060029', '9060030', '9060031', '9060032', '9060033', '9060034', '9060035', '9060036', '9060037', '9060038', '9060039', '9060040', '9060041', '9060042', '9060043', '9060044', '9060045', '9060046', '9060047', '9060048', '9060049', '9060050', '9060051', '9060052', '9060053', '9060054', '9060055', '9060056', '9060057', '9060058', '9060059', '9060060', '9060061', '9060062', '9060063', '9060064', '9060065', '9060066', '9060067', '9060068', '9060069', '9060070', '9060071', '9060072', '9060073', '9060074', '9060075', '9060076', '9060077', '9060078', '9060079', '9060080', '9060081', '9060082', '9060083', '9060084', '9060085', '9060086', '9060087', '9060088', '9060089', '9060090', '9060091', '9060092', '9060093', '9060094', '9060095', '9060096', '9060097', '9060098', '9060099', '9060100', '9060101', '9060102', '9060103', '9060104', '9060105', '9060106', '9060107', '9060108', '9060109', '9060110', '9060111', '9060112', '9060113', '9060114', '9060115', '9060116', '9060117', '9060118', '9060119', '9060120', '9060121', '9060122', '9060123', '9060124', '9060125', '9060126', '9060127', '9060128', '9060129', '9060130', '9060131', '9060132', '9060133', '9060134', '9060135', '9060136', '9060137', '9060138', '9060139', '9060140', '9060141', '9060142', '9060143', '9060144', '9060145', '9060146', '9060147', '9060148', '9060149', '9060150', '9060151', '9060152', '9060153', '9060154', '9060155', '9060156', '9060157', '9060158', '9060159', '9060160', '9060161', '9060162', '9060163', '9060164', '9060165', '9060166', '9060167', '9060168', '9060169', '9060170', '9060171', '9060172', '9060173', '9060174', '9060175', '9060176', '9060177', '9060178', '9060179', '9060180', '9060181', '9060182', '9060183', '9060184', '9060185', '9060186', '9060187', '9060188', '9060189', '9060190', '9060191', '9060192', '9060193', '9060194', '9060195', '9060196', '9060197', '9060198', '9060199', '9060200'))) AS agg\nUNION ALL\nSELECT CAST([('', 'hist_n')], 'Array(Tuple(String, String))') AS gid, toUInt32(0) AS gi, toFloat64(hist_n) AS agg\nORDER BY gid, gi";
+    const T4_3_LEVEL: &str = "WITH 1764984960000 AS grid_start, 720000 AS grid_step, 21 AS grid_n,\n  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,\n  series.2 AS series_ids,\n  series.3 AS grouped,\n  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND ((fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764983940000 AND unix_milli <= 1764999360000))), 0) AS hist_n\nSELECT g AS sn, arraySort(groupArray((gi, agg))) AS points\nFROM (\nSELECT g, gi,\n  arrayCumSum(arrayPushFront(vs, 0.)) AS t,\n  arrayLastIndex(x -> isInfinite(x), t) AS inf_at,\n  arrayMap((p, x, s, j) -> if(j <= inf_at, 0., if(abs(p) >= abs(x), (p - s) + x, (x - s) + p)),\n           arrayPopBack(t), vs, arrayPopFront(t), arrayEnumerate(vs)) AS terms,\n  t[-1] + arrayCumSum(arrayPushFront(terms, 0.))[-1] AS agg0,\n  [agg0, arrayMin(vs)][(gi = grid_n) + 1] AS agg\nFROM (\n  SELECT grouped[sn] AS g, gi, arraySort((x, r) -> r, groupArray(v), groupArray(sn)) AS vs\n  FROM (\nSELECT sn, gi,\n  avg_dur * 1.1 AS threshold,\n  if(d_start_raw >= threshold, avg_dur / 2., d_start_raw) AS d_start_1,\n  if(result > 0. AND y_f >= 0., sampled * (y_f / result), d_start_1) AS d_zero,\n  if(d_zero < d_start_1, d_zero, d_start_1) AS d_start,\n  if(d_end_raw >= threshold, avg_dur / 2., d_end_raw) AS d_end,\n  ((sampled + d_start + d_end) / sampled) / (toFloat64(720000) / 1000.) AS factor,\n  [result * factor, toFloat64(built)][(gi = grid_n) + 1] AS v\nFROM (\n  SELECT sn, built, gi, i_f, t_f, y_f, i_l, t_l, y_l,\n    if(y_f < 0., (y_l - y_f) + 0., y_l - y_f) AS base,\n    if(empty(rs), base, arrayCumSum(arrayPushFront(arrayMap(x -> x.2, arrayFilter(x -> x.1 > i_f AND x.1 <= i_l, rs)), base))[-1]) AS result,\n  i_l - i_f + 1 AS n,\n  toFloat64(t_f - (grid_start + gi * grid_step - 720000)) / 1000. AS d_start_raw,\n  toFloat64((grid_start + gi * grid_step) - t_l) / 1000. AS d_end_raw,\n  toFloat64(t_l - t_f) / 1000. AS sampled,\n  sampled / toFloat64(n - 1) AS avg_dur\n  FROM (\n    SELECT sn, built, rs, toUInt32(st.3) AS gi,\n      st.1.1 AS i_f, st.1.2 AS t_f, st.1.3 AS y_f, st.2.1 AS i_l, st.2.2 AS t_l, st.2.3 AS y_l\n    FROM (\n      SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, built,\n      arrayMap((y, l, t, p, x) -> toUInt32(if(isNaN(y) OR l = t - 720000 + 1 AND reinterpretAsUInt64(p) = reinterpretAsUInt64(x), 1, 2)),\n               e.3, e.2, e.1, P, c) AS np,\n      arrayCumSum(np) AS N,\n      arrayZip(N, e.2, cv) AS lt,\n      arrayZip(arrayCumSum(arrayPushFront(arrayPopBack(np), toUInt32(1))), arrayMap((y, l, t) -> if(isNaN(y), l, t - 720000 + 1), e.3, e.2, e.1), P) AS ft,\n      arrayFilter(x -> x.1 > 0, arrayMap((p, x, k) -> if(x < p, (k, p), (toUInt32(0), 0.)), P, cv, N)) AS rs,\n      arrayJoin(if(fingerprint = 0, [((toUInt32(0), toInt64(0), 0.), (toUInt32(0), toInt64(0), 0.), grid_n)], arrayFilter(x -> x.1.1 > 0 AND x.2.1 > x.1.1, arrayZip(\n        arrayConcat(arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), ft, arrayPushFront(arrayPopBack(e.6), toUInt32(0)), e.6)),\n                    arrayWithConstant(grid_n - e.6[-1], (toUInt32(0), toInt64(0), 0.))),\n        arrayConcat(arrayWithConstant(e.5[1], (toUInt32(0), toInt64(0), 0.)),\n                    arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), lt, e.5, arrayPushBack(arrayPopFront(e.5), toUInt32(grid_n))))),\n        range(grid_n))))) AS st\n      FROM (\n      SELECT fingerprint, built, e,\n      arrayFirstIndex(y -> NOT isNaN(y), e.3) AS s,\n      arrayCumSum(arrayMap((y, x, i) -> if(i < s, 0., if(i = s, y, x)), e.3, e.4, arrayEnumerate(e.3))) AS c,\n      arrayMap((y, x) -> if(isNaN(y), y, x), e.3, c) AS cv,\n      arrayMap((y, x, i, p, inc) -> if(isNaN(y), x, if(i = s, y - inc, p)), e.3, cv, arrayEnumerate(cv), arrayPushFront(arrayPopBack(c), 0.), e.4) AS P\n      FROM (\nSELECT fingerprint, e, built FROM (\nSELECT fingerprint, e, ifNull(max(b0) OVER (), toInt64(1764983940000)) AS built FROM (\nSELECT fingerprint, arraySort(groupArrayIf((t_end, t_last, last, inc,\n    toUInt32(if(t_end <= grid_start, 0, least(intDiv(t_end - grid_start + grid_step - 1, grid_step), grid_n))),\n    toUInt32(if(t_end <= grid_start - 720000, 0, least(intDiv(t_end - (grid_start - 720000) + grid_step - 1, grid_step), grid_n)))), t_last > 0)) AS e,\n  if(length(maxMapIf([shard], [t_end], fingerprint = 0).1) < 1, toInt64(1764983940000), arrayMin(maxMapIf([shard], [t_end], fingerprint = 0).2)) AS b0\nFROM (\n  SELECT fingerprint, t_end, t_last, last, inc, toUInt32(1) AS shard\n  FROM metric_samples_720s\n  WHERE kind = 0 AND org_id = '' AND t_end > 1764983940000 AND t_end <= 1764999360000 AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0\n     OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > 1764983940000 AND t_last < 1764999360000 AND hist_n = 0\n)\nGROUP BY fingerprint\n)\n)\nWHERE fingerprint = 0 OR notEmpty(e)\n      )\n      )\n    )\n  )\n  WHERE gi = grid_n OR grid_start + gi * grid_step <= built\n)\n  )\n  GROUP BY g, gi\n)\n)\nGROUP BY g\nUNION ALL\nSELECT toUInt32(0) AS sn, CAST([(grid_n + 1, hist_n), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points\nWHERE hist_n > 0";
 
     /// C1 case 22b's detail: `[a--b]` does not compile.
     const BAD_RANGE: &str =
@@ -4637,16 +4803,23 @@ mod split_lookup {
         ]
     }
 
-    /// `RangeAggRow`s: one per `(key value, gi, agg)` under label `key`.
-    fn range_agg_rows(key: &str, rows: impl Iterator<Item = (String, u32, f64)>) -> Reply {
+    /// The aggregate's rows: one per `(key value, gi, agg)` under label
+    /// `key`; `None` names a group without a value.
+    fn range_agg_rows<Agg: Into<Option<f64>>>(
+        key: &str,
+        rows: impl Iterator<Item = (String, u32, Agg)>,
+    ) -> Reply {
         let mut out = Vec::new();
         for (key_value, gi, agg) in rows {
             leb(&mut out, 1);
             string(&mut out, key);
             string(&mut out, &key_value);
             out.extend_from_slice(&gi.to_le_bytes());
-            out.push(0);
-            out.extend_from_slice(&agg.to_le_bytes());
+            let agg = agg.into();
+            out.push(u8::from(agg.is_none()));
+            if let Some(agg) = agg {
+                out.extend_from_slice(&agg.to_le_bytes());
+            }
         }
         Reply::Rows(whole_agg_header(), out)
     }
@@ -4702,14 +4875,17 @@ mod split_lookup {
     /// minutes each; one group a pod, answered at its own steps only.
     fn whole_as(org: Option<&str>) -> WholeCase {
         let scale = scale(org);
+        // Every pod's group is named, the one without a step too: the groups
+        // are numbered by them.
         let rows = (0..2_000usize).flat_map(move |pod| {
-            pod_steps(pod).map(move |gi| {
+            let steps = pod_steps(pod).map(move |gi| {
                 (
                     format!("p{pod}"),
                     gi,
-                    (pod as f64 + f64::from(gi)) / 4.0 * scale,
+                    Some((pod as f64 + f64::from(gi)) / 4.0 * scale),
                 )
-            })
+            });
+            std::iter::once((format!("p{pod}"), 0, None)).chain(steps)
         });
         WholeCase {
             stub: Mode::Route {
@@ -4975,7 +5151,7 @@ mod split_lookup {
         for expected in want {
             let case = make(expected.org);
             let form = if case.push && !case.query.starts_with("max") {
-                "SELECT gid, gi, agg"
+                "SELECT grouped[sn] AS g, gi,"
             } else {
                 "FROM metric_samples"
             };
@@ -5050,18 +5226,18 @@ mod split_lookup {
         want(
             None,
             47_486,
-            48_527_479,
-            13_828_690,
-            [216_630, 208_746, 13_828_690],
+            48_527_415,
+            13_828_642,
+            [216_630, 208_746, 13_828_642],
             358_712,
             "series=2000 points=28963 digest=0df9e3d13dfe2b84",
         ),
         want(
             Some("t2"),
             47_486,
-            48_527_493,
-            13_828_690,
-            [216_630, 208_746, 13_828_690],
+            48_527_429,
+            13_828_642,
+            [216_630, 208_746, 13_828_642],
             358_716,
             "series=2000 points=28963 digest=0f21e3071f7d40c4",
         ),
@@ -5120,43 +5296,50 @@ mod split_lookup {
     /// Issue #989 step P7b: a node's join is boxed: A and AS bytes −544, the
     /// first two phases −704, live after the loop −640, in both tenants;
     /// count and peak unchanged.
+    /// Issue #989 step P8a: A's and AS's series are numbered and sent as a
+    /// table beside the statement, and their rows are read a run at a time
+    /// under a number: A count 242,827 → 15,830, bytes 30,736,981 →
+    /// 25,840,228, peak 7,182,122 → 3,864,317; AS 118,661 → 26,560,
+    /// 13,966,807 → 12,357,028, 3,557,146 → 2,289,990, and live after the
+    /// loop, the numbers held, 274,917 → 334,719. The drain's meter 32 bytes
+    /// smaller: SF's, SFS's and SB's bytes −64, SF's and SB's peak −48.
     const WHOLE_A: [WholeWant; 2] = [
         want(
             None,
-            242_827,
-            30_736_981,
-            7_182_122,
-            [320_422, 312_538, 7_182_122],
-            375_827,
+            15_830,
+            25_840_228,
+            3_864_317,
+            [320_422, 312_538, 3_864_317],
+            366_419,
             "series=200 points=72200 digest=c650259d1e065f02",
         ),
         want(
             Some("t2"),
-            242_827,
-            30_737_013,
-            7_182_122,
-            [320_422, 312_538, 7_182_122],
-            375_831,
+            15_830,
+            25_840_258,
+            3_864_317,
+            [320_422, 312_538, 3_864_317],
+            366_423,
             "series=200 points=72200 digest=7bdb0f8dbbab9988",
         ),
     ];
     const WHOLE_AS: [WholeWant; 2] = [
         want(
             None,
-            118_661,
-            13_966_807,
-            3_557_146,
-            [217_522, 209_638, 3_557_146],
-            274_917,
+            26_560,
+            12_357_028,
+            2_289_990,
+            [217_522, 209_638, 2_289_990],
+            334_719,
             "series=1999 points=28443 digest=b1e99c826a630e31",
         ),
         want(
             Some("t2"),
-            118_661,
-            13_966_839,
-            3_557_146,
-            [217_522, 209_638, 3_557_146],
-            274_921,
+            26_560,
+            12_357_058,
+            2_289_990,
+            [217_522, 209_638, 2_289_990],
+            334_723,
             "series=1999 points=28443 digest=88bef2e16714bddd",
         ),
     ];
@@ -5164,18 +5347,18 @@ mod split_lookup {
         want(
             None,
             11_885,
-            214_379_180,
-            61_637_908,
-            [35_240, 34_156, 61_637_908],
+            214_379_116,
+            61_637_860,
+            [35_240, 34_156, 61_637_860],
             52_706,
             "series=300 points=108300 digest=51ff48849a7e36c0",
         ),
         want(
             Some("t2"),
             11_885,
-            214_379_194,
-            61_637_908,
-            [35_240, 34_156, 61_637_908],
+            214_379_130,
+            61_637_860,
+            [35_240, 34_156, 61_637_860],
             52_710,
             "series=300 points=108300 digest=6729fcd5ea42fc60",
         ),
@@ -5184,7 +5367,7 @@ mod split_lookup {
         want(
             None,
             49_200,
-            67_471_611,
+            67_471_547,
             23_585_408,
             [216_630, 208_746, 23_585_408],
             358_712,
@@ -5193,7 +5376,7 @@ mod split_lookup {
         want(
             Some("t2"),
             49_200,
-            67_471_625,
+            67_471_561,
             23_585_408,
             [216_630, 208_746, 23_585_408],
             358_716,
@@ -5355,7 +5538,7 @@ mod split_lookup {
         let (got, sent) = altered_run(pushed, &[], "\u{1}", "\u{1}").await;
         assert!(got.is_ok(), "{got:?}");
         assert_eq!(sent.len(), 2, "the node, then its fallback: {sent:#?}");
-        assert!(sent[0].contains("AS range_ms"), "{}", sent[0]);
+        assert!(sent[0].contains(" AS grouped"), "{}", sent[0]);
         let plain = MeterCase {
             stub: Mode::Script(vec![Reply::Empty(paired_header())]),
             query: "rate(m[5m])",
@@ -5867,6 +6050,9 @@ mod split_lookup {
 
         const P9_1_Q: &str = "sum(rate(m[12m])) + max_over_time(h[12m])";
 
+        /// `h`'s ID, 9060401, as the table sent beside a statement holds it.
+        const H_ROW: &str = "1@\u{fffd}\0\0";
+
         fn is_raw_push(text: &str) -> bool {
             text.contains(" AS grid_start") && !text.contains("_720s")
         }
@@ -5958,7 +6144,7 @@ mod split_lookup {
                 routes: vec![
                     ("FROM metric_samples_720s", node_hist_n(1.0)),
                     ("(SELECT toUInt8(3) AS arm", Reply::Empty(paired_header())),
-                    ("'9060401'", node_histograms(1.0)),
+                    (H_ROW, node_histograms(1.0)),
                 ],
                 otherwise: Reply::Empty(range_header()),
             };
@@ -5977,7 +6163,7 @@ mod split_lookup {
                     .map(|sql| {
                         if is_level_node(sql) {
                             "node"
-                        } else if is_raw_push(sql) && sql.contains("'9060401'") {
+                        } else if is_raw_push(sql) && sql.contains(H_ROW) {
                             "push h"
                         } else if is_raw_push(sql) {
                             "push m"
@@ -6011,10 +6197,9 @@ mod split_lookup {
                     pulsus_promql::parse("sum(rate(m[12m])) + sum(rate(h[12m]))").expect("parses");
                 match engine.query_explained(&tenant(org), &expr, &grid()).await {
                     Ok((_, _, explain)) => {
-                        let at = explain.stages.iter().position(|s| {
-                            s.note.as_deref()
-                                == Some("native histograms in the query: pushed again raw")
-                                && s.sql.contains("'9060401'")
+                        let raw = Some("native histograms in the query: pushed again raw");
+                        let at = explain.stages.windows(2).position(|two| {
+                            two[0].note.as_deref() == raw && two[1].sql.starts_with("declined")
                         });
                         let next: Vec<(&str, &str)> = at
                             .map(|i| {
@@ -6026,8 +6211,10 @@ mod split_lookup {
                             })
                             .unwrap_or_default();
                         let ok = matches!(next.as_slice(),
-                            [("pushed_aggregate", reason), (next_stage, _)]
-                                if *reason == "declined: HistogramSamples" && *next_stage == "sample_fetch");
+                            [("pushed_aggregate", reason), (next_stage, read)]
+                                if *reason == "declined: HistogramSamples"
+                                    && *next_stage == "sample_fetch"
+                                    && read.contains("'9060401'"));
                         if !ok {
                             let names: Vec<_> = explain
                                 .stages
@@ -6139,7 +6326,7 @@ mod split_lookup {
                 let from = server.answered();
                 let expr = pulsus_promql::parse(P9_1_Q).expect("parses");
                 super::super::super::render::alteration::set(
-                    &["AS range_ms", "FROM metric_samples\n"],
+                    &[" AS grouped", "FROM metric_samples\n"],
                     own,
                     "org_id = 't9'",
                 );
@@ -6154,6 +6341,114 @@ mod split_lookup {
                 }
             }
             assert!(failures.is_empty(), "T-P9-5:\n{}", failures.join("\n"));
+        }
+
+        /// **T-P8a-12**: a range node's statement counts the query's other
+        /// listed selectors' histograms while it stays within what a request
+        /// with tables carries; past that it is sent without them, and is
+        /// never declined for its own series.
+        #[tokio::test]
+        async fn t_p8a_12_other_selectors_are_dropped_before_the_node_is_declined() {
+            let limit = pulsus_clickhouse::TABLE_QUERY_TEXT_MAX;
+            for (others, counted) in [(0, true), (40, true), (80, false)] {
+                let others: String = (1..=others)
+                    .map(|back| format!(" + count(rate(m[12m] offset {}m))", 12 * back))
+                    .collect();
+                let query = format!("sum(rate(m[12m])){others}");
+                let server = StubServer::start(Mode::Code(60));
+                let cache_server = StubServer::start(Mode::Code(60));
+                let slot = LevelSlot::new();
+                slot.set(levels());
+                let engine = engine_over(
+                    &server,
+                    cache(&cache_server, 1_000, 200).await,
+                    metrics_config(),
+                )
+                .await
+                .with_rollup_levels(Arc::new(slot))
+                .explain_only();
+                let expr = pulsus_promql::parse(&query).expect("parses");
+                let answer = engine
+                    .query_explain_only(&tenant(None), &expr, &grid(), None, false)
+                    .await
+                    .expect("lists");
+                let sums: Vec<&str> = answer
+                    .statements
+                    .iter()
+                    .map(|stmt| stmt.sql.as_str())
+                    .filter(|sql| is_level_node(sql))
+                    .collect();
+                assert!(!sums.is_empty(), "{}", answer.statements.len());
+                for sql in sums {
+                    assert!(sql.contains("FROM ids_lhs"), "{sql}");
+                    assert!(sql.len() <= limit, "{}", sql.len());
+                    let listed = others.is_empty() || sql.contains(") OR (fingerprint IN (");
+                    assert_eq!(listed, counted, "{}", sql.len());
+                }
+            }
+        }
+
+        /// **T-P8a-13**: past what a request with tables carries, a level
+        /// node is sent without the other selectors' histogram conditions, so
+        /// it answers where one of them has a histogram: the runs it sends are
+        /// charged on top of those of its raw reading, whether that has as
+        /// many or, the older raw samples gone, fewer.
+        #[tokio::test]
+        async fn t_p8a_13_a_dropped_histogram_condition_adds_the_levels_runs() {
+            use crate::logql::error::TooBroadReason;
+            let points =
+                |from: u32| (from..21).map(|gi| ("a".to_string(), gi, f64::from(gi) + 0.5));
+            let mode = |raw_from: u32| Mode::Needles {
+                routes: vec![
+                    // `h`'s own read, then the node with `h`'s condition.
+                    ("WITH ifNull((SELECT count()", rr_hist_reply(1)),
+                    (") OR (fingerprint IN (", node_hist_n(1.0)),
+                    ("_720s", range_agg_rows("i", points(0))),
+                    (" AS grid_start", range_agg_rows("i", points(raw_from))),
+                    ("SELECT arm", Reply::Empty(routed_header())),
+                ],
+                otherwise: Reply::Empty(range_header()),
+            };
+            // The node answers 21 steps at the level; raw, all 21 or the last 3.
+            for (raw_from, others, counted, charge) in [
+                (0, 25, true, 21),
+                (0, 13_000, false, 42),
+                (18, 25, true, 3),
+                (18, 13_000, false, 24),
+            ] {
+                let residents: Vec<(&str, usize)> = [("m", 0), ("m", 1)]
+                    .into_iter()
+                    .chain((0..others).map(|k| ("h", 1_000 + k)))
+                    .collect();
+                for (cap, passes) in [(charge, true), (charge - 1, false)] {
+                    let server = StubServer::start(mode(raw_from));
+                    let cache_server = StubServer::start(Mode::Code(60));
+                    let cache = cache_labelled(&cache_server, &residents, 20_000, &[]).await;
+                    let mut config = metrics_config();
+                    config.max_samples = cap;
+                    let slot = LevelSlot::new();
+                    slot.set(levels());
+                    let engine = engine_over(&server, cache, config)
+                        .await
+                        .with_rollup_levels(Arc::new(slot));
+                    let query =
+                        "sum by (i) (rate(m[12m])) + on() group_left() max_over_time(h[12m])";
+                    let expr = pulsus_promql::parse(query).expect("parses");
+                    let from = server.answered();
+                    let got = engine.query(&tenant(None), &expr, &grid()).await;
+                    let sent = since(&server, from);
+                    let node = sent.iter().find(|sql| is_level_node(sql)).expect("a node");
+                    assert_eq!(node.contains(") OR (fingerprint IN ("), counted, "{others}");
+                    assert_eq!(sent.iter().filter(|sql| is_raw_push(sql)).count(), 1);
+                    match got {
+                        Ok(_) => assert!(passes, "{others}, raw from {raw_from}, at {cap}"),
+                        Err(crate::ReadError::QueryTooBroad(TooBroadReason::MetricSamples {
+                            ..
+                        })) => assert!(!passes, "{others}, raw from {raw_from}, at {cap}"),
+                        Err(other) => panic!("{others}, raw from {raw_from}, at {cap}: {other:?}"),
+                    }
+                }
+            }
         }
 
         /// **T-P9-7**: the explained run of T-P9-1's range case: the raw
@@ -6187,10 +6482,10 @@ mod split_lookup {
                 let last = explain.stages.last();
                 let names: Vec<&str> = explain.stages.iter().map(|s| s.name).collect();
                 if push.len() != 1
-                    || last.map(|s| (s.name, s.sql.as_str(), s.note.as_deref()))
+                    || last.map(|s| (s.name, push[0].contains(&s.sql), s.note.as_deref()))
                         != Some((
                             "pushed_aggregate",
-                            push[0].as_str(),
+                            true,
                             Some("native histograms in the query: pushed again raw"),
                         ))
                     || explain.stages.iter().any(|s| {
@@ -6234,7 +6529,7 @@ mod split_lookup {
         fn is_mem_push(text: &str) -> bool {
             text.contains(" AS grid_start")
                 && !text.contains("_720s")
-                && !text.contains(" AS range_ms")
+                && !text.contains(" AS grouped")
         }
 
         /// **T-P9-8**: P4b's level instant node `max by (job) (m)`, (a) kept
@@ -7091,8 +7386,10 @@ mod split_lookup {
                 };
                 let looked = || {
                     vec![
-                        ("SELECT fingerprint, any(name)", lookup_rows(0..2, 0)),
+                        // The read holds the lookup too: its series are named
+                        // by it.
                         (ROUTED, level_reply()),
+                        ("SELECT fingerprint, any(name)", lookup_rows(0..2, 0)),
                         (" AS grid_start", f6()),
                     ]
                 };
@@ -7241,9 +7538,9 @@ mod split_lookup {
                             "looked up and kept, the query raw",
                             "sum(rate(m[12m])) or max_over_time(h[12m])",
                             vec![
-                                ("SELECT fingerprint, any(name)", lookup_rows(0..2, 0)),
                                 (ROUTED, rr_hist_reply(1)),
                                 ("SELECT arm", Reply::Empty(routed_header())),
+                                ("SELECT fingerprint, any(name)", lookup_rows(0..2, 0)),
                                 (LEVEL, kept_row()),
                                 (" AS grid_start", kept_row()),
                             ],
@@ -7349,7 +7646,7 @@ mod split_lookup {
                     Case {
                         cap: Some(1),
                         ..case(
-                            "range too large",
+                            "range, a small text limit",
                             "sum(rate(m[12m]))",
                             vec![(ROUTED, level_reply()), (" AS grid_start", f6())],
                         )
@@ -7972,7 +8269,8 @@ mod split_lookup {
             /// **T9b2-3** (declared change): a fallback of each of the three
             /// range stagers given another tenant. (a) Its node answers: the
             /// fallback is never written, the request answers with the one
-            /// statement (step 9b-1 refused it, nothing sent). (b) The node
+            /// statement (step 9b-1 refused it, nothing sent), after the
+            /// lookup where its selector has no name. (b) The node
             /// counts a histogram: the fallback is refused in its own round,
             /// after the node's statement and before anything of that round
             /// is sent.
@@ -8015,12 +8313,14 @@ mod split_lookup {
                                 .map(|(r, _)| r);
                             alteration::clear();
                             // `SELECT 1` and the label cache's included.
+                            let lookups = usize::from(name == "no name F6");
+                            let requests = server.requests();
                             let node_only = (
                                 server.arrived() - before.0,
                                 cache_server.arrived() - before.1,
-                            ) == (1, 0)
-                                && server.requests().len() == 1
-                                && server.requests()[0].contains(" AS grid_start");
+                            ) == (lookups + 1, 0)
+                                && requests.len() == lookups + 1
+                                && requests[lookups].contains(" AS grid_start");
                             let ok = match (&got, sent_fallback) {
                                 (Ok(QueryResult::Matrix(matrix)), false) => {
                                     matrix.len() == 1
@@ -8115,6 +8415,184 @@ mod split_lookup {
                 }
             }
 
+            /// **T-P8a-6**: what an aggregate over a range function sends, by
+            /// where its series come from: one statement where the label cache
+            /// lists them, a whole metric or a part of one, and the lookup
+            /// before it where it does not. Where the lookup finds none there
+            /// is no node, and at a level the built time is read for more than
+            /// one point. A lookup that fails is the request's error. The
+            /// charge is the runs; the explain has one stage for the lookup.
+            #[tokio::test]
+            async fn t_p8a_6_the_statements_the_charge_and_the_stages() {
+                // Each group: 1 over five steps, then 2 over two.
+                let node = |groups: usize| {
+                    let rows = (0..groups).flat_map(|group| {
+                        (0..7).map(move |gi| (group.to_string(), gi, if gi < 5 { 1. } else { 2. }))
+                    });
+                    (" AS grid_start", range_agg_rows("i", rows))
+                };
+                let looked =
+                    |series: usize| ("SELECT fingerprint, any(name)", lookup_rows(0..series, 0));
+                let built = || (ROUTED, Reply::Empty(routed_header()));
+                let (listed, missed) = (1_000, 1);
+                let point = MetricQueryParams {
+                    start_ms: ROUTED_END,
+                    ..grid()
+                };
+                let cached = "label cache: 2 matching series";
+                let part = "label cache: 1 matching series";
+                let found = "OverCardinality { matched: 2, cap: 1 }; label lookup: 2 series";
+                let none = "OverCardinality { matched: 2, cap: 1 }; label lookup: 0 series";
+                let sent = |series: usize| {
+                    format!(
+                        "the series are sent beside the statement as an external table: \
+                         ids_lhs ({series} rows)"
+                    )
+                };
+                let (two, one) = (sent(2), sent(1));
+                let whole = "sum by (i) (rate(m[12m]))";
+                let failed = Mode::Code(60);
+                let answers = |routes: Vec<(&'static str, Reply)>| Mode::Needles {
+                    routes,
+                    otherwise: Reply::Code(60),
+                };
+                let mut failures = Vec::new();
+                for (name, query, params, cache, levels, mode, want) in [
+                    (
+                        "listed, raw",
+                        whole,
+                        grid(),
+                        listed,
+                        false,
+                        answers(vec![node(2)]),
+                        Ok((1, 4, vec![cached, two.as_str()])),
+                    ),
+                    (
+                        "listed, level",
+                        whole,
+                        grid(),
+                        listed,
+                        true,
+                        answers(vec![node(2)]),
+                        Ok((1, 4, vec![cached, two.as_str()])),
+                    ),
+                    (
+                        "a part, raw",
+                        r#"sum by (i) (rate(m{i="0"}[12m]))"#,
+                        grid(),
+                        listed,
+                        false,
+                        answers(vec![node(1)]),
+                        Ok((1, 2, vec![part, one.as_str()])),
+                    ),
+                    (
+                        "a part, level",
+                        r#"sum by (i) (rate(m{i="0"}[12m]))"#,
+                        grid(),
+                        listed,
+                        true,
+                        answers(vec![node(1)]),
+                        Ok((1, 2, vec![part, one.as_str()])),
+                    ),
+                    (
+                        "looked up, raw",
+                        whole,
+                        grid(),
+                        missed,
+                        false,
+                        answers(vec![looked(2), node(2)]),
+                        Ok((2, 4, vec![found, two.as_str()])),
+                    ),
+                    (
+                        "looked up, level",
+                        whole,
+                        grid(),
+                        missed,
+                        true,
+                        answers(vec![looked(2), node(2)]),
+                        Ok((2, 4, vec![found, two.as_str()])),
+                    ),
+                    (
+                        "none found, raw",
+                        whole,
+                        grid(),
+                        missed,
+                        false,
+                        answers(vec![looked(0)]),
+                        Ok((1, 0, vec![none])),
+                    ),
+                    (
+                        "none found, level",
+                        whole,
+                        grid(),
+                        missed,
+                        true,
+                        answers(vec![built(), looked(0)]),
+                        Ok((2, 0, vec![none, "declined: NoSeriesListed"])),
+                    ),
+                    (
+                        "none found, level, one point",
+                        whole,
+                        point.clone(),
+                        missed,
+                        true,
+                        answers(vec![looked(0)]),
+                        Ok((1, 0, vec![none])),
+                    ),
+                    (
+                        "the lookup fails",
+                        whole,
+                        grid(),
+                        missed,
+                        true,
+                        failed,
+                        Err(1),
+                    ),
+                ] {
+                    let server = StubServer::start(mode);
+                    let cache_server = StubServer::start(Mode::Code(60));
+                    let case = Case {
+                        cache,
+                        levels,
+                        ..case(name, query, Vec::new())
+                    };
+                    let engine = engine_for(&server, &cache_server, &case, None).await;
+                    let expr = pulsus_promql::parse(query).expect("parses");
+                    let tenant = tenant(None);
+                    let from = server.answered();
+                    let plain = engine.query_with_facts(&tenant, &expr, &params).await;
+                    let statements = server.answered() - from;
+                    let explained = engine.query_explained(&tenant, &expr, &params).await;
+                    let got = match (plain, explained) {
+                        (Ok((_, _, facts)), Ok((_, _, explain))) => {
+                            let stages = explain
+                                .stages
+                                .iter()
+                                .filter(|stage| {
+                                    ["series_resolution", "pushed_aggregate"].contains(&stage.name)
+                                })
+                                .map(|stage| match &stage.note {
+                                    Some(note) if !stage.sql.starts_with("declined") => note,
+                                    _ => &stage.sql,
+                                })
+                                .cloned()
+                                .collect::<Vec<_>>();
+                            Ok((statements, facts.charged_samples, stages))
+                        }
+                        (Err(crate::ReadError::Clickhouse(_)), Err(_)) => Err(statements),
+                        (plain, explained) => panic!("{name}: {plain:?} {explained:?}"),
+                    };
+                    let want = want.map(|(statements, charge, stages)| {
+                        let stages = stages.into_iter().map(str::to_string).collect();
+                        (statements, charge, stages)
+                    });
+                    if got != want {
+                        failures.push(format!("{name}: {got:#?}, want {want:#?}"));
+                    }
+                }
+                assert!(failures.is_empty(), "T-P8a-6:\n{}", failures.join("\n"));
+            }
+
             /// **T9b2-5**: a request over 200 series (2 where a lookup finds
             /// them) holds no more than recorded: its allocations, its peak
             /// from its start and the raw round's peak, each the least of
@@ -8124,7 +8602,10 @@ mod split_lookup {
             /// 4,219, 156,670, 79,886, held 45,283; 9,212, 128,883, 79,651,
             /// 45,009; 3,332, 137,317; 973, 38,174; 3,279, 77,708; 1,495, 39,433; 2,027,
             /// 69,032, 40,518, 7,123; 1,868, 64,732, 32,019, 6,849; and
-            /// 5,892, 89,240, 38,390, 8,129.
+            /// 5,892, 89,240, 38,390, 8,129. Step P8a's series are numbered:
+            /// each range case recorded again, all less but two: what is held
+            /// where the node is kept (38,227), its series' numbers among it,
+            /// and the allocations without a name (971), a lookup more.
             #[tokio::test]
             async fn t9b2_5_an_unsent_fallback_holds_no_text() {
                 use super::super::super::super::promql_recent::tests::alloc_meter;
@@ -8136,9 +8617,9 @@ mod split_lookup {
                 const HELD: i64 = 64;
                 let mut failures = Vec::new();
                 for (name, count, peak, raw, want_held) in [
-                    ("range kept", 3_151, 107_273, 0, 0),
-                    ("range F6", 3_580, 107_273, 0, 0),
-                    ("kept, the query raw", 4_110, 140_787, 79_830, 38_227),
+                    ("range kept", 1_475, 75_670, 0, 0),
+                    ("range F6", 1_846, 88_427, 0, 0),
+                    ("kept, the query raw", 2_265, 101_704, 77_386, 41_479),
                     (
                         "level instant kept, the query raw",
                         9_175,
@@ -8146,16 +8627,16 @@ mod split_lookup {
                         79_651,
                         37_953,
                     ),
-                    ("names by regex F6", 3_329, 126_460, 0, 0),
-                    ("no name F6", 971, 35_484, 0, 0),
-                    ("range too large", 3_177, 64_851, 0, 0),
-                    ("looked up, range F6", 1_431, 38_846, 0, 0),
+                    ("names by regex F6", 3_163, 123_656, 0, 0),
+                    ("no name F6", 1_144, 33_999, 0, 0),
+                    ("range, a small text limit", 1_843, 46_984, 0, 0),
+                    ("looked up, range F6", 1_147, 37_635, 0, 0),
                     (
                         "looked up and kept, the query raw",
-                        1_949,
-                        65_925,
-                        40_510,
-                        7_119,
+                        1_578,
+                        58_547,
+                        36_513,
+                        5_755,
                     ),
                     (
                         "level instant looked up, the query raw",
@@ -8484,7 +8965,7 @@ mod split_lookup {
                         ("toInt64(0) AS t", level_run()),
                         (LEVEL, kept_row()),
                         (" AS gi_start", raw_run()),
-                        ("('', '')", kept_row()),
+                        (" AS grouped", kept_row()),
                     ];
                     let case = Case {
                         levels,
@@ -8654,7 +9135,7 @@ mod split_lookup {
                         raw("raw range", "sum(rate(m[5m]))", kept()),
                         Case {
                             cap: Some(1),
-                            ..raw("raw range past the cap", "sum(rate(m[5m]))", kept())
+                            ..raw("raw range, a small text limit", "sum(rate(m[5m]))", kept())
                         },
                         raw(
                             "raw range, no series",
@@ -8764,7 +9245,7 @@ mod split_lookup {
                     for (name, series, top) in [
                         ("listed instant too large", 20, 4_000),
                         ("groups instant too large", 20, 5_000),
-                        ("raw range past the cap", 20, 6_000),
+                        ("raw range, a small text limit", 20, 6_000),
                         ("a join before an instant, both too large", 20, 14_000),
                     ] {
                         let mut case = cases()
@@ -8840,7 +9321,9 @@ mod split_lookup {
                 }
 
                 /// **T9b3-6**: each form over 200 series, staged and declined,
-                /// holds no more than recorded ([`held`]), to the byte.
+                /// holds no more than recorded ([`held`]), to the byte. A raw
+                /// range's statement has one form (step P8a): 74,423 before,
+                /// and its lookup's, past the text limit, 66,211.
                 #[test]
                 fn t9b3_6_no_form_holds_more() {
                     let mut failures = Vec::new();
@@ -8851,8 +9334,8 @@ mod split_lookup {
                         ("groups instant too large", 2, 144537),
                         ("no-name instant", 1, 33053),
                         ("looked-up instant", 2, 32975),
-                        ("raw range", 1, 74423),
-                        ("raw range past the cap", 1, 66211),
+                        ("raw range", 1, 72527),
+                        ("raw range, a small text limit", 1, 72527),
                         ("raw join", 1, 119120),
                         ("level join kept", 1, 200549),
                         ("a join before an instant", 2, 203987),
@@ -8969,9 +9452,9 @@ mod split_lookup {
                                 "no raw push",
                                 "",
                                 vec![
-                                    ("SELECT fingerprint, any(name)", lookup_rows(0..2, 0)),
                                     (ROUTED, rr_hist_reply(1)),
                                     ("SELECT arm", Reply::Empty(routed_header())),
+                                    ("SELECT fingerprint, any(name)", lookup_rows(0..2, 0)),
                                     (LEVEL, kept_row()),
                                 ],
                             )
@@ -9302,7 +9785,7 @@ mod split_lookup {
                                 (LEVEL, kept_row()),
                                 ("any_many", or(join, kept_row())),
                                 (" AS lookback", or(instant, raw_run())),
-                                (" AS range_ms", or(range, kept_row())),
+                                (" AS grouped", or(range, kept_row())),
                                 (PAIRED, Reply::Empty(paired_header())),
                             ],
                         )
@@ -9390,7 +9873,7 @@ mod split_lookup {
                     // and nothing of its round is sent.
                     let mut alone = Vec::new();
                     for (name, needle) in [
-                        ("range", " AS range_ms"),
+                        ("range", " AS grouped"),
                         ("instant", " AS lookback"),
                         ("join", "any_many"),
                     ] {
@@ -10388,7 +10871,6 @@ mod split_lookup {
                                         text.contains(") AS l\n") || text.contains("any_many"),
                                     ),
                                     ("level", text.contains("metric_samples_720s")),
-                                    ("looked up inside", text.contains(" AS mem")),
                                     ("raw", !text.contains("metric_samples_720s")),
                                     ("tables", text.contains("FROM ids_lhs")),
                                 ] {
@@ -10403,7 +10885,7 @@ mod split_lookup {
                     }
                     eprintln!("T-P5b-2 {forms:?}");
                     assert!(
-                        forms.len() == 10 && forms.values().all(|sent| *sent > 0),
+                        forms.len() == 8 && forms.values().all(|sent| *sent > 0),
                         "{forms:?}"
                     );
                     assert!(failures.is_empty(), "T-P5b-2:\n{}", failures.join("\n"));
@@ -12161,7 +12643,6 @@ mod series_ids {
     use super::super::promql_label_index::LabelIndex;
     use super::super::read_cache_stub_tests::metrics_config;
     use super::super::render::grouped::members_probe;
-    use super::super::render::sample;
     use super::super::rollup::{Level, LevelSlot, Levels, slot_probe};
     use super::super::stub_server::{Mode, StubServer};
     use super::NOW_MS;
@@ -12244,51 +12725,42 @@ mod series_ids {
             .collect()
     }
 
-    /// The cache's `series` IDs as a statement lists them.
-    fn list(series: usize) -> String {
-        let fps: Vec<_> = (1..=series)
-            .map(|i| Fingerprint::from_raw(FP + i as u128).sql_literal())
-            .collect();
-        sample::render_fingerprint_list(&fps)
-    }
-
-    /// **E1**: the listed route at 256 and 257 series; at 256 the level
-    /// statement is today's (the list four times), at 257 it names the IDs
-    /// once, as `series_ids`.
+    /// **E1**: the listed route at 1, 256 and 257 series: one level statement,
+    /// the same whatever their number, which makes one array of the IDs, for
+    /// the numbers, reads each set from the table and holds no ID (step P8a).
     #[tokio::test]
-    async fn e1_a_level_statement_names_its_ids_once_above_256() {
-        for series in [256usize, 257] {
+    async fn e1_a_level_statement_names_its_ids_once() {
+        let mut texts = Vec::new();
+        for series in [1usize, 256, 257] {
             let server = StubServer::start(Mode::Code(60));
             let cache_server = StubServer::start(Mode::Code(60));
             let engine = engine(&server, cache(&cache_server, series).await).await;
-            let sent = listed(&engine, "sum(rate(m[24m]))").await;
+            let mut sent = listed(&engine, "sum(rate(m[24m]))").await;
             assert_eq!(sent.len(), 1, "{series}: {sent:#?}");
-            let sql = &sent[0];
-            let ids = list(series);
-            assert!(sql.contains(&ids), "{series}: the listed IDs: {sql}");
+            let sql = sent.remove(0);
             assert!(
                 !sql.contains("metric_series"),
                 "{series}: the listed route: {sql}"
             );
-            if series == 256 {
-                assert!(!sql.contains("series_ids"), "{sql}");
-                assert_eq!(sql.matches(ids.as_str()).count(), 4, "{sql}");
-            } else {
-                assert_eq!(sql.matches("AS series_ids").count(), 1, "{sql}");
-                assert_eq!(sql.matches(ids.as_str()).count(), 1, "{sql}");
-            }
+            assert_eq!(sql.matches("AS series_ids").count(), 1, "{sql}");
+            assert_eq!(sql.matches("FROM ids_lhs)").count(), 4, "{sql}");
+            let read = sql.matches("IN (SELECT fp FROM ids_lhs)").count();
+            assert_eq!(read, 3, "{sql}");
+            assert!(!sql.contains("arrayJoin(series_ids)"), "{sql}");
+            assert!(!sql.contains(&(FP + 1).to_string()), "{series}: {sql}");
+            texts.push(sql);
         }
+        assert!(texts.windows(2).all(|two| two[0] == two[1]), "{texts:#?}");
     }
 
-    /// **R1**: a level node over 300 listed series formats no member for
-    /// `sum`, once for `by`, and (issue #989 step 1: the keyed form reads
-    /// them from the label table) none for `without`.
+    /// **R1**: a level node over 300 listed series formats no member, whatever
+    /// its grouping: the table beside it holds their groups (step P8a).
     #[tokio::test]
-    async fn r1_no_grouping_formats_no_member() {
-        for (query, calls) in [
-            ("sum(rate(m[24m]))", 0u64),
-            ("sum by (i) (rate(m[24m]))", 1),
-            ("sum without (i) (rate(m[24m]))", 0),
+    async fn r1_no_level_node_formats_a_member() {
+        for query in [
+            "sum(rate(m[24m]))",
+            "sum by (i) (rate(m[24m]))",
+            "sum without (i) (rate(m[24m]))",
         ] {
             members_probe::CALLS.with(|c| c.set(0));
             let server = StubServer::start(Mode::Code(60));
@@ -12296,7 +12768,7 @@ mod series_ids {
             let metrics_engine = engine(&server, cache(&cache_server, 300).await).await;
             let sent = listed(&metrics_engine, query).await;
             assert_eq!(sent.len(), 1, "{query}: {sent:#?}");
-            assert_eq!(members_probe::CALLS.with(|c| c.get()), calls, "{query}");
+            assert_eq!(members_probe::CALLS.with(|c| c.get()), 0, "{query}");
         }
     }
 
@@ -13095,35 +13567,19 @@ mod listed_push {
                 sent[0]
             );
         }
-        // `without` is keyed (plan section 3.2): no label text, its members'
-        // labels read from the label table by `series_ids`, its groups
-        // numbered, and each key returned once, by the same tenant, name
-        // and IDs.
+        // No label text and no read of the label table: a series' group is
+        // its number's in the table beside the statement (step P8a).
         let query = "sum without (instance) (rate(m[5m]))";
         let (sent, _) = listed(four_thousand(&cache_server, &["m"]).await, query, 346).await;
         let sql = &sent[0];
-        assert!(!sql.contains("'{\""), "{query}: label text: {sql}");
-        assert!(
-            sql.contains("dense_rank() OVER (ORDER BY gk)"),
-            "{query}: {sql}"
-        );
-        assert!(sql.contains("GROUP BY gx, gi"), "{query}: {sql}");
-        let member = "FROM metric_labels\n";
-        assert!(sql.contains(member), "{query}: {sql}");
-        let keys = sql
-            .split_once("toUInt8(2) AS arm")
-            .map(|(_, k)| k)
-            .unwrap_or_else(|| panic!("{query}: no key arm: {sql}"));
-        for part in [
-            member,
-            "org_id = ''",
-            "metric_name = 'm'",
-            "fingerprint IN (SELECT arrayJoin(series_ids))",
+        for (part, times) in [
+            ("'{\"", 0),
+            ("metric_labels", 0),
+            ("FROM ids_lhs", 4),
+            ("SELECT grouped[sn] AS g, gi,", 1),
+            ("GROUP BY g, gi", 1),
         ] {
-            assert!(
-                keys.contains(part),
-                "{query}: the key arm lacks {part}: {keys}"
-            );
+            assert_eq!(sql.matches(part).count(), times, "{query}, {part}: {sql}");
         }
     }
 
@@ -13762,7 +14218,7 @@ mod shapes {
                 r#"sum(rate({i="1"}[5m]))"#,
                 Fixture::Cached(fixture_d()),
                 hour(),
-                vec![IndexPush],
+                vec![IndexRange],
             ),
             (
                 13,
@@ -13840,7 +14296,11 @@ mod shapes {
         for (number, query, fixture, params, want) in t4_1_cases() {
             let stub = match &fixture {
                 Fixture::Cold(reply) => Mode::Script(vec![reply.clone()]),
-                _ => Mode::Code(60),
+                // A range node's lookup alone is answered.
+                _ => Mode::Needles {
+                    routes: Vec::new(),
+                    otherwise: Reply::Code(60),
+                },
             };
             let server = StubServer::start(stub);
             let cache_server = StubServer::start(Mode::Code(60));
@@ -14266,14 +14726,11 @@ mod shapes {
         assert_eq!(server.answered(), before, "{query}: no statement");
     }
 
-    /// **T5-6 (d)** (issue #989 step 5.1, review note 2): the production
-    /// range completion reads the drain's meter. `sum(rate({i="1"}[5m]))`
-    /// is a name-less range node read through statement R; its stub reply
-    /// carries the series count and one data row, so the node answers that
-    /// row. A completion that judged a meter other than the drain's would
-    /// see no series count and refuse.
+    /// **T5-6 (d)** (issue #989 step 5.1, review note 2): a name-less range
+    /// node over one series and one data row answers that row. Its series are
+    /// looked up first (step P8a), and their number held to the cap there.
     #[tokio::test(flavor = "multi_thread")]
-    async fn t5_6_d_the_range_completion_reads_the_drains_series_count() {
+    async fn t5_6_d_a_name_less_range_node_is_looked_up_and_answers() {
         fn row(out: &mut Vec<u8>, gid: &[(&str, &str)], gi: u32, agg: f64) {
             out.push(gid.len() as u8);
             for (key, text) in gid {
@@ -14287,7 +14744,6 @@ mod shapes {
             out.extend_from_slice(&agg.to_le_bytes());
         }
         let mut rows = Vec::new();
-        row(&mut rows, &[("", "series")], 0, 1.0);
         row(&mut rows, &[], 0, 5.0);
         let server = StubServer::start(Mode::Script(vec![Reply::Rows(
             vec![
@@ -14306,7 +14762,11 @@ mod shapes {
             matches!(&got, Ok((crate::QueryResult::Matrix(v), _)) if v.len() == 1),
             "{query}: {got:?}"
         );
-        assert_eq!(server.answered(), 1, "{query}: statement R's one statement");
+        assert_eq!(
+            server.answered(),
+            2,
+            "{query}: the lookup, then its statement"
+        );
     }
 
     /// **T4-4**: a join owner over a name-less source, which the query path
@@ -14340,6 +14800,7 @@ mod shapes {
                 ids_sql: "s".into(),
                 cap: 1,
                 window: (0, 1),
+                numbered: None,
             }),
             0,
             &owners,
@@ -14904,35 +15365,29 @@ mod shapes {
         assert!(failures.is_empty(), "T9b1-5:\n{}", failures.join("\n"));
     }
 
-    /// **T9b1-4**: a raw range over a listed side (T4-1 case 2's query),
-    /// its listed form `L` bytes (9,232; 9,236 in `t2`): at `L + 1` the
-    /// listed form; at `L`, `L - 1` and 1 its lookup form (6,638; 6,656),
-    /// accepted at any length; no decline recorded; the node's
-    /// undetermined entry in every row.
+    /// **T9b1-4**: a raw range over a listed side (T4-1 case 2's query) has
+    /// one form, whose text names no series: 4,858 bytes (4,862 in `t2`),
+    /// accepted at any text length, being sent beside its table (step P8a);
+    /// no decline recorded; the node's undetermined entry in every row.
     #[tokio::test(flavor = "multi_thread")]
-    async fn t9b1_4_a_raw_range_past_the_cap_takes_its_lookup_form() {
+    async fn t9b1_4_a_raw_range_has_one_form_at_any_length() {
         let stages: &[&str] = &[
             "series_resolution[label cache: 200 matching series]\tNone",
-            "pushed_aggregate[=0]\tNone",
+            "pushed_aggregate[=0]\tSome(\"the series are sent beside the statement as an \
+             external table: ids_lhs (200 rows)\")",
             ROUTING,
             "rollup false fetch_started true plans #21ed4bc82e205dc3",
             "undetermined\tnode 0: its selectors are read again if this statement's rows decline it",
         ];
-        let (listed_e, lookup_e): (Listed, Listed) =
-            (&[(9211, "29ebd05762d88ff9")], &[(6617, "0c1a34dd5f729065")]);
-        let (listed_t, lookup_t): (Listed, Listed) =
-            (&[(9215, "1b4553859d5ade5d")], &[(6635, "505a853f77e7533f")]);
+        let sent: Listed = &[(4858, "ba710b994411424a")];
+        let sent_t2: Listed = &[(4862, "55748b55b05d1b19")];
         let want: &Want = &[
-            (None, None, listed_e, stages),
-            (None, Some(9212), listed_e, stages),
-            (None, Some(9211), lookup_e, stages),
-            (None, Some(9210), lookup_e, stages),
-            (None, Some(1), lookup_e, stages),
-            (Some("t2"), None, listed_t, stages),
-            (Some("t2"), Some(9216), listed_t, stages),
-            (Some("t2"), Some(9215), lookup_t, stages),
-            (Some("t2"), Some(9214), lookup_t, stages),
-            (Some("t2"), Some(1), lookup_t, stages),
+            (None, None, sent, stages),
+            (None, Some(4_858), sent, stages),
+            (None, Some(1), sent, stages),
+            (Some("t2"), None, sent_t2, stages),
+            (Some("t2"), Some(4_862), sent_t2, stages),
+            (Some("t2"), Some(1), sent_t2, stages),
         ];
         check("sum(rate(m[5m]))", fixture_d, &hour(), want).await;
     }

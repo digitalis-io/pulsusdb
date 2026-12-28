@@ -108,6 +108,7 @@ mod route;
 pub mod rows;
 pub mod sample_rows;
 mod series;
+pub mod series_table;
 mod shape;
 pub mod sql;
 pub mod stats;
@@ -400,12 +401,18 @@ mod tests {
                 .1;
             // Step 9b-2: `sql_text(`, or the `text(` `routed_statement` is
             // given, which writes or counts the same arguments; or a part
-            // written straight into the statement's formatter.
+            // written straight into the statement's formatter, which is what
+            // `write!(f, ` does.
             let mut texts = call_spans(source, "text(format_args!(");
             texts.extend(call_spans(source, "f.write_fmt(format_args!("));
+            texts.extend(call_spans(source, "write!("));
             let formats = call_spans(source, "format!(");
             for (at, _) in source.match_indices("table_read(") {
                 if source[..at].ends_with("fn ") {
+                    continue;
+                }
+                // Given whole to the count, which writes both parts.
+                if source[..at].ends_with("hist_n(") {
                     continue;
                 }
                 let head = &source[source[..at].rfind('\n').map_or(0, |n| n + 1)..at];
@@ -550,43 +557,6 @@ mod tests {
             }
         }
         let grouped = text("render/grouped.rs");
-        // Step 6.2a: the member read's scope is `names::scope`'s, and every
-        // set's text is names.rs's (T62-2). The member read calls `scope`,
-        // and writes neither form the base wrote: its open, ending a
-        // fragment, and its close under `{ids_sql}`. Issue #989 step 7: the
-        // member read is `labels_join`'s, written once.
-        let joins = fn_spans(grouped, "labels_join");
-        if joins.len() != 1 {
-            failures.push(format!(
-                "(h) render/grouped.rs: {} `fn labels_join`, want 1",
-                joins.len()
-            ));
-        }
-        for span in fn_spans(grouped, "range_aggregate_text") {
-            if !grouped[span.0..span.1].contains("labels_join(") {
-                failures.push(
-                    "(h) render/grouped.rs: the range statement does not call `labels_join`"
-                        .to_string(),
-                );
-            }
-        }
-        for span in joins {
-            let body = &grouped[span.0..span.1];
-            if !body.contains("scope(") {
-                failures.push(
-                    "(h) render/grouped.rs: the member read does not call `names::scope`"
-                        .to_string(),
-                );
-            }
-            let hits = body
-                .match_indices("fingerprint IN (\",")
-                .chain(body.match_indices("{ids_sql}\n            )"));
-            for _ in hits {
-                failures.push(
-                    "(h) render/grouped.rs: the member scope outside `names::scope`".to_string(),
-                );
-            }
-        }
         let sides = fn_spans(grouped, "sides_histograms");
         for (name, source) in &files {
             for (at, _) in source.match_indices("(({}) OR ({}))") {

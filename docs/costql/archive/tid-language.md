@@ -69,7 +69,7 @@ answers for it (T9); its window is §2's.
 | another function over `c[r]` | `<function> is not defined for a cost series; use sum_over_time` |
 | `c` inside a subquery | `subqueries are not supported on a cost series` |
 
-`QueryPlan` (`crates/pulsus-promql/src/plan.rs:1007`) gains `cost_leaves: Vec<CostLeaf>`, each with its node
+`QueryPlan` (`crates/pulsus-promql/src/plan.rs:1038`) gains `cost_leaves: Vec<CostLeaf>`, each with its node
 position, kind, amount, matchers (all but `cost_source`), the sources its `cost_source` matchers accept
 (none: `billed` only), its range `r`, its `@` and `offset` and, for sum and group, its rewritten grouping. A leaf with `@` is read once, its window ending at `e − o`, the
 one point serving every step; otherwise an instant query reads one point, `gi` 0, and a range query its grid, starting at
@@ -119,7 +119,7 @@ apart, §6), all joined by `UNION ALL` into one statement. Each part returns:
 | `open` | `Array(Tuple(String, UInt32))` | (provider, `YYYYMM`) of each billing period read whose end is after `{W}` |
 
 `crates/pulsus-read/src/costql/exec.rs` turns each leaf's rows into a `PushedNode`
-(`crates/pulsus-promql/src/value.rs:391`) installed at the leaf's position, read by the evaluator's `pushed`
+(`crates/pulsus-promql/src/value.rs:400`) installed at the leaf's position, read by the evaluator's `pushed`
 (`crates/pulsus-promql/src/eval/mod.rs:4560`) for an aggregation and by the new `CostInput` arm for a series
 leaf. The amount is multiplied by the overlap before the division: both are `Decimal(…, 0)`, and dividing
 them first would truncate the share.

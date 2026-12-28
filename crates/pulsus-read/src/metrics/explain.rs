@@ -183,6 +183,18 @@ impl Trace {
         self.out.stages[stage].note = Some(format!("{why:?}; {note}"));
     }
 
+    /// How many series a node's lookup found (issue #989 step P8a).
+    pub(super) fn numbered(
+        &mut self,
+        id: SelectorId,
+        why: Option<&super::labels::FallbackReason>,
+        series: usize,
+    ) {
+        let (_, stage) = settle(&mut self.lookups, |(of, _)| *of == id);
+        let why = why.map_or(String::new(), |why| format!("{why:?}; "));
+        self.out.stages[stage].note = Some(format!("{why}label lookup: {series} series"));
+    }
+
     /// Where a selector's series come from: why an excluded name reads
     /// nothing, the cache's fan-out, or a concrete name's note (issue #980
     /// part 2: a looked-up selector's stage is the lookup's). A selector
@@ -536,11 +548,21 @@ fn read_stages(read: &SelectorFetchPlan) -> Vec<ExplainStage> {
 /// P3b: the tables sent beside a node's statement, as the statement names
 /// them, each with the rows sent in it; `None` with no table.
 fn tables_note(stmt: &Statement, kind: &StagedKind) -> Option<String> {
-    let StagedKind::Range { fallbacks, .. } = kind else {
+    let StagedKind::Range {
+        push, fallbacks, ..
+    } = kind
+    else {
         return None;
     };
+    if let (Some(table), Some((_, name, _))) = (&push.table, stmt.table_sides().next()) {
+        return Some(format!(
+            "the series are sent beside the statement as an external table: {} ({} rows)",
+            name.as_str(),
+            table.len()
+        ));
+    }
     let tables: Vec<String> = super::exec::table_lists(stmt, fallbacks)
-        .map(|(name, _, pairs)| format!("{} ({} rows)", name.as_str(), pairs.len()))
+        .map(|(name, pairs)| format!("{} ({} rows)", name.as_str(), pairs.len()))
         .collect();
     (!tables.is_empty()).then(|| {
         format!(
@@ -701,7 +723,9 @@ mod tests {
             (exec, "trace.evaluated_raw(", &["query_inner_facts"]),
             (exec, "trace.not_offered(", &["read_selectors"]),
             (series, "trace.listed_as_of_now(", &["split"]),
-            (series, "trace.lookup(", &["split"]),
+            // Statement 1, and a range node's two lookups (step P8a).
+            (series, "trace.lookup(", &["split"; 3]),
+            (series, "trace.numbered(", &["split"]),
             (series, "trace.looked_up(", &["split"]),
             (series, "Found::of(", &["split"]),
             (exec, "trace.series(", &["read_selectors"]),

@@ -197,7 +197,7 @@ charge 44
   sent 10010 04d95f5e34c39851 "WITH 1764984960000 AS grid_s"
   sent 10924 54cf8442f6990b60 "WITH 1764984960000 AS grid_s"
   sent 2543 385481b28dd97fc3 "WITH 1764984960000 AS grid_s"
-  sent 4856 836dabaa9632d3b2 "WITH 1764984960000 AS grid_s"
+  sent 5218 a13f61305ec2b1b9 "--pulsusdb-external-tables-7"
   sent 9855 55b68c3600747cad "WITH 1764984960000 AS grid_s"
   sent 1146 e97d102a2b261632 "(SELECT toUInt8(3) AS arm, f"
   sent 1146 ed06110c9772e38f "(SELECT toUInt8(3) AS arm, f"
@@ -207,7 +207,7 @@ explained ["[] [(19af16e2980, 401c000000000000), (19af21df180, 3f9c03d2abc24975)
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [7381d63eccca0098] None
+  stage pushed_aggregate [fc0a4f3515194a8e] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
   stage series_resolution [label cache: 2 matching series] None
   stage grouped_fetch [3f0bf2a08270f1a6] None
   stage pushed_aggregate [be35488abd8971ed] None
@@ -227,14 +227,14 @@ budget 43: Err(QueryTooBroad(MetricSamples { cap: 43 })); Err(QueryTooBroad(Metr
 explain-only
   listed 10924 54cf8442f6990b60 "WITH 1764984960000 AS grid_s"
   listed 10010 04d95f5e34c39851 "WITH 1764984960000 AS grid_s"
+  listed 4859 320d06b2c5016b69 "WITH 1764984960000 AS grid_s"
   listed 2543 385481b28dd97fc3 "WITH 1764984960000 AS grid_s"
-  listed 4856 836dabaa9632d3b2 "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [7381d63eccca0098] None
+  stage pushed_aggregate [fc0a4f3515194a8e] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
   stage series_resolution [label cache: 2 matching series] None
   stage grouped_fetch [3f0bf2a08270f1a6] None
   stage pushed_aggregate [be35488abd8971ed] None
@@ -252,7 +252,7 @@ charge 44
   sent 10020 74131aa03c738df2 "WITH 1764984960000 AS grid_s"
   sent 10934 5321578adacf4fcb "WITH 1764984960000 AS grid_s"
   sent 2547 c6e7365d9c6ee048 "WITH 1764984960000 AS grid_s"
-  sent 4860 fbb236a98456d92b "WITH 1764984960000 AS grid_s"
+  sent 5222 fbf9338c153e2436 "--pulsusdb-external-tables-7"
   sent 9863 cebe6a591963251a "WITH 1764984960000 AS grid_s"
   sent 1150 384cf85cb7aae884 "(SELECT toUInt8(3) AS arm, f"
   sent 1150 ca62668d06e631a9 "(SELECT toUInt8(3) AS arm, f"
@@ -262,7 +262,7 @@ explained ["[] [(19af16e2980, 401c000000000000), (19af21df180, 3f9c03d2abc24975)
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [c735cb194c679e4c] None
+  stage pushed_aggregate [70046c1da60dd939] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
   stage series_resolution [label cache: 2 matching series] None
   stage grouped_fetch [d470e7c6ad5d140c] None
   stage pushed_aggregate [b273cc4a751da1d5] None
@@ -282,14 +282,14 @@ budget 43: Err(QueryTooBroad(MetricSamples { cap: 43 })); Err(QueryTooBroad(Metr
 explain-only
   listed 10934 5321578adacf4fcb "WITH 1764984960000 AS grid_s"
   listed 10020 74131aa03c738df2 "WITH 1764984960000 AS grid_s"
+  listed 4863 c5f49fa54643528f "WITH 1764984960000 AS grid_s"
   listed 2547 c6e7365d9c6ee048 "WITH 1764984960000 AS grid_s"
-  listed 4860 fbb236a98456d92b "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [c735cb194c679e4c] None
+  stage pushed_aggregate [70046c1da60dd939] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
   stage series_resolution [label cache: 2 matching series] None
   stage grouped_fetch [d470e7c6ad5d140c] None
   stage pushed_aggregate [b273cc4a751da1d5] None

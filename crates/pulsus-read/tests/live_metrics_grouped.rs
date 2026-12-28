@@ -1323,10 +1323,10 @@ async fn t_p5c_7_a_number_inside_is_charged_what_came_back() {
         ("max by (status) (charge_a / 1024 / 1024)", 4 * 241),
         ("count by (status) (charge_a > bool 0)", 4),
         ("sum by (status) (charge_a > Inf)", 0),
-        // A range function's rows, one a group and step, and the row that
-        // counts histogram samples, which a filter leaves.
-        ("sum by (status) (rate(charge_a[5m]) * 8)", 4 * 240 + 1),
-        ("sum by (status) (rate(charge_a[5m]) > Inf)", 1),
+        // A range function is charged by its runs too, and the row that
+        // counts histogram samples is free.
+        ("sum by (status) (rate(charge_a[5m]) * 8)", 76),
+        ("sum by (status) (rate(charge_a[5m]) > Inf)", 0),
     ] {
         let case = ChargeCase {
             query: inside.to_string(),

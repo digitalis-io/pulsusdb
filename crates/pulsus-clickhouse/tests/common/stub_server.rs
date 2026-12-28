@@ -109,8 +109,8 @@ impl Recorded {
             .split('&')
             .filter(|kv| !kv.is_empty())
             .map(|kv| {
-                let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
-                (percent_decode(k), percent_decode(v))
+                let (name, value) = kv.split_once('=').unwrap_or((kv, ""));
+                (percent_decode(name), percent_decode(value))
             })
             .collect()
     }
@@ -118,8 +118,9 @@ impl Recorded {
     /// The value of header `name`, matched without regard to case.
     pub fn header(&self, name: &str) -> Option<String> {
         self.headers.iter().find_map(|line| {
-            let (k, v) = line.split_once(':')?;
-            k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_string())
         })
     }
 }
@@ -307,8 +308,8 @@ impl Drop for StubServer {
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    match m.lock() {
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match mutex.lock() {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
     }
@@ -329,9 +330,9 @@ fn read_request(
         match sock.read(&mut tmp) {
             Ok(0) => return None,
             Ok(n) => pending.extend_from_slice(&tmp[..n]),
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.kind() == std::io::ErrorKind::TimedOut =>
             {
                 if shared.stop.load(Ordering::Relaxed) {
                     return None;
@@ -355,9 +356,9 @@ fn read_request(
         match sock.read(&mut tmp) {
             Ok(0) => return None,
             Ok(n) => pending.extend_from_slice(&tmp[..n]),
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.kind() == std::io::ErrorKind::TimedOut =>
             {
                 if shared.stop.load(Ordering::Relaxed) {
                     return None;
@@ -406,8 +407,8 @@ fn read_request(
     Some((query.trim().to_string(), recorded))
 }
 
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
+fn percent_decode(encoded: &str) -> String {
+    let bytes = encoded.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -453,13 +454,19 @@ fn serve_connection(mut sock: TcpStream, shared: &Shared) {
                 return;
             }
             Mode::Code(n) => Reply::Code(*n),
-            Mode::Script(_) => lock(&shared.script).pop_front().unwrap_or(Reply::Code(60)),
+            Mode::Script(_) => {
+                let mut script = lock(&shared.script);
+                match script.front() {
+                    Some(next) if is_node_lookup(&query) && !is_series(next) => one_series(),
+                    _ => script.pop_front().unwrap_or(Reply::Code(60)),
+                }
+            }
             Mode::Route {
                 prefix,
                 reply,
                 otherwise,
             } => {
-                if query.starts_with(prefix) {
+                if statement_of(&query).starts_with(prefix) {
                     reply.clone()
                 } else {
                     otherwise.clone()
@@ -470,7 +477,12 @@ fn serve_connection(mut sock: TcpStream, shared: &Shared) {
                 .find(|(needle, _)| query.contains(needle))
                 .map_or_else(|| otherwise.clone(), |(_, reply)| reply.clone()),
         };
-        let sent = match reply {
+        let reply = match &shared.mode {
+            Mode::Code(_) => reply,
+            _ if is_node_lookup(&query) => node_series(&query, reply),
+            _ => reply,
+        };
+        let sent = match fold_reply(&query, reply) {
             Reply::Code(n) => write_code(&mut sock, shared, n),
             Reply::Empty(columns) => write_result(&mut sock, shared, &header(&columns)),
             Reply::Rows(columns, rows) => {
@@ -494,17 +506,231 @@ fn serve_connection(mut sock: TcpStream, shared: &Shared) {
 }
 
 /// LEB128, which is what RowBinary uses for lengths.
-fn varint(mut n: usize) -> Vec<u8> {
+fn varint(mut value: usize) -> Vec<u8> {
     let mut out = Vec::new();
     loop {
-        let byte = (n & 0x7f) as u8;
-        n >>= 7;
-        if n == 0 {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
             out.push(byte);
             return out;
         }
         out.push(byte | 0x80);
     }
+}
+
+/// The SQL of a request, which a request with tables holds as its first part.
+pub fn statement_of(query: &str) -> &str {
+    let part = match query.starts_with("--") {
+        true => query.split_once("\r\n\r\n"),
+        false => None,
+    };
+    part.map_or(query, |(_, after)| {
+        after.split_once("\r\n--").map_or(after, |(sql, _)| sql)
+    })
+}
+
+/// Whether `query` looks up a pushed node's series (issue #989 step P8a).
+fn is_node_lookup(query: &str) -> bool {
+    query.starts_with("SELECT fingerprint, ") && query.contains(" AS key FROM (")
+}
+
+/// Whether `reply` holds series and their labels.
+fn is_series(reply: &Reply) -> bool {
+    let (Reply::Empty(columns) | Reply::Rows(columns, _)) = reply else {
+        return false;
+    };
+    matches!(
+        columns.iter().map(|(name, _)| *name).collect::<Vec<_>>()[..],
+        ["fingerprint", "metric_name", "labels"]
+    )
+}
+
+/// The one series `m{i="1"}`, for a stub that names none.
+fn one_series() -> Reply {
+    let mut row = 9_060_001u128.to_le_bytes().to_vec();
+    for text in ["m", "{\"i\":\"1\"}"] {
+        row.extend_from_slice(&varint(text.len()));
+        row.extend_from_slice(text.as_bytes());
+    }
+    let columns = vec![
+        ("fingerprint", "UInt128"),
+        ("metric_name", "String"),
+        ("labels", "String"),
+    ];
+    Reply::Rows(columns, row)
+}
+
+/// The series of `reply`, or [`one_series`], as the node's lookup asks for
+/// them: the labels cut to its grouping's.
+fn node_series(query: &str, reply: Reply) -> Reply {
+    if matches!(&reply, Reply::Code(_)) && !is_series(&reply) {
+        return node_series(query, one_series());
+    }
+    let reply = if is_series(&reply) {
+        reply
+    } else {
+        one_series()
+    };
+    let rows = match reply {
+        Reply::Rows(_, rows) => rows,
+        _ => Vec::new(),
+    };
+    let head = query.split(" AS key FROM (").next().unwrap_or("");
+    let quoted = |text: &str| -> Vec<String> {
+        text.split('\'')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_string)
+            .collect()
+    };
+    let kept = |key: &str| match (head.split_once(" NOT IN ("), head.split_once(" IN (")) {
+        (Some((_, list)), _) => {
+            !quoted(list.split(')').next().unwrap_or("")).contains(&key.to_string())
+        }
+        (_, Some((_, list))) => {
+            quoted(list.split(')').next().unwrap_or("")).contains(&key.to_string())
+        }
+        _ => !head.contains("CAST([]"),
+    };
+    let named = !head.contains("'' AS metric_name");
+    let (mut out, mut rest) = (Vec::new(), rows.as_slice());
+    while !rest.is_empty() {
+        let (id, tail) = rest.split_at(16);
+        out.extend_from_slice(id);
+        rest = tail;
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let (mut len, mut shift) = (0usize, 0);
+            loop {
+                let byte = rest[0];
+                rest = &rest[1..];
+                len |= ((byte & 0x7f) as usize) << shift;
+                shift += 7;
+                if byte < 0x80 {
+                    break;
+                }
+            }
+            let (text, tail) = rest.split_at(len);
+            texts.push(String::from_utf8(text.to_vec()).expect("text"));
+            rest = tail;
+        }
+        let name = if named { texts[0].as_str() } else { "" };
+        out.extend_from_slice(&varint(name.len()));
+        out.extend_from_slice(name.as_bytes());
+        let parts: Vec<String> = texts[1]
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_string)
+            .collect();
+        let pairs: Vec<&[String]> = parts.chunks(2).filter(|pair| kept(&pair[0])).collect();
+        out.extend_from_slice(&varint(pairs.len()));
+        for text in pairs.into_iter().flatten() {
+            out.extend_from_slice(&varint(text.len()));
+            out.extend_from_slice(text.as_bytes());
+        }
+    }
+    let columns = vec![
+        ("fingerprint", "UInt128"),
+        ("metric_name", "String"),
+        ("key", "Array(Tuple(String, String))"),
+    ];
+    Reply::Rows(columns, out)
+}
+
+/// A group's labels.
+type Key = Vec<(String, String)>;
+
+/// A group's points: a step and its value.
+type Points = Vec<(u32, f64)>;
+
+/// A range aggregate's rows `(gid, gi, agg)`, given to the statement that asks
+/// for them by number: the groups numbered in label order, the facts under 0.
+fn fold_reply(query: &str, reply: Reply) -> Reply {
+    let (columns, rows) = match &reply {
+        Reply::Empty(columns) => (columns, &Vec::new()),
+        Reply::Rows(columns, rows) => (columns, rows),
+        _ => return reply,
+    };
+    let names: Vec<&str> = columns.iter().map(|(name, _)| *name).collect();
+    if names != ["gid", "gi", "agg"] || !query.contains(" AS grouped") {
+        return reply;
+    }
+    let points: u32 = query
+        .split_once(" AS grid_n")
+        .and_then(|(head, _)| head.rsplit([' ', ',']).next())
+        .and_then(|text| text.parse().ok())
+        .expect("a grid");
+    fn take<'a>(rows: &mut &'a [u8], count: usize) -> &'a [u8] {
+        let (head, tail) = rows.split_at(count);
+        *rows = tail;
+        head
+    }
+    fn len(rows: &mut &[u8]) -> usize {
+        let (mut value, mut shift) = (0usize, 0);
+        loop {
+            let byte = take(rows, 1)[0];
+            value |= ((byte & 0x7f) as usize) << shift;
+            shift += 7;
+            if byte < 0x80 {
+                return value;
+            }
+        }
+    }
+    let mut groups: std::collections::BTreeMap<Key, Points> = Default::default();
+    let mut facts = Vec::new();
+    let mut rest = rows.as_slice();
+    while !rest.is_empty() {
+        let pairs = len(&mut rest);
+        let mut text = || {
+            let size = len(&mut rest);
+            String::from_utf8(take(&mut rest, size).to_vec()).expect("text")
+        };
+        let gid: Key = (0..pairs).map(|_| (text(), text())).collect();
+        let gi = u32::from_le_bytes(take(&mut rest, 4).try_into().expect("4"));
+        if take(&mut rest, 1)[0] == 1 {
+            // A group without a value: it has a number and no row.
+            groups.entry(gid).or_default();
+            continue;
+        }
+        let agg = f64::from_le_bytes(take(&mut rest, 8).try_into().expect("8"));
+        match gid.as_slice() {
+            [(key, what)] if key.is_empty() => match what.as_str() {
+                "built" => facts.push((points, agg)),
+                "" => facts.push((points + 1, agg)),
+                "hist_n" => facts.push((points + 2, agg)),
+                _ => {}
+            },
+            _ => groups.entry(gid).or_default().push((gi, agg)),
+        }
+    }
+    let mut out = Vec::new();
+    let mut row = |number: u32, at: &[(u32, f64)]| {
+        out.extend_from_slice(&number.to_le_bytes());
+        out.extend_from_slice(&varint(at.len()));
+        for (gi, agg) in at {
+            out.extend_from_slice(&gi.to_le_bytes());
+            out.extend_from_slice(&agg.to_le_bytes());
+        }
+    };
+    if !facts.is_empty() {
+        row(0, &facts);
+    }
+    for (at, points) in groups.values_mut().enumerate() {
+        if points.is_empty() {
+            continue;
+        }
+        points.sort_by_key(|(gi, _)| *gi);
+        row(at as u32 + 1, points);
+    }
+    Reply::Rows(
+        vec![
+            ("sn", "UInt32"),
+            ("points", "Array(Tuple(UInt32, Float64))"),
+        ],
+        out,
+    )
 }
 
 /// The `RowBinaryWithNamesAndTypes` prelude: the column count, every

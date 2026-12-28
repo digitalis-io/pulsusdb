@@ -8,7 +8,7 @@ The user's account of the same rule is `docs/api.md` §3.6 (`Rollup levels`, `do
 
 ## 1. What a rollup answer is
 
-The read path hands the engine pseudo-samples built from the level's rows, in time order (§3). The engine evaluates the function unchanged. What a selector's consumer reads is recorded on it by a pass after planning (`assign_rollup_use`, `crates/pulsus-promql/src/plan.rs:1509`):
+The read path hands the engine pseudo-samples built from the level's rows, in time order (§3). The engine evaluates the function unchanged. What a selector's consumer reads is recorded on it by a pass after planning (`assign_rollup_use`, `crates/pulsus-promql/src/plan.rs:1540`):
 
 | `RollupUse` | consumer |
 |---|---|
@@ -145,7 +145,7 @@ ORDER BY arm, fingerprint, t, reinterpretAsUInt64(last)
 | budget | the level and raw rows are charged; the labels and `hist_n` rows are not |
 | history before a level's first run, and any bucket never built | no value from the level |
 
-A pushed node over a level (`level_aggregate_fetch`, `crates/pulsus-read/src/metrics/render/grouped.rs`) reads the route's level alone, carries `hist_n` beside its own histogram count.
+A pushed `rate` or `increase` over a level (`fold_statement`, `crates/pulsus-read/src/metrics/render/stages.rs`) reads the route's level alone. Its series are numbered in this process and sent as a table beside the statement; its reply is one row a group, the group's number and its points in step order, which the reader joins into runs of equal steps and charges one unit each. The time the level is built to, and its own histogram count and `hist_n` when there are any, come as rows under number 0 and are not charged. A node with more than one evaluation point that lists no series sends no such statement: its selector is read as an unpushed one, and that statement tells how far the level is built.
 
 ### 3.1 Rows read
 
@@ -183,7 +183,7 @@ With `X-Pulsus-Explain: 1`, a routed selector has:
 
 | stage | note |
 |---|---|
-| `rollup_route` | `<table>, use <RollupUse>, step <s>, range <r>`, and ` (asked <written>)` after the range when it was rounded (`route_note`, `crates/pulsus-read/src/metrics/explain.rs:608`) |
+| `rollup_route` | `<table>, use <RollupUse>, step <s>, range <r>`, and ` (asked <written>)` after the range when it was rounded (`route_note`, `crates/pulsus-read/src/metrics/explain.rs:630`) |
 | `rollup_piece` | the selector's one statement and `<table>.<column> served (lo, hi]`, or `native histograms: read raw (rlo, rhi]` |
 
 `exactness` is `"rollup"` when the query's steps take the value of the bucket that holds them (R2), when a selector's range was rounded (R2a), or when a selector is read at a level, whatever rows it returned; a query read raw for native histograms is `"raw-exact"`, as with routing off (`exactness: if e.rollup`, `crates/pulsus-server/src/prom_api/encode.rs:396`).

@@ -43,10 +43,10 @@ fn put_row(sink: &mut impl Sink, fp: u128, rank: u64, labels: &str) {
 }
 
 /// The encoded size of `rows`, written into a count: nothing is allocated.
-pub fn size<'a>(rows: impl Iterator<Item = (u128, u64, &'a str)>) -> u64 {
+pub fn size(rows: impl Iterator<Item = (u128, u64, impl AsRef<str>)>) -> u64 {
     let mut count = Count(0);
     for (fp, rank, labels) in rows {
-        put_row(&mut count, fp, rank, labels);
+        put_row(&mut count, fp, rank, labels.as_ref());
     }
     count.0
 }
@@ -77,21 +77,58 @@ impl Rows {
 /// The ID table of `rows`: [`size`] first, one allocation of exactly that,
 /// then [`put_row`] over `rows()` into it.
 ///
-/// Precondition: `rows` traverses borrowed data without allocating and
+/// Precondition: `rows` traverses its data without allocating and
 /// yields the same rows on each call (e.g. `|| v.iter().map(|r| (r.fp,
 /// r.rank, r.labels.as_str()))`); a factory that clones or collects breaks
 /// the one-allocation guarantee.
-pub fn encode<'a, I: Iterator<Item = (u128, u64, &'a str)>>(rows: impl Fn() -> I) -> Rows {
+pub fn encode<L: AsRef<str>, I: Iterator<Item = (u128, u64, L)>>(rows: impl Fn() -> I) -> Rows {
     let mut out = BytesMut::with_capacity(size(rows()) as usize);
     for (fp, rank, labels) in rows() {
-        put_row(&mut out, fp, rank, labels);
+        put_row(&mut out, fp, rank, labels.as_ref());
     }
     Rows(out.freeze())
+}
+
+/// A number's text, on the stack: a label for [`encode`].
+pub struct Digits {
+    text: [u8; 10],
+    from: usize,
+}
+
+impl Digits {
+    pub fn of(mut number: u32) -> Self {
+        let mut digits = Digits {
+            text: [b'0'; 10],
+            from: 10,
+        };
+        loop {
+            digits.from -= 1;
+            digits.text[digits.from] = b'0' + (number % 10) as u8;
+            number /= 10;
+            if number == 0 {
+                return digits;
+            }
+        }
+    }
+}
+
+impl AsRef<str> for Digits {
+    fn as_ref(&self) -> &str {
+        std::str::from_utf8(&self.text[self.from..]).expect("digits")
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The table's bytes for a group's number are its digits.
+    #[test]
+    fn a_number_is_written_as_its_digits() {
+        for number in [0, 7, 10, 4_294_967_295u32] {
+            assert_eq!(Digits::of(number).as_ref(), number.to_string());
+        }
+    }
 
     #[derive(crate::Row, serde::Serialize, serde::Deserialize, Debug, PartialEq)]
     struct IdRow {
@@ -116,13 +153,13 @@ mod tests {
             .collect();
         let rows = || input.iter().map(|r| (r.fp, r.rank, r.labels.as_str()));
         // 16 + 8 bytes, the label's length in leb128, then its bytes.
-        let leb = |mut n: usize| {
-            let mut k = 1;
-            while n >= 0x80 {
-                n >>= 7;
-                k += 1;
+        let leb = |mut left: usize| {
+            let mut bytes = 1;
+            while left >= 0x80 {
+                left >>= 7;
+                bytes += 1;
             }
-            k
+            bytes
         };
         let want: usize = input
             .iter()

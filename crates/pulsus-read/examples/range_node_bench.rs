@@ -117,6 +117,7 @@ fn push() -> RangePush {
             later_ms: Some(0),
         },
         range_ms: 6 * 3_600_000,
+        table: None,
     }
 }
 

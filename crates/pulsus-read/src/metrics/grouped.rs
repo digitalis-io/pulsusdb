@@ -53,11 +53,10 @@
 //! [`RunForm`]; only the `gids` array moves. (The label-index statement
 //! sets the key in SQL.)
 //!
-//! Shape A (issue #579 part 3): the statement computes each series' group
-//! key from its stored labels, by `group_key_of`'s rule
-//! ([`super::render::grouped::group_key_expression`]), and each row carries
-//! its group's labels, so no ID list reaches the statement whatever the
-//! series count.
+//! Shape A (issue #989 step P8a): this process numbers the node's series and
+//! their groups ([`super::series_table::Numbering`]), by the same rule; the
+//! statement reads the numbers from the table sent beside it, and each row
+//! carries its group's.
 //!
 //! # Every shape B node is pushed
 //!
@@ -796,6 +795,9 @@ pub struct RangePush {
     pub grouping: Option<Grouping>,
     pub grid: Grid,
     pub range_ms: i64,
+    /// Issue #989 step P8a: the series its statement numbers, whose groups its
+    /// rows' numbers are of; `None` for a join.
+    pub table: Option<std::sync::Arc<super::series_table::SeriesTable>>,
 }
 
 /// Issue #579: a shape-A node's rows, read back.
@@ -1205,9 +1207,11 @@ pub fn pushed_nodes(plan: &QueryPlan, params: &PlanParams, push: bool) -> Vec<Pu
 
 /// Issue #579: a shape-A node, pushed whatever the resolution. No
 /// threshold: one row per group per step is fewer rows than the raw
-/// samples for every grouping. Part 3: no member list either — the
-/// statement reads the selector's ID statement — so nothing declines here.
-pub fn decide_range(shape: &RangeShape) -> RangePush {
+/// samples for every grouping.
+pub fn decide_range(
+    shape: &RangeShape,
+    table: std::sync::Arc<super::series_table::SeriesTable>,
+) -> RangePush {
     RangePush {
         op: shape.op,
         func: shape.func,
@@ -1216,6 +1220,7 @@ pub fn decide_range(shape: &RangeShape) -> RangePush {
         grouping: shape.grouping.clone(),
         grid: shape.grid,
         range_ms: shape.range_ms,
+        table: Some(table),
     }
 }
 
@@ -1230,12 +1235,6 @@ pub fn is_histogram_sentinel(gid: &[(String, String)]) -> bool {
 /// [`super::render::grouped::HIST_N_SENTINEL_KEY`].
 pub fn is_hist_n_sentinel(gid: &[(String, String)]) -> bool {
     matches!(gid, [(k, v)] if k.is_empty() && v == "hist_n")
-}
-
-/// Issue #904 part 6: whether a shape-A row carries a statement-R-fed
-/// statement's series count, [`super::render::grouped::SERIES_SENTINEL_KEY`].
-pub fn is_series_sentinel(gid: &[(String, String)]) -> bool {
-    matches!(gid, [(k, v)] if k.is_empty() && v == "series")
 }
 
 /// Issue #904 part 6: a shape-B node's push from the group keys its one
@@ -1317,7 +1316,7 @@ pub fn push_from_mem(
     ))
 }
 
-/// Issue #989 step 5.1: what a range row is, by its key: one of the four
+/// Issue #989 step 5.1: what a range row is, by its key: one of the
 /// sentinels, or a value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RangeClass {
@@ -1325,30 +1324,20 @@ pub enum RangeClass {
     Built(i64),
     HistSentinel,
     HistNSentinel,
-    /// The series count, as a whole number.
-    SeriesSentinel(u64),
     MatchSentinel,
     Value,
 }
 
 /// A range row's class, by its key, in the order `push_plain` tested them.
 pub fn range_class(row: &super::grouped_rows::RangeAggRow) -> RangeClass {
-    class_of_key(&row.gid, row.agg)
-}
-
-/// The one reading of a row's key into its class, for a range row and a
-/// keyed statement's sentinel arm alike.
-fn class_of_key(gid: &[(String, String)], agg: Option<f64>) -> RangeClass {
+    let gid = row.gid.as_slice();
     if is_built_sentinel(gid) {
         // A point in milliseconds, written as a whole Float64.
-        RangeClass::Built(agg.unwrap_or(0.0) as i64)
+        RangeClass::Built(row.agg.unwrap_or(0.0) as i64)
     } else if is_histogram_sentinel(gid) {
         RangeClass::HistSentinel
     } else if is_hist_n_sentinel(gid) {
         RangeClass::HistNSentinel
-    } else if is_series_sentinel(gid) {
-        // A count, so whole and non-negative.
-        RangeClass::SeriesSentinel(agg.unwrap_or(0.0) as u64)
     } else if is_match_sentinel(gid) {
         RangeClass::MatchSentinel
     } else {
@@ -1356,25 +1345,20 @@ fn class_of_key(gid: &[(String, String)], agg: Option<f64>) -> RangeClass {
     }
 }
 
-/// Issue #989 step 5.1: what a keyed row is, by its arm.
+/// Issue #989 step P8a: a row of an aggregate's statement, by what it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeyedClass {
-    /// Arm 2: a group's key.
-    Key,
-    /// Arm 0: a data cell.
-    Cell,
-    /// Any other arm: a sentinel, read as a plain row of the class its key
-    /// gives (P3-cut: the carrier is [`RangeClass::Built`]), decided here
-    /// once and carried to [`RangeRows::push_plain_as`].
-    Plain(RangeClass),
+pub enum RunsClass {
+    /// Number 0's: counts and built times.
+    Facts,
+    /// A number's runs.
+    Runs,
 }
 
-/// A keyed row's class, by its arm.
-pub fn keyed_class(row: &super::grouped_rows::KeyedAggRow) -> KeyedClass {
-    match row.arm {
-        2 => KeyedClass::Key,
-        0 => KeyedClass::Cell,
-        _ => KeyedClass::Plain(class_of_key(&row.gid, row.agg)),
+/// A row's class, for its charge and for [`RangeRows::push_runs_as`].
+pub fn runs_class(row: &super::grouped_rows::RunsRow) -> RunsClass {
+    match row.sn {
+        0 => RunsClass::Facts,
+        _ => RunsClass::Runs,
     }
 }
 
@@ -1406,9 +1390,9 @@ pub struct RangeCell {
 /// Issue #989 step 1 (the OOM fix): a pushed range statement's rows, read
 /// compactly as they arrive: a key table (group → one shared [`Labels`])
 /// and one 16-byte [`RangeCell`] per data row, with the sentinels' counts.
-/// A plain row interns its key on arrival and its own vector is dropped; a
-/// keyed statement fills the table from its key rows. No row's labels are
-/// kept or copied per row.
+/// A row interns its key on arrival and its own vector is dropped: no row's
+/// labels are kept or copied per row. An aggregate over a range function has
+/// neither: its rows are runs, by number (step P8a).
 #[derive(Debug, Default)]
 pub struct RangeRows {
     keys: HashMap<u32, Labels>,
@@ -1424,6 +1408,10 @@ pub struct RangeRows {
     built: Option<i64>,
     /// A data row came with no value: refused when the node is read.
     null_agg: bool,
+    /// Issue #989 step P8a: the runs of a statement written from stages, and
+    /// each number's place among them.
+    spans: Vec<pulsus_promql::Span>,
+    places: Vec<(u32, std::ops::Range<u32>)>,
 }
 
 impl RangeRows {
@@ -1441,7 +1429,6 @@ impl RangeRows {
             RangeClass::Built(b) => self.built = Some(self.built.map_or(b, |x| x.min(b))),
             RangeClass::HistSentinel => self.histograms += row.agg.unwrap_or(0.0),
             RangeClass::HistNSentinel => self.hist_n += row.agg.unwrap_or(0.0),
-            RangeClass::SeriesSentinel(_) => {}
             RangeClass::MatchSentinel => {
                 let at = std::num::NonZeroU32::new(row.gi.saturating_add(1));
                 self.first_bad = self.first_bad.min(at).or(self.first_bad).or(at);
@@ -1470,51 +1457,33 @@ impl RangeRows {
         }
     }
 
-    /// Takes one keyed row.
-    pub fn push_keyed(&mut self, row: super::grouped_rows::KeyedAggRow) {
-        let class = keyed_class(&row);
-        self.push_keyed_as(row, class);
-    }
-
-    /// Issue #989 step 5.1: [`Self::push_keyed`] with the row's class
-    /// already taken ([`keyed_class`]).
-    pub fn push_keyed_as(&mut self, row: super::grouped_rows::KeyedAggRow, class: KeyedClass) {
+    /// Issue #989 step P8a: takes one number's runs, or the facts, of a node
+    /// of `points` steps.
+    pub fn push_runs_as(
+        &mut self,
+        row: super::grouped_rows::RunsRow,
+        class: RunsClass,
+        points: u32,
+    ) {
+        use super::render::stages::{NODE_HISTOGRAMS, SCOPE_HISTOGRAMS};
         match class {
-            KeyedClass::Key => {
-                self.keys.insert(row.gx, Labels::new(row.gid));
+            RunsClass::Facts => {
+                for (gi, value) in row.points {
+                    if gi == points {
+                        self.built = Some(self.built.map_or(value as i64, |b| b.min(value as i64)));
+                    } else if gi == points + NODE_HISTOGRAMS {
+                        self.histograms += value;
+                    } else if gi == points + SCOPE_HISTOGRAMS {
+                        self.hist_n += value;
+                    }
+                }
             }
-            KeyedClass::Cell => match row.agg {
-                Some(value) => self.cells.push(RangeCell {
-                    group: row.gx,
-                    gi: row.gi,
-                    value,
-                }),
-                None => self.null_agg = true,
-            },
-            KeyedClass::Plain(class) => self.push_plain_as(
-                super::grouped_rows::RangeAggRow {
-                    gid: row.gid,
-                    gi: row.gi,
-                    agg: row.agg,
-                },
-                class,
-            ),
+            RunsClass::Runs => {
+                let first = self.spans.len() as u32;
+                self.spans.extend(row.runs());
+                self.places.push((row.sn, first..self.spans.len() as u32));
+            }
         }
-    }
-
-    /// The rows once every row has arrived: every data cell's group has a
-    /// key.
-    pub fn seal(self) -> Result<RangeRows, PromqlError> {
-        if let Some(cell) = self
-            .cells
-            .iter()
-            .find(|c| !self.keys.contains_key(&c.group))
-        {
-            return Err(PromqlError::Unsupported {
-                construct: format!("a keyed row of group {} with no key", cell.group),
-            });
-        }
-        Ok(self)
     }
 
     /// The histogram sentinel's count (F6).
@@ -1549,6 +1518,7 @@ impl RangeRows {
             && self.histograms == 0.0
             && self.hist_n == 0.0
             && self.first_bad.is_none()
+            && self.places.is_empty()
             && !self.null_agg
     }
 }
@@ -1576,7 +1546,31 @@ pub fn range_rows_node(
     if rows.histograms > 0.0 {
         return Ok(RangeOutcome::Histograms(rows.histograms as u64));
     }
-    let RangeRows { keys, cells, .. } = rows;
+    let RangeRows {
+        keys,
+        cells,
+        mut spans,
+        mut places,
+        ..
+    } = rows;
+    if let Some(table) = &push.table {
+        let (start_ms, step_ms) = push.grid.answered();
+        places.sort_unstable_by_key(|(sn, _)| *sn);
+        spans.shrink_to_fit();
+        let series = places
+            .into_iter()
+            .map(|(sn, place)| (table.group(sn), None, drop_name, place));
+        return Ok(RangeOutcome::Node(PushedNode {
+            start_ms,
+            step_ms,
+            answer: pulsus_promql::NodeAnswer::Spans(Box::new(pulsus_promql::SpanSeries::of_runs(
+                push.grid.points,
+                spans,
+                series,
+            ))),
+            annotations: Annotations::new(),
+        }));
+    }
     let (start_ms, step_ms) = push.grid.answered();
     let points = push.grid.points as usize;
     // `aggregate_reduce`'s output order: by labels. The name is never part
@@ -1601,7 +1595,7 @@ pub fn range_rows_node(
         let pos = *position
             .get(&cell.group)
             .ok_or_else(|| PromqlError::Unsupported {
-                construct: format!("a keyed row of group {} with no key", cell.group),
+                construct: format!("a row of group {} with no key", cell.group),
             })?;
         by_step[gi].push((pos, cell.group, cell.value));
     }
@@ -2070,6 +2064,34 @@ mod tests {
             })
             .collect();
         (instant.len() == 1).then(|| instant.remove(0))
+    }
+
+    /// **T-P8a-7: facts go to their places and runs to their numbers.** The
+    /// least built time of the rows, each count apart, and no fact among the
+    /// runs.
+    #[test]
+    fn t_p8a_7_facts_and_runs_are_told_apart() {
+        use super::super::grouped_rows::RunsRow;
+        let mut read = RangeRows::default();
+        for (sn, points) in [
+            (0, vec![(3, 120.), (4, 2.)]),
+            (2, vec![(0, 5.), (1, 5.), (2, 6.)]),
+            (0, vec![(3, 100.), (5, 7.)]),
+            (1, vec![(1, 9.)]),
+        ] {
+            let row = RunsRow { sn, points };
+            let class = runs_class(&row);
+            read.push_runs_as(row, class, 3);
+        }
+        assert_eq!(read.built, Some(100));
+        assert_eq!((read.histograms, read.hist_n), (2., 7.));
+        assert_eq!(read.places, [(2, 0..2), (1, 2..3)]);
+        let spans: Vec<_> = read
+            .spans
+            .iter()
+            .map(|run| (run.start, run.end, run.value))
+            .collect();
+        assert_eq!(spans, [(0, 1, 5.), (2, 2, 6.), (1, 1, 9.)]);
     }
 
     #[test]
@@ -3607,6 +3629,7 @@ mod tests {
                 grouping: None,
                 grid,
                 range_ms: 5,
+                table: None,
             };
             let rows = (0..grid.points)
                 .map(|gi| super::super::grouped_rows::RangeAggRow {
@@ -3819,7 +3842,12 @@ mod tests {
     #[test]
     fn a_range_node_is_pushed_without_a_member_list() {
         let pushed = range_shape_for("sum by (mode) (rate(m[5m]))");
-        let push = decide_range(&pushed);
+        let push = decide_range(
+            &pushed,
+            super::super::series_table::Numbering::new(None, 0)
+                .finish()
+                .into(),
+        );
         assert_eq!(push.metric_name.as_deref(), Some("m"));
         assert_eq!(
             push.grouping,
@@ -3848,6 +3876,7 @@ mod tests {
                 later_ms: Some(0),
             },
             range_ms: 300_000,
+            table: None,
         }
     }
 
@@ -3922,15 +3951,8 @@ mod tests {
         ] {
             plain.push_plain(cell_row);
         }
-        let node = node_of(
-            range_rows_node(
-                &push,
-                plain.seal().expect("sealed"),
-                true,
-                &CancelToken::never(),
-            )
-            .expect("read"),
-        );
+        let node =
+            node_of(range_rows_node(&push, plain, true, &CancelToken::never()).expect("read"));
         assert_eq!(flat(&node), two_modes());
         let mut counted = RangeRows::default();
         counted.push_plain(sentinel(4.0));
@@ -3943,64 +3965,6 @@ mod tests {
             (counted.histograms(), counted.hist_n(), counted.matched()),
             (4.0, 7.0, false)
         );
-    }
-
-    /// **U1-6 (issue #989 step 1)**: a keyed statement's rows, its data
-    /// rows out of key order and its keys last, read through the production
-    /// decoder (`push_keyed`, `seal`, `range_rows_node`) give the node
-    /// written out by hand; key rows are not charged, data and sentinel
-    /// rows are; a data row whose group has no key is refused.
-    #[test]
-    fn u1_6_keyed_rows_read_back_as_their_keys() {
-        use super::super::grouped_rows::KeyedAggRow;
-        let key = |m: &str| vec![("mode".to_string(), m.to_string())];
-        let keyed =
-            |arm: u8, gx: u32, gid: Vec<(String, String)>, gi: u32, agg: Option<f64>| KeyedAggRow {
-                arm,
-                gx,
-                gid,
-                gi,
-                agg,
-            };
-        let rows = vec![
-            keyed(0, 2, Vec::new(), 1, Some(2.0)),
-            keyed(0, 1, Vec::new(), 0, Some(3.0)),
-            keyed(0, 2, Vec::new(), 0, Some(1.0)),
-            keyed(0, 1, Vec::new(), 1, Some(5.0)),
-            keyed(1, 0, vec![(String::new(), String::new())], 0, Some(0.0)),
-            keyed(2, 1, key("idle"), 0, None),
-            keyed(2, 2, key("user"), 0, None),
-        ];
-        let mut decode = RangeRows::default();
-        // Issue #989 step 5.1: whether a row is charged is its class's.
-        let charged: Vec<bool> = rows
-            .into_iter()
-            .map(|r| {
-                let class = keyed_class(&r);
-                decode.push_keyed_as(r, class);
-                class != KeyedClass::Key
-            })
-            .collect();
-        assert_eq!(
-            charged,
-            [true, true, true, true, true, false, false],
-            "key rows are not charged"
-        );
-        let push = range_push(2);
-        let node = node_of(
-            range_rows_node(
-                &push,
-                decode.seal().expect("every key"),
-                true,
-                &CancelToken::never(),
-            )
-            .expect("read"),
-        );
-        assert_eq!(flat(&node), two_modes());
-        let mut missing = RangeRows::default();
-        missing.push_keyed(keyed(0, 3, Vec::new(), 0, Some(1.0)));
-        missing.push_keyed(keyed(2, 1, key("idle"), 0, None));
-        assert!(missing.seal().is_err(), "a group with no key");
     }
 
     /// Rows are placed by `(gid, gi)`, never by position; the sentinel is
@@ -4585,7 +4549,7 @@ mod tests {
 
     /// **U-P2-2 (issue #989 step P2): the first bad step is the least grid
     /// index of the matching sentinel's rows, in any arrival order; the
-    /// rows keep their size.**
+    /// rows keep their size** (step P8a: + a node's runs and their places).
     #[test]
     fn u_p2_2_the_first_bad_step_is_the_least() {
         let row = |gid: &[(&str, &str)], gi: u32, agg: Option<f64>| {
@@ -4611,8 +4575,9 @@ mod tests {
         assert_eq!(std::mem::size_of::<RangeRows>(), RANGE_ROWS_SIZE);
     }
 
-    /// `RangeRows`'s size on the entry (881f2e7d).
-    const RANGE_ROWS_SIZE: usize = 160;
+    /// `RangeRows`'s size: the entry's (881f2e7d), 160, and step P8a's two
+    /// vectors.
+    const RANGE_ROWS_SIZE: usize = 208;
 
     /// **U3 (issue #579 part 5): the match sentinel is its own key.**
     #[test]
@@ -4672,39 +4637,6 @@ mod tests {
                 (0, 0, 2, 3.0f64.to_bits(), None),
                 (1, 1, 1, 1.0f64.to_bits(), None)
             ]
-        );
-    }
-
-    /// **U4 (issue #904 part 6): the series sentinel is not a group.**
-    #[test]
-    fn the_series_sentinel_is_not_a_group() {
-        let push = range_push(1);
-        let series = super::super::grouped_rows::RangeAggRow {
-            gid: vec![(String::new(), "series".to_string())],
-            gi: 0,
-            agg: Some(7.0),
-        };
-        let RangeOutcome::Node(node) = range_node(
-            &push,
-            vec![(0, vec![series, row("user", 0, 2.0)])],
-            true,
-            &CancelToken::never(),
-        )
-        .expect("read") else {
-            panic!("no histogram sample was counted");
-        };
-        assert_eq!(node.vectors().len(), 1);
-        assert_eq!(
-            node.vectors()[0].len(),
-            1,
-            "one group: {:?}",
-            node.vectors()
-        );
-        assert_eq!(node.vectors()[0][0].labels.get("mode"), Some("user"));
-        assert!(
-            node.vectors().iter().flatten().all(|s| s.v != 7.0),
-            "{:?}",
-            node.vectors()
         );
     }
 

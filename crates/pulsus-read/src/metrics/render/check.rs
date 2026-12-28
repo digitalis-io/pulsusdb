@@ -290,10 +290,10 @@ impl Read<'_, '_> {
             if !self.text.word(j, "OR") {
                 return Ok((i, holds));
             }
-            let (k, h) = self.and(j + 2)?;
-            i = k;
-            holds.constrained &= h.constrained;
-            holds.bounded &= h.bounded;
+            let (next, conjunct) = self.and(j + 2)?;
+            i = next;
+            holds.constrained &= conjunct.constrained;
+            holds.bounded &= conjunct.bounded;
         }
     }
 
@@ -332,9 +332,13 @@ impl Read<'_, '_> {
     /// Whether an atom ends at `j`: at `AND`, `OR`, a closing bracket, a
     /// boundary or the end.
     fn atom_ends(&self, j: usize) -> bool {
-        let t = self.text;
-        let j = t.ws(j);
-        j >= t.len() || t.bytes[j] == b')' || t.word(j, "AND") || t.word(j, "OR") || t.boundary(j)
+        let text = self.text;
+        let j = text.ws(j);
+        j >= text.len()
+            || text.bytes[j] == b')'
+            || text.word(j, "AND")
+            || text.word(j, "OR")
+            || text.boundary(j)
     }
 
     /// `atom := ( expr ) | predicate`. A bracket is a nested condition only
@@ -502,9 +506,9 @@ fn read(
     if alias_from > name_end && text.word(alias_from, "AS") {
         let alias_start = text.ws(alias_from + 2);
         if alias_start > alias_from + 2 && text.ident_start(alias_start) {
-            let e = text.ident_end(alias_start);
-            alias = Some(text.str(alias_start, e));
-            name_end = e;
+            let alias_end = text.ident_end(alias_start);
+            alias = Some(text.str(alias_start, alias_end));
+            name_end = alias_end;
         }
     }
     if text.called(name_end) || kind == TableKind::External {
@@ -593,6 +597,7 @@ mod tests {
     use super::*;
     use crate::metrics::compiled::tests::{TEST_GRID, compiled_for};
     use crate::metrics::matcher::{DataWindow, LabelMatcher, MatchOp};
+    use crate::metrics::render::names::{Col, Set, member};
     use crate::metrics::render::series_where::SeriesTables;
 
     const C1: &str = include_str!("../../../tests/golden/promql_compiler/c1.txt");
@@ -615,7 +620,7 @@ mod tests {
             .to_string()
     }
 
-    fn m(key: &str, op: MatchOp, value: &str) -> LabelMatcher {
+    fn matching(key: &str, op: MatchOp, value: &str) -> LabelMatcher {
         LabelMatcher {
             key: key.to_string(),
             op,
@@ -642,8 +647,8 @@ mod tests {
                 label_values: Some("metric_label_values"),
             },
             &[
-                m("job", MatchOp::Eq, "api"),
-                m("status", MatchOp::Re, "5.."),
+                matching("job", MatchOp::Eq, "api"),
+                matching("status", MatchOp::Re, "5.."),
             ],
             window(),
         )
@@ -663,22 +668,20 @@ mod tests {
     fn t64_1_every_read_names_the_tenant() {
         let tenant = t2();
         let cq = compiled_for(&TEST_GRID, &tenant);
-        let tables = ContractTables::of(&cq);
-        let (s1, s3, s12, s13, s15, s16) = (
+        // The table an aggregate over a range function is sent beside.
+        let tables = ContractTables {
+            external: [Some("ids_lhs"), None],
+            ..ContractTables::of(&cq)
+        };
+        let (s1, s3, s12, s13, s16) = (
             c1("1", 0),
             c1("3", 0),
             c1("12", 0),
             c1("13", 0),
-            c1("15", 0),
             c1("16", 0),
         );
-        // Case 16's level filter, its list replaced by case 15's lookup.
-        let look = regex::Regex::new(r"(?s)fingerprint GLOBAL IN \(\n.*?\n\)")
-            .expect("a pattern")
-            .find(&s15)
-            .expect("case 15's lookup")
-            .as_str()
-            .to_string();
+        // Case 16's level filter, its list replaced by a lookup.
+        let look = member(Col::Fp, Set::Lookup("SELECT 1")).global().text();
         let lvl = regex::Regex::new(
             r"(FROM metric_samples_720s\n\s+WHERE kind = 0 AND org_id = 't2' AND t_end > \d+ AND t_end <= \d+ AND )(fingerprint IN \([^)]*\))",
         )
@@ -721,7 +724,11 @@ mod tests {
             "metric_labels",
             "m_total",
             window(),
-            &[m("job", MatchOp::Eq, "a FROM metric_samples WHERE b")],
+            &[matching(
+                "job",
+                MatchOp::Eq,
+                "a FROM metric_samples WHERE b",
+            )],
             256,
         )
         .into_sql();
@@ -809,7 +816,7 @@ mod tests {
                 Some(at(&count, "FROM metric_hist_samples WHERE ((org_id")),
             ),
             (
-                "case 16 with case 15's lookup, its marker's tenant deleted",
+                "case 16 with case 13's lookup, its marker's tenant deleted",
                 &looked_gone,
                 Some(at(&looked_gone, "FROM metric_samples_720s")),
             ),
@@ -843,7 +850,7 @@ mod tests {
                 &unguarded,
                 Some(at(&unguarded, "FROM metric_samples\nWHERE")),
             ),
-            ("case 16 with case 15's lookup", &looked, None),
+            ("case 16 with a lookup", &looked, None),
             ("the index lookup", &api, None),
             ("the guard's read", &guard, None),
             (
@@ -920,7 +927,11 @@ mod tests {
     fn t64b_1_every_read_carries_its_window() {
         let tenant = t2();
         let cq = compiled_for(&TEST_GRID, &tenant);
-        let tables = ContractTables::of(&cq);
+        // The table an aggregate over a range function is sent beside.
+        let tables = ContractTables {
+            external: [Some("ids_lhs"), None],
+            ..ContractTables::of(&cq)
+        };
         let (s1, s3, s11, s12, s13) = (
             c1("1", 0),
             c1("3", 0),

@@ -2,19 +2,21 @@
 //! from its source, its push candidate and its arm (design part 1 §4.3).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use pulsus_promql::SelectorId;
 
 use super::exec::{
-    Fallback, IndexMembers, KeptRead, MemMembers, OwnRead, PushSide, RoutedRead, SideSpec,
+    Fallback, KeptRead, LevelSide, MemMembers, OwnRead, PushSide, RoutedRead, SideSpec,
 };
 use super::grouped::{
-    Arm, Grid, GroupedPush, GroupedShape, JoinShape, NodeDecline, PushKind, PushShape, RangePush,
+    Arm, GroupedPush, GroupedShape, JoinShape, NodeDecline, PushKind, PushShape, RangePush,
     RangeShape, members_of, members_of_groups,
 };
 use super::labels::MetricGroups;
 use super::render::{Statement, Then};
 use super::series::{ByIndex, Naming, NamingRef, SelectorSeries, Taken};
+use super::series_table::SeriesTable;
 
 /// The candidate nodes (design part 1 §4.3): `node_verdicts`' output,
 /// wrapped once, before stage S. It owns the vector the verdicts are built
@@ -43,6 +45,14 @@ impl Candidates {
                 matches!(node.kind, PushKind::Range(_) | PushKind::Join(_))
                     && node.selector_ids().any(|s| s == id)
             })
+    }
+
+    /// [`Self::owner`], where it is a range node.
+    pub(super) fn range_owner(&self, id: SelectorId) -> Option<&RangeShape> {
+        match &self.owner(id)?.kind {
+            PushKind::Range(shape) => Some(shape),
+            _ => None,
+        }
     }
 
     /// The accepted nodes, in verdict (written) order.
@@ -115,70 +125,27 @@ pub(super) enum NodeForm<'n> {
         members: MemMembers,
         window: (i64, i64),
     },
-    /// Issue #904 part 6: a range node that reads statement R.
-    MemRange {
-        shape: &'n RangeShape,
-        members: IndexMembers,
-        window: (i64, i64),
+    /// Issue #989 step P8a: a range node, written from stages.
+    Range(RangeNode<'n>),
+    /// A join.
+    Join {
+        shape: &'n JoinShape,
+        sides: [PushSide; 2],
     },
-    /// A range node over a raw side.
-    RawRange {
-        shape: &'n RangeShape,
-        side: PushSide,
-    },
-    /// A range node over a level side, or a join.
-    Sided { form: SidedForm<'n>, sides: Sides },
 }
 
-/// The node [`NodeForm::Sided`] stages, whose statement `render::node`
-/// writes.
-#[derive(Clone, Copy)]
-pub(super) enum SidedForm<'n> {
-    /// A range node over a level side, with its `increase` scale.
-    LevelRange(&'n RangeShape, Option<f64>),
-    /// A join node.
-    Join(&'n JoinShape),
-}
-
-/// A node's sides, inline: a range node has one, a join two, lhs first.
-// Inline on purpose: a node's sides are moved, never stored in bulk, and a
-// box would add an allocation per node.
-#[allow(clippy::large_enum_variant)]
-pub(super) enum Sides {
-    One(PushSide),
-    Two([PushSide; 2]),
-}
-
-impl Sides {
-    pub(super) fn as_slice(&self) -> &[PushSide] {
-        match self {
-            Sides::One(side) => std::slice::from_ref(side),
-            Sides::Two(sides) => sides,
-        }
-    }
-
-    /// P3b: the sides in order, to give each its table form.
-    pub(super) fn as_mut_slice(&mut self) -> &mut [PushSide] {
-        match self {
-            Sides::One(side) => std::slice::from_mut(side),
-            Sides::Two(sides) => sides,
-        }
-    }
-}
-
-/// The sides in order, their count exact, so a list collected from them
-/// is allocated at its length.
-impl IntoIterator for Sides {
-    type Item = PushSide;
-    type IntoIter = std::iter::Chain<std::iter::Once<PushSide>, std::option::IntoIter<PushSide>>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        let (first, second) = match self {
-            Sides::One(side) => (side, None),
-            Sides::Two([lhs, rhs]) => (lhs, Some(rhs)),
-        };
-        std::iter::once(first).chain(second)
-    }
+/// Issue #989 step P8a: a range node's leaf and fold, wherever its series
+/// were found and whatever they are read from.
+pub(super) struct RangeNode<'n> {
+    pub shape: &'n RangeShape,
+    /// Its `increase` scale.
+    pub scale: Option<f64>,
+    pub table: Arc<SeriesTable>,
+    /// Its selector's fetch window.
+    pub window: (i64, i64),
+    pub level: Option<LevelSide>,
+    /// Its selector's own read, sent only if its rows ask for it.
+    pub fallback: Fallback,
 }
 
 impl<'n> NodePlan<'n> {
@@ -213,33 +180,8 @@ impl<'n> NodePlan<'n> {
         Self::at(node, form)
     }
 
-    pub(super) fn mem_range(
-        node: &PushShape,
-        shape: &'n RangeShape,
-        members: IndexMembers,
-        window: (i64, i64),
-    ) -> Self {
-        let form = NodeForm::MemRange {
-            shape,
-            members,
-            window,
-        };
-        Self::at(node, form)
-    }
-
-    pub(super) fn raw_range(node: &PushShape, shape: &'n RangeShape, side: PushSide) -> Self {
-        Self::at(node, NodeForm::RawRange { shape, side })
-    }
-
-    pub(super) fn level_range(
-        node: &PushShape,
-        shape: &'n RangeShape,
-        scale: Option<f64>,
-        side: PushSide,
-    ) -> Self {
-        let form = SidedForm::LevelRange(shape, scale);
-        let sides = Sides::One(side);
-        Self::at(node, NodeForm::Sided { form, sides })
+    pub(super) fn range(node: &PushShape, range: RangeNode<'n>) -> Self {
+        Self::at(node, NodeForm::Range(range))
     }
 
     /// Its sides in `JoinShape::sides`' order, the one place a side is put
@@ -250,9 +192,8 @@ impl<'n> NodePlan<'n> {
         shape: &'n JoinShape,
         mut side: impl FnMut(SelectorId) -> PushSide,
     ) -> Self {
-        let form = SidedForm::Join(shape);
-        let sides = Sides::Two(shape.sides().map(|s| side(s.selector)));
-        Self::at(node, NodeForm::Sided { form, sides })
+        let sides = shape.sides().map(|s| side(s.selector));
+        Self::at(node, NodeForm::Join { shape, sides })
     }
 
     fn at(node: &PushShape, form: NodeForm<'n>) -> Self {
@@ -384,48 +325,21 @@ pub(super) enum StagedKind {
     },
 }
 
-/// What `range_node` reads a range node's rows by, and the output's delayed
-/// name drop.
-pub(super) fn range_push(shape: &RangeShape) -> (RangePush, bool) {
-    (super::grouped::decide_range(shape), true)
-}
-
-impl<'n> SidedForm<'n> {
-    /// The node's evaluation grid.
-    pub(super) fn grid(&self) -> Grid {
-        match self {
-            SidedForm::LevelRange(r, _) => r.grid,
-            SidedForm::Join(join) => join.grid(),
-        }
-    }
-
-    /// Each side's range function, range, scale and name, in side order.
-    pub(super) fn specs(&self) -> Vec<SideSpec<'n>> {
-        match *self {
-            SidedForm::LevelRange(r, scale) => vec![range_spec(r, scale)],
-            SidedForm::Join(j) => j.sides().into_iter().map(join_spec).collect(),
-        }
-    }
-
-    /// What `range_node` reads the rows by, and the output's delayed name
-    /// drop.
-    pub(super) fn push(&self) -> (RangePush, bool) {
-        match self {
-            SidedForm::LevelRange(r, _) => range_push(r),
-            SidedForm::Join(join) => (
-                RangePush {
-                    op: join.op,
-                    func: join.lhs.func,
-                    selector: join.lhs.selector,
-                    metric_name: Some(join.lhs.metric_name.clone()),
-                    grouping: join.grouping.clone(),
-                    grid: join.grid(),
-                    range_ms: join.lhs.range_ms,
-                },
-                join.bool_modifier,
-            ),
-        }
-    }
+/// What a join's rows are read by, and the output's delayed name drop.
+pub(super) fn join_push(join: &JoinShape) -> (RangePush, bool) {
+    (
+        RangePush {
+            op: join.op,
+            func: join.lhs.func,
+            selector: join.lhs.selector,
+            metric_name: Some(join.lhs.metric_name.clone()),
+            grouping: join.grouping.clone(),
+            grid: join.grid(),
+            range_ms: join.lhs.range_ms,
+            table: None,
+        },
+        join.bool_modifier,
+    )
 }
 
 /// A join side's spec: the push's sides and the verdict's (issue #989
@@ -441,7 +355,7 @@ pub(super) fn join_spec(side: &super::grouped::JoinSide) -> SideSpec<'_> {
 }
 
 /// A range node's one side spec.
-fn range_spec(shape: &RangeShape, scale: Option<f64>) -> SideSpec<'_> {
+pub(super) fn range_spec(shape: &RangeShape, scale: Option<f64>) -> SideSpec<'_> {
     SideSpec {
         func: shape.func,
         range_ms: shape.range_ms,
@@ -457,11 +371,17 @@ pub(super) enum Shape<'s, 'n> {
     Empty,
     /// No name and no `__name__` matcher, not pushed: one labelled read.
     IndexRead(ByIndex),
-    /// No name and no `__name__` matcher under a pushed instant or range
-    /// node: statement R inside the node's statement.
+    /// No name and no `__name__` matcher under a pushed grouped instant read:
+    /// statement R inside the node's statement.
     IndexPush {
         node: &'n PushShape,
-        kind: PushedKind<'n>,
+        shape: &'n GroupedShape,
+        by_index: ByIndex,
+    },
+    /// The same under a pushed range node.
+    IndexRange {
+        node: &'n PushShape,
+        shape: &'n RangeShape,
         by_index: ByIndex,
     },
     /// The label cache's groups, read in one statement.
@@ -538,12 +458,6 @@ impl<'n> Shape<'_, 'n> {
     }
 }
 
-/// The kind of node an index push renders.
-pub(super) enum PushedKind<'n> {
-    Instant(&'n GroupedShape),
-    Range(&'n RangeShape),
-}
-
 /// A selector's shape. Issue #989 step 9b-1: a staging decline is
 /// recorded by the one fit (`fit_node`), not here.
 pub(super) struct Choice<'s, 'n> {
@@ -565,20 +479,19 @@ pub(super) fn choose<'s, 'n>(
     match taken {
         Taken::Excluded => chosen(Shape::Empty),
         Taken::ByIndex(by_index) => {
-            // Issue #904 parts 5 and 6: a pushed instant or range node reads
-            // statement R inside its own statement.
-            let kind = candidates.owner(id).and_then(|node| match &node.kind {
-                PushKind::Instant(shape) => Some((node, PushedKind::Instant(shape))),
-                PushKind::Range(shape) => Some((node, PushedKind::Range(shape))),
-                PushKind::Join(_) => None,
-            });
-            chosen(match kind {
-                Some((node, kind)) => Shape::IndexPush {
+            let node = candidates.owner(id).map(|node| (node, &node.kind));
+            chosen(match node {
+                Some((node, PushKind::Instant(shape))) => Shape::IndexPush {
                     node,
-                    kind,
+                    shape,
                     by_index,
                 },
-                None => Shape::IndexRead(by_index),
+                Some((node, PushKind::Range(shape))) => Shape::IndexRange {
+                    node,
+                    shape,
+                    by_index,
+                },
+                Some((_, PushKind::Join(_))) | None => Shape::IndexRead(by_index),
             })
         }
         Taken::Groups(groups) if groups.names_len() == 0 => chosen(Shape::Empty),
@@ -702,6 +615,7 @@ pub(super) enum ShapeKind {
     Empty,
     IndexRead,
     IndexPush,
+    IndexRange,
     LookupPush,
     FanOut,
     GroupsInstant,
@@ -723,6 +637,7 @@ impl Shape<'_, '_> {
             Shape::Empty => ShapeKind::Empty,
             Shape::IndexRead(_) => ShapeKind::IndexRead,
             Shape::IndexPush { .. } => ShapeKind::IndexPush,
+            Shape::IndexRange { .. } => ShapeKind::IndexRange,
             Shape::FanOut(_) => ShapeKind::FanOut,
             Shape::GroupsInstant { .. } => ShapeKind::GroupsInstant,
             Shape::GroupsRange { .. } => ShapeKind::GroupsRange,
@@ -903,11 +818,12 @@ mod tests {
             }
         }
         // Review r1, finding 2: the name drop of a node with sides is its
-        // form's, read once where it is staged, never set there.
-        let staged = "let (push, drop_name) = self.form.push();";
-        if count(exec, staged) != 1 || count(exec, "drop_name: true") != 0 {
+        // form's, read once where it is staged. A range node's name always
+        // drops, set once where it is staged (step P8a).
+        let staged = "let (push, drop_name) = super::shape::join_push(self.shape);";
+        if count(exec, staged) != 1 || count(exec, "drop_name: true") != 1 {
             failures.push(format!(
-                "exec.rs: `{staged}` {}, `drop_name: true` {}, want 1 and 0",
+                "exec.rs: `{staged}` {}, `drop_name: true` {}, want 1 and 1",
                 count(exec, staged),
                 count(exec, "drop_name: true")
             ));
