@@ -293,14 +293,32 @@ async fn until_idle_on(node: &ChClient, db: &str, r: u32) {
     panic!("level {r}s still writes run rows after 4000 runs");
 }
 
-/// The built fixture: its database, its nodes, `T`, and the label cache
-/// and level slot every engine reads.
-struct Fixture {
+/// What the binary's tests share: the built database, `T`, and the label
+/// cache and level slot every engine reads. The cache's own client is for its
+/// refresh passes, which only [`build`] runs.
+#[derive(Clone)]
+struct Corpus {
     db: String,
-    shard1: ChClient,
     t: i64,
     cache: Arc<LabelCache>,
     slot: Arc<LevelSlot>,
+}
+
+/// One test's use of the [`Corpus`], over a client of that test's own. Every
+/// test has its own runtime, and a client's connections end with the runtime
+/// that opened them, so a shared client would fail in whichever test is still
+/// running when the test that opened its connection ends.
+struct Fixture {
+    corpus: Corpus,
+    shard1: ChClient,
+}
+
+impl std::ops::Deref for Fixture {
+    type Target = Corpus;
+
+    fn deref(&self) -> &Corpus {
+        &self.corpus
+    }
 }
 
 impl Fixture {
@@ -368,40 +386,42 @@ fn run_id() -> u128 {
         .as_micros()
 }
 
-/// The fixture, built once for the binary's tests; dropped by the last.
-static FIXTURE: tokio::sync::Mutex<(Option<Arc<Fixture>>, usize)> =
+/// The data, built once for the binary's tests; dropped by the last.
+static CORPUS: tokio::sync::Mutex<(Option<Corpus>, usize)> =
     tokio::sync::Mutex::const_new((None, 0));
 
-/// The binary's tests that read [`FIXTURE`].
+/// The binary's tests that read [`CORPUS`].
 const READERS: usize = 4;
 
-async fn fixture() -> Arc<Fixture> {
-    let mut guard = FIXTURE.lock().await;
+async fn fixture() -> Fixture {
+    let mut guard = CORPUS.lock().await;
     if guard.0.is_none() {
-        guard.0 = Some(Arc::new(build().await));
+        guard.0 = Some(build().await);
     }
-    Arc::clone(guard.0.as_ref().expect("built"))
+    let corpus = guard.0.clone().expect("built");
+    let shard1 = ChClient::new(shard1_config(&corpus.db))
+        .await
+        .expect("connect");
+    Fixture { corpus, shard1 }
 }
 
-/// One test is done with [`FIXTURE`]; the last drops the database.
-async fn release() {
-    let mut guard = FIXTURE.lock().await;
+/// One test is done with [`CORPUS`]; the last drops the database.
+async fn release(fixture: &Fixture) {
+    let mut guard = CORPUS.lock().await;
     guard.1 += 1;
-    if guard.1 == READERS
-        && let Some(f) = guard.0.take()
-    {
+    if guard.1 == READERS && guard.0.take().is_some() {
         exec(
-            &f.shard1,
+            &fixture.shard1,
             &format!(
                 "DROP DATABASE IF EXISTS {} ON CLUSTER '{CLUSTER_NAME}' SYNC",
-                f.db
+                fixture.db
             ),
         )
         .await;
     }
 }
 
-async fn build() -> Fixture {
+async fn build() -> Corpus {
     let db = pulsus_testkit::test_db("pulsus_read_it_promql_level_ids");
     let ctx = RenderCtx {
         db: db.clone(),
@@ -494,13 +514,7 @@ async fn build() -> Fixture {
         .await
         .expect("level discovery");
     assert_eq!(slot.get().expect("levels").shards, 2);
-    Fixture {
-        db,
-        shard1,
-        t,
-        cache,
-        slot,
-    }
+    Corpus { db, t, cache, slot }
 }
 
 /// An answer's lines as the golden file has them: per series in the order
@@ -733,7 +747,7 @@ async fn every_answer_is_todays() {
             }
         }
     }
-    release().await;
+    release(&f).await;
     assert!(failures.is_empty(), "L1:\n{}", failures.join("\n"));
 }
 
@@ -771,7 +785,7 @@ async fn the_sample_limit_charges_the_same_rows() {
             )),
         }
     }
-    release().await;
+    release(&f).await;
     assert!(failures.is_empty(), "L2:\n{}", failures.join("\n"));
 }
 
@@ -830,7 +844,7 @@ async fn the_lookup_is_read_once() {
             ));
         }
     }
-    release().await;
+    release(&f).await;
     assert!(failures.is_empty(), "L3:\n{}", failures.join("\n"));
 }
 
@@ -867,7 +881,7 @@ async fn a_refresh_tail_names_its_ids_once() {
     let run = format!("{}_l5_{}", f.db, run_id());
     let engine = |limit: u64, n: u32| {
         let comment = format!("{run}_{n}");
-        let f = Arc::clone(&f);
+        let f = &f;
         async move { (f.engine(true, limit, &comment).await, comment) }
     };
     let request = |e: &MetricsEngine| {
@@ -954,6 +968,6 @@ async fn a_refresh_tail_names_its_ids_once() {
             other.map(|a| a.header)
         )),
     }
-    release().await;
+    release(&f).await;
     assert!(failures.is_empty(), "L5:\n{}", failures.join("\n"));
 }
