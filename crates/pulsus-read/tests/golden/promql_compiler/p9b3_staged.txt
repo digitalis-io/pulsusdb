@@ -390,10 +390,10 @@ explain-only
 plain ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
 charge 1
   requests (1, 0)
-  sent 5230 abae132c9cc9b6e7 "--pulsusdb-external-tables-7"
+  sent 5218 a13f61305ec2b1b9 "--pulsusdb-external-tables-7"
 explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [76e3f7e4130b96ce] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
+  stage pushed_aggregate [fc0a4f3515194a8e] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (1, 0)
@@ -401,9 +401,9 @@ explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, item
 budget 1: Ok(()); Ok(())
 budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
 explain-only
-  listed 4871 7103a372ff42813d "WITH 1764984960000 AS grid_s"
+  listed 4859 320d06b2c5016b69 "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [76e3f7e4130b96ce] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
+  stage pushed_aggregate [fc0a4f3515194a8e] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (0, 0)
@@ -412,10 +412,10 @@ explain-only
 plain ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
 charge 1
   requests (1, 0)
-  sent 5234 b25028f3f97b355b "--pulsusdb-external-tables-7"
+  sent 5222 fbf9338c153e2436 "--pulsusdb-external-tables-7"
 explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [a472a0f6479f26df] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
+  stage pushed_aggregate [70046c1da60dd939] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (1, 0)
@@ -423,9 +423,9 @@ explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, item
 budget 1: Ok(()); Ok(())
 budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
 explain-only
-  listed 4875 80ea9f26b9a359fe "WITH 1764984960000 AS grid_s"
+  listed 4863 c5f49fa54643528f "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [a472a0f6479f26df] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
+  stage pushed_aggregate [70046c1da60dd939] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (0, 0)
@@ -434,10 +434,10 @@ explain-only
 plain ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
 charge 1
   requests (1, 0)
-  sent 5230 abae132c9cc9b6e7 "--pulsusdb-external-tables-7"
+  sent 5218 a13f61305ec2b1b9 "--pulsusdb-external-tables-7"
 explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [76e3f7e4130b96ce] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
+  stage pushed_aggregate [fc0a4f3515194a8e] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (1, 0)
@@ -445,9 +445,9 @@ explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, item
 budget 1: Ok(()); Ok(())
 budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
 explain-only
-  listed 4871 7103a372ff42813d "WITH 1764984960000 AS grid_s"
+  listed 4859 320d06b2c5016b69 "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [76e3f7e4130b96ce] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
+  stage pushed_aggregate [fc0a4f3515194a8e] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (0, 0)
@@ -456,10 +456,10 @@ explain-only
 plain ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
 charge 1
   requests (1, 0)
-  sent 5234 b25028f3f97b355b "--pulsusdb-external-tables-7"
+  sent 5222 fbf9338c153e2436 "--pulsusdb-external-tables-7"
 explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [a472a0f6479f26df] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
+  stage pushed_aggregate [70046c1da60dd939] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (1, 0)
@@ -467,9 +467,9 @@ explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, item
 budget 1: Ok(()); Ok(())
 budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
 explain-only
-  listed 4875 80ea9f26b9a359fe "WITH 1764984960000 AS grid_s"
+  listed 4863 c5f49fa54643528f "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [a472a0f6479f26df] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
+  stage pushed_aggregate [70046c1da60dd939] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (0, 0)
@@ -509,10 +509,10 @@ plain ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [
 charge 1
   requests (2, 0)
   sent 831 b828fd17bd2b6593 "SELECT fingerprint, '' AS me"
-  sent 5200 7280533fec1a10c2 "--pulsusdb-external-tables-7"
+  sent 5188 bbd9f38ccb362005 "--pulsusdb-external-tables-7"
 explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [d3f9a2d59f9e6d62] Some("OverCardinality { matched: 2, cap: 1 }; label lookup: 1 series")
-  stage pushed_aggregate [76e3f7e4130b96ce] Some("the series are sent beside the statement as an external table: ids_lhs (1 rows)")
+  stage pushed_aggregate [fc0a4f3515194a8e] Some("the series are sent beside the statement as an external table: ids_lhs (1 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (2, 0)
@@ -531,10 +531,10 @@ plain ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [
 charge 1
   requests (2, 0)
   sent 837 2dc81003fee9064b "SELECT fingerprint, '' AS me"
-  sent 5204 34464d5a8f870f70 "--pulsusdb-external-tables-7"
+  sent 5192 e817916b082ee0c1 "--pulsusdb-external-tables-7"
 explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [e8ce668856a6081e] Some("OverCardinality { matched: 2, cap: 1 }; label lookup: 1 series")
-  stage pushed_aggregate [a472a0f6479f26df] Some("the series are sent beside the statement as an external table: ids_lhs (1 rows)")
+  stage pushed_aggregate [70046c1da60dd939] Some("the series are sent beside the statement as an external table: ids_lhs (1 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (2, 0)
@@ -694,12 +694,12 @@ explain-only
 plain ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
 charge 1
   requests (1, 0)
-  sent 5673 a6210c26b5cbc296 "--pulsusdb-external-tables-7"
+  sent 5646 f1ea79e7c2f26ad6 "--pulsusdb-external-tables-7"
 explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m (asked 10m)")
-  stage pushed_aggregate [c9ee40d000c08c59] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
+  stage pushed_aggregate [4f20e9a1b1cd3ea9] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup true started true plans 5319210a0fc63fb6
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (1, 0)
@@ -707,11 +707,11 @@ explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, item
 budget 1: Ok(()); Ok(())
 budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
 explain-only
-  listed 5314 713d51c8067d719f "WITH 1764984960000 AS grid_s"
+  listed 5287 ce0aa906baffc0f8 "WITH 1764984960000 AS grid_s"
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m (asked 10m)")
-  stage pushed_aggregate [c9ee40d000c08c59] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
+  stage pushed_aggregate [4f20e9a1b1cd3ea9] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (0, 0)
@@ -720,12 +720,12 @@ explain-only
 plain ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
 charge 1
   requests (1, 0)
-  sent 5679 38c26fc434bb4f66 "--pulsusdb-external-tables-7"
+  sent 5652 185af03e9aa5f1e2 "--pulsusdb-external-tables-7"
 explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m (asked 10m)")
-  stage pushed_aggregate [6cf0f4bcc3996f47] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
+  stage pushed_aggregate [c8026b076f12a17c] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup true started true plans 5319210a0fc63fb6
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (1, 0)
@@ -733,11 +733,11 @@ explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, item
 budget 1: Ok(()); Ok(())
 budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
 explain-only
-  listed 5320 6537c3caf8cbdc57 "WITH 1764984960000 AS grid_s"
+  listed 5293 4246104ebbe7adf2 "WITH 1764984960000 AS grid_s"
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m (asked 10m)")
-  stage pushed_aggregate [6cf0f4bcc3996f47] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
+  stage pushed_aggregate [c8026b076f12a17c] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (0, 0)
@@ -1048,12 +1048,12 @@ charge 3
   requests (3, 0)
   sent 10493 d7cedc19d8caa742 "WITH 1764984960000 AS grid_s"
   sent 10924 fe0aae9585c22c23 "WITH 1764984960000 AS grid_s"
-  sent 5230 abae132c9cc9b6e7 "--pulsusdb-external-tables-7"
+  sent 5218 a13f61305ec2b1b9 "--pulsusdb-external-tables-7"
 explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [76e3f7e4130b96ce] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
+  stage pushed_aggregate [fc0a4f3515194a8e] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage pushed_aggregate [4b7ccdfc39a21b90] None
@@ -1069,11 +1069,11 @@ budget 2: Err(QueryTooBroad(MetricSamples { cap: 2 })); Err(QueryTooBroad(Metric
 explain-only
   listed 10924 fe0aae9585c22c23 "WITH 1764984960000 AS grid_s"
   listed 10493 d7cedc19d8caa742 "WITH 1764984960000 AS grid_s"
-  listed 4871 7103a372ff42813d "WITH 1764984960000 AS grid_s"
+  listed 4859 320d06b2c5016b69 "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [76e3f7e4130b96ce] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
+  stage pushed_aggregate [fc0a4f3515194a8e] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage pushed_aggregate [4b7ccdfc39a21b90] None
@@ -1090,12 +1090,12 @@ charge 3
   requests (3, 0)
   sent 10503 a8751d79d4462fc2 "WITH 1764984960000 AS grid_s"
   sent 10934 c5dae690abc4c575 "WITH 1764984960000 AS grid_s"
-  sent 5234 b25028f3f97b355b "--pulsusdb-external-tables-7"
+  sent 5222 fbf9338c153e2436 "--pulsusdb-external-tables-7"
 explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [a472a0f6479f26df] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
+  stage pushed_aggregate [70046c1da60dd939] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage pushed_aggregate [ee92149f554b8225] None
@@ -1111,11 +1111,11 @@ budget 2: Err(QueryTooBroad(MetricSamples { cap: 2 })); Err(QueryTooBroad(Metric
 explain-only
   listed 10934 c5dae690abc4c575 "WITH 1764984960000 AS grid_s"
   listed 10503 a8751d79d4462fc2 "WITH 1764984960000 AS grid_s"
-  listed 4875 80ea9f26b9a359fe "WITH 1764984960000 AS grid_s"
+  listed 4863 c5f49fa54643528f "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [a472a0f6479f26df] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
+  stage pushed_aggregate [70046c1da60dd939] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage pushed_aggregate [ee92149f554b8225] None

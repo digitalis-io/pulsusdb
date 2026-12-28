@@ -669,7 +669,7 @@ WITH 1765000000000 AS grid_start, 15000 AS grid_step, 10 AS grid_n,
   (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
   series.2 AS series_ids,
   series.3 AS grouped,
-  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND ((fingerprint IN (SELECT arrayJoin(series_ids)) AND unix_milli > 1764999700000 AND unix_milli <= 1765000135000))), 0) AS hist_n
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND ((fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764999700000 AND unix_milli <= 1765000135000))), 0) AS hist_n
 SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
 FROM (
 SELECT g, gi,
@@ -727,7 +727,7 @@ FROM (
                   FROM (
 SELECT fingerprint, arraySort(arrayZip(groupArray(unix_milli), arrayMap(v -> reinterpretAsUInt64(v), groupArray(value)))) AS raw
 FROM metric_samples
-WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000135000 AND fingerprint IN (SELECT arrayJoin(series_ids))
+WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000135000 AND fingerprint IN (SELECT fp FROM ids_lhs)
   AND reinterpretAsUInt64(value) != 9218868437227405314 AND hist_n = 0
 GROUP BY fingerprint
                   )
@@ -804,9 +804,7 @@ SELECT fingerprint, arraySort(groupArrayIf((t_end, t_last, last, inc,
     toUInt32(if(t_end <= grid_start, 0, least(intDiv(t_end - grid_start + grid_step - 1, grid_step), grid_n))),
     toUInt32(if(t_end <= grid_start - 300000, 0, least(intDiv(t_end - (grid_start - 300000) + grid_step - 1, grid_step), grid_n)))), t_last > 0)) AS e
 FROM metric_samples_60s
-WHERE kind = 0 AND org_id = '' AND t_end > 1764999700000 AND t_end <= 1765000135000 AND fingerprint GLOBAL IN (
-SELECT arrayJoin(series_ids)
-) AND hist_n = 0
+WHERE kind = 0 AND org_id = '' AND t_end > 1764999700000 AND t_end <= 1765000135000 AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0
 GROUP BY fingerprint
 HAVING notEmpty(e)
       )
@@ -821,7 +819,7 @@ HAVING notEmpty(e)
 )
 GROUP BY g
 UNION ALL
-SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (fingerprint IN (SELECT arrayJoin(series_ids)) AND unix_milli > 1764999700000 AND unix_milli <= 1765000135000)), 0)), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764999700000 AND unix_milli <= 1765000135000)), 0)), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
 WHERE hist_n > 0
 -- rate level, its built point read ''
 WITH 1765000000000 AS grid_start, 15000 AS grid_step, 10 AS grid_n,
@@ -887,9 +885,7 @@ SELECT fingerprint, arraySort(groupArrayIf((t_end, t_last, last, inc,
 FROM (
   SELECT fingerprint, t_end, t_last, last, inc, toUInt32(_shard_num) AS shard
   FROM metric_samples_60s
-  WHERE kind = 0 AND org_id = '' AND t_end > 1764999700000 AND t_end <= 1765000135000 AND fingerprint GLOBAL IN (
-SELECT arrayJoin(series_ids)
-) AND hist_n = 0
+  WHERE kind = 0 AND org_id = '' AND t_end > 1764999700000 AND t_end <= 1765000135000 AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0
      OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > 1764999700000 AND t_last < 1765000135000 AND hist_n = 0
 )
 GROUP BY fingerprint
@@ -909,7 +905,7 @@ WHERE fingerprint = 0 OR notEmpty(e)
 )
 GROUP BY g
 UNION ALL
-SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (fingerprint IN (SELECT arrayJoin(series_ids)) AND unix_milli > 1764999700000 AND unix_milli <= 1765000135000)), 0)), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764999700000 AND unix_milli <= 1765000135000)), 0)), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
 WHERE hist_n > 0
 -- Sum instant 't2'
 WITH 1765000000000 AS grid_start, 15000 AS grid_step, 1 AS grid_n, 300000 AS lookback,
@@ -1582,7 +1578,7 @@ WITH 1765000000000 AS grid_start, 15000 AS grid_step, 10 AS grid_n,
   (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
   series.2 AS series_ids,
   series.3 AS grouped,
-  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = 't2' AND ((fingerprint IN (SELECT arrayJoin(series_ids)) AND unix_milli > 1764999700000 AND unix_milli <= 1765000135000))), 0) AS hist_n
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = 't2' AND ((fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764999700000 AND unix_milli <= 1765000135000))), 0) AS hist_n
 SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
 FROM (
 SELECT g, gi,
@@ -1640,7 +1636,7 @@ FROM (
                   FROM (
 SELECT fingerprint, arraySort(arrayZip(groupArray(unix_milli), arrayMap(v -> reinterpretAsUInt64(v), groupArray(value)))) AS raw
 FROM metric_samples
-WHERE org_id = 't2' AND unix_milli > 1764999700000 AND unix_milli <= 1765000135000 AND fingerprint IN (SELECT arrayJoin(series_ids))
+WHERE org_id = 't2' AND unix_milli > 1764999700000 AND unix_milli <= 1765000135000 AND fingerprint IN (SELECT fp FROM ids_lhs)
   AND reinterpretAsUInt64(value) != 9218868437227405314 AND hist_n = 0
 GROUP BY fingerprint
                   )
@@ -1717,9 +1713,7 @@ SELECT fingerprint, arraySort(groupArrayIf((t_end, t_last, last, inc,
     toUInt32(if(t_end <= grid_start, 0, least(intDiv(t_end - grid_start + grid_step - 1, grid_step), grid_n))),
     toUInt32(if(t_end <= grid_start - 300000, 0, least(intDiv(t_end - (grid_start - 300000) + grid_step - 1, grid_step), grid_n)))), t_last > 0)) AS e
 FROM metric_samples_60s
-WHERE kind = 0 AND org_id = 't2' AND t_end > 1764999700000 AND t_end <= 1765000135000 AND fingerprint GLOBAL IN (
-SELECT arrayJoin(series_ids)
-) AND hist_n = 0
+WHERE kind = 0 AND org_id = 't2' AND t_end > 1764999700000 AND t_end <= 1765000135000 AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0
 GROUP BY fingerprint
 HAVING notEmpty(e)
       )
@@ -1734,7 +1728,7 @@ HAVING notEmpty(e)
 )
 GROUP BY g
 UNION ALL
-SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = 't2' AND (fingerprint IN (SELECT arrayJoin(series_ids)) AND unix_milli > 1764999700000 AND unix_milli <= 1765000135000)), 0)), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = 't2' AND (fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764999700000 AND unix_milli <= 1765000135000)), 0)), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
 WHERE hist_n > 0
 -- rate level, its built point read 't2'
 WITH 1765000000000 AS grid_start, 15000 AS grid_step, 10 AS grid_n,
@@ -1800,9 +1794,7 @@ SELECT fingerprint, arraySort(groupArrayIf((t_end, t_last, last, inc,
 FROM (
   SELECT fingerprint, t_end, t_last, last, inc, toUInt32(_shard_num) AS shard
   FROM metric_samples_60s
-  WHERE kind = 0 AND org_id = 't2' AND t_end > 1764999700000 AND t_end <= 1765000135000 AND fingerprint GLOBAL IN (
-SELECT arrayJoin(series_ids)
-) AND hist_n = 0
+  WHERE kind = 0 AND org_id = 't2' AND t_end > 1764999700000 AND t_end <= 1765000135000 AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0
      OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > 1764999700000 AND t_last < 1765000135000 AND hist_n = 0
 )
 GROUP BY fingerprint
@@ -1822,5 +1814,5 @@ WHERE fingerprint = 0 OR notEmpty(e)
 )
 GROUP BY g
 UNION ALL
-SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = 't2' AND (fingerprint IN (SELECT arrayJoin(series_ids)) AND unix_milli > 1764999700000 AND unix_milli <= 1765000135000)), 0)), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = 't2' AND (fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764999700000 AND unix_milli <= 1765000135000)), 0)), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
 WHERE hist_n > 0

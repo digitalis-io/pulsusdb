@@ -708,14 +708,24 @@ async fn every_answer_is_todays() {
                                 && statement.contains("AS hist_n")
                         })
                         .collect();
-                    let own_table = sent.iter().all(|statement| {
-                        statement.matches("AS series_ids").count() == 1
-                            && statement.matches("FROM ids_lhs").count() == 4
-                    });
+                    // The numbers, the level's rows and the histogram count, each
+                    // from its table; beside another selector's IDs (query 8 over
+                    // window A) the node's own count too.
+                    let reads = if qn == "8" && window == "A" { 4 } else { 3 };
+                    let found: Vec<(usize, usize)> = sent
+                        .iter()
+                        .map(|statement| {
+                            (
+                                statement.matches("AS series_ids").count(),
+                                statement.matches("FROM ids_lhs").count(),
+                            )
+                        })
+                        .collect();
+                    let own_table = found.iter().all(|counts| *counts == (1, reads));
                     let want_sent = if qn == "8" { 2 } else { 1 };
                     if sent.len() != want_sent || !own_table {
                         failures.push(format!(
-                            "{tag}: {} level statements, want {want_sent}, each over its table: {own_table}",
+                            "{tag}: {} level statements, want {want_sent}, each (1, {reads}) over its table: {found:?}",
                             sent.len()
                         ));
                     }
@@ -832,7 +842,7 @@ async fn the_lookup_is_read_once() {
 /// for the whole request (as the server's `with_request`). Query 1 over
 /// window A: (1) a miss, kept through step 49; (2) a hit whose one-step
 /// tail is one level statement, `1 AS grid_n`, with one `series_ids` and its
-/// table read four times, answering as the golden lines and as (1); (3) at 0
+/// table read three times, answering as the golden lines and as (1); (3) at 0
 /// samples, the tail's charge, one run, refuses.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refresh_tail_names_its_ids_once() {
@@ -925,10 +935,10 @@ async fn a_refresh_tail_names_its_ids_once() {
     if level.len() != 1
         || !level[0].contains("1 AS grid_n")
         || level[0].matches("AS series_ids").count() != 1
-        || level[0].matches("FROM ids_lhs").count() != 4
+        || level[0].matches("FROM ids_lhs").count() != 3
     {
         failures.push(format!(
-            "request 2: {} level statements; want one with `1 AS grid_n`, `AS series_ids` once and `FROM ids_lhs` four times: {:?}",
+            "request 2: {} level statements; want one with `1 AS grid_n`, `AS series_ids` once and `FROM ids_lhs` three times: {:?}",
             level.len(),
             level
                 .iter()

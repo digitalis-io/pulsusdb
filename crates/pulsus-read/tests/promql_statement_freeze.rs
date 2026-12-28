@@ -120,9 +120,9 @@
 //!
 //! Issue #989 step P8a writes an aggregate over a range function from
 //! stages, its series numbered in a table sent beside the statement: the
-//! shape-A entry is that statement, and the markers after it moved. 42,635
-//! bytes became 40,588, and the digest moved from `8fbf6019…` to
-//! `102dd1e2…`.
+//! shape-A entry is that statement, whose sets are read from that table, and
+//! the markers after it moved. 42,635 bytes became 40,576, and the digest
+//! moved from `8fbf6019…` to `7f663927…`.
 //!
 //! # Every boundary in this golden is writer-emitted
 //!
@@ -191,7 +191,7 @@ const PINNED: &str = include_str!("golden/promql_statements.sha256");
 /// whose statement 1 holds its lookup in one scalar set.
 const ENTRIES: usize = 30;
 const LINES: usize = 746;
-const BYTES: usize = 40_588;
+const BYTES: usize = 40_576;
 /// The statements the writer's markers declare. Sixty before issue #549;
 /// four entries now send ONE statement where they sent two, and issue #579
 /// made it five.

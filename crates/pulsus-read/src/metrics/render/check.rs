@@ -597,6 +597,7 @@ mod tests {
     use super::*;
     use crate::metrics::compiled::tests::{TEST_GRID, compiled_for};
     use crate::metrics::matcher::{DataWindow, LabelMatcher, MatchOp};
+    use crate::metrics::render::names::{Col, Set, member};
     use crate::metrics::render::series_where::SeriesTables;
 
     const C1: &str = include_str!("../../../tests/golden/promql_compiler/c1.txt");
@@ -679,13 +680,8 @@ mod tests {
             c1("13", 0),
             c1("16", 0),
         );
-        // Case 16's level filter, its list replaced by case 13's lookup.
-        let look = regex::Regex::new(r"(?s)fingerprint GLOBAL IN \(\n.*?\n\)")
-            .expect("a pattern")
-            .find(&s13)
-            .expect("case 13's lookup")
-            .as_str()
-            .to_string();
+        // Case 16's level filter, its list replaced by a lookup.
+        let look = member(Col::Fp, Set::Lookup("SELECT 1")).global().text();
         let lvl = regex::Regex::new(
             r"(FROM metric_samples_720s\n\s+WHERE kind = 0 AND org_id = 't2' AND t_end > \d+ AND t_end <= \d+ AND )(fingerprint IN \([^)]*\))",
         )
@@ -854,7 +850,7 @@ mod tests {
                 &unguarded,
                 Some(at(&unguarded, "FROM metric_samples\nWHERE")),
             ),
-            ("case 16 with case 13's lookup", &looked, None),
+            ("case 16 with a lookup", &looked, None),
             ("the index lookup", &api, None),
             ("the guard's read", &guard, None),
             (
