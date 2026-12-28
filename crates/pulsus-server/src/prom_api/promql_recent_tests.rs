@@ -94,10 +94,10 @@ struct Push {
 /// The shared test sets' histogram shape — buckets `[1, 2, 1]`, count 4,
 /// sum 5 — scaled to `count`.
 fn histogram(at_ms: i64, count: u64) -> Histogram {
-    let statements = (count / 4).max(1);
+    let scale = (count / 4).max(1);
     Histogram {
-        count: Some(HistogramCount::Int(4 * statements)),
-        sum: 5.0 * statements as f64,
+        count: Some(HistogramCount::Int(4 * scale)),
+        sum: 5.0 * scale as f64,
         schema: 0,
         zero_threshold: 0.0,
         zero_count: Some(HistogramCount::Int(0)),
@@ -105,7 +105,7 @@ fn histogram(at_ms: i64, count: u64) -> Histogram {
             offset: 0,
             length: 3,
         }],
-        positive_deltas: vec![statements as i64, statements as i64, -(statements as i64)],
+        positive_deltas: vec![scale as i64, scale as i64, -(scale as i64)],
         timestamp: at_ms,
         ..Default::default()
     }

@@ -760,30 +760,30 @@ async fn the_compare_selection_window_keeps_both_of_its_reference_ends() {
     let (b3, b4) = (day + B3_OFF, day + B4_OFF);
     let route = "span.http.route";
 
-    let at_start = compare_answer(port, day, b3, b4, "T-B8(a)");
+    let span_at_end = compare_answer(port, day, b3, b4, "T-B8(a)");
     assert_eq!(
-        compare_series_total(&at_start, "selection", route, "/inside", "T-B8(a)"),
+        compare_series_total(&span_at_end, "selection", route, "/inside", "T-B8(a)"),
         Some(1.0),
         "T-B8(a): b4 is at exactly the end argument, which the reference INCLUDES in the \
-         selection\nbody: {at_start}"
+         selection\nbody: {span_at_end}"
     );
     assert_eq!(
-        compare_series_total(&at_start, "baseline", route, "/inside", "T-B8(a)"),
+        compare_series_total(&span_at_end, "baseline", route, "/inside", "T-B8(a)"),
         None,
-        "T-B8(a): and it is therefore not in the baseline\nbody: {at_start}"
+        "T-B8(a): and it is therefore not in the baseline\nbody: {span_at_end}"
     );
 
-    let at_end = compare_answer(port, day, b4, day + NS_PER_DAY, "T-B8(b)");
+    let span_at_start = compare_answer(port, day, b4, day + NS_PER_DAY, "T-B8(b)");
     assert_eq!(
-        compare_series_total(&at_end, "baseline", route, "/inside", "T-B8(b)"),
+        compare_series_total(&span_at_start, "baseline", route, "/inside", "T-B8(b)"),
         Some(1.0),
         "T-B8(b): b4 is at exactly the start argument, which the reference EXCLUDES from the \
-         selection\nbody: {at_end}"
+         selection\nbody: {span_at_start}"
     );
     assert_eq!(
-        compare_series_total(&at_end, "selection", route, "/inside", "T-B8(b)"),
+        compare_series_total(&span_at_start, "selection", route, "/inside", "T-B8(b)"),
         None,
-        "T-B8(b): and it is therefore not in the selection\nbody: {at_end}"
+        "T-B8(b): and it is therefore not in the selection\nbody: {span_at_start}"
     );
 }
 
@@ -1671,7 +1671,7 @@ fn kv_any(key: &str, value: Value) -> KeyValue {
     }
 }
 
-/// A 16-byte trace id whose last byte is `last_byte`, and its hex.
+/// A 16-byte trace id whose last byte is `last_byte`.
 fn trace_id(last_byte: u8) -> [u8; 16] {
     let mut id = [0xaau8; 16];
     id[15] = last_byte;
@@ -6235,7 +6235,7 @@ fn g_span(
 }
 
 /// Fixture G (part A §5.2) at `anchor`, copy `copy`: its eight pushes P1–P8,
-/// each one service's spans, every span starting in `[l + 1 s, l + 70 s)`.
+/// each one service's spans, every span starting in `[anchor + 1 s, anchor + 70 s)`.
 fn fixture_g(anchor: i64, copy: u8) -> Vec<(&'static str, Vec<Span>)> {
     let trace = |g: u8, n: u8| g_trace(copy, g, n);
     let span_id = |r: u8, n: u8| g_span_id(copy, r, n);
