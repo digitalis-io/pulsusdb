@@ -261,11 +261,12 @@ impl Metered for LabelledPairedRow {
 }
 
 impl Metered for super::grouped_rows::RunsRow {
-    type Class = ();
-    fn take(&self, meter: &mut Meter<'_>) -> Result<(), ReadError> {
+    type Class = super::grouped::RunsClass;
+    fn take(&self, meter: &mut Meter<'_>) -> Result<Self::Class, ReadError> {
         match meter.rule {
             ChargeRule::Runs => {
-                if self.sn != 0 {
+                let class = super::grouped::runs_class(self);
+                if class == super::grouped::RunsClass::Runs {
                     for _ in self.runs() {
                         meter
                             .budget
@@ -273,7 +274,7 @@ impl Metered for super::grouped_rows::RunsRow {
                             .map_err(ReadError::QueryTooBroad)?;
                     }
                 }
-                Ok(())
+                Ok(class)
             }
             rule => Err(not_taken(rule, "a row of runs")),
         }
@@ -665,6 +666,7 @@ mod tests {
             "routed_is_hist_n",
             "level_class",
             "range_class",
+            "runs_class",
             "paired_is_hist",
         ];
         let tests = [
@@ -676,6 +678,10 @@ mod tests {
             "is_match_sentinel(",
             // P3-cut: the carrier is classified once, here.
             "is_built_sentinel(",
+            // Issue #989 step P8a: number 0 is the facts', told once.
+            ".sn ==",
+            ".sn !=",
+            "match row.sn",
         ];
         for (name, lines) in &files {
             let owners = blocks(lines, &fn_named(CLASSIFIERS));

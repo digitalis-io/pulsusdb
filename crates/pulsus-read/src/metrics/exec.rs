@@ -3922,8 +3922,8 @@ impl MetricsEngine {
                     sql,
                     &mut meter,
                     tables,
-                    |row, ()| {
-                        read.push_runs(row, points);
+                    |row, class| {
+                        read.push_runs_as(row, class, points);
                         Ok(())
                     },
                 )
@@ -6463,7 +6463,7 @@ impl StagedForm for Range<'_, '_, '_> {
             self.at.cq,
             &render::stages::FoldSql {
                 side: render::NodeSide::new(
-                    &super::render::names::SideForm::LookupOnce,
+                    &super::render::names::SideForm::Lookup,
                     super::render::names::SERIES_IDS_SELECT,
                     self.at.cq,
                     &config.samples_table,
@@ -15520,12 +15520,15 @@ pub(crate) mod statement_tests {
         ];
         let mut failures = Vec::new();
         for (what, grouping) in [("Listed, by", by), ("Listed, ungrouped", None)] {
-            let form = Form::Table { once: false };
+            let form = |side: usize| Form::Table {
+                name: super::super::render::names::TableName::of_side(side),
+                once: false,
+            };
             let stmt = Statement::for_test(
                 "SELECT 1",
                 ReadShape::Samples,
                 Some(ChargeRule::Every),
-                Forms::Two(form, form),
+                Forms::Two(form(0), form(1)),
                 LabelSource::Groups,
             );
             let fallbacks = vec![
@@ -15918,7 +15921,10 @@ pub(crate) mod statement_tests {
     async fn t_p3b_8_a_table_read_streams_its_rows() {
         use super::super::grouped::{Grid, PushedRangeFn, RangeAggOp, RangePush};
         use super::render::check::UNCHECKED;
-        let table = Form::Table { once: false };
+        let table = Form::Table {
+            name: super::render::names::TableName::Lhs,
+            once: false,
+        };
         // The node's tables as the send builds them, from its fallback.
         let push = RangePush {
             op: RangeAggOp::Sum,

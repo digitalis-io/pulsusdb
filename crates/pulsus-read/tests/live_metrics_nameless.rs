@@ -676,7 +676,8 @@ async fn p1_p2_name_less_selectors_answer_through_the_label_index() {
     fx.finish().await;
 }
 
-/// **P3: before the cache's first sweep, the example answers.**
+/// **P3: before the cache's first sweep, the example answers.** T-P8a-5: an
+/// aggregate over a name regex is refused, and nothing is sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn p3_a_cold_cache_does_not_stop_a_name_less_selector() {
     skip_unless_live!();
@@ -693,6 +694,15 @@ async fn p3_a_cold_cache_does_not_stop_a_name_less_selector() {
     let fresh = engine(&fx.db, &cold, engine_config(&fx.db)).await;
     for p in [fx.range(), fx.instant()] {
         assert_answers(&fx, &fresh, EXAMPLE, &example(), &p).await;
+        let query = r#"sum by (job) (rate({__name__=~"http_.*"}[5m]))"#;
+        let marker = fx.marker().await;
+        match run(&fresh, query, &p).await {
+            Err(ReadError::NamelessSelectorUnresolvable { .. }) => {}
+            Err(other) => panic!("{query}: {other:?}"),
+            Ok(_) => panic!("{query}: answered from an empty cache"),
+        }
+        let sent = started_since(&fx, &marker).await;
+        assert!(sent.is_empty(), "{query}: {sent:#?}");
     }
     fx.finish().await;
 }

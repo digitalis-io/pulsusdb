@@ -1345,6 +1345,23 @@ pub fn range_class(row: &super::grouped_rows::RangeAggRow) -> RangeClass {
     }
 }
 
+/// Issue #989 step P8a: a row of an aggregate's statement, by what it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunsClass {
+    /// Number 0's: counts and built times.
+    Facts,
+    /// A number's runs.
+    Runs,
+}
+
+/// A row's class, for its charge and for [`RangeRows::push_runs_as`].
+pub fn runs_class(row: &super::grouped_rows::RunsRow) -> RunsClass {
+    match row.sn {
+        0 => RunsClass::Facts,
+        _ => RunsClass::Runs,
+    }
+}
+
 /// P3-cut: whether a row is a level statement's carrier,
 /// [`super::render::grouped::BUILT_SENTINEL_KEY`].
 pub fn is_built_sentinel(gid: &[(String, String)]) -> bool {
@@ -1442,23 +1459,31 @@ impl RangeRows {
 
     /// Issue #989 step P8a: takes one number's runs, or the facts, of a node
     /// of `points` steps.
-    pub fn push_runs(&mut self, row: super::grouped_rows::RunsRow, points: u32) {
+    pub fn push_runs_as(
+        &mut self,
+        row: super::grouped_rows::RunsRow,
+        class: RunsClass,
+        points: u32,
+    ) {
         use super::render::stages::{NODE_HISTOGRAMS, SCOPE_HISTOGRAMS};
-        if row.sn == 0 {
-            for (gi, value) in row.points {
-                if gi == points {
-                    self.built = Some(self.built.map_or(value as i64, |b| b.min(value as i64)));
-                } else if gi == points + NODE_HISTOGRAMS {
-                    self.histograms += value;
-                } else if gi == points + SCOPE_HISTOGRAMS {
-                    self.hist_n += value;
+        match class {
+            RunsClass::Facts => {
+                for (gi, value) in row.points {
+                    if gi == points {
+                        self.built = Some(self.built.map_or(value as i64, |b| b.min(value as i64)));
+                    } else if gi == points + NODE_HISTOGRAMS {
+                        self.histograms += value;
+                    } else if gi == points + SCOPE_HISTOGRAMS {
+                        self.hist_n += value;
+                    }
                 }
             }
-            return;
+            RunsClass::Runs => {
+                let first = self.spans.len() as u32;
+                self.spans.extend(row.runs());
+                self.places.push((row.sn, first..self.spans.len() as u32));
+            }
         }
-        let first = self.spans.len() as u32;
-        self.spans.extend(row.runs());
-        self.places.push((row.sn, first..self.spans.len() as u32));
     }
 
     /// The histogram sentinel's count (F6).
@@ -2054,7 +2079,9 @@ mod tests {
             (0, vec![(3, 100.), (5, 7.)]),
             (1, vec![(1, 9.)]),
         ] {
-            read.push_runs(RunsRow { sn, points }, 3);
+            let row = RunsRow { sn, points };
+            let class = runs_class(&row);
+            read.push_runs_as(row, class, 3);
         }
         assert_eq!(read.built, Some(100));
         assert_eq!((read.histograms, read.hist_n), (2., 7.));

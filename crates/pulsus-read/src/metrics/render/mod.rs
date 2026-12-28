@@ -83,8 +83,9 @@ impl Facts {
             Form::Lookup => 1,
             Form::Array => 2,
             Form::Tuple => 3,
-            Form::Table { once: false } => 4,
-            Form::Table { once: true } => 5,
+            Form::Table { name, once } => {
+                4 | u64::from(name == names::TableName::Rhs) << 1 | u64::from(once)
+            }
         };
         let forms = match forms {
             Forms::One(a) => form(a) << 1,
@@ -142,8 +143,10 @@ impl Facts {
             1 => Form::Lookup,
             2 => Form::Array,
             3 => Form::Tuple,
-            4 => Form::Table { once: false },
-            _ => Form::Table { once: true },
+            table => Form::Table {
+                name: names::TableName::of_side(usize::from(table & 2 != 0)),
+                once: table & 1 != 0,
+            },
         };
         let bits = self.0 >> 40;
         if bits & 1 == 1 {
@@ -229,7 +232,7 @@ impl Statement {
 
     /// P3b: the one ordered enumeration of the statement's table sides:
     /// `(side index, table, once)` for each `Form::Table` side, written
-    /// order. The send, the rows and the check all read it.
+    /// order, the table its form's, which its text reads. The send, the rows and the check all read it.
     pub(in crate::metrics) fn table_sides(
         &self,
     ) -> impl Iterator<Item = (usize, names::TableName, bool)> {
@@ -238,7 +241,7 @@ impl Statement {
             Forms::Two(a, b) => [Some(a), Some(b)],
         };
         forms.into_iter().enumerate().filter_map(|(i, f)| match f {
-            Some(Form::Table { once }) => Some((i, names::TableName::of_side(i), once)),
+            Some(Form::Table { name, once }) => Some((i, name, once)),
             _ => None,
         })
     }
@@ -705,6 +708,7 @@ pub(in crate::metrics) fn grouped_by_mem(
 }
 
 /// An aggregate's statement, written from its stages (issue #989 step P8a).
+/// `sql.lists` is the table its text reads and the table sent with it.
 pub(in crate::metrics) fn fold(cq: &CompiledQuery<'_>, sql: &stages::FoldSql<'_>) -> Statement {
     built(
         cq,
@@ -712,7 +716,10 @@ pub(in crate::metrics) fn fold(cq: &CompiledQuery<'_>, sql: &stages::FoldSql<'_>
             stages::fold_statement(sql),
             one(
                 ChargeRule::Runs,
-                Form::Table { once: true },
+                Form::Table {
+                    name: sql.lists,
+                    once: true,
+                },
                 LabelSource::List,
             ),
         ),
@@ -1226,11 +1233,28 @@ mod tests {
             (
                 Samples,
                 Some(ChargeRule::Runs),
-                one(Form::Table { once: true }),
+                one(Form::Table {
+                    name: names::TableName::Lhs,
+                    once: true,
+                }),
                 List,
             ),
             stages::fold_statement(&folded),
         );
+        // The table its text reads is the table sent with it, whichever.
+        for name in [names::TableName::Lhs, names::TableName::Rhs] {
+            let stmt = fold(
+                &cq,
+                &stages::FoldSql {
+                    lists: name,
+                    ..folded
+                },
+            );
+            let sent: Vec<_> = stmt.table_sides().collect();
+            assert_eq!(sent, [(0, name, true)]);
+            let read = format!("FROM {}) AS series", name.as_str());
+            assert!(stmt.sql().contains(&read), "{}", stmt.sql());
+        }
 
         // Review r1 finding 2: a node's statement is built from the node's
         // own inputs; its text is the builder's for the same inputs. Review
@@ -1652,7 +1676,14 @@ mod tests {
         let mut failures = Vec::new();
         for (name, sql, form) in [
             ("listed", listed, Form::Inline),
-            ("level", level, Form::Table { once: true }),
+            (
+                "level",
+                level,
+                Form::Table {
+                    name: names::TableName::Lhs,
+                    once: true,
+                },
+            ),
         ] {
             let mut stmt = Statement::new(
                 sql,
@@ -2356,6 +2387,11 @@ mod tests {
         assert_eq!(count, 3_180, "T64-9: the matrix's size");
     }
 
+    /// Each table's form, the left's first.
+    fn tables_sent(once: bool) -> [Form; 2] {
+        [names::TableName::Lhs, names::TableName::Rhs].map(|name| Form::Table { name, once })
+    }
+
     /// **T-P3b-7** (plan-P3b §2.6): the prototype's 12j and 13p table
     /// statements as sent (tenant `t2`), checked with the facts that name
     /// their tables: marked; with facts that name none: unmarked, the
@@ -2368,13 +2404,13 @@ mod tests {
         let tenant = t2();
         let cq = compiled_for(&TEST_GRID, &tenant);
         let hist = cq.config().hist_samples_table.clone();
-        let table = Form::Table { once: false };
-        let once = Form::Table { once: true };
+        let [lhs, rhs] = tables_sent(false);
+        let [once, _] = tables_sent(true);
         let texts = [
             (
                 "12j",
                 include_str!("../../../tests/golden/promql_compiler/p3b_12j_table.txt"),
-                Forms::Two(table, table),
+                Forms::Two(lhs, rhs),
                 Forms::Two(Form::Inline, Form::Inline),
             ),
             (
@@ -2438,8 +2474,8 @@ mod tests {
     #[test]
     fn t63a_4_the_facts_round_trip() {
         use Form::{Array, Inline, Lookup, Tuple};
-        // P3b (T-P3b-5): both table forms, in every pair.
-        let (table, table_once) = (Form::Table { once: false }, Form::Table { once: true });
+        // P3b (T-P3b-5): the table forms, each name's, in every pair.
+        let ([lhs, rhs], [lhs_once, rhs_once]) = (tables_sent(false), tables_sent(true));
         let rules = [
             None,
             Some(ChargeRule::Every),
@@ -2451,7 +2487,7 @@ mod tests {
             Some(ChargeRule::MemRuns),
             Some(ChargeRule::PerCopy),
         ];
-        let forms_of = [Inline, Lookup, Array, Tuple, table, table_once];
+        let forms_of = [Inline, Lookup, Array, Tuple, lhs, rhs, lhs_once, rhs_once];
         let mut forms = Vec::new();
         for first in forms_of {
             forms.push(Forms::One(first));
@@ -2523,7 +2559,7 @@ mod tests {
                 stmt.checked(),
             )
         };
-        let once = Form::Table { once: true };
+        let [lhs_once, rhs_once] = tables_sent(true);
         for (shape, charge, forms, labels) in [
             (
                 ReadShape::Samples,
@@ -2534,7 +2570,7 @@ mod tests {
             (
                 ReadShape::Series,
                 Some(ChargeRule::LevelRuns),
-                Forms::Two(once, once),
+                Forms::Two(lhs_once, rhs_once),
                 LabelSource::PerRead,
             ),
         ] {
@@ -2567,19 +2603,19 @@ mod tests {
         const RHS: &str = "SELECT a FROM t WHERE f IN (SELECT fp FROM ids_rhs)";
         // No name is an empty one.
         const NO_NAME: &str = "SELECT a FROM t WHERE f IN (SELECT a FROM (SELECT 1))";
-        let table = Form::Table { once: false };
+        let [lhs, rhs] = tables_sent(false);
         let (inline, lookup) = (Form::Inline, Form::Lookup);
         for (sql, forms, lag_guard) in [
             (ONE, Forms::One(inline), true),
             (NESTED, Forms::One(lookup), false),
-            (LHS, Forms::One(table), true),
-            (LHS, Forms::Two(table, inline), true),
-            (LHS, Forms::Two(inline, table), false),
+            (LHS, Forms::One(lhs), true),
+            (LHS, Forms::Two(lhs, inline), true),
+            (LHS, Forms::Two(inline, rhs), false),
             (LHS, Forms::One(inline), false),
-            (RHS, Forms::Two(inline, table), true),
-            (RHS, Forms::Two(table, table), true),
-            (RHS, Forms::One(table), false),
-            (NO_NAME, Forms::One(table), false),
+            (RHS, Forms::Two(inline, rhs), true),
+            (RHS, Forms::Two(lhs, rhs), true),
+            (RHS, Forms::One(lhs), false),
+            (NO_NAME, Forms::One(lhs), false),
             (NO_NAME, Forms::Two(inline, inline), false),
         ] {
             for shape in [ReadShape::Samples, ReadShape::Series] {

@@ -667,7 +667,6 @@ async fn t_p8a_3_the_fold_answers_as_the_level_statement() {
         for (at, ((case, want_rows), want)) in all.iter().zip(&recorded).enumerate() {
             let tag = format!("{} case {}", fx.state, at + 1);
             let (text, table) = staged(fx, case);
-            let groups: Vec<String> = table.groups().map(|labels| group_text(&labels.0)).collect();
             let sql = format!(
                 "SELECT sn, arrayMap(p -> (p.1, reinterpretAsUInt64(p.2)), points) AS points \
                  FROM (\n{text}\n)"
@@ -679,7 +678,7 @@ async fn t_p8a_3_the_fold_answers_as_the_level_statement() {
                     failures.push(format!("{tag}: points out of order"));
                 }
                 if row.sn > 0 {
-                    let group = &groups[row.sn as usize - 1];
+                    let group = group_text(&table.group(row.sn).0);
                     group_rows += row.points.len();
                     told.extend(
                         row.points

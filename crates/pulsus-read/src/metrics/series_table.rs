@@ -149,11 +149,6 @@ impl SeriesTable {
         .into_table(name.to_string())
     }
 
-    /// Every group's labels, in number order.
-    pub fn groups(&self) -> impl Iterator<Item = Labels> {
-        self.groups.iter().map(GroupKey::labels)
-    }
-
     /// The labels of the group numbered `number`.
     pub fn group(&self, number: u32) -> Labels {
         self.groups[number as usize - 1].labels()
@@ -213,7 +208,7 @@ mod tests {
             let table = numbering.finish();
             assert_eq!(table.ids, [2u128, 9, 1, 3].map(Fingerprint::from_raw));
             assert_eq!(table.grouped, grouped, "{grouping:?}");
-            let got: Vec<Labels> = table.groups().collect();
+            let got: Vec<Labels> = table.groups.iter().map(GroupKey::labels).collect();
             assert_eq!(got, groups, "{grouping:?}");
         }
     }
@@ -266,7 +261,7 @@ mod tests {
             assert_eq!(got, want, "{grouping:?}");
             want.sort();
             want.dedup();
-            let told: Vec<Labels> = table.groups().collect();
+            let told: Vec<Labels> = table.groups.iter().map(GroupKey::labels).collect();
             assert_eq!(told, want, "{grouping:?}");
             let text = super::super::render::grouped::group_key_over(grouping.as_ref(), "kv");
             assert_eq!(text, sql);

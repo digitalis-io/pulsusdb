@@ -21,7 +21,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::hint::black_box;
 
-use pulsus_read::metrics::grouped::{RangeCell, RangeRows};
+use pulsus_read::metrics::grouped::{RangeCell, RangeRows, runs_class};
 use pulsus_read::metrics::grouped_rows::{RangeAggRow, RunsRow};
 
 struct CountingAlloc;
@@ -136,13 +136,12 @@ fn plain() -> RangeRows {
 fn runs() -> RangeRows {
     let mut rows = RangeRows::default();
     for sn in 1..=GROUPS {
-        rows.push_runs(
-            RunsRow {
-                sn,
-                points: (0..STEPS).map(|gi| (gi, f64::from(gi))).collect(),
-            },
-            STEPS,
-        );
+        let row = RunsRow {
+            sn,
+            points: (0..STEPS).map(|gi| (gi, f64::from(gi))).collect(),
+        };
+        let class = runs_class(&row);
+        rows.push_runs_as(row, class, STEPS);
     }
     rows
 }

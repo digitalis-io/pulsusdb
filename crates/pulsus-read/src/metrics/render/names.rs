@@ -271,8 +271,6 @@ pub enum FormKind {
 pub enum SideForm {
     /// Named by its ID statement.
     Lookup,
-    /// Named by its ID statement, once, in [`SERIES_IDS`].
-    LookupOnce,
     /// The cache's list and members, written out.
     Listed { list: String, members: String },
     /// Issue #989 step 8: a raw join side's listed IDs, written in each
@@ -345,9 +343,11 @@ impl SideForm {
     pub fn form(&self) -> Form {
         match self {
             SideForm::Listed { .. } | SideForm::ListedIds { .. } => Form::Inline,
-            SideForm::LookupOnce => Form::Array,
             SideForm::Lookup => Form::Lookup,
-            SideForm::Table { .. } => Form::Table { once: false },
+            SideForm::Table { name } => Form::Table {
+                name: *name,
+                once: false,
+            },
         }
     }
 
@@ -356,7 +356,7 @@ impl SideForm {
         match self {
             SideForm::Listed { list, members } => SideSeries::Known { list, members },
             SideForm::ListedIds { list } => SideSeries::ListedIds { list, ids: ids_sql },
-            SideForm::Lookup | SideForm::LookupOnce => SideSeries::Ids { ids: ids_sql },
+            SideForm::Lookup => SideSeries::Ids { ids: ids_sql },
             SideForm::Table { name } => SideSeries::Table {
                 name: *name,
                 ids: ids_sql,
@@ -364,19 +364,9 @@ impl SideForm {
         }
     }
 
-    /// Whether a statement names the side's IDs once, in [`SERIES_IDS`].
-    pub fn series_ids(&self) -> bool {
-        matches!(self, SideForm::LookupOnce)
-    }
-
-    /// The set the statement's histogram count reads: `series_ids` exactly
-    /// when [`SideForm::series_ids`] declares it (issue #989 step 7: the
-    /// declaration and its readers follow one decision). Otherwise the set
+    /// The set the statement's histogram count reads: the one
     /// [`SideSeries::set`] names, the one source mapping (step 8).
     pub fn count_set<'a>(&'a self, ids_sql: &'a str) -> Set<'a> {
-        if self.series_ids() {
-            return Set::SeriesIds;
-        }
         self.series(ids_sql).set()
     }
 
@@ -412,9 +402,10 @@ pub enum Form {
     Array,
     /// Issue #989 step 6.3a: statement R inside a scalar tuple.
     Tuple,
-    /// P3b: an external table sent beside the statement; `once` when the
-    /// statement names it once, in `series_ids`.
+    /// P3b: the external table `name`, sent beside the statement; `once`
+    /// when the statement names it once, in `series_ids`.
     Table {
+        name: TableName,
         once: bool,
     },
 }
@@ -740,15 +731,12 @@ mod tests {
         // A table side's methods.
         for name in [TableName::Lhs, TableName::Rhs] {
             let side = SideForm::Table { name };
-            if side.series_ids() {
-                failures.push(format!("{side:?}: series_ids true"));
-            }
             let set = format!("{:?}", side.count_set("Q"));
             let want = format!("{:?}", Set::Table(name));
             if set != want {
                 failures.push(format!("{side:?}: count_set {set}, want {want}"));
             }
-            if side.form() != (Form::Table { once: false }) {
+            if side.form() != (Form::Table { name, once: false }) {
                 failures.push(format!("{side:?}: form {:?}", side.form()));
             }
         }
@@ -768,7 +756,6 @@ mod tests {
             ),
             ("Listed, a later form", &listed, false, None),
             ("Lookup", &SideForm::Lookup, true, None),
-            ("LookupOnce", &SideForm::LookupOnce, true, None),
         ] {
             let got = side.to_table(first, TableName::Rhs);
             if got != want {
@@ -783,8 +770,8 @@ mod tests {
 
     /// **U8-5** (issue #989 step 8): every mapping of the `ListedIds` form
     /// in this module, each asserted directly: what its builder wrote,
-    /// whether it writes a list, its recorded form, its table form, its
-    /// ID declaration and its count set.
+    /// whether it writes a list, its recorded form, its table form and its
+    /// count set.
     #[test]
     fn u8_5_every_listed_ids_mapping() {
         let ids = |list: &str| Written::Ids {
@@ -822,9 +809,6 @@ mod tests {
         };
         if form.form() != Form::Inline {
             failures.push(format!("form {:?}", form.form()));
-        }
-        if form.series_ids() {
-            failures.push("series_ids true".to_string());
         }
         for first in [false, true] {
             if let Some(t) = form.to_table(first, TableName::Lhs) {
@@ -954,7 +938,6 @@ mod tests {
         let strings = || ("'1'".to_string(), "M".to_string());
         let forms = [
             SideForm::Lookup,
-            SideForm::LookupOnce,
             {
                 let (list, members) = strings();
                 SideForm::Listed { list, members }
@@ -964,15 +947,11 @@ mod tests {
             },
         ];
         let wants = [
-            (false, "fingerprint IN (\nIDS\n)", "Ids"),
-            (true, "fingerprint IN (SELECT arrayJoin(series_ids))", "Ids"),
-            (false, "fingerprint IN ('1')", "Known"),
-            (false, "fingerprint IN ('1')", "ListedIds"),
+            ("fingerprint IN (\nIDS\n)", "Ids"),
+            ("fingerprint IN ('1')", "Known"),
+            ("fingerprint IN ('1')", "ListedIds"),
         ];
-        for (form, (once, count, series)) in forms.iter().zip(wants) {
-            if form.series_ids() != once {
-                failures.push(format!("{form:?}: series_ids {}", form.series_ids()));
-            }
+        for (form, (count, series)) in forms.iter().zip(wants) {
             let set = member(Col::Fp, form.count_set("IDS")).to_string();
             if set != count {
                 failures.push(format!("{form:?}: count set {set:?}, want {count:?}"));
