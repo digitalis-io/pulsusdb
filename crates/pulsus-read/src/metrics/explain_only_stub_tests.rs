@@ -1560,10 +1560,26 @@ mod split_lookup {
 
     /// `p2_run` with every other statement answered by `otherwise`.
     async fn p2_run_over(verdict: Reply, otherwise: Reply) -> (crate::ReadError, Vec<String>) {
-        let server = StubServer::start(Mode::Needles {
-            routes: vec![("AS e1", verdict), ("SELECT gid, gi, agg", sentinel_rows())],
-            otherwise,
-        });
+        p2_run_of(P2_Q, verdict, otherwise).await
+    }
+
+    /// `p2_run_over` for `query`.
+    async fn p2_run_of(
+        query: &str,
+        verdict: Reply,
+        otherwise: Reply,
+    ) -> (crate::ReadError, Vec<String>) {
+        p2_run_routed(query, vec![("AS e1", verdict)], otherwise).await
+    }
+
+    /// `p2_run_of` with the verdicts told apart by `routes`.
+    async fn p2_run_routed(
+        query: &str,
+        mut routes: Vec<(&'static str, Reply)>,
+        otherwise: Reply,
+    ) -> (crate::ReadError, Vec<String>) {
+        routes.push(("SELECT gid, gi, agg", sentinel_rows()));
+        let server = StubServer::start(Mode::Needles { routes, otherwise });
         let cache_server = StubServer::start(Mode::Code(60));
         let label_cache = cache_labelled(
             &cache_server,
@@ -1574,11 +1590,60 @@ mod split_lookup {
         .await;
         let engine = engine_over(&server, label_cache, metrics_config()).await;
         let from = server.answered();
-        let expr = pulsus_promql::parse(P2_Q).expect("parses");
+        let expr = pulsus_promql::parse(query).expect("parses");
         let got = engine
             .query(&tenant(None), &expr, &range(NOW_MS - HOUR, NOW_MS))
             .await;
         (got.expect_err("an error"), since(&server, from))
+    }
+
+    /// **T-P7b-10** (issue #989 step P7b): two matches in error, one at the
+    /// steps and one pinned: the pinned one's is the request's error, though
+    /// it is written last, for the evaluator answers what an `@` fixes
+    /// before the first step.
+    #[tokio::test]
+    async fn t_p7b_10_a_pinned_matchs_error_comes_first() {
+        const QUERY: &str = "sum(rate(m[5m]) / on(job) rate(n[5m])) \
+             or sum(rate(n[10m] @ 1764999999) * on(job) rate(m[10m] @ 1764999999))";
+        const PINNED: &str =
+            "WITH 1764999999000 AS grid_start, 1 AS grid_step, 1 AS grid_n\nSELECT e1";
+        let routes = vec![(PINNED, verdict_row()), ("AS e1", verdict_row())];
+        let (err, sent) = p2_run_routed(QUERY, routes, Reply::Code(241)).await;
+        let crate::ReadError::Promql(pulsus_promql::PromqlError::BadMatching { detail }) = err
+        else {
+            panic!("want the matching error, got {err:?}")
+        };
+        assert_eq!(detail, P2_E1.replace("__name__=\"n\"", "__name__=\"m\""));
+        assert_eq!(sent.len(), 4, "two nodes and their verdicts: {sent:#?}");
+    }
+
+    /// **T-P7b-9** (issue #989 step P7b): the verdict at grid index 3 reads
+    /// each side of a join at that side's own time: an hour earlier with
+    /// `offset 1h`, and at the one time of an `@`. The error is `P2_Q`'s.
+    #[tokio::test]
+    async fn t_p7b_9_a_verdict_reads_each_side_at_its_own_time() {
+        const AT: &str = "WITH 1764996580000 AS grid_start, 60000 AS grid_step, 1 AS grid_n\n";
+        for (shift, own) in [
+            (
+                "offset 1h",
+                "WITH 1764992980000 AS grid_start, 60000 AS grid_step, 1 AS grid_n\n",
+            ),
+            (
+                "@ 1764996000",
+                "WITH 1764996000000 AS grid_start, 1 AS grid_step, 1 AS grid_n\n",
+            ),
+        ] {
+            let query = format!("sum(rate(m[5m]) / on(job) rate(n[5m] {shift}))");
+            let (err, sent) = p2_run_of(&query, verdict_row(), Reply::Code(241)).await;
+            assert!(
+                matches!(&err, crate::ReadError::Promql(
+                    pulsus_promql::PromqlError::BadMatching { detail }) if detail == P2_E1),
+                "{query}: {err:?}"
+            );
+            assert_eq!(sent.len(), 2, "{query}: {sent:#?}");
+            assert!(sent[1].starts_with(AT), "{query}: {}", sent[1]);
+            assert_eq!(sent[1].matches(own).count(), 1, "{query}: {}", sent[1]);
+        }
     }
 
     /// **T-P2-F (a)**: the side reads would fail; the verdict's error is
@@ -5052,23 +5117,26 @@ mod split_lookup {
     /// −54, bytes −2,402; SF's and SB's peak −2,602.
     /// Issue #989 step P5a: a staged node has room for its selector's unsent
     /// read: A and AS bytes +16, in both tenants; count and peak unchanged.
+    /// Issue #989 step P7b: a node's join is boxed: A and AS bytes −544, the
+    /// first two phases −704, live after the loop −640, in both tenants;
+    /// count and peak unchanged.
     const WHOLE_A: [WholeWant; 2] = [
         want(
             None,
             242_827,
-            30_737_525,
+            30_736_981,
             7_182_122,
-            [321_126, 313_242, 7_182_122],
-            376_467,
+            [320_422, 312_538, 7_182_122],
+            375_827,
             "series=200 points=72200 digest=c650259d1e065f02",
         ),
         want(
             Some("t2"),
             242_827,
-            30_737_557,
+            30_737_013,
             7_182_122,
-            [321_126, 313_242, 7_182_122],
-            376_471,
+            [320_422, 312_538, 7_182_122],
+            375_831,
             "series=200 points=72200 digest=7bdb0f8dbbab9988",
         ),
     ];
@@ -5076,19 +5144,19 @@ mod split_lookup {
         want(
             None,
             118_661,
-            13_967_351,
+            13_966_807,
             3_557_146,
-            [218_226, 210_342, 3_557_146],
-            275_557,
+            [217_522, 209_638, 3_557_146],
+            274_917,
             "series=1999 points=28443 digest=b1e99c826a630e31",
         ),
         want(
             Some("t2"),
             118_661,
-            13_967_383,
+            13_966_839,
             3_557_146,
-            [218_226, 210_342, 3_557_146],
-            275_561,
+            [217_522, 209_638, 3_557_146],
+            274_921,
             "series=1999 points=28443 digest=88bef2e16714bddd",
         ),
     ];
@@ -6510,7 +6578,13 @@ mod split_lookup {
                 "sum", "avg", "min", "max", "count", "group", "stddev", "stdvar", "quantile",
             ] {
                 let param = if op == "quantile" { "0.9, " } else { "" };
-                for inside in ["m * 8", "m > 0.01", "-m"] {
+                for inside in [
+                    "m * 8",
+                    "m > 0.01",
+                    "-m",
+                    "m offset 24m * 8",
+                    "m @ end() * 8",
+                ] {
                     for (case, routed, flags, want) in [
                         ("float", false, 1u8, 1usize),
                         ("histogram", false, 2, 2),
@@ -6552,6 +6626,8 @@ mod split_lookup {
                 ("max by (job) (m)", 0, None),
                 ("max by (job) (m * 8)", 1, None),
                 ("count by (job) (m > 0.01)", 1, None),
+                ("count by (job) (m offset 24m)", 0, None),
+                ("count by (job) (m offset 24m * 8)", 1, None),
                 ("sum by (job) (-m)", 1, None),
                 ("sum by (job) (m % 2)", 0, Some("declined: Operator")),
                 ("sum by (job) (m * time())", 0, None),
@@ -8309,6 +8385,141 @@ mod split_lookup {
                 }
             }
 
+            /// **T-P7b-8** (issue #989 step P7b): the last step of a request
+            /// whose shifted node is read at a level, beside a routed read
+            /// that has every step. The node's built point is a data time, so
+            /// it stands `offset` later; a join whose scan saw no run row is
+            /// built to its sides' least window start, each side's taken to
+            /// the node's data time, which leaves no step of the request.
+            #[tokio::test]
+            async fn t_p7b_8_a_shifted_nodes_built_point_is_in_the_requests_time() {
+                const NODE: &str = "sum(rate(m[12m] offset 24m)) or max_over_time(n[12m])";
+                const PINNED: &str = "sum(rate(m[12m] @ end())) or max_over_time(n[12m])";
+                const JOIN: &str =
+                    "sum(rate(m[12m] offset 48m) / rate(k[12m])) or max_over_time(n[12m])";
+                // The node's own side is raw, so the level side's start is told.
+                const RAW_AND_LEVEL: &str =
+                    "sum(irate(m[12m]) / rate(k[12m] offset -4h)) or max_over_time(n[12m])";
+                let built = |to: i64| Reply::Rows(range_header(), sentinel("", "built", to as f64));
+                let nothing = || Reply::Empty(range_header());
+                for org in [None, Some("t2")] {
+                    for (query, node, last) in [
+                        (NODE, built(ENDS[0] - 24 * 60_000), Some(ENDS[0])),
+                        (NODE, built(ENDS[1] - 24 * 60_000), Some(ENDS[1])),
+                        (PINNED, nothing(), Some(ENDS[2])),
+                        (JOIN, nothing(), None),
+                        (RAW_AND_LEVEL, built(ENDS[1]), Some(ENDS[1])),
+                        (RAW_AND_LEVEL, nothing(), None),
+                    ] {
+                        let case = case(
+                            "built",
+                            query,
+                            vec![
+                                (ROUTED_READ, level_rows_to(200..201, ENDS[2])),
+                                (LEVEL, node),
+                            ],
+                        );
+                        let (server, cache_server) =
+                            (stub(&case), StubServer::start(Mode::Code(60)));
+                        let engine = engine_for(&server, &cache_server, &case, None).await;
+                        let expr = pulsus_promql::parse(query).expect("parses");
+                        let (got, _) = engine
+                            .query(&tenant(org), &expr, &grid())
+                            .await
+                            .expect("answers");
+                        let QueryResult::Matrix(series) = got else {
+                            panic!("a matrix")
+                        };
+                        let end = series
+                            .iter()
+                            .flat_map(|one| one.points.iter().map(|point| point.0))
+                            .max();
+                        assert_eq!(end, last, "{query}, {org:?}");
+                    }
+                }
+            }
+
+            /// **T-P7b-11** (issue #989 step P7b): explain's stages of a
+            /// shifted node: the statement's, by its own name, and no
+            /// decline; a level's plain selector, which reports what it was
+            /// built to, does so in data time under an `@` too.
+            #[tokio::test]
+            async fn t_p7b_11_a_shifted_nodes_explain_names_its_statement() {
+                for (query, levels, want, noted) in [
+                    ("sum(m offset 24m)", false, "grouped_fetch", false),
+                    ("sum(m @ end())", false, "grouped_fetch", false),
+                    (
+                        "sum(rate(m[5m] offset 24m))",
+                        false,
+                        "pushed_aggregate",
+                        false,
+                    ),
+                    ("sum(rate(m[5m] @ end()))", false, "pushed_aggregate", false),
+                    ("sum(m offset 24m)", true, "grouped_fetch", true),
+                    ("sum(m @ end())", true, "grouped_fetch", true),
+                    (
+                        "sum(rate(m[12m] offset 24m))",
+                        true,
+                        "pushed_aggregate",
+                        false,
+                    ),
+                    ("sum(rate(m[12m] @ end()))", true, "pushed_aggregate", false),
+                    // Step P6a's aggregates, one in each form.
+                    ("stddev(m offset 24m)", false, "grouped_fetch", false),
+                    (
+                        "stdvar(rate(m[5m] @ end()))",
+                        false,
+                        "pushed_aggregate",
+                        false,
+                    ),
+                    ("quantile(0.9, m @ end())", true, "grouped_fetch", true),
+                    (
+                        "quantile(0.9, rate(m[12m] offset 24m))",
+                        true,
+                        "pushed_aggregate",
+                        false,
+                    ),
+                ] {
+                    let routes = vec![
+                        ("toInt64(0) AS t", level_run()),
+                        (LEVEL, kept_row()),
+                        (" AS gi_start", raw_run()),
+                        ("('', '')", kept_row()),
+                    ];
+                    let case = Case {
+                        levels,
+                        ..case("explain", query, routes)
+                    };
+                    let (server, cache_server) = (stub(&case), StubServer::start(Mode::Code(60)));
+                    let engine = engine_for(&server, &cache_server, &case, None).await;
+                    let expr = pulsus_promql::parse(query).expect("parses");
+                    let (_, _, explain) = engine
+                        .query_explained(&tenant(None), &expr, &grid())
+                        .await
+                        .unwrap_or_else(|error| panic!("{query}, {levels}: {error:?}"));
+                    let told: Vec<(&str, bool)> = explain
+                        .stages
+                        .iter()
+                        .filter(|stage| stage.sql.starts_with("WITH"))
+                        .map(|stage| {
+                            let note = stage.note.as_deref().unwrap_or_default();
+                            (stage.name, note.contains("built to 1764999360000"))
+                        })
+                        .collect();
+                    assert_eq!(
+                        told,
+                        [(want, noted)],
+                        "{query}, {levels}: {:?}",
+                        explain.stages
+                    );
+                    let declined = explain
+                        .stages
+                        .iter()
+                        .any(|stage| stage.sql.starts_with("declined"));
+                    assert!(!declined, "{query}, {levels}: {:?}", explain.stages);
+                }
+            }
+
             /// Issue #989 step 9b-3: the one node stager, against what the
             /// base's stagers send.
             mod s9b3 {
@@ -8684,7 +8895,7 @@ mod split_lookup {
                         (r#"{job="x"}"#, false),
                         (r#"{__name__=~"m|n"}"#, false),
                         (r#"{__name__="m",__name__!="n"}"#, false),
-                        ("m offset 5m", false),
+                        ("m offset 5m", true),
                     ];
                     let range = |selector: &str, window: &str| match selector.split_once(" offset")
                     {
@@ -10218,7 +10429,8 @@ mod split_lookup {
                 /// one series) and the operator's name in the explain: every
                 /// text and its settings, the charge, the explain, and what
                 /// explain-only lists. Each form a node is sent in, on one
-                /// server in the default tenant and on a cluster in `t2`.
+                /// server in the default tenant and on a cluster in `t2`; as
+                /// written, and (step P7b) with `offset`.
                 async fn is_a_sum_with_its_value_changed(
                     (name, param): (&str, &str),
                     op: super::super::super::super::super::grouped::RangeAggOp,
@@ -10227,7 +10439,10 @@ mod split_lookup {
                     use super::super::super::super::super::grouped::RangeAggOp;
                     use super::super::super::super::super::render::grouped::range_agg_expression;
                     let mut failures = Vec::new();
-                    let mut forms = std::collections::BTreeMap::<(bool, &str), usize>::new();
+                    let mut forms = std::collections::BTreeMap::<(&str, bool, &str), usize>::new();
+                    let selector =
+                        regex::Regex::new(r"(?:\b[mnh]\b(?:\{[^}]*\})?|\{[^}]*\})(?:\[[^\]]*\])?")
+                            .expect("a selector");
                     let (sum, stage) = (
                         range_agg_expression(RangeAggOp::Sum),
                         range_agg_expression(op),
@@ -10255,13 +10470,16 @@ mod split_lookup {
                         for case in &mut own {
                             case.cap = case.cap.map(|cap| cap - 1_000);
                         }
+                        // Those of one node or two are asked shifted too:
+                        // they have every form.
+                        let shifted = super::s9b3::cases().into_iter().chain(own);
                         let all = super::cases()
                             .into_iter()
-                            .chain(super::s9b3::cases())
                             .chain(super::s9b7::cases())
                             .chain(more())
-                            .chain(own);
-                        for mut case in all {
+                            .map(|case| (case, &[""][..]))
+                            .chain(shifted.map(|case| (case, &["", " offset 24m"][..])));
+                        for (mut case, shifts) in all {
                             // One case's limit is between the two texts.
                             case.cap = case.cap.map(|cap| if cap == 9_000 { 12_000 } else { cap });
                             let query = case
@@ -10271,40 +10489,51 @@ mod split_lookup {
                             if !query.contains("sum") || query.contains("sum_over_time") {
                                 continue;
                             }
-                            let (sent, rest) = whole(&case, &query, org, clustered).await;
-                            let mut sent: Vec<String> =
-                                sent.iter().map(|text| as_op(text)).collect();
-                            sent.sort();
-                            let want = (sent, unplaced(&as_op(&rest)));
-                            let (texts, told) =
-                                whole(&case, &sums_as(&query, name, param), org, clustered).await;
-                            let got = (texts, unplaced(&told));
-                            for text in &got.0 {
-                                let folds = text.contains(&stage);
-                                let level = text.contains("metric_samples_720s");
-                                let ranged = text.contains("AS factor");
-                                let joined = text.contains(") AS l\n") || text.contains("any_many");
-                                for (form, marked) in [
-                                    ("selector", folds && !ranged),
-                                    ("selector, one a group", text.contains(of_one)),
-                                    ("range raw", folds && ranged && !level),
-                                    ("level", folds && level),
-                                    ("looked up inside", folds && text.contains(" AS mem")),
-                                    ("joined", folds && joined),
-                                    ("tables", folds && text.contains("FROM ids_lhs")),
-                                ] {
-                                    *forms.entry((clustered, form)).or_default() +=
-                                        usize::from(marked);
+                            for shift in shifts {
+                                let query = selector
+                                    .replace_all(&query, |found: &regex::Captures<'_>| {
+                                        format!("{}{shift}", &found[0])
+                                    })
+                                    .into_owned();
+                                let (sent, rest) = whole(&case, &query, org, clustered).await;
+                                let mut sent: Vec<String> =
+                                    sent.iter().map(|text| as_op(text)).collect();
+                                sent.sort();
+                                let want = (sent, unplaced(&as_op(&rest)));
+                                let asked = sums_as(&query, name, param);
+                                let (texts, told) = whole(&case, &asked, org, clustered).await;
+                                let got = (texts, unplaced(&told));
+                                for text in &got.0 {
+                                    let folds = text.contains(&stage);
+                                    let level = text.contains("metric_samples_720s");
+                                    let ranged = text.contains("AS factor");
+                                    let joined =
+                                        text.contains(") AS l\n") || text.contains("any_many");
+                                    for (form, marked) in [
+                                        ("selector", folds && !ranged),
+                                        ("selector, one a group", text.contains(of_one)),
+                                        ("range raw", folds && ranged && !level),
+                                        ("level", folds && level),
+                                        ("looked up inside", folds && text.contains(" AS mem")),
+                                        ("joined", folds && joined),
+                                        ("tables", folds && text.contains("FROM ids_lhs")),
+                                    ] {
+                                        *forms.entry((*shift, clustered, form)).or_default() +=
+                                            usize::from(marked);
+                                    }
                                 }
-                            }
-                            if got != want {
-                                failures.push(format!("{} {org:?}: {got:?}\n{want:?}", case.name));
+                                if got != want {
+                                    failures.push(format!(
+                                        "{} {org:?}: {asked}: {got:?}\n{want:?}",
+                                        case.name
+                                    ));
+                                }
                             }
                         }
                     }
                     eprintln!("T-P6a-2 {name} {forms:?}");
                     assert!(
-                        forms.len() == 14 && forms.values().all(|sent| *sent > 0),
+                        forms.len() == 28 && forms.values().all(|sent| *sent > 0),
                         "{forms:?}"
                     );
                     assert!(
@@ -10685,7 +10914,7 @@ mod split_lookup {
                         ),
                         plain(
                             "nodes the planner declines",
-                            "quantile by (job) (2, m) or max by (job) (m offset 5m) or topk(1, m) \
+                            "quantile by (job) (2, m) or max by (job) ({__name__=\"m\",__name__!=\"n\"}) or topk(1, m) \
                              or sum by (__name__) (rate(m[5m]))",
                             1_000,
                             vec![("WITH CAST([", Reply::Empty(paired_header()))],

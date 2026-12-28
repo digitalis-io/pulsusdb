@@ -233,7 +233,7 @@ async fn uncovered_queries_take_todays_route() {
         ),
         (
             "F3",
-            "sum by (mode) (rate(node_cpu_seconds_total[5m] offset 5m))",
+            r#"sum by (mode) (rate({__name__="node_cpu_seconds_total",__name__!="n"}[5m]))"#,
             day.clone(),
         ),
         (
@@ -1474,4 +1474,151 @@ async fn t_restarts_2_the_falls_of_a_series_take_little_memory() {
 #[allow(dead_code)]
 fn no_tenant() -> pulsus_model::Tenant {
     pulsus_model::Tenant::from_header(None, false).expect("no header is the empty tenant")
+}
+
+/// **T-P7b-L2** (issue #989 step P7b): a shifted window's edges, to the
+/// millisecond, answer as in process, listed by the label cache and looked
+/// up. The window-edge corpus has samples on and beside its step ends and
+/// window starts; the grid is moved from them by the shift, so a statement
+/// that numbers its steps from another time, or prunes by another window,
+/// answers something else. The histogram corpora: a node over histogram
+/// samples is read in, shifted. Two tenants hold the same series, the second
+/// each value three times over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t_p7b_l2_a_shifted_windows_edges_answer_identically() {
+    skip_unless_live!();
+    let anchor = fixed_anchor();
+    let db = pulsus_testkit::test_db("pulsus_read_it_pushed_rate_p7b_l2");
+    let (mut first, second) = window_edge_corpus(anchor);
+    first.extend(histogram_corpora(anchor));
+    let harness = harness(&db, anchor, &first).await;
+    seed_samples(&harness.admin, &second).await;
+    let copy = |table: &str, value: &str| {
+        format!("INSERT INTO {table} SELECT * REPLACE ('t2' AS org_id{value}) FROM {table}")
+    };
+    execute_all(
+        &harness.admin,
+        &[
+            copy("metric_samples", ", value * 3 AS value"),
+            copy("metric_hist_samples", ""),
+            copy("metric_series", ""),
+            copy("metric_labels", ""),
+            copy("metric_label_index", ""),
+            copy("metric_label_values", ""),
+        ],
+    )
+    .await;
+    let client = || async { ChClient::new(test_config(&db)).await.expect("connect") };
+    let [held, cold] =
+        [client().await, client().await].map(|to| Arc::new(LabelCache::new(to, cache_config(&db))));
+    held.refresh().await.expect("refresh");
+    let listed = MetricsEngine::new(client().await, Arc::clone(&held), engine_config(&db));
+    let looked_up = MetricsEngine::new(client().await, cold, engine_config(&db));
+    let in_process = MetricsEngine::new(client().await, held, engine_config(&db)).without_push();
+    let edge = anchor - 60_000;
+    // Each shift, and the request's end whose windows it puts at the edge.
+    let pinned = |ms: i64| format!("@ {}.{:03}", ms.div_euclid(1_000), ms.rem_euclid(1_000));
+    let shifts = [
+        ("offset 1h".to_string(), edge + 3_600_000),
+        ("offset 1w".to_string(), edge + 604_800_000),
+        ("offset 1ms".to_string(), edge + 1),
+        ("offset 1ms".to_string(), edge),
+        ("offset -1ms".to_string(), edge),
+        ("offset -20m".to_string(), edge - 1_200_000),
+        (pinned(edge), edge + 7),
+        (pinned(edge - 1), edge),
+        (pinned(edge + 1), edge),
+        (format!("{} offset 1h", pinned(edge + 3_600_000)), edge),
+        ("@ end() offset 30s".to_string(), edge + 30_000),
+        ("@ start()".to_string(), edge),
+    ];
+    let mut cases = Vec::new();
+    for (shift, end_ms) in &shifts {
+        for (span_ms, step_ms) in [(3_600_000, 45_000), (600_000, 1_000), (0, 0)] {
+            let params = MetricQueryParams {
+                start_ms: end_ms - span_ms,
+                end_ms: *end_ms,
+                step_ms,
+                peer_view: None,
+            };
+            for query in [
+                format!("sum by (s) (rate({WINDOW_EDGE_METRIC}[2m] {shift}))"),
+                format!("max(irate({WINDOW_EDGE_METRIC}[1m] {shift}))"),
+                format!("avg by (s) (increase({WINDOW_EDGE_METRIC}[30s] {shift}))"),
+                format!("sum by (s) ({WINDOW_EDGE_METRIC} {shift})"),
+                format!("max({WINDOW_EDGE_METRIC} {shift})"),
+                format!(
+                    "sum by (s) (rate({WINDOW_EDGE_METRIC}[2m] {shift}) \
+                     - rate({WINDOW_EDGE_METRIC}[1m]))"
+                ),
+                format!("sum(rate({MIXED_METRIC}[5m] {shift}))"),
+                format!("avg({HIST_ONLY_METRIC} {shift})"),
+                format!("max({MIXED_METRIC} {shift})"),
+                format!("stddev(rate({WINDOW_EDGE_METRIC}[2m] {shift}))"),
+                format!("quantile by (s) (0.9, {WINDOW_EDGE_METRIC} {shift})"),
+                format!("stdvar({MIXED_METRIC} {shift})"),
+            ] {
+                cases.push((query, params.clone()));
+            }
+        }
+    }
+    let tenants = [None, Some(http::HeaderValue::from_static("t2"))]
+        .map(|org| pulsus_model::Tenant::from_header(org.as_ref(), false).expect("a tenant"));
+    let engines = [
+        ("listed", &listed),
+        ("looked up", &looked_up),
+        ("in process", &in_process),
+    ];
+    let tenants = &tenants;
+    let answered = futures::stream::iter(&cases)
+        .map(|(query, params)| async move {
+            let expr = pulsus_promql::parse(query).expect("parse");
+            let mut told = Vec::new();
+            for tenant in tenants {
+                let answers = futures::future::join_all(engines.map(|(state, engine)| {
+                    let expr = &expr;
+                    async move {
+                        let (result, annotations, explain) = engine
+                            .query_explained(tenant, expr, params)
+                            .await
+                            .unwrap_or_else(|error| panic!("{query}: {error:?}"));
+                        let declined: Vec<String> = explain
+                            .stages
+                            .iter()
+                            .filter(|stage| stage.sql.starts_with("declined"))
+                            .map(|stage| stage.sql.clone())
+                            .collect();
+                        let answer = (canonical_ordered(&result), annotations.base_messages());
+                        (state, answer, declined)
+                    }
+                }))
+                .await;
+                let evaluated = &answers[2].1;
+                for (state, answer, declined) in &answers[..2] {
+                    assert_eq!(
+                        answer, evaluated,
+                        "{query} at {}..{} step {}, {state}",
+                        params.start_ms, params.end_ms, params.step_ms
+                    );
+                    let read_in = query.contains(HIST_ONLY_METRIC) || query.contains(MIXED_METRIC);
+                    assert!(declined.is_empty() || read_in, "{query}: {declined:?}");
+                }
+                told.push(evaluated.0.clone());
+            }
+            let apart = usize::from(told[0] != told[1]);
+            (usize::from(!told[0].is_empty()), apart)
+        })
+        .buffer_unordered(PAIRS)
+        .fold((0, 0), |total, one| async move {
+            (total.0 + one.0, total.1 + one.1)
+        })
+        .await;
+    let (answered, apart) = answered;
+    println!(
+        "T-P7b-L2: {} requests, {answered} with series, {apart} not alike for the tenants",
+        cases.len()
+    );
+    assert!(answered * 4 > cases.len() * 3, "{answered} answered");
+    assert!(apart * 10 > cases.len() * 7, "{apart} apart");
+    harness.finish().await;
 }

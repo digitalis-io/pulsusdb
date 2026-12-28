@@ -760,6 +760,7 @@ static PANEL_DATA: Shared = Shared::new(
     &[
         "pushdown_on_the_request_grid_and_when_filled",
         "a_level_rate_aggregate_answers_as_in_process",
+        "a_shifted_selector_answers_as_in_process",
         "the_panel_sends_groups_not_level_rows",
         "a_vector_match_under_an_aggregate_answers_as_in_process",
         "unpushed_shapes_take_todays_route",
@@ -777,6 +778,7 @@ static HISTOGRAM_DATA: Shared = Shared::new(
         "a_query_over_native_histograms_reads_raw",
         "the_histogram_count_spans_the_query",
         "a_pushed_node_over_histograms_reads_raw",
+        "a_shifted_window_counts_its_own_histograms",
         "a_raw_tail_answers_its_tail",
         "a_count_past_the_text_cap_drops_other_lists",
         "a_kept_node_is_read_again_raw",
@@ -3877,6 +3879,251 @@ async fn a_level_rate_aggregate_answers_as_in_process() {
     assert!(failures.is_empty(), "T1:\n{}", failures.join("\n"));
 }
 
+/// How the pushed answer to `query` differs from the in-process one: their
+/// series in order, labels, every value's bits, annotations. Then the
+/// evaluator's number of series, and the reads of a selector's own rows
+/// beside the pushed nodes.
+async fn shift_failures(
+    on: &MetricsEngine,
+    off: &MetricsEngine,
+    query: &str,
+    params: &MetricQueryParams,
+) -> (Vec<String>, usize, Vec<String>) {
+    let tenant = no_tenant();
+    let expr = parse(query).expect("parse");
+    let answers = futures::join!(
+        on.query_explained(&tenant, &expr, params),
+        off.query_explained(&tenant, &expr, params)
+    );
+    let ((result, annotations, explain), (evaluated, base_annotations, _)) = match answers {
+        (Ok(pushed), Ok(evaluated)) => (pushed, evaluated),
+        // A selector the cache refuses is refused by both.
+        (Err(pushed), Err(evaluated)) if format!("{pushed:?}") == format!("{evaluated:?}") => {
+            return (Vec::new(), 0, Vec::new());
+        }
+        (pushed, evaluated) => {
+            return (
+                vec![format!(
+                    "{query}: pushed {:?}, in process {:?}",
+                    pushed.err(),
+                    evaluated.err()
+                )],
+                0,
+                Vec::new(),
+            );
+        }
+    };
+    let window = (params.start_ms, params.end_ms, params.step_ms);
+    let mut failures = Vec::new();
+    let (pushed, evaluated) = (as_returned(&result), as_returned(&evaluated));
+    if pushed != evaluated {
+        let first = pushed.iter().zip(&evaluated).find(|(x, y)| x != y);
+        let text = format!("{first:?}").chars().take(600).collect::<String>();
+        failures.push(format!(
+            "{query} at {window:?}: {} series pushed, {} in process, first {text}",
+            pushed.len(),
+            evaluated.len()
+        ));
+    }
+    if annotations.base_messages() != base_annotations.base_messages() {
+        failures.push(format!("{query} at {window:?}: the annotations differ"));
+    }
+    let read_in: Vec<String> = explain
+        .stages
+        .iter()
+        .filter(|stage| {
+            ["sample_fetch", "combined_read", "rollup_piece"].contains(&stage.name)
+                || stage.sql.starts_with("declined")
+        })
+        .map(|stage| {
+            format!(
+                "{} {}",
+                stage.name,
+                stage.sql.chars().take(60).collect::<String>()
+            )
+        })
+        .collect();
+    (failures, evaluated.len(), read_in)
+}
+
+/// [`shift_failures`] of every case, the number of them with series, and the
+/// read-ins of those.
+async fn shifted_answers(
+    on: &MetricsEngine,
+    off: &MetricsEngine,
+    cases: &[(String, &MetricQueryParams)],
+) -> (Vec<String>, usize, Vec<String>) {
+    let asked: Vec<_> = futures::StreamExt::collect(futures::StreamExt::buffer_unordered(
+        futures::stream::iter(cases.iter().map(|(query, window)| async move {
+            (query, shift_failures(on, off, query, window).await)
+        })),
+        4,
+    ))
+    .await;
+    let (mut failures, mut answered, mut read_in) = (Vec::new(), 0, Vec::new());
+    for (query, (differs, series, reads)) in asked {
+        failures.extend(differs);
+        // A list of no series at a level asks its read for the built point.
+        if series > 0 {
+            answered += 1;
+            if !reads.is_empty() {
+                read_in.push(format!("{query}: read in: {reads:?}"));
+            }
+        }
+    }
+    (failures, answered, read_in)
+}
+
+/// **T-P7b-L4** (issue #989 step P7b): the histograms counted are the shifted
+/// window's. `c{s="m"}` holds histograms for its first two hours and floats
+/// after: a window without them now has them two hours back, and the other
+/// way. Raw and at the first level, alone, joined and beside another node.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shifted_window_counts_its_own_histograms() {
+    skip_unless_live!();
+    let (built, end) = HISTOGRAM_DATA
+        .lease("a_shifted_window_counts_its_own_histograms")
+        .await;
+    let on = built.pushed_engine(None).await;
+    let off = built.engine(true, None).await;
+    let forms = [
+        "sum(rate(c{s=\"m\"}[5m]{s}))",
+        "sum by (s) (c{s=\"m\"}{s})",
+        "max(c{s=~\"m|f\"}{s})",
+        "count by (s) (increase(c[5m]{s}))",
+        "sum(rate(d{s=\"f\"}[5m]) / on () rate(c{s=\"m\"}[5m]{s}))",
+        "sum(rate(c{s=\"m\"}[5m])) / sum(rate(c{s=\"m\"}[5m]{s}))",
+        // Numbers inside too: a histogram gives the samples, whatever the op.
+        "count(c{s=\"m\"}{s} * 8)",
+        "max(c{s=~\"m|f\"}{s} / 1024 > 0)",
+        "sum by (s) (rate(c[5m]{s}) * 8)",
+        "stddev(c{s=~\"m|f\"}{s})",
+        "stdvar(rate(c[5m]{s}))",
+        "quantile(0.9, rate(c{s=~\"m|f\"}[5m]{s}))",
+    ];
+    let shifts = ["", " offset 2h", " offset -2h", " @ end()", " @ start()"];
+    let windows = [
+        range(end - HOUR, end - 10 * MIN, MIN),
+        range(end - 3 * HOUR, end - 130 * MIN, MIN),
+        range(end - 210 * MIN, end - 20 * MIN, MIN),
+        range(end - 10 * MIN, end - 10 * MIN, 0),
+    ];
+    let mut cases = Vec::new();
+    for window in &windows {
+        for form in forms {
+            for shift in shifts {
+                cases.push((form.replace("{s}", shift), window));
+            }
+        }
+    }
+    let (failures, answered, read_in) = shifted_answers(&on, &off, &cases).await;
+    let pushed = answered - read_in.len();
+    println!(
+        "T-P7b-L4: {} requests, {answered} with series, {pushed} with none read in",
+        cases.len()
+    );
+    built.finish().await;
+    assert!(failures.is_empty(), "T-P7b-L4:\n{}", failures.join("\n"));
+    assert!(read_in.len() >= 60 && pushed >= 60, "{read_in:?}");
+}
+
+/// **T-P7b-L1** (issue #989 step P7b): every form over a selector with
+/// `offset`, `@` or both answers as in process, and reads no selector in:
+/// the instant and range forms, listed, by a name regex and by no name;
+/// joins of two shifts, one shift and none, one pinned and one not; an
+/// aggregate read at every step as a parameter; raw, at a level, filled from
+/// its buckets, one step, and an instant. The shifts move the window's edges
+/// by milliseconds, past the newest sample, before the first, and off the
+/// level's buckets.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shifted_selector_answers_as_in_process() {
+    skip_unless_live!();
+    let (built, end) = PANEL_DATA
+        .lease("a_shifted_selector_answers_as_in_process")
+        .await;
+    let on = built.pushed_engine(None).await;
+    let off = built.engine(true, None).await;
+    let at = |ms: i64| format!(" @ {}.{:03}", ms.div_euclid(1_000), ms.rem_euclid(1_000));
+    let shifts = [
+        " offset 1h".to_string(),
+        " offset 3600007ms".to_string(),
+        " offset -7ms".to_string(),
+        " offset 90s".to_string(),
+        " offset -5m".to_string(),
+        " offset 49h".to_string(),
+        " offset 100y".to_string(),
+        at(end - 5 * HOUR),
+        at(end - 5 * HOUR + 7),
+        format!("{} offset 1h", at(end - 5 * HOUR)),
+        format!("{} offset -1h", at(end + 30 * MIN)),
+        " @ start()".to_string(),
+        " @ end()".to_string(),
+    ];
+    let forms = [
+        "sum by (instance) (p_rx_total{s})",
+        "avg without (device) (p_rx_total{s})",
+        "count(p_rx_total{s})",
+        "max by (device) (p_rx_total{s})",
+        "sum({__name__=~\"p_.x_total\"}{s})",
+        "min by (instance) ({device=\"d1\"}{s})",
+        "sum by (instance) (rate(p_rx_total[5m]{s}))",
+        "avg(increase(p_rx_total[2m15s]{s}))",
+        "group without (device) (irate(p_rx_total[5m]{s}))",
+        "sum(rate({__name__=~\"p_.x_total\"}[5m]{s}))",
+        "max by (instance) (rate({device=\"d1\"}[5m]{s}))",
+        "sum by (instance) (rate(p_rx_total[5m]) / rate(p_rx_total[5m]{s}))",
+        "sum by (instance) (rate(p_rx_total[5m]{s}) - rate(p_tx_total[5m]))",
+        "sum(rate(p_rx_total[5m]{s}) + rate(p_tx_total[5m]{s}))",
+        "avg by (device) (rate(p_rx_total[5m]{s}) > rate(p_tx_total[5m] @ end()))",
+        "sum(rate(p_rx_total[5m] @ start()) / on(instance, device) irate(p_tx_total[5m]{s}))",
+        "sum by (instance) (rate(p_rx_total[5m])) / sum by (instance) (rate(p_rx_total[5m]{s}))",
+        "topk(scalar(count(count by (device) (p_rx_total{s}))) - 4, sum by (device) (p_tx_total))",
+        "sum by (instance) (p_rx_total{s} * 8)",
+        "count(p_rx_total{s} / 1024 > 5)",
+        "sum(rate(p_rx_total[5m]{s}) * 8)",
+        "avg by (instance) (8 / rate(p_rx_total[5m]{s}) != 3)",
+        "stddev by (instance) (p_rx_total{s})",
+        "stdvar by (device) (rate(p_rx_total[5m]{s}))",
+        "quantile without (device) (0.9, p_rx_total{s} * 8)",
+        "quantile(0.5, rate(p_rx_total[5m]) / rate(p_rx_total[5m]{s}))",
+    ];
+    let windows = [
+        range(end - HOUR, end, MIN),
+        range(end - 30 * MIN - 7, end - 7, 15_000),
+        range(end - 6 * HOUR, end, MIN),
+        range(end - 6 * HOUR + 30_000, end - 30_000, 30_000),
+        range(end - HOUR, end - HOUR, MIN),
+        range(end - HOUR, end - HOUR, 0),
+    ];
+    let cases: Vec<(String, &MetricQueryParams)> = windows
+        .iter()
+        .flat_map(|window| {
+            let shifts = &shifts;
+            forms.iter().flat_map(move |form| {
+                shifts
+                    .iter()
+                    .map(move |shift| (form.replace("{s}", shift), window))
+            })
+        })
+        .collect();
+    let (failures, answered, read_in) = shifted_answers(&on, &off, &cases).await;
+    let failures = [failures, read_in].concat();
+    println!("T-P7b-L1: {} requests, {answered} with series", cases.len());
+    built.finish().await;
+    assert!(answered * 10 > cases.len() * 7, "{answered} answered");
+    assert!(
+        failures.is_empty(),
+        "T-P7b-L1: {} failures\n{}",
+        failures.len(),
+        failures
+            .iter()
+            .take(40)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
 /// **T2 (issue #579 part 4): the panel sends groups, not level rows.** No
 /// level fetch; no coverage statement (issue #810); one data statement,
 /// returning at most a row per instance per step and the two counts.
@@ -4036,7 +4283,7 @@ async fn unpushed_shapes_take_todays_route() {
         .without_push()
         .with_rollup_levels(Arc::clone(&built.slot));
     let day = range(end - 15 * HOUR, end, 2 * MIN);
-    let cases: [(&str, &MetricQueryParams, Option<&str>); 7] = [
+    let cases: [(&str, &MetricQueryParams, Option<&str>); 6] = [
         (
             "sum(rate(p_rx_total[5m]) % rate(p_tx_total[5m]))",
             &day,
@@ -4060,11 +4307,6 @@ async fn unpushed_shapes_take_todays_route() {
         ("rate(p_rx_total[5m]) + rate(p_tx_total[5m])", &day, None),
         (
             "sum(rate({__name__=~\"p_r._total\"}[5m]) + rate(p_tx_total[5m]))",
-            &day,
-            Some("Selector"),
-        ),
-        (
-            "sum(rate(p_rx_total[5m] offset 1m) + rate(p_tx_total[5m]))",
             &day,
             Some("Selector"),
         ),
@@ -6570,8 +6812,20 @@ async fn an_instant_query_reads_the_level_as_of_its_built_bucket() {
     // read as of `T` too: the spike is outside.
     let pushed = built.pushed_engine(None).await;
     let read_in = built.pushed_engine(None).await.without_push();
+    // Issue #989 step P7b: with `@` too.
+    let pinned = format!(
+        "sum(rate(g[8h] @ {}.000)) + scalar(max_over_time(g[8h]))",
+        at / 1_000
+    );
     for (query, value) in [
         ("sum(rate(g[8h])) + scalar(max_over_time(g[8h]))", 1.0),
+        (
+            "sum(rate(g[8h] offset 1m)) + scalar(max_over_time(g[8h]))",
+            1.0,
+        ),
+        (pinned.as_str(), 1.0),
+        // Alone too: the whole query is evaluated at `T`.
+        ("count(rate(g[8h] offset 1m)) * time()", (at / 1_000) as f64),
         ("max(increase(g[8h])) + scalar(max_over_time(g[8h]))", 1.0),
         ("count(rate(g[8h])) / avg(avg_over_time(g[8h]))", 1.0),
         ("group(rate(g[8h])) + scalar(max_over_time(g[8h]))", 2.0),
@@ -6618,6 +6872,10 @@ async fn an_instant_query_reads_the_level_as_of_its_built_bucket() {
         ("stddev(rate(g[8h]))", 0.0),
         ("stdvar(rate(g[8h]))", 0.0),
         ("quantile(0.9, rate(g[8h]))", 0.0),
+        ("count(rate(g[8h] offset 1m))", 1.0),
+        ("stddev(rate(g[8h] offset 1m))", 0.0),
+        ("stdvar(rate(g[8h] offset 1m))", 0.0),
+        ("quantile(0.9, rate(g[8h] offset 1m))", 0.0),
     ] {
         let got = pushed
             .query(&tenant, &parse(query).expect("parse"), &one_step)
@@ -6669,6 +6927,66 @@ async fn an_instant_query_reads_the_level_as_of_its_built_bucket() {
                     "{query} at the newest step: {got:?}, want {want:?}"
                 ));
             }
+        }
+    }
+    // Issue #989 step P7b: so are the four steps of one bucket past the built
+    // one, the newest of a longer request, as the read cache asks for them.
+    let tail = MetricQueryParams {
+        start_ms: watermark + 75_000,
+        end_ms: watermark + 120_000,
+        step_ms: 15_000,
+        peer_view: None,
+    };
+    let whole = MetricQueryParams {
+        start_ms: tail.end_ms - 10 * HOUR,
+        ..tail.clone()
+    };
+    // A moving node is charged a value a step, one with `@` one value; each
+    // its raw statement's count of histograms too.
+    let hour = MetricQueryParams {
+        start_ms: watermark - HOUR,
+        end_ms: watermark,
+        step_ms: MIN,
+        peer_view: None,
+    };
+    for (query, charge) in [
+        ("sum(rate(g[5m]))", 61 + 1),
+        ("sum(rate(g[5m] offset 1m))", 61 + 1),
+        ("sum(rate(g[5m] @ end()))", 1 + 1),
+        ("sum(rate(g[5m]) / rate(g[5m] @ end()))", 61 + 1),
+    ] {
+        let expr = parse(query).expect("parse");
+        let compiled = pushed.compile_whole(&expr, &hour);
+        let got = pushed.query_whole(&tenant, &expr, &compiled, &hour).await;
+        let charged = got.as_ref().map(|(.., facts)| facts.charged_samples);
+        if !matches!(charged, Ok(charged) if charged == charge) {
+            failures.push(format!("charge of {query}: {charged:?}, want {charge}"));
+        }
+    }
+    let four: Vec<(i64, f64)> = (0..4)
+        .map(|step| (tail.start_ms + step * 15_000, 1.0))
+        .collect();
+    // Another selector's read stops at the built bucket, and the answer with it.
+    for (query, want) in [
+        ("count(rate(g[8h] offset 1m))", four),
+        (
+            "count(rate(g[8h] offset 1m)) + 0 * scalar(max_over_time(g[8h]))",
+            Vec::new(),
+        ),
+    ] {
+        let expr = parse(query).expect("parse");
+        let compiled = pushed.compile_whole(&expr, &whole);
+        let got = pushed.query_whole(&tenant, &expr, &compiled, &tail).await;
+        let points = match &got {
+            Ok((QueryResult::Matrix(series), ..)) => {
+                series.iter().flat_map(|one| one.points.clone()).collect()
+            }
+            _ => vec![(0, 0.0)],
+        };
+        if points != want {
+            failures.push(format!(
+                "four steps of one bucket, {query}: {got:?}, want {want:?}"
+            ));
         }
     }
     built.finish().await;
@@ -8788,9 +9106,9 @@ async fn listed_reads_of_one_request_are_one_statement() {
         let case_engine = built.pushed_engine(Some(&c_h_alone)).await;
         let left = by_labels(&ask(&case_engine, &tenant, "o904_d{k1=\"a0\"}", &instant).await);
         let right_v = by_labels(&ask(&case_engine, &tenant, &right, &instant).await);
-        let fixture = |key: &str, v: f64, i: f64| {
+        let fixture = |key: &str, value: f64, step: f64| {
             let series_number = series_of(key);
-            v == 1.0 + series_number + i || v == 1.5 + series_number + i
+            value == 1.0 + series_number + step || value == 1.5 + series_number + step
         };
         for (key, value) in &left {
             if !fixture(key, *value, 1436.0) {
@@ -9368,6 +9686,13 @@ fn t1_render(
     let tenant = no_tenant();
     let (start, step, points) = grid;
     let grid_end = start + (i64::from(points) - 1) * step;
+    let node_grid = Grid {
+        start_ms: start,
+        step_ms: step,
+        points,
+        lookback_ms: 300_000,
+        later_ms: Some(0),
+    };
     let side = SideSql {
         tenant: &tenant,
         samples_table: "metric_samples",
@@ -9380,6 +9705,7 @@ fn t1_render(
         func: PushedRangeFn::Rate,
         range_ms: 24 * MIN,
         scale: None,
+        grid: node_grid,
         window,
         level: Some(LevelRead {
             table: "metric_samples_720s",
@@ -9396,12 +9722,7 @@ fn t1_render(
         &side,
         "metric_hist_samples",
         None,
-        Grid {
-            start_ms: start,
-            step_ms: step,
-            points,
-            lookback_ms: 300_000,
-        },
+        node_grid,
         RangeAggOp::Sum,
         &pulsus_read::metrics::grouped::ScalarSteps::NONE,
         &Counts {

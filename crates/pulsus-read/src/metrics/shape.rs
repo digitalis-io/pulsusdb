@@ -53,7 +53,7 @@ impl Candidates {
     /// The accepted joins, in the same order.
     pub(super) fn joins(&self) -> impl Iterator<Item = (&PushShape, &JoinShape)> {
         self.nodes().filter_map(|node| match &node.kind {
-            PushKind::Join(shape) => Some((node, shape)),
+            PushKind::Join(shape) => Some((node, &**shape)),
             _ => None,
         })
     }
@@ -395,7 +395,7 @@ impl<'n> SidedForm<'n> {
     pub(super) fn grid(&self) -> Grid {
         match self {
             SidedForm::LevelRange(r, _) => r.grid,
-            SidedForm::Join(j) => j.grid,
+            SidedForm::Join(join) => join.grid(),
         }
     }
 
@@ -419,7 +419,7 @@ impl<'n> SidedForm<'n> {
                     selector: join.lhs.selector,
                     metric_name: Some(join.lhs.metric_name.clone()),
                     grouping: join.grouping.clone(),
-                    grid: join.grid,
+                    grid: join.grid(),
                     range_ms: join.lhs.range_ms,
                 },
                 join.bool_modifier,
@@ -436,6 +436,7 @@ pub(super) fn join_spec(side: &super::grouped::JoinSide) -> SideSpec<'_> {
         range_ms: side.range_ms,
         scale: side.scale,
         metric_name: &side.metric_name,
+        grid: side.grid,
     }
 }
 
@@ -446,6 +447,7 @@ fn range_spec(shape: &RangeShape, scale: Option<f64>) -> SideSpec<'_> {
         range_ms: shape.range_ms,
         scale,
         metric_name: shape.metric_name.as_deref().unwrap_or(""),
+        grid: shape.grid,
     }
 }
 
@@ -600,11 +602,11 @@ pub(super) fn choose<'s, 'n>(
             };
             // P4b: the naming, read once; a grouped instant read's push over
             // the cache's list, made once: on the raw arm, or on a level arm on
-            // a grid that reads its built point (`reads_built_point`, the one
+            // a grid of a range query's steps (`over_steps`, the one
             // owner).
             let listed_push = match (node, series.naming_ref()) {
                 (Some((_, PushKind::Instant(shape))), NamingRef::Listed(list))
-                    if level.is_some() && super::exec::reads_built_point(shape.grid) =>
+                    if level.is_some() && super::exec::over_steps(shape.grid) =>
                 {
                     Some(listed_push(shape, list, name))
                 }
@@ -623,7 +625,7 @@ pub(super) fn choose<'s, 'n>(
                     chosen(Shape::LevelJoinSide { route, series })
                 }
                 // P4b: a listed selector routed to a level, under a grouped
-                // instant read on a grid that reads its built point.
+                // instant read on a grid of a range query's steps.
                 (Some((node, PushKind::Instant(_))), Some(route)) if listed_push.is_some() => {
                     let push = listed_push.expect("a listed push");
                     chosen(Shape::LevelInstant {

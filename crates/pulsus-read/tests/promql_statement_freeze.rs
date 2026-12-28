@@ -528,6 +528,7 @@ fn the_grouped_statement_in_schemas_md_is_the_one_the_builder_renders() {
             step_ms: 15_000,
             points: 241,
             lookback_ms: 300_000,
+            later_ms: Some(0),
         },
         1_782_906_900_000,
         1_782_910_800_000,
