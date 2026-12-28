@@ -86,7 +86,7 @@ pub struct KeyedAggRow {
 }
 
 /// P4b: one row of a level node's statement: arm 5 a run, arm 0 the built
-/// point the scan observed (in `agg`), arm 4 `hist_n` (in `t`).
+/// point the scan observed (in `agg`), arm 4 `hist_n` (in the column `t`).
 #[derive(Debug, Clone, Copy, Row, Serialize, Deserialize)]
 pub struct LevelRunRow {
     pub arm: u8,
@@ -95,7 +95,8 @@ pub struct LevelRunRow {
     pub gi_end: u32,
     pub agg: f64,
     pub flags: u8,
-    pub t: i64,
+    #[serde(rename = "t")]
+    pub hist_n: i64,
 }
 
 impl GroupedRunRow {

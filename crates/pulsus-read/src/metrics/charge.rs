@@ -253,12 +253,12 @@ pub(super) enum LevelClass {
 }
 
 /// P4b: a level node's row: arm 5 a run, arm 0 the built point (in `agg`),
-/// arm 4 `hist_n` (in `t`).
+/// arm 4 `hist_n`.
 pub(super) fn level_class(row: &super::grouped_rows::LevelRunRow) -> LevelClass {
     match row.arm {
         5 => LevelClass::Run,
         0 => LevelClass::Built(row.agg as i64),
-        4 => LevelClass::HistN(row.t),
+        4 => LevelClass::HistN(row.hist_n),
         _ => LevelClass::Unexpected,
     }
 }

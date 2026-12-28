@@ -10870,7 +10870,7 @@ async fn p4b_forms(
                 row.gi_end,
                 row.agg.to_bits(),
                 row.flags,
-                row.t,
+                row.hist_n,
             ));
         }
         rows
