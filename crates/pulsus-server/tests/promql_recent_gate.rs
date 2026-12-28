@@ -631,8 +631,9 @@ async fn run_phase(n: usize, on: bool, series: &[Series], out: &Path) -> Phase {
     let z_port: u16 = 31_961;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db(&format!("pulsus_recent_gate_p{n}")))
         .await;
-    // A single entry runs membership: its listener binds the entry.
-    let a_entry = format!("a=127.0.0.1:{}", a_port + 10_000);
+    // A single entry runs membership: its listener binds the entry. Below
+    // 32768, where the ports the kernel lends to outgoing connections start.
+    let a_entry = format!("a=127.0.0.1:{}", a_port - 10_000);
     let a = Server::spawn(
         a_port,
         &db,
