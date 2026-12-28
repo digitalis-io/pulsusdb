@@ -7923,9 +7923,16 @@ async fn the_job_runs_under_its_ceilings() {
     let db = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_v2_it_g599_q1")).await;
     let client = ch_data(&db).await;
     assert_edge_job(&client).await;
+    // The log keeps the refreshes of earlier runs over a database of this
+    // name, so both reads take only those from here on.
+    let since = ch_string(&client, "SELECT toString(now64(6)) AS s").await;
     refresh_once(&client).await;
-    let comment = format!("refresh of {}.service_edges_mv", db.name());
-    settle_query_log(&[&client], &format!("log_comment = '{comment}'"), 1).await;
+    let refreshes = format!(
+        "log_comment = 'refresh of {}.service_edges_mv' \
+         AND query_start_time_microseconds >= toDateTime64('{since}', 6)",
+        db.name()
+    );
+    settle_query_log(&[&client], &refreshes, 1).await;
     let names = [
         "max_threads",
         "max_memory_usage",
@@ -7941,7 +7948,7 @@ async fn the_job_runs_under_its_ceilings() {
         &client,
         &format!(
             "SELECT arrayStringConcat([{}], ',') AS s FROM system.query_log \
-             WHERE type = 'QueryFinish' AND log_comment = '{comment}' \
+             WHERE type = 'QueryFinish' AND {refreshes} \
              ORDER BY event_time_microseconds DESC LIMIT 1",
             names
                 .iter()
