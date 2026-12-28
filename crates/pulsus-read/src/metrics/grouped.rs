@@ -796,6 +796,9 @@ pub struct RangePush {
     pub grouping: Option<Grouping>,
     pub grid: Grid,
     pub range_ms: i64,
+    /// Issue #989 step P8a: the series its statement numbers, whose groups its
+    /// rows' numbers are of; `None` for a join.
+    pub table: Option<std::sync::Arc<super::series_table::SeriesTable>>,
 }
 
 /// Issue #579: a shape-A node's rows, read back.
@@ -1205,9 +1208,11 @@ pub fn pushed_nodes(plan: &QueryPlan, params: &PlanParams, push: bool) -> Vec<Pu
 
 /// Issue #579: a shape-A node, pushed whatever the resolution. No
 /// threshold: one row per group per step is fewer rows than the raw
-/// samples for every grouping. Part 3: no member list either — the
-/// statement reads the selector's ID statement — so nothing declines here.
-pub fn decide_range(shape: &RangeShape) -> RangePush {
+/// samples for every grouping.
+pub fn decide_range(
+    shape: &RangeShape,
+    table: std::sync::Arc<super::series_table::SeriesTable>,
+) -> RangePush {
     RangePush {
         op: shape.op,
         func: shape.func,
@@ -1216,6 +1221,7 @@ pub fn decide_range(shape: &RangeShape) -> RangePush {
         grouping: shape.grouping.clone(),
         grid: shape.grid,
         range_ms: shape.range_ms,
+        table: Some(table),
     }
 }
 
@@ -1431,10 +1437,6 @@ pub struct RangeRows {
 }
 
 impl RangeRows {
-    /// Issue #989 step P8a: takes one number's runs, or the facts, of a node
-    /// of `points` steps.
-    pub fn push_runs(&mut self, _row: super::grouped_rows::RunsRow, _points: u32) {}
-
     /// Takes one `gid, gi, agg` row: a sentinel's count, or a data cell in
     /// its key's group, the key interned the first time it is seen.
     pub fn push_plain(&mut self, row: super::grouped_rows::RangeAggRow) {
@@ -1476,6 +1478,27 @@ impl RangeRows {
                 });
             }
         }
+    }
+
+    /// Issue #989 step P8a: takes one number's runs, or the facts, of a node
+    /// of `points` steps.
+    pub fn push_runs(&mut self, row: super::grouped_rows::RunsRow, points: u32) {
+        use super::render::stages::{NODE_HISTOGRAMS, SCOPE_HISTOGRAMS};
+        if row.sn == 0 {
+            for (gi, value) in row.points {
+                if gi == points {
+                    self.built = Some(self.built.map_or(value as i64, |b| b.min(value as i64)));
+                } else if gi == points + NODE_HISTOGRAMS {
+                    self.histograms += value;
+                } else if gi == points + SCOPE_HISTOGRAMS {
+                    self.hist_n += value;
+                }
+            }
+            return;
+        }
+        let first = self.spans.len() as u32;
+        self.spans.extend(row.runs());
+        self.places.push((row.sn, first..self.spans.len() as u32));
     }
 
     /// Takes one keyed row.
@@ -1557,6 +1580,7 @@ impl RangeRows {
             && self.histograms == 0.0
             && self.hist_n == 0.0
             && self.first_bad.is_none()
+            && self.places.is_empty()
             && !self.null_agg
     }
 }
@@ -1584,7 +1608,31 @@ pub fn range_rows_node(
     if rows.histograms > 0.0 {
         return Ok(RangeOutcome::Histograms(rows.histograms as u64));
     }
-    let RangeRows { keys, cells, .. } = rows;
+    let RangeRows {
+        keys,
+        cells,
+        mut spans,
+        mut places,
+        ..
+    } = rows;
+    if let Some(table) = &push.table {
+        let (start_ms, step_ms) = push.grid.answered();
+        places.sort_unstable_by_key(|(sn, _)| *sn);
+        spans.shrink_to_fit();
+        let series = places
+            .into_iter()
+            .map(|(sn, place)| (table.group(sn), None, drop_name, place));
+        return Ok(RangeOutcome::Node(PushedNode {
+            start_ms,
+            step_ms,
+            answer: pulsus_promql::NodeAnswer::Spans(Box::new(pulsus_promql::SpanSeries::of_runs(
+                push.grid.points,
+                spans,
+                series,
+            ))),
+            annotations: Annotations::new(),
+        }));
+    }
     let (start_ms, step_ms) = push.grid.answered();
     let points = push.grid.points as usize;
     // `aggregate_reduce`'s output order: by labels. The name is never part
@@ -2078,6 +2126,32 @@ mod tests {
             })
             .collect();
         (instant.len() == 1).then(|| instant.remove(0))
+    }
+
+    /// **T-P8a-7: facts go to their places and runs to their numbers.** The
+    /// least built time of the rows, each count apart, and no fact among the
+    /// runs.
+    #[test]
+    fn t_p8a_7_facts_and_runs_are_told_apart() {
+        use super::super::grouped_rows::RunsRow;
+        let mut read = RangeRows::default();
+        for (sn, points) in [
+            (0, vec![(3, 120.), (4, 2.)]),
+            (2, vec![(0, 5.), (1, 5.), (2, 6.)]),
+            (0, vec![(3, 100.), (5, 7.)]),
+            (1, vec![(1, 9.)]),
+        ] {
+            read.push_runs(RunsRow { sn, points }, 3);
+        }
+        assert_eq!(read.built, Some(100));
+        assert_eq!((read.histograms, read.hist_n), (2., 7.));
+        assert_eq!(read.places, [(2, 0..2), (1, 2..3)]);
+        let spans: Vec<_> = read
+            .spans
+            .iter()
+            .map(|run| (run.start, run.end, run.value))
+            .collect();
+        assert_eq!(spans, [(0, 1, 5.), (2, 2, 6.), (1, 1, 9.)]);
     }
 
     #[test]
@@ -3615,6 +3689,7 @@ mod tests {
                 grouping: None,
                 grid,
                 range_ms: 5,
+                table: None,
             };
             let rows = (0..grid.points)
                 .map(|gi| super::super::grouped_rows::RangeAggRow {
@@ -3827,7 +3902,12 @@ mod tests {
     #[test]
     fn a_range_node_is_pushed_without_a_member_list() {
         let pushed = range_shape_for("sum by (mode) (rate(m[5m]))");
-        let push = decide_range(&pushed);
+        let push = decide_range(
+            &pushed,
+            super::super::series_table::Numbering::new(None, 0)
+                .finish()
+                .into(),
+        );
         assert_eq!(push.metric_name.as_deref(), Some("m"));
         assert_eq!(
             push.grouping,
@@ -3856,6 +3936,7 @@ mod tests {
                 later_ms: Some(0),
             },
             range_ms: 300_000,
+            table: None,
         }
     }
 
@@ -4763,31 +4844,5 @@ mod tests {
             5_000,
             "(c) the carrier's point"
         );
-    }
-
-    /// **T-P8a-7: facts go to their places and runs to their numbers.** The
-    /// least built time of the rows, each count apart, and no fact among the
-    /// runs.
-    #[test]
-    fn t_p8a_7_facts_and_runs_are_told_apart() {
-        use super::super::grouped_rows::RunsRow;
-        let mut read = RangeRows::default();
-        for (sn, points) in [
-            (0, vec![(3, 120.), (4, 2.)]),
-            (2, vec![(0, 5.), (1, 5.), (2, 6.)]),
-            (0, vec![(3, 100.), (5, 7.)]),
-            (1, vec![(1, 9.)]),
-        ] {
-            read.push_runs(RunsRow { sn, points }, 3);
-        }
-        assert_eq!(read.built, Some(100));
-        assert_eq!((read.histograms, read.hist_n), (2., 7.));
-        assert_eq!(read.places, [(2, 0..2), (1, 2..3)]);
-        let spans: Vec<_> = read
-            .spans
-            .iter()
-            .map(|run| (run.start, run.end, run.value))
-            .collect();
-        assert_eq!(spans, [(0, 1, 5.), (2, 2, 6.), (1, 1, 9.)]);
     }
 }

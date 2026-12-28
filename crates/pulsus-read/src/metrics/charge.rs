@@ -209,13 +209,6 @@ impl<'a> InFlight<'a> {
 }
 
 /// A rule a row type does not take.
-impl Metered for super::grouped_rows::RunsRow {
-    type Class = ();
-    fn take(&self, _meter: &mut Meter<'_>) -> Result<(), ReadError> {
-        Ok(())
-    }
-}
-
 fn not_taken(rule: ChargeRule, row: &str) -> ReadError {
     ReadError::NamelessSelectorUnresolvable {
         reason: format!("issue #989 step 5.1: the charge rule {rule:?} does not read {row}"),
@@ -308,6 +301,26 @@ impl Metered for LabelledPairedRow {
                 Ok(class)
             }
             rule => Err(not_taken(rule, "a labelled row")),
+        }
+    }
+}
+
+impl Metered for super::grouped_rows::RunsRow {
+    type Class = ();
+    fn take(&self, meter: &mut Meter<'_>) -> Result<(), ReadError> {
+        match meter.rule {
+            ChargeRule::Runs => {
+                if self.sn != 0 {
+                    for _ in self.runs() {
+                        meter
+                            .budget
+                            .charge_one()
+                            .map_err(ReadError::QueryTooBroad)?;
+                    }
+                }
+                Ok(())
+            }
+            rule => Err(not_taken(rule, "a row of runs")),
         }
     }
 }
@@ -592,6 +605,52 @@ mod tests {
     };
     use super::super::sample_rows::{LabelledPairedRow, PairedSampleRow};
     use super::*;
+
+    /// **T-P8a-2: a statement written from stages is charged one unit a run,
+    /// and none for its facts.** A run ends at a missing step and where the
+    /// value's bits change.
+    #[test]
+    fn t_p8a_2_a_run_is_one_unit_and_a_fact_none() {
+        use super::super::grouped_rows::RunsRow;
+        let nan = f64::from_bits(0x7ff8_0000_0000_0001);
+        let points = vec![
+            (0, 0.),
+            (1, 0.),
+            (2, -0.),
+            (3, nan),
+            (4, nan),
+            (6, nan),
+            (7, 5.),
+        ];
+        let row = RunsRow { sn: 1, points };
+        let runs: Vec<(u32, u32, u64)> = row
+            .runs()
+            .map(|run| (run.start, run.end, run.value.to_bits()))
+            .collect();
+        let bits = f64::to_bits;
+        let want = [
+            (0, 1, 0),
+            (2, 2, bits(-0.)),
+            (3, 4, bits(nan)),
+            (6, 6, bits(nan)),
+            (7, 7, bits(5.)),
+        ];
+        assert_eq!(runs, want);
+        for (sn, units) in [(1, 5), (0, 0)] {
+            let budget = SampleBudget::new(5);
+            let points = row.points.clone();
+            let mut meter = Meter::new(ChargeRule::Runs, &budget);
+            RunsRow { sn, points }
+                .take(&mut meter)
+                .expect("within the limit");
+            assert_eq!(budget.used(), units, "number {sn}");
+        }
+        let budget = SampleBudget::new(4);
+        assert!(
+            row.take(&mut Meter::new(ChargeRule::Runs, &budget))
+                .is_err()
+        );
+    }
 
     fn hist() -> HistTuple {
         HistTuple {
@@ -1184,52 +1243,6 @@ mod tests {
         assert!(
             keyed(0)
                 .take(&mut Meter::new(ChargeRule::Routed, &budget))
-                .is_err()
-        );
-    }
-
-    /// **T-P8a-2: a statement written from stages is charged one unit a run,
-    /// and none for its facts.** A run ends at a missing step and where the
-    /// value's bits change.
-    #[test]
-    fn t_p8a_2_a_run_is_one_unit_and_a_fact_none() {
-        use super::super::grouped_rows::RunsRow;
-        let nan = f64::from_bits(0x7ff8_0000_0000_0001);
-        let points = vec![
-            (0, 0.),
-            (1, 0.),
-            (2, -0.),
-            (3, nan),
-            (4, nan),
-            (6, nan),
-            (7, 5.),
-        ];
-        let row = RunsRow { sn: 1, points };
-        let runs: Vec<(u32, u32, u64)> = row
-            .runs()
-            .map(|run| (run.start, run.end, run.value.to_bits()))
-            .collect();
-        let bits = f64::to_bits;
-        let want = [
-            (0, 1, 0),
-            (2, 2, bits(-0.)),
-            (3, 4, bits(nan)),
-            (6, 6, bits(nan)),
-            (7, 7, bits(5.)),
-        ];
-        assert_eq!(runs, want);
-        for (sn, units) in [(1, 5), (0, 0)] {
-            let budget = SampleBudget::new(5);
-            let points = row.points.clone();
-            let mut meter = Meter::new(ChargeRule::Runs, &budget);
-            RunsRow { sn, points }
-                .take(&mut meter)
-                .expect("within the limit");
-            assert_eq!(budget.used(), units, "number {sn}");
-        }
-        let budget = SampleBudget::new(4);
-        assert!(
-            row.take(&mut Meter::new(ChargeRule::Runs, &budget))
                 .is_err()
         );
     }

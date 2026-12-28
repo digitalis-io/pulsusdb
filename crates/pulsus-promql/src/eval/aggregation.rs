@@ -26,7 +26,7 @@ use crate::error::PromqlError;
 use crate::eval::functions::{quantile_of, valid_quantile};
 use crate::eval::labels::full_labels;
 use crate::math::KahanSum;
-use crate::plan::{AggOp, Grouping};
+use crate::plan::{AggOp, Grouping, KeptLabels};
 use crate::value::{InstantSample, Labels};
 
 /// One aggregation group's identity (issue #69, M6-06, plan v2 Δ1): the
@@ -91,18 +91,9 @@ pub fn group_key_of(
     metric_name: Option<&str>,
     grouping: Option<&Grouping>,
 ) -> (Labels, Option<String>) {
-    match grouping {
-        None => (Labels::default(), None),
-        Some(g) if g.without => (labels.without(&g.labels), None),
-        Some(grouping) => (
-            labels.only(&grouping.labels),
-            if grouping.keeps_name() {
-                metric_name.map(str::to_string)
-            } else {
-                None
-            },
-        ),
-    }
+    let name = metric_name.filter(|_| grouping.is_some_and(Grouping::keeps_name));
+    let key = labels.kept(KeptLabels::of(grouping));
+    (key, name.map(str::to_string))
 }
 
 /// Every `AggOp` aggregation. `param` is `topk`/`bottomk`/`limitk`'s `k`,

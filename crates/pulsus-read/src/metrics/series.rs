@@ -11,6 +11,7 @@ use pulsus_promql::{QueryPlan, SelectorId, SelectorSpec};
 
 use super::compiled::CompiledQuery;
 use super::exec::MetricsEngine;
+use super::grouped::RangeShape;
 use super::labels::{FallbackReason, LabelledResolution, MetricGroups, MultiMetricResolution};
 use super::matcher::{DataWindow, LabelMatcher};
 use super::shape::Candidates;
@@ -25,6 +26,8 @@ pub(super) struct SeriesPlans {
     replaced: HashMap<SelectorId, LabelledResolution>,
     /// Why a miss keeps its lookup inside its read.
     inside: HashMap<SelectorId, &'static str>,
+    /// A range node's series that the label cache could not list, looked up.
+    numbered: HashMap<SelectorId, super::series_table::SeriesTable>,
     /// The refusal of a selector whose name matchers cannot be evaluated,
     /// raised at its turn.
     refused: HashMap<SelectorId, ReadError>,
@@ -93,6 +96,7 @@ impl SeriesPlans {
                 naming,
                 replaced: &self.replaced,
                 inside: &self.inside,
+                numbered: None,
             }),
             _ => None,
         }
@@ -122,6 +126,7 @@ impl SeriesPlans {
                 .collect(),
             replaced,
             inside,
+            numbered: HashMap::new(),
             refused: HashMap::new(),
         }
     }
@@ -215,6 +220,7 @@ pub(super) struct SelectorSeries<'s> {
     naming: LabelledResolution,
     replaced: &'s HashMap<SelectorId, LabelledResolution>,
     inside: &'s HashMap<SelectorId, &'static str>,
+    numbered: Option<super::series_table::SeriesTable>,
 }
 
 impl SeriesPlans {
@@ -223,6 +229,16 @@ impl SeriesPlans {
     pub(super) fn basis_listed(&self, id: SelectorId) -> Option<&[(Fingerprint, LabelSet)]> {
         let naming = self.concrete(id)?;
         listed(first_answer(self.replaced.get(&id), naming))
+    }
+}
+
+impl SeriesPlans {
+    /// Why the label cache could not list the selector's series.
+    fn reason(&self, id: SelectorId) -> Option<&FallbackReason> {
+        match self.concrete(id) {
+            Some(LabelledResolution::SqlFallback { reason, .. }) => Some(reason),
+            _ => None,
+        }
     }
 }
 
@@ -273,8 +289,15 @@ impl SelectorSeries<'_> {
                     Note::LookupStaged
                 }
             }
+            // A range node's lookup has its stage already.
+            LabelledResolution::SqlFallback { .. } if self.numbered.is_some() => Note::LookupStaged,
             LabelledResolution::SqlFallback { reason, .. } => Note::Fallback { reason, inside },
         }
+    }
+
+    /// A range node's series, looked up.
+    pub(super) fn take_numbered(&mut self) -> Option<super::series_table::SeriesTable> {
+        self.numbered.take()
     }
 
     /// What the read names, by move.
@@ -387,6 +410,8 @@ pub(super) struct ByIndex {
     pub ids_sql: String,
     pub cap: u64,
     pub window: (i64, i64),
+    /// Issue #989 step P8a: its series, looked up for a range node.
+    pub numbered: Option<super::series_table::SeriesTable>,
 }
 
 /// Issue #980 part 2: the most series statement 1 lists; past it the
@@ -429,6 +454,7 @@ impl MetricsEngine {
                     naming,
                     replaced: &series.replaced,
                     inside: &series.inside,
+                    numbered: series.numbered.remove(&id),
                 },
                 name: sel
                     .metric_name
@@ -449,6 +475,7 @@ impl MetricsEngine {
                 ),
                 cap: self.limits().cache_max_series(),
                 window: (window.start_ms, window.end_ms),
+                numbered: series.numbered.remove(&id),
             })),
             Some(Slot::Cache) => self
                 .cache_groups(cq.tenant(), sel, window)
@@ -560,8 +587,24 @@ impl MetricsEngine {
             slots,
             replaced: HashMap::new(),
             inside: HashMap::new(),
+            numbered: HashMap::new(),
             refused,
         }
+    }
+
+    /// A node's series, numbered as its lookup's rows arrive.
+    async fn numbered(
+        &self,
+        shape: &RangeShape,
+        stmt: &super::render::Statement,
+    ) -> Result<super::series_table::SeriesTable, ReadError> {
+        let mut table = super::series_table::Numbering::new(shape.grouping.as_ref(), 0);
+        self.fetch_lookup_each::<super::rows::NodeSeriesRow>(stmt, |row| {
+            let labels = row.key.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+            table.meet(&row.metric_name, row.fingerprint, labels);
+        })
+        .await?;
+        Ok(table.finish())
     }
 
     /// Stage S, second call (today's `split_lookups`, issue #980 part 2):
@@ -585,7 +628,26 @@ impl MetricsEngine {
     ) -> Result<(), ReadError> {
         let (plan, arms, now_ms) = (&cq.plan, &cq.route.arms, cq.now_ms);
         let mut lookups: Vec<(SelectorId, super::render::Statement)> = Vec::new();
+        let mut node_lookups: Vec<(SelectorId, super::render::Statement)> = Vec::new();
         for (id, sel) in plan.selectors.iter().enumerate() {
+            // Issue #989 step P8a: a range node's series are looked up
+            // whatever their number, but where the label cache lists them.
+            let node = candidates.range_owner(id);
+            if let (Some(shape), Some(Slot::Index)) = (node, series.slots.get(id)) {
+                let r_sql = super::render::series::nameless_resolution_query(
+                    cq.tenant(),
+                    self.series_tables(),
+                    &sel.matchers,
+                    window_of(sel),
+                    self.limits().cache_max_series(),
+                );
+                let stmt = super::render::node_lookup(cq, &r_sql, true, shape.grouping.as_ref());
+                if let Some(trace) = explain.as_mut() {
+                    trace.lookup(id, &stmt);
+                }
+                node_lookups.push((id, stmt));
+                continue;
+            }
             let Some(LabelledResolution::SqlFallback { .. }) = series.concrete(id) else {
                 continue;
             };
@@ -596,43 +658,90 @@ impl MetricsEngine {
                 series.inside.insert(id, "info()");
                 continue;
             }
-            if candidates.owns_raw_side(id, arms) {
+            if node.is_none() && candidates.owns_raw_side(id, arms) {
                 series.inside.insert(id, "pushed raw aggregate");
                 continue;
             }
             let window = window_of(sel);
             // Issue #980 part 3: a stale miss whose window ends after now
-            // is asked again at now, and a list of 1 to
+            // is asked again at now. A list of 1 to
             // min(`PULSUS_CACHE_MAX_SERIES`, 256) series is read as
-            // statement 1's would be.
+            // statement 1's would be; a range node's series, up to that
+            // cap, are numbered where the cache holds them, as its lookup's.
             if window.end_ms > now_ms
                 && let Some(LabelledResolution::SqlFallback {
                     reason: super::labels::FallbackReason::StaleCache { .. },
                     ..
                 }) = series.concrete(id)
-                && let Some(pairs) = self.resolver.resident_list_upto(
-                    self.access,
-                    cq.tenant(),
-                    name,
-                    &sel.matchers,
-                    DataWindow {
-                        start_ms: window.start_ms,
-                        end_ms: now_ms,
-                    },
-                    REASK_MAX_CANDIDATES,
-                    usize::try_from(
-                        self.resolver
-                            .config
-                            .cache_max_series
-                            .min(SPLIT_LOOKUP_MAX_SERIES),
-                    )
-                    .unwrap_or(usize::MAX),
-                )
             {
-                if let Some(trace) = explain.as_mut() {
-                    trace.listed_as_of_now(pairs.len());
+                let as_of_now = DataWindow {
+                    start_ms: window.start_ms,
+                    end_ms: now_ms,
+                };
+                let cap = self.resolver.config.cache_max_series;
+                let found = if let Some(shape) = node {
+                    let table = self.resolver.resident_each_upto(
+                        self.access,
+                        cq.tenant(),
+                        name,
+                        &sel.matchers,
+                        as_of_now,
+                        REASK_MAX_CANDIDATES,
+                        usize::try_from(cap).unwrap_or(usize::MAX),
+                        |index, ids| {
+                            let mut table = super::series_table::Numbering::new(
+                                shape.grouping.as_ref(),
+                                ids.len(),
+                            );
+                            for &series in ids {
+                                let labels = index.label_pairs(series);
+                                table.meet("", index.fingerprint(series), labels);
+                            }
+                            table.finish()
+                        },
+                    );
+                    table.map(|table| {
+                        let found = table.len();
+                        series.numbered.insert(id, table);
+                        found
+                    })
+                } else {
+                    let pairs = self.resolver.resident_list_upto(
+                        self.access,
+                        cq.tenant(),
+                        name,
+                        &sel.matchers,
+                        as_of_now,
+                        REASK_MAX_CANDIDATES,
+                        usize::try_from(cap.min(SPLIT_LOOKUP_MAX_SERIES)).unwrap_or(usize::MAX),
+                    );
+                    pairs.map(|pairs| {
+                        let found = pairs.len();
+                        series.list_in_place(id, pairs);
+                        found
+                    })
+                };
+                if let Some(found) = found {
+                    if let Some(trace) = explain.as_mut() {
+                        trace.listed_as_of_now(found);
+                    }
+                    continue;
                 }
-                series.list_in_place(id, pairs);
+            }
+            if let Some(shape) = node {
+                let r_sql = super::render::series::historical_resolution_query(
+                    cq.tenant(),
+                    &self.config.series_table,
+                    &self.config.labels_table,
+                    name,
+                    window,
+                    &sel.matchers,
+                );
+                let stmt = super::render::node_lookup(cq, &r_sql, false, shape.grouping.as_ref());
+                if let Some(trace) = explain.as_mut() {
+                    trace.lookup(id, &stmt);
+                }
+                node_lookups.push((id, stmt));
                 continue;
             }
             let held = self.resolver.resident_count_upto(
@@ -683,20 +792,40 @@ impl MetricsEngine {
             }
             lookups.push((id, stmt));
         }
-        if lookups.is_empty() {
+        if lookups.is_empty() && node_lookups.is_empty() {
             return Ok(());
         }
         // Issue #989 step 6.4a: the lookup phase, checked before any of it
         // is sent.
-        super::render::check::phase(lookups.iter().map(|(_, stmt)| stmt), cq)?;
-        // Issue #914: statement 1's rows decide what each selector sends.
+        let phase = lookups.iter().chain(&node_lookups).map(|(_, stmt)| stmt);
+        super::render::check::phase(phase, cq)?;
+        // Issue #914: the lookups' rows decide what each selector sends.
         self.lead();
-        let answers = join_all(
-            lookups
-                .iter()
-                .map(|(_, stmt)| self.fetch_lookup::<super::rows::SeriesRow>(stmt)),
+        let (answers, tables) = futures::future::join(
+            join_all(
+                lookups
+                    .iter()
+                    .map(|(_, stmt)| self.fetch_lookup::<super::rows::SeriesRow>(stmt)),
+            ),
+            join_all(node_lookups.iter().map(|(id, stmt)| {
+                let shape = candidates.range_owner(*id).expect("a node's lookup");
+                self.numbered(shape, stmt)
+            })),
         )
         .await;
+        for ((id, _), table) in node_lookups.into_iter().zip(tables) {
+            let table = table?;
+            if let Slot::Index = series.slots[id] {
+                super::exec::within_cardinality(
+                    table.len() as u64,
+                    self.limits().cache_max_series(),
+                )?;
+            }
+            if let Some(trace) = explain.as_mut() {
+                trace.numbered(id, series.reason(id), table.len());
+            }
+            series.numbered.insert(id, table);
+        }
         // An explain-only run stops at the lookups. A lookup that fails, or
         // finds no series, keeps the miss: the read then fails, charges and
         // refuses as before the lookup, in selector order.
@@ -765,13 +894,8 @@ impl MetricsEngine {
             self.push,
             &route.arms,
         ));
-        let window_of = |sel: &SelectorSpec| {
-            let (lo, hi) = super::exec::routed_window(route, sel, &plan.params);
-            DataWindow {
-                start_ms: lo,
-                end_ms: hi,
-            }
-        };
+        let window_of =
+            |sel: &SelectorSpec| super::exec::series_window(&compiled, &candidates, sel);
         let mut series = self.first_answers(tenant, plan, &window_of).await;
         self.split(&compiled, &mut series, &candidates, &window_of, None)
             .await?;

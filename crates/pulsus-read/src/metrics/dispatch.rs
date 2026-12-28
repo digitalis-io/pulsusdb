@@ -450,17 +450,27 @@ mod leaf {
             &self,
             sent: Outgoing<impl Sendable>,
         ) -> Result<Vec<R>, ReadError> {
+            let mut out = Vec::new();
+            self.fetch_each_with(sent, |row| out.push(row)).await?;
+            Ok(out)
+        }
+
+        /// [`Self::fetch_rows_with`], each row given to `each` as it is
+        /// decoded and none kept.
+        pub(crate) async fn fetch_each_with<R: ChRow>(
+            &self,
+            sent: Outgoing<impl Sendable>,
+            mut each: impl FnMut(R),
+        ) -> Result<(), ReadError> {
             let Outgoing { read, settings } = sent;
             let stream = self
                 .stream::<R, _>(read.into_sql(), settings, clickhouse::query::NoTables)
                 .await?;
-            let mut out = Vec::new();
             drain_each(stream, self.read_max_memory_bytes, |row| {
-                out.push(row);
+                each(row);
                 Ok(())
             })
-            .await?;
-            Ok(out)
+            .await
         }
 
         /// Issue #989 step 5.1: one charged statement, each row handed to
@@ -893,72 +903,6 @@ mod tests {
             },
             gi: 0,
             agg: Some(agg),
-        }
-    }
-
-    /// **T5-6** (issue #989 step 5.1): statement R's range rows drained
-    /// through the one charged drain, as the range completion uses it: the
-    /// caller's meter holds the series count after the drain, and `finish`
-    /// judges from it.
-    #[tokio::test]
-    async fn t5_6_the_range_completion_reads_the_drains_meter() {
-        use super::super::charge::{ChargeRule, Meter};
-        use super::super::grouped::RangeRows;
-        // A histogram sentinel's key is empty; the series sentinel's
-        // `series`.
-        let hist = || {
-            let mut sentinel = range_row("", 2.0);
-            sentinel.gid = vec![(String::new(), String::new())];
-            sentinel
-        };
-        let cases: [(&str, Vec<super::super::grouped_rows::RangeAggRow>); 3] = [
-            (
-                "a",
-                vec![range_row("", 7.0), range_row("series", 3.0), hist()],
-            ),
-            ("b", vec![range_row("", 7.0), hist()]),
-            ("c", vec![range_row("series", 6.0), range_row("", 7.0)]),
-        ];
-        for (case, rows) in cases {
-            let budget = SampleBudget::new(100);
-            let mut meter = Meter::with_cap(ChargeRule::RangeSentinels, &budget, 5);
-            let mut read = RangeRows::default();
-            let stream = futures::stream::iter(rows.into_iter().map(Ok::<_, ChError>));
-            drain_charged(stream, &mut meter, TEST_READ_MEM, |row, class| {
-                read.push_plain_as(row, class);
-                Ok(())
-            })
-            .await
-            .expect("a clean stream");
-            let series_n = meter.series_n();
-            let histograms = read.histograms();
-            let finished = super::super::exec::range_finish(series_n, 5, read);
-            match case {
-                "a" => {
-                    assert_eq!(series_n, Some(3), "(a)");
-                    assert_eq!(histograms, 2.0, "(a)");
-                    assert_eq!(budget.used(), 2, "(a): the value, then the histogram");
-                    assert!(finished.is_ok_and(|r| !r.is_empty()), "(a)");
-                }
-                "b" => {
-                    assert_eq!(series_n, None, "(b)");
-                    assert!(
-                        matches!(&finished, Err(ReadError::NamelessSelectorUnresolvable { reason }) if reason.contains("no series count")),
-                        "(b): {finished:?}"
-                    );
-                }
-                _ => {
-                    assert_eq!(series_n, Some(6), "(c)");
-                    assert!(
-                        matches!(
-                            &finished,
-                            Err(ReadError::NamelessSelectorUnresolvable { reason })
-                                if reason.contains("OverCardinality { matched: 6, cap: 5 }")
-                        ),
-                        "(c): {finished:?}"
-                    );
-                }
-            }
         }
     }
 

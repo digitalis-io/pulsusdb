@@ -1,7 +1,10 @@
 //! Issue #989 step P8a: the numbers a statement knows its series by.
 
+use std::cmp::Ordering;
+use std::collections::HashMap;
+
 use pulsus_model::Fingerprint;
-use pulsus_promql::{Grouping, Labels};
+use pulsus_promql::{Grouping, KeptLabels, Labels};
 
 /// A leaf's series numbered from 1 in the order the evaluator adds them
 /// (name, then ID), and the group each is in, numbered from 1 in the order
@@ -11,28 +14,118 @@ pub struct SeriesTable {
     pub ids: Vec<Fingerprint>,
     /// Each series' group.
     pub grouped: Vec<u32>,
+    groups: Vec<GroupKey>,
 }
 
-/// A [`SeriesTable`] being made.
-pub struct Numbering;
+/// One group's labels in a single allocation, in label order: a group that
+/// has no value is never told, and most need not be more than its bytes.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct GroupKey(Box<[u8]>);
 
-impl Numbering {
-    pub fn new(_grouping: Option<&Grouping>, _series: usize) -> Self {
-        Numbering
+impl std::borrow::Borrow<[u8]> for GroupKey {
+    fn borrow(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl GroupKey {
+    /// A name or a value: its length, then its bytes.
+    fn put(out: &mut Vec<u8>, text: &str) {
+        out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        out.extend_from_slice(text.as_bytes());
     }
 
+    /// Names and values in turn.
+    fn texts(&self) -> impl Iterator<Item = &str> {
+        let mut rest = &self.0[..];
+        std::iter::from_fn(move || {
+            let (len, after) = rest.split_first_chunk::<4>()?;
+            let (text, next) = after.split_at(u32::from_le_bytes(*len) as usize);
+            rest = next;
+            Some(std::str::from_utf8(text).expect("a label's text"))
+        })
+    }
+
+    /// [`Labels`]' own order.
+    fn order(&self, other: &Self) -> Ordering {
+        self.texts().cmp(other.texts())
+    }
+
+    fn labels(&self) -> Labels {
+        let mut texts = self.texts().map(str::to_string);
+        let pairs = std::iter::from_fn(|| Some((texts.next()?, texts.next()?)));
+        Labels::from_vec(pairs.collect())
+    }
+}
+
+/// A [`SeriesTable`] being made: series are met one at a time, in any order,
+/// and only their groups' labels are kept.
+pub struct Numbering<'g> {
+    kept: KeptLabels<'g>,
+    seen: HashMap<GroupKey, u32>,
+    /// The key of the series being met.
+    key: Vec<u8>,
+    /// Each series' metric's place among those met, ID and group as met.
+    rows: Vec<(u32, Fingerprint, u32)>,
+    names: Vec<String>,
+}
+
+impl<'g> Numbering<'g> {
+    pub fn new(grouping: Option<&'g Grouping>, series: usize) -> Self {
+        Numbering {
+            kept: KeptLabels::of(grouping),
+            seen: HashMap::new(),
+            key: Vec::new(),
+            rows: Vec::with_capacity(series),
+            names: Vec::new(),
+        }
+    }
+
+    /// One series, its labels sorted by name, as a series' stored labels are.
     pub fn meet<'l>(
         &mut self,
-        _name: &str,
-        _id: Fingerprint,
-        _labels: impl Iterator<Item = (&'l str, &'l str)>,
+        name: &str,
+        id: Fingerprint,
+        labels: impl Iterator<Item = (&'l str, &'l str)>,
     ) {
+        self.key.clear();
+        for (label, value) in labels.filter(|(label, _)| self.kept.keeps(label)) {
+            GroupKey::put(&mut self.key, label);
+            GroupKey::put(&mut self.key, value);
+        }
+        let group = match self.seen.get(&self.key[..]) {
+            Some(group) => *group,
+            None => {
+                let next = self.seen.len() as u32;
+                self.seen.insert(GroupKey(self.key.as_slice().into()), next);
+                next
+            }
+        };
+        // A metric's series arrive together.
+        if self.names.last().is_none_or(|last| last != name) {
+            self.names.push(name.to_string());
+        }
+        self.rows.push((self.names.len() as u32 - 1, id, group));
     }
 
     pub fn finish(self) -> SeriesTable {
+        let Numbering {
+            seen,
+            mut rows,
+            names,
+            ..
+        } = self;
+        rows.sort_unstable_by(|a, b| (&names[a.0 as usize], a.1).cmp(&(&names[b.0 as usize], b.1)));
+        let mut groups: Vec<(GroupKey, u32)> = seen.into_iter().collect();
+        groups.sort_unstable_by(|(a, _), (b, _)| a.order(b));
+        let mut number = vec![0; groups.len()];
+        for (at, (_, met)) in groups.iter().enumerate() {
+            number[*met as usize] = at as u32 + 1;
+        }
         SeriesTable {
-            ids: Vec::new(),
-            grouped: Vec::new(),
+            ids: rows.iter().map(|(_, id, _)| *id).collect(),
+            grouped: rows.iter().map(|(.., met)| number[*met as usize]).collect(),
+            groups: groups.into_iter().map(|(key, _)| key).collect(),
         }
     }
 }
@@ -40,17 +133,38 @@ impl Numbering {
 impl SeriesTable {
     /// The external table its statement reads it from: ID, number, group.
     pub fn external(&self, name: &str) -> clickhouse::query::ExternalTable {
-        pulsus_clickhouse::id_table::encode(std::iter::empty).into_table(name.to_string())
+        pulsus_clickhouse::id_table::encode(|| {
+            self.ids
+                .iter()
+                .zip(&self.grouped)
+                .enumerate()
+                .map(|(at, (id, group))| {
+                    (
+                        pulsus_recent::wire::raw(*id),
+                        at as u64 + 1,
+                        pulsus_clickhouse::id_table::Digits::of(*group),
+                    )
+                })
+        })
+        .into_table(name.to_string())
     }
 
     /// Every group's labels, in number order.
     pub fn groups(&self) -> impl Iterator<Item = Labels> {
-        std::iter::empty()
+        self.groups.iter().map(GroupKey::labels)
     }
 
     /// The labels of the group numbered `number`.
-    pub fn group(&self, _number: u32) -> Labels {
-        Labels::default()
+    pub fn group(&self, number: u32) -> Labels {
+        self.groups[number as usize - 1].labels()
+    }
+
+    pub fn len(&self) -> usize {
+        self.grouped.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.grouped.is_empty()
     }
 }
 

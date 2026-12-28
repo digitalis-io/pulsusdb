@@ -99,6 +99,30 @@ pub struct LevelRunRow {
     pub hist_n: i64,
 }
 
+/// Issue #989 step P8a: one row of an aggregate's statement
+/// ([`super::render::stages`]): a number's points in step order. Number 0:
+/// facts.
+#[derive(Debug, Clone, Row, Serialize, Deserialize)]
+pub struct RunsRow {
+    pub sn: u32,
+    pub points: Vec<(u32, f64)>,
+}
+
+impl RunsRow {
+    /// The runs of consecutive steps with one value.
+    pub fn runs(&self) -> impl Iterator<Item = pulsus_promql::Span> + '_ {
+        self.points
+            .chunk_by(|(step, value), (next, then)| {
+                step + 1 == *next && value.to_bits() == then.to_bits()
+            })
+            .map(|run| pulsus_promql::Span {
+                start: run[0].0,
+                end: run[run.len() - 1].0,
+                value: run[0].1,
+            })
+    }
+}
+
 impl GroupedRunRow {
     pub fn into_run(self) -> super::grouped::Run {
         super::grouped::Run {
@@ -120,22 +144,6 @@ impl GroupedCountRow {
             agg: f64::from(self.agg),
             flags: None,
         }
-    }
-}
-
-/// Issue #989 step P8a: one row of an aggregate's statement
-/// ([`super::render::stages`]): a number's points in step order. Number 0:
-/// facts.
-#[derive(Debug, Clone, Row, Serialize, Deserialize)]
-pub struct RunsRow {
-    pub sn: u32,
-    pub points: Vec<(u32, f64)>,
-}
-
-impl RunsRow {
-    /// The runs of consecutive steps with one value.
-    pub fn runs(&self) -> impl Iterator<Item = pulsus_promql::Span> + '_ {
-        std::iter::empty()
     }
 }
 

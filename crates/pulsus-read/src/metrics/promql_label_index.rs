@@ -500,11 +500,10 @@ impl LabelIndex {
     /// `id`'s labels, as the [`LabelSet`] its registration carried.
     pub(crate) fn label_set(&self, id: SeriesId) -> LabelSet {
         let mut pairs = Vec::with_capacity(usize::from(self.lab_n.get(id as usize)));
-        for (k, v) in self.pairs(id) {
-            pairs.push((
-                self.symbols.get(k).to_string(),
-                self.symbols.get(v).to_string(),
-            ));
+        #[cfg(test)]
+        count_probe::LABEL_SETS.with(|made| made.set(made.get() + 1));
+        for (name, value) in self.label_pairs(id) {
+            pairs.push((name.to_string(), value.to_string()));
         }
         LabelSet::from_verbatim(pairs)
     }

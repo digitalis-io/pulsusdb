@@ -1993,10 +1993,7 @@ impl LabelCache {
 
     /// Issue #980 part 3: the resident series of `metric_name` that
     /// `matchers` select, as `(fingerprint, labels)` sorted by fingerprint,
-    /// when the cache can list them for a window ending at `window.end_ms`
-    /// and the walk finds 1 to `max_matches` of them in at most
-    /// `max_candidates` candidates. `None` otherwise. One read of one
-    /// snapshot; moves no counter.
+    /// under [`Self::resident_each_upto`]'s limits.
     #[allow(clippy::too_many_arguments)]
     pub fn resident_list_upto(
         &self,
@@ -2008,6 +2005,43 @@ impl LabelCache {
         max_candidates: usize,
         max_matches: usize,
     ) -> Option<Vec<(Fingerprint, LabelSet)>> {
+        self.resident_each_upto(
+            access,
+            tenant,
+            metric_name,
+            matchers,
+            window,
+            max_candidates,
+            max_matches,
+            |index, ids| {
+                let mut pairs: Vec<(Fingerprint, LabelSet)> = ids
+                    .iter()
+                    .map(|&id| (index.fingerprint(id), index.label_set(id)))
+                    .collect();
+                pairs.sort_unstable_by_key(|(fp, _)| *fp);
+                pairs
+            },
+        )
+    }
+
+    /// `take` over the resident series of `metric_name` that `matchers`
+    /// select, in the cache's order and by its own label texts, when the
+    /// cache can list them for a window ending at `window.end_ms` and the
+    /// walk finds 1 to `max_matches` of them in at most `max_candidates`
+    /// candidates. `None` otherwise. One read of one snapshot; moves no
+    /// counter.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn resident_each_upto<R>(
+        &self,
+        access: Access,
+        tenant: &Tenant,
+        metric_name: &str,
+        matchers: &[LabelMatcher],
+        window: DataWindow,
+        max_candidates: usize,
+        max_matches: usize,
+        take: impl FnOnce(&LabelIndex, &[super::promql_label_index::SeriesId]) -> R,
+    ) -> Option<R> {
         let slot = self.slot(tenant, access);
         self.read_with(&slot, access, |index, patterns, _| {
             if index.generation == 0 || window.start_ms < index.covered_from_ms {
@@ -2024,12 +2058,7 @@ impl LabelCache {
             let ids = index
                 .select_bounded(metric_name, matchers, patterns, max_candidates, max_matches)
                 .ok()??;
-            let mut pairs: Vec<(Fingerprint, LabelSet)> = ids
-                .iter()
-                .map(|&id| (index.fingerprint(id), index.label_set(id)))
-                .collect();
-            pairs.sort_unstable_by_key(|(fp, _)| *fp);
-            Some(pairs)
+            Some(take(index, &ids))
         })
     }
 

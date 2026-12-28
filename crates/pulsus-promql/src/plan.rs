@@ -548,6 +548,37 @@ impl Grouping {
     }
 }
 
+/// The labels of a series that its group's key keeps: the one definition,
+/// for the evaluator's key ([`crate::group_key_of`]), for a pushed read's
+/// numbers and for its SQL (issue #989 step P8a).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeptLabels<'g> {
+    /// No clause: one group.
+    Nothing,
+    /// `by (…)`.
+    Only(&'g [String]),
+    /// `without (…)`.
+    AllBut(&'g [String]),
+}
+
+impl<'g> KeptLabels<'g> {
+    pub fn of(grouping: Option<&'g Grouping>) -> Self {
+        match grouping {
+            None => KeptLabels::Nothing,
+            Some(clause) if clause.without => KeptLabels::AllBut(&clause.labels),
+            Some(clause) => KeptLabels::Only(&clause.labels),
+        }
+    }
+
+    pub fn keeps(self, label: &str) -> bool {
+        match self {
+            KeptLabels::Nothing => false,
+            KeptLabels::Only(names) => names.iter().any(|name| name == label),
+            KeptLabels::AllBut(names) => !names.iter().any(|name| name == label),
+        }
+    }
+}
+
 /// Binary arithmetic/comparison operators. `Atan2` (issue #70, M6-07) is
 /// arithmetic-class — upstream `changesMetricSchema` (`promql/engine.go`
 /// v3.13 @ 40af9c2) lists `ATAN2` alongside the six arithmetic operators,

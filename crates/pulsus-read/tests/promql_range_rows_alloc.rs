@@ -6,7 +6,7 @@
 //! per thread, as `exemplar_charge_alloc.rs` does. It counts **allocated
 //! capacity**: every allocation's requested size, live until freed, so a
 //! vector's spare capacity counts. The measured window starts before the
-//! first row is built and ends after `RangeRows::seal`; each row is built
+//! first row is built and ends with the last; each row is built
 //! inside it, handed to the decoder and dropped as the reader's stream
 //! does, so a decoder that keeps any row's own labels is charged for them.
 //!
@@ -22,7 +22,7 @@ use std::cell::Cell;
 use std::hint::black_box;
 
 use pulsus_read::metrics::grouped::{RangeCell, RangeRows};
-use pulsus_read::metrics::grouped_rows::{KeyedAggRow, RangeAggRow};
+use pulsus_read::metrics::grouped_rows::{RangeAggRow, RunsRow};
 
 struct CountingAlloc;
 
@@ -129,43 +129,22 @@ fn plain() -> RangeRows {
     for s in sentinels() {
         rows.push_plain(s);
     }
-    rows.seal().expect("sealed")
+    rows
 }
 
-/// Keyed rows: the data rows by group number, the sentinels, then each key
-/// once, in the statement's order.
-fn keyed() -> RangeRows {
+/// Runs: each series' points in one row, under its number, each a run of its own.
+fn runs() -> RangeRows {
     let mut rows = RangeRows::default();
-    for gi in 0..STEPS {
-        for g in 0..GROUPS {
-            rows.push_keyed(KeyedAggRow {
-                arm: 0,
-                gx: g + 1,
-                gid: Vec::new(),
-                gi,
-                agg: Some(f64::from(g)),
-            });
-        }
+    for sn in 1..=GROUPS {
+        rows.push_runs(
+            RunsRow {
+                sn,
+                points: (0..STEPS).map(|gi| (gi, f64::from(gi))).collect(),
+            },
+            STEPS,
+        );
     }
-    for s in sentinels() {
-        rows.push_keyed(KeyedAggRow {
-            arm: 1,
-            gx: 0,
-            gid: s.gid,
-            gi: 0,
-            agg: s.agg,
-        });
-    }
-    for g in 0..GROUPS {
-        rows.push_keyed(KeyedAggRow {
-            arm: 2,
-            gx: g + 1,
-            gid: key(g),
-            gi: 0,
-            agg: None,
-        });
-    }
-    rows.seal().expect("sealed")
+    rows
 }
 
 #[test]
@@ -173,7 +152,7 @@ fn a_large_node_holds_its_cells_and_one_key_a_group() {
     assert_eq!(std::mem::size_of::<RangeCell>(), 16, "a cell");
     let bound = bound();
     let mut failures = Vec::new();
-    for (form, build) in [("plain", plain as fn() -> RangeRows), ("keyed", keyed)] {
+    for (form, build) in [("plain", plain as fn() -> RangeRows), ("runs", runs)] {
         let (rows, peak) = peak_of(build);
         drop(rows);
         eprintln!("{form}: peak {peak} bytes, bound {bound}");

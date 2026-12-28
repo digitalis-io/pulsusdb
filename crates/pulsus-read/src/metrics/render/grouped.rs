@@ -89,7 +89,7 @@ use std::borrow::Cow;
 
 use pulsus_model::{FpLiteral, Tenant};
 
-use pulsus_promql::Grouping;
+use pulsus_promql::{Grouping, KeptLabels};
 
 use crate::logql::escape::ch_string;
 
@@ -106,7 +106,7 @@ use super::tenancy::{TenantLit, level_markers, level_rows, sql_text, table_read}
 /// decimal literal ClickHouse compares against. Asserted equal to the
 /// model constant in this module's tests rather than written twice and
 /// hoped over.
-const STALE_NAN_DECIMAL: u64 = 9_218_868_437_227_405_314;
+pub(super) const STALE_NAN_DECIMAL: u64 = 9_218_868_437_227_405_314;
 
 /// One statement over the whole member list (its caller passes the list
 /// once; past the text cap the push declines).
@@ -720,12 +720,12 @@ fn member_rank(fingerprint: &str) -> String {
 /// [`range_agg_expression`], for every statement that folds: a
 /// floating-point sum or mean depends on the order it is taken in, so the
 /// order is part of the answer. `value`
-/// is a member's, over the rows' columns.
-fn values_in_order(value: &str) -> impl std::fmt::Display {
+/// is a member's, over the rows' columns, and `rank` its place.
+pub(super) fn values_in_order(value: &str, rank: &str) -> impl std::fmt::Display {
     std::fmt::from_fn(move |f| {
         write!(
             f,
-            "arraySort((x, r) -> r, groupArray({value}), groupArray(rank)) AS vs"
+            "arraySort((x, r) -> r, groupArray({value}), groupArray({rank})) AS vs"
         )
     })
 }
@@ -734,7 +734,7 @@ fn values_in_order(value: &str) -> impl std::fmt::Display {
 /// rank, gi, v`: a member's value after the aggregate's numbers, for
 /// [`values_in_order`], and the `WHERE` line that keeps the rows a filter
 /// passes. With a carrier its row passes as it is.
-fn grouped_value(steps: &ScalarSteps, carrier: bool) -> (Cow<'static, str>, String) {
+pub(super) fn grouped_value(steps: &ScalarSteps, carrier: bool) -> (Cow<'static, str>, String) {
     let Stepped { value, kept } = stepped(steps, "v");
     let (value, spared) = if carrier && !steps.is_empty() {
         (
@@ -923,7 +923,7 @@ fn write_folded_points(
          \x20           GROUP BY gi, gid\n\
          \x20         )\n\
          \x20       )",
-        values = values_in_order("v"),
+        values = values_in_order("v", "rank"),
     )
 }
 
@@ -1542,7 +1542,7 @@ fn range_aggregate_text(
     };
     let agg = range_agg_expression(op);
     let (member_value, kept) = grouped_value(steps, false);
-    let values = values_in_order(&member_value);
+    let values = values_in_order(&member_value, "rank");
     let gkey = group_key_expression(grouping);
     // The four places the two forms differ: the `WITH` list, the series
     // predicate of both reads, the members, and the series count row.
@@ -1642,7 +1642,7 @@ fn range_aggregate_text(
             reads.org()
         ))
     };
-    let windows = series_windows(&gather, "", "range_ms", func);
+    let windows = series_windows(&gather, "", None, "range_ms", func);
 
     let lit = TenantLit::of(tenant);
     let hist_read = table_read(hist_samples_table, None, &lit);
@@ -1723,7 +1723,13 @@ fn labels_join(
 /// each such step, at `step * 2^32 + j`; sorted and cut at the bases, each
 /// step adds its own in the samples' order. With no reset in any window `ks`
 /// is the bases alone, and nothing is sorted.
-fn series_windows(gather: &str, carry: &str, range: &str, func: PushedRangeFn) -> String {
+pub(super) fn series_windows(
+    gather: &str,
+    carry: &str,
+    number: Option<&str>,
+    range: &str,
+    func: PushedRangeFn,
+) -> String {
     // `irate` reads the last sample and the one before it, so each sample
     // carries its predecessor's time and value (`0`, `0.` for the first);
     // `rate` and `increase` need neither.
@@ -1739,12 +1745,18 @@ fn series_windows(gather: &str, carry: &str, range: &str, func: PushedRangeFn) -
             ", toUInt32(0), 0.)",
         )
     };
+    // A numbered side's series are each numbered once, as its steps are
+    // spread into rows.
+    let (key, open, close) = match number {
+        Some(number) => (number, "arrayJoin(", ") AS st"),
+        None => ("fingerprint", "", " AS sts"),
+    };
     format!(
-        "        SELECT fingerprint,{carry}
-          arrayFilter(x -> x.1.2 > 0 AND x.2.2 > x.1.2, arrayZip(firsts, lasts,
+        "        SELECT {key},{carry}
+          {open}arrayFilter(x -> x.1.2 > 0 AND x.2.2 > x.1.2, arrayZip(firsts, lasts,
             if(length(ks) = grid_n, ks.2,
                arrayMap(x -> arrayCumSum(x)[-1], arraySplit((x, k) -> k % 4294967296 = 0, arraySort((x, k) -> k, ks.2, ks.1), arraySort(ks.1)))),
-            range(grid_n))) AS sts
+            range(grid_n))){close}
         FROM (
           SELECT fingerprint,{carry}
             arrayConcat(arrayMap(g -> (grid_start + toInt64(g) * grid_step{marker_tail}, range(c[1])),
@@ -1782,7 +1794,7 @@ fn series_windows(gather: &str, carry: &str, range: &str, func: PushedRangeFn) -
 /// Issue #579: part 1's arithmetic over a step's first and last point and
 /// its result, ending in `v`. `range` is the window width as SQL; `scale`
 /// a rounded `increase`'s factor (part 4).
-fn value_text(func: PushedRangeFn, range: &str, scale: Option<f64>) -> String {
+pub(super) fn value_text(func: PushedRangeFn, range: &str, scale: Option<f64>) -> String {
     match func {
         PushedRangeFn::Rate | PushedRangeFn::Increase => value_parts(func, range, scale)
             .concat()
@@ -1860,21 +1872,7 @@ pub const SERIES_SENTINEL_KEY: &str = "CAST([('', 'series')], 'Array(Tuple(Strin
 /// `by (__name__)` over a range function is never pushed (F4), so the
 /// metric name never enters the key.
 pub fn group_key_expression(grouping: Option<&Grouping>) -> String {
-    match grouping {
-        None => "CAST([], 'Array(Tuple(String, String))')".to_string(),
-        Some(clause) => {
-            let names = clause
-                .labels
-                .iter()
-                .map(|l| ch_string(l))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let not = if clause.without { "NOT " } else { "" };
-            format!(
-                "arrayFilter(kv -> kv.1 {not}IN ({names}), JSONExtractKeysAndValues(l, 'String'))"
-            )
-        }
-    }
+    group_key_over(grouping, "JSONExtractKeysAndValues(l, 'String')")
 }
 
 /// Issue #579: a shape-A statement's window, `(grid start - range, grid
@@ -2357,7 +2355,12 @@ HAVING notEmpty(e)",
 /// arithmetic split over two SELECTs. With a built point, no step after
 /// it. A level side is `rate` or `increase`. `ahead_ms` takes the point to
 /// the node's data time ([`Grid::ahead_of`]).
-fn level_steps(side: &SideSql<'_>, level: &LevelRead<'_>, ahead_ms: i64) -> String {
+pub(super) fn level_steps(
+    side: &SideSql<'_>,
+    level: &LevelRead<'_>,
+    ahead_ms: i64,
+    number: Option<&str>,
+) -> String {
     let range = side.range_ms.to_string();
     let res = level.res_ms;
     let scan = level_scan(side.tenant, &side.series, level, &range);
@@ -2412,6 +2415,10 @@ fn level_steps(side: &SideSql<'_>, level: &LevelRead<'_>, ahead_ms: i64) -> Stri
         second.push(format!("{} AS v", pick(value_text, point, CARRIER_GI)));
     }
     let (first, second) = (indent(first), indent(second));
+    let (key, first_key) = match number {
+        Some(number) => ("sn", number),
+        None => ("fingerprint", "fingerprint"),
+    };
     let zip = "arrayFilter(x -> x.1.1 > 0 AND x.2.1 > x.1.1, arrayZip(
         arrayConcat(arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), ft, arrayPushFront(arrayPopBack(e.6), toUInt32(0)), e.6)),
                     arrayWithConstant(grid_n - e.6[-1], (toUInt32(0), toInt64(0), 0.))),
@@ -2429,18 +2436,18 @@ fn level_steps(side: &SideSql<'_>, level: &LevelRead<'_>, ahead_ms: i64) -> Stri
         }
     });
     format!(
-        "SELECT fingerprint, gi,
+        "SELECT {key}, gi,
 {second}
 FROM (
-  SELECT fingerprint,{body} gi, i_f, t_f, y_f, i_l, t_l, y_l,
+  SELECT {key},{body} gi, i_f, t_f, y_f, i_l, t_l, y_l,
     if(y_f < 0., (y_l - y_f) + 0., y_l - y_f) AS base,
     if(empty(rs), base, arrayCumSum(arrayPushFront(arrayMap(x -> x.2, arrayFilter(x -> x.1 > i_f AND x.1 <= i_l, rs)), base))[-1]) AS result,
 {first}
   FROM (
-    SELECT fingerprint,{body} rs, toUInt32(st.3) AS gi,
+    SELECT {key},{body} rs, toUInt32(st.3) AS gi,
       st.1.1 AS i_f, st.1.2 AS t_f, st.1.3 AS y_f, st.2.1 AS i_l, st.2.2 AS t_l, st.2.3 AS y_l
     FROM (
-      SELECT fingerprint,{body}
+      SELECT {first_key},{body}
 {rows}
       arrayJoin({st}) AS st
       FROM (
@@ -2524,7 +2531,7 @@ pub fn series_steps(side: &SideSql<'_>, grid: Grid) -> impl std::fmt::Display {
 fn side_steps(side: &SideSql<'_>, grid: Grid, ahead_ms: i64) -> String {
     // Issue #967: a level side works on its level's rows.
     if let Some(level) = &side.level {
-        return level_steps(side, level, ahead_ms);
+        return level_steps(side, level, ahead_ms, None);
     }
     let range = side.range_ms.to_string();
     // Issue #810 (D1): a raw side reads its raw samples over the grid's
@@ -2543,7 +2550,7 @@ fn side_steps(side: &SideSql<'_>, grid: Grid, ahead_ms: i64) -> String {
     let keep = format!("\nWHERE {}", keep.join(" AND "));
     let value = value_text(side.func, &range, side.scale);
     let carry = " arm,";
-    let windows = series_windows(&gather, carry, &range, side.func);
+    let windows = series_windows(&gather, carry, None, &range, side.func);
     format!(
         "SELECT fingerprint, toUInt32(st.4) AS gi,
   st.1.2 AS i_f, st.1.1 AS t_f, st.1.3 AS y_f, st.2.2 AS i_l, st.2.1 AS t_l, st.2.3 AS y_l, st.3 AS result,
@@ -2585,22 +2592,19 @@ FROM (
     ))
 }
 
-/// Issue #579 part 4: [`group_key_expression`]'s rule over label pairs
-/// `kv` instead of a series' stored JSON.
+/// The labels of the pairs `kv` that a series' group keeps, by
+/// [`KeptLabels`], which the evaluator's key is made by.
 pub fn group_key_over(grouping: Option<&Grouping>, kv: &str) -> String {
-    match grouping {
-        None => "CAST([], 'Array(Tuple(String, String))')".to_string(),
-        Some(clause) => {
-            let names = clause
-                .labels
-                .iter()
-                .map(|l| ch_string(l))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let not = if clause.without { "NOT " } else { "" };
-            format!("arrayFilter(kv -> kv.1 {not}IN ({names}), {kv})")
-        }
-    }
+    let (not, names) = match KeptLabels::of(grouping) {
+        KeptLabels::Nothing => return "CAST([], 'Array(Tuple(String, String))')".to_string(),
+        KeptLabels::Only(names) => ("", names),
+        KeptLabels::AllBut(names) => ("NOT ", names),
+    };
+    let names: Vec<String> = names.iter().map(|name| ch_string(name)).collect();
+    format!(
+        "arrayFilter(kv -> kv.1 {not}IN ({}), {kv})",
+        names.join(", ")
+    )
 }
 
 /// Issue #810 (D9): the key of the row carrying `hist_n`, the statement's
@@ -2639,7 +2643,7 @@ fn aggregate_over(
 
 /// P3-cut: the fold's readout, and with a carrier, on the carrier's group
 /// (`gi = grid_n`) the least point its rows carry, never the op's fold.
-fn agg_with_carrier(op: RangeAggOp, carrier: bool) -> String {
+pub(super) fn agg_with_carrier(op: RangeAggOp, carrier: bool) -> String {
     let agg = range_agg_expression(op);
     if !carrier {
         return agg;
@@ -2674,7 +2678,7 @@ fn aggregate_over_with(
     } = grid;
     let agg = agg_with_carrier(op, carrier);
     let (member_value, kept) = grouped_value(steps, carrier);
-    let values = values_in_order(&member_value);
+    let values = values_in_order(&member_value, "rank");
     let mut with = format!("{start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n");
     if let Some(ids) = ids {
         with.push_str(&format!(",\n     {ids}"));
@@ -2974,7 +2978,7 @@ fn keyed_level_fetch(
     ));
     let agg = agg_with_carrier(op, carrier);
     let (member_value, kept) = grouped_value(steps, carrier);
-    let values = values_in_order(&member_value);
+    let values = values_in_order(&member_value, "rank");
     // P3-cut: the carrier's group is read as a sentinel, arm 1, its key
     // the carrier's.
     let cells = std::fmt::from_fn(|formatter| {
@@ -4456,7 +4460,7 @@ mod tests {
                 PushedRangeFn::Irate,
                 PushedRangeFn::Increase,
             ] {
-                let sql = series_windows("  SELECT 1", carry, "range_ms", func);
+                let sql = series_windows("  SELECT 1", carry, None, "range_ms", func);
                 let at = format!("carry {carry:?}, {func:?}");
                 for unwanted in ["arrayFill(", "arrayReverseFill(", "* 2"] {
                     assert!(!sql.contains(unwanted), "{at}: `{unwanted}` in {sql}");
@@ -6052,7 +6056,7 @@ mod tests {
             let folds = !head.contains("one a group") && !head.contains("PerSeries");
             assert_eq!(block.contains(&range_agg_expression(op)), folds, "{head}");
             assert_eq!(
-                block.contains(&values_in_order("v").to_string()),
+                block.contains(&values_in_order("v", "rank").to_string()),
                 folds,
                 "{head}"
             );

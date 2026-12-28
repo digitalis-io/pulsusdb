@@ -14215,7 +14215,7 @@ mod shapes {
                 r#"sum(rate({i="1"}[5m]))"#,
                 Fixture::Cached(fixture_d()),
                 hour(),
-                vec![IndexPush],
+                vec![IndexRange],
             ),
             (
                 13,
@@ -14797,6 +14797,7 @@ mod shapes {
                 ids_sql: "s".into(),
                 cap: 1,
                 window: (0, 1),
+                numbered: None,
             }),
             0,
             &owners,

@@ -24,7 +24,6 @@ use super::compiled::CompiledQuery;
 use super::exec::SideSpec;
 use super::exec::{ReadSettings, ReadShape};
 use super::grouped::{Grid, GroupedOp, PushedRangeFn, RangeAggOp, ScalarSteps};
-use super::shape::SidedForm;
 
 /// A PromQL statement and the facts sent with it. Built only by this
 /// module's constructors.
@@ -136,6 +135,7 @@ impl Facts {
             6 => ChargeRule::MemRuns,
             7 => ChargeRule::RangeSentinels,
             8 => ChargeRule::PerCopy,
+            10 => ChargeRule::Runs,
             _ => ChargeRule::LevelRuns,
         })
     }
@@ -748,39 +748,17 @@ pub(in crate::metrics) fn range(
     )
 }
 
-/// A name-less range push reading statement R.
-#[allow(clippy::too_many_arguments)]
-pub(in crate::metrics) fn range_by_mem(
-    cq: &CompiledQuery<'_>,
-    samples_table: &str,
-    hist_samples_table: &str,
-    grouping: Option<&Grouping>,
-    grid: Grid,
-    range_ms: i64,
-    op: RangeAggOp,
-    steps: &ScalarSteps,
-    func: PushedRangeFn,
-    r_sql: &str,
-    cap: u64,
-) -> Statement {
-    let sql = grouped::range_aggregate_fetch_by_mem(
-        cq.tenant(),
-        samples_table,
-        hist_samples_table,
-        grouping,
-        grid,
-        range_ms,
-        op,
-        steps,
-        func,
-        r_sql,
-        cap,
-    );
+/// An aggregate's statement, written from its stages (issue #989 step P8a).
+pub(in crate::metrics) fn fold(cq: &CompiledQuery<'_>, sql: &stages::FoldSql<'_>) -> Statement {
     built(
         cq,
         Statement::new(
-            sql,
-            one(ChargeRule::RangeSentinels, Form::Tuple, LabelSource::Rows),
+            stages::fold_statement(sql),
+            one(
+                ChargeRule::Runs,
+                Form::Table { once: true },
+                LabelSource::List,
+            ),
         ),
     )
 }
@@ -829,7 +807,7 @@ impl<'a> NodeSide<'a> {
     /// The side's builder input, its series named by its form. Made where
     /// it is read and not stored, so a node's sides hold no more than the
     /// inputs.
-    fn sql(&self) -> grouped::SideSql<'a> {
+    pub(in crate::metrics) fn sql(&self) -> grouped::SideSql<'a> {
         grouped::SideSql {
             tenant: self.tenant,
             samples_table: self.samples_table,
@@ -853,57 +831,43 @@ impl<'a> NodeSide<'a> {
 /// IDs once. Review r1 finding 2: no finished text comes in.
 pub(in crate::metrics) fn node(
     cq: &CompiledQuery<'_>,
-    form: &SidedForm<'_>,
+    join: &super::grouped::JoinShape,
     sides: &[NodeSide<'_>],
     hist_samples_table: &str,
     grid: Grid,
     counts: &grouped::Counts<'_>,
 ) -> Statement {
     let lhs = sides[0].sql();
-    let rendered = match form {
-        SidedForm::LevelRange(range, _) => grouped::level_aggregate_statement(
+    let rhs = sides[1].sql();
+    let rendered = grouped::Rendered::plain(match &join.matching {
+        None => grouped::join_aggregate_fetch(
             &lhs,
+            &rhs,
             hist_samples_table,
-            range.grouping.as_ref(),
+            join.grouping.as_ref(),
             grid,
-            range.op,
-            &range.steps,
+            join.op,
+            join.bin,
+            join.bool_modifier,
             counts,
-            sides[0].form.series_ids(),
         ),
-        SidedForm::Join(join) => {
-            let rhs = sides[1].sql();
-            grouped::Rendered::plain(match &join.matching {
-                None => grouped::join_aggregate_fetch(
-                    &lhs,
-                    &rhs,
-                    hist_samples_table,
-                    join.grouping.as_ref(),
-                    grid,
-                    join.op,
-                    join.bin,
-                    join.bool_modifier,
-                    counts,
-                ),
-                // Part 5: S3c, its sides in (many, one) order.
-                Some(spec) => {
-                    let (many, one) = spec.many_one(&lhs, &rhs);
-                    grouped::match_aggregate_fetch(
-                        many,
-                        one,
-                        hist_samples_table,
-                        join.grouping.as_ref(),
-                        grid,
-                        join.op,
-                        join.bin,
-                        join.bool_modifier,
-                        spec,
-                        counts,
-                    )
-                }
-            })
+        // Part 5: S3c, its sides in (many, one) order.
+        Some(spec) => {
+            let (many, one) = spec.many_one(&lhs, &rhs);
+            grouped::match_aggregate_fetch(
+                many,
+                one,
+                hist_samples_table,
+                join.grouping.as_ref(),
+                grid,
+                join.op,
+                join.bin,
+                join.bool_modifier,
+                spec,
+                counts,
+            )
         }
-    };
+    });
     let rule = match rendered.rows {
         grouped::RowFormat::Keyed => ChargeRule::KeyedValues,
         grouped::RowFormat::Plain => ChargeRule::Every,
@@ -1035,6 +999,29 @@ pub(in crate::metrics) fn split_lookup(
         cq,
         Statement::new(
             sql,
+            Facts::given(None, Forms::One(Form::Lookup), LabelSource::Rows),
+        ),
+    )
+}
+
+/// A node's lookup (issue #989 step P8a): the series of statement R, `r_sql`,
+/// each ID with the labels its grouping needs, and with its name if `named`.
+pub(in crate::metrics) fn node_lookup(
+    cq: &CompiledQuery<'_>,
+    r_sql: &str,
+    named: bool,
+    grouping: Option<&Grouping>,
+) -> Statement {
+    let labels = grouped::group_key_over(grouping, "JSONExtractKeysAndValues(labels, 'String')");
+    let name = if named {
+        "metric_name"
+    } else {
+        "'' AS metric_name"
+    };
+    built(
+        cq,
+        Statement::new(
+            format!("SELECT fingerprint, {name}, {labels} AS key FROM (\n{r_sql}\n)"),
             Facts::given(None, Forms::One(Form::Lookup), LabelSource::Rows),
         ),
     )
@@ -1349,36 +1336,7 @@ mod tests {
                 ),
             );
         }
-        row(
-            "range_by_mem",
-            range_by_mem(
-                &cq,
-                "s",
-                "h",
-                None,
-                grid(),
-                300_000,
-                RangeAggOp::Sum,
-                &ScalarSteps::NONE,
-                PushedRangeFn::Rate,
-                "R",
-                9,
-            ),
-            (Series, Some(sentinels()), one(Tuple), Rows),
-            grouped::range_aggregate_fetch_by_mem(
-                &case_tenant,
-                "s",
-                "h",
-                None,
-                grid(),
-                300_000,
-                RangeAggOp::Sum,
-                &ScalarSteps::NONE,
-                PushedRangeFn::Rate,
-                "R",
-                9,
-            ),
-        );
+
         // Review r1 finding 2: a node's statement is built from the node's
         // own inputs; its text is the builder's for the same inputs. Review
         // r2 finding 1: each side is given once, as a `NodeSide`; the text
@@ -1442,52 +1400,7 @@ mod tests {
         };
         let counts = grouped::Counts::default();
         let (plain, keyed) = (listed(false), listed(true));
-        for (name, form, grouping, want) in [
-            (
-                "node, a level range side of 256",
-                &plain,
-                None,
-                (Series, Some(ChargeRule::Every), one(Inline), Rows),
-            ),
-            (
-                "node, keyed, a level range side above 256",
-                &keyed,
-                Some(without.clone()),
-                (Series, Some(ChargeRule::KeyedValues), one(Array), Rows),
-            ),
-            (
-                "node, a level range side named by its lookup",
-                &SideForm::LookupOnce,
-                None,
-                (Series, Some(ChargeRule::Every), one(Array), Rows),
-            ),
-        ] {
-            let shape = range(grouping.clone());
-            let text = grouped::level_aggregate_statement(
-                &side(form.series("IDS")),
-                "h",
-                grouping.as_ref(),
-                grid(),
-                RangeAggOp::Sum,
-                &ScalarSteps::NONE,
-                &counts,
-                form.series_ids(),
-            )
-            .sql;
-            row(
-                name,
-                node(
-                    &cq,
-                    &SidedForm::LevelRange(&shape, None),
-                    &[node_side(form, Some(level))],
-                    "h",
-                    grid(),
-                    &counts,
-                ),
-                want,
-                text,
-            );
-        }
+
         let join_side = |metric_name: &str| super::super::grouped::JoinSide {
             func: PushedRangeFn::Rate,
             selector: 0,
@@ -1524,7 +1437,7 @@ mod tests {
             "node, a join of a listed level side and a raw side",
             node(
                 &cq,
-                &SidedForm::Join(&join),
+                &join,
                 &[node_side(&lhs, Some(level)), node_side(&rhs, None)],
                 "h",
                 grid(),
@@ -1559,7 +1472,7 @@ mod tests {
             "node, a join of a listed level side and a listed raw side",
             node(
                 &cq,
-                &SidedForm::Join(&join),
+                &join,
                 &[node_side(&lhs, Some(level)), node_side(&ids, None)],
                 "h",
                 grid(),
@@ -2017,6 +1930,17 @@ mod tests {
         let (one_fp, two, three) = (fps(1), fps(2), fps(3));
         let pairs: Vec<(FpLiteral, &LabelSet)> =
             vec![(two[0], &first_labels), (two[1], &second_labels)];
+        let numbered = |grouping: Option<&Grouping>| {
+            let mut table = super::super::series_table::Numbering::new(grouping, 0);
+            for (at, (_, labels)) in pairs.iter().enumerate() {
+                table.meet(
+                    "",
+                    pulsus_model::Fingerprint::from_raw(at as u128 + 1),
+                    labels.iter(),
+                );
+            }
+            table.finish()
+        };
         let list = sample::render_fingerprint_list(&two);
         let known_members = grouped::members_known(&pairs);
         let (lo, hi) = (NOW_MS - 300_000, NOW_MS);
@@ -2125,25 +2049,7 @@ mod tests {
                             ),
                         );
                     }
-                    for (tb, tt) in [("indexed", indexed), ("plain", plain)] {
-                        let r_sql = series::nameless_resolution_query(tenant, tt, ms, window, 300);
-                        put(
-                            format!("range_by_mem over nameless_resolution_query {mn} {tb}"),
-                            range_by_mem(
-                                &cq,
-                                samples,
-                                hists,
-                                None,
-                                grid,
-                                300_000,
-                                RangeAggOp::Sum,
-                                &ScalarSteps::NONE,
-                                PushedRangeFn::Rate,
-                                &r_sql,
-                                300,
-                            ),
-                        );
-                    }
+
                     put(
                         format!("split_lookup {mn}"),
                         split_lookup(
@@ -2334,22 +2240,6 @@ mod tests {
                                     ),
                                 );
                             }
-                            put(
-                                format!("range_by_mem {op:?} {func:?} {gn}"),
-                                range_by_mem(
-                                    &cq,
-                                    samples,
-                                    hists,
-                                    gr.as_ref(),
-                                    grid,
-                                    300_000,
-                                    op,
-                                    &ScalarSteps::NONE,
-                                    func,
-                                    &r_sql,
-                                    300,
-                                ),
-                            );
                         }
                     }
                 }
@@ -2439,8 +2329,8 @@ mod tests {
                                         hist_parts: parts.as_deref(),
                                     };
                                     let side = NodeSide::new(
-                                        form,
-                                        &ids,
+                                        &SideForm::LookupOnce,
+                                        names::SERIES_IDS_SELECT,
                                         &cq,
                                         samples,
                                         labels_table,
@@ -2450,13 +2340,16 @@ mod tests {
                                     );
                                     put(
                                         format!("node LevelRange {sn} {bn} {fname} {gn} {cn}"),
-                                        node(
+                                        fold(
                                             &cq,
-                                            &SidedForm::LevelRange(&shape, None),
-                                            &[side],
-                                            hists,
-                                            grid,
-                                            &counts,
+                                            &stages::FoldSql {
+                                                side: side.sql(),
+                                                hist_samples_table: hists,
+                                                lists: names::TableName::of_side(0),
+                                                op: RangeAggOp::Sum,
+                                                steps: &ScalarSteps::NONE,
+                                                hist_parts: counts.hist_parts,
+                                            },
                                         ),
                                     );
                                 }
@@ -2557,14 +2450,7 @@ mod tests {
                                     };
                                     put(
                                         format!("node Join {ln} {bn} {rn} {fname} {cn}"),
-                                        node(
-                                            &cq,
-                                            &SidedForm::Join(&join),
-                                            &sides(),
-                                            hists,
-                                            grid,
-                                            &counts,
-                                        ),
+                                        node(&cq, &join, &sides(), hists, grid, &counts),
                                     );
                                 }
                                 for (gname, group) in [
@@ -2588,14 +2474,7 @@ mod tests {
                                     };
                                     put(
                                         format!("node match {ln} {gname} {rn} {fname} {cn}"),
-                                        node(
-                                            &cq,
-                                            &SidedForm::Join(&join),
-                                            &sides(),
-                                            hists,
-                                            grid,
-                                            &counts,
-                                        ),
+                                        node(&cq, &join, &sides(), hists, grid, &counts),
                                     );
                                 }
                             }

@@ -19,6 +19,15 @@ pub struct SeriesRow {
     pub labels: String,
 }
 
+/// Issue #989 step P8a: a pushed node's series, with its group's labels.
+#[derive(Debug, Clone, PartialEq, Eq, Row, Serialize, Deserialize)]
+pub struct NodeSeriesRow {
+    pub fingerprint: Fingerprint,
+    /// `''` where the selector names one metric.
+    pub metric_name: String,
+    pub key: Vec<(String, String)>,
+}
+
 /// One series registration the label cache reads (issue #880): from
 /// `metric_labels` at start ([`super::sql::label_index_build_query`], its
 /// `last_seen`) and from `metric_landing`'s kind-2 rows after

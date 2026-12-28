@@ -1074,6 +1074,7 @@ async fn keyed(client: &ChClient, case: &Case, end: i64, sql: &str) -> Result<Ve
             later_ms: Some(0),
         },
         range_ms: case.range,
+        table: None,
     };
     match range_rows_node(&push, rows, true, &CancelToken::never()).map_err(|e| format!("{e:?}"))? {
         RangeOutcome::Node(node) => {

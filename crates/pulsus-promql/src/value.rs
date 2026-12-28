@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use pulsus_model::{Fingerprint, FloatHistogram, STALE_NAN_BITS};
 
-use crate::plan::SelectorId;
+use crate::plan::{KeptLabels, SelectorId};
 
 /// One `(timestamp_ms, value)` point. `t_ms` is milliseconds since the
 /// Unix epoch (`metric_samples.unix_milli`, docs/schemas.md §2.3) —
@@ -198,6 +198,15 @@ impl Labels {
             .iter()
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.as_str())
+    }
+
+    /// The label set of a series' group.
+    pub fn kept(&self, kept: KeptLabels<'_>) -> Labels {
+        if kept == KeptLabels::Nothing {
+            return Labels::default();
+        }
+        let pairs = self.0.iter().filter(|(label, _)| kept.keeps(label));
+        Labels::from_vec(pairs.cloned().collect())
     }
 
     /// The label set retaining only `keys` — the `by (...)` matching set.
@@ -431,7 +440,8 @@ pub struct SpanKey {
     pub labels: Labels,
     pub metric_name: Option<String>,
     pub drop_name: bool,
-    /// One past this series' last span in `spans`.
+    /// This series' first span in `spans`, and one past its last.
+    first: u32,
     end: u32,
 }
 
@@ -479,8 +489,34 @@ impl SpanSeries {
                 labels,
                 metric_name,
                 drop_name,
+                first,
                 end: self.spans.len() as u32,
             });
+        }
+    }
+
+    /// The answer of `points` steps whose `spans` arrived in any order of
+    /// series: each of `series`, in output order, with the place of its spans.
+    pub fn of_runs(
+        points: u32,
+        spans: Vec<Span>,
+        series: impl Iterator<Item = (Labels, Option<String>, bool, std::ops::Range<u32>)>,
+    ) -> Self {
+        let series = series
+            .filter(|(.., place)| !place.is_empty())
+            .map(|(labels, metric_name, drop_name, place)| SpanKey {
+                labels,
+                metric_name,
+                drop_name,
+                first: place.start,
+                end: place.end,
+            })
+            .collect();
+        SpanSeries {
+            series,
+            spans,
+            open: None,
+            points,
         }
     }
 
@@ -497,14 +533,13 @@ impl SpanSeries {
     /// found again by binary search when `i` moves back.
     fn at(&self, i: u32, t_ms: i64, cursor: &mut NodeCursor) -> Vec<InstantSample> {
         if cursor.next.len() != self.series.len() || cursor.last.is_some_and(|l| i < l) {
-            let mut from = 0usize;
             cursor.next.clear();
             for key in &self.series {
+                let from = key.first as usize;
                 let spans = &self.spans[from..key.end as usize];
                 cursor
                     .next
                     .push((from + spans.partition_point(|s| s.end < i)) as u32);
-                from = key.end as usize;
             }
         }
         cursor.last = Some(i);
