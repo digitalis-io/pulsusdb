@@ -22,7 +22,7 @@ use pulsus_clickhouse::{ChClient, Idempotency, QuerySettings, Row};
 use pulsus_model::{Fingerprint, Tenant};
 use pulsus_promql::Grouping;
 use pulsus_read::metrics::grouped::{
-    BuiltLeaves, Grid, LeafShape, LeafValue, OnHistogram, PushedRangeFn, RangeAggOp,
+    BuiltLeaves, Grid, Leaf, LeafShape, LeafValue, OnHistogram, PushedRangeFn, RangeAggOp,
 };
 use pulsus_read::metrics::render::grouped::{BuiltCut, LevelRead, SideSql, range_agg_expression};
 use pulsus_read::metrics::render::names::{self, Set};
@@ -533,22 +533,24 @@ fn cases() -> Vec<(Case, usize)> {
 fn numbered(grouping: Option<Grouping>) -> LeafShape {
     LeafShape {
         op: RangeAggOp::Sum,
-        steps: pulsus_read::metrics::grouped::ScalarSteps::NONE,
-        value: LeafValue::Window(PushedRangeFn::Rate),
-        selector: 0,
-        metric_name: None,
         grouping,
-        grid: Grid {
-            start_ms: 0,
-            step_ms: 1,
-            points: 1,
-            later_ms: Some(0),
-            one_window: true,
+        leaf: Leaf {
+            value: LeafValue::Window(PushedRangeFn::Rate),
+            steps: pulsus_read::metrics::grouped::ScalarSteps::NONE,
+            selector: 0,
+            metric_name: None,
+            range_ms: 0,
+            scale: None,
+            grid: Grid {
+                start_ms: 0,
+                step_ms: 1,
+                points: 1,
+                later_ms: Some(0),
+                one_window: true,
+            },
+            arm: pulsus_read::metrics::grouped::Arm::Raw,
         },
-        range_ms: 0,
-        scale: None,
         expr_pos: 0,
-        arm: pulsus_read::metrics::grouped::Arm::Raw,
     }
 }
 

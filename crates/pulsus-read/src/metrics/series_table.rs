@@ -268,7 +268,7 @@ impl<'g> Numbering<'g> {
         Numbering {
             kept: KeptLabels::of(grouping),
             keeps_name: by_name(grouping),
-            one_name: shape.metric_name.as_deref(),
+            one_name: shape.leaf.metric_name.as_deref(),
             seen: HashMap::new(),
             key: Vec::new(),
             rows: Vec::with_capacity(series),

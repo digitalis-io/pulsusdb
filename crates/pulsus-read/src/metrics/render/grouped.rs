@@ -66,8 +66,8 @@ pub(super) fn grouped_value(steps: &ScalarSteps, carrier: bool) -> (Cow<'static,
 
 /// Step P5c: a value after an aggregate's numbers, and the test a filter
 /// among them keeps it by.
-pub(super) struct Stepped {
-    pub value: Cow<'static, str>,
+pub(super) struct Stepped<'v> {
+    pub value: Cow<'v, str>,
     pub kept: Option<String>,
 }
 
@@ -75,8 +75,8 @@ pub(super) struct Stepped {
 /// text `value`. Each step is written over the last one's result, in the
 /// order they are applied: `x / 1024 / 1024` divides twice, for one division
 /// by the product can differ in the last bit.
-pub(super) fn stepped(steps: &ScalarSteps, value: &'static str) -> Stepped {
-    let mut value = Cow::Borrowed(value);
+pub(super) fn stepped<'v>(steps: &ScalarSteps, value: impl Into<Cow<'v, str>>) -> Stepped<'v> {
+    let mut value = value.into();
     let mut kept: Option<String> = None;
     for step in steps.iter() {
         let number = number_text(step.number).to_string();
@@ -596,7 +596,7 @@ pub(super) fn level_start(side: &SideSql<'_>) -> Option<String> {
 
 /// P3-cut: `[first, second][(condition) + 1]`: `second` on the carrier row
 /// (`condition`), `first` on every other. Both are computed on every row, as the `avg` readout's pick.
-fn pick<'a>(
+pub(super) fn pick<'a>(
     first: impl std::fmt::Display + 'a,
     second: impl std::fmt::Display + 'a,
     condition: &'a str,
@@ -605,7 +605,7 @@ fn pick<'a>(
 }
 
 /// P3-cut: the carrier row's test, its grid index past the last step.
-const CARRIER_GI: &str = "gi = grid_n";
+pub(super) const CARRIER_GI: &str = "gi = grid_n";
 
 /// Issue #836: what a level's built point is read by: the expression
 /// naming a row's shard (`_shard_num` over a distributed table, else `1`)
@@ -945,15 +945,6 @@ pub fn group_key_over(grouping: Option<&Grouping>, kv: &str) -> String {
         "arrayFilter(kv -> kv.1 {not}IN ({}), {kv})",
         names.join(", ")
     )
-}
-
-/// P3-cut: the fold's readout, and with a carrier, on the carrier's group
-/// (`gi = grid_n`) the least point its rows carry, never the op's fold.
-pub(super) fn agg_with_carrier(op: RangeAggOp, carrier: bool) -> String {
-    if !carrier {
-        return range_agg_expression(op);
-    }
-    agg_with_fact(op, pick("agg0", "arrayMin(vs)", CARRIER_GI))
 }
 
 /// Issue #989 step P8b: the fold's readout named `agg0`, and `told`, which

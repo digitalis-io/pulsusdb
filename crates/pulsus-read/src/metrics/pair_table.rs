@@ -54,9 +54,9 @@ impl<'q> SideRule<'q> {
         };
         let rule = |at: usize| SideRule {
             matched,
-            name: by_name.then_some(join.sides()[at].metric_name.as_str()),
+            name: join.sides()[at].metric_name.as_deref().filter(|_| by_name),
             gives: gives[at],
-            drops_metadata: join.drops_metadata,
+            drops_metadata: join.operator.changes_metric_schema(),
             clause: KeptLabels::of(join.grouping.as_ref()),
         };
         [rule(0), rule(1)]

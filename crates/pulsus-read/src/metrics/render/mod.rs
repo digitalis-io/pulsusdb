@@ -2764,6 +2764,8 @@ mod tests {
             // Step P8a2: PromQL's names, for the stages an entry begins with.
             ("grouped.rs", "name"),
             ("grouped.rs", "stages"),
+            ("grouped.rs", "told"),
+            ("grouped.rs", "told_fold"),
             ("shape.rs", "stages"),
             // A pushed join's operator token, as `compile.rs`' `bin_op_name`.
             ("grouped.rs", "sql"),

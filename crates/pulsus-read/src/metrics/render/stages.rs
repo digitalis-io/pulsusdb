@@ -8,11 +8,13 @@ use super::super::grouped::{
     BuiltLeaves, Grid, JoinOp, LeafValue, OnHistogram, PushedRangeFn, RangeAggOp, ScalarSteps,
 };
 use super::grouped::{
-    self, RangeWindows, SideSql, agg_with_carrier, agg_with_fact, binary_value, grouped_value,
-    level_steps, range_window, range_windows, values_in_order,
+    self, CARRIER_GI, RangeWindows, SideSql, Stepped, agg_with_fact, binary_value, built_point_sql,
+    grouped_value, level_steps, pick, range_agg_expression, range_window, range_windows, stepped,
+    values_in_order,
 };
+use super::last::Tells;
 use super::names::{Col, SERIES_IDS, Set, TableName, member};
-use super::routed::{hist_alternatives, hist_n, hist_part};
+use super::routed::{NONE_COUNTED, hist_alternatives, hist_n, hist_part};
 use super::tenancy::{TenantLit, sql_text, table_read};
 use super::{last, sample};
 
@@ -98,19 +100,40 @@ impl<'a> FoldSql<'a> {
         self.leaves().map(|side| side.table)
     }
 
-    /// Whether one leaf is read raw and the other at a level. The raw one is
-    /// then not read where the node met a native histogram, for the level's
-    /// histograms are only counted.
+    /// The leaves whose native histograms are counted before anything is read;
+    /// a plain metric read raw tells of its own as it is read.
+    fn counted(&self) -> impl Iterator<Item = &SideSql<'a>> {
+        self.leaves().filter(|side| !tells_histograms(side))
+    }
+
+    /// Whether, of those, one is read raw and the other at a level. The raw
+    /// one is then not read where the node met a native histogram, for the
+    /// level's histograms are only counted.
     fn raw_beside_a_level(&self) -> bool {
         let at_a_level = |side: &SideSql<'_>| side.level.is_some();
-        self.leaves().any(at_a_level) && !self.leaves().all(at_a_level)
+        self.counted().any(at_a_level) && !self.counted().all(at_a_level)
+    }
+
+    /// What a leaf is read under where native histograms were counted before:
+    /// that there are none ([`NONE_COUNTED`]), and before a raw one beside a
+    /// level, none of the node's own. `None` where none are counted.
+    pub(super) fn unmet(&self) -> Option<impl std::fmt::Display + use<>> {
+        self.counted().next()?;
+        let own = self.raw_beside_a_level();
+        Some(std::fmt::from_fn(move |formatter| {
+            formatter.write_str(NONE_COUNTED)?;
+            if own {
+                formatter.write_str(" AND own_n = 0")?;
+            }
+            Ok(())
+        }))
     }
 
     /// The histograms of the node's own series, counted where its samples are
     /// read: written as its scope's are, so that a scope of no other selector
     /// is the same text and is counted once.
     pub(super) fn own_histograms(&self) -> String {
-        let parts = self.leaves().map(|side| {
+        let parts = self.counted().map(|side| {
             let window = match side.level {
                 Some(_) => side.window,
                 None => range_window(side.grid, side.range_ms),
@@ -119,41 +142,100 @@ impl<'a> FoldSql<'a> {
         });
         let parts: Vec<String> = parts.collect();
         let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
-        hist_alternatives(&parts, &[]).expect("a node reads a selector")
+        hist_alternatives(&parts, &[]).expect("a leaf whose histograms are counted")
+    }
+
+    /// Whether a leaf gives the times its level is built to as they are read,
+    /// one a shard: a plain metric's.
+    fn by_shard(&self) -> bool {
+        self.leaves().any(gives_shards)
     }
 
     /// The text of the least built point, over the rows of number 0, of which
-    /// each of [`Self::built`]'s leaves gives one, or none.
+    /// each of [`Self::built`]'s leaves gives one, or one a shard, or none.
     fn least_built(&self) -> Option<String> {
         let BuiltLeaves {
             count,
             least_start_ms,
         } = self.built?;
+        if self.by_shard() {
+            let points = self.leaves().map(points_told).sum();
+            // Of number 0's rows alone: a value may be no whole number.
+            let time = "toInt64(if(sn = 0, v, 0))";
+            let least = built_point_sql("shard", time, "sn = 0", points, least_start_ms);
+            return Some(format!("toFloat64({least})"));
+        }
         Some(match count {
             1 => "min(v)".to_string(),
             _ => format!("if(count() < {count}, toFloat64({least_start_ms}), min(v))"),
         })
     }
+
+    /// What number 0 holds past the grid's steps, over its rows there.
+    fn facts(&self) -> Option<Facts> {
+        let histograms = self.pair.is_some() && self.leaves().any(tells_histograms);
+        let past = "gi >= grid_n";
+        match (self.least_built(), histograms) {
+            (None, false) => None,
+            (Some(value), false) => Some(Facts {
+                value,
+                at: CARRIER_GI,
+            }),
+            (None, true) => Some(Facts {
+                value: "1.".to_string(),
+                at: past,
+            }),
+            (Some(least), true) => Some(Facts {
+                value: format!("if({CARRIER_GI}, {least}, 1.)"),
+                at: past,
+            }),
+        }
+    }
+}
+
+/// What number 0 holds: `value`, and the test of the steps it is `at`.
+struct Facts {
+    value: String,
+    at: &'static str,
+}
+
+/// Whether a leaf tells of a native histogram by a row of its own.
+fn tells_histograms(side: &SideSql<'_>) -> bool {
+    matches!(Tells::of(side), Some(Tells::Histograms))
+}
+
+/// Whether a leaf's rows of number 0 are its level's run rows, one a run.
+fn gives_shards(side: &SideSql<'_>) -> bool {
+    matches!(Tells::of(side), Some(Tells::BuiltTimes(_)))
+}
+
+/// How many built points a leaf gives: a range function's gives its own.
+fn points_told(side: &SideSql<'_>) -> u32 {
+    match (Tells::of(side), side.value) {
+        (Some(Tells::BuiltTimes(cut)), _) => cut.shards,
+        (Some(Tells::Histograms), _) | (None, LeafValue::LastReading) => 0,
+        (None, LeafValue::Window(_)) => u32::from(side.tells_built()),
+    }
 }
 
 /// The statement: leaves, their pairs if they are two results, numbers applied
 /// to a value, fold, send. The native histograms of its window are counted
-/// first, and nothing is read where there are any; but a plain metric read
-/// raw by itself tells of its own as it reads them.
+/// first where a leaf does not tell of its own, and nothing is read where
+/// there are any.
 pub fn fold_statement(fold: &FoldSql<'_>) -> String {
-    if fold.pair.is_none() && fold.side.value == LeafValue::LastReading {
-        let (rows, sizes) = last::rows(fold, &number(SERIES_IDS));
-        return match fold.side.level {
-            Some(_) => counted(fold, &rows, sizes),
-            None => format!("{}\n{rows}", head(fold, sizes)),
-        };
+    let (rows, beside) = match (&fold.pair, fold.side.value) {
+        (None, LeafValue::LastReading) => last::rows(fold, &number(SERIES_IDS)),
+        (None, LeafValue::Window(_)) => (folded(&leaves(fold), fold, fold.facts()), None),
+        (Some(pair), _) => {
+            let facts = fold.facts();
+            let rows = paired(&leaves(fold), pair, facts.as_ref());
+            (folded(&rows, fold, facts), None)
+        }
+    };
+    match fold.counted().next() {
+        Some(_) => counted(fold, &rows, beside),
+        None => format!("{}\n{rows}", head(fold, beside)),
     }
-    let least = fold.least_built();
-    let mut rows = leaves(fold);
-    if let Some(pair) = &fold.pair {
-        rows = paired(&rows, pair, least.as_deref());
-    }
-    counted(fold, &folded(&rows, fold, least.is_some()), None)
 }
 
 /// What every stage names: the grid, the series by their numbers, and what
@@ -181,7 +263,7 @@ fn counted(fold: &FoldSql<'_>, rows: &str, beside: Option<&str>) -> String {
     let lit = TenantLit::of(fold.side.tenant);
     let hist_read = table_read(fold.hist_samples_table, None, &lit);
     // A single part has brackets of its own.
-    let (open, close) = match fold.leaves().count() {
+    let (open, close) = match fold.counted().count() {
         1 => ("", ""),
         _ => ("(", ")"),
     };
@@ -256,44 +338,49 @@ fn numbers(fold: &FoldSql<'_>) -> String {
 
 /// The rows of the leaves, their steps the node's.
 fn leaves(fold: &FoldSql<'_>) -> String {
-    let unmet = if fold.raw_beside_a_level() {
-        "hist_n = 0 AND own_n = 0"
-    } else {
-        "hist_n = 0"
-    };
     let leaf = |side: &SideSql<'_>, ids: &str| {
-        let LeafValue::Window(func) = side.value else {
-            return String::new();
-        };
-        let steps = match &side.level {
-            Some(level) => {
-                let ahead_ms = fold.grid.ahead_of(side.grid);
-                level_steps(side, func, level, ahead_ms, &number(ids))
+        let (number, ahead_ms) = (number(ids), fold.grid.ahead_of(side.grid));
+        let steps = match (side.value, &side.level) {
+            (LeafValue::LastReading, _) => last::steps(fold, side, &number, ahead_ms),
+            (LeafValue::Window(func), Some(level)) => {
+                level_steps(side, func, level, ahead_ms, &number)
             }
-            None => raw_leaf(side, func, &number(ids), unmet),
+            (LeafValue::Window(func), None) => {
+                let unmet = fold.unmet().expect("its histograms are counted");
+                raw_leaf(side, func, &number, unmet)
+            }
         };
         on_grid(steps, side, fold.grid)
     };
     let first = leaf(&fold.side, SERIES_IDS);
-    let Some(second) = fold.pair.and_then(|pair| pair.second) else {
+    let Some(second_side) = fold.pair.and_then(|pair| pair.second) else {
         return first;
     };
-    let second = leaf(&second, SECOND_IDS);
+    let second = leaf(&second_side, SECOND_IDS);
+    // Two leaves' shards are apart by the points the first one gives.
+    let shard = |side: &SideSql<'_>, before: u32| match (fold.by_shard(), gives_shards(side)) {
+        (false, _) => String::new(),
+        (true, true) => format!(", toUInt32(shard + {before}) AS shard"),
+        (true, false) => format!(", toUInt32({}) AS shard", before + 1),
+    };
     format!(
-        "SELECT sn, gi, v FROM (
+        "SELECT sn, gi, v{} FROM (
 {first}
 )
 UNION ALL
-SELECT if(sn = 0, 0, sn + length({SERIES_IDS})) AS sn, gi, v FROM (
+SELECT if(sn = 0, 0, sn + length({SERIES_IDS})) AS sn, gi, v{} FROM (
 {second}
-)"
+)",
+        shard(&fold.side, 0),
+        shard(&second_side, points_told(&fold.side)),
     )
 }
 
 /// The `steps` of the leaf `side`, written on its own grid, as rows of the
 /// node's `grid`: `gi` counts the same steps on both, and a leaf pinned by `@`
-/// in a node that is not answers at each of them. The one place a leaf's own
-/// `grid_start` is written ([`grouped::level_start`]).
+/// in a node that is not answers at each of them, the histograms it tells of
+/// moved past them once. The one place a leaf's own `grid_start` is written
+/// ([`grouped::level_start`]).
 pub(super) fn on_grid(steps: String, side: &SideSql<'_>, grid: Grid) -> String {
     let own = side.grid;
     let start = grouped::level_start(side);
@@ -313,12 +400,24 @@ pub(super) fn on_grid(steps: String, side: &SideSql<'_>, grid: Grid) -> String {
         return steps;
     }
     let points = grid.points;
-    format!("SELECT sn, toUInt32(arrayJoin(range({points}))) AS gi, v FROM (\n{steps}\n)")
+    let each = match tells_histograms(side) {
+        true => format!(
+            "if(sn = 0, [toUInt32(gi + {})], range({points}))",
+            points - own.points
+        ),
+        false => format!("range({points})"),
+    };
+    format!("SELECT sn, toUInt32(arrayJoin({each})) AS gi, v FROM (\n{steps}\n)")
 }
 
 /// A raw leaf: each series' value at each step, none read unless `unmet`: a
 /// native histogram has the node read again.
-fn raw_leaf(side: &SideSql<'_>, func: PushedRangeFn, number: &str, unmet: &str) -> String {
+fn raw_leaf(
+    side: &SideSql<'_>,
+    func: PushedRangeFn,
+    number: &str,
+    unmet: impl std::fmt::Display,
+) -> String {
     let range = side.range_ms.to_string();
     let window = range_window(side.grid, side.range_ms);
     let lit = TenantLit::of(side.tenant);
@@ -358,12 +457,23 @@ GROUP BY fingerprint",
 /// bits of all matches, for the evaluator refuses a doubled "one" series
 /// wherever the step has any "many" series.
 ///
-/// `least` is the text of the least built point, which number 0 passes on
-/// past the grid's steps.
-fn paired(rows: &str, pair: &PairSql<'_>, least: Option<&str>) -> String {
+/// The numbers of a side are applied to its values as they are met, for one
+/// read can be both sides; those of the result where it is made. `facts` is
+/// what number 0 passes on past the grid's steps.
+fn paired(rows: &str, pair: &PairSql<'_>, facts: Option<&Facts>) -> String {
     let one_is_left = pair.one_is_left == Some(true);
-    let on = |right: bool| format!("bitTest(side[sn], {})", u8::from(right));
-    let (many, one) = (on(one_is_left), on(!one_is_left));
+    // Whether a row is a value of the side, that value, and whether a number
+    // leaves some out.
+    let side = |right: bool| {
+        let of_side = format!("bitTest(side[sn], {})", u8::from(right));
+        let Stepped { value, kept } = stepped(pair.sides[usize::from(right)], "v");
+        match kept {
+            None => (of_side, value, false),
+            Some(kept) => (format!("bitAnd({of_side}, {kept})"), value, true),
+        }
+    };
+    let (many, many_value, many_filtered) = side(one_is_left);
+    let (one, one_value, one_filtered) = side(!one_is_left);
     // Each result's value and what a comparison keeps it by, of the operands
     // as they are written; a comparison passes its left one on.
     let result = |many: &str| {
@@ -372,9 +482,18 @@ fn paired(rows: &str, pair: &PairSql<'_>, least: Option<&str>) -> String {
         } else {
             (many, "ov")
         };
-        binary_value(pair.op, pair.bool_modifier, left, right, left)
+        let (value, test) = binary_value(pair.op, pair.bool_modifier, left, right, left);
+        if pair.steps.is_empty() {
+            return (value, test);
+        }
+        let Stepped { value, kept } = stepped(pair.steps, format!("({value})"));
+        let test = match (test, kept) {
+            (Some(test), Some(kept)) => Some(format!("bitAnd({test}, {kept})")),
+            (test, kept) => test.or(kept),
+        };
+        (value.into_owned(), test)
     };
-    let or_built = |test: String| match least {
+    let or_told = |test: String| match facts {
         Some(_) => format!("{test} OR k = 0"),
         None => test,
     };
@@ -390,14 +509,18 @@ fn paired(rows: &str, pair: &PairSql<'_>, least: Option<&str>) -> String {
     match (pair.one_is_left, pair.checked) {
         (None, false) => {
             columns = vec![
-                format!("anyIf(v, {many}) AS mv"),
-                format!("anyIf(v, {one}) AS ov"),
-                "groupBitOr(side[sn]) AS sides".to_string(),
+                format!("anyIf({many_value}, {many}) AS mv"),
+                format!("anyIf({one_value}, {one}) AS ov"),
             ];
-            having = Some(or_built("sides = 3".to_string()));
+            having = Some(or_told(if many_filtered || one_filtered {
+                format!("countIf({many}) > 0 AND countIf({one}) > 0")
+            } else {
+                columns.push("groupBitOr(side[sn]) AS sides".to_string());
+                "sides = 3".to_string()
+            }));
             let (of_pair, test) = result("mv");
             number = "k";
-            (value, kept) = match least {
+            (value, kept) = match facts {
                 Some(_) => (
                     format!("if(k = 0, least, {of_pair})"),
                     test.map(|test| format!("k = 0 OR {test}")),
@@ -408,8 +531,8 @@ fn paired(rows: &str, pair: &PairSql<'_>, least: Option<&str>) -> String {
         (None, true) => {
             columns = vec![
                 format!("anyIf(sn, {many}) AS ms"),
-                format!("anyIf(v, {many}) AS mv"),
-                format!("anyIf(v, {one}) AS ov"),
+                format!("anyIf({many_value}, {many}) AS mv"),
+                format!("anyIf({one_value}, {one}) AS ov"),
                 format!("countIf({many}) AS mc"),
                 format!("countIf({one}) AS oc"),
             ];
@@ -423,8 +546,8 @@ fn paired(rows: &str, pair: &PairSql<'_>, least: Option<&str>) -> String {
         }
         (Some(_), checked) => {
             columns = vec![
-                format!("groupArrayIf((sn, v), {many}) AS ms"),
-                format!("anyIf(v, {one}) AS ov"),
+                format!("groupArrayIf((sn, {many_value}), {many}) AS ms"),
+                format!("anyIf({one_value}, {one}) AS ov"),
                 format!("countIf({one}) AS oc"),
             ];
             if pair.adds {
@@ -441,14 +564,14 @@ fn paired(rows: &str, pair: &PairSql<'_>, least: Option<&str>) -> String {
                     format!("bitOr(bitOr(notEmpty(ms) * 1, (oc > 1) * 2), {same_labels})"),
                 ));
             } else {
-                having = Some(or_built("notEmpty(ms) AND oc > 0".to_string()));
+                having = Some(or_told("notEmpty(ms) AND oc > 0".to_string()));
                 // The brackets keep its name from being read as a table's.
                 each = Some("(ms)".to_string());
             }
             let (of_pair, test) = result("p.2");
             number = "p.1";
             // Number 0 passes on what it holds.
-            (value, kept) = if checked || least.is_some() {
+            (value, kept) = if checked || facts.is_some() {
                 (
                     format!("if(p.1 = 0, p.2, {of_pair})"),
                     test.map(|test| format!("p.1 = 0 OR {test}")),
@@ -458,8 +581,8 @@ fn paired(rows: &str, pair: &PairSql<'_>, least: Option<&str>) -> String {
             };
         }
     }
-    if let Some(least) = least {
-        columns.push(format!("{least} AS least"));
+    if let Some(Facts { value, .. }) = facts {
+        columns.push(format!("{value} AS least"));
         each = each.map(|each| format!("if(k = 0, [(toUInt32(0), least)], {each})"));
     }
     let line = |word: &str, test: Option<String>| {
@@ -483,22 +606,25 @@ GROUP BY k, gi{having}
 }
 
 /// The fold, and what is sent: a group's row holds its points in step order,
-/// each `op` over the group's values in number order. With a `carrier`, number
+/// each `op` over the group's values in number order. With `facts`, number
 /// 0's least value is passed on; where a pair is checked, number 0 holds 1 at
 /// each step at which a match is wrong, and no other step of the grid.
-fn folded(rows: &str, fold: &FoldSql<'_>, carrier: bool) -> String {
+fn folded(rows: &str, fold: &FoldSql<'_>, facts: Option<Facts>) -> String {
     let pair = fold.pair.as_ref();
     let checked = pair.is_some_and(|pair| pair.checked);
-    let (value, kept) = grouped_value(fold.steps, carrier);
+    let (value, kept) = grouped_value(fold.steps, facts.is_some());
     let agg = if checked {
         let wrong = "toFloat64(arrayReduce('groupBitOr', arrayMap(x -> toUInt8(x), vs)) = 3)";
-        let of_facts = match carrier {
+        let of_facts = match facts.is_some() {
             true => format!("if(gi < grid_n, {wrong}, arrayMin(vs))"),
             false => wrong.to_string(),
         };
         agg_with_fact(fold.op, format_args!("if(g = 0, {of_facts}, agg0)"))
     } else {
-        agg_with_carrier(fold.op, carrier)
+        match &facts {
+            Some(facts) => agg_with_fact(fold.op, pick("agg0", "arrayMin(vs)", facts.at)),
+            None => range_agg_expression(fold.op),
+        }
     };
     let group = if pair.is_some_and(|pair| pair.adds) {
         "if(sn = 0, 0, toUInt32(grouped[sn] + copied[os]))"

@@ -50,6 +50,10 @@ pub(crate) struct HistN<'a> {
     parts: &'a str,
 }
 
+/// What a read whose native histograms are counted first is read under: that
+/// [`HistN`] counted none. The one text of it.
+pub(crate) const NONE_COUNTED: &str = "hist_n = 0";
+
 /// [`HistN`] over `read` and the count's alternatives `parts`.
 pub(crate) fn hist_n<'a>(read: super::tenancy::TableRead<'a>, parts: &'a str) -> HistN<'a> {
     HistN { read, parts }

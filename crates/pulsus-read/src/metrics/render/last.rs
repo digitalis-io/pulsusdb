@@ -15,7 +15,7 @@
 
 use std::borrow::Cow;
 
-use super::super::grouped::{OnHistogram, RangeAggOp};
+use super::super::grouped::{LeafValue, OnHistogram, RangeAggOp};
 use super::grouped::{
     BuiltCut, Members, STALE_NAN_DECIMAL, SideSql, Stepped, built_point_sql, number_before_nan,
     number_of_members, range_agg_expression, range_window, stepped, values_in_order,
@@ -32,6 +32,31 @@ const WHOLE: u32 = u32::MAX;
 /// How many series each group has, by its number, beside the numbers.
 const SIZES: &str = "arrayReduce('sumMap', arrayMap(g -> [g], grouped), arrayMap(g -> [toUInt32(1)], grouped)).2 AS sizes";
 
+/// What the readings of a plain metric tell beside themselves: the one answer
+/// for the leaf, which gives a row of it under number 0, and for the pair and
+/// the fold, which read that row.
+#[derive(Clone, Copy)]
+pub(super) enum Tells<'a> {
+    /// Read raw: that the reading at a step is a native histogram.
+    Histograms,
+    /// Read at a level: the times it is built to, a run row for each shard.
+    BuiltTimes(BuiltCut<'a>),
+}
+
+impl<'a> Tells<'a> {
+    /// `None` for a range function's leaf, and for a level whose built point
+    /// its rows do not tell ([`SideSql::tells_built`]).
+    pub(super) fn of(side: &SideSql<'a>) -> Option<Self> {
+        match (side.value, side.level) {
+            (LeafValue::Window(_), _) => None,
+            (LeafValue::LastReading, None) => Some(Tells::Histograms),
+            (LeafValue::LastReading, Some(level)) => {
+                side.tells_built().then_some(Tells::BuiltTimes(level.built))
+            }
+        }
+    }
+}
+
 /// A selector's readings, `y` at `ts`.
 struct Readings {
     rows: String,
@@ -44,7 +69,8 @@ struct Readings {
     built: Option<String>,
 }
 
-fn readings(side: &SideSql<'_>, hist_samples_table: &str) -> Readings {
+fn readings(fold: &FoldSql<'_>, side: &SideSql<'_>) -> Readings {
+    let told = Tells::of(side);
     let lit = TenantLit::of(side.tenant);
     if let Some(level) = &side.level {
         let (lo, hi) = level.served;
@@ -53,15 +79,17 @@ fn readings(side: &SideSql<'_>, hist_samples_table: &str) -> Readings {
         let events = last_events();
         // The run rows are read by the same scan, so the replica that answers
         // a shard's rows answers its point.
-        let BuiltCut { shard, shards } = level.built;
-        let told = side.tells_built();
-        let (shard, markers, points) = match told {
-            true => (
+        let built = match told {
+            Some(Tells::BuiltTimes(cut)) => Some(cut),
+            Some(Tells::Histograms) | None => None,
+        };
+        let (shard, markers, points) = match built {
+            Some(BuiltCut { shard, .. }) => (
                 shard,
                 format!("\n     OR {}", level_markers(lo, level.markers_hi)),
                 format!("if(kind = 0, {events}, [(t_end, 0., toUInt8(0), row_shard)])"),
             ),
-            false => ("0", String::new(), events),
+            None => ("0", String::new(), events),
         };
         // A shard can be built further than the window's end.
         let until = match side.grid.one_window {
@@ -82,22 +110,27 @@ ARRAY JOIN {points} AS p{until}",
             )),
             columns: "ts, y, stale, shard",
             histograms: false,
-            built: told.then(|| built_point_sql("shard", "ts", "num = 0", shards, lo)),
+            built: built.map(|cut| built_point_sql("shard", "ts", "num = 0", cut.shards, lo)),
         };
     }
     let (lo, hi) = range_window(side.grid, side.range_ms);
     let window = sample::window_predicate(lo, hi);
     let samples = table_read(side.samples_table, None, &lit);
-    let hist = table_read(hist_samples_table, None, &lit);
+    let hist = table_read(fold.hist_samples_table, None, &lit);
+    // Where another leaf's histograms were counted first and there are some,
+    // the node is read again.
+    let unmet = fold
+        .unmet()
+        .map_or_else(String::new, |unmet| format!(" AND {unmet}"));
     Readings {
         rows: sql_text(format_args!(
             "SELECT fingerprint, unix_milli AS ts, value AS y, toUInt8(0) AS is_hist, reinterpretAsUInt64(value) = {STALE_NAN_DECIMAL} AS stale
 FROM {samples_from}
-WHERE {samples_org} AND {window} AND {set}
+WHERE {samples_org} AND {window} AND {set}{unmet}
 UNION ALL
 SELECT fingerprint, unix_milli AS ts, 0. AS y, toUInt8(1) AS is_hist, reinterpretAsUInt64(sum) = {STALE_NAN_DECIMAL} AS stale
 FROM {hist_from}
-WHERE {hist_org} AND {window} AND {set}",
+WHERE {hist_org} AND {window} AND {set}{unmet}",
             set = member(Col::Fp, Set::Table(side.table)),
             samples_from = samples.from(),
             samples_org = samples.org(),
@@ -105,7 +138,7 @@ WHERE {hist_org} AND {window} AND {set}",
             hist_org = hist.org(),
         )),
         columns: "ts, y, stale, is_hist",
-        histograms: true,
+        histograms: matches!(told, Some(Tells::Histograms)),
         built: None,
     }
 }
@@ -294,7 +327,7 @@ pub(super) fn leaf(
     given: Option<&str>,
     alone: Option<Alone<'_>>,
 ) -> Leaf {
-    let readings = readings(side, fold.hist_samples_table);
+    let readings = readings(fold, side);
     let fact = Fact::of(&readings, fold.on_histogram);
     let Stepped { value, kept } = stepped(fold.steps, "y");
     let value = given.unwrap_or(&value);
@@ -421,6 +454,20 @@ pub(super) fn rows(fold: &FoldSql<'_>, number: &str) -> (String, Option<&'static
         by_step = by_step("grouped[num]", step, &gathered, &rows, ""),
     );
     (sent(Points::Stretches, &agg, &groups, ""), Some(SIZES))
+}
+
+/// The leaf of `side`, one of a pair of `fold`, as rows `sn, gi, v`. A run row
+/// of its level gives its time, `ahead_ms` later, and its `shard`.
+pub(super) fn steps(fold: &FoldSql<'_>, side: &SideSql<'_>, number: &str, ahead_ms: i64) -> String {
+    let Leaf { rows, built, .. } = leaf(fold, side, number, None, None);
+    let (value, shard) = match built {
+        Some(_) => (
+            format!("if(num = 0, toFloat64(ts + {ahead_ms}), v) AS v"),
+            ", shard",
+        ),
+        None => ("v".to_string(), ""),
+    };
+    format!("SELECT num AS sn, step AS gi, {value}{shard}\nFROM (\n{rows}\n)")
 }
 
 #[cfg(test)]
