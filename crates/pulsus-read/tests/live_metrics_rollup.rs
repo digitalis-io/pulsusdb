@@ -6915,6 +6915,168 @@ async fn a_panel_at_a_level_ends_at_the_newest_built_bucket() {
     );
 }
 
+static DB_ZERO: pulsus_testkit::TestDb =
+    pulsus_testkit::TestDb::new("pulsus_read_it_rollup_p7a_l9");
+
+/// **T-P7a-L9** (issue #989 step P7a): two series are equal by their
+/// numbers. 0 equals -0, an infinity equals itself, and nothing equals a
+/// value that is not a number, in each form of the match, read from the
+/// samples and at a level, over a range and at an instant: which series, at
+/// which times, and from which tables the two sides were read.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p7a_l9_a_join_compares_numbers() {
+    skip_unless_live!();
+    let end = minute_end();
+    let lo = end - 12 * HOUR;
+    let db = DB_ZERO.name();
+    // `signs` turns to -0, or back, with the last reading of each minute.
+    let signs = "if(intDiv(n, 4) % 2 = 1, -0., 0.)";
+    let cases = [
+        ("above", "inf", "inf"),
+        ("apart", "toFloat64(n)", "toFloat64(2 * n)"),
+        ("below", "-inf", "-inf"),
+        ("crossed", "inf", "-inf"),
+        ("half", "nan", "1."),
+        ("minus", signs, "0."),
+        ("nan", "nan", "nan"),
+        ("same", "toFloat64(n)", "toFloat64(n)"),
+        ("zero", "0.", signs),
+    ];
+    let head = format!(
+        "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, "
+    );
+    let now = "'', toInt64(toUnixTimestamp64Milli(now64(3)))";
+    let mut land = Vec::new();
+    for (number, (case, left, right)) in cases.iter().enumerate() {
+        for (metric, digit, value) in [("a", 1, left), ("b", 2, right)] {
+            let id = format!("toUInt128('2400000000000000000000000000000098{digit}00{number}')");
+            land.push(format!(
+                "{head}labels, value_type) SELECT {now}, 2, '{metric}', {id}, \
+                 {lo} + toInt64(number) * {HOUR} + 1000, '{{\"s\":\"{case}\"}}', 0 FROM numbers(13)"
+            ));
+            land.push(format!(
+                "{head}value) SELECT {now}, 0, '{metric}', {id}, {lo} + n * {SCRAPE}, {value} \
+                 FROM (SELECT toInt64(number) AS n FROM numbers(1, {}))",
+                12 * HOUR / SCRAPE
+            ));
+        }
+    }
+    let (bootstrap, admin, ctx) = first_only(db, DEFAULTS, &land, lo, end).await;
+    let built = warm(bootstrap, admin, ctx, &[]).await;
+    let (on, off) = (
+        built.pushed_engine(None).await,
+        built.engine(true, None).await,
+    );
+    let tenant = no_tenant();
+    // Off the minute, so read from the samples; and at whole minutes.
+    let raw = range(end - 30 * MIN - SCRAPE, end - SCRAPE, 45_000);
+    let level = range(end - 6 * HOUR, end, MIN);
+    let instant = |at: i64| range(at, at, 0);
+    let (readings, rates) = (
+        "above below minus same zero",
+        // An infinity less itself is not a number.
+        "minus same zero",
+    );
+    let both = |function: &str, span: &str| {
+        (
+            format!("{function}(a[{span}])"),
+            format!("{function}(b[{span}])"),
+        )
+    };
+    // The reads of a level's table and of the samples, one a side.
+    const SAMPLES: (usize, usize) = (0, 2);
+    const LEVEL: (usize, usize) = (2, 0);
+    const ONE_OF_EACH: (usize, usize) = (1, 1);
+    let mut asked = Vec::new();
+    for (function, equal) in [("last_over_time", readings), ("rate", rates)] {
+        let (left, right) = both(function, "3m");
+        for on_labels in ["", "ignoring () ", "on (s) ", "on (s) group_left () "] {
+            let pair = format!("count by (s) ({left} == {on_labels}{right})");
+            for window in [&raw, &instant(end - SCRAPE), &instant(end - 5 * SCRAPE)] {
+                asked.push((pair.clone(), window.clone(), SAMPLES, equal));
+            }
+        }
+    }
+    let (left, right) = both("last_over_time", "3m");
+    for (operator, kept) in [
+        ("!=", "apart crossed half nan"),
+        ("<=", "above apart below minus same zero"),
+        (">=", "above below crossed minus same zero"),
+    ] {
+        let pair = format!("count by (s) ({left} {operator} {right})");
+        asked.push((pair, raw.clone(), SAMPLES, kept));
+    }
+    // A level on both sides, and on one.
+    let (last_left, last_right) = both("last_over_time", "5h");
+    let (rate_left, rate_right) = both("rate", "301m");
+    for (pair, read, equal) in [
+        (format!("{last_left} == {last_right}"), LEVEL, readings),
+        (format!("{rate_left} == {rate_right}"), LEVEL, rates),
+        (format!("{rate_left} == irate(b[301m])"), ONE_OF_EACH, rates),
+        (
+            format!("irate(a[301m]) == {rate_right}"),
+            ONE_OF_EACH,
+            rates,
+        ),
+    ] {
+        let pair = format!("count by (s) ({pair})");
+        for window in [&level, &instant(end), &instant(end - MIN)] {
+            asked.push((pair.clone(), window.clone(), read, equal));
+        }
+    }
+    let mut failures = Vec::new();
+    for (query, window, read, equal) in &asked {
+        let (pushed, evaluated) = futures::join!(
+            ask(&on, &tenant, query, window),
+            ask(&off, &tenant, query, window)
+        );
+        let sent = pushed.pushed().join("\n");
+        let from = sent
+            .lines()
+            .filter(|line| line.contains("FROM metric_samples"));
+        let (at_level, raw): (Vec<&str>, Vec<&str>) = from.partition(|line| reads_a_level(line));
+        if (at_level.len(), raw.len()) != *read {
+            failures.push(format!("{query} at {window:?}: read {at_level:?}, {raw:?}"));
+        }
+        let times = if window.step_ms == 0 {
+            // An instant's answer holds no time of its own.
+            vec![0]
+        } else {
+            times_of(window)
+        };
+        let want: Vec<(String, i64, f64)> = equal
+            .split(' ')
+            .flat_map(|case| {
+                let labels = format!("[(\"s\", \"{case}\")]");
+                times.iter().map(move |at| (labels.clone(), *at, 1.0))
+            })
+            .collect();
+        for (name, answer) in [("pushed", &pushed), ("in process", &evaluated)] {
+            let points = answer.points().into_iter();
+            let got: Vec<(String, i64, f64)> = points
+                .map(|((labels, at), value)| (labels, at, value))
+                .collect();
+            if got != want || answer.annotations.base_messages() != (vec![], vec![]) {
+                let differ = got.iter().zip(&want).find(|(got, want)| got != want);
+                failures.push(format!(
+                    "{name}, {query} at {window:?}: {} points, not {}; {differ:?}",
+                    got.len(),
+                    want.len()
+                ));
+            }
+        }
+    }
+    built.finish().await;
+    println!("T-P7a-L9: {} requests", asked.len());
+    assert!(
+        failures.is_empty(),
+        "T-P7a-L9: {} of {}\n{}",
+        failures.len(),
+        asked.len(),
+        failures.join("\n")
+    );
+}
+
 static DB_E3: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_t836_e3");
 
 /// **E3 (issue #836): an instant query reads the level as of its newest
