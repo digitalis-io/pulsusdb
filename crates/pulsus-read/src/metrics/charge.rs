@@ -9,7 +9,7 @@
 //! [`Metered::take`] for its class, which charges where the base charged.
 
 use super::exec::{SampleBudget, StatementGuard, StatementProbe};
-use super::grouped_rows::{GroupedCountRow, GroupedRunRow, RangeAggRow};
+use super::grouped_rows::{GroupedCountRow, GroupedRunRow};
 use super::render::check::{Breach, Rule, UNCHECKED};
 use super::rollup::RoutedRow;
 use super::sample_rows::{LabelledPairedRow, MultiHistSampleRow, MultiSampleRow, PairedSampleRow};
@@ -113,7 +113,8 @@ impl<'a> Meter<'a> {
         self.budget
     }
 
-    /// The rule: the statement's own.
+    /// The statement's rule, for a test row type's own `take`.
+    #[cfg(test)]
     pub(super) fn rule(&self) -> ChargeRule {
         self.rule
     }
@@ -323,27 +324,6 @@ impl Metered for RoutedRow {
     }
 }
 
-impl Metered for RangeAggRow {
-    type Class = super::grouped::RangeClass;
-    fn take(&self, meter: &mut Meter<'_>) -> Result<super::grouped::RangeClass, ReadError> {
-        use super::grouped::{RangeClass, range_class};
-        match meter.rule {
-            // Every row but the carrier (P3-cut), which no evaluator reads.
-            ChargeRule::Every => {
-                let class = range_class(self);
-                if !matches!(class, RangeClass::Built(_)) {
-                    meter
-                        .budget
-                        .charge_one()
-                        .map_err(ReadError::QueryTooBroad)?;
-                }
-                Ok(class)
-            }
-            rule => Err(not_taken(rule, "a range row")),
-        }
-    }
-}
-
 impl Metered for PairedSampleRow {
     type Class = ();
     fn take(&self, meter: &mut Meter<'_>) -> Result<(), ReadError> {
@@ -491,8 +471,6 @@ mod tests {
     use pulsus_model::Fingerprint;
 
     use super::super::exec::SampleBudget;
-    use super::super::grouped::{RangeClass, RangeRows, range_class};
-    use super::super::grouped_rows::RangeAggRow;
     use super::super::rollup::{
         HistTuple, LabelledHistTuple, RoutedRow, routed_is_hist_n, routed_is_labels,
         routed_is_level, routed_is_raw_float, routed_is_raw_hist, routed_is_run,
@@ -599,17 +577,6 @@ mod tests {
         }
     }
 
-    fn range(key: Option<&str>, agg: f64) -> RangeAggRow {
-        RangeAggRow {
-            gid: match key {
-                Some(k) => vec![(String::new(), k.to_string())],
-                None => vec![("job".to_string(), "x".to_string())],
-            },
-            gi: 0,
-            agg: Some(agg),
-        }
-    }
-
     /// Each row's class under `rule`, and the budget's units after each.
     fn takes<R: Metered>(rule: ChargeRule, rows: &[R]) -> Vec<(R::Class, u64)> {
         let budget = SampleBudget::new(100);
@@ -665,7 +632,6 @@ mod tests {
             "routed_is_raw_float",
             "routed_is_hist_n",
             "level_class",
-            "range_class",
             "runs_class",
             "paired_is_hist",
         ];
@@ -673,11 +639,6 @@ mod tests {
             ".arm ==",
             "match row.arm",
             "matches!(r.arm",
-            "is_histogram_sentinel(",
-            "is_hist_n_sentinel(",
-            "is_match_sentinel(",
-            // P3-cut: the carrier is classified once, here.
-            "is_built_sentinel(",
             // Issue #989 step P8a: number 0 is the facts', told once.
             ".sn ==",
             ".sn !=",
@@ -922,6 +883,7 @@ mod tests {
     /// charged them.
     #[test]
     fn t5_1_each_rule_charges_where_the_base_charged() {
+        use super::super::grouped::RunsClass;
         use LabelledClass::*;
         // A labelled read: arms 0 to 4.
         let rows: Vec<LabelledPairedRow> = (0..5)
@@ -985,47 +947,18 @@ mod tests {
         assert_eq!(on(routed_is_labels), only(3));
         assert_eq!(on(routed_is_raw_float), only(4));
         assert_eq!(on(routed_is_hist_n), only(5));
-        // Range rows: the three sentinels and a value, each charged under
-        // `Every`, then stored by class.
-        let rows = vec![
-            range(Some(""), 2.0),
-            range(Some("hist_n"), 4.0),
-            range(Some("match"), 1.0),
-            range(None, 5.0),
-        ];
-        let classes = vec![
-            RangeClass::HistSentinel,
-            RangeClass::HistNSentinel,
-            RangeClass::MatchSentinel,
-            RangeClass::Value,
-        ];
-        assert_eq!(rows.iter().map(range_class).collect::<Vec<_>>(), classes);
-        assert_eq!(
-            takes(ChargeRule::Every, &rows),
-            classes.iter().map(|c| (*c, 1)).collect::<Vec<_>>()
-        );
-        let mut stored = RangeRows::default();
-        for (row, class) in rows.into_iter().zip(classes) {
-            stored.push_plain_as(row, class);
-        }
-        assert_eq!(
-            (stored.histograms(), stored.hist_n(), stored.matched()),
-            (2.0, 4.0, true)
-        );
-        // T-Pcut-7: a level statement's carrier row is never charged; its
-        // data rows are, as before.
-        let carried = vec![
-            range(None, 5.0),
-            range(Some("built"), 9.0e6),
-            range(None, 6.0),
+        // An aggregate's rows: a unit a run, none for number 0's facts.
+        let runs = |sn, points: &[(u32, f64)]| super::super::grouped_rows::RunsRow {
+            sn,
+            points: points.to_vec(),
+        };
+        let rows = [
+            runs(0, &[(3, 3.0), (5, 9.0e6)]),
+            runs(1, &[(0, 1.0), (1, 1.0), (2, 2.0)]),
         ];
         assert_eq!(
-            takes(ChargeRule::Every, &carried)
-                .into_iter()
-                .map(|(_, n)| n)
-                .collect::<Vec<_>>(),
-            [1, 0, 1],
-            "T-Pcut-7: the carrier is uncharged under Every"
+            takes(ChargeRule::Runs, &rows),
+            vec![(RunsClass::Facts, 0), (RunsClass::Runs, 2)]
         );
         // The merged read: nothing in the drain; each copy by its charger.
         let paired = PairedSampleRow {
@@ -1055,7 +988,7 @@ mod tests {
         // A rule the row type does not read.
         let budget = SampleBudget::new(2);
         assert!(
-            range(None, 5.0)
+            runs(1, &[(0, 5.0)])
                 .take(&mut Meter::new(ChargeRule::Routed, &budget))
                 .is_err()
         );

@@ -596,6 +596,30 @@ impl<'g> KeptLabels<'g> {
             KeptLabels::AllBut(names) => !names.iter().any(|name| name == label),
         }
     }
+
+    /// What two series are matched by, under `on (labels)` or `ignoring
+    /// (labels)`: these of their labels, and whether their names too. The one
+    /// definition, for the evaluator's match at a step and for a pair whose
+    /// series are matched before they are read (issue #989 step P8b).
+    pub fn matched_by(on: bool, labels: &'g [String]) -> (Self, bool) {
+        if on {
+            let kept = KeptLabels::Only(labels);
+            (kept, kept.keeps("__name__"))
+        } else {
+            (KeptLabels::AllBut(labels), false)
+        }
+    }
+}
+
+/// Whether a matched pair's result has `label` from its own side, the "many"
+/// one under `group_left (copied)` or `group_right (copied)`: a copied label
+/// is the other side's to give, and an operator that changes what is measured
+/// (`drops_metadata`) takes the type and the unit away. The one definition,
+/// for the evaluator and for a pair whose groups are found before it is read
+/// (issue #989 step P8b).
+pub fn pair_keeps(copied: &[String], drops_metadata: bool, label: &str) -> bool {
+    let taken = drops_metadata && crate::eval::METADATA_LABEL_KEYS.contains(&label);
+    !taken && !copied.iter().any(|name| name == label)
 }
 
 /// Binary arithmetic/comparison operators. `Atan2` (issue #70, M6-07) is

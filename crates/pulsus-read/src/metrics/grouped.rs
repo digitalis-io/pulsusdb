@@ -27,10 +27,8 @@
 //!           lookup, is the members; a lookup -> the lookup inside the
 //!           statement (P4a2)
 //!         grouped::decide (shape B): gids from the members
-//!         grouped::decide_range (shape A)
-//!           any resolution -> the node's statements read the selector's
-//!                             ID statement; the resolution only says how
-//!                             many series there are, when it knows
+//!         shape::choose (shapes A and C): the selector's series are
+//!           numbered, from the naming's list or from a lookup sent first
 //!         Ok  -> render the node's statements, skip the chunk builders
 //!         Err -> fall through with the SAME resolution
 //! ```
@@ -40,8 +38,8 @@
 //! is evaluated over the pushed nodes' results as before.
 //!
 //! [`super::stage::node_verdicts`] is the **sole owner** of the overflow guard and of
-//! the feature flag: [`decide`] and [`decide_range`] re-check neither,
-//! and neither statement builder re-checks either.
+//! the feature flag: [`decide`] re-checks neither, and no statement builder
+//! does.
 //!
 //! # Where the group key is computed
 //!
@@ -53,10 +51,11 @@
 //! [`RunForm`]; only the `gids` array moves. (The label-index statement
 //! sets the key in SQL.)
 //!
-//! Shape A (issue #989 step P8a): this process numbers the node's series and
-//! their groups ([`super::series_table::Numbering`]), by the same rule; the
-//! statement reads the numbers from the table sent beside it, and each row
-//! carries its group's.
+//! Shapes A and C (issue #989 steps P8a and P8b): this process numbers the
+//! node's series and their groups ([`super::series_table::Numbering`],
+//! [`super::pair_table::PairTable`]), by the same rule; the statement reads
+//! the numbers from the tables sent beside it, and each row carries its
+//! group's.
 //!
 //! # Every shape B node is pushed
 //!
@@ -84,8 +83,8 @@ use std::sync::Arc;
 use pulsus_promql::eval::binop;
 use pulsus_promql::eval::functions::valid_quantile;
 use pulsus_promql::{
-    AggOp, Annotations, CancelToken, Grouping, InstantSample, Labels, PlanExpr, PlanParams,
-    PromqlError, PushedNode, SelectorId, group_key_of,
+    AggOp, Annotations, CancelToken, Grouping, Labels, PlanExpr, PlanParams, PromqlError,
+    PushedNode, SelectorId, group_key_of,
 };
 
 use pulsus_model::{Fingerprint, LabelSet};
@@ -566,6 +565,8 @@ pub struct RangeShape {
     /// function's window is `range_ms`.
     pub grid: Grid,
     pub range_ms: i64,
+    /// A rounded range's `asked / read` ([`range_scale`]).
+    pub scale: Option<f64>,
     pub instant: bool,
     /// Part 4: the selector's arm. Issue #18 part 2a: any level (D5).
     pub arm: Arm,
@@ -593,6 +594,9 @@ pub struct JoinShape {
     pub op: RangeAggOp,
     pub grouping: Option<Grouping>,
     pub bin: JoinOp,
+    /// Whether the operator takes the type and the unit from its result
+    /// ([`pulsus_promql::BinOp::changes_metric_schema`]).
+    pub drops_metadata: bool,
     pub bool_modifier: bool,
     pub lhs: JoinSide,
     pub rhs: JoinSide,
@@ -778,33 +782,16 @@ pub(super) fn constant_of(expr: &PlanExpr) -> Option<f64> {
     }
 }
 
-/// Issue #579: a shape-A node the database answers. Part 3: its
-/// statements read the selector's ID statement and compute the groups
-/// themselves, so nothing here depends on the resolution.
-#[derive(Debug, Clone, PartialEq)]
-pub struct RangePush {
-    pub op: RangeAggOp,
-    pub selector: SelectorId,
-    /// The selector's one metric name, when it has one: the members'
-    /// label rows are read in that name's key range.
-    pub metric_name: Option<String>,
-    pub grouping: Option<Grouping>,
-    pub grid: Grid,
-    pub range_ms: i64,
-    /// Issue #989 step P8a: the series its statement numbers, whose groups its
-    /// rows' numbers are of; `None` for a join.
-    pub table: Option<std::sync::Arc<super::series_table::SeriesTable>>,
-}
-
-/// Issue #579: a shape-A node's rows, read back.
+/// Issue #579: a node of stages the database answers, and what its rows are
+/// read by.
 #[derive(Debug, Clone)]
-pub enum RangeOutcome {
-    /// The node's answer.
-    Node(PushedNode),
-    /// The sentinel row counted this many histogram samples in the
-    /// window (F6): the answer is discarded and the selector is fetched
-    /// as it is without the push.
-    Histograms(u64),
+pub struct RangePush {
+    pub grid: Grid,
+    /// Issue #989 steps P8a and P8b: the series its statement numbers, whose
+    /// groups its rows' numbers are of.
+    pub series: std::sync::Arc<super::series_table::NodeSeries>,
+    /// The output's delayed name drop.
+    pub drop_name: bool,
 }
 
 /// D4: `by (__name__)`, whose output name the statement's group key does
@@ -900,37 +887,6 @@ pub fn members_of_groups(groups: &[super::labels::MetricSeriesGroup]) -> Vec<Mem
         .collect()
 }
 
-/// Issue #579: a shape-A node, pushed whatever the resolution. No
-/// threshold: one row per group per step is fewer rows than the raw
-/// samples for every grouping.
-pub fn decide_range(
-    shape: &RangeShape,
-    table: std::sync::Arc<super::series_table::SeriesTable>,
-) -> RangePush {
-    RangePush {
-        op: shape.op,
-        selector: shape.selector,
-        metric_name: shape.metric_name.clone(),
-        grouping: shape.grouping.clone(),
-        grid: shape.grid,
-        range_ms: shape.range_ms,
-        table: Some(table),
-    }
-}
-
-/// Issue #579 part 3: whether a shape-A row is the sentinel that counts
-/// the window's histogram samples — the one key no series' labels make,
-/// [`super::render::grouped::HISTOGRAM_SENTINEL_KEY`].
-pub fn is_histogram_sentinel(gid: &[(String, String)]) -> bool {
-    matches!(gid, [(k, v)] if k.is_empty() && v.is_empty())
-}
-
-/// Issue #810 (D9): whether a row carries `hist_n`,
-/// [`super::render::grouped::HIST_N_SENTINEL_KEY`].
-pub fn is_hist_n_sentinel(gid: &[(String, String)]) -> bool {
-    matches!(gid, [(k, v)] if k.is_empty() && v == "hist_n")
-}
-
 /// Issue #904 part 6: a shape-B node's push from the group keys its one
 /// statement computed (`keys_json`, `toJSONString(keys)`, indexed by group
 /// id) and its runs, `(gid, gi_start, gi_end, agg, flags)`. A key's
@@ -1010,39 +966,10 @@ pub fn push_from_mem(
     ))
 }
 
-/// Issue #989 step 5.1: what a range row is, by its key: one of the
-/// sentinels, or a value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RangeClass {
-    /// P3-cut: a level statement's carrier, the built point its scan saw.
-    Built(i64),
-    HistSentinel,
-    HistNSentinel,
-    MatchSentinel,
-    Value,
-}
-
-/// A range row's class, by its key, in the order `push_plain` tested them.
-pub fn range_class(row: &super::grouped_rows::RangeAggRow) -> RangeClass {
-    let gid = row.gid.as_slice();
-    if is_built_sentinel(gid) {
-        // A point in milliseconds, written as a whole Float64.
-        RangeClass::Built(row.agg.unwrap_or(0.0) as i64)
-    } else if is_histogram_sentinel(gid) {
-        RangeClass::HistSentinel
-    } else if is_hist_n_sentinel(gid) {
-        RangeClass::HistNSentinel
-    } else if is_match_sentinel(gid) {
-        RangeClass::MatchSentinel
-    } else {
-        RangeClass::Value
-    }
-}
-
 /// Issue #989 step P8a: a row of an aggregate's statement, by what it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunsClass {
-    /// Number 0's: counts and built times.
+    /// Number 0's: counts, built times and the steps a match is wrong at.
     Facts,
     /// A number's runs.
     Runs,
@@ -1056,103 +983,24 @@ pub fn runs_class(row: &super::grouped_rows::RunsRow) -> RunsClass {
     }
 }
 
-/// P3-cut: whether a row is a level statement's carrier,
-/// [`super::render::grouped::BUILT_SENTINEL_KEY`].
-pub fn is_built_sentinel(gid: &[(String, String)]) -> bool {
-    matches!(gid, [(k, v)] if k.is_empty() && v == "built")
-}
-
-/// Issue #579 part 5: whether a row is S3c's matching sentinel,
-/// [`super::render::grouped::MATCH_SENTINEL_KEY`].
-pub fn is_match_sentinel(gid: &[(String, String)]) -> bool {
-    matches!(gid, [(k, v)] if k.is_empty() && v == "match")
-}
-
-/// Issue #579: a shape-A node's rows read into the node's answer. `chunks`
-/// is `(0, rows)` of the node's one statement, or empty. Each row's `gid`
-/// is its group's labels; the groups are output in label order,
-/// `aggregate_reduce`'s own.
-/// Issue #989 step 1 (the OOM fix): one data cell of a pushed range node:
-/// its group in the node's key table, its grid index and its value.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct RangeCell {
-    pub group: u32,
-    pub gi: u32,
-    pub value: f64,
-}
-
-/// Issue #989 step 1 (the OOM fix): a pushed range statement's rows, read
-/// compactly as they arrive: a key table (group → one shared [`Labels`])
-/// and one 16-byte [`RangeCell`] per data row, with the sentinels' counts.
-/// A row interns its key on arrival and its own vector is dropped: no row's
-/// labels are kept or copied per row. An aggregate over a range function has
-/// neither: its rows are runs, by number (step P8a).
+/// The rows of a statement written from stages (issue #989 step P8a), read as
+/// they arrive: each number's runs, and number 0's facts.
 #[derive(Debug, Default)]
 pub struct RangeRows {
-    keys: HashMap<u32, Labels>,
-    /// A plain row's key → its group, so a repeated key is one group.
-    intern: HashMap<Vec<(String, String)>, u32>,
-    cells: Vec<RangeCell>,
     histograms: f64,
     hist_n: f64,
-    /// Issue #989 step P2: the first step, in grid order, at which the
-    /// matching sentinel came, stored plus one.
-    first_bad: Option<std::num::NonZeroU32>,
-    /// P3-cut: the least point of the carrier rows that came.
+    /// Issue #989 step P8b: the first step, in grid order, at which a match
+    /// is wrong.
+    first_bad: Option<u32>,
+    /// P3-cut: the least point its levels are built to.
     built: Option<i64>,
-    /// A data row came with no value: refused when the node is read.
-    null_agg: bool,
-    /// Issue #989 step P8a: the runs of a statement written from stages, and
-    /// each number's place among them.
+    /// The runs, and each number's place among them.
     spans: Vec<pulsus_promql::Span>,
     places: Vec<(u32, std::ops::Range<u32>)>,
 }
 
 impl RangeRows {
-    /// Takes one `gid, gi, agg` row: a sentinel's count, or a data cell in
-    /// its key's group, the key interned the first time it is seen.
-    pub fn push_plain(&mut self, row: super::grouped_rows::RangeAggRow) {
-        let class = range_class(&row);
-        self.push_plain_as(row, class);
-    }
-
-    /// Issue #989 step 5.1: [`Self::push_plain`] with the row's class
-    /// already taken ([`range_class`]).
-    pub fn push_plain_as(&mut self, row: super::grouped_rows::RangeAggRow, class: RangeClass) {
-        match class {
-            RangeClass::Built(b) => self.built = Some(self.built.map_or(b, |x| x.min(b))),
-            RangeClass::HistSentinel => self.histograms += row.agg.unwrap_or(0.0),
-            RangeClass::HistNSentinel => self.hist_n += row.agg.unwrap_or(0.0),
-            RangeClass::MatchSentinel => {
-                let at = std::num::NonZeroU32::new(row.gi.saturating_add(1));
-                self.first_bad = self.first_bad.min(at).or(self.first_bad).or(at);
-            }
-            RangeClass::Value => {
-                let Some(value) = row.agg else {
-                    self.null_agg = true;
-                    return;
-                };
-                let group = match self.intern.get(&row.gid) {
-                    Some(g) => *g,
-                    None => {
-                        let group = self.intern.len() as u32;
-                        self.keys
-                            .insert(group, Labels::new(row.gid.iter().cloned()));
-                        self.intern.insert(row.gid, group);
-                        group
-                    }
-                };
-                self.cells.push(RangeCell {
-                    group,
-                    gi: row.gi,
-                    value,
-                });
-            }
-        }
-    }
-
-    /// Issue #989 step P8a: takes one number's runs, or the facts, of a node
-    /// of `points` steps.
+    /// Takes one number's runs, or the facts, of a node of `points` steps.
     pub fn push_runs_as(
         &mut self,
         row: super::grouped_rows::RunsRow,
@@ -1163,7 +1011,9 @@ impl RangeRows {
         match class {
             RunsClass::Facts => {
                 for (gi, value) in row.points {
-                    if gi == points {
+                    if gi < points {
+                        self.first_bad = Some(self.first_bad.map_or(gi, |bad| bad.min(gi)));
+                    } else if gi == points {
                         self.built = Some(self.built.map_or(value as i64, |b| b.min(value as i64)));
                     } else if gi == points + NODE_HISTOGRAMS {
                         self.histograms += value;
@@ -1180,7 +1030,7 @@ impl RangeRows {
         }
     }
 
-    /// The histogram sentinel's count (F6).
+    /// How many histogram samples the node's own series have (F6).
     pub fn histograms(&self) -> f64 {
         self.histograms
     }
@@ -1190,30 +1040,14 @@ impl RangeRows {
         self.hist_n
     }
 
-    /// P3-cut: the least built point of the carrier rows that came, if any.
+    /// P3-cut: the least point its levels are built to, if a scan said one.
     pub fn built(&self) -> Option<i64> {
         self.built
     }
 
-    /// Whether a step raised the vector match's error (part 5, F12).
-    pub fn matched(&self) -> bool {
-        self.first_bad.is_some()
-    }
-
-    /// Issue #989 step P2: the first grid index at which the matching
-    /// sentinel came.
+    /// The first grid index at which a match is wrong (F12).
     pub fn first_bad(&self) -> Option<u32> {
-        self.first_bad.map(|n| n.get() - 1)
-    }
-
-    /// No data cell and no count.
-    pub fn is_empty(&self) -> bool {
-        self.cells.is_empty()
-            && self.histograms == 0.0
-            && self.hist_n == 0.0
-            && self.first_bad.is_none()
-            && self.places.is_empty()
-            && !self.null_agg
+        self.first_bad
     }
 }
 
@@ -1223,126 +1057,35 @@ pub fn observed(carrier: Option<i64>, lo: i64) -> i64 {
     carrier.unwrap_or(lo)
 }
 
-/// Issue #989 step 1 (the OOM fix): the node from compact rows, the one
-/// decoder every pushed range statement's rows go through. Each step's
-/// samples are in label order and share their group's one [`Labels`].
-pub fn range_rows_node(
-    push: &RangePush,
-    rows: RangeRows,
-    drop_name: bool,
-    cancel: &CancelToken,
-) -> Result<RangeOutcome, PromqlError> {
-    if rows.null_agg {
-        return Err(PromqlError::Unsupported {
-            construct: "a NULL aggregate in a pushed node's row".to_string(),
-        });
-    }
-    if rows.histograms > 0.0 {
-        return Ok(RangeOutcome::Histograms(rows.histograms as u64));
-    }
+/// The node's answer from its rows, its groups in label order: their numbers'
+/// order, but where two parts of a number make a group ([`NodeSeries`]).
+///
+/// [`NodeSeries`]: super::series_table::NodeSeries
+pub fn range_rows_node(push: &RangePush, rows: RangeRows) -> PushedNode {
     let RangeRows {
-        keys,
-        cells,
         mut spans,
         mut places,
         ..
     } = rows;
-    if let Some(table) = &push.table {
-        let (start_ms, step_ms) = push.grid.answered();
-        places.sort_unstable_by_key(|(sn, _)| *sn);
-        spans.shrink_to_fit();
-        let series = places
-            .into_iter()
-            .map(|(sn, place)| (table.group(sn), None, drop_name, place));
-        return Ok(RangeOutcome::Node(PushedNode {
-            start_ms,
-            step_ms,
-            answer: pulsus_promql::NodeAnswer::Spans(Box::new(pulsus_promql::SpanSeries::of_runs(
-                push.grid.points,
-                spans,
-                series,
-            ))),
-            annotations: Annotations::new(),
-        }));
-    }
+    places.sort_unstable_by_key(|(number, _)| *number);
+    spans.shrink_to_fit();
+    let groups = places
+        .into_iter()
+        .map(|(number, place)| (push.series.group(number), None, push.drop_name, place));
+    let answer = if push.series.in_label_order() {
+        pulsus_promql::SpanSeries::of_runs(push.grid.points, spans, groups)
+    } else {
+        let mut groups: Vec<_> = groups.collect();
+        groups.sort_by(|(one, ..), (other, ..)| one.cmp(other));
+        pulsus_promql::SpanSeries::of_runs(push.grid.points, spans, groups.into_iter())
+    };
     let (start_ms, step_ms) = push.grid.answered();
-    let points = push.grid.points as usize;
-    // `aggregate_reduce`'s output order: by labels. The name is never part
-    // of a shape-A key (F4).
-    let mut order: Vec<u32> = keys.keys().copied().collect();
-    order.sort_by(|a, b| keys[a].cmp(&keys[b]));
-    let position: HashMap<u32, u32> = order
-        .iter()
-        .enumerate()
-        .map(|(i, g)| (*g, i as u32))
-        .collect();
-    let mut by_step: Vec<Vec<(u32, u32, f64)>> = vec![Vec::new(); points];
-    for (index, cell) in cells.into_iter().enumerate() {
-        if index % 65_536 == 0 && cancel.is_cancelled() {
-            return Err(PromqlError::Cancelled);
-        }
-        let gi = cell.gi as usize;
-        // Unreachable: `gi` is below the node's points.
-        if gi >= points {
-            continue;
-        }
-        let pos = *position
-            .get(&cell.group)
-            .ok_or_else(|| PromqlError::Unsupported {
-                construct: format!("a row of group {} with no key", cell.group),
-            })?;
-        by_step[gi].push((pos, cell.group, cell.value));
-    }
-    let mut steps = Vec::with_capacity(points);
-    for (gi, mut cell) in by_step.into_iter().enumerate() {
-        if gi % 1_024 == 0 && cancel.is_cancelled() {
-            return Err(PromqlError::Cancelled);
-        }
-        cell.sort_by_key(|(pos, _, _)| *pos);
-        let t_ms = start_ms + gi as i64 * step_ms;
-        steps.push(
-            cell.into_iter()
-                .map(|(_, group, value)| InstantSample {
-                    labels: keys[&group].clone(),
-                    metric_name: None,
-                    // The group's verdict is the OR of its members': a
-                    // range function's, `true`; shape C's, its operator's
-                    // (part 4, plan section 5.3).
-                    drop_name,
-                    t_ms,
-                    v: value,
-                    h: None,
-                })
-                .collect(),
-        );
-    }
-    Ok(RangeOutcome::Node(PushedNode {
+    PushedNode {
         start_ms,
         step_ms,
-        answer: pulsus_promql::NodeAnswer::Steps(steps),
+        answer: pulsus_promql::NodeAnswer::Spans(Box::new(answer)),
         annotations: Annotations::new(),
-    }))
-}
-
-/// Issue #579: a shape-A node's rows, read back: `chunks` of `(first grid
-/// index, rows)`, read through [`range_rows_node`].
-pub fn range_node(
-    push: &RangePush,
-    chunks: Vec<(u32, Vec<super::grouped_rows::RangeAggRow>)>,
-    drop_name: bool,
-    cancel: &CancelToken,
-) -> Result<RangeOutcome, PromqlError> {
-    let mut rows = RangeRows::default();
-    for (g0, chunk) in chunks {
-        if cancel.is_cancelled() {
-            return Err(PromqlError::Cancelled);
-        }
-        for mut row in chunk {
-            row.gi += g0;
-            rows.push_plain(row);
-        }
     }
-    range_rows_node(push, rows, drop_name, cancel)
 }
 
 /// Issue #579: a shape-B node's runs, folded into the node's answer, held
@@ -1776,7 +1519,9 @@ mod tests {
             .collect()
     }
 
-    use pulsus_promql::{DEFAULT_LOOKBACK_MS, Point, QueryValue, RangeSeries, parse};
+    use pulsus_promql::{
+        DEFAULT_LOOKBACK_MS, InstantSample, Point, QueryValue, RangeSeries, parse,
+    };
 
     fn params(start_ms: i64, end_ms: i64, step_ms: i64) -> PlanParams {
         PlanParams {
@@ -3342,69 +3087,6 @@ mod tests {
         );
     }
 
-    /// **T-P7b-3**: a node is answered at the request's times: a shifted
-    /// grid's rows at its steps, a pinned grid's one row at every step.
-    #[test]
-    fn t_p7b_3_an_answer_stands_at_the_requests_times() {
-        let grid = |later_ms, points| Grid {
-            start_ms: 1_000,
-            step_ms: 10,
-            points,
-            lookback_ms: 5,
-            later_ms,
-        };
-        let cancel = CancelToken::never();
-        let of_runs = |grid: Grid| {
-            let mut push = decide(&shape_for("sum(m)"), &resolution(&[(1, &[])]), grid);
-            push.grid = grid;
-            let run = Run {
-                gid: 0,
-                gi_start: 0,
-                gi_end: grid.points - 1,
-                agg: 2.5,
-                flags: Some(FLOAT_FLAG),
-            };
-            instant_node(&push, vec![vec![run]], &cancel).expect("a node")
-        };
-        let of_rows = |grid: Grid| {
-            let push = RangePush {
-                op: RangeAggOp::Sum,
-                selector: 0,
-                metric_name: None,
-                grouping: None,
-                grid,
-                range_ms: 5,
-                table: None,
-            };
-            let rows = (0..grid.points)
-                .map(|gi| super::super::grouped_rows::RangeAggRow {
-                    gid: Vec::new(),
-                    gi,
-                    agg: Some(2.5),
-                })
-                .collect();
-            node_of(range_node(&push, vec![(0, rows)], true, &cancel).expect("a node"))
-        };
-        let read = |node: &PushedNode, t_ms: i64| {
-            let vector = node.vector_at(t_ms, &mut pulsus_promql::NodeCursors::default());
-            vector.map(|vector| vector.iter().map(|s| (s.t_ms, s.v)).collect::<Vec<_>>())
-        };
-        for node in [of_runs(grid(Some(500), 3)), of_rows(grid(Some(500), 3))] {
-            assert_eq!(node.vectors().len(), 3);
-            assert_eq!(read(&node, 1_500), Some(vec![(1_500, 2.5)]));
-            assert_eq!(read(&node, 1_520), Some(vec![(1_520, 2.5)]));
-            for outside in [1_000, 1_490, 1_505, 1_530] {
-                assert_eq!(read(&node, outside), None, "{outside}");
-            }
-        }
-        for node in [of_runs(grid(None, 1)), of_rows(grid(None, 1))] {
-            assert_eq!(node.vectors().len(), 1);
-            for step in [-5, 0, 1_000, 987_654_321] {
-                assert_eq!(read(&node, step), Some(vec![(step, 2.5)]), "{step}");
-            }
-        }
-    }
-
     /// **T-P7b-4**: a shift that takes a time past what the database's
     /// arithmetic holds is declined, as an unshifted request's is.
     #[test]
@@ -3781,220 +3463,6 @@ mod tests {
         let plan = plan_of(ISSUE_QUERY, plan_params);
         assert!(pushed_nodes(&plan, &plan_params, false).is_empty());
         assert!(node_verdicts(&plan, &plan_params, false, &HashMap::new()).is_empty());
-    }
-
-    fn range_shape_for(query: &str) -> RangeShape {
-        match nodes(query, range_params())
-            .into_iter()
-            .next()
-            .map(|n| n.kind)
-        {
-            Some(Stage::Range(r)) => r,
-            other => panic!("{query} is not shape A: {other:?}"),
-        }
-    }
-
-    /// Issue #579 part 3: a shape-A node is pushed whatever the resolution
-    /// — the statement reads the selector's ID statement — and carries the
-    /// selector's name and grouping for it.
-    #[test]
-    fn a_range_node_is_pushed_without_a_member_list() {
-        let pushed = range_shape_for("sum by (mode) (rate(m[5m]))");
-        let push = decide_range(
-            &pushed,
-            super::super::series_table::Numbering::new(None, 0)
-                .finish()
-                .into(),
-        );
-        assert_eq!(push.metric_name.as_deref(), Some("m"));
-        assert_eq!(
-            push.grouping,
-            Some(Grouping {
-                without: false,
-                labels: vec!["mode".to_string()],
-            })
-        );
-        assert_eq!(push.op, RangeAggOp::Sum);
-        assert_eq!(push.range_ms, 300_000);
-        assert_eq!(push.grid, pushed.grid);
-    }
-
-    fn range_push(points: u32) -> RangePush {
-        RangePush {
-            op: RangeAggOp::Sum,
-            selector: 0,
-            metric_name: Some("m".to_string()),
-            grouping: None,
-            grid: Grid {
-                start_ms: 1_000,
-                step_ms: 10,
-                points,
-                lookback_ms: DEFAULT_LOOKBACK_MS,
-                later_ms: Some(0),
-            },
-            range_ms: 300_000,
-            table: None,
-        }
-    }
-
-    fn row(mode: &str, gi: u32, agg: f64) -> super::super::grouped_rows::RangeAggRow {
-        super::super::grouped_rows::RangeAggRow {
-            gid: vec![("mode".to_string(), mode.to_string())],
-            gi,
-            agg: Some(agg),
-        }
-    }
-
-    fn sentinel(agg: f64) -> super::super::grouped_rows::RangeAggRow {
-        super::super::grouped_rows::RangeAggRow {
-            gid: vec![(String::new(), String::new())],
-            gi: 0,
-            agg: Some(agg),
-        }
-    }
-
-    /// Issue #989 step 1: a node as `(labels, time, value bits, drop_name)`
-    /// per step.
-    #[allow(clippy::type_complexity)]
-    fn flat(node: &PushedNode) -> Vec<Vec<(Vec<(String, String)>, i64, u64, bool)>> {
-        node.vectors()
-            .iter()
-            .map(|step| {
-                step.iter()
-                    .map(|s| (s.labels.0.to_vec(), s.t_ms, s.v.to_bits(), s.drop_name))
-                    .collect()
-            })
-            .collect()
-    }
-
-    /// The node U1-6's and U1-7's rows make, written out by hand: two
-    /// steps of `range_push(2)` (1,000 and 1,010 ms), `mode="idle"` then
-    /// `mode="user"` in each, `drop_name` set.
-    #[allow(clippy::type_complexity)]
-    fn two_modes() -> Vec<Vec<(Vec<(String, String)>, i64, u64, bool)>> {
-        let mode = |m: &str| vec![("mode".to_string(), m.to_string())];
-        vec![
-            vec![
-                (mode("idle"), 1_000, 3.0f64.to_bits(), true),
-                (mode("user"), 1_000, 1.0f64.to_bits(), true),
-            ],
-            vec![
-                (mode("idle"), 1_010, 5.0f64.to_bits(), true),
-                (mode("user"), 1_010, 2.0f64.to_bits(), true),
-            ],
-        ]
-    }
-
-    fn node_of(outcome: RangeOutcome) -> PushedNode {
-        match outcome {
-            RangeOutcome::Node(node) => node,
-            other => panic!("{other:?}"),
-        }
-    }
-
-    /// **U1-7 (issue #989 step 1, the OOM fix)**: plain rows, each key
-    /// interned as it arrives, read through the production decoder give the
-    /// node written out by hand; the sentinels' counts are read back.
-    #[test]
-    fn u1_7_compact_rows_read_as_the_node() {
-        let push = range_push(2);
-        let mut plain = RangeRows::default();
-        for cell_row in [
-            row("user", 1, 2.0),
-            row("idle", 0, 3.0),
-            row("user", 0, 1.0),
-            row("idle", 1, 5.0),
-            sentinel(0.0),
-        ] {
-            plain.push_plain(cell_row);
-        }
-        let node =
-            node_of(range_rows_node(&push, plain, true, &CancelToken::never()).expect("read"));
-        assert_eq!(flat(&node), two_modes());
-        let mut counted = RangeRows::default();
-        counted.push_plain(sentinel(4.0));
-        counted.push_plain(super::super::grouped_rows::RangeAggRow {
-            gid: vec![(String::new(), "hist_n".to_string())],
-            gi: 0,
-            agg: Some(7.0),
-        });
-        assert_eq!(
-            (counted.histograms(), counted.hist_n(), counted.matched()),
-            (4.0, 7.0, false)
-        );
-    }
-
-    /// Rows are placed by `(gid, gi)`, never by position; the sentinel is
-    /// picked out by its key wherever it arrives; each step's vector is in
-    /// label order, carries the step's time and `drop_name`; and a chunk's
-    /// `gi` is offset by its first grid index.
-    #[test]
-    fn range_rows_are_placed_by_group_and_index() {
-        // "user" arrives first: the output order is the labels', not the
-        // rows'.
-        let push = range_push(4);
-        let chunks = vec![
-            (
-                0,
-                vec![
-                    sentinel(0.0),
-                    row("user", 1, 2.0),
-                    row("idle", 0, 3.0),
-                    row("user", 0, 1.0),
-                ],
-            ),
-            (2, vec![row("idle", 1, 5.0), sentinel(0.0)]),
-        ];
-        let RangeOutcome::Node(node) =
-            range_node(&push, chunks, true, &CancelToken::never()).expect("read")
-        else {
-            panic!("no histogram sample was counted");
-        };
-        assert_eq!((node.start_ms, node.step_ms), (1_000, 10));
-        let got: Vec<Vec<(String, i64, u64, bool)>> = node
-            .vectors()
-            .iter()
-            .map(|vector| {
-                vector
-                    .iter()
-                    .map(|sample| {
-                        (
-                            sample.labels.get("mode").unwrap_or("").to_string(),
-                            sample.t_ms,
-                            sample.v.to_bits(),
-                            sample.drop_name,
-                        )
-                    })
-                    .collect()
-            })
-            .collect();
-        assert_eq!(
-            got,
-            vec![
-                vec![
-                    ("idle".to_string(), 1_000, 3.0f64.to_bits(), true),
-                    ("user".to_string(), 1_000, 1.0f64.to_bits(), true),
-                ],
-                vec![("user".to_string(), 1_010, 2.0f64.to_bits(), true)],
-                vec![],
-                vec![("idle".to_string(), 1_030, 5.0f64.to_bits(), true)],
-            ]
-        );
-    }
-
-    /// F6: any chunk's sentinel counting a histogram sample discards the
-    /// node's answer.
-    #[test]
-    fn a_sentinel_counting_histograms_discards_the_answer() {
-        let push = range_push(2);
-        let chunks = vec![
-            (0, vec![row("user", 0, 1.0), sentinel(0.0)]),
-            (1, vec![sentinel(20.0)]),
-        ];
-        match range_node(&push, chunks, true, &CancelToken::never()).expect("read") {
-            RangeOutcome::Histograms(n) => assert_eq!(n, 20),
-            RangeOutcome::Node(n) => panic!("histograms were counted, got {n:?}"),
-        }
     }
 
     /// A shape-B node's runs become one vector per grid index, with the
@@ -4503,47 +3971,6 @@ mod tests {
         );
     }
 
-    /// **U-P2-2 (issue #989 step P2): the first bad step is the least grid
-    /// index of the matching sentinel's rows, in any arrival order; the
-    /// rows keep their size** (step P8a: + a node's runs and their places).
-    #[test]
-    fn u_p2_2_the_first_bad_step_is_the_least() {
-        let row = |gid: &[(&str, &str)], gi: u32, agg: Option<f64>| {
-            super::super::grouped_rows::RangeAggRow {
-                gid: gid
-                    .iter()
-                    .map(|(k, v)| (k.to_string(), v.to_string()))
-                    .collect(),
-                gi,
-                agg,
-            }
-        };
-        let mut rows = RangeRows::default();
-        rows.push_plain(row(&[("job", "x")], 0, Some(1.0)));
-        assert_eq!((rows.matched(), rows.first_bad()), (false, None));
-        for gi in [9, 4, 6] {
-            rows.push_plain(row(&[("", "match")], gi, Some(f64::NAN)));
-        }
-        assert_eq!((rows.matched(), rows.first_bad()), (true, Some(4)));
-        let mut zero = RangeRows::default();
-        zero.push_plain(row(&[("", "match")], 0, Some(f64::NAN)));
-        assert_eq!(zero.first_bad(), Some(0));
-        assert_eq!(std::mem::size_of::<RangeRows>(), RANGE_ROWS_SIZE);
-    }
-
-    /// `RangeRows`'s size: the entry's (881f2e7d), 160, and step P8a's two
-    /// vectors.
-    const RANGE_ROWS_SIZE: usize = 208;
-
-    /// **U3 (issue #579 part 5): the match sentinel is its own key.**
-    #[test]
-    fn the_match_sentinel_is_its_own_key() {
-        let kv = |k: &str, v: &str| vec![(k.to_string(), v.to_string())];
-        assert!(is_match_sentinel(&kv("", "match")));
-        assert!(!is_match_sentinel(&kv("", "")));
-        assert!(!is_match_sentinel(&kv("role", "match")));
-    }
-
     /// **U3 (issue #904 part 6): the statement's group keys become the
     /// push's groups**, a `__name__` pair as the name channel, and each run
     /// keeps its group id.
@@ -4593,55 +4020,6 @@ mod tests {
                 (0, 0, 2, 3.0f64.to_bits(), None),
                 (1, 1, 1, 1.0f64.to_bits(), None)
             ]
-        );
-    }
-
-    /// **T-Pcut-7** (grouped.rs): a level statement's carrier rows, among
-    /// its data rows. (a) Two carriers: the least is the node's point, and
-    /// neither is a data cell or a count. (b) None: no point. (c)
-    /// [`observed`]: the carrier's point, else `lo`.
-    #[test]
-    fn t_pcut_7_the_carrier_sets_the_point_and_is_no_cell() {
-        use crate::metrics::grouped_rows::RangeAggRow;
-        let carrier = |b: f64| RangeAggRow {
-            gid: vec![(String::new(), "built".to_string())],
-            gi: 5,
-            agg: Some(b),
-        };
-        let data = |gi: u32| RangeAggRow {
-            gid: vec![("i".to_string(), "a".to_string())],
-            gi,
-            agg: Some(1.5),
-        };
-        // (a)
-        let mut rows = RangeRows::default();
-        for row in [
-            data(0),
-            carrier(7_200_000.),
-            data(1),
-            carrier(3_600_000.),
-            data(2),
-        ] {
-            rows.push_plain(row);
-        }
-        assert_eq!(rows.built(), Some(3_600_000), "(a) the least carrier");
-        assert_eq!(rows.cells.len(), 3, "(a) the data rows alone are cells");
-        assert_eq!(
-            (rows.histograms(), rows.hist_n(), rows.matched()),
-            (0.0, 0.0, false),
-            "(a) a carrier is no count"
-        );
-        assert_eq!(rows.keys.len(), 1, "(a) one group, the data rows'");
-        // (b)
-        let mut none = RangeRows::default();
-        none.push_plain(data(0));
-        assert_eq!(none.built(), None, "(b) no carrier, no point");
-        // (c)
-        assert_eq!(observed(None, 1_000), 1_000, "(c) no run row: lo");
-        assert_eq!(
-            observed(Some(5_000), 1_000),
-            5_000,
-            "(c) the carrier's point"
         );
     }
 }

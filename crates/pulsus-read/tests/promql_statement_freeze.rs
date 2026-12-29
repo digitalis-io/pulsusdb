@@ -317,6 +317,7 @@ fn render() -> String {
                     emit(
                         &mut out,
                         &render::stages::fold_statement(&render::stages::FoldSql {
+                            grid: shape.grid,
                             side: render::grouped::SideSql {
                                 tenant: &no_tenant(),
                                 samples_table: SAMPLES,

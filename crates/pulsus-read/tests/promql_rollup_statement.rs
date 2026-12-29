@@ -556,7 +556,15 @@ fn staged(fx: &Fixture, case: &Case) -> (String, SeriesTable) {
     let suffix = if case.dist { "_dist" } else { "" };
     let level = format!("metric_samples_{}s{suffix}", case.res / 1000);
     let hist_parts = hist_part(Set::Table(names::TableName::Lhs), window);
+    let grid = Grid {
+        start_ms: start,
+        step_ms: case.step,
+        points: case.points,
+        lookback_ms: 300_000,
+        later_ms: Some(0),
+    };
     let text = stages::fold_statement(&stages::FoldSql {
+        grid,
         side: SideSql {
             tenant: &tenant,
             samples_table: "metric_samples",
@@ -569,13 +577,7 @@ fn staged(fx: &Fixture, case: &Case) -> (String, SeriesTable) {
             func: case.func,
             range_ms: case.range,
             scale: case.scale,
-            grid: Grid {
-                start_ms: start,
-                step_ms: case.step,
-                points: case.points,
-                lookback_ms: 300_000,
-                later_ms: Some(0),
-            },
+            grid,
             window,
             level: Some(LevelRead {
                 use_: pulsus_promql::RollupUse::Counter,
@@ -937,6 +939,7 @@ async fn l4_every_statement_folds_its_members_in_id_order() {
     let table = table.finish();
     let hist_parts = hist_part(Set::Table(names::TableName::Lhs), window);
     let sql = stages::fold_statement(&stages::FoldSql {
+        grid,
         side: SideSql {
             tenant: &tenant,
             samples_table: "metric_samples",

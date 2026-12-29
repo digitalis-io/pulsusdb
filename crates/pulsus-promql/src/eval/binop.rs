@@ -16,7 +16,7 @@ use pulsus_model::{FloatHistogram, FloatHistogramOpError};
 use super::quote::go_quote;
 use crate::annotations::{Annotations, messages};
 use crate::error::PromqlError;
-use crate::plan::{BinOp, FillValues, Group, Matching, SetOp};
+use crate::plan::{BinOp, FillValues, Group, KeptLabels, Matching, SetOp, pair_keeps};
 use crate::value::{InstantSample, Labels};
 
 fn apply_arith(op: BinOp, left: f64, right: f64) -> f64 {
@@ -473,14 +473,9 @@ pub(super) type MatchKey = (Labels, Option<String>);
 /// Builds one side's [`MatchKey`] for [`vector_vector`]. See that type's
 /// own doc for the `__name__`-participation rule.
 fn matching_key(labels: &Labels, metric_name: &Option<String>, matching: &Matching) -> MatchKey {
-    let ordinary = if matching.on {
-        labels.only(&matching.labels)
-    } else {
-        labels.without(&matching.labels)
-    };
-    let name_participates = matching.on && matching.labels.iter().any(|l| l == "__name__");
-    let name_component = name_participates.then(|| metric_name.clone().unwrap_or_default());
-    (ordinary, name_component)
+    let (kept, by_name) = KeptLabels::matched_by(matching.on, &matching.labels);
+    let name_component = by_name.then(|| metric_name.clone().unwrap_or_default());
+    (labels.kept(kept), name_component)
 }
 
 /// Issue #37 code-review finding 3 (CONFIRM): whether `__name__` survives
@@ -658,6 +653,15 @@ impl MatchState {
     }
 }
 
+/// Leaves `labels` those a pair's result has of its own side
+/// ([`pair_keeps`]). Issue #964: copied only when one is there to remove.
+pub(super) fn keep_own(labels: &mut Labels, copied: &[String], drops_metadata: bool) {
+    let keeps = |label: &str| pair_keeps(copied, drops_metadata, label);
+    if labels.0.iter().any(|(label, _)| !keeps(label)) {
+        labels.make_mut().retain(|(label, _)| keeps(label));
+    }
+}
+
 /// One matched (or filled) pair — the port of upstream `VectorBinop`'s
 /// `doBinOp` + `resultMetric` (engine.go @ 40af9c2). `ls` is always the
 /// post-swap lhs (the "many" side under `group_*`), `rs` the post-swap
@@ -738,21 +742,10 @@ fn emit_pair(
         };
         (ls.labels.clone(), name)
     };
-    if immediate_drop {
-        // `Metadata{}.SetToLabels` deletes `__type__`/`__unit__` too —
-        // the single metadata drop that stays eager under delayed
-        // removal (see `eval::METADATA_LABEL_KEYS`'s doc).
-        // Issue #964: copied only when a metadata label is there to remove.
-        if labels
-            .0
-            .iter()
-            .any(|(k, _)| super::METADATA_LABEL_KEYS.contains(&k.as_str()))
-        {
-            labels
-                .make_mut()
-                .retain(|(k, _)| !super::METADATA_LABEL_KEYS.contains(&k.as_str()));
-        }
-    }
+    // `Metadata{}.SetToLabels` deletes `__type__`/`__unit__` too — the single
+    // metadata drop that stays eager under delayed removal (see
+    // `eval::METADATA_LABEL_KEYS`'s doc).
+    keep_own(&mut labels, ctx.include.unwrap_or(&[]), immediate_drop);
     if let Some(include) = ctx.include {
         for ln in include {
             if ln == "__name__" {
@@ -760,13 +753,12 @@ fn emit_pair(
                 // side's name through the metric-name channel, never a
                 // `Labels` entry (that type's own invariant).
                 metric_name = rs.metric_name.clone().filter(|n| !n.is_empty());
-            } else {
-                match rs.labels.get(ln) {
-                    // Upstream `rhs.Get(ln)` treats an empty value as
-                    // absent (`if v != ""`).
-                    Some(v) if !v.is_empty() => labels.set(ln.clone(), v.to_string()),
-                    _ => labels = labels.without(std::slice::from_ref(ln)),
-                }
+            } else if let Some(v) = rs.labels.get(ln)
+                // Upstream `rhs.Get(ln)` treats an empty value as absent
+                // (`if v != ""`).
+                && !v.is_empty()
+            {
+                labels.set(ln.clone(), v.to_string());
             }
         }
     }

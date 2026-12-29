@@ -803,7 +803,7 @@ fn number_text(number: f64) -> impl std::fmt::Display {
 /// `left op right` for a join's pair and for a number inside an aggregate:
 /// the value, and for a comparison without `bool`, which passes `passed` on,
 /// the test it is kept by.
-fn binary_value(
+pub(super) fn binary_value(
     op: JoinOp,
     bool_modifier: bool,
     left: &str,
@@ -2436,15 +2436,18 @@ pub const HIST_N_SENTINEL_KEY: &str = "CAST([('', 'hist_n')], 'Array(Tuple(Strin
 /// P3-cut: the fold's readout, and with a carrier, on the carrier's group
 /// (`gi = grid_n`) the least point its rows carry, never the op's fold.
 pub(super) fn agg_with_carrier(op: RangeAggOp, carrier: bool) -> String {
-    let agg = range_agg_expression(op);
     if !carrier {
-        return agg;
+        return range_agg_expression(op);
     }
+    agg_with_fact(op, pick("agg0", "arrayMin(vs)", CARRIER_GI))
+}
+
+/// Issue #989 step P8b: the fold's readout named `agg0`, and `told`, which
+/// chooses between it and what a row of no group holds.
+pub(super) fn agg_with_fact(op: RangeAggOp, told: impl std::fmt::Display) -> String {
+    let agg = range_agg_expression(op);
     let agg0 = agg.strip_suffix(" AS agg").expect("the readout names agg");
-    format!(
-        "{agg0} AS agg0,\n  {} AS agg",
-        pick("agg0", "arrayMin(vs)", CARRIER_GI)
-    )
+    format!("{agg0} AS agg0,\n  {told} AS agg")
 }
 
 /// The groups stage a join's statements share: `inner` gives `gid, rank, gi,
@@ -3533,6 +3536,7 @@ mod tests {
     ) -> String {
         let window = range_window(grid, 300_000);
         fold_statement(&FoldSql {
+            grid,
             side: SideSql {
                 tenant,
                 samples_table: "metric_samples",
@@ -3694,6 +3698,7 @@ mod tests {
             adds: has("added"),
         };
         fold_statement(&FoldSql {
+            grid,
             side: side(names::TableName::Lhs, 300_000),
             pair: Some(pair),
             op: RangeAggOp::Sum,
@@ -4150,6 +4155,7 @@ mod tests {
         };
         let fold = |level, hist_parts| {
             fold_statement(&FoldSql {
+                grid: grid(),
                 side: SideSql {
                     series: SideSeries::Table {
                         name: names::TableName::Lhs,
@@ -5858,6 +5864,7 @@ UNION ALL
             let kind = if built { "range" } else { "instant" };
             let carried = usize::from(built);
             let folded = fold_statement(&FoldSql {
+                grid,
                 side: side(
                     "m_total",
                     SideSeries::Table {

@@ -1,10 +1,13 @@
 //! Issue #989 step P8a: the numbers a statement knows its series by.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use pulsus_model::Fingerprint;
 use pulsus_promql::{Grouping, KeptLabels, Labels};
+
+use super::pair_table::{NumberedSide, PairTable, SideNumbering, SideRule};
 
 /// A leaf's series numbered from 1 in the order the evaluator adds them
 /// (name, then ID), and the group each is in, numbered from 1 in the order
@@ -30,9 +33,34 @@ impl std::borrow::Borrow<[u8]> for GroupKey {
 
 impl GroupKey {
     /// A name or a value: its length, then its bytes.
-    fn put(out: &mut Vec<u8>, text: &str) {
+    pub(super) fn put(out: &mut Vec<u8>, text: &str) {
         out.extend_from_slice(&(text.len() as u32).to_le_bytes());
         out.extend_from_slice(text.as_bytes());
+    }
+
+    /// The number of `key` among those `seen`, from 0 as they are met.
+    pub(super) fn number(seen: &mut HashMap<GroupKey, u32>, key: &[u8]) -> u32 {
+        if let Some(number) = seen.get(key) {
+            return *number;
+        }
+        let next = seen.len() as u32;
+        seen.insert(GroupKey(key.into()), next);
+        next
+    }
+
+    /// These labels and `other`'s, which has none of the same name.
+    pub(super) fn with(&self, other: &Self) -> Self {
+        let (mut left, mut right) = (self.pairs().peekable(), other.pairs().peekable());
+        let mut both = Vec::with_capacity(self.0.len() + other.0.len());
+        while let Some((name, value)) = match (left.peek(), right.peek()) {
+            (Some(own), Some(others)) if others < own => right.next(),
+            (Some(_), _) => left.next(),
+            (None, _) => right.next(),
+        } {
+            Self::put(&mut both, name);
+            Self::put(&mut both, value);
+        }
+        GroupKey(both.into())
     }
 
     /// Names and values in turn.
@@ -46,15 +74,158 @@ impl GroupKey {
         })
     }
 
+    fn pairs(&self) -> impl Iterator<Item = (&str, &str)> {
+        let mut texts = self.texts();
+        std::iter::from_fn(move || Some((texts.next()?, texts.next()?)))
+    }
+
     /// [`Labels`]' own order.
-    fn order(&self, other: &Self) -> Ordering {
+    pub(super) fn order(&self, other: &Self) -> Ordering {
         self.texts().cmp(other.texts())
     }
 
-    fn labels(&self) -> Labels {
-        let mut texts = self.texts().map(str::to_string);
-        let pairs = std::iter::from_fn(|| Some((texts.next()?, texts.next()?)));
-        Labels::from_vec(pairs.collect())
+    pub(super) fn labels(&self) -> Labels {
+        let pairs = self.pairs();
+        Labels::from_vec(
+            pairs
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
+        )
+    }
+}
+
+/// What a selector's series are numbered for: an aggregate over it alone, by
+/// its clause, or one side of a pair (issue #989 step P8b).
+#[derive(Debug, Clone, Copy)]
+pub enum Wanted<'g> {
+    Group(Option<&'g Grouping>),
+    Side(SideRule<'g>),
+}
+
+impl<'g> Wanted<'g> {
+    /// The labels a lookup of the series has to return; `None` for none.
+    pub fn looked_up(&self) -> Option<Cow<'g, Grouping>> {
+        match self {
+            Wanted::Group(clause) => clause.map(Cow::Borrowed),
+            Wanted::Side(rule) => Some(Cow::Owned(rule.looked_up())),
+        }
+    }
+
+    /// The numbering of about `series` series.
+    pub fn numbering(self, series: usize) -> Meeting<'g> {
+        match self {
+            Wanted::Group(clause) => Meeting::Group(Numbering::new(clause, series)),
+            Wanted::Side(rule) => Meeting::Side(SideNumbering::new(rule, series)),
+        }
+    }
+}
+
+/// A selector's series being met, one at a time, in any order.
+pub enum Meeting<'g> {
+    Group(Numbering<'g>),
+    Side(SideNumbering<'g>),
+}
+
+impl Meeting<'_> {
+    /// One series of the metric `name`, its labels sorted by name. A side has
+    /// one metric, so its name tells nothing apart.
+    pub fn meet<'l>(
+        &mut self,
+        name: &str,
+        id: Fingerprint,
+        labels: impl Iterator<Item = (&'l str, &'l str)>,
+    ) {
+        match self {
+            Meeting::Group(numbering) => numbering.meet(name, id, labels),
+            Meeting::Side(numbering) => numbering.meet(id, labels),
+        }
+    }
+
+    pub fn finish(self) -> Numbered {
+        match self {
+            Meeting::Group(numbering) => Numbered::Group(numbering.finish()),
+            Meeting::Side(numbering) => Numbered::Side(numbering.finish()),
+        }
+    }
+}
+
+/// A selector's series as they were [`Wanted`].
+#[derive(Debug, PartialEq)]
+pub enum Numbered {
+    Group(SeriesTable),
+    Side(NumberedSide),
+}
+
+impl Numbered {
+    pub fn len(&self) -> usize {
+        match self {
+            Numbered::Group(table) => table.len(),
+            Numbered::Side(side) => side.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// The series a node's statement reads and the groups its rows are of: one
+/// selector's, or two selectors' matched (issue #989 step P8b).
+#[derive(Debug)]
+pub enum NodeSeries {
+    One(SeriesTable),
+    Pair(PairTable),
+}
+
+impl NodeSeries {
+    /// How many reads the statement makes, a table sent for each.
+    pub fn leaves(&self) -> usize {
+        match self {
+            NodeSeries::One(_) => 1,
+            NodeSeries::Pair(pair) => pair.leaves(),
+        }
+    }
+
+    /// How many series leaf `leaf` reads: the rows of its table.
+    pub fn rows(&self, leaf: usize) -> usize {
+        match self {
+            NodeSeries::One(table) => table.len(),
+            NodeSeries::Pair(pair) => pair.rows(leaf),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        (0..self.leaves()).map(|leaf| self.rows(leaf)).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Leaf `leaf`'s table, under `name`.
+    pub fn external(&self, leaf: usize, name: &str) -> clickhouse::query::ExternalTable {
+        match self {
+            NodeSeries::One(table) => table.external(name),
+            NodeSeries::Pair(pair) => pair.external(leaf, name),
+        }
+    }
+
+    /// The labels of the group numbered `number`.
+    pub fn group(&self, number: u32) -> Labels {
+        match self {
+            NodeSeries::One(table) => table.group(number),
+            NodeSeries::Pair(pair) => pair.group(number),
+        }
+    }
+
+    /// Whether a group would need a number greater than a row can hold.
+    pub fn too_many(&self) -> bool {
+        matches!(self, NodeSeries::Pair(pair) if pair.too_many())
+    }
+
+    /// Whether a lesser number is a group before in label order.
+    pub fn in_label_order(&self) -> bool {
+        !matches!(self, NodeSeries::Pair(pair) if pair.adds())
     }
 }
 
@@ -93,14 +264,7 @@ impl<'g> Numbering<'g> {
             GroupKey::put(&mut self.key, label);
             GroupKey::put(&mut self.key, value);
         }
-        let group = match self.seen.get(&self.key[..]) {
-            Some(group) => *group,
-            None => {
-                let next = self.seen.len() as u32;
-                self.seen.insert(GroupKey(self.key.as_slice().into()), next);
-                next
-            }
-        };
+        let group = GroupKey::number(&mut self.seen, &self.key);
         // A metric's series arrive together.
         if self.names.last().is_none_or(|last| last != name) {
             self.names.push(name.to_string());

@@ -66,6 +66,7 @@ static DB_Q13: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read
 static DB_Q14: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_q14");
 static DB_Q15: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_q15");
 static DB_Q18: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_q18");
+static DB_P8B: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_p8b");
 static DB_W904: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_w904");
 static DB_O904: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_o904");
 
@@ -4401,10 +4402,10 @@ async fn a_vector_match_under_an_aggregate_answers_as_in_process() {
                 if on_answer
                     .pushed()
                     .iter()
-                    .any(|s| s.matches("FROM metric_samples_60s\n").count() != 2)
+                    .any(|s| s.matches("FROM metric_samples_60s\n").count() != 1)
                 {
                     failures.push(format!(
-                        "{query}: the pushed statement does not read the level twice"
+                        "{query}: the pushed statement does not read the level once"
                     ));
                 }
             }
@@ -6317,8 +6318,8 @@ fn then_two_level_fetches(
 }
 
 /// **T13 (issue #579 part 5): a matching error takes today's route**: both
-/// engines fail with the same text, and the pushed engine sent S3c, then
-/// today's level fetches.
+/// engines fail with the same text, and the pushed engine sent the pair, then
+/// its sides' level fetches.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_matching_error_takes_todays_route() {
     skip_unless_live!();
@@ -6406,13 +6407,13 @@ async fn a_matching_error_takes_todays_route() {
             }
         }
         let sent = statements_in_order(&built.admin, &comment).await;
-        if !then_two_level_fetches(&sent, |(q, _)| q.contains("CAST([('', 'match')]")) {
+        if !then_two_level_fetches(&sent, |(q, _)| q.contains("AS matched")) {
             let brief: Vec<String> = sent
                 .iter()
                 .map(|(q, failed)| format!("{failed}: {}", q.lines().next().unwrap_or("")))
                 .collect();
             failures.push(format!(
-                "({row}): no S3c then two level fetches: {brief:#?}"
+                "({row}): no pair then two level fetches: {brief:#?}"
             ));
         }
     }
@@ -6487,10 +6488,10 @@ async fn a_filled_request_pushes_its_match_node() {
     if !on_answer
         .pushed()
         .iter()
-        .any(|s| s.contains("60000 AS grid_step") && s.contains("CAST([('', 'match')]"))
+        .any(|s| s.contains("60000 AS grid_step") && s.contains("AS matched"))
     {
         failures.push(format!(
-            "no S3c on the bucket ends: {} pushed",
+            "no pair on the bucket ends: {} pushed",
             on_answer.pushed().len()
         ));
     }
@@ -7984,19 +7985,7 @@ async fn a_mixed_node_is_read_again_one_statement_a_side() {
     // list (its IDs written in, their labels looked up by them) and `e` by
     // its ID statement over `metric_series`; nothing read again.
     let pushes: Vec<&LoggedRead> = sent.iter().filter(|r| is_raw_push(&r.query)).collect();
-    let flat = |q: &str| q.split_whitespace().collect::<Vec<_>>().join(" ");
-    let forms = |statement: &str| {
-        let flat_statement = flat(statement);
-        let ids_statements: Vec<&str> =
-            flat_statement.split("FROM metric_series").skip(1).collect();
-        flat_statement.contains("metric_name = 'd' AND fingerprint IN ('")
-            && !ids_statements.is_empty()
-            && ids_statements.iter().all(|w| {
-                w.split(" AS fingerprint").next().is_some_and(|w| {
-                    w.contains("metric_name = 'e'") && !w.contains("metric_name = 'd'")
-                })
-            })
-    };
+    let forms = |sql: &str| sql.contains("FROM ids_lhs)") && sql.contains("FROM ids_rhs)");
     if sent.iter().any(|r| is_raw_again(&r.query)) || pushes.len() != 1 || !forms(&pushes[0].query)
     {
         failures.push(format!("not one raw push of d and e: {:#?}", brief(&sent)));
@@ -8012,74 +8001,17 @@ async fn a_mixed_node_is_read_again_one_statement_a_side() {
     assert!(failures.is_empty(), "T42:\n{}", failures.join("\n"));
 }
 
-/// Issue #989 step 8 (T8-J): T42's mixed node, tenant `''` (corpus H's),
-/// at a fixed statement cap in every band between its shortest and longest
-/// form on either build, and at every sample budget that answers on one
-/// build and refuses on the other (plan §A.2). `(cap, max_samples, outcome)`.
-/// Issue #989 step 8: the node is 10,451 bytes with `c`'s count and
-/// 10,241 without, against the entry's 11,643 and 11,433, so each band
-/// between them sends a different form, charges differently, and switches
-/// answer and refusal at the budgets shown (commit 1 holds the entry's).
-const T8J: [(T8jCap, Option<u64>, T8jOutcome); 11] = [
-    (
-        T8jCap::At(pulsus_read::querytext::MAX_QUERY_TEXT_BYTES),
-        None,
-        T8jOutcome::Answered("with", 3, 0, 3_123),
-    ),
-    (
-        T8jCap::At(pulsus_read::querytext::MAX_QUERY_TEXT_BYTES),
-        Some(3_123),
-        T8jOutcome::Answered("with", 3, 0, 3_123),
-    ),
-    (
-        T8jCap::At(pulsus_read::querytext::MAX_QUERY_TEXT_BYTES),
-        Some(3_122),
-        T8jOutcome::Refused,
-    ),
-    (
-        T8jCap::At(11_540),
-        None,
-        T8jOutcome::Answered("with", 3, 0, 3_123),
-    ),
-    (
-        T8jCap::RawJoin(1),
-        None,
-        T8jOutcome::Answered("with", 3, 0, 3_123),
-    ),
-    (
-        T8jCap::RawJoin(0),
-        None,
-        T8jOutcome::Answered("with", 4, 0, 6_722),
-    ),
-    (
-        T8jCap::At(11_000),
-        None,
-        T8jOutcome::Answered("with", 4, 0, 6_722),
-    ),
-    (T8jCap::At(11_000), Some(6_720), T8jOutcome::Refused),
-    (
-        T8jCap::At(10_346),
-        None,
-        T8jOutcome::Answered("without", 4, 0, 6_961),
-    ),
-    (T8jCap::At(10_346), Some(6_720), T8jOutcome::Refused),
-    (
-        T8jCap::At(10_000),
-        None,
-        T8jOutcome::Answered("declined", 3, 0, 6_720),
-    ),
+/// T8-J (issue #989 step 8, changed by step P8b): T42's mixed node at a
+/// statement cap, and at sample budgets one under and at its charge. No list
+/// is in its text, so a cap that chose between four forms chooses none.
+/// `(cap, max_samples, outcome)`.
+const T8J: [(u64, Option<u64>, T8jOutcome); 4] = [
+    (MAX_TEXT, None, T8jOutcome::Answered(3, 0, 2_885)),
+    (MAX_TEXT, Some(2_885), T8jOutcome::Answered(3, 0, 2_885)),
+    (MAX_TEXT, Some(2_884), T8jOutcome::Refused),
+    (10_000, None, T8jOutcome::Answered(3, 0, 2_885)),
 ];
-
-/// Issue #989 step P9: a T8-J cap, fixed or relative to the raw join's own
-/// length. The raw join names `e` by its ID statement, whose hour masks
-/// follow the fixture's clock-anchored end, so its length moves by a few
-/// bytes from hour to hour; the level node's does not. The join fits a
-/// cap one above its explained length (`RawJoin(1)`) and not at it.
-#[derive(Clone, Copy, Debug)]
-enum T8jCap {
-    At(u64),
-    RawJoin(i64),
-}
+const MAX_TEXT: u64 = pulsus_read::querytext::MAX_QUERY_TEXT_BYTES;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn t8_j_a_mixed_node_at_fixed_caps() {
@@ -8095,28 +8027,7 @@ async fn t8_j_a_mixed_node_at_fixed_caps() {
     let off = built.engine(false, None).await;
     let want_answer = ask(&off, &tenant, query, &params).await;
     let mut failures = Vec::new();
-    let mut lengths = Vec::new();
-    // The raw join's length this hour: its explain stage's statement.
-    let probe = t8j_engine(
-        &built,
-        pulsus_read::querytext::MAX_QUERY_TEXT_BYTES,
-        None,
-        None,
-    )
-    .await;
-    let raw_join = ask(&probe, &tenant, query, &params)
-        .await
-        .explain
-        .stages
-        .iter()
-        .find(|s| s.note.as_deref() == Some("native histograms in the query: pushed again raw"))
-        .map(|s| s.sql.len() as i64)
-        .expect("the raw join's stage");
     for (case_index, (cap, budget, want)) in T8J.iter().enumerate() {
-        let cap = &match cap {
-            T8jCap::At(c) => *c,
-            T8jCap::RawJoin(d) => (raw_join + d) as u64,
-        };
         let comment = comment_for(&db, &format!("t8j{case_index}"));
         let got = match t8j_engine(&built, *cap, *budget, None)
             .await
@@ -8134,43 +8045,12 @@ async fn t8_j_a_mixed_node_at_fixed_caps() {
                 {
                     failures.push(format!("cap {cap} {budget:?}: differs from routing off"));
                 }
-                let answer = ask(
-                    &t8j_engine(&built, *cap, *budget, Some(&comment)).await,
-                    &tenant,
-                    query,
-                    &params,
-                )
-                .await;
+                let engine = t8j_engine(&built, *cap, *budget, Some(&comment)).await;
+                ask(&engine, &tenant, query, &params).await;
                 let sent = logged(&built.admin, &comment).await;
-                // The node's stage: `d`'s and `e`'s, not `c`'s own.
-                let node: Vec<&str> = answer
-                    .explain
-                    .stages
-                    .iter()
-                    .filter(|s| {
-                        s.name == "pushed_aggregate"
-                            && s.note.as_deref()
-                                != Some("native histograms in the query: pushed again raw")
-                    })
-                    .map(|s| s.sql.as_str())
-                    .filter(|s| {
-                        s.starts_with("declined: StatementTooLarge")
-                            || s.contains("metric_name = 'e'")
-                    })
-                    .collect();
-                lengths.push((*cap, node.iter().map(|s| s.len()).collect::<Vec<_>>()));
-                // Issue #989 step P9: the level node's stage first; a raw
-                // join declined at the cap adds its own decline after it.
-                let form = match node.as_slice() {
-                    [s] if s.starts_with("declined: StatementTooLarge") => "declined",
-                    // `c`'s first ID, in its listed count.
-                    [s] | [s, _] if s.contains("24000000000000000000000000000000810001") => "with",
-                    [_] | [_, _] => "without",
-                    _ => "other",
-                };
                 let sends = sent.len();
                 let again = sent.iter().filter(|r| is_raw_again(&r.query)).count();
-                T8jOutcome::Answered(form, sends, again, facts.charged_samples)
+                T8jOutcome::Answered(sends, again, facts.charged_samples)
             }
         };
         if got != *want {
@@ -8180,11 +8060,7 @@ async fn t8_j_a_mixed_node_at_fixed_caps() {
         }
     }
     built.finish().await;
-    assert!(
-        failures.is_empty(),
-        "T8-J (raw join {raw_join}, node lengths {lengths:?}):\n{}",
-        failures.join("\n")
-    );
+    assert!(failures.is_empty(), "T8-J:\n{}", failures.join("\n"));
 }
 
 /// T8-J's engine: the pushed engine at statement cap `cap`, with the sample
@@ -8211,8 +8087,8 @@ async fn t8j_engine(
 /// T8-J's outcome of one request.
 #[derive(Debug, PartialEq, Eq)]
 enum T8jOutcome {
-    /// `(form, statements, raw re-reads, charge)`.
-    Answered(&'static str, usize, usize, u64),
+    /// `(statements, raw re-reads, charge)`.
+    Answered(usize, usize, u64),
     /// Refused at its sample budget.
     Refused,
 }
@@ -9971,7 +9847,15 @@ fn t1_render(
     );
     let (start, step, points) = grid;
     let grid_end = start + (i64::from(points) - 1) * step;
+    let grid = Grid {
+        start_ms: start,
+        step_ms: step,
+        points,
+        lookback_ms: 300_000,
+        later_ms: Some(0),
+    };
     fold_statement(&FoldSql {
+        grid,
         side: SideSql {
             tenant: &no_tenant(),
             samples_table: "metric_samples",
@@ -9984,13 +9868,7 @@ fn t1_render(
             func: PushedRangeFn::Rate,
             range_ms: 24 * MIN,
             scale: None,
-            grid: Grid {
-                start_ms: start,
-                step_ms: step,
-                points,
-                lookback_ms: 300_000,
-                later_ms: Some(0),
-            },
+            grid,
             window,
             level: Some(LevelRead {
                 use_: pulsus_promql::RollupUse::Counter,
@@ -10292,7 +10170,6 @@ static DB_FUT_P: pulsus_testkit::TestDb =
     pulsus_testkit::TestDb::new("pulsus_read_it_rollup_fut_p");
 static DB_FUT_W904: pulsus_testkit::TestDb =
     pulsus_testkit::TestDb::new("pulsus_read_it_rollup_fut_w904");
-static DB_P8B: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_p8b");
 static DB_P8B_10: pulsus_testkit::TestDb =
     pulsus_testkit::TestDb::new("pulsus_read_it_rollup_p8b_10");
 

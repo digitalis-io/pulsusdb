@@ -1307,8 +1307,8 @@ async fn a_match_node_answers_on_two_shards() {
     let st = stages(&explain);
     assert!(
         st.iter().any(|(n, sql)| n == "pushed_aggregate"
-            && sql.matches("FROM metric_samples_60s_dist\n").count() == 2),
-        "(i): no pushed statement reading the level twice: {st:#?}"
+            && sql.matches("FROM metric_samples_60s_dist\n").count() == 1),
+        "(i): no pushed statement reading the level once: {st:#?}"
     );
     assert!(
         !st.iter().any(|(_, sql)| sql.starts_with("declined:")),
@@ -1340,8 +1340,8 @@ async fn a_match_node_answers_on_two_shards() {
     );
     assert!(
         st.iter().any(|(n, sql)| n == "pushed_aggregate"
-            && sql.matches("FROM metric_samples_60s_dist\n").count() == 2),
-        "(i) cold: no pushed statement reading the level twice: {st:#?}"
+            && sql.matches("FROM metric_samples_60s_dist\n").count() == 1),
+        "(i) cold: no pushed statement reading the level once: {st:#?}"
     );
     assert!(
         !st.iter().any(|(_, sql)| sql.starts_with("declined:")),
@@ -1377,8 +1377,8 @@ async fn a_match_node_answers_on_two_shards() {
     let sent = statements(&fixture.shard1, &comment).await;
     let at = sent
         .iter()
-        .position(|q| q.contains("CAST([('', 'match')]"))
-        .unwrap_or_else(|| panic!("(ii): no S3c: {sent:#?}"));
+        .position(|q| q.contains(" AS grid_start") && q.contains("FROM ids_lhs"))
+        .unwrap_or_else(|| panic!("(ii): no pair: {sent:#?}"));
     let fetches = sent[at + 1..]
         .iter()
         // Issue #810: today's route for a routed selector is its one
@@ -1388,8 +1388,8 @@ async fn a_match_node_answers_on_two_shards() {
         })
         .count();
     assert!(
-        fetches >= 2,
-        "(ii): {fetches} level fetches after S3c: {sent:#?}"
+        fetches == 2 && sent.len() == at + 3,
+        "(ii): {fetches} level fetches after the pair's: {sent:#?}"
     );
     exec(
         &fixture.bootstrap,

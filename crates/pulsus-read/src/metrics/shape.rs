@@ -7,15 +7,20 @@ use std::sync::Arc;
 use pulsus_promql::SelectorId;
 
 use super::exec::{
-    Decline, Fallback, KeptRead, LevelSide, MemMembers, OwnRead, PushSide, RoutedRead, SideSpec,
+    Decline, Fallback, MemMembers, NodeLeaf, OwnRead, PushSide, RoutedRead, SideSpec,
 };
 use super::grouped::{
-    Arm, GroupedPush, GroupedShape, JoinShape, RangePush, RangeShape, members_of, members_of_groups,
+    Arm, Grid, GroupedPush, GroupedShape, JoinShape, JoinSide, RangeAggOp, RangePush, RangeShape,
+    ScalarSteps, members_of, members_of_groups,
 };
 use super::labels::MetricGroups;
+use super::pair_table::{PairTable, SideRule};
+use super::render::grouped::SideSql;
+use super::render::names::TableName;
+use super::render::stages::PairSql;
 use super::render::{Statement, Then};
 use super::series::{ByIndex, Naming, NamingRef, SelectorSeries, Taken};
-use super::series_table::SeriesTable;
+use super::series_table::{NodeSeries, SeriesTable, Wanted};
 use super::stage::{NodeDecline, PushShape, Refused, Stage, Verdict};
 
 /// The candidate nodes (design part 1 §4.3): `node_verdicts`' output,
@@ -37,21 +42,17 @@ impl Candidates {
             .find(|node| node.selector_ids().any(|s| s == id))
     }
 
-    /// Whether `id` is a side of an accepted range or join node and reads
-    /// raw: such a miss keeps its lookup inside the node's statement.
-    pub(super) fn owns_raw_side(&self, id: SelectorId, arms: &HashMap<SelectorId, Arm>) -> bool {
-        matches!(arms.get(&id), Some(Arm::Raw))
-            && self.nodes().any(|node| {
-                matches!(node.kind, Stage::Range(_) | Stage::Join(_))
-                    && node.selector_ids().any(|s| s == id)
-            })
-    }
-
-    /// [`Self::owner`], where it is a range node.
-    pub(super) fn range_owner(&self, id: SelectorId) -> Option<&RangeShape> {
+    /// What the series of `id` are numbered for, where its node is one of
+    /// stages.
+    pub(super) fn wanted(&self, id: SelectorId) -> Option<Wanted<'_>> {
         match &self.owner(id)?.kind {
-            Stage::Range(shape) => Some(shape),
-            _ => None,
+            Stage::Range(shape) => Some(Wanted::Group(shape.grouping.as_ref())),
+            Stage::Join(join) => {
+                let [left, right] = SideRule::of(join);
+                let is_left = join.lhs.selector == id;
+                Some(Wanted::Side(if is_left { left } else { right }))
+            }
+            Stage::Instant(_) => None,
         }
     }
 
@@ -139,27 +140,123 @@ pub(super) enum NodeForm<'n> {
         members: MemMembers,
         window: (i64, i64),
     },
-    /// Issue #989 step P8a: a range node, written from stages.
-    Range(RangeNode<'n>),
-    /// A join.
-    Join {
-        shape: &'n JoinShape,
-        sides: [PushSide; 2],
-    },
+    /// Issue #989 steps P8a and P8b: a range node or a pair, written from
+    /// stages.
+    Fold(FoldNode<'n>),
 }
 
-/// Issue #989 step P8a: a range node's leaf and fold, wherever its series
-/// were found and whatever they are read from.
-pub(super) struct RangeNode<'n> {
-    pub shape: &'n RangeShape,
-    /// Its `increase` scale.
-    pub scale: Option<f64>,
-    pub table: Arc<SeriesTable>,
-    /// Its selector's fetch window.
-    pub window: (i64, i64),
-    pub level: Option<LevelSide>,
-    /// Its selector's own read, sent only if its rows ask for it.
-    pub fallback: Fallback,
+/// What a node of stages works out.
+#[derive(Clone, Copy)]
+pub(super) enum FoldShape<'n> {
+    Range(&'n RangeShape),
+    Pair(&'n JoinShape),
+}
+
+impl<'n> FoldShape<'n> {
+    /// `node`'s, or `None` for a node over a plain selector.
+    pub(super) fn of(node: &'n PushShape) -> Option<Self> {
+        match &node.kind {
+            Stage::Range(shape) => Some(FoldShape::Range(shape)),
+            Stage::Join(join) => Some(FoldShape::Pair(join)),
+            Stage::Instant(_) => None,
+        }
+    }
+
+    pub(super) fn grid(self) -> Grid {
+        match self {
+            FoldShape::Range(shape) => shape.grid,
+            FoldShape::Pair(join) => join.grid(),
+        }
+    }
+
+    pub(super) fn op(self) -> RangeAggOp {
+        match self {
+            FoldShape::Range(shape) => shape.op,
+            FoldShape::Pair(join) => join.op,
+        }
+    }
+
+    pub(super) fn steps(self) -> &'n ScalarSteps {
+        match self {
+            FoldShape::Range(shape) => &shape.steps,
+            FoldShape::Pair(_) => &ScalarSteps::NONE,
+        }
+    }
+
+    /// The output's delayed name drop: a range function's or its numbers', a
+    /// pair's `bool` (part 4, plan section 5.3).
+    pub(super) fn drops_name(self) -> bool {
+        match self {
+            FoldShape::Range(shape) => shape.func.drops_name() || shape.steps.drops_name(),
+            FoldShape::Pair(join) => join.bool_modifier,
+        }
+    }
+
+    /// What each of its selectors works out, in written order.
+    pub(super) fn specs(self) -> Vec<SideSpec> {
+        match self {
+            FoldShape::Range(shape) => vec![SideSpec {
+                func: shape.func,
+                range_ms: shape.range_ms,
+                scale: shape.scale,
+                grid: shape.grid,
+            }],
+            FoldShape::Pair(join) => join.sides().map(side_spec).to_vec(),
+        }
+    }
+
+    /// How its statement combines two results, `None` for a range node;
+    /// `second` is the right side's read, where it has its own.
+    pub(super) fn pair<'a>(
+        self,
+        series: &NodeSeries,
+        second: Option<SideSql<'a>>,
+    ) -> Option<PairSql<'a>> {
+        let (FoldShape::Pair(join), NodeSeries::Pair(pair)) = (self, series) else {
+            return None;
+        };
+        let matching = join.matching.as_ref();
+        Some(PairSql {
+            second,
+            op: join.bin,
+            bool_modifier: join.bool_modifier,
+            one_is_left: matching
+                .filter(|spec| spec.grouping().is_some())
+                .map(|spec| spec.one_is_left()),
+            checked: pair.checked,
+            adds: pair.adds(),
+        })
+    }
+}
+
+fn side_spec(side: &JoinSide) -> SideSpec {
+    SideSpec {
+        func: side.func,
+        range_ms: side.range_ms,
+        scale: side.scale,
+        grid: side.grid,
+    }
+}
+
+/// A node of stages: its series, wherever they were found, and where each of
+/// its selectors is read.
+pub(super) struct FoldNode<'n> {
+    pub shape: FoldShape<'n>,
+    pub series: Arc<NodeSeries>,
+    /// How many series its selectors have, in a match or not.
+    pub found: usize,
+    /// Its selectors in written order, each with its leaf.
+    pub sides: Vec<(SelectorId, NodeLeaf)>,
+}
+
+impl FoldNode<'_> {
+    /// The leaves its statement reads, each with the table of its series. Two
+    /// selectors read alike are one.
+    pub(super) fn leaves(&self) -> impl Iterator<Item = (TableName, &NodeLeaf)> {
+        let read = self.sides.iter().take(self.series.leaves());
+        read.enumerate()
+            .map(|(at, (_, leaf))| (TableName::of_side(at), leaf))
+    }
 }
 
 impl<'n> NodePlan<'n> {
@@ -194,20 +291,61 @@ impl<'n> NodePlan<'n> {
         Self::at(node, form)
     }
 
-    pub(super) fn range(node: &PushShape, range: RangeNode<'n>) -> Self {
-        Self::at(node, NodeForm::Range(range))
+    /// An aggregate over `selector` alone, read as `leaf`.
+    pub(super) fn range(
+        node: &'n PushShape,
+        selector: SelectorId,
+        table: SeriesTable,
+        leaf: NodeLeaf,
+    ) -> Self {
+        let shape = FoldShape::of(node).expect("a node of stages");
+        let found = table.len();
+        let series = Arc::new(NodeSeries::One(table));
+        Self::fold(node, shape, series, found, vec![(selector, leaf)])
     }
 
-    /// Its sides in `JoinShape::sides`' order, the one place a side is put
-    /// in its operand's position: `side` gives the side of the selector it
-    /// is asked for, staged first or again (P9).
-    pub(super) fn join(
+    /// An aggregate over a pair, its `sides` in written order: the one place
+    /// their series are matched, and the one that says whether one read gives
+    /// both.
+    pub(super) fn pair(node: &'n PushShape, join: &'n JoinShape, sides: [PushSide; 2]) -> Self {
+        let [left, right] = join.sides().map(side_spec);
+        let alike = left == right && sides[0].leaf.reads_as(&sides[1].leaf);
+        let found = sides.iter().map(|side| side.series.len()).sum();
+        let mut leaves = Vec::with_capacity(sides.len());
+        let series = sides.map(|side| {
+            leaves.push((side.selector, side.leaf));
+            side.series
+        });
+        let series = Arc::new(NodeSeries::Pair(PairTable::of(join, series, alike)));
+        Self::fold(node, FoldShape::Pair(join), series, found, leaves)
+    }
+
+    /// Issue #989 step P9: a node read again, its series the numbers they
+    /// had.
+    pub(super) fn again(
         node: &PushShape,
-        shape: &'n JoinShape,
-        mut side: impl FnMut(SelectorId) -> PushSide,
+        shape: FoldShape<'n>,
+        series: Arc<NodeSeries>,
+        sides: Vec<(SelectorId, NodeLeaf)>,
     ) -> Self {
-        let sides = shape.sides().map(|s| side(s.selector));
-        Self::at(node, NodeForm::Join { shape, sides })
+        let found = series.len();
+        Self::fold(node, shape, series, found, sides)
+    }
+
+    fn fold(
+        node: &PushShape,
+        shape: FoldShape<'n>,
+        series: Arc<NodeSeries>,
+        found: usize,
+        sides: Vec<(SelectorId, NodeLeaf)>,
+    ) -> Self {
+        let form = NodeForm::Fold(FoldNode {
+            shape,
+            series,
+            found,
+            sides,
+        });
+        Self::at(node, form)
     }
 
     fn at(node: &PushShape, form: NodeForm<'n>) -> Self {
@@ -322,61 +460,15 @@ pub(super) enum StagedKind {
         /// P5a: as `Instant`'s.
         own: Option<Box<Fallback>>,
     },
-    /// Shapes A and C, a row a group and step, and today's fetch for each
-    /// selector of the node, sent only on F6.
+    /// Shapes A and C, each group's runs, and today's fetch for each selector
+    /// of the node, sent only on F6 or F12.
     Range {
         push: RangePush,
         fallbacks: Vec<(SelectorId, Fallback)>,
-        /// The output's delayed name drop: a range function's
-        /// (`PushedRangeFn::drops_name`), shape C's `bool` (part 4, plan
-        /// section 5.3).
-        drop_name: bool,
-        /// Addendum r6: with a `Level` side, how each `Raw` side is read
-        /// again raw.
-        again: Vec<(SelectorId, KeptRead)>,
         /// P3-cut: with a `Level` side on a range grid, the least window
         /// start of those sides; `None` otherwise.
         level_lo: Option<i64>,
     },
-}
-
-/// What a join's rows are read by, and the output's delayed name drop.
-pub(super) fn join_push(join: &JoinShape) -> (RangePush, bool) {
-    (
-        RangePush {
-            op: join.op,
-            selector: join.lhs.selector,
-            metric_name: Some(join.lhs.metric_name.clone()),
-            grouping: join.grouping.clone(),
-            grid: join.grid(),
-            range_ms: join.lhs.range_ms,
-            table: None,
-        },
-        join.bool_modifier,
-    )
-}
-
-/// A join side's spec: the push's sides and the verdict's (issue #989
-/// step P2) read it here.
-pub(super) fn join_spec(side: &super::grouped::JoinSide) -> SideSpec<'_> {
-    SideSpec {
-        func: side.func,
-        range_ms: side.range_ms,
-        scale: side.scale,
-        metric_name: &side.metric_name,
-        grid: side.grid,
-    }
-}
-
-/// A range node's one side spec.
-pub(super) fn range_spec(shape: &RangeShape, scale: Option<f64>) -> SideSpec<'_> {
-    SideSpec {
-        func: shape.func,
-        range_ms: shape.range_ms,
-        scale,
-        metric_name: shape.metric_name.as_deref().unwrap_or(""),
-        grid: shape.grid,
-    }
 }
 
 /// What one selector is read as (design part 1 §4.3's table).
@@ -395,7 +487,6 @@ pub(super) enum Shape<'s, 'n> {
     /// The same under a pushed range node.
     IndexRange {
         node: &'n PushShape,
-        shape: &'n RangeShape,
         by_index: ByIndex,
     },
     /// The label cache's groups, read in one statement.
@@ -409,7 +500,7 @@ pub(super) enum Shape<'s, 'n> {
     /// The label cache's groups under a pushed range node.
     GroupsRange {
         node: &'n PushShape,
-        shape: &'n RangeShape,
+        wanted: Wanted<'n>,
         groups: MetricGroups,
     },
     /// A concrete name, read as listed or through its lookup.
@@ -428,16 +519,12 @@ pub(super) enum Shape<'s, 'n> {
         route: &'n super::rollup::Route,
         series: SelectorSeries<'s>,
     },
-    /// A concrete name, the level side of a pushed range node.
-    LevelRange {
+    /// A concrete name under a pushed range node or a pair, read at the level
+    /// of `route`, or raw.
+    Leaf {
         node: &'n PushShape,
-        shape: &'n RangeShape,
-        route: &'n super::rollup::Route,
-        series: SelectorSeries<'s>,
-    },
-    /// A concrete name, a level side of a pushed join.
-    LevelJoinSide {
-        route: &'n super::rollup::Route,
+        wanted: Wanted<'n>,
+        route: Option<&'n super::rollup::Route>,
         series: SelectorSeries<'s>,
     },
     /// A concrete name under a pushed grouped instant read, over its list or,
@@ -448,14 +535,6 @@ pub(super) enum Shape<'s, 'n> {
         name: &'n str,
         instant: RawInstant,
     },
-    /// A concrete name, the raw side of a pushed range node.
-    RawRange {
-        node: &'n PushShape,
-        shape: &'n RangeShape,
-        series: SelectorSeries<'s>,
-    },
-    /// A concrete name, a raw side of a pushed join.
-    RawJoinSide { series: SelectorSeries<'s> },
 }
 
 impl<'n> Shape<'_, 'n> {
@@ -465,8 +544,11 @@ impl<'n> Shape<'_, 'n> {
         match self {
             Shape::Routed { series, route, .. }
             | Shape::LevelInstant { series, route, .. }
-            | Shape::LevelRange { series, route, .. }
-            | Shape::LevelJoinSide { series, route, .. } => Some((series.id(), *route)),
+            | Shape::Leaf {
+                series,
+                route: Some(route),
+                ..
+            } => Some((series.id(), *route)),
             _ => None,
         }
     }
@@ -505,11 +587,7 @@ pub(super) fn choose<'s, 'n>(
                     shape,
                     by_index,
                 },
-                Some((node, Stage::Range(shape))) => Shape::IndexRange {
-                    node,
-                    shape,
-                    by_index,
-                },
+                Some((node, Stage::Range(_))) => Shape::IndexRange { node, by_index },
                 Some((_, Stage::Join(_))) | None => Shape::IndexRead(by_index),
             })
         }
@@ -521,7 +599,7 @@ pub(super) fn choose<'s, 'n>(
             }
             Some((node, Stage::Range(shape))) => chosen(Shape::GroupsRange {
                 node,
-                shape,
+                wanted: Wanted::Group(shape.grouping.as_ref()),
                 groups,
             }),
             Some((_, Stage::Join(_))) | None => chosen(Shape::FanOut(groups)),
@@ -540,18 +618,17 @@ pub(super) fn choose<'s, 'n>(
                 }
                 _ => None,
             };
-            match (node, level) {
-                // Issue #579 part 4: a range or join node's side whose arm
-                // is a level reads the level inside the node's statement.
-                (Some((node, Stage::Range(shape))), Some(route)) => chosen(Shape::LevelRange {
+            // Issue #579 part 4: whatever its arm, it is read inside the
+            // node's statement.
+            if let (Some((node, _)), Some(wanted)) = (node, candidates.wanted(id)) {
+                return chosen(Shape::Leaf {
                     node,
-                    shape,
-                    route,
+                    wanted,
+                    route: level,
                     series,
-                }),
-                (Some((_, Stage::Join(_))), Some(route)) => {
-                    chosen(Shape::LevelJoinSide { route, series })
-                }
+                });
+            }
+            match (node, level) {
                 // P4b: a listed selector routed to a level, under a grouped
                 // instant read.
                 (Some((node, Stage::Instant(_))), Some(route)) if listed_push.is_some() => {
@@ -579,13 +656,8 @@ pub(super) fn choose<'s, 'n>(
                     name,
                     instant: raw_instant(shape, series.into_naming(), name),
                 }),
-                (Some((node, Stage::Range(shape))), None) => chosen(Shape::RawRange {
-                    node,
-                    shape,
-                    series,
-                }),
-                (Some((_, Stage::Join(_))), None) => chosen(Shape::RawJoinSide { series }),
-                (None, None) => chosen(Shape::Plain { series }),
+                // A node of stages is a leaf, above.
+                (_, None) => chosen(Shape::Plain { series }),
             }
         }
     }
@@ -642,11 +714,9 @@ pub(super) enum ShapeKind {
     Plain,
     Routed,
     LevelInstant,
-    LevelRange,
-    LevelJoinSide,
+    LevelLeaf,
     Instant,
-    RawRange,
-    RawJoinSide,
+    RawLeaf,
 }
 
 #[cfg(test)]
@@ -663,14 +733,12 @@ impl Shape<'_, '_> {
             Shape::Plain { .. } => ShapeKind::Plain,
             Shape::Routed { .. } => ShapeKind::Routed,
             Shape::LevelInstant { .. } => ShapeKind::LevelInstant,
-            Shape::LevelRange { .. } => ShapeKind::LevelRange,
-            Shape::LevelJoinSide { .. } => ShapeKind::LevelJoinSide,
+            Shape::Leaf { route: Some(_), .. } => ShapeKind::LevelLeaf,
             Shape::RawInstant { instant, .. } => match instant {
                 RawInstant::Listed(..) => ShapeKind::Instant,
                 RawInstant::Lookup(_) => ShapeKind::LookupPush,
             },
-            Shape::RawRange { .. } => ShapeKind::RawRange,
-            Shape::RawJoinSide { .. } => ShapeKind::RawJoinSide,
+            Shape::Leaf { route: None, .. } => ShapeKind::RawLeaf,
         }
     }
 }
@@ -909,12 +977,14 @@ mod tests {
     }
 
     /// **T4-6**: the candidates answer ownership: a join's two sides are
-    /// owned by its one node; two range nodes each own their selector; every
-    /// side on a raw arm is a raw side.
+    /// owned by its one node, and their series matched; two range nodes each
+    /// own their selector, its series grouped; a plain metric's are not
+    /// numbered.
     #[test]
     fn the_candidates_answer_ownership() {
         use super::super::exec::MetricQueryParams;
         use super::super::grouped::Arm;
+        use super::super::series_table::Wanted;
         use super::super::stage::node_verdicts;
         use super::Candidates;
         let params = MetricQueryParams {
@@ -932,18 +1002,19 @@ mod tests {
             .expect("plans");
             let arms: std::collections::HashMap<_, _> =
                 plan.selectors.iter().map(|s| (s.id, Arm::Raw)).collect();
-            let candidates = Candidates::new(node_verdicts(&plan, &plan.params, true, &arms));
-            (candidates, arms)
+            Candidates::new(node_verdicts(&plan, &plan.params, true, &arms))
         };
-        let (candidates, arms) = candidates_of("sum(rate(m[5m]) / on(job) rate(n[5m]))");
+        let candidates = candidates_of("sum(rate(m[5m]) / on(job) rate(n[5m]))");
         let lhs = candidates.owner(0).expect("the join owns its left side");
         assert!(
             candidates.owner(1).is_some_and(|n| std::ptr::eq(n, lhs)),
             "one node"
         );
         assert_eq!(candidates.nodes().count(), 1);
-        assert!(candidates.owns_raw_side(0, &arms) && candidates.owns_raw_side(1, &arms));
-        let (candidates, arms) = candidates_of("sum(rate(m[5m])) + sum(rate(n[5m]))");
+        for id in [0, 1] {
+            assert!(matches!(candidates.wanted(id), Some(Wanted::Side(_))));
+        }
+        let candidates = candidates_of("sum(rate(m[5m])) + sum(rate(n[5m]))");
         assert_eq!(candidates.nodes().count(), 2);
         let owned: Vec<Vec<usize>> = candidates
             .nodes()
@@ -952,7 +1023,11 @@ mod tests {
         assert_eq!(owned, vec![vec![0], vec![1]]);
         assert!(candidates.owner(0).is_some_and(|n| n.selector() == 0));
         assert!(candidates.owner(1).is_some_and(|n| n.selector() == 1));
-        assert!(candidates.owns_raw_side(0, &arms) && candidates.owns_raw_side(1, &arms));
+        for id in [0, 1] {
+            assert!(matches!(candidates.wanted(id), Some(Wanted::Group(_))));
+        }
+        let candidates = candidates_of("sum(m)");
+        assert!(candidates.owner(0).is_some() && candidates.wanted(0).is_none());
     }
 
     /// **T4-2**: the read loop decides no selector's shape itself: it calls

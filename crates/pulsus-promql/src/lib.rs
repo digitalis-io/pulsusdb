@@ -38,8 +38,8 @@ pub use parser::{parse, parse_metric_selector};
 pub use plan::{
     AggOp, BinOp, DEFAULT_LOOKBACK_MS, FillValues, Group, Grouping, KeptLabels, Matching, MathFn,
     OverTimeFn, OverTimeParamFn, PlanExpr, PlanParams, QueryPlan, RangeFn, RollupUse, ScalarFn,
-    SelectorFill, SelectorId, SelectorSpec, SetOp, exemplar_selectors, metric_selector, plan,
-    reads_eval_time, series_selector,
+    SelectorFill, SelectorId, SelectorSpec, SetOp, exemplar_selectors, metric_selector, pair_keeps,
+    plan, reads_eval_time, series_selector,
 };
 pub use re2_syntax::re2_pattern_to_rust;
 pub use value::{

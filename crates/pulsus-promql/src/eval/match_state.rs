@@ -11,25 +11,26 @@ use std::sync::Weak;
 use pulsus_model::FloatHistogram;
 
 use super::binop::{
-    MatchKey, duplicate_one_side, group_error, name_kept, one_to_one_error, reference_identity_key,
-    vector_elem_binop_hist,
+    MatchKey, duplicate_one_side, group_error, keep_own, name_kept, one_to_one_error,
+    reference_identity_key, vector_elem_binop_hist,
 };
 use super::ordinals::{AddressMap, NONE, Pairs, weak};
 use crate::annotations::Annotations;
 use crate::error::PromqlError;
-use crate::plan::{BinOp, Group, Matching, SetOp};
+use crate::plan::{BinOp, Group, KeptLabels, Matching, SetOp};
 use crate::value::{InstantSample, Labels};
 
 /// Whether a node's signature depends only on its label sets: not
 /// `on (__name__, …)`.
 pub(super) fn by_labels(matching: &Matching) -> bool {
-    !(matching.on && matching.labels.iter().any(|l| l == "__name__"))
+    let (_, by_name) = KeptLabels::matched_by(matching.on, &matching.labels);
+    !by_name
 }
 
 /// The set's pairs that `binop::matching_key` keeps.
 fn kept<'a>(m: &'a Matching, l: &'a Labels) -> impl Iterator<Item = &'a (String, String)> + 'a {
-    l.0.iter()
-        .filter(move |(k, _)| m.labels.contains(k) == m.on)
+    let (kept, _) = KeptLabels::matched_by(m.on, &m.labels);
+    l.0.iter().filter(move |(label, _)| kept.keeps(label))
 }
 
 /// The kept pairs' hash; nothing is built.
@@ -446,7 +447,7 @@ fn pair_name(ctx: &Ctx<'_>, ls: &InstantSample, rs: &InstantSample) -> Option<St
 /// A one-to-one pair's labels from its signature's (`binop.rs:725`,
 /// `:734-748`, `:769-771`).
 fn one_to_one_labels(ctx: &Ctx<'_>, mut labels: Labels) -> Labels {
-    strip_metadata(ctx, &mut labels);
+    keep_own(&mut labels, &[], ctx.op.changes_metric_schema());
     drop_empty(&mut labels);
     labels
 }
@@ -455,31 +456,20 @@ fn one_to_one_labels(ctx: &Ctx<'_>, mut labels: Labels) -> Labels {
 /// `:769-771`).
 fn group_labels(ctx: &Ctx<'_>, ls: &InstantSample, rs: &InstantSample) -> Labels {
     let mut labels = ls.labels.clone();
-    strip_metadata(ctx, &mut labels);
-    for ln in ctx.include.unwrap_or(&[]) {
+    let copied = ctx.include.unwrap_or(&[]);
+    keep_own(&mut labels, copied, ctx.op.changes_metric_schema());
+    for ln in copied {
         if ln == "__name__" {
             continue;
         }
-        match rs.labels.get(ln) {
-            Some(v) if !v.is_empty() => labels.set(ln.clone(), v.to_string()),
-            _ => labels = labels.without(std::slice::from_ref(ln)),
+        if let Some(v) = rs.labels.get(ln)
+            && !v.is_empty()
+        {
+            labels.set(ln.clone(), v.to_string());
         }
     }
     drop_empty(&mut labels);
     labels
-}
-
-fn strip_metadata(ctx: &Ctx<'_>, labels: &mut Labels) {
-    if ctx.op.changes_metric_schema()
-        && labels
-            .0
-            .iter()
-            .any(|(k, _)| super::METADATA_LABEL_KEYS.contains(&k.as_str()))
-    {
-        labels
-            .make_mut()
-            .retain(|(k, _)| !super::METADATA_LABEL_KEYS.contains(&k.as_str()));
-    }
 }
 
 fn drop_empty(labels: &mut Labels) {

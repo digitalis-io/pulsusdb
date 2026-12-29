@@ -60,9 +60,6 @@ pub(super) struct Trace {
     /// sent with. Both places are held in half a word: a query has one of
     /// these a node, held while its rows are read.
     levels: Vec<(u32, u32, Window)>,
-    /// Issue #989 step P2: each node asked for its verdict, by its place,
-    /// and where the stages of the reads it is answered from then go.
-    asked: Vec<(usize, usize)>,
 }
 
 /// A read's `(lo, hi]`, in milliseconds.
@@ -85,6 +82,14 @@ impl Round<'_> {
             Round::Raw => &cq.raw_plan,
         }
     }
+
+    /// Whether a step of its nodes takes the bucket that holds it.
+    pub(super) fn by_bucket(&self, cq: &CompiledQuery<'_>) -> bool {
+        match self {
+            Round::First(_) => cq.route.filled(),
+            Round::Raw => false,
+        }
+    }
 }
 
 impl Trace {
@@ -94,7 +99,6 @@ impl Trace {
             lookups: Vec::new(),
             pieces: Vec::new(),
             levels: Vec::new(),
-            asked: Vec::new(),
         }
     }
 
@@ -452,26 +456,6 @@ impl Trace {
         self.out.rollup |= at_level;
     }
 
-    /// Issue #989 step P2: a node asked for its verdict.
-    pub(super) fn verdict(&mut self, self_pos: usize, why: &Decline, stmt: &Statement) {
-        self.declined(why);
-        let stage = self.stage("match_verdict", stmt.sql(), None);
-        self.asked.push((self_pos, stage + 1));
-    }
-
-    /// A read of a node whose verdict found nothing: its stage goes right
-    /// after the node's own, before the later nodes'.
-    pub(super) fn after_verdict(&mut self, self_pos: usize, read: &SelectorFetchPlan) {
-        let asked = self.asked.iter().find(|(node, _)| *node == self_pos);
-        let (_, at) = *asked.expect("a verdict's own stage");
-        let stages = read_stages(read);
-        let added = stages.len();
-        self.out.stages.splice(at..at, stages);
-        for (_, place) in self.asked.iter_mut().filter(|(_, place)| *place >= at) {
-            *place += added;
-        }
-    }
-
     /// Issue #810 (addendum r6): a routed selector's read made again raw,
     /// over `(lo, hi]`.
     pub(super) fn read_again(&mut self, sql: String, (lo, hi): (i64, i64)) {
@@ -547,31 +531,24 @@ fn read_stages(read: &SelectorFetchPlan) -> Vec<ExplainStage> {
     stages
 }
 
-/// P3b: the tables sent beside a node's statement, as the statement names
-/// them, each with the rows sent in it; `None` with no table.
+/// The tables sent beside a node's statement, as the statement names them,
+/// each with the rows sent in it; `None` with no table.
 fn tables_note(stmt: &Statement, kind: &StagedKind) -> Option<String> {
-    let StagedKind::Range {
-        push, fallbacks, ..
-    } = kind
-    else {
+    let StagedKind::Range { push, .. } = kind else {
         return None;
     };
-    if let (Some(table), Some((_, name))) = (&push.table, stmt.table_sides().next()) {
-        return Some(format!(
-            "the series are sent beside the statement as an external table: {} ({} rows)",
-            name.as_str(),
-            table.len()
-        ));
-    }
-    let tables: Vec<String> = super::exec::table_lists(stmt, fallbacks)
-        .map(|(name, pairs)| format!("{} ({} rows)", name.as_str(), pairs.len()))
+    let tables: Vec<String> = stmt
+        .table_sides()
+        .map(|(leaf, name)| format!("{} ({} rows)", name.as_str(), push.series.rows(leaf)))
         .collect();
-    (!tables.is_empty()).then(|| {
-        format!(
-            "P3b: the series lists are sent beside the statement as external tables: {}",
-            tables.join(", ")
-        )
-    })
+    let as_what = match tables.len() {
+        1 => "as an external table",
+        _ => "as external tables",
+    };
+    Some(format!(
+        "the series are sent beside the statement {as_what}: {}",
+        tables.join(", ")
+    ))
 }
 
 /// Issue #18, D9: the `rollup_lattice` stage's note, of a query read at a
