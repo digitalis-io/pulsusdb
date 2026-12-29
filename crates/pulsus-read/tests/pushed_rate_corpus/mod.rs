@@ -65,10 +65,10 @@ impl Rng {
 
     pub fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+        let mut mixed = self.0;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        mixed ^ (mixed >> 31)
     }
 
     /// Uniform in `[lo, hi)`.
@@ -77,9 +77,9 @@ impl Rng {
         lo + (hi - lo) * unit
     }
 
-    /// Uniform in `[0, n]`.
-    pub fn upto(&mut self, n: u64) -> i64 {
-        (self.next_u64() % (n + 1)) as i64
+    /// Uniform in `[0, most]`.
+    pub fn upto(&mut self, most: u64) -> i64 {
+        (self.next_u64() % (most + 1)) as i64
     }
 
     pub fn fingerprint(&mut self) -> u128 {
@@ -119,9 +119,9 @@ pub fn cpu_corpus(t_end: i64) -> Vec<SeedSeries> {
         }
     }
     let stale = f64::from_bits(STALE_NAN_BITS);
-    for s in &mut out {
-        let kind = if s.labels[1].1 == "user" {
-            match s.labels[0].1.as_str() {
+    for series in &mut out {
+        let kind = if series.labels[1].1 == "user" {
+            match series.labels[0].1.as_str() {
                 "0" => "reset",
                 "1" => "gap",
                 "2" => "start",
@@ -134,43 +134,43 @@ pub fn cpu_corpus(t_end: i64) -> Vec<SeedSeries> {
         } else {
             ""
         };
-        let mut v = if matches!(kind, "start" | "zero") {
+        let mut value = if matches!(kind, "start" | "zero") {
             0.0
         } else {
             rng.uniform(1_000.0, 100_000.0)
         };
-        for k in 0..N_SCRAPES {
-            let jitter = if k % 97 != 0 {
+        for scrape in 0..N_SCRAPES {
+            let jitter = if scrape % 97 != 0 {
                 rng.upto(900)
             } else {
                 rng.upto(9_000)
             };
-            let ts = t0 + (k - LEAD) * SCRAPE_MS + jitter;
-            if kind == "start" && k < 900 {
+            let ts = t0 + (scrape - LEAD) * SCRAPE_MS + jitter;
+            if kind == "start" && scrape < 900 {
                 continue;
             }
-            if kind == "gap" && (2_400..2_448).contains(&k) {
+            if kind == "gap" && (2_400..2_448).contains(&scrape) {
                 continue;
             }
-            if kind == "end" && k > 4_860 {
-                if k == 4_861 {
-                    s.samples.push((ts, stale));
+            if kind == "end" && scrape > 4_860 {
+                if scrape == 4_861 {
+                    series.samples.push((ts, stale));
                 }
                 continue;
             }
-            v += rng.uniform(0.0, 15.0);
-            if kind == "reset" && k == 1_440 {
-                v = rng.uniform(0.0, 3.0);
+            value += rng.uniform(0.0, 15.0);
+            if kind == "reset" && scrape == 1_440 {
+                value = rng.uniform(0.0, 3.0);
             }
-            if kind == "zero" && k % 120 == 0 {
-                v = rng.uniform(0.0, 0.5);
+            if kind == "zero" && scrape % 120 == 0 {
+                value = rng.uniform(0.0, 0.5);
             }
-            if kind == "multi" && (k == 3_600 || k == 3_605) {
-                v = rng.uniform(0.0, 2.0);
+            if kind == "multi" && (scrape == 3_600 || scrape == 3_605) {
+                value = rng.uniform(0.0, 2.0);
             }
-            s.samples.push((ts, v));
-            if kind == "dup" && (3_000..3_240).contains(&k) {
-                s.samples.push((ts, v));
+            series.samples.push((ts, value));
+            if kind == "dup" && (3_000..3_240).contains(&scrape) {
+                series.samples.push((ts, value));
             }
         }
     }
@@ -191,13 +191,13 @@ pub fn edge_corpus(t_end: i64) -> Vec<SeedSeries> {
             metric: EDGE_METRIC.to_string(),
             labels: vec![("series".to_string(), i.to_string())],
             samples: (0..41)
-                .map(|k| {
-                    let v = if i == 3 && k == 20 {
+                .map(|scrape| {
+                    let value = if i == 3 && scrape == 20 {
                         f64::from_bits(0x7FF8_0000_0000_0001)
                     } else {
-                        (k as f64) * step * (1.0 + i as f64 / 64.0)
+                        (scrape as f64) * step * (1.0 + i as f64 / 64.0)
                     };
-                    (t_end - (40 - k) * SCRAPE_MS, v)
+                    (t_end - (40 - scrape) * SCRAPE_MS, value)
                 })
                 .collect(),
             hist: Vec::new(),
@@ -248,13 +248,13 @@ pub const SCALE_METRIC: &str = "cpu_seconds";
 /// The series ID of the scale corpus's one histogram series.
 pub const SCALE_HIST_FP: u128 = 0x5793_0000_0000_0000_0000_0000_0000_0001;
 
-/// Part 3's corpus (plan section 4) at `n` series, with 20 one-minute
+/// Part 3's corpus (plan section 4) at `series_count` series, with 20 one-minute
 /// samples a series ending a minute before `t_end` rather than 260
 /// fifteen-second ones: `cpu_seconds` with `cpu`, `instance` and `mode`
 /// (8 values) labels, every 97th series reset half-way. `hist` adds one
 /// more series of the same metric holding only histogram samples, one a
 /// minute.
-pub fn scale_corpus_sql(t_end: i64, n: u64, hist: bool) -> Vec<String> {
+pub fn scale_corpus_sql(t_end: i64, series_count: u64, hist: bool) -> Vec<String> {
     let mut out = vec![
         format!("CREATE TABLE p3_anchor ENGINE = Memory AS SELECT toInt64({t_end}) AS t_end"),
         format!(
@@ -272,7 +272,7 @@ pub fn scale_corpus_sql(t_end: i64, n: u64, hist: bool) -> Vec<String> {
                     bitOr(bitShiftLeft(toUInt128(bitShiftRight(cityHash64(metric_name), 32)), 96), \
                           bitAnd(bitOr(bitShiftLeft(toUInt128(cityHash64(buf)), 64), toUInt128(xxHash64(buf))), \
                                  toUInt128('79228162514264337593543950335'))) AS fingerprint \
-             FROM numbers({n}) AS n \
+             FROM numbers({series_count}) AS n \
              ARRAY JOIN [toUInt32(n.number)] AS s"
         ),
         "INSERT INTO metric_landing (received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
@@ -325,27 +325,27 @@ pub fn sample_edge_corpus(t_end: i64) -> (Vec<SeedSeries>, Vec<SeedSeries>) {
     for i in 0..300i64 {
         let interval = 5_000 + (i % 15) * 5_000;
         let mut samples = Vec::new();
-        let mut v = if i % 11 == 3 {
+        let mut level = if i % 11 == 3 {
             -rng.uniform(1.0, 50.0)
         } else {
             rng.uniform(0.0, 1_000.0)
         };
         let mut ts = t_end - 2_400_000 + rng.upto(interval as u64);
-        let mut k = 0i64;
+        let mut scrape = 0i64;
         while ts <= t_end {
-            let value = match (i % 10, k % 23) {
+            let value = match (i % 10, scrape % 23) {
                 (1, 7) => f64::INFINITY,
                 (2, 9) => f64::NEG_INFINITY,
                 (3, 5) => f64::from_bits(0x7FF8_0000_0000_0000 | (i as u64 + 1)),
                 (4, 11) => stale,
                 (5, 13) => -0.0,
                 (6, 4) => {
-                    v = rng.uniform(0.0, 2.0);
-                    v
+                    level = rng.uniform(0.0, 2.0);
+                    level
                 }
                 _ => {
-                    v += rng.uniform(0.0, 20.0);
-                    v
+                    level += rng.uniform(0.0, 20.0);
+                    level
                 }
             };
             samples.push((ts, value));
@@ -353,7 +353,7 @@ pub fn sample_edge_corpus(t_end: i64) -> (Vec<SeedSeries>, Vec<SeedSeries>) {
                 break;
             }
             ts += interval - interval / 10 + rng.upto((interval / 5) as u64);
-            k += 1;
+            scrape += 1;
         }
         out.push(SeedSeries {
             fp: 0x5794_0000_0000_0000_0000_0000_0000_0000 | i as u128,
@@ -385,22 +385,22 @@ pub fn equal_time_corpus(t_end: i64) -> (Vec<SeedSeries>, Vec<SeedSeries>) {
     let mut first = Vec::new();
     let mut second = Vec::new();
     for i in 0..6u128 {
-        let mut a = Vec::new();
-        let mut b = Vec::new();
-        for k in 0..100i64 {
-            let ts = t_end - 1_500_000 + k * SCRAPE_MS + (i as i64) * 37;
-            let v = (k * 10) as f64 + i as f64;
-            if k % 4 == 0 {
-                let (lo, hi) = ((ts, v), (ts, v + 0.5));
+        let mut first_samples = Vec::new();
+        let mut second_samples = Vec::new();
+        for scrape in 0..100i64 {
+            let ts = t_end - 1_500_000 + scrape * SCRAPE_MS + (i as i64) * 37;
+            let value = (scrape * 10) as f64 + i as f64;
+            if scrape % 4 == 0 {
+                let (lo, hi) = ((ts, value), (ts, value + 0.5));
                 if i % 2 == 0 {
-                    a.push(lo);
-                    b.push(hi);
+                    first_samples.push(lo);
+                    second_samples.push(hi);
                 } else {
-                    a.push(hi);
-                    b.push(lo);
+                    first_samples.push(hi);
+                    second_samples.push(lo);
                 }
             } else {
-                a.push((ts, v));
+                first_samples.push((ts, value));
             }
         }
         let series = |samples| SeedSeries {
@@ -410,8 +410,8 @@ pub fn equal_time_corpus(t_end: i64) -> (Vec<SeedSeries>, Vec<SeedSeries>) {
             samples,
             hist: Vec::new(),
         };
-        first.push(series(a));
-        second.push(series(b));
+        first.push(series(first_samples));
+        second.push(series(second_samples));
     }
     (first, second)
 }
@@ -455,19 +455,19 @@ pub fn window_edge_corpus(t_end: i64) -> (Vec<SeedSeries>, Vec<SeedSeries>) {
     let stale = f64::from_bits(STALE_NAN_BITS);
     let mut first: Vec<Vec<(i64, f64)>> = vec![Vec::new(); 12];
     let mut second: Vec<Vec<(i64, f64)>> = vec![Vec::new(); 12];
-    for k in 0..=7_200_000 / SCRAPE_MS {
-        let ts = lo + k * SCRAPE_MS;
-        let kf = k as f64;
+    for scrape in 0..=7_200_000 / SCRAPE_MS {
+        let ts = lo + scrape * SCRAPE_MS;
+        let kf = scrape as f64;
         first[0].push((ts, 1.5 * kf));
         second[0].push((ts, 1.5 * kf));
         first[1].push((ts, kf));
-        if k % 4 == 0 {
+        if scrape % 4 == 0 {
             second[1].push((ts, kf + 0.5));
         }
-        first[2].push((ts, (k % 3) as f64));
-        first[3].push((ts, if k % 11 == 0 { f64::NAN } else { 2.0 * kf }));
-        first[7].push((ts, if k % 5 == 0 { -0.0 } else { -0.5 * kf }));
-        first[8].push((ts, if k == 200 { f64::INFINITY } else { kf }));
+        first[2].push((ts, (scrape % 3) as f64));
+        first[3].push((ts, if scrape % 11 == 0 { f64::NAN } else { 2.0 * kf }));
+        first[7].push((ts, if scrape % 5 == 0 { -0.0 } else { -0.5 * kf }));
+        first[8].push((ts, if scrape == 200 { f64::INFINITY } else { kf }));
     }
     first[4].push((t_end - 1_800_000, 5.0));
     for k in 0..=7_200_000 / 30_000 {
@@ -479,10 +479,10 @@ pub fn window_edge_corpus(t_end: i64) -> (Vec<SeedSeries>, Vec<SeedSeries>) {
             first[6].push((ts, k as f64));
         }
     }
-    for k in 0..=7_200_000 / 60_000 {
-        let ts = lo + k * 60_000;
-        first[9].push((ts, 3.0 * k as f64));
-        if k == 70 {
+    for minute in 0..=7_200_000 / 60_000 {
+        let ts = lo + minute * 60_000;
+        first[9].push((ts, 3.0 * minute as f64));
+        if minute == 70 {
             first[9].push((ts + 1, stale));
         }
     }
@@ -523,16 +523,16 @@ pub fn gauge_corpus(t_end: i64) -> Vec<SeedSeries> {
     let mut rng = Rng::new(9_897);
     let lo = t_end - 7_200_000;
     let mut readings: Vec<Vec<(i64, f64)>> = vec![Vec::new(); 8];
-    for k in 0..=7_200_000 / SCRAPE_MS {
-        let at = lo + k * SCRAPE_MS;
+    for scrape in 0..=7_200_000 / SCRAPE_MS {
+        let at = lo + scrape * SCRAPE_MS;
         readings[0].push((at, rng.uniform(0.0, 1.0)));
         readings[1].push((at, rng.uniform(-1_000.0, 1_000.0)));
         readings[2].push((at, 6.4e9 + rng.uniform(0.0, 1.0e8)));
         readings[3].push((at, 0.1));
-        readings[4].push((at, 100.0 + 0.1 * k as f64));
+        readings[4].push((at, 100.0 + 0.1 * scrape as f64));
         readings[5].push((at, rng.upto(10) as f64));
         readings[6].push((at - rng.upto(14_000), rng.uniform(0.0, 50.0)));
-        readings[7].push((at, (k / 9) as f64 * 0.3));
+        readings[7].push((at, (scrape / 9) as f64 * 0.3));
     }
     readings
         .into_iter()
@@ -554,12 +554,12 @@ pub fn gauge_corpus(t_end: i64) -> Vec<SeedSeries> {
 pub async fn seed_samples(client: &ChClient, fx: &[SeedSeries]) {
     let samples: Vec<SeedSampleRow> = fx
         .iter()
-        .flat_map(|s| {
-            s.samples.iter().map(move |(t, v)| SeedSampleRow {
+        .flat_map(|series| {
+            series.samples.iter().map(move |(at, value)| SeedSampleRow {
                 org_id: String::new(),
-                fingerprint: s.fp,
-                unix_milli: *t,
-                value: *v,
+                fingerprint: series.fp,
+                unix_milli: *at,
+                value: *value,
             })
         })
         .collect();
@@ -576,11 +576,11 @@ pub async fn seed_activity(client: &ChClient, fx: &[SeedSeries], days: &[u16], h
     let rows: Vec<SeedActivityRow> = days
         .iter()
         .flat_map(|day| {
-            fx.iter().map(move |s| SeedActivityRow {
+            fx.iter().map(move |series| SeedActivityRow {
                 org_id: String::new(),
                 day: *day,
-                fingerprint: s.fp,
-                metric_name: s.metric.clone(),
+                fingerprint: series.fp,
+                metric_name: series.metric.clone(),
                 hours,
             })
         })
@@ -648,45 +648,46 @@ struct SeedLabelRow {
 /// hour bits, and its label rows' `first_seen` and `last_seen` the first
 /// and last of those hours. A series with no sample registers nothing.
 pub async fn seed(client: &ChClient, fx: &[SeedSeries]) {
-    let hours_of = |s: &SeedSeries| -> std::collections::BTreeSet<i64> {
-        s.samples
+    let hours_of = |series: &SeedSeries| -> std::collections::BTreeSet<i64> {
+        series
+            .samples
             .iter()
             .map(|(t, _)| *t)
-            .chain(s.hist.iter().copied())
+            .chain(series.hist.iter().copied())
             .map(|t| t.div_euclid(ACTIVITY_BUCKET_MS) * ACTIVITY_BUCKET_MS)
             .collect()
     };
     let activity: Vec<SeedActivityRow> = fx
         .iter()
-        .flat_map(|s| {
+        .flat_map(|series| {
             let mut days: BTreeMap<u16, u32> = BTreeMap::new();
-            for t in hours_of(s) {
+            for t in hours_of(series) {
                 *days.entry(t.div_euclid(DAY_MS) as u16).or_default() |=
                     1u32 << (t.rem_euclid(DAY_MS) / ACTIVITY_BUCKET_MS);
             }
             days.into_iter().map(|(day, hours)| SeedActivityRow {
                 org_id: String::new(),
                 day,
-                fingerprint: s.fp,
-                metric_name: s.metric.clone(),
+                fingerprint: series.fp,
+                metric_name: series.metric.clone(),
                 hours,
             })
         })
         .collect();
     let labels: Vec<SeedLabelRow> = fx
         .iter()
-        .filter_map(|s| {
-            let hours = hours_of(s);
+        .filter_map(|series| {
+            let hours = hours_of(series);
             let (first, last) = (*hours.first()?, *hours.last()?);
-            let map: BTreeMap<&str, &str> = s
+            let map: BTreeMap<&str, &str> = series
                 .labels
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
             Some(SeedLabelRow {
                 org_id: String::new(),
-                metric_name: s.metric.clone(),
-                fingerprint: s.fp,
+                metric_name: series.metric.clone(),
+                fingerprint: series.fp,
                 labels: serde_json::to_string(&map).expect("labels json"),
                 first_seen: first,
                 last_seen: last,
@@ -719,12 +720,12 @@ pub async fn seed(client: &ChClient, fx: &[SeedSeries]) {
     }
     let samples: Vec<SeedSampleRow> = fx
         .iter()
-        .flat_map(|s| {
-            s.samples.iter().map(move |(t, v)| SeedSampleRow {
+        .flat_map(|series| {
+            series.samples.iter().map(move |(at, value)| SeedSampleRow {
                 org_id: String::new(),
-                fingerprint: s.fp,
-                unix_milli: *t,
-                value: *v,
+                fingerprint: series.fp,
+                unix_milli: *at,
+                value: *value,
             })
         })
         .collect();
@@ -736,11 +737,11 @@ pub async fn seed(client: &ChClient, fx: &[SeedSeries]) {
     }
     let hist: Vec<SeedHistRow> = fx
         .iter()
-        .flat_map(|s| {
-            s.hist.iter().map(move |t| SeedHistRow {
+        .flat_map(|series| {
+            series.hist.iter().map(move |at| SeedHistRow {
                 org_id: String::new(),
-                fingerprint: s.fp,
-                unix_milli: *t,
+                fingerprint: series.fp,
+                unix_milli: *at,
                 schema: 0,
                 zero_threshold: 0.0,
                 zero_count: 0,
@@ -847,55 +848,55 @@ pub fn now_ms() -> i64 {
 /// one line, labels sorted, floats as their bits so NaN equals NaN and
 /// `-0.0` is not `0.0`, histograms by their `Debug` text; the lines
 /// sorted.
-pub fn canonical(r: &QueryResult) -> Vec<String> {
-    let mut out = canonical_ordered(r);
+pub fn canonical(result: &QueryResult) -> Vec<String> {
+    let mut out = canonical_ordered(result);
     out.sort();
     out
 }
 
 /// [`canonical`]'s lines in the engine's own series order (issue #904
 /// part 5).
-pub fn canonical_ordered(r: &QueryResult) -> Vec<String> {
-    fn labels(l: &[(String, String)]) -> String {
-        let mut l = l.to_vec();
-        l.sort();
-        format!("{l:?}")
+pub fn canonical_ordered(result: &QueryResult) -> Vec<String> {
+    fn labels(given: &[(String, String)]) -> String {
+        let mut sorted = given.to_vec();
+        sorted.sort();
+        format!("{sorted:?}")
     }
-    fn hof(v: &HistOrFloat) -> String {
-        match v {
+    fn hof(value: &HistOrFloat) -> String {
+        match value {
             HistOrFloat::Float(f) => format!("{:016x}", f.to_bits()),
             HistOrFloat::Hist(h) => format!("{h:?}"),
         }
     }
-    let out: Vec<String> = match r {
+    let out: Vec<String> = match result {
         QueryResult::Vector(v) => v
             .iter()
             .map(|s| format!("{} {:016x}", labels(&s.labels), s.value.to_bits()))
             .collect(),
-        QueryResult::Matrix(m) => m
+        QueryResult::Matrix(matrix) => matrix
             .iter()
-            .map(|s| {
-                let pts: Vec<String> = s
+            .map(|series| {
+                let pts: Vec<String> = series
                     .points
                     .iter()
                     .map(|(t, v)| format!("{t}:{:016x}", v.to_bits()))
                     .collect();
-                format!("{} {}", labels(&s.labels), pts.join(","))
+                format!("{} {}", labels(&series.labels), pts.join(","))
             })
             .collect(),
         QueryResult::VectorHist(v) => v
             .iter()
             .map(|s| format!("{} {}", labels(&s.labels), hof(&s.value)))
             .collect(),
-        QueryResult::MatrixHist(m) => m
+        QueryResult::MatrixHist(matrix) => matrix
             .iter()
-            .map(|s| {
-                let pts: Vec<String> = s
+            .map(|series| {
+                let pts: Vec<String> = series
                     .points
                     .iter()
                     .map(|(t, v)| format!("{t}:{}", hof(v)))
                     .collect();
-                format!("{} {}", labels(&s.labels), pts.join(","))
+                format!("{} {}", labels(&series.labels), pts.join(","))
             })
             .collect(),
         QueryResult::Scalar(f) => vec![format!("scalar {:016x}", f.to_bits())],
@@ -904,11 +905,11 @@ pub fn canonical_ordered(r: &QueryResult) -> Vec<String> {
     out
 }
 
-fn annotation_lines(a: pulsus_promql::Annotations) -> Vec<String> {
-    let (mut w, mut i) = a.base_messages();
-    w.append(&mut i);
-    w.sort();
-    w
+fn annotation_lines(annotations: pulsus_promql::Annotations) -> Vec<String> {
+    let (mut warnings, mut infos) = annotations.base_messages();
+    warnings.append(&mut infos);
+    warnings.sort();
+    warnings
 }
 
 /// One route's answer: the result, its annotations, and its explain
@@ -928,23 +929,23 @@ pub struct Harness {
     pub pushed: MetricsEngine,
     pub unpushed: MetricsEngine,
     /// The last scrape and the range end, minute-aligned.
-    pub t: i64,
+    pub end_ms: i64,
 }
 
-/// Creates `db`, seeds `fx` at the anchor `t`, warms one label cache and
+/// Creates `db`, seeds `fx` at the anchor `end_ms`, warms one label cache and
 /// builds two engines over it, the push on and off.
-pub async fn harness(db: &str, t: i64, fx: &[SeedSeries]) -> Harness {
+pub async fn harness(db: &str, end_ms: i64, fx: &[SeedSeries]) -> Harness {
     let (bootstrap, client) = fresh_database(db).await;
     seed(&client, fx).await;
-    engines(bootstrap, client, db, t).await
+    engines(bootstrap, client, db, end_ms).await
 }
 
 /// Issue #579 part 3: [`harness`] over a corpus written by SQL statements,
 /// run in order in the fresh database.
-pub async fn harness_sql(db: &str, t: i64, statements: &[String]) -> Harness {
+pub async fn harness_sql(db: &str, end_ms: i64, statements: &[String]) -> Harness {
     let (bootstrap, client) = fresh_database(db).await;
     execute_all(&client, statements).await;
-    engines(bootstrap, client, db, t).await
+    engines(bootstrap, client, db, end_ms).await
 }
 
 /// Runs `statements` in order, failing the test on the first error.
@@ -971,7 +972,7 @@ pub async fn fresh_database(db: &str) -> (ChClient, ChClient) {
 }
 
 /// The label cache, refreshed once, and the two engines over it.
-async fn engines(bootstrap: ChClient, client: ChClient, db: &str, t: i64) -> Harness {
+async fn engines(bootstrap: ChClient, client: ChClient, db: &str, end_ms: i64) -> Harness {
     let cache = Arc::new(LabelCache::new(
         ChClient::new(test_config(db)).await.expect("connect"),
         cache_config(db),
@@ -996,7 +997,7 @@ async fn engines(bootstrap: ChClient, client: ChClient, db: &str, t: i64) -> Har
         cache,
         pushed,
         unpushed,
-        t,
+        end_ms,
     }
 }
 
@@ -1017,8 +1018,8 @@ impl Harness {
     /// The 24-hour range ending at the anchor.
     pub fn day(&self, step_ms: i64) -> MetricQueryParams {
         MetricQueryParams {
-            start_ms: self.t - DAY_MS,
-            end_ms: self.t,
+            start_ms: self.end_ms - DAY_MS,
+            end_ms: self.end_ms,
             step_ms,
             peer_view: None,
         }
@@ -1027,8 +1028,8 @@ impl Harness {
     /// The ten minutes ending at the anchor.
     pub fn ten_minutes(&self, step_ms: i64) -> MetricQueryParams {
         MetricQueryParams {
-            start_ms: self.t - 600_000,
-            end_ms: self.t,
+            start_ms: self.end_ms - 600_000,
+            end_ms: self.end_ms,
             step_ms,
             peer_view: None,
         }
@@ -1036,23 +1037,23 @@ impl Harness {
 
     pub fn instant(&self) -> MetricQueryParams {
         MetricQueryParams {
-            start_ms: self.t,
-            end_ms: self.t,
+            start_ms: self.end_ms,
+            end_ms: self.end_ms,
             step_ms: 0,
             peer_view: None,
         }
     }
 
-    pub async fn run(engine: &MetricsEngine, query: &str, p: &MetricQueryParams) -> Routed {
+    pub async fn run(engine: &MetricsEngine, query: &str, params: &MetricQueryParams) -> Routed {
         let expr = parse(query).expect("parse");
-        let (r, a, e) = engine
-            .query_explained(&no_tenant(), &expr, p)
+        let (result, annotations, explain) = engine
+            .query_explained(&no_tenant(), &expr, params)
             .await
             .unwrap_or_else(|err| panic!("{query}: {err:?}"));
         Routed {
-            answer: canonical(&r),
-            annotations: annotation_lines(a),
-            stages: e
+            answer: canonical(&result),
+            annotations: annotation_lines(annotations),
+            stages: explain
                 .stages
                 .into_iter()
                 .map(|s| (s.name.to_string(), s.sql))
@@ -1065,38 +1066,38 @@ impl Harness {
     pub async fn run_ordered(
         engine: &MetricsEngine,
         query: &str,
-        p: &MetricQueryParams,
+        params: &MetricQueryParams,
     ) -> (Vec<String>, Vec<String>) {
         let expr = parse(query).expect("parse");
-        let (r, a) = engine
-            .query(&no_tenant(), &expr, p)
+        let (result, annotations) = engine
+            .query(&no_tenant(), &expr, params)
             .await
             .unwrap_or_else(|err| panic!("{query}: {err:?}"));
-        (canonical_ordered(&r), annotation_lines(a))
+        (canonical_ordered(&result), annotation_lines(annotations))
     }
 
     /// Both routes, pushed first.
-    pub async fn both(&self, query: &str, p: &MetricQueryParams) -> (Routed, Routed) {
+    pub async fn both(&self, query: &str, params: &MetricQueryParams) -> (Routed, Routed) {
         (
-            Self::run(&self.pushed, query, p).await,
-            Self::run(&self.unpushed, query, p).await,
+            Self::run(&self.pushed, query, params).await,
+            Self::run(&self.unpushed, query, params).await,
         )
     }
 
     /// Asserts both routes answer identically and returns the pushed one.
-    pub async fn agree(&self, query: &str, p: &MetricQueryParams) -> Routed {
-        let (a, b) = self.both(query, p).await;
+    pub async fn agree(&self, query: &str, params: &MetricQueryParams) -> Routed {
+        let (pushed, unpushed) = self.both(query, params).await;
         assert_eq!(
-            a.answer, b.answer,
+            pushed.answer, unpushed.answer,
             "{query} at step {}: the pushed answer differs from the unpushed one",
-            p.step_ms
+            params.step_ms
         );
         assert_eq!(
-            a.annotations, b.annotations,
+            pushed.annotations, unpushed.annotations,
             "{query} at step {}: the annotations differ",
-            p.step_ms
+            params.step_ms
         );
-        a
+        pushed
     }
 
     pub async fn finish(self) {
@@ -1106,8 +1107,9 @@ impl Harness {
 
 /// The pushed route's statements for one node: every `pushed_aggregate`
 /// stage that carries a statement rather than a decline.
-pub fn pushed_statements(r: &Routed) -> Vec<&str> {
-    r.stages
+pub fn pushed_statements(routed: &Routed) -> Vec<&str> {
+    routed
+        .stages
         .iter()
         .filter(|(name, sql)| name == "pushed_aggregate" && sql.starts_with("WITH "))
         .map(|(_, sql)| sql.as_str())
@@ -1115,8 +1117,9 @@ pub fn pushed_statements(r: &Routed) -> Vec<&str> {
 }
 
 /// The pushed route's declines, as the text after `declined: `.
-pub fn pushed_declines(r: &Routed) -> Vec<&str> {
-    r.stages
+pub fn pushed_declines(routed: &Routed) -> Vec<&str> {
+    routed
+        .stages
         .iter()
         .filter(|(name, _)| name == "pushed_aggregate")
         .filter_map(|(_, sql)| sql.strip_prefix("declined: "))
@@ -1127,7 +1130,8 @@ pub fn pushed_declines(r: &Routed) -> Vec<&str> {
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct NowRow {
-    t: String,
+    #[serde(rename = "t")]
+    clock: String,
 }
 
 /// The server's clock, as the lower bound of a [`statements_since`] read.
@@ -1139,7 +1143,7 @@ pub async fn server_marker(admin: &ChClient) -> String {
         .expect("read the server clock");
     let mut out = String::new();
     while let Some(row) = stream.next().await {
-        out = row.expect("decode").t;
+        out = row.expect("decode").clock;
     }
     assert!(!out.is_empty());
     out

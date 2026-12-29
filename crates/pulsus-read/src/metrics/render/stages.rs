@@ -71,19 +71,19 @@ pub fn fold_statement(fold: &FoldSql<'_>) -> String {
     };
     let rows = folded(&leaf, fold.op, fold.steps, carrier);
     // The node's own count, apart where the scope has another selector.
-    let own_n = std::fmt::from_fn(|f| match parts == own {
-        true => f.write_str("hist_n"),
+    let own_n = std::fmt::from_fn(|formatter| match parts == own {
+        true => formatter.write_str("hist_n"),
         false => write!(
-            f,
+            formatter,
             "ifNull((SELECT count() FROM {} WHERE {} AND {own}), 0)",
             hist_read.from(),
             hist_read.org()
         ),
     });
-    let facts = std::fmt::from_fn(|f| {
-        write!(f, "(grid_n + {NODE_HISTOGRAMS}, {own_n})")?;
+    let facts = std::fmt::from_fn(|formatter| {
+        write!(formatter, "(grid_n + {NODE_HISTOGRAMS}, {own_n})")?;
         match fold.hist_parts {
-            Some(_) => write!(f, ", (grid_n + {SCOPE_HISTOGRAMS}, hist_n)"),
+            Some(_) => write!(formatter, ", (grid_n + {SCOPE_HISTOGRAMS}, hist_n)"),
             None => Ok(()),
         }
     });

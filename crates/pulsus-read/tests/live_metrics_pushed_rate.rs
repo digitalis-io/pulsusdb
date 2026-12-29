@@ -433,8 +433,8 @@ async fn histogram_samples_fall_back() {
 /// The last 6 h ending at the anchor.
 fn six_hours(harness: &Harness, step_ms: i64) -> MetricQueryParams {
     MetricQueryParams {
-        start_ms: harness.t - 6 * multi_name_corpus::HOUR_MS,
-        end_ms: harness.t,
+        start_ms: harness.end_ms - 6 * multi_name_corpus::HOUR_MS,
+        end_ms: harness.end_ms,
         step_ms,
         peer_view: None,
     }

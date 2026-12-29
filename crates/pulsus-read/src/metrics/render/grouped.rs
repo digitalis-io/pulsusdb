@@ -723,9 +723,9 @@ fn member_rank(fingerprint: &str) -> String {
 /// order is part of the answer. `value`
 /// is a member's, over the rows' columns, and `rank` its place.
 pub(super) fn values_in_order(value: &str, rank: &str) -> impl std::fmt::Display {
-    std::fmt::from_fn(move |f| {
+    std::fmt::from_fn(move |formatter| {
         write!(
-            f,
+            formatter,
             "arraySort((x, r) -> r, groupArray({value}), groupArray({rank})) AS vs"
         )
     })
@@ -791,11 +791,11 @@ fn stepped(steps: &ScalarSteps, value: &'static str) -> Stepped {
 /// A number as the statement writes it: the shortest digits that read back
 /// to the same `Float64`.
 fn number_text(number: f64) -> impl std::fmt::Display {
-    std::fmt::from_fn(move |f| {
+    std::fmt::from_fn(move |formatter| {
         if number.is_sign_negative() {
-            write!(f, "({number:?})")
+            write!(formatter, "({number:?})")
         } else {
-            write!(f, "{number:?}")
+            write!(formatter, "{number:?}")
         }
     })
 }

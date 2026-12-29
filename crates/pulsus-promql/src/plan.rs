@@ -1618,10 +1618,20 @@ pub fn for_each_child<'q>(expr: &'q PlanExpr, visit: &mut dyn FnMut(&'q PlanExpr
         | PlanExpr::Time
         | PlanExpr::Scalar(_)
         | PlanExpr::StringLiteral(_) => {}
-        PlanExpr::RangeVector { source: s }
-        | PlanExpr::RangeFn { source: s, .. }
-        | PlanExpr::OverTime { source: s, .. }
-        | PlanExpr::AbsentOverTime { source: s } => source(s, visit),
+        PlanExpr::RangeVector {
+            source: range_source,
+        }
+        | PlanExpr::RangeFn {
+            source: range_source,
+            ..
+        }
+        | PlanExpr::OverTime {
+            source: range_source,
+            ..
+        }
+        | PlanExpr::AbsentOverTime {
+            source: range_source,
+        } => source(range_source, visit),
         PlanExpr::OverTimeParam {
             source: range_source,
             args,

@@ -301,12 +301,12 @@ fn routed_statement<R>(
         )),
         LabelSource::List | LabelSource::Groups | LabelSource::PerRead => None,
     };
-    let labels_arm = std::fmt::from_fn(|f| {
+    let labels_arm = std::fmt::from_fn(|formatter| {
         let Some(labels) = &labels else {
             return Ok(());
         };
         write!(
-            f,
+            formatter,
             "  UNION ALL
   SELECT toUInt8(2) AS arm, fingerprint, toInt64(0) AS t, toInt64(0) AS t_last, 0. AS last, 0. AS min,
          0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, {no_hist} AS h, labels, toUInt32(0) AS shard
@@ -355,7 +355,7 @@ fn routed_statement<R>(
     // The statement's own series as it names them, then the others'.
     let own = hist_part(named.set(), window.raw);
     let hist_parts = hist_alternatives(&[&own], others).unwrap_or_default();
-    let h = table_read(tables.hist, None, &lit);
+    let hist_read = table_read(tables.hist, None, &lit);
     let level = table_read(tables.level, None, &lit);
     text(format_args!(
         "WITH {hist_n}
@@ -373,7 +373,7 @@ fn routed_statement<R>(
 )
 {ROUTED_ORDER}",
         raw_arms(" AND hist_n > 0"),
-        hist_n = hist_n(h, &hist_parts),
+        hist_n = hist_n(hist_read, &hist_parts),
         level_from = level.from(),
         rows = level_rows(level.org(), (lo, hi), level_filter),
         markers = level_markers(lo, hi),
@@ -390,12 +390,12 @@ pub fn last_events() -> String {
     let stale = pulsus_model::STALE_NAN_BITS;
     let parts: Vec<String> = LAST_EVENTS
         .iter()
-        .map(|e| {
-            let when = level_when(e.when());
-            let time = level_time(e.time());
+        .map(|event| {
+            let when = level_when(event.when());
+            let time = level_time(event.time());
             // The marker's element is told by its flag; its value is not read.
             let reading = level_value(LastEvent::Reading.value().expect("a reading's"));
-            let (value, is_stale) = match e.value().map(level_value) {
+            let (value, is_stale) = match event.value().map(level_value) {
                 Some(value) => (
                     value,
                     format!("toUInt8(reinterpretAsUInt64({value}) = {stale})"),
@@ -409,18 +409,18 @@ pub fn last_events() -> String {
 }
 
 /// P4b: a level row's time column, by name.
-pub fn level_time(t: super::super::rollup::LevelTime) -> &'static str {
+pub fn level_time(time: super::super::rollup::LevelTime) -> &'static str {
     use super::super::rollup::LevelTime;
-    match t {
+    match time {
         LevelTime::Last => "t_last",
         LevelTime::End => "t_end",
     }
 }
 
 /// P4b: the text of when a level row holds an event.
-pub fn level_when(w: super::super::rollup::LevelWhen) -> String {
+pub fn level_when(when: super::super::rollup::LevelWhen) -> String {
     use super::super::rollup::LevelWhen;
-    match w {
+    match when {
         LevelWhen::Set(t) => format!("{} > 0", level_time(t)),
         LevelWhen::Flag(bit) => format!("bitAnd(flags, {bit}) != 0"),
         LevelWhen::Counted => "count > 0".to_string(),
