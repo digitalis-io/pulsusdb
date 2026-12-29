@@ -95,6 +95,7 @@ pub mod grouped;
 pub mod grouped_rows;
 pub mod labels;
 pub mod matcher;
+mod pair_table;
 pub mod promql_cache_peer;
 mod promql_label_index;
 pub mod promql_label_peer;

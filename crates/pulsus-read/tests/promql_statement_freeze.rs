@@ -333,6 +333,7 @@ fn render() -> String {
                                 window: (lo, hi),
                                 level: None,
                             },
+                            pair: None,
                             op: shape.op,
                             steps: &pulsus_read::metrics::grouped::ScalarSteps::NONE,
                             hist_samples_table: HIST,

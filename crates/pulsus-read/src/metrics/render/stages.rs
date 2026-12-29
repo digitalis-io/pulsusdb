@@ -4,7 +4,7 @@
 //! and a value. Number 0 is no series: its rows are facts of the statement,
 //! told apart by their `gi`.
 
-use super::super::grouped::{RangeAggOp, ScalarSteps};
+use super::super::grouped::{JoinOp, RangeAggOp, ScalarSteps};
 use super::grouped::{
     self, RangeWindows, SideSeries, SideSql, agg_with_carrier, carries, grouped_value, level_steps,
     range_window, range_windows, values_in_order,
@@ -24,11 +24,27 @@ const NUMBER: &str =
 pub const NODE_HISTOGRAMS: u32 = 1;
 pub const SCOPE_HISTOGRAMS: u32 = 2;
 
-/// One aggregate over one leaf.
+/// Two results combined, each match's by its number (issue #989 step P8b).
+#[derive(Clone, Copy)]
+pub struct PairSql<'a> {
+    /// The right side's leaf where it is not the left's.
+    pub second: Option<SideSql<'a>>,
+    pub op: JoinOp,
+    pub bool_modifier: bool,
+    /// `group_left` and `group_right`: whether the "one" side is the left.
+    pub one_is_left: Option<bool>,
+    /// Whether a step's match can be wrong, and so is judged.
+    pub checked: bool,
+    /// Whether a group is two parts that add up.
+    pub adds: bool,
+}
+
+/// One aggregate over one leaf, or over two results combined.
 pub struct FoldSql<'a> {
     /// The leaf's read, its series those of the table sent beside the
     /// statement ([`Self::lists`]).
     pub side: SideSql<'a>,
+    pub pair: Option<PairSql<'a>>,
     pub op: RangeAggOp,
     pub steps: &'a ScalarSteps,
     pub hist_samples_table: &'a str,

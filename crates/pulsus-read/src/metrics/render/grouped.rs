@@ -3004,7 +3004,7 @@ pub(crate) mod members_probe {
 #[cfg(test)]
 mod tests {
     use super::super::super::grouped::ScalarStep;
-    use super::super::stages::{FoldSql, fold_statement};
+    use super::super::stages::{FoldSql, PairSql, fold_statement};
     use super::*;
     use pulsus_model::Fingerprint;
     use pulsus_promql::BinOp;
@@ -3483,6 +3483,7 @@ mod tests {
     // ------------------------- issue #989 step P8a, an aggregate's stages
 
     const FOLDS: &str = include_str!("../../../tests/golden/promql_compiler/p8a_folds.txt");
+    const PAIRS: &str = include_str!("../../../tests/golden/promql_compiler/p8b_pairs.txt");
 
     /// The design's example grid: 52 steps of 60 s from 03:48 UTC.
     fn plan_grid() -> Grid {
@@ -3548,6 +3549,7 @@ mod tests {
                 window,
                 level,
             },
+            pair: None,
             op,
             steps,
             hist_samples_table: "metric_hist_samples",
@@ -3645,6 +3647,93 @@ mod tests {
             std::fs::write(path, &got).expect("write the statements");
         }
         assert_eq!(got, FOLDS);
+    }
+
+    /// The two sides of a recorded pair: `rate` over five minutes on the
+    /// left, and on the right the same, or over another range (`two`), read
+    /// raw beside a level or not (`mixed`).
+    fn pair_sql(key: &str) -> String {
+        let has = |word: &str| key.split(' ').any(|part| part == word);
+        let grid = plan_grid();
+        let level = || has("level").then(|| fold_level(grid, true));
+        let tenant = no_tenant();
+        let side = |table, range_ms| SideSql {
+            tenant: &tenant,
+            samples_table: "metric_samples",
+            labels_table: "metric_labels",
+            series: SideSeries::Table {
+                name: table,
+                ids: "",
+            },
+            metric_name: "m",
+            func: PushedRangeFn::Rate,
+            range_ms,
+            scale: None,
+            grid,
+            window: range_window(grid, range_ms),
+            level: level(),
+        };
+        let second = SideSql {
+            level: if has("mixed") { None } else { level() },
+            ..side(names::TableName::Rhs, 600_000)
+        };
+        let pair = PairSql {
+            second: has("two").then_some(second),
+            op: if has("above") {
+                JoinOp::Gt
+            } else {
+                JoinOp::Div
+            },
+            bool_modifier: false,
+            one_is_left: match (has("group_left"), has("group_right")) {
+                (true, _) => Some(false),
+                (_, true) => Some(true),
+                _ => None,
+            },
+            checked: has("checked"),
+            adds: has("added"),
+        };
+        fold_statement(&FoldSql {
+            side: side(names::TableName::Lhs, 300_000),
+            pair: Some(pair),
+            op: RangeAggOp::Sum,
+            steps: &ScalarSteps::NONE,
+            hist_samples_table: "metric_hist_samples",
+            hist_parts: has("level").then_some("P"),
+        })
+    }
+
+    /// Each way to pair, one read and two, raw and at a level.
+    const PAIR_SECTIONS: [&str; 15] = [
+        "one raw",
+        "one raw above",
+        "one raw checked",
+        "one raw checked above",
+        "one raw group_left",
+        "one raw group_right",
+        "one raw group_left checked",
+        "one raw group_left checked added",
+        "two raw",
+        "two raw group_left checked added",
+        "one level",
+        "one level checked",
+        "two level",
+        "two level group_right checked added",
+        "two level mixed",
+    ];
+
+    /// **T-P8b-7** (issue #989 step P8b): a pair's statement is the recorded
+    /// one, byte for byte.
+    #[test]
+    fn t_p8b_7_every_pair_section_renders_its_golden() {
+        let mut got = String::new();
+        for key in PAIR_SECTIONS {
+            got.push_str(&format!("-- golden[{key}]\n{}\n", pair_sql(key)));
+        }
+        if let Ok(path) = std::env::var("P8B_WRITE") {
+            std::fs::write(path, &got).expect("write the statements");
+        }
+        assert_eq!(got, PAIRS);
     }
 
     /// The window is `(grid start - range, grid end]` on both tables, and
@@ -4068,6 +4157,7 @@ mod tests {
                     },
                     ..side(level)
                 },
+                pair: None,
                 op: RangeAggOp::Sum,
                 steps: &ScalarSteps::NONE,
                 hist_samples_table: "metric_hist_samples",
@@ -5776,6 +5866,7 @@ UNION ALL
                     },
                     Some(level(built)),
                 ),
+                pair: None,
                 op: RangeAggOp::Sum,
                 steps: &ScalarSteps::NONE,
                 hist_samples_table: "metric_hist_samples",

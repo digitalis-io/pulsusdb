@@ -19,8 +19,8 @@ pub struct SeriesTable {
 
 /// One group's labels in a single allocation, in label order: a group that
 /// has no value is never told, and most need not be more than its bytes.
-#[derive(Debug, PartialEq, Eq, Hash)]
-struct GroupKey(Box<[u8]>);
+#[derive(Debug, Default, PartialEq, Eq, Hash)]
+pub(super) struct GroupKey(Box<[u8]>);
 
 impl std::borrow::Borrow<[u8]> for GroupKey {
     fn borrow(&self) -> &[u8] {

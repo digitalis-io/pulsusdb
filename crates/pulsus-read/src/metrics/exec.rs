@@ -6511,6 +6511,7 @@ impl StagedForm for Range<'_, '_, '_> {
                 )
                 .sql(),
                 hist_samples_table: &config.hist_samples_table,
+                pair: None,
                 op: node.shape.op,
                 steps: &node.shape.steps,
                 hist_parts,

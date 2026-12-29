@@ -1401,6 +1401,168 @@ async fn a_match_node_answers_on_two_shards() {
     .await;
 }
 
+/// **T-P8b-8** (issue #989 step P8b): a pair on two shards. Two metrics of
+/// forty series on the shards their IDs hash to, two tenants with the same
+/// labels and other values. The 720 s level is built to 48 minutes before
+/// `mid`; the 60 s level to `mid` − 10 min on shard 2 and to `hi` on
+/// shard 1. Each answer is the evaluator's, in order, with its annotations;
+/// its last step is the earliest built time of the levels it reads; a
+/// level two sides share is read once.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p8b_8_a_pair_answers_on_two_shards() {
+    if skipping() {
+        return;
+    }
+    let fixture = fixture(
+        pulsus_testkit::test_db("pulsus_read_it_rollup_cluster_p8b8"),
+        &[],
+        true,
+    )
+    .await;
+    let scrapes = (fixture.hi - fixture.lo) / 15_000 - 1;
+    for (metric, offset) in [("m", 0), ("n", 5000)] {
+        let fp = fp_of(offset);
+        let lo = fixture.lo;
+        for insert in [
+            format!(
+                "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
+                 SETTINGS insert_distributed_sync = 1 SELECT org, toInt64(toUnixTimestamp64Milli(now64(3))), 2, '{metric}', {fp}, \
+                        toInt64({lo}) + toInt64(h) * {HOUR} + 1000, concat('{{\"s\":\"', toString(s), '\"}}'), 0 \
+                 FROM (SELECT toUInt32(number) AS s FROM numbers(40)) ARRAY JOIN [0, 1, 2] AS h ARRAY JOIN ['', 't2'] AS org"
+            ),
+            format!(
+                "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
+                 SETTINGS insert_distributed_sync = 1 SELECT org, toInt64(toUnixTimestamp64Milli(now64(3))), 0, '{metric}', {fp}, \
+                        toInt64({lo}) + toInt64(i) * 15000 + 2000, toFloat64(cityHash64(org, s, '{metric}', i) % 1000) \
+                 FROM (SELECT toUInt32(a.number) AS s, b.number AS i FROM numbers(40) AS a, numbers(1, {scrapes}) AS b) \
+                 ARRAY JOIN ['', 't2'] AS org"
+            ),
+        ] {
+            exec(&fixture.shard1, &insert).await;
+        }
+    }
+    let coarse = fixture.mid - 48 * MIN;
+    build_level_to(&fixture, coarse).await;
+    tokio::join!(
+        until_idle_on(&fixture.shard1, &fixture.db, 720),
+        until_idle_on(&fixture.shard2, &fixture.db, 720)
+    );
+    let behind = fixture.mid - 10 * MIN;
+    for (node, until) in [(&fixture.shard1, fixture.hi), (&fixture.shard2, behind)] {
+        exec(node, &first_level_insert(&fixture.ctx, coarse, until)).await;
+    }
+    for level in [60, 720] {
+        exec(
+            &fixture.shard1b,
+            &format!("SYSTEM SYNC REPLICA {}.metric_samples_{level}s", fixture.db),
+        )
+        .await;
+    }
+    let (cache, slot) = warm(&fixture).await;
+    let cold = cold_cache(&fixture).await;
+    let off = level_engine(&fixture, &cache, &slot, false, None).await;
+    let fine = MetricQueryParams {
+        start_ms: fixture.mid - 90 * MIN,
+        end_ms: fixture.hi,
+        step_ms: MIN,
+        peer_view: None,
+    };
+    let wide = MetricQueryParams {
+        start_ms: fixture.mid - 24 * HOUR,
+        end_ms: fixture.mid,
+        step_ms: 12 * MIN,
+        peer_view: None,
+    };
+    let mut failures = Vec::new();
+    // The query, its grid, the reads of the 60 s and the 720 s level, the
+    // last step answered, the series.
+    for (query, params, reads, last, series) in [
+        (
+            "sum by (s) (rate(m[5m]) / rate(n[5m]))",
+            &fine,
+            (1, 0),
+            behind,
+            40,
+        ),
+        (
+            "sum(rate(m[5m]) * on (s) group_left rate(n[5m]))",
+            &fine,
+            (1, 0),
+            behind,
+            1,
+        ),
+        (
+            "sum by (s) (rate(m[5m]) / rate(n[10m]))",
+            &fine,
+            (2, 0),
+            behind,
+            40,
+        ),
+        (
+            "sum by (s) (rate(m[12m]) / rate(n[5m]))",
+            &wide,
+            (0, 2),
+            coarse,
+            40,
+        ),
+        (
+            "sum by (s) (rate(m[24m]) > bool rate(n[12m]))",
+            &wide,
+            (0, 2),
+            coarse,
+            40,
+        ),
+    ] {
+        let expr = parse(query).expect("parse");
+        for org in CC_TENANTS {
+            let tenant = cc_tenant(org);
+            let (want, want_notes) = off
+                .query(&tenant, &expr, params)
+                .await
+                .expect("the evaluator");
+            for (kind, labels) in [("listed", &cache), ("looked up", &cold)] {
+                let what = format!("{query} {org:?} {kind}");
+                let engine = level_engine(&fixture, labels, &slot, true, None).await;
+                let (got, notes, explain) = engine
+                    .query_explained(&tenant, &expr, params)
+                    .await
+                    .unwrap_or_else(|err| panic!("{what}: {err}"));
+                if format!("{got:?} {notes:?}") != format!("{want:?} {want_notes:?}")
+                    || cells(&got) != cells(&want)
+                {
+                    failures.push(format!("{what}: not the evaluator's answer"));
+                }
+                let answered = cells(&got);
+                let newest = answered.values().filter_map(|points| points.last()).max();
+                if answered.len() != series || newest.map(|point| point.0) != Some(last) {
+                    failures.push(format!(
+                        "{what}: {} series to {newest:?}, want {series} to {last}",
+                        answered.len()
+                    ));
+                }
+                let sent: Vec<String> = stages(&explain)
+                    .into_iter()
+                    .filter(|(name, _)| name == "pushed_aggregate")
+                    .map(|(_, sql)| sql)
+                    .collect();
+                let read = |level: u32| {
+                    let table = format!("FROM metric_samples_{level}s_dist\n");
+                    sent.iter().map(|sql| sql.matches(&table).count()).sum()
+                };
+                let have: (usize, usize) = (read(60), read(720));
+                if sent.len() != 1 || have != reads {
+                    failures.push(format!(
+                        "{what}: {} statements reading {have:?}, want 1 reading {reads:?}",
+                        sent.len()
+                    ));
+                }
+            }
+        }
+    }
+    drop_database(&fixture.bootstrap, &fixture.db).await;
+    assert!(failures.is_empty(), "T-P8b-8:\n{}", failures.join("\n"));
+}
+
 /// **T-P7b-L3** (issue #989 step P7b): a shifted node answers on two shards
 /// as in process, with the label cache warm and never refreshed: a plain
 /// selector and a rate at a level and raw, joins of two shifts, one side
