@@ -335,13 +335,13 @@ impl MatchNode {
         rs: &InstantSample,
         nameless: bool,
     ) -> (Labels, Option<u64>) {
-        if let Some(p) = self.pairs.get(&ls.labels)
-            && p.one_at == rs.labels.ptr()
+        if let Some(pair) = self.pairs.get(&ls.labels)
+            && pair.one_at == rs.labels.ptr()
         {
-            if nameless && p.hash.is_none() {
-                p.hash = Some(reference_identity_key(&p.labels, None));
+            if nameless && pair.hash.is_none() {
+                pair.hash = Some(reference_identity_key(&pair.labels, None));
             }
-            return (p.labels.clone(), p.hash.filter(|_| nameless));
+            return (pair.labels.clone(), pair.hash.filter(|_| nameless));
         }
         let labels = group_labels(ctx, ls, rs);
         let hash = nameless.then(|| reference_identity_key(&labels, None));

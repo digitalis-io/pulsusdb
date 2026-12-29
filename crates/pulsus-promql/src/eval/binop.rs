@@ -1828,11 +1828,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out.len(), 2);
-        for s in &out {
-            assert_eq!(s.metric_name, None, "arithmetic drops the many-side name");
-            assert_eq!(s.labels.get("status"), Some("200"));
-            assert_eq!(s.labels.get("owner"), Some("team-a"), "include copied");
-            assert!(s.labels.get("method").is_some(), "many-side labels kept");
+        for sample in &out {
+            assert_eq!(
+                sample.metric_name, None,
+                "arithmetic drops the many-side name"
+            );
+            assert_eq!(sample.labels.get("status"), Some("200"));
+            assert_eq!(sample.labels.get("owner"), Some("team-a"), "include copied");
+            assert!(
+                sample.labels.get("method").is_some(),
+                "many-side labels kept"
+            );
         }
     }
 
