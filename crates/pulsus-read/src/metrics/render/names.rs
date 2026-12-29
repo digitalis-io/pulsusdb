@@ -338,10 +338,7 @@ impl SideForm {
         match self {
             SideForm::Listed { .. } | SideForm::ListedIds { .. } => Form::Inline,
             SideForm::Lookup => Form::Lookup,
-            SideForm::Table { name } => Form::Table {
-                name: *name,
-                once: false,
-            },
+            SideForm::Table { name } => Form::Table { name: *name },
         }
     }
 
@@ -396,11 +393,9 @@ pub enum Form {
     Array,
     /// Issue #989 step 6.3a: statement R inside a scalar tuple.
     Tuple,
-    /// P3b: the external table `name`, sent beside the statement; `once`
-    /// when the statement names it once, in `series_ids`.
+    /// P3b: the external table `name`, sent beside the statement.
     Table {
         name: TableName,
-        once: bool,
     },
 }
 
@@ -724,7 +719,7 @@ mod tests {
             if set != want {
                 failures.push(format!("{side:?}: count_set {set}, want {want}"));
             }
-            if side.form() != (Form::Table { name, once: false }) {
+            if side.form() != (Form::Table { name }) {
                 failures.push(format!("{side:?}: form {:?}", side.form()));
             }
         }

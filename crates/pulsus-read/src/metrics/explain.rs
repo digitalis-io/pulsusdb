@@ -556,7 +556,7 @@ fn tables_note(stmt: &Statement, kind: &StagedKind) -> Option<String> {
     else {
         return None;
     };
-    if let (Some(table), Some((_, name, _))) = (&push.table, stmt.table_sides().next()) {
+    if let (Some(table), Some((_, name))) = (&push.table, stmt.table_sides().next()) {
         return Some(format!(
             "the series are sent beside the statement as an external table: {} ({} rows)",
             name.as_str(),

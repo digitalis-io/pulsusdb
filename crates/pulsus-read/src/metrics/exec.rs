@@ -7122,7 +7122,7 @@ pub(super) fn table_lists<'f>(
         &'f [(Fingerprint, LabelSet)],
     ),
 > {
-    stmt.table_sides().map(|(i, name, _)| {
+    stmt.table_sides().map(|(i, name)| {
         let list = fallbacks.get(i).and_then(|(_, side)| side.table_pairs());
         let pairs = list.expect("a table side's list, which its form required");
         (name, pairs)
@@ -7142,7 +7142,7 @@ fn node_tables(
     if let Some(table) = &push.table {
         let sent = stmt
             .table_sides()
-            .map(|(_, name, _)| table.external(name.as_str()));
+            .map(|(_, name)| table.external(name.as_str()));
         return sent.collect();
     }
     let mut out = Vec::with_capacity(2);
@@ -15551,7 +15551,6 @@ pub(crate) mod statement_tests {
         for (what, grouping) in [("Listed, by", by), ("Listed, ungrouped", None)] {
             let form = |side: usize| Form::Table {
                 name: super::super::render::names::TableName::of_side(side),
-                once: false,
             };
             let stmt = Statement::for_test(
                 "SELECT 1",
@@ -15952,7 +15951,6 @@ pub(crate) mod statement_tests {
         use super::render::check::UNCHECKED;
         let table = Form::Table {
             name: super::render::names::TableName::Lhs,
-            once: false,
         };
         // The node's tables as the send builds them, from its fallback.
         let push = RangePush {
