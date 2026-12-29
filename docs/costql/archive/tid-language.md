@@ -69,7 +69,7 @@ answers for it (T9); its window is §2's.
 | another function over `c[r]` | `<function> is not defined for a cost series; use sum_over_time` |
 | `c` inside a subquery | `subqueries are not supported on a cost series` |
 
-`QueryPlan` (`crates/pulsus-promql/src/plan.rs:1038`) gains `cost_leaves: Vec<CostLeaf>`, each with its node
+`QueryPlan` (`crates/pulsus-promql/src/plan.rs:1041`) gains `cost_leaves: Vec<CostLeaf>`, each with its node
 position, kind, amount, matchers (all but `cost_source`), the sources its `cost_source` matchers accept
 (none: `billed` only), its range `r`, its `@` and `offset` and, for sum and group, its rewritten grouping. A leaf with `@` is read once, its window ending at `e − o`, the
 one point serving every step; otherwise an instant query reads one point, `gi` 0, and a range query its grid, starting at

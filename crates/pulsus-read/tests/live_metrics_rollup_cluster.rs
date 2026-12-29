@@ -14482,7 +14482,8 @@ fn p9_parts<'b>(block: &'b str, prefix: &str) -> Vec<&'b str> {
 
 /// Whether `change` is `base` but for the aggregates over `rate`, which step
 /// P8a writes: each is one part for one, called `other` or a raw push in the
-/// base's lines.
+/// base's lines; and but for the explain's line for an aggregate over an
+/// aggregate, which the base read in without a word.
 fn p9_alike_beside_ranges(base: &[&str], change: &[&str]) -> bool {
     let mut left = base.to_vec();
     let mut ranges = 0;
@@ -14490,6 +14491,7 @@ fn p9_alike_beside_ranges(base: &[&str], change: &[&str]) -> bool {
         match left.iter().position(|before| before == part) {
             Some(at) => drop(left.remove(at)),
             None if part.contains(" range push:") => ranges += 1,
+            None if part.ends_with("pushed_aggregate\tdeclined: Aggregation") => {}
             None => return false,
         }
     }
@@ -14528,8 +14530,9 @@ async fn regenerate_p9_lines() {
 /// request's. Against the base's committed lines (recorded on step 9a):
 /// the answers, the explain-only listing and both requests' first phase
 /// are the base's in every run, but for the aggregates over `rate`, whose
-/// statement and charge are step P8a's; the charge, statement count and lag
-/// record move as §A declares, both builds pinned.
+/// statement and charge are step P8a's, and the line the explain has gained
+/// for `k8`'s outer aggregate; the charge, statement count and lag record
+/// move as §A declares, both builds pinned.
 #[tokio::test(flavor = "multi_thread")]
 async fn t_p9_9_each_case_against_the_base() {
     if skipping() {

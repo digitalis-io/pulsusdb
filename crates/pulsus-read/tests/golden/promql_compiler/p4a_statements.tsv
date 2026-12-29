@@ -1816,6 +1816,13 @@ ORDER BY gid, gi_start	max_memory_usage=8589934592,max_replica_delay_for_distrib
 -- explain
 [
     ExplainStage {
+        name: "pushed_aggregate",
+        sql: "declined: Aggregation",
+        note: Some(
+            "issue #579: this node is evaluated over the sample fetch",
+        ),
+    },
+    ExplainStage {
         name: "series_resolution",
         sql: "label cache: 4 matching series",
         note: None,
@@ -1936,6 +1943,13 @@ GROUP BY gid, run
 ORDER BY gid, gi_start	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 -- explain
 [
+    ExplainStage {
+        name: "pushed_aggregate",
+        sql: "declined: Aggregation",
+        note: Some(
+            "issue #579: this node is evaluated over the sample fetch",
+        ),
+    },
     ExplainStage {
         name: "series_resolution",
         sql: "label cache: 4 matching series",
@@ -3810,6 +3824,13 @@ ORDER BY gid, gi_start	max_memory_usage=8589934592,max_replica_delay_for_distrib
 -- explain
 [
     ExplainStage {
+        name: "pushed_aggregate",
+        sql: "declined: Aggregation",
+        note: Some(
+            "issue #579: this node is evaluated over the sample fetch",
+        ),
+    },
+    ExplainStage {
         name: "series_resolution",
         sql: "label cache: 4 matching series",
         note: None,
@@ -3930,6 +3951,13 @@ GROUP BY gid, run
 ORDER BY gid, gi_start	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 -- explain
 [
+    ExplainStage {
+        name: "pushed_aggregate",
+        sql: "declined: Aggregation",
+        note: Some(
+            "issue #579: this node is evaluated over the sample fetch",
+        ),
+    },
     ExplainStage {
         name: "series_resolution",
         sql: "label cache: 4 matching series",
