@@ -77,11 +77,7 @@ pub(crate) fn hist_alternatives(own: &[&str], others: &[&str]) -> Option<String>
     Some(parts.join(" OR "))
 }
 
-/// P3b: a node's own histogram parts, one [`hist_part`] a level side.
-pub fn hist_parts<'a>(sides: impl Iterator<Item = (Set<'a>, (i64, i64))>) -> Vec<String> {
-    sides.map(|(set, window)| hist_part(set, window)).collect()
-}
-
+/// P3b: a level side's part of the count: its series' histograms.
 pub fn hist_part(set: Set<'_>, window: (i64, i64)) -> String {
     sql_text(format_args!(
         "({} AND {})",

@@ -622,6 +622,14 @@ pub fn pair_keeps(copied: &[String], drops_metadata: bool, label: &str) -> bool 
     !taken && !copied.iter().any(|name| name == label)
 }
 
+/// Whether a matched pair's result has a label of this value: the reference
+/// removes an empty one from every result before its identity and the
+/// aggregate (issue #579 part 5, B4a). A match's key is not a result: there an
+/// empty label is not an absent one. The one definition, as [`pair_keeps`].
+pub fn result_has(value: &str) -> bool {
+    !value.is_empty()
+}
+
 /// Binary arithmetic/comparison operators. `Atan2` (issue #70, M6-07) is
 /// arithmetic-class — upstream `changesMetricSchema` (`promql/engine.go`
 /// v3.13 @ 40af9c2) lists `ATAN2` alongside the six arithmetic operators,

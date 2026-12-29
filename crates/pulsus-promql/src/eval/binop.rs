@@ -16,7 +16,7 @@ use pulsus_model::{FloatHistogram, FloatHistogramOpError};
 use super::quote::go_quote;
 use crate::annotations::{Annotations, messages};
 use crate::error::PromqlError;
-use crate::plan::{BinOp, FillValues, Group, KeptLabels, Matching, SetOp, pair_keeps};
+use crate::plan::{BinOp, FillValues, Group, KeptLabels, Matching, SetOp, pair_keeps, result_has};
 use crate::value::{InstantSample, Labels};
 
 fn apply_arith(op: BinOp, left: f64, right: f64) -> f64 {
@@ -653,6 +653,13 @@ impl MatchState {
     }
 }
 
+/// A result's labels without those it does not have ([`result_has`]).
+pub(super) fn drop_empty(labels: &mut Labels) {
+    if !labels.0.iter().all(|(_, value)| result_has(value)) {
+        labels.make_mut().retain(|(_, value)| result_has(value));
+    }
+}
+
 /// Leaves `labels` those a pair's result has of its own side
 /// ([`pair_keeps`]). Issue #964: copied only when one is there to remove.
 pub(super) fn keep_own(labels: &mut Labels, copied: &[String], drops_metadata: bool) {
@@ -763,11 +770,7 @@ fn emit_pair(
         }
     }
 
-    // Issue #579 part 5 (B4a): the reference removes an empty-valued
-    // label from every result before its identity and the aggregate.
-    if labels.0.iter().any(|(_, v)| v.is_empty()) {
-        labels.make_mut().retain(|(_, v)| !v.is_empty());
-    }
+    drop_empty(&mut labels);
 
     // Duplicate detection — BEFORE the keep filter (upstream registers the
     // signature/identity even for a filtered-out comparison). Issue #93
@@ -853,27 +856,6 @@ pub fn group_error() -> PromqlError {
         detail: "multiple matches for labels: grouping labels must ensure unique matches"
             .to_string(),
     }
-}
-
-/// Issue #989 step P2: [`duplicate_one_side`] from label pairs, as the
-/// reader holds them: the match group's labels and name component, the
-/// later sample's and the earlier duplicate's labels with their side's
-/// metric name.
-pub fn duplicate_one_side_of(
-    key: (Labels, Option<String>),
-    swapped: bool,
-    sample: (Labels, Option<String>),
-    duplicate: (Labels, Option<String>),
-) -> PromqlError {
-    let at = |(labels, metric_name): (Labels, Option<String>)| InstantSample {
-        labels,
-        metric_name,
-        drop_name: false,
-        t_ms: 0,
-        v: 0.0,
-        h: None,
-    };
-    duplicate_one_side(&key, swapped, &at(sample), &at(duplicate))
 }
 
 /// The upstream duplicate-"one"-side error (verbatim message shape,

@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use pulsus_model::Fingerprint;
-use pulsus_promql::{Grouping, KeptLabels, Labels, pair_keeps};
+use pulsus_promql::{Grouping, KeptLabels, Labels, pair_keeps, result_has};
 use xxhash_rust::xxh3::xxh3_128;
 
 use super::grouped::{JoinShape, MatchSpec};
@@ -166,8 +166,7 @@ impl<'q> SideNumbering<'q> {
             if rule.matched.keeps(label) {
                 put(&mut self.matched);
             }
-            // A result has no empty label.
-            if !value.is_empty() && rule.gives(label) {
+            if result_has(value) && rule.gives(label) {
                 put(&mut self.given);
                 if rule.clause.keeps(label) {
                     put(&mut self.part);
@@ -690,11 +689,11 @@ mod tests {
         );
         // Arithmetic takes the type and the unit from a result, a comparison
         // leaves them, and `by` reads what is left.
-        let typed: Series = &[(1, "__type__=counter pod=p")];
+        let typed: Series = &[(1, "__type__=counter __unit__=bytes pod=p")];
         for (op, keeps) in [("/", false), (">", true), ("> bool", true)] {
-            let query = format!("sum by (__type__) (rate(a[5m]) {op} rate(b[5m]))");
+            let query = format!("sum by (__type__, __unit__) (rate(a[5m]) {op} rate(b[5m]))");
             let kept = if keeps {
-                &[("__type__", "counter")][..]
+                &[("__type__", "counter"), ("__unit__", "bytes")][..]
             } else {
                 &[]
             };

@@ -3425,7 +3425,7 @@ impl MetricsEngine {
                 StagedKind::Range {
                     push,
                     fallbacks,
-                    level_lo,
+                    built,
                 },
                 sql,
             ) => {
@@ -3437,7 +3437,7 @@ impl MetricsEngine {
                         let read = self.range_rows(sql, grid.points, budget, tables);
                         let rows = Box::pin(read).await?;
                         // P3-cut: the point the statement's scan observed.
-                        let built = level_lo.map(|lo| super::grouped::observed(rows.built(), lo));
+                        let built = built.map(|leaves| leaves.observed(rows.built()));
                         (rows, built)
                     }
                     None => (super::grouped::RangeRows::default(), None),
@@ -3494,7 +3494,8 @@ impl MetricsEngine {
                 for (id, read) in &mut sides {
                     // One pinned by `@` reads the same data at every step.
                     if super::grouped::later_ms(&plan.selectors[*id]).is_some() {
-                        read.keep_step(grid, step);
+                        let span_ms = plan.params.end_ms - plan.params.start_ms;
+                        read.keep_step(grid, step, span_ms);
                     }
                 }
             }
@@ -5245,16 +5246,17 @@ impl Fallback {
     }
 
     /// Issue #989 step P8b: this read cut to the window of one step of
-    /// `grid`, its window having been all steps'.
-    fn keep_step(&mut self, grid: super::grouped::Grid, step: u32) {
+    /// `grid`, its window having been that of a request from its first step
+    /// to `span_ms` later, which may be past the last one.
+    fn keep_step(&mut self, grid: super::grouped::Grid, step: u32, span_ms: i64) {
         let window = match self {
             Fallback::Raw { window, .. } => window,
             Fallback::Routed(read) => &mut read.place.window,
             Fallback::FanOut(_) | Fallback::Index { .. } => return,
         };
-        let at = grid.point(step).start_ms;
-        window.0 += at - grid.start_ms;
-        window.1 -= grid.end_ms() - at;
+        let into_ms = grid.point(step).start_ms - grid.start_ms;
+        window.0 += into_ms;
+        window.1 -= span_ms - into_ms;
     }
 }
 
@@ -6007,10 +6009,8 @@ struct Fold<'e, 'q, 'n> {
     at: At<'e, 'q>,
     node: FoldNode<'n>,
     specs: Vec<SideSpec>,
-    /// P3-cut: with a level on a grid that reads its built point, the least
-    /// window start of those levels, the node's point when no scan sees a run
-    /// row.
-    level_lo: Option<i64>,
+    /// P3-cut: its levels on a grid that reads their built point.
+    built: Option<super::grouped::BuiltLeaves>,
     conditions: Conditions,
 }
 
@@ -6022,10 +6022,10 @@ impl<'e, 'q, 'n> Fold<'e, 'q, 'n> {
             let leaves = node.leaves().zip(&specs);
             leaves.filter_map(|((name, leaf), spec)| Some((name, leaf, leaf.level.as_ref()?, spec)))
         };
-        let level_lo = levels()
+        let starts = levels()
             .filter(|(.., spec)| reads_built_point(spec.grid))
-            .map(|(.., level, spec)| grid.told(spec.grid, level.window.0))
-            .min();
+            .map(|(.., level, spec)| grid.told(spec.grid, level.window.0));
+        let built = super::grouped::BuiltLeaves::of(starts);
         // Addendum r6: the histograms of its levels' own series, over the
         // windows they are read again raw.
         let own: Vec<String> = levels()
@@ -6045,7 +6045,7 @@ impl<'e, 'q, 'n> Fold<'e, 'q, 'n> {
         Fold {
             at,
             specs,
-            level_lo,
+            built,
             conditions,
             node,
         }
@@ -6060,13 +6060,13 @@ impl StagedForm for Fold<'_, '_, '_> {
         // A pair none of whose series match has no answer, but at a level a
         // statement still observes the built point; not where there are no
         // series at all.
-        let listed = match self.level_lo {
+        let listed = match self.built {
             Some(_) => node.found,
             None => node.series.len(),
         };
         FitInputs {
             refused: node.series.too_many().then_some(&TOO_MANY_GROUPS),
-            on_empty: OnEmpty::over_level(self.level_lo.is_some()),
+            on_empty: OnEmpty::over_level(self.built.is_some()),
             conditions: &self.conditions,
             ..FitInputs::plain(Some(listed))
         }
@@ -6091,6 +6091,7 @@ impl StagedForm for Fold<'_, '_, '_> {
                 steps: node.shape.steps(),
                 hist_samples_table: &config.hist_samples_table,
                 hist_parts,
+                built: self.built,
             },
         );
         #[cfg(test)]
@@ -6116,7 +6117,7 @@ impl StagedForm for Fold<'_, '_, '_> {
                 series: node.series,
             },
             fallbacks: own_reads(node.sides),
-            level_lo: self.level_lo,
+            built: self.built,
         };
         Ok((Then::for_node(at_a_level), kind))
     }

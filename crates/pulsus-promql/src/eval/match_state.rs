@@ -11,7 +11,7 @@ use std::sync::Weak;
 use pulsus_model::FloatHistogram;
 
 use super::binop::{
-    MatchKey, duplicate_one_side, group_error, keep_own, name_kept, one_to_one_error,
+    MatchKey, drop_empty, duplicate_one_side, group_error, keep_own, name_kept, one_to_one_error,
     reference_identity_key, vector_elem_binop_hist,
 };
 use super::ordinals::{AddressMap, NONE, Pairs, weak};
@@ -475,12 +475,6 @@ fn group_labels(ctx: &Ctx<'_>, ls: &InstantSample, rs: &InstantSample) -> Labels
     }
     drop_empty(&mut labels);
     labels
-}
-
-fn drop_empty(labels: &mut Labels) {
-    if labels.0.iter().any(|(_, v)| v.is_empty()) {
-        labels.make_mut().retain(|(_, v)| !v.is_empty());
-    }
 }
 
 #[cfg(test)]

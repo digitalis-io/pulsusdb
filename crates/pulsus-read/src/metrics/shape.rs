@@ -10,8 +10,8 @@ use super::exec::{
     Decline, Fallback, MemMembers, NodeLeaf, OwnRead, PushSide, RoutedRead, SideSpec,
 };
 use super::grouped::{
-    Arm, Grid, GroupedPush, GroupedShape, JoinShape, JoinSide, RangeAggOp, RangePush, RangeShape,
-    ScalarSteps, members_of, members_of_groups,
+    Arm, BuiltLeaves, Grid, GroupedPush, GroupedShape, JoinShape, JoinSide, RangeAggOp, RangePush,
+    RangeShape, ScalarSteps, members_of, members_of_groups,
 };
 use super::labels::MetricGroups;
 use super::pair_table::{PairTable, SideRule};
@@ -465,9 +465,8 @@ pub(super) enum StagedKind {
     Range {
         push: RangePush,
         fallbacks: Vec<(SelectorId, Fallback)>,
-        /// P3-cut: with a `Level` side on a range grid, the least window
-        /// start of those sides; `None` otherwise.
-        level_lo: Option<i64>,
+        /// P3-cut: its levels that tell their built point.
+        built: Option<BuiltLeaves>,
     },
 }
 

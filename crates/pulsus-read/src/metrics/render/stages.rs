@@ -4,10 +4,10 @@
 //! and a value. Number 0 is no series: its rows are facts of the statement,
 //! told apart by their `gi`.
 
-use super::super::grouped::{Grid, JoinOp, RangeAggOp, ScalarSteps};
+use super::super::grouped::{BuiltLeaves, Grid, JoinOp, RangeAggOp, ScalarSteps};
 use super::grouped::{
-    self, RangeWindows, SideSql, agg_with_carrier, agg_with_fact, binary_value, carries,
-    grouped_value, level_steps, range_window, range_windows, values_in_order,
+    self, RangeWindows, SideSql, agg_with_carrier, agg_with_fact, binary_value, grouped_value,
+    level_steps, range_window, range_windows, values_in_order,
 };
 use super::names::{Col, SERIES_IDS, Set, TableName, member};
 use super::routed::{hist_alternatives, hist_n, hist_part};
@@ -57,6 +57,20 @@ pub struct FoldSql<'a> {
     pub hist_samples_table: &'a str,
     /// Read at a level: the histogram counts of its scope.
     pub hist_parts: Option<&'a str>,
+    /// The leaves that tell their built point.
+    pub built: Option<BuiltLeaves>,
+}
+
+#[cfg(test)]
+impl BuiltLeaves {
+    /// Those of a statement's `leaves` on `grid`, as its node gives them.
+    pub(super) fn of_sides(grid: Grid, leaves: &[Option<SideSql<'_>>]) -> Option<Self> {
+        let starts = leaves.iter().flatten().filter_map(|side| {
+            let level = side.level.filter(|level| level.built.is_some())?;
+            Some(grid.told(side.grid, level.served.0))
+        });
+        BuiltLeaves::of(starts)
+    }
 }
 
 impl<'a> FoldSql<'a> {
@@ -97,19 +111,15 @@ impl<'a> FoldSql<'a> {
     }
 
     /// The text of the least built point, over the rows of number 0, of which
-    /// each leaf that has one gives one. A leaf that gave none saw no run, and
-    /// nothing after its window's start is known to be built. `None` where no
-    /// leaf has one.
+    /// each of [`Self::built`]'s leaves gives one, or none.
     fn least_built(&self) -> Option<String> {
-        let starts = |side: &SideSql<'_>| {
-            let level = side.level.filter(|_| carries(side))?;
-            Some(self.grid.told(side.grid, level.served.0))
-        };
-        let starts: Vec<i64> = self.leaves().filter_map(starts).collect();
-        let least = starts.iter().min()?;
-        Some(match starts.len() {
+        let BuiltLeaves {
+            count,
+            least_start_ms,
+        } = self.built?;
+        Some(match count {
             1 => "min(v)".to_string(),
-            leaves => format!("if(count() < {leaves}, toFloat64({least}), min(v))"),
+            _ => format!("if(count() < {count}, toFloat64({least_start_ms}), min(v))"),
         })
     }
 }

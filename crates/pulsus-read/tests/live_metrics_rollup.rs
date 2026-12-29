@@ -9843,7 +9843,7 @@ fn t1_render(
     window: (i64, i64),
 ) -> String {
     use pulsus_model::{Fingerprint, FpLiteral};
-    use pulsus_read::metrics::grouped::{Grid, PushedRangeFn, RangeAggOp};
+    use pulsus_read::metrics::grouped::{BuiltLeaves, Grid, PushedRangeFn, RangeAggOp};
     use pulsus_read::metrics::render::grouped::{BuiltCut, LevelRead, SideSql};
     use pulsus_read::metrics::render::names::{Set, TableName};
     use pulsus_read::metrics::render::routed::hist_part;
@@ -9902,6 +9902,7 @@ fn t1_render(
         steps: &pulsus_read::metrics::grouped::ScalarSteps::NONE,
         hist_samples_table: "metric_hist_samples",
         hist_parts: Some(&parts.join(" OR ")),
+        built: BuiltLeaves::of([window.0].into_iter()),
     })
 }
 

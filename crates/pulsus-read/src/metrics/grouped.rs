@@ -650,15 +650,6 @@ impl MatchSpec {
             pulsus_promql::Group::Left(i) | pulsus_promql::Group::Right(i) => Some(i),
         }
     }
-
-    /// `(many, one)` of the written operands `(lhs, rhs)`.
-    pub fn many_one<T>(&self, lhs: T, rhs: T) -> (T, T) {
-        if self.one_is_left() {
-            (rhs, lhs)
-        } else {
-            (lhs, rhs)
-        }
-    }
 }
 
 /// The operator of a pushed join (shape C) or of a number inside an
@@ -1055,6 +1046,37 @@ impl RangeRows {
 /// carrier's point, else `lo`, because its scan saw no run row.
 pub fn observed(carrier: Option<i64>, lo: i64) -> i64 {
     carrier.unwrap_or(lo)
+}
+
+/// P3-cut: the leaves of a node that tell the point their level is built to,
+/// and the point taken where one tells none: its scan saw no run, so nothing
+/// after its window's start is known to be built. Worked out once for a node,
+/// for its statement, which takes the point where some leaf tells none, and
+/// for the reader, which takes it where none does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiltLeaves {
+    pub count: usize,
+    /// The least start of their windows, in the node's data time.
+    pub least_start_ms: i64,
+}
+
+impl BuiltLeaves {
+    /// `starts`: each such leaf's window start, in the node's data time.
+    /// `None` where no leaf tells its point.
+    pub fn of(starts: impl Iterator<Item = i64>) -> Option<Self> {
+        starts.fold(None, |met: Option<Self>, start_ms| {
+            let (count, least) = met.map_or((0, start_ms), |met| (met.count, met.least_start_ms));
+            Some(BuiltLeaves {
+                count: count + 1,
+                least_start_ms: least.min(start_ms),
+            })
+        })
+    }
+
+    /// The point the node is answered to, of what its statement `told`.
+    pub fn observed(self, told: Option<i64>) -> i64 {
+        observed(told, self.least_start_ms)
+    }
 }
 
 /// The node's answer from its rows, its groups in label order: their numbers'

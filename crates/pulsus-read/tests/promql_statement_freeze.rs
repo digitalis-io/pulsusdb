@@ -334,6 +334,7 @@ fn render() -> String {
                             steps: &pulsus_read::metrics::grouped::ScalarSteps::NONE,
                             hist_samples_table: HIST,
                             hist_parts: None,
+                            built: None,
                         }),
                     );
                 }

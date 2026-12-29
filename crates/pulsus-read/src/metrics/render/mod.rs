@@ -894,7 +894,7 @@ fn built(cq: &CompiledQuery<'_>, mut stmt: Statement) -> Statement {
 mod tests {
     use pulsus_model::Fingerprint;
 
-    use super::super::grouped::{PushedRangeFn, RangeAggOp};
+    use super::super::grouped::{BuiltLeaves, PushedRangeFn, RangeAggOp};
     use super::*;
 
     fn t2() -> Tenant {
@@ -1114,6 +1114,7 @@ mod tests {
             steps: &ScalarSteps::NONE,
             hist_samples_table: "h",
             hist_parts: None,
+            built: None,
         };
         row(
             "fold",
@@ -1734,9 +1735,8 @@ mod tests {
                     window,
                     &matcher_sets[1].1,
                 );
-                let fold_sql = |op, func, level| stages::FoldSql {
-                    grid,
-                    side: grouped::SideSql {
+                let fold_sql = |op, func, level| {
+                    let side = grouped::SideSql {
                         tenant,
                         samples_table: samples,
                         table: names::TableName::Lhs,
@@ -1746,12 +1746,17 @@ mod tests {
                         grid,
                         window: rw,
                         level,
-                    },
-                    pair: None,
-                    op,
-                    steps: &ScalarSteps::NONE,
-                    hist_samples_table: hists,
-                    hist_parts: None,
+                    };
+                    stages::FoldSql {
+                        grid,
+                        side,
+                        pair: None,
+                        op,
+                        steps: &ScalarSteps::NONE,
+                        hist_samples_table: hists,
+                        hist_parts: None,
+                        built: BuiltLeaves::of_sides(grid, &[Some(side)]),
+                    }
                 };
                 let nameless_ids =
                     series::nameless_ids_query(tenant, indexed, &matcher_sets[1].1, window);
@@ -1987,6 +1992,7 @@ mod tests {
                                 level,
                                 ..one.side
                             });
+                            let built = BuiltLeaves::of_sides(grid, &[Some(one.side), second]);
                             let own: Vec<String> = [Some(one.side), second]
                                 .into_iter()
                                 .flatten()
@@ -2028,6 +2034,7 @@ mod tests {
                                                             adds,
                                                         }),
                                                         hist_parts: parts.as_deref(),
+                                                        built,
                                                         ..one
                                                     },
                                                 ),

@@ -1709,7 +1709,7 @@ mod split_lookup {
             ],
             otherwise: Reply::Code(241),
         });
-        let (err, sent) = wrong_match_at(QUERY, server).await;
+        let (err, sent) = wrong_match_at(QUERY, NOW_MS, server).await;
         let crate::ReadError::Promql(pulsus_promql::PromqlError::BadMatching { detail }) = err
         else {
             panic!("want the matching error, got {err:?}")
@@ -1768,10 +1768,12 @@ mod split_lookup {
     const WRONG_TEXT: &str = "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"n\", i=\"3\", job=\"x\"}, {__name__=\"n\", i=\"2\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side";
 
     /// `query` over residents `m` 0 and 1 and `n` 2 and 3, all `job="x"`,
-    /// one hour at a step a minute: the aggregate's statement answered by
+    /// from an hour before `NOW_MS` to `end_ms` at a step a minute: the
+    /// aggregate's statement answered by
     /// `fold`, `m`'s and `n`'s reads by `sides`.
     async fn wrong_match(
         query: &str,
+        end_ms: i64,
         fold: Reply,
         [left, right]: [Reply; 2],
     ) -> (crate::ReadError, Vec<String>) {
@@ -1784,11 +1786,15 @@ mod split_lookup {
             ],
             otherwise: Reply::Code(241),
         });
-        wrong_match_at(query, server).await
+        wrong_match_at(query, end_ms, server).await
     }
 
     /// `query` as [`wrong_match`] asks it, of `server`.
-    async fn wrong_match_at(query: &str, server: StubServer) -> (crate::ReadError, Vec<String>) {
+    async fn wrong_match_at(
+        query: &str,
+        end_ms: i64,
+        server: StubServer,
+    ) -> (crate::ReadError, Vec<String>) {
         let cache_server = StubServer::start(Mode::Code(60));
         let label_cache = cache_labelled(
             &cache_server,
@@ -1801,7 +1807,7 @@ mod split_lookup {
         let from = server.answered();
         let expr = pulsus_promql::parse(query).expect("parses");
         let got = engine
-            .query(&tenant(None), &expr, &range(NOW_MS - HOUR, NOW_MS))
+            .query(&tenant(None), &expr, &range(NOW_MS - HOUR, end_ms))
             .await;
         (got.expect_err("an error"), since(&server, from))
     }
@@ -1813,10 +1819,12 @@ mod split_lookup {
     #[tokio::test]
     async fn t_p8b_5_a_wrong_match_reads_one_step() {
         const HOUR_BEFORE: i64 = WRONG_AT - HOUR;
-        for (shift, at) in [
-            ("", WRONG_AT),
-            ("offset 1h", HOUR_BEFORE),
-            ("@ 1764996000", 1_764_996_000_000),
+        for (shift, at, end_ms) in [
+            ("", WRONG_AT, NOW_MS),
+            // A request that ends between two steps.
+            ("", WRONG_AT, NOW_MS + 30_000),
+            ("offset 1h", HOUR_BEFORE, NOW_MS),
+            ("@ 1764996000", 1_764_996_000_000, NOW_MS),
         ] {
             let query = format!("sum(rate(m[5m]) / on(job) rate(n[5m] {shift}))");
             // A range, and the five minutes any read reaches back.
@@ -1825,7 +1833,7 @@ mod split_lookup {
                 float_rows(0..2, window(WRONG_AT)),
                 float_rows(2..4, window(at)),
             ];
-            let (err, sent) = wrong_match(&query, fold_rows(WRONG), sides).await;
+            let (err, sent) = wrong_match(&query, end_ms, fold_rows(WRONG), sides).await;
             assert!(
                 matches!(&err, crate::ReadError::Promql(
                     pulsus_promql::PromqlError::BadMatching { detail }) if detail == WRONG_TEXT),
@@ -1852,7 +1860,7 @@ mod split_lookup {
     async fn t_p8b_5_a_wrong_match_the_evaluator_does_not_find_is_a_breach() {
         let none = || Reply::Empty(paired_header());
         let query = "sum(rate(m[5m]) / on(job) rate(n[5m]))";
-        let (err, sent) = wrong_match(query, fold_rows(WRONG), [none(), none()]).await;
+        let (err, sent) = wrong_match(query, NOW_MS, fold_rows(WRONG), [none(), none()]).await;
         assert!(matches!(err, crate::ReadError::Contract(_)), "{err:?}");
         assert_eq!(sent.len(), 3, "{sent:#?}");
     }
@@ -1866,7 +1874,7 @@ mod split_lookup {
         let whole = (NOW_MS - HOUR - 600_000, NOW_MS);
         let query = "sum(rate(m[5m]) / on(job) rate(n[5m]))";
         let sides = [float_rows(0..2, whole), float_rows(2..4, whole)];
-        let (err, sent) = wrong_match(query, fold_rows(BOTH), sides).await;
+        let (err, sent) = wrong_match(query, NOW_MS, fold_rows(BOTH), sides).await;
         assert!(
             matches!(&err, crate::ReadError::Promql(
                 pulsus_promql::PromqlError::BadMatching { detail }) if detail == WRONG_TEXT),
@@ -1893,7 +1901,7 @@ mod split_lookup {
         );
         let none = || Reply::Empty(paired_header());
         let query = "sum(rate(m[5m]) / on(job) rate(n[5m]))";
-        let (err, sent) = wrong_match(query, fold_rows(WRONG), [none(), none()]).await;
+        let (err, sent) = wrong_match(query, NOW_MS, fold_rows(WRONG), [none(), none()]).await;
         alteration::clear();
         assert!(
             matches!(
@@ -2834,7 +2842,7 @@ mod split_lookup {
             after_loop: 8_324,
         },
         // P3-cut: a pending range push holds one `Option<i64>` more
-        // (`level_lo`): peak 116,720 on b26d5c50. Step 9b-2: its fan-out's
+        // (`BuiltLeaves`): peak 116,720 on b26d5c50. Step 9b-2: its fan-out's
         // statement is not written: 2,154 allocations, peak 116,528, 75,945
         // held after the loop on 2a3333f1. Step P8a: its lookup first, its
         // series numbered: 1,646 allocations, peak 91,861, 58,117 held before.
@@ -3797,7 +3805,7 @@ mod split_lookup {
     /// 72,865 → 72,383; (e) count 8,427 → 8,425, peak 256,005 → 255,041,
     /// live 139,325 → 138,361.
     /// P3-cut: (a) and (b), a pending range push holds one `Option<i64>`
-    /// more (`level_lo`), peaks 74,991 and 138,493 on b26d5c50; (c), a level
+    /// more (`BuiltLeaves`), peaks 74,991 and 138,493 on b26d5c50; (c), a level
     /// node on a range grid, also its statement's carrier text (plan
     /// section 1), peak 123,069 and live after the loop 72,383.
     /// Issue #989 step 7: (a) and (b), a raw side's fallback written only

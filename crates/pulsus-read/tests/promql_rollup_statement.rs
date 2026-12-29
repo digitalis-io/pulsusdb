@@ -21,7 +21,7 @@ use futures::StreamExt;
 use pulsus_clickhouse::{ChClient, Idempotency, QuerySettings, Row};
 use pulsus_model::{Fingerprint, Tenant};
 use pulsus_promql::Grouping;
-use pulsus_read::metrics::grouped::{Grid, PushedRangeFn, RangeAggOp};
+use pulsus_read::metrics::grouped::{BuiltLeaves, Grid, PushedRangeFn, RangeAggOp};
 use pulsus_read::metrics::render::grouped::{BuiltCut, LevelRead, SideSql, range_agg_expression};
 use pulsus_read::metrics::render::names::{self, Set};
 use pulsus_read::metrics::render::routed::hist_part;
@@ -589,6 +589,7 @@ fn staged(fx: &Fixture, case: &Case) -> (String, SeriesTable) {
         steps: &pulsus_read::metrics::grouped::ScalarSteps::NONE,
         hist_samples_table: &format!("metric_hist_samples{suffix}"),
         hist_parts: Some(&hist_parts),
+        built: BuiltLeaves::of([window.0].into_iter().filter(|_| case.points > 1)),
     });
     assert!(
         text.contains("FROM ids_lhs"),
@@ -959,6 +960,7 @@ async fn l4_every_statement_folds_its_members_in_id_order() {
         steps: &pulsus_read::metrics::grouped::ScalarSteps::NONE,
         hist_samples_table: "metric_hist_samples",
         hist_parts: Some(&hist_parts),
+        built: BuiltLeaves::of([window.0].into_iter()),
     });
     let sum = format!("{sum}0");
     assert_eq!(sql.matches(&sum).count(), 1, "the sum, once");

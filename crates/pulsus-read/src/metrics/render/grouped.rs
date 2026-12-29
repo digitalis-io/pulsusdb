@@ -1741,12 +1741,6 @@ pub fn built_point_sql(shard: &str, time: &str, shards: u32, lo: i64) -> String 
     )
 }
 
-/// P3-cut: whether a side carries its built point out of its statement: a
-/// level side whose point is read, on a range grid.
-pub fn carries(side: &SideSql<'_>) -> bool {
-    side.level.is_some_and(|l| l.built.is_some())
-}
-
 /// P3-cut: `[first, second][(condition) + 1]`: `second` on the carrier row
 /// (`condition`), `first` on every other. Both are computed on every row, as the `avg` readout's pick.
 fn pick<'a>(
@@ -2107,6 +2101,7 @@ pub(super) fn agg_with_fact(op: RangeAggOp, told: impl std::fmt::Display) -> Str
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::grouped::BuiltLeaves;
     use super::super::super::grouped::ScalarStep;
     use super::super::stages::{FoldSql, PairSql, fold_statement};
     use super::*;
@@ -2562,19 +2557,21 @@ mod tests {
         steps: &ScalarSteps,
     ) -> String {
         let window = range_window(grid, 300_000);
+        let side = SideSql {
+            tenant,
+            samples_table: "metric_samples",
+            table: TableName::Lhs,
+            func,
+            range_ms: 300_000,
+            scale: None,
+            grid,
+            window,
+            level,
+        };
         fold_statement(&FoldSql {
             grid,
-            side: SideSql {
-                tenant,
-                samples_table: "metric_samples",
-                table: TableName::Lhs,
-                func,
-                range_ms: 300_000,
-                scale: None,
-                grid,
-                window,
-                level,
-            },
+            side,
+            built: BuiltLeaves::of_sides(grid, &[Some(side)]),
             pair: None,
             op,
             steps,
@@ -2698,8 +2695,10 @@ mod tests {
             level: if has("mixed") { None } else { level() },
             ..side(TableName::Rhs, 600_000)
         };
+        let first = side(TableName::Lhs, 300_000);
+        let second = has("two").then_some(second);
         let pair = PairSql {
-            second: has("two").then_some(second),
+            second,
             op: if has("above") {
                 JoinOp::Gt
             } else {
@@ -2716,7 +2715,8 @@ mod tests {
         };
         fold_statement(&FoldSql {
             grid,
-            side: side(TableName::Lhs, 300_000),
+            side: first,
+            built: BuiltLeaves::of_sides(grid, &[Some(first), second]),
             pair: Some(pair),
             op: RangeAggOp::Sum,
             steps: &ScalarSteps::NONE,
@@ -2951,6 +2951,7 @@ mod tests {
             steps: &ScalarSteps::NONE,
             hist_samples_table: "metric_hist_samples",
             hist_parts: None,
+            built: None,
         };
         let one = "(fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1782906900000 AND unix_milli <= 1782910800000)";
         eq(
@@ -2996,6 +2997,7 @@ mod tests {
                 steps: &ScalarSteps::NONE,
                 hist_samples_table: "metric_hist_samples",
                 hist_parts,
+                built: None,
             })
         };
         check(
