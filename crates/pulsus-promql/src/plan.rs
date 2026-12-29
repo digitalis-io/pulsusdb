@@ -351,6 +351,13 @@ pub enum RangeFn {
     Delta,
 }
 
+impl RangeFn {
+    /// Whether the value grows with the range ([`OverTimeFn::grows_with_range`]).
+    pub fn grows_with_range(self) -> bool {
+        matches!(self, RangeFn::Increase)
+    }
+}
+
 /// Parameterless range-window functions — every discriminant maps one
 /// windowed sample slice to at most one value (`&[Sample] -> Option<f64>`,
 /// [`crate::eval::functions::eval_over_time`]). The M2 five are the
@@ -402,6 +409,18 @@ impl OverTimeFn {
                 | OverTimeFn::TsOfFirst
                 | OverTimeFn::TsOfLast
         )
+    }
+
+    /// Whether the series' name stays: the value is a reading as it stands.
+    pub fn keeps_name(self) -> bool {
+        matches!(self, OverTimeFn::Last | OverTimeFn::First)
+    }
+
+    /// Whether the value grows with the range, so that one read over a
+    /// longer range than written is scaled back
+    /// ([`SelectorSpec::written_scale`]).
+    pub fn grows_with_range(self) -> bool {
+        matches!(self, OverTimeFn::Sum)
     }
 }
 
@@ -1599,10 +1618,20 @@ pub fn for_each_child<'q>(expr: &'q PlanExpr, visit: &mut dyn FnMut(&'q PlanExpr
         | PlanExpr::Time
         | PlanExpr::Scalar(_)
         | PlanExpr::StringLiteral(_) => {}
-        PlanExpr::RangeVector { source: s }
-        | PlanExpr::RangeFn { source: s, .. }
-        | PlanExpr::OverTime { source: s, .. }
-        | PlanExpr::AbsentOverTime { source: s } => source(s, visit),
+        PlanExpr::RangeVector {
+            source: range_source,
+        }
+        | PlanExpr::RangeFn {
+            source: range_source,
+            ..
+        }
+        | PlanExpr::OverTime {
+            source: range_source,
+            ..
+        }
+        | PlanExpr::AbsentOverTime {
+            source: range_source,
+        } => source(range_source, visit),
         PlanExpr::OverTimeParam {
             source: range_source,
             args,

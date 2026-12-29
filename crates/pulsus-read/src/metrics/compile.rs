@@ -379,7 +379,7 @@ impl Lower<Pql> for NodeLower {
     /// still naming it (issue #549; issue #989 steps P4a, P5c). Every other
     /// link — an outer aggregate over the pushed one included — is
     /// `NotYetLowered`.
-    /// Which operators push is `GroupedOp::of`'s decision, not this one's.
+    /// Which aggregates push is `Stage::of`'s decision, not this one's.
     ///
     /// None of the rest is `Never`: every candidate — `topk`, the
     /// binary-operator tree — is unwritten rather than unwritable,

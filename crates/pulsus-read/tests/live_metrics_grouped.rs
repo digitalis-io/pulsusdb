@@ -1364,6 +1364,78 @@ async fn t_p5c_7_a_number_inside_is_charged_what_came_back() {
     reading.finish().await;
 }
 
+/// **T-P7a-L7** (issue #989 step P7a): a range function ClickHouse computes
+/// is charged a unit for each run of equal answers a group has, answers at
+/// that charge and refuses one below. The readings rise by a half each step:
+/// a largest changes at each of 241 steps, a count at the first 20 (a window
+/// holds 20 samples), the number of series with one at none. A join is
+/// charged a unit a group and step and one for its count of histograms.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p7a_l7_a_range_function_is_charged_what_came_back() {
+    skip_unless_live!();
+    let end = (now_ms() / 60_000) * 60_000;
+    let db = pulsus_testkit::test_db("pulsus_read_it_grouped_charge_range");
+    let reading = harness(&db, &corpus_a(end, "charge_a", 1..401)).await;
+    for (query, charge) in [
+        ("sum by (status) (max_over_time(charge_a[5m]))", 4 * 241),
+        ("sum by (status) (count_over_time(charge_a[5m]))", 4 * 20),
+        ("count(changes(charge_a[5m]))", 1),
+        ("sum by (status) (avg_over_time(charge_a[5m]) * 8)", 4 * 241),
+        // The first step's window holds one sample a series: `rate` needs two.
+        (
+            "sum by (status) (max_over_time(charge_a[5m]) - rate(charge_a[5m]))",
+            4 * 240 + 1,
+        ),
+    ] {
+        let case = ChargeCase {
+            query: query.to_string(),
+            params: corpus_a_params(end),
+        };
+        let got = measured_charge(&reading, &db, &case).await;
+        assert_eq!(got, charge, "{query}");
+        if charge > 1 {
+            assert_pair(&reading, &db, &case, charge, query).await;
+        }
+    }
+    reading.finish().await;
+    // Two samples in every window: a largest is one run, and a delta, which
+    // is stretched to the window's ends, one a step.
+    let db = pulsus_testkit::test_db("pulsus_read_it_grouped_charge_delta");
+    let samples = [(end - 20_000, 0.0), (end - 10_000, 10.0)];
+    let two = Series {
+        fp: 1,
+        metric: "charge_d".to_string(),
+        labels: lbl(&[("status", "200")]),
+        samples: samples
+            .map(|(at, value): (i64, f64)| (at, value.to_bits()))
+            .to_vec(),
+        hist_samples: Vec::new(),
+    };
+    let reading = harness(&db, &[two]).await;
+    for (query, charge) in [
+        ("sum(max_over_time(charge_d[1m]))", 1),
+        ("sum(delta(charge_d[1m]))", 11),
+        ("sum(predict_linear(charge_d[1m], 60))", 11),
+    ] {
+        let params = MetricQueryParams {
+            start_ms: end - 10_000,
+            end_ms: end,
+            step_ms: 1_000,
+            peer_view: None,
+        };
+        let case = ChargeCase {
+            query: query.to_string(),
+            params,
+        };
+        assert_eq!(
+            measured_charge(&reading, &db, &case).await,
+            charge,
+            "{query}"
+        );
+    }
+    reading.finish().await;
+}
+
 /// Criterion 2's gap, as runs: a series silent for longer than the
 /// lookback leaves its group with no member, and the group's series is
 /// absent for exactly those grid points on both routes.

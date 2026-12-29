@@ -578,6 +578,7 @@ fn staged(fx: &Fixture, case: &Case) -> (String, SeriesTable) {
             },
             window,
             level: Some(LevelRead {
+                use_: pulsus_promql::RollupUse::Counter,
                 table: &level,
                 res_ms: case.res,
                 served: window,
@@ -950,6 +951,7 @@ async fn l4_every_statement_folds_its_members_in_id_order() {
             grid,
             window,
             level: Some(LevelRead {
+                use_: pulsus_promql::RollupUse::Counter,
                 table: "metric_samples_720s",
                 res_ms: 720_000,
                 served: window,

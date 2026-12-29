@@ -4,10 +4,10 @@
 //! and a value. Number 0 is no series: its rows are facts of the statement,
 //! told apart by their `gi`.
 
-use super::super::grouped::{PushedRangeFn, RangeAggOp, ScalarSteps};
+use super::super::grouped::{RangeAggOp, ScalarSteps};
 use super::grouped::{
-    self, SideSeries, SideSql, agg_with_carrier, carries, grouped_value, level_steps, range_window,
-    series_windows, value_text, values_in_order,
+    self, RangeWindows, SideSeries, SideSql, agg_with_carrier, carries, grouped_value, level_steps,
+    range_window, range_windows, values_in_order,
 };
 use super::names::{Col, SERIES_IDS, TableName, member};
 use super::routed::{hist_n, hist_part};
@@ -71,19 +71,19 @@ pub fn fold_statement(fold: &FoldSql<'_>) -> String {
     };
     let rows = folded(&leaf, fold.op, fold.steps, carrier);
     // The node's own count, apart where the scope has another selector.
-    let own_n = std::fmt::from_fn(|f| match parts == own {
-        true => f.write_str("hist_n"),
+    let own_n = std::fmt::from_fn(|formatter| match parts == own {
+        true => formatter.write_str("hist_n"),
         false => write!(
-            f,
+            formatter,
             "ifNull((SELECT count() FROM {} WHERE {} AND {own}), 0)",
             hist_read.from(),
             hist_read.org()
         ),
     });
-    let facts = std::fmt::from_fn(|f| {
-        write!(f, "(grid_n + {NODE_HISTOGRAMS}, {own_n})")?;
+    let facts = std::fmt::from_fn(|formatter| {
+        write!(formatter, "(grid_n + {NODE_HISTOGRAMS}, {own_n})")?;
         match fold.hist_parts {
-            Some(_) => write!(f, ", (grid_n + {SCOPE_HISTOGRAMS}, hist_n)"),
+            Some(_) => write!(formatter, ", (grid_n + {SCOPE_HISTOGRAMS}, hist_n)"),
             None => Ok(()),
         }
     });
@@ -111,33 +111,27 @@ fn raw_leaf(side: &SideSql<'_>) -> String {
     let window = range_window(side.grid, side.range_ms);
     let lit = TenantLit::of(side.tenant);
     let reads = table_read(side.samples_table, None, &lit);
-    let gather = sql_text(format_args!(
-        "SELECT fingerprint, arraySort(arrayZip(groupArray(unix_milli), arrayMap(v -> reinterpretAsUInt64(v), groupArray(value)))) AS raw
+    let gather = |of_series: &str| {
+        sql_text(format_args!(
+            "SELECT fingerprint, {of_series}
 FROM {}
 WHERE {} AND {} AND {}
   AND reinterpretAsUInt64(value) != {} AND hist_n = 0
 GROUP BY fingerprint",
-        reads.from(),
-        reads.org(),
-        sample::window_predicate(window.0, window.1),
-        member(Col::Fp, side.series.set()),
-        grouped::STALE_NAN_DECIMAL,
-    ));
-    let keep = if matches!(side.func, PushedRangeFn::Irate) {
-        format!("\nWHERE t_p > grid_start + gi * grid_step - {range} AND t_l != t_p")
-    } else {
-        String::new()
+            reads.from(),
+            reads.org(),
+            sample::window_predicate(window.0, window.1),
+            member(Col::Fp, side.series.set()),
+            grouped::STALE_NAN_DECIMAL,
+        ))
     };
-    format!(
-        "SELECT sn, toUInt32(st.4) AS gi,
-  st.1.2 AS i_f, st.1.1 AS t_f, st.1.3 AS y_f, st.2.2 AS i_l, st.2.1 AS t_l, st.2.3 AS y_l, st.3 AS result,
-{value}
-FROM (
-{windows}
-){keep}",
-        value = value_text(side.func, &range, side.scale),
-        windows = series_windows(&gather, "", Some(NUMBER), &range, side.func),
-    )
+    let steps = range_windows(side.func, gather, "", Some(NUMBER), &range, side.scale);
+    let RangeWindows { stage, columns, .. } = &steps;
+    let keep = match &steps.keep {
+        Some(keep) => format!("\nWHERE {keep}"),
+        None => String::new(),
+    };
+    format!("SELECT sn, {columns}\nFROM (\n{stage}\n){keep}")
 }
 
 /// The fold, and what is sent: a group's row holds its points in step order,

@@ -23,7 +23,7 @@ use super::charge::ChargeRule;
 use super::compiled::CompiledQuery;
 use super::exec::SideSpec;
 use super::exec::{ReadSettings, ReadShape};
-use super::grouped::{Grid, GroupedOp, ScalarSteps};
+use super::grouped::{Grid, GroupedOp, PushedRangeFn, ScalarSteps};
 
 /// A PromQL statement and the facts sent with it. Built only by this
 /// module's constructors.
@@ -44,7 +44,8 @@ pub(in crate::metrics) enum Forms {
 /// (bits 1–4, 0 for none), the forms (bit 40 for two, three bits a form at
 /// 41–43 and 44–46), the label source (bits 47–48), and what its rows may
 /// decide (bits 50–57, [`Then`]'s own), none as built. Issue #989 step 9c:
-/// with the shape, bit 58 says what it is sent with ([`ReadSettings`]).
+/// with the shape, bits 58 and 59 say what it is sent with
+/// ([`ReadSettings`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Facts(u64);
 
@@ -56,6 +57,9 @@ impl Facts {
     /// Issue #989 step 9c: its settings keep the lag guard; recorded with
     /// the mark ([`Statement::mark_checked`]).
     const LAG_GUARD: u64 = 1 << 58;
+    /// Issue #989 step P7a: it calls a function ClickHouse keeps switched
+    /// off, for one of the range functions it computes.
+    const GRID_FUNCTIONS: u64 = 1 << 59;
 
     fn new(
         shape: ReadShape,
@@ -111,6 +115,15 @@ impl Facts {
             ReadShape::Samples
         };
         Facts::new(shape, charge, forms, labels)
+    }
+
+    /// Issue #989 step P7a: these facts of a statement that computes `funcs`.
+    fn computing(self, funcs: impl IntoIterator<Item = PushedRangeFn>) -> Self {
+        if funcs.into_iter().any(PushedRangeFn::is_grid) {
+            Facts(self.0 | Self::GRID_FUNCTIONS)
+        } else {
+            self
+        }
     }
 
     fn shape(self) -> ReadShape {
@@ -200,6 +213,7 @@ impl Statement {
         ReadSettings {
             shape: self.shape(),
             lag_guard: self.facts.0 & Facts::LAG_GUARD != 0,
+            grid_functions: self.facts.0 & Facts::GRID_FUNCTIONS != 0,
         }
     }
 
@@ -716,7 +730,8 @@ pub(in crate::metrics) fn fold(cq: &CompiledQuery<'_>, sql: &stages::FoldSql<'_>
                 ChargeRule::Runs,
                 Form::Table { name: sql.lists() },
                 LabelSource::List,
-            ),
+            )
+            .computing([sql.side.func]),
         ),
     )
 }
@@ -834,7 +849,8 @@ pub(in crate::metrics) fn node(
         cq,
         Statement::new(
             sql,
-            Facts::given(Some(ChargeRule::Every), forms, LabelSource::Rows),
+            Facts::given(Some(ChargeRule::Every), forms, LabelSource::Rows)
+                .computing(sides.iter().map(|side| side.spec.func)),
         ),
     )
 }
@@ -859,7 +875,8 @@ pub(in crate::metrics) fn match_verdict(
                 None,
                 Forms::Two(sides[0].form.form(), sides[1].form.form()),
                 LabelSource::Rows,
-            ),
+            )
+            .computing(sides.iter().map(|side| side.spec.func)),
         ),
     )
 }
@@ -1263,6 +1280,7 @@ mod tests {
         // r2 finding 1: each side is given once, as a `NodeSide`; the text
         // here is the builder's over a side named, apart, by the same form.
         let level = grouped::LevelRead {
+            use_: pulsus_promql::RollupUse::Counter,
             table: "metric_samples_60s",
             res_ms: 60_000,
             served: (1_000, 2_000),
@@ -2160,6 +2178,7 @@ mod tests {
                 // alone or with another selector's; a node with none counts
                 // nothing, or the others' parts.
                 let level = |built: bool| LevelRead {
+                    use_: pulsus_promql::RollupUse::Counter,
                     table: "metric_samples_720s",
                     res_ms: 720_000,
                     served: (lo - 3_600_000, hi),
@@ -2625,7 +2644,11 @@ mod tests {
                         let mut stmt =
                             Statement::unchecked_for_test(sql, shape, charge, forms, labels);
                         stmt.mark_checked();
-                        let want = ReadSettings { shape, lag_guard };
+                        let want = ReadSettings {
+                            shape,
+                            lag_guard,
+                            grid_functions: false,
+                        };
                         assert_eq!(stmt.settings(), want, "{case}");
                         assert_eq!(
                             (stmt.shape(), stmt.charge(), stmt.form(), stmt.labels_from()),

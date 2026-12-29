@@ -301,12 +301,12 @@ fn routed_statement<R>(
         )),
         LabelSource::List | LabelSource::Groups | LabelSource::PerRead => None,
     };
-    let labels_arm = std::fmt::from_fn(|f| {
+    let labels_arm = std::fmt::from_fn(|formatter| {
         let Some(labels) = &labels else {
             return Ok(());
         };
         write!(
-            f,
+            formatter,
             "  UNION ALL
   SELECT toUInt8(2) AS arm, fingerprint, toInt64(0) AS t, toInt64(0) AS t_last, 0. AS last, 0. AS min,
          0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, {no_hist} AS h, labels, toUInt32(0) AS shard
@@ -355,7 +355,7 @@ fn routed_statement<R>(
     // The statement's own series as it names them, then the others'.
     let own = hist_part(named.set(), window.raw);
     let hist_parts = hist_alternatives(&[&own], others).unwrap_or_default();
-    let h = table_read(tables.hist, None, &lit);
+    let hist_read = table_read(tables.hist, None, &lit);
     let level = table_read(tables.level, None, &lit);
     text(format_args!(
         "WITH {hist_n}
@@ -373,7 +373,7 @@ fn routed_statement<R>(
 )
 {ROUTED_ORDER}",
         raw_arms(" AND hist_n > 0"),
-        hist_n = hist_n(h, &hist_parts),
+        hist_n = hist_n(hist_read, &hist_parts),
         level_from = level.from(),
         rows = level_rows(level.org(), (lo, hi), level_filter),
         markers = level_markers(lo, hi),
@@ -383,43 +383,60 @@ fn routed_statement<R>(
 
 /// P4b: a level data row's `Last` events as one array of `(time, value,
 /// stale, shard)`, one element an event of [`super::super::rollup::LAST_EVENTS`]
-/// that the row holds: its condition and time column are the event's own
-/// (`LastEvent::when`, `LastEvent::time`), as the routed decoder reads them.
+/// that the row holds: its condition, time column and value are the event's
+/// own (`LastEvent::when`, `time`, `value`), as the routed decoder reads them.
 pub fn last_events() -> String {
     use super::super::rollup::{LAST_EVENTS, LastEvent};
     let stale = pulsus_model::STALE_NAN_BITS;
     let parts: Vec<String> = LAST_EVENTS
         .iter()
-        .map(|e| {
-            let when = level_when(e.when());
-            let time = level_time(e.time());
-            let is_stale = match e {
-                LastEvent::Reading => {
-                    format!("toUInt8(reinterpretAsUInt64(last) = {stale})")
-                }
-                LastEvent::StaleEnd => "toUInt8(1)".to_string(),
+        .map(|event| {
+            let when = level_when(event.when());
+            let time = level_time(event.time());
+            // The marker's element is told by its flag; its value is not read.
+            let reading = level_value(LastEvent::Reading.value().expect("a reading's"));
+            let (value, is_stale) = match event.value().map(level_value) {
+                Some(value) => (
+                    value,
+                    format!("toUInt8(reinterpretAsUInt64({value}) = {stale})"),
+                ),
+                None => (reading, "toUInt8(1)".to_string()),
             };
-            format!("if({when}, [({time}, last, {is_stale}, toUInt32(0))], [])")
+            format!("if({when}, [({time}, {value}, {is_stale}, toUInt32(0))], [])")
         })
         .collect();
     format!("arrayConcat({})", parts.join(", "))
 }
 
 /// P4b: a level row's time column, by name.
-pub fn level_time(t: super::super::rollup::LevelTime) -> &'static str {
+pub fn level_time(time: super::super::rollup::LevelTime) -> &'static str {
     use super::super::rollup::LevelTime;
-    match t {
+    match time {
         LevelTime::Last => "t_last",
         LevelTime::End => "t_end",
     }
 }
 
 /// P4b: the text of when a level row holds an event.
-pub fn level_when(w: super::super::rollup::LevelWhen) -> String {
+pub fn level_when(when: super::super::rollup::LevelWhen) -> String {
     use super::super::rollup::LevelWhen;
-    match w {
+    match when {
         LevelWhen::Set(t) => format!("{} > 0", level_time(t)),
         LevelWhen::Flag(bit) => format!("bitAnd(flags, {bit}) != 0"),
+        LevelWhen::Counted => "count > 0".to_string(),
+    }
+}
+
+/// Issue #989 step P7a: the text of what a level row's point is worth.
+pub fn level_value(value: super::super::rollup::LevelValue) -> &'static str {
+    use super::super::rollup::LevelValue;
+    match value {
+        LevelValue::Last => "last",
+        LevelValue::Max => "max",
+        LevelValue::Min => "min",
+        LevelValue::Sum => "sum",
+        LevelValue::Mean => "sum / count",
+        LevelValue::Nan => "nan",
     }
 }
 

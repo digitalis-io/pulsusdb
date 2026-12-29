@@ -847,7 +847,7 @@ WHERE day BETWEEN '2026-10-29' AND '2026-10-30'
 )
 WHERE arm = toUInt8(arrayExists(x -> gi >= x.1 AND gi < x.2, [(0, 721)])) AND t_p > grid_start + gi * grid_step - 300000 AND t_l != t_p
     ) AS r ON r.fingerprint = p.rfp AND r.gi = l.gi
-    WHERE l.v > r.v
+    WHERE identity(l.v > r.v)
   )
   GROUP BY gid, gi
 )

@@ -4467,7 +4467,8 @@ fn pc_cut_cases(end: i64) -> Vec<PcCase> {
 }
 
 /// T-Pcut-6's node: c12h, a level side beside a sibling that reads `h`.
-const PC_C12H: &str = r#"sum(rate(m_total{job="x"}[12m])) + count(last_over_time(h[12m]))"#;
+const PC_C12H: &str =
+    r#"sum(rate(m_total{job="x"}[12m])) + count(last_over_time(h[12m]) unless vector(0))"#;
 
 /// T-Pcut-6's band rows: `(id, query, statement cap by tenant)`.
 const PC_BAND: [(&str, &str, [u64; 2]); 3] = [
@@ -4928,16 +4929,16 @@ full\tc12band\t''\tmax_samples 23\tMetricSamples { cap: 23 }\n\
 full\tc12band\t't2'\tok\t28\t1\t7\tab6bbb65b5b2a7b3\trollup_lattice,series_resolution,rollup_route,pushed_aggregate\n\
 full\tc12band\t't2'\tmax_samples 28\tok\n\
 full\tc12band\t't2'\tmax_samples 27\tMetricSamples { cap: 27 }\n\
-full\tc12hdrop\t''\tok\t1443\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+full\tc12hdrop\t''\tok\t1443\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: Operator],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
 full\tc12hdrop\t''\tmax_samples 1443\tok\n\
 full\tc12hdrop\t''\tmax_samples 1442\tMetricSamples { cap: 1442 }\n\
-full\tc12hdrop\t't2'\tok\t1443\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+full\tc12hdrop\t't2'\tok\t1443\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: Operator],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
 full\tc12hdrop\t't2'\tmax_samples 1443\tok\n\
 full\tc12hdrop\t't2'\tmax_samples 1442\tMetricSamples { cap: 1442 }\n\
-full\tc12htry2\t''\tok\t1443\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+full\tc12htry2\t''\tok\t1443\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: Operator],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
 full\tc12htry2\t''\tmax_samples 1443\tok\n\
 full\tc12htry2\t''\tmax_samples 1442\tMetricSamples { cap: 1442 }\n\
-full\tc12htry2\t't2'\tok\t1443\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+full\tc12htry2\t't2'\tok\t1443\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: Operator],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
 full\tc12htry2\t't2'\tmax_samples 1443\tok\n\
 full\tc12htry2\t't2'\tmax_samples 1442\tMetricSamples { cap: 1442 }\n\
 cut\tc12band\t''\tok\t24\t1\t6\t3618ae8a47a76daa\trollup_lattice,series_resolution,rollup_route,pushed_aggregate\n\
@@ -4946,16 +4947,16 @@ cut\tc12band\t''\tmax_samples 23\tMetricSamples { cap: 23 }\n\
 cut\tc12band\t't2'\tok\t28\t1\t7\t4623a7d6ebab30db\trollup_lattice,series_resolution,rollup_route,pushed_aggregate\n\
 cut\tc12band\t't2'\tmax_samples 28\tok\n\
 cut\tc12band\t't2'\tmax_samples 27\tMetricSamples { cap: 27 }\n\
-cut\tc12hdrop\t''\tok\t1443\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+cut\tc12hdrop\t''\tok\t1443\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: Operator],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
 cut\tc12hdrop\t''\tmax_samples 1443\tok\n\
 cut\tc12hdrop\t''\tmax_samples 1442\tMetricSamples { cap: 1442 }\n\
-cut\tc12hdrop\t't2'\tok\t1443\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+cut\tc12hdrop\t't2'\tok\t1443\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: Operator],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
 cut\tc12hdrop\t't2'\tmax_samples 1443\tok\n\
 cut\tc12hdrop\t't2'\tmax_samples 1442\tMetricSamples { cap: 1442 }\n\
-cut\tc12htry2\t''\tok\t1443\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+cut\tc12htry2\t''\tok\t1443\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: Operator],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
 cut\tc12htry2\t''\tmax_samples 1443\tok\n\
 cut\tc12htry2\t''\tmax_samples 1442\tMetricSamples { cap: 1442 }\n\
-cut\tc12htry2\t't2'\tok\t1443\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+cut\tc12htry2\t't2'\tok\t1443\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: Operator],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
 cut\tc12htry2\t't2'\tmax_samples 1443\tok\n\
 cut\tc12htry2\t't2'\tmax_samples 1442\tMetricSamples { cap: 1442 }\n\
 ";
@@ -5050,7 +5051,9 @@ async fn regenerate_p3cut_lines() {
 // for the cases whose aggregate over `rate` stands by itself, which step
 // P8a sends with its series beside it at every cap: their charges,
 // statements and stages were recorded again there, with every answer the
-// base's but `late12`'s at cap 1 (T-P3b-2b).
+// base's but `late12`'s at cap 1 (T-P3b-2b). Step P7a: `12h` asks its read in
+// as an operation, whose reason is `Operator`, and `FFg`'s text has its test
+// inside `identity(…)`, ten bytes more.
 
 /// The database a P3b case reads.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -5346,7 +5349,7 @@ fn p3_cases(end: i64) -> Vec<P3Case> {
         ),
         new_case(
             "12h",
-            r#"sum(rate(m_total{job="x"}[12m])) + count(last_over_time(h[12m]))"#,
+            r#"sum(rate(m_total{job="x"}[12m])) + count(last_over_time(h[12m]) unless vector(0))"#,
             days(),
             Warm,
             vec![(Len, Same), (NoOthers, Same)],
@@ -6968,7 +6971,7 @@ fn p4_cases() -> Vec<P4Case> {
         ),
         new_case(
             "jwhs",
-            "sum(rate(w904_total[5m]) / rate(w904_total[5m])) + count(last_over_time(h[5m]))",
+            "sum(rate(w904_total[5m]) / rate(w904_total[5m])) + count(last_over_time(h[5m]) unless vector(0))",
             Wide,
             Warm,
             false,
@@ -12169,6 +12172,193 @@ async fn t_p5c_8_a_number_inside_answers_the_evaluator_on_the_cluster() {
     assert!(failures.is_empty(), "T-P5c-8:\n{}", failures.join("\n"));
 }
 
+/// The range functions step P7a computes in the database: how each is
+/// written over `RANGE`, and whether its last digits may differ.
+const P7A_FUNCTIONS: [(&str, bool); 16] = [
+    ("max_over_time(RANGE)", false),
+    ("min_over_time(RANGE)", false),
+    ("sum_over_time(RANGE)", false),
+    ("count_over_time(RANGE)", false),
+    ("last_over_time(RANGE)", false),
+    ("present_over_time(RANGE)", false),
+    ("quantile_over_time(0.9, RANGE)", false),
+    ("avg_over_time(RANGE)", true),
+    ("stddev_over_time(RANGE)", true),
+    ("stdvar_over_time(RANGE)", true),
+    ("changes(RANGE)", false),
+    ("resets(RANGE)", false),
+    ("idelta(RANGE)", false),
+    ("delta(RANGE)", true),
+    ("deriv(RANGE)", true),
+    ("predict_linear(RANGE, 600)", true),
+];
+
+/// Whether two answers have the same series in the same order, the same
+/// times, and values equal in every bit, or `within` of one another.
+fn p7a_same(got: &QueryResult, want: &QueryResult, within: f64) -> bool {
+    let close = |got: f64, want: f64| {
+        got.to_bits() == want.to_bits() || within > 0.0 && (got - want).abs() <= within
+    };
+    match (got, want) {
+        (QueryResult::Vector(got), QueryResult::Vector(want)) => {
+            got.len() == want.len()
+                && got
+                    .iter()
+                    .zip(want)
+                    .all(|(got, want)| got.labels == want.labels && close(got.value, want.value))
+        }
+        (QueryResult::Matrix(got), QueryResult::Matrix(want)) => {
+            got.len() == want.len()
+                && got.iter().zip(want).all(|(got, want)| {
+                    got.labels == want.labels
+                        && got.points.len() == want.points.len()
+                        && got
+                            .points
+                            .iter()
+                            .zip(&want.points)
+                            .all(|(got, want)| got.0 == want.0 && close(got.1, want.1))
+                })
+        }
+        _ => false,
+    }
+}
+
+/// **T-P7a-L6**: each function on the cluster, whose two shards each hold a
+/// part of the series: both tenants, raw and at a level, the range and the
+/// instant, listed and looked up, a number beside it, a join: the pushed
+/// request answers what the evaluator answers over the samples read in, and
+/// sends one statement, which holds the function, after a lookup or without.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p7a_l6_each_function_answers_the_evaluator_on_the_cluster() {
+    if skipping() {
+        return;
+    }
+    let anchor = cc_text_anchor().await;
+    let landed = p4b_database(
+        &pulsus_testkit::test_db("pulsus_read_it_p7a"),
+        anchor,
+        40 * MIN,
+    )
+    .await;
+    let stamp = format!("{}_p7a_{}", landed.fixture.db, std::process::id());
+    let forms = [
+        (
+            "raw",
+            "sum by (job) (OF)",
+            "gs[5m]",
+            cc_range(anchor, 2 * HOUR, 15_000),
+            false,
+        ),
+        (
+            "looked up",
+            "max by (i) (OF)",
+            "gs[5m]",
+            cc_range(anchor, 2 * HOUR, 15_000),
+            true,
+        ),
+        (
+            "level",
+            "avg by (job) (OF)",
+            "gs[12m]",
+            cc_range(anchor, 4 * HOUR, MIN),
+            false,
+        ),
+        (
+            "level keyed",
+            "min by (i) (OF)",
+            "gs[12m]",
+            cc_range(anchor, 4 * HOUR, MIN),
+            true,
+        ),
+        ("instant", "sum(OF)", "gs[8h]", cc_instant(anchor), false),
+        (
+            "number",
+            "sum(OF * 8)",
+            "gs[5m]",
+            cc_range(anchor, 2 * HOUR, MIN),
+            false,
+        ),
+        (
+            "join",
+            "sum by (i) (OF - rate(gs[5m]))",
+            "gs[5m]",
+            cc_range(anchor, 2 * HOUR, MIN),
+            false,
+        ),
+    ];
+    let cases: Vec<(String, String, bool, &MetricQueryParams, bool)> = forms
+        .iter()
+        .flat_map(|(form, around, range, params, short)| {
+            P7A_FUNCTIONS.iter().map(move |(function, near)| {
+                let query = around.replace("OF", &function.replace("RANGE", range));
+                let name = function.split('(').next().expect("a name");
+                (
+                    format!("{form} {name}").replace(' ', "_"),
+                    query,
+                    *near,
+                    params,
+                    *short,
+                )
+            })
+        })
+        .collect();
+    let requests = cc_requests(&cases);
+    let comment = |name: &str, org: &str| format!("{stamp}_{name}_{org}");
+    let ran = cc_side_by_side(&requests, async |((name, query, _, params, short), org)| {
+        let expr = parse(query).expect("parses");
+        let cache = if *short { &landed.short } else { &landed.warm };
+        let config = || engine_config(&landed.fixture.db);
+        let pushed = p5c_engine(&landed, cache, anchor, config())
+            .await
+            .with_query_log_comment(comment(name, org))
+            .query(&cc_tenant(org), &expr, params)
+            .await;
+        let read_in = p5c_engine(&landed, cache, anchor, config())
+            .await
+            .without_push()
+            .query(&cc_tenant(org), &expr, params)
+            .await;
+        (pushed, read_in)
+    })
+    .await;
+    let log = cc_log(&landed.fixture, &stamp).await;
+    let mut failures = Vec::new();
+    let mut at_levels = 0;
+    for (((name, query, near, _, short), org), (pushed, read_in)) in requests.iter().zip(&ran) {
+        // `gs` stays under 100, so this is one part in 10^12 of the largest.
+        let within = if *near { 1e-10 } else { 0.0 };
+        let same = matches!((pushed, read_in), (Ok((got, told)), Ok((want, notes)))
+            if p7a_same(got, want, within)
+                && told.as_strings(query, 10, 10) == notes.as_strings(query, 10, 10)
+                && !matches!(want, QueryResult::Matrix(series) if series.is_empty()));
+        let sent = log.sent(&comment(name, org));
+        let at_level = sent.iter().any(|one| one.query.contains("t_end > "));
+        at_levels += usize::from(at_level);
+        // Where the label cache does not list the series, they are looked up
+        // first.
+        let want = 1 + usize::from(*short);
+        let calls = sent.iter().filter(|one| one.query.contains("ToGrid"));
+        let computed = sent.len() == want && calls.count() == 1;
+        if !same || !computed {
+            failures.push(format!(
+                "{query} '{org}': {} statements; pushed {:.300}\n read in {:.300}",
+                sent.len(),
+                format!("{pushed:?}"),
+                format!("{read_in:?}")
+            ));
+        }
+    }
+    println!(
+        "T-P7a-L6: {} requests, {at_levels} at a level",
+        requests.len()
+    );
+    if at_levels != 36 {
+        failures.push(format!("{at_levels} requests read a level"));
+    }
+    drop_database(&landed.fixture.bootstrap, &landed.fixture.db).await;
+    assert!(failures.is_empty(), "T-P7a-L6:\n{}", failures.join("\n"));
+}
+
 /// **T-P4b-2**: every uncapped run and every §6 pin with a positive charge
 /// answers at its charge, with the uncapped answer, and refuses one below
 /// with exactly `MetricSamples { cap }`; b10s answers at 5,500 (T-P4b-8).
@@ -13961,37 +14151,37 @@ async fn t_p4b_10_both_forms_answer_alike() {
 const P9_CASES: [(&str, &str, bool, P4Db); 16] = [
     (
         "k1",
-        r#"sum(rate(m_total{job="x"}[5m])) + count(last_over_time(h[5m]))"#,
+        r#"sum(rate(m_total{job="x"}[5m])) + count(last_over_time(h[5m]) unless vector(0))"#,
         false,
         P4Db::Wide,
     ),
     (
         "k3",
-        "sum(rate(w904_total[5m])) + count(last_over_time(h[5m]))",
+        "sum(rate(w904_total[5m])) + count(last_over_time(h[5m]) unless vector(0))",
         false,
         P4Db::Wide,
     ),
     (
         "k5",
-        "sum(rate(w904_total[5m]) / rate(w904_total[5m])) + count(last_over_time(h[5m]))",
+        "sum(rate(w904_total[5m]) / rate(w904_total[5m])) + count(last_over_time(h[5m]) unless vector(0))",
         false,
         P4Db::Wide,
     ),
     (
         "k6",
-        r#"sum(rate(m_total{job="x"}[5m]) + irate(n_total{job="x"}[5m])) + count(last_over_time(h[5m]))"#,
+        r#"sum(rate(m_total{job="x"}[5m]) + irate(n_total{job="x"}[5m])) + count(last_over_time(h[5m]) unless vector(0))"#,
         false,
         P4Db::Wide,
     ),
     (
         "k11",
-        r#"sum(rate(m_total{job="x"}[5m]) * on(i) rate(n_total{job="x"}[5m])) + count(last_over_time(h[5m]))"#,
+        r#"sum(rate(m_total{job="x"}[5m]) * on(i) rate(n_total{job="x"}[5m])) + count(last_over_time(h[5m]) unless vector(0))"#,
         false,
         P4Db::Wide,
     ),
     (
         "k12",
-        r#"sum(rate(m_total{job="x"}[5m])) + count(last_over_time(h[5m]))"#,
+        r#"sum(rate(m_total{job="x"}[5m])) + count(last_over_time(h[5m]) unless vector(0))"#,
         false,
         P4Db::Lag,
     ),
@@ -14004,37 +14194,37 @@ const P9_CASES: [(&str, &str, bool, P4Db); 16] = [
     ("k7", "sum(rate(h[5m]))", false, P4Db::Wide),
     (
         "k9",
-        r#"sum(rate(m_total{job="x"}[5m])) + count(last_over_time(h[5m]))"#,
+        r#"sum(rate(m_total{job="x"}[5m])) + count(last_over_time(h[5m]) unless vector(0))"#,
         true,
         P4Db::Wide,
     ),
     (
         "k10",
-        r#"sum(rate(w904_total[5m])) + count(last_over_time(m_total{job="x"}[5m]))"#,
+        r#"sum(rate(w904_total[5m])) + count(last_over_time(m_total{job="x"}[5m]) unless vector(0))"#,
         false,
         P4Db::Wide,
     ),
     (
         "k2b",
-        r#"sum by (i) (rate(m_total{job="x"}[5m])) + on() group_left count(last_over_time(h[5m]))"#,
+        r#"sum by (i) (rate(m_total{job="x"}[5m])) + on() group_left count(last_over_time(h[5m]) unless vector(0))"#,
         false,
         P4Db::Wide,
     ),
     (
         "k4b",
-        "sum by (k1) (rate(w904_total[5m])) + on() group_left count(last_over_time(h[5m]))",
+        "sum by (k1) (rate(w904_total[5m])) + on() group_left count(last_over_time(h[5m]) unless vector(0))",
         false,
         P4Db::Wide,
     ),
     (
         "k13b",
-        r#"sum by (i) (rate(m_total{job="x"}[5m])) + on() group_left sum(rate(n_total{job="x"}[5m])) + on() group_left count(last_over_time(h[5m]))"#,
+        r#"sum by (i) (rate(m_total{job="x"}[5m])) + on() group_left sum(rate(n_total{job="x"}[5m])) + on() group_left count(last_over_time(h[5m]) unless vector(0))"#,
         false,
         P4Db::Wide,
     ),
     (
         "k14b",
-        r#"max by (i) (g{job="x"}) + on() group_left count(last_over_time(h[5m]))"#,
+        r#"max by (i) (g{job="x"}) + on() group_left count(last_over_time(h[5m]) unless vector(0))"#,
         false,
         P4Db::Wide,
     ),
@@ -14482,13 +14672,22 @@ fn p9_parts<'b>(block: &'b str, prefix: &str) -> Vec<&'b str> {
 
 /// Whether `change` is `base` but for the aggregates over `rate`, which step
 /// P8a writes: each is one part for one, called `other` or a raw push in the
-/// base's lines; and but for the explain's line for an aggregate over an
-/// aggregate, which the base read in without a word.
-fn p9_alike_beside_ranges(base: &[&str], change: &[&str]) -> bool {
+/// base's lines; but for the explain's line for an aggregate over an
+/// aggregate, which the base read in without a word; and, where step P7a asks
+/// the read in as an operation (`rewritten`), but for its reason.
+fn p9_alike_beside_ranges(base: &[&str], change: &[&str], rewritten: bool) -> bool {
     let mut left = base.to_vec();
     let mut ranges = 0;
     for part in change {
-        match left.iter().position(|before| before == part) {
+        let asked_of_base = if rewritten {
+            part.replace("declined: Operator", "declined: RangeFunction")
+        } else {
+            part.to_string()
+        };
+        let found = left
+            .iter()
+            .position(|before| *before == *part || **before == asked_of_base);
+        match found {
             Some(at) => drop(left.remove(at)),
             None if part.contains(" range push:") => ranges += 1,
             None if part.ends_with("pushed_aggregate\tdeclined: Aggregation") => {}
@@ -14623,6 +14822,9 @@ async fn t_p9_9_each_case_against_the_base() {
         if (status(&hb), &hb[2], &hb[3]) != (status(&hw), &hw[2], &hw[3]) {
             failures.push(format!("{key}: base {hb:?}, change {hw:?}"));
         }
+        let rewritten = P9_CASES
+            .iter()
+            .any(|case| case.0 == id && case.1.contains("unless vector(0)"));
         for prefix in [
             "explain_only",
             "eo_stage",
@@ -14631,7 +14833,7 @@ async fn t_p9_9_each_case_against_the_base() {
             "explain_phase\t0\t",
         ] {
             let (before, change) = (p9_parts(base_block, prefix), p9_parts(want_block, prefix));
-            if !p9_alike_beside_ranges(&before, &change) {
+            if !p9_alike_beside_ranges(&before, &change, rewritten) {
                 failures.push(format!(
                     "{key}: `{prefix}` lines differ from the base's: {before:?} / {change:?}"
                 ));
@@ -14879,7 +15081,7 @@ async fn t_p9_12_a_pair_landed_after_the_sweep_is_counted() {
     let on = p9_engine(&fixture, &cache, Some(&slot), end + MIN).await;
     let off = p9_engine(&fixture, &cache, None, end + MIN).await;
     let params = cc_range(end, 6 * HOUR, MIN);
-    let query = "sum(rate(x[5m]) / rate(y[5m])) + count(last_over_time(h[5m]))";
+    let query = "sum(rate(x[5m]) / rate(y[5m])) + count(last_over_time(h[5m]) unless vector(0))";
     let control = "sum(rate(x[5m]) / rate(y[5m]))";
     let mut failures = Vec::new();
     for org in CC_TENANTS {
@@ -14987,7 +15189,7 @@ async fn t_p9_13_a_series_before_the_routed_window_is_counted() {
         step_ms: 2 * HOUR,
         peer_view: None,
     };
-    let query = "count(rate(x[2h])) + count(last_over_time(h[5m]))";
+    let query = "count(rate(x[2h])) + count(last_over_time(h[5m]) unless vector(0))";
     let control = "count(rate(x[2h]))";
     let mut failures = Vec::new();
     for org in CC_TENANTS {

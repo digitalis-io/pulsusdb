@@ -21,9 +21,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use pulsus_promql::{CancelToken, PushedNode};
-use pulsus_read::metrics::grouped::{
-    Grid, PushedRangeFn, RangeAggOp, RangeOutcome, RangePush, range_node,
-};
+use pulsus_read::metrics::grouped::{Grid, RangeAggOp, RangeOutcome, RangePush, range_node};
 use pulsus_read::metrics::grouped_rows::RangeAggRow;
 
 /// The system allocator, counting allocations while [`COUNTING`] is set.
@@ -105,7 +103,6 @@ fn rows(groups: usize, seed: u64) -> Vec<RangeAggRow> {
 fn push() -> RangePush {
     RangePush {
         op: RangeAggOp::Sum,
-        func: PushedRangeFn::Increase,
         selector: 0,
         metric_name: Some("m".to_string()),
         grouping: None,

@@ -774,7 +774,6 @@ docs/query-lowering.md	plan.rs:3629	ambiguous_basename
 docs/query-lowering.md	plan.rs:3636	ambiguous_basename
 docs/query-lowering.md	plan.rs:3645	ambiguous_basename
 docs/query-lowering.md	plan.rs:3663	ambiguous_basename
-docs/query-lowering.md	plan.rs:3672	ambiguous_basename
 docs/query-lowering.md	plan.rs:4084	ambiguous_basename
 docs/query-lowering.md	schema/schema.sql:419	pinned_to_another_version
 docs/query-lowering.md	schema/schema.sql:431	pinned_to_another_version

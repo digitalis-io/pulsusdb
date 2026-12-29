@@ -327,8 +327,9 @@ pub(super) enum StagedKind {
     Range {
         push: RangePush,
         fallbacks: Vec<(SelectorId, Fallback)>,
-        /// The output's delayed name drop: `true` over a range function,
-        /// shape C's `bool` (part 4, plan section 5.3).
+        /// The output's delayed name drop: a range function's
+        /// (`PushedRangeFn::drops_name`), shape C's `bool` (part 4, plan
+        /// section 5.3).
         drop_name: bool,
         /// Addendum r6: with a `Level` side, how each `Raw` side is read
         /// again raw.
@@ -344,7 +345,6 @@ pub(super) fn join_push(join: &JoinShape) -> (RangePush, bool) {
     (
         RangePush {
             op: join.op,
-            func: join.lhs.func,
             selector: join.lhs.selector,
             metric_name: Some(join.lhs.metric_name.clone()),
             grouping: join.grouping.clone(),
@@ -837,14 +837,15 @@ mod tests {
             }
         }
         // Review r1, finding 2: the name drop of a node with sides is its
-        // form's, read once where it is staged. A range node's name always
-        // drops, set once where it is staged (step P8a).
+        // form's, read once where it is staged. A range node's, its function's
+        // or its numbers', is set once where it is staged (step P7a).
         let staged = "let (push, drop_name) = super::shape::join_push(self.shape);";
-        if count(exec, staged) != 1 || count(exec, "drop_name: true") != 1 {
+        let range = "drop_name: node.shape.func.drops_name() || node.shape.steps.drops_name(),";
+        if count(exec, staged) != 1 || count(exec, range) != 1 {
             failures.push(format!(
-                "exec.rs: `{staged}` {}, `drop_name: true` {}, want 1 and 1",
+                "exec.rs: `{staged}` {}, `{range}` {}, want 1 and 1",
                 count(exec, staged),
-                count(exec, "drop_name: true")
+                count(exec, range)
             ));
         }
         let series = file("series.rs");

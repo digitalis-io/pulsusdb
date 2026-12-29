@@ -11,8 +11,8 @@ use pulsus_promql::{Grouping, PlanExpr, PlanParams, QueryPlan, SelectorId, Selec
 
 use super::grouped::{
     Arm, GroupedOp, GroupedShape, JoinOp, JoinShape, JoinSide, MatchSpec, PushedRangeFn,
-    RangeAggOp, RangeShape, ScalarStep, ScalarSteps, by_name, constant_of, grid_of, increase_scale,
-    range_grid_of,
+    RangeAggOp, RangeCall, RangeShape, ScalarStep, ScalarSteps, by_name, constant_of, grid_of,
+    range_grid_of, range_scale,
 };
 
 /// What the database works out for one aggregate. [`Stage::of`] is the one
@@ -59,11 +59,6 @@ impl PushShape {
         };
         std::iter::once(first).chain(rhs)
     }
-
-    /// Every selector under this node, in written order.
-    pub fn selectors(&self) -> Vec<SelectorId> {
-        self.selector_ids().collect()
-    }
 }
 
 /// Why an aggregate is read in and worked out in this process, by its name
@@ -74,7 +69,8 @@ pub enum NodeDecline {
     /// An aggregation no statement computes, `quantile` with a number that
     /// is not one from 0 to 1 at every step, or one over another aggregate.
     Aggregation,
-    /// A range function other than `rate`, `irate` or `increase`.
+    /// A range function the database does not compute, or not with the
+    /// number it is given.
     RangeFunction,
     /// A function no statement computes over its series.
     Function,
@@ -250,6 +246,36 @@ impl Stage {
         let params = asked.params;
         let instant = params.step_ms == 0;
         let Operand { leaf, steps } = Operand::of(expr);
+        if let Some(call) = RangeCall::of(leaf) {
+            let (func, source) = call.parts();
+            let func = func.ok_or(NodeDecline::RangeFunction)?;
+            let Ranged {
+                selector,
+                metric_name,
+                range_ms,
+            } = asked.ranged(source)?;
+            // The output's name channel is the group key's, which the
+            // group's number does not carry.
+            if by_name(grouping) {
+                return Err(NodeDecline::NameGrouping);
+            }
+            let steps = steps?;
+            let grid =
+                range_grid_of(selector, params, range_ms).ok_or(NodeDecline::GridOverflow)?;
+            let func = func.on(grid).ok_or(NodeDecline::RangeFunction)?;
+            return Ok(Stage::Range(RangeShape {
+                op,
+                steps,
+                func,
+                selector: selector.id,
+                metric_name,
+                grouping: grouping.cloned(),
+                grid,
+                range_ms,
+                instant,
+                arm: asked.arm(selector.id),
+            }));
+        }
         match leaf {
             PlanExpr::Selector(id) => {
                 let selector = &asked.plan.selectors[*id];
@@ -273,34 +299,6 @@ impl Stage {
                     instant,
                 }))
             }
-            PlanExpr::RangeFn { func, source, .. } => {
-                let func = PushedRangeFn::of(*func).ok_or(NodeDecline::RangeFunction)?;
-                let Ranged {
-                    selector,
-                    metric_name,
-                    range_ms,
-                } = asked.ranged(source)?;
-                // The output's name channel is the group key's, which the
-                // group's number does not carry.
-                if by_name(grouping) {
-                    return Err(NodeDecline::NameGrouping);
-                }
-                let steps = steps?;
-                let grid =
-                    range_grid_of(selector, params, range_ms).ok_or(NodeDecline::GridOverflow)?;
-                Ok(Stage::Range(RangeShape {
-                    op,
-                    steps,
-                    func,
-                    selector: selector.id,
-                    metric_name,
-                    grouping: grouping.cloned(),
-                    grid,
-                    range_ms,
-                    instant,
-                    arm: asked.arm(selector.id),
-                }))
-            }
             PlanExpr::Binary {
                 scalar_operand: true,
                 ..
@@ -316,41 +314,33 @@ impl Stage {
                 ..
             } => {
                 // Two range functions, and no number applied to their result.
-                let (
-                    PlanExpr::RangeFn {
-                        func: lhs_func,
-                        source: lhs_source,
-                        ..
-                    },
-                    PlanExpr::RangeFn {
-                        func: rhs_func,
-                        source: rhs_source,
-                        ..
-                    },
-                    true,
-                ) = (lhs.as_ref(), rhs.as_ref(), steps?.is_empty())
+                let (Some(lhs), Some(rhs), true) =
+                    (RangeCall::of(lhs), RangeCall::of(rhs), steps?.is_empty())
                 else {
                     return Err(NodeDecline::Operator);
                 };
-                let (lhs_func, rhs_func) = PushedRangeFn::of(*lhs_func)
-                    .zip(PushedRangeFn::of(*rhs_func))
-                    .ok_or(NodeDecline::RangeFunction)?;
+                let ((lhs_func, lhs_source), (rhs_func, rhs_source)) = (lhs.parts(), rhs.parts());
+                let (lhs_func, rhs_func) =
+                    lhs_func.zip(rhs_func).ok_or(NodeDecline::RangeFunction)?;
                 // A side, or `None` where its grid would overflow: the last
                 // reason of all.
-                let side = |func, source| {
+                let side = |func: PushedRangeFn, source| {
                     let Ranged {
                         selector,
                         metric_name,
                         range_ms,
                     } = asked.ranged(source)?;
                     let metric_name = metric_name.ok_or(NodeDecline::Selector)?;
-                    let grid = range_grid_of(selector, params, range_ms);
-                    Ok(grid.map(|grid| JoinSide {
+                    let Some(grid) = range_grid_of(selector, params, range_ms) else {
+                        return Ok(None);
+                    };
+                    let func = func.on(grid).ok_or(NodeDecline::RangeFunction)?;
+                    Ok(Some(JoinSide {
                         func,
                         selector: selector.id,
                         metric_name,
                         range_ms,
-                        scale: increase_scale(func, selector),
+                        scale: range_scale(func, selector),
                         arm: asked.arm(selector.id),
                         grid,
                     }))
@@ -382,9 +372,6 @@ impl Stage {
                     }),
                 })))
             }
-            PlanExpr::OverTime { .. } | PlanExpr::OverTimeParam { .. } => {
-                Err(NodeDecline::RangeFunction)
-            }
             PlanExpr::Aggregate { .. } | PlanExpr::CountValues { .. } => {
                 Err(NodeDecline::Aggregation)
             }
@@ -404,6 +391,10 @@ impl Stage {
             | PlanExpr::HistogramQuantiles { .. }
             | PlanExpr::HistogramAccessor { .. }
             | PlanExpr::HistogramFraction { .. } => Err(NodeDecline::Function),
+            // Calls, which `RangeCall::of` has taken above.
+            PlanExpr::RangeFn { .. }
+            | PlanExpr::OverTime { .. }
+            | PlanExpr::OverTimeParam { .. } => Err(NodeDecline::RangeFunction),
             // Numbers, a string and a bare range: the parser puts none of
             // them under an aggregate.
             PlanExpr::Scalar(_)
@@ -549,10 +540,17 @@ mod tests {
                 &["Aggregation", "Function", "plain"],
             ),
             // A range function.
-            ("sum(delta(m[5m]))", &["RangeFunction"]),
-            ("sum(max_over_time(m[5m]))", &["RangeFunction"]),
-            ("sum(quantile_over_time(0.9, m[5m]))", &["RangeFunction"]),
-            ("sum(rate(m[5m]) / delta(n[5m]))", &["RangeFunction"]),
+            ("sum(delta(m[5m]))", &["range"]),
+            ("sum(max_over_time(m[5m]))", &["range"]),
+            ("sum(quantile_over_time(0.9, m[5m]))", &["range"]),
+            ("sum(rate(m[5m]) / delta(n[5m]))", &["join"]),
+            ("sum(mad_over_time(m[5m]))", &["RangeFunction"]),
+            ("sum(quantile_over_time(2, m[5m]))", &["RangeFunction"]),
+            (
+                "sum(rate(m[5m]) / first_over_time(n[5m]))",
+                &["RangeFunction"],
+            ),
+            ("sum(max_over_time(m[5m]) / n)", &["Operator"]),
             // A function.
             ("sum(abs(m))", &["Function"]),
             ("sum(abs(m) * 8)", &["Function"]),
@@ -608,7 +606,7 @@ mod tests {
             ("absent_over_time(sum(m / n)[10m:1m])", &["Operator"]),
             (
                 "sum(max_over_time(topk(1, sum(m))[10m:1m]))",
-                &["RangeFunction", "Aggregation", "Selector"],
+                &["Selector", "Aggregation", "Selector"],
             ),
             // Beside each other, and none.
             ("sum(m) / sum(abs(n))", &["plain", "Function"]),
