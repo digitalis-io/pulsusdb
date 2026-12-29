@@ -376,33 +376,43 @@ impl LeafValue {
 pub enum OnHistogram {
     /// It counts as a reading.
     Counted,
-    /// It is passed over, and the answer says so, naming the aggregation.
-    LeftOut(&'static str),
+    /// It is passed over, and the answer says so, naming the aggregation and
+    /// where the expression it is over starts in the query.
+    LeftOut {
+        aggregation: &'static str,
+        expr_pos: usize,
+    },
     /// The database has no answer: the selector is read in instead.
     ReadIn,
 }
 
 impl OnHistogram {
-    /// The one place that says it, for `op` over `value` with the numbers
-    /// `steps` applied. A number applied first may drop a histogram, scale it
+    /// The one place that says it, for `op` over `value`, at `expr_pos` in the
+    /// query, with the numbers `steps` applied. A number applied first may drop a histogram, scale it
     /// or raise an annotation, so such an aggregate answers over numbers
     /// alone, as one over a range function does.
-    pub fn of(value: LeafValue, op: RangeAggOp, steps: &ScalarSteps) -> Self {
+    pub fn of(value: LeafValue, op: RangeAggOp, steps: &ScalarSteps, expr_pos: usize) -> Self {
         match (value, op) {
             (LeafValue::LastReading, RangeAggOp::Count | RangeAggOp::Group) if steps.is_empty() => {
                 OnHistogram::Counted
             }
             (LeafValue::LastReading, RangeAggOp::Min | RangeAggOp::Max) if steps.is_empty() => {
-                OnHistogram::LeftOut(op.name())
+                OnHistogram::LeftOut {
+                    aggregation: op.name(),
+                    expr_pos,
+                }
             }
             _ => OnHistogram::ReadIn,
         }
     }
 
-    /// The note it raises, over an expression at `expr_pos`.
-    pub fn left_out(self, expr_pos: usize) -> Option<(&'static str, usize)> {
+    /// The note it raises, and where.
+    pub fn left_out(self) -> Option<(&'static str, usize)> {
         match self {
-            OnHistogram::LeftOut(aggregation) => Some((aggregation, expr_pos)),
+            OnHistogram::LeftOut {
+                aggregation,
+                expr_pos,
+            } => Some((aggregation, expr_pos)),
             OnHistogram::Counted | OnHistogram::ReadIn => None,
         }
     }
@@ -446,7 +456,7 @@ pub struct LeafShape {
 
 impl LeafShape {
     pub fn on_histogram(&self) -> OnHistogram {
-        OnHistogram::of(self.value, self.op, &self.steps)
+        OnHistogram::of(self.value, self.op, &self.steps, self.expr_pos)
     }
 
     /// Whether its series' metric name is no part of its answer: as its range
@@ -1319,7 +1329,7 @@ mod tests {
             grid,
             series: super::super::series_table::NodeSeries::One(numbering.finish()).into(),
             drop_name: shape.drops_name(),
-            left_out: shape.on_histogram().left_out(shape.expr_pos),
+            left_out: shape.on_histogram().left_out(),
         };
         let mut read = RangeRows::default();
         for row in rows {
@@ -1369,9 +1379,14 @@ mod tests {
     /// in, as one with a number applied or over a range function is.
     #[test]
     fn t_p8a2_6_a_histogram_does_what_the_evaluator_does() {
+        // `m` stands at 12 in `max by (g) (m)`.
+        let left_out = |aggregation| OnHistogram::LeftOut {
+            aggregation,
+            expr_pos: 12,
+        };
         for (op, agg_op, said) in [
-            ("max", AggOp::Max, OnHistogram::LeftOut("max")),
-            ("min", AggOp::Min, OnHistogram::LeftOut("min")),
+            ("max", AggOp::Max, left_out("max")),
+            ("min", AggOp::Min, left_out("min")),
             ("count", AggOp::Count, OnHistogram::Counted),
             ("group", AggOp::Group, OnHistogram::Counted),
         ] {

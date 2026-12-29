@@ -693,6 +693,35 @@ mod tests {
         );
     }
 
+    /// **T-P8a2-10**: a pair with a side that names no metric is read in, and
+    /// neither of its selectors is a node's: each has its own read. Under a
+    /// single function such a selector is a node's.
+    #[test]
+    fn t_p8a2_10_a_pair_without_a_metric_name_is_read_in() {
+        let params = asked_at(END - HOUR, 60_000);
+        let owned = |query: &str| {
+            let expr = pulsus_promql::parse(query).expect("parses");
+            let plan = pulsus_promql::plan(&expr, params).expect("plans");
+            let verdicts = node_verdicts(&plan, &plan.params, true, &HashMap::new());
+            let candidates = Candidates::new(verdicts);
+            let selectors = 0..plan.selectors.len();
+            selectors
+                .map(|id| candidates.owner(id).is_some() && candidates.wanted(id).is_some())
+                .collect::<Vec<bool>>()
+        };
+        let raw = HashMap::new();
+        for nameless in [r#"{job="x"}"#, r#"{__name__=~"a.+"}"#] {
+            for (lhs, rhs) in [(nameless, "m"), ("m", nameless), (nameless, nameless)] {
+                let query = format!("sum(rate({lhs}[5m]) / rate({rhs}[5m]))");
+                assert_eq!(told(&query, params, &raw), ["Selector"], "{query}");
+                assert_eq!(owned(&query), [false, false], "{query}");
+            }
+            let query = format!("sum(rate({nameless}[5m]))");
+            assert_eq!(told(&query, params, &raw), ["range"], "{query}");
+            assert_eq!(owned(&query), [true], "{query}");
+        }
+    }
+
     /// **T-P8s-3**: a node is found by its place in the query, accepted or
     /// declined, and only the accepted ones are kept for the read.
     #[test]

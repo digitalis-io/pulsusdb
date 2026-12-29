@@ -481,7 +481,7 @@ mod tests {
             op,
             steps,
             hist_samples_table: "metric_hist_samples",
-            on_histogram: OnHistogram::of(LeafValue::LastReading, op, steps),
+            on_histogram: OnHistogram::of(LeafValue::LastReading, op, steps, 0),
             hist_parts: level.map(|_| "PARTS"),
             built: BuiltLeaves::of_sides(grid, &[Some(side)]),
         }

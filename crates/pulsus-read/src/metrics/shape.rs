@@ -181,10 +181,7 @@ impl<'n> FoldShape<'n> {
 
     /// The note a native histogram its rows tell of raises, and where.
     pub(super) fn left_out(self) -> Option<(&'static str, usize)> {
-        match self {
-            FoldShape::One(shape) => shape.on_histogram().left_out(shape.expr_pos),
-            FoldShape::Pair(_) => None,
-        }
+        self.on_histogram().left_out()
     }
 
     /// The stages its explain entry begins with; a pair's entry has none.
@@ -472,16 +469,14 @@ pub(super) fn choose<'s, 'n>(
     arms: &'n HashMap<SelectorId, Arm>,
 ) -> Shape<'s, 'n> {
     let owned = || Some((candidates.owner(id)?, candidates.wanted(id)?));
-    // A side of a pair names its metric.
-    let owned_alone = || owned().filter(|(_, wanted)| matches!(wanted, Wanted::Group(_)));
     match taken {
         Taken::Excluded => Shape::Empty,
-        Taken::ByIndex(by_index) => match owned_alone() {
+        Taken::ByIndex(by_index) => match owned() {
             Some((node, _)) => Shape::IndexFold { node, by_index },
             None => Shape::IndexRead(by_index),
         },
         Taken::Groups(groups) if groups.names_len() == 0 => Shape::Empty,
-        Taken::Groups(groups) => match owned_alone() {
+        Taken::Groups(groups) => match owned() {
             Some((node, wanted)) => Shape::GroupsFold {
                 node,
                 wanted,
