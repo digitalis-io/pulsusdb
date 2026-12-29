@@ -888,7 +888,7 @@ impl MetricsEngine {
         );
         let compiled = self.compile(params, tenant, front.planned?);
         let (plan, route) = (&compiled.plan, &compiled.route);
-        let candidates = Candidates::new(super::grouped::node_verdicts(
+        let candidates = Candidates::new(super::stage::node_verdicts(
             plan,
             &plan.params,
             self.push,

@@ -4165,6 +4165,13 @@ UNION ALL
         ),
     },
     ExplainStage {
+        name: "pushed_aggregate",
+        sql: "declined: Aggregation",
+        note: Some(
+            "issue #579: this node is evaluated over the sample fetch",
+        ),
+    },
+    ExplainStage {
         name: "series_resolution",
         sql: "label lookup: made inside a statement below",
         note: Some(
@@ -4354,6 +4361,13 @@ UNION ALL
         sql: "SELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels\nFROM (\n  SELECT fingerprint, metric_name AS name, labels AS label_text\n  FROM metric_labels_dist\n  WHERE org_id = 't2'\n    AND metric_name IN ('w_total')\n    AND fingerprint IN (\nSELECT fingerprint\nFROM metric_series_dist\nWHERE org_id = 't2'\n  AND day BETWEEN '{D+0}' AND '{D+0}'\n  AND bitAnd(hours, multiIf(day = '{D+0}' AND day = '{D+0}', 8, day = '{D+0}', 16777208, day = '{D+0}', 15, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels_dist\n      WHERE org_id = 't2'\n        AND metric_name = 'w_total'\n    ))) AS fingerprint\n  )\n    )\n)\nGROUP BY fingerprint\nORDER BY metric_name, fingerprint\nLIMIT 257",
         note: Some(
             "OutOfWindow; over 256 series: read with the lookup inside",
+        ),
+    },
+    ExplainStage {
+        name: "pushed_aggregate",
+        sql: "declined: Aggregation",
+        note: Some(
+            "issue #579: this node is evaluated over the sample fetch",
         ),
     },
     ExplainStage {

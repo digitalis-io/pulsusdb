@@ -1684,7 +1684,7 @@ and folded a helper with four distinct message bodies into a single row.
 | `VectorAgg` | `sort`/`sort_desc` carrying a grouping clause (`plan.rs:1521`) | `sort by (x) (count_over_time({service_name="checkout"}[5m]))` | `` `sort` does not accept a grouping clause `` |
 | `VectorAgg` | `approx_topk` on a range query (`plan.rs:1538`) | `approx_topk(3, count_over_time({service_name="checkout"}[5m]))` **as a range query** | `count min sketches are only supported on instant queries` |
 | `VectorAgg` | an op that takes `k`, given none (`plan.rs:1539`) | **nothing — parser-shadowed.** `topk(count_over_time({service_name="checkout"}[5m]))` is refused by the parser: `unexpected identifier "count_over_time" at byte 5: expected the k parameter (e.g. topk(5, ...))` | `` `<op>` requires a k parameter (e.g. <op>(5, ...)) `` — unreachable |
-| `VectorAgg` | an op that takes no parameter, given one (`plan.rs:1544`) | **nothing — parser-shadowed.** `sum(3, count_over_time({service_name="checkout"}[5m]))` is refused: `unexpected ',' at byte 5: expected ')'` | `` `<op>` takes no parameter `` — unreachable |
+| `VectorAgg` | an op that takes no parameter, given one (`takes_param`, `crates/pulsus-read/src/logql/plan.rs:1542`) | **nothing — parser-shadowed.** `sum(3, count_over_time({service_name="checkout"}[5m]))` is refused: `unexpected ',' at byte 5: expected ')'` | `` `<op>` takes no parameter `` — unreachable |
 | `VectorAgg` | a `k` that is not a finite number (`plan.rs:1497`, from `plan.rs:1543`) | **nothing — parser-shadowed.** `topk(<320 nines>, count_over_time({service_name="checkout"}[5m]))` is refused: `invalid parameter topk(…)` | `` invalid `<op>` parameter "…" `` — unreachable |
 | `RangeAgg` | a quantile that is not a finite number (`plan.rs:1497`, from `plan.rs:2648`) | `quantile_over_time(<320 nines>, {service_name="checkout"} \| unwrap latency [5m])` | `invalid quantile parameter "999…"` |
 | `RangeAgg` | an op that requires `unwrap`, without one (`plan.rs:2258`) | `sum_over_time({service_name="checkout"}[5m])` | `invalid aggregation sum_over_time without unwrap` |
@@ -5542,19 +5542,19 @@ The block below, tables and sentences alike, is rendered from the two citation d
 | quantity | at this revision |
 |---|---|
 | citation occurrences in the five artefacts | 650 |
-| of those, citing a bare basename | 471 |
+| of those, citing a bare basename | 470 |
 | of those, written as a continuation of a citation earlier in the paragraph | 65 |
 | of those continuations, on a later line than the citation they continue | 26 |
-| `(document, token)` pairs the rule resolves | 256 |
-| occurrences those resolved pairs cover | 351 |
-| `(document, token)` pairs it cannot resolve | 192 |
-| occurrences those frozen pairs cover | 299 |
-| resolved rows anchored on a token the citing prose prints | 139 |
+| `(document, token)` pairs the rule resolves | 257 |
+| occurrences those resolved pairs cover | 352 |
+| `(document, token)` pairs it cannot resolve | 191 |
+| occurrences those frozen pairs cover | 298 |
+| resolved rows anchored on a token the citing prose prints | 140 |
 | resolved rows anchored on a snapshot of the cited line | 117 |
 
 | reason it cannot be resolved | pairs | what it means |
 |---|---|---|
-| `ambiguous_basename` | 83 | the basename matches several tracked files and the citing line prints no identifier that separates them |
+| `ambiguous_basename` | 82 | the basename matches several tracked files and the citing line prints no identifier that separates them |
 | `not_a_tracked_file` | 109 | the citation names a file the tree does not hold: a throwaway probe that was never committed, which §10 records deliberately, a file of the previous search engine that #602 part 2c-2b deleted, or a file of the previous metrics and graph SQL that #602 part 3a deleted |
 
 | the reviewed verdict on a fallback disagreement | cases |
@@ -5568,7 +5568,7 @@ The block below, tables and sentences alike, is rendered from the two citation d
 | `prose` | a token the citing prose prints, so the claim and its evidence are reviewable side by side |
 | `line` | a snapshot of the cited line, taken because the citing prose prints no such token: it detects the line moving or changing and cannot show the citation means the right thing |
 
-Of the 650 citation occurrences the five artefacts make, 471 name a bare basename and 65 are written as a continuation of a citation earlier on the same line. The rule resolves 256 `(document, token)` pairs covering 351 occurrences, and cannot resolve 192 covering 299. Of the resolved rows, 139 are anchored on a token the citing prose prints and 117 on a snapshot of the cited line.
+Of the 650 citation occurrences the five artefacts make, 470 name a bare basename and 65 are written as a continuation of a citation earlier on the same line. The rule resolves 257 `(document, token)` pairs covering 352 occurrences, and cannot resolve 191 covering 298. Of the resolved rows, 140 are anchored on a token the citing prose prints and 117 on a snapshot of the cited line.
 
 The language fallback and the anchor rule disagree on 0 citations, all of them read one at a time. 0 are citations where the fallback answers a file the citing prose does not describe, which is why it is not applied.
 

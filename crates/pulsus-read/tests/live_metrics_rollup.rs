@@ -4115,8 +4115,28 @@ async fn a_shifted_selector_answers_as_in_process() {
             })
         })
         .collect();
-    let (failures, answered, read_in) = shifted_answers(&on, &off, &cases).await;
-    let failures = [failures, read_in].concat();
+    // `topk`, and its parameter's `count` over another aggregate, are worked
+    // out here and say so; every other aggregate is a node.
+    let (outer, nodes): (Vec<_>, Vec<_>) = cases
+        .iter()
+        .cloned()
+        .partition(|(query, _)| query.starts_with("topk("));
+    let (mut failures, mut answered, read_in) = shifted_answers(&on, &off, &nodes).await;
+    failures.extend(read_in);
+    let (differ, outer_answered, read_in) = shifted_answers(&on, &off, &outer).await;
+    failures.extend(differ);
+    answered += outer_answered;
+    let said = format!(
+        "read in: {:?}",
+        ["pushed_aggregate declined: Aggregation"; 2]
+    );
+    if outer_answered == 0 || read_in.len() != outer_answered {
+        failures.push(format!(
+            "topk: {} of {outer_answered} say why they are read in",
+            read_in.len()
+        ));
+    }
+    failures.extend(read_in.into_iter().filter(|line| !line.ends_with(&said)));
     println!("T-P7b-L1: {} requests, {answered} with series", cases.len());
     built.finish().await;
     assert!(answered * 10 > cases.len() * 7, "{answered} answered");

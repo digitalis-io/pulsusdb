@@ -11462,7 +11462,17 @@ async fn t_p5a_6_a_pushed_fold_answers_the_evaluator_on_the_cluster() {
                     named.count()
                 };
                 let holds = name.contains("histogram") || name.contains("mixed");
-                let want = (push && name != "looked up level", push && holds);
+                // Looked up inside its read, a level's selector is no node, and
+                // the aggregate says so.
+                let looked_up = push && name == "looked up level";
+                let not_listed = explain
+                    .stages
+                    .iter()
+                    .filter(|stage| stage.sql == "declined: SeriesNotListed");
+                if not_listed.count() != usize::from(looked_up) {
+                    failures.push(format!("{name} '{org}' {push}: {:?}", explain.stages));
+                }
+                let want = (push && !looked_up, push && holds || looked_up);
                 if (stages("grouped_fetch") > 0, stages("pushed_aggregate") > 0) != want {
                     failures.push(format!("{name} '{org}' {push}: {:?}", explain.stages));
                 }
@@ -14472,7 +14482,8 @@ fn p9_parts<'b>(block: &'b str, prefix: &str) -> Vec<&'b str> {
 
 /// Whether `change` is `base` but for the aggregates over `rate`, which step
 /// P8a writes: each is one part for one, called `other` or a raw push in the
-/// base's lines.
+/// base's lines; and but for the explain's line for an aggregate over an
+/// aggregate, which the base read in without a word.
 fn p9_alike_beside_ranges(base: &[&str], change: &[&str]) -> bool {
     let mut left = base.to_vec();
     let mut ranges = 0;
@@ -14480,6 +14491,7 @@ fn p9_alike_beside_ranges(base: &[&str], change: &[&str]) -> bool {
         match left.iter().position(|before| before == part) {
             Some(at) => drop(left.remove(at)),
             None if part.contains(" range push:") => ranges += 1,
+            None if part.ends_with("pushed_aggregate\tdeclined: Aggregation") => {}
             None => return false,
         }
     }
@@ -14518,8 +14530,9 @@ async fn regenerate_p9_lines() {
 /// request's. Against the base's committed lines (recorded on step 9a):
 /// the answers, the explain-only listing and both requests' first phase
 /// are the base's in every run, but for the aggregates over `rate`, whose
-/// statement and charge are step P8a's; the charge, statement count and lag
-/// record move as §A declares, both builds pinned.
+/// statement and charge are step P8a's, and the line the explain has gained
+/// for `k8`'s outer aggregate; the charge, statement count and lag record
+/// move as §A declares, both builds pinned.
 #[tokio::test(flavor = "multi_thread")]
 async fn t_p9_9_each_case_against_the_base() {
     if skipping() {

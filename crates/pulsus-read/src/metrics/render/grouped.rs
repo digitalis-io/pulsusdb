@@ -113,7 +113,7 @@ pub(super) const STALE_NAN_DECIMAL: u64 = 9_218_868_437_227_405_314;
 ///
 /// `fps` and `gids` are parallel: `gids[i]` is the group id of `fps[i]`.
 /// The caller has already established that the grid arithmetic cannot
-/// overflow ([`super::super::grouped::node_verdicts`] owns that guard and is the only
+/// overflow ([`super::super::stage::node_verdicts`] owns that guard and is the only
 /// owner of it), and this function does not re-check it; it also does not
 /// re-check the feature flag.
 ///

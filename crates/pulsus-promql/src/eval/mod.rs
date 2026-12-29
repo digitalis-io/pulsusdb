@@ -5020,6 +5020,8 @@ fn eval_step<N: Nodes>(
             matching,
             group,
             fill,
+            // Told by the operands' values here.
+            scalar_operand: _,
             pos_start,
         } => {
             let left_value = eval_step(lhs, selectors, data, t_ms, lookback_ms, caches, nodes)?;

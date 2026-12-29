@@ -7,26 +7,26 @@ use std::sync::Arc;
 use pulsus_promql::SelectorId;
 
 use super::exec::{
-    Fallback, KeptRead, LevelSide, MemMembers, OwnRead, PushSide, RoutedRead, SideSpec,
+    Decline, Fallback, KeptRead, LevelSide, MemMembers, OwnRead, PushSide, RoutedRead, SideSpec,
 };
 use super::grouped::{
-    Arm, GroupedPush, GroupedShape, JoinShape, NodeDecline, PushKind, PushShape, RangePush,
-    RangeShape, members_of, members_of_groups,
+    Arm, GroupedPush, GroupedShape, JoinShape, RangePush, RangeShape, members_of, members_of_groups,
 };
 use super::labels::MetricGroups;
 use super::render::{Statement, Then};
 use super::series::{ByIndex, Naming, NamingRef, SelectorSeries, Taken};
 use super::series_table::SeriesTable;
+use super::stage::{NodeDecline, PushShape, Refused, Stage, Verdict};
 
 /// The candidate nodes (design part 1 §4.3): `node_verdicts`' output,
 /// wrapped once, before stage S. It owns the vector the verdicts are built
 /// in, and answers every ownership question stage S and stage P ask.
 pub(super) struct Candidates {
-    verdicts: Vec<(usize, Result<PushShape, NodeDecline>)>,
+    verdicts: Vec<Verdict>,
 }
 
 impl Candidates {
-    pub(super) fn new(verdicts: Vec<(usize, Result<PushShape, NodeDecline>)>) -> Self {
+    pub(super) fn new(verdicts: Vec<Verdict>) -> Self {
         Candidates { verdicts }
     }
 
@@ -42,7 +42,7 @@ impl Candidates {
     pub(super) fn owns_raw_side(&self, id: SelectorId, arms: &HashMap<SelectorId, Arm>) -> bool {
         matches!(arms.get(&id), Some(Arm::Raw))
             && self.nodes().any(|node| {
-                matches!(node.kind, PushKind::Range(_) | PushKind::Join(_))
+                matches!(node.kind, Stage::Range(_) | Stage::Join(_))
                     && node.selector_ids().any(|s| s == id)
             })
     }
@@ -50,37 +50,51 @@ impl Candidates {
     /// [`Self::owner`], where it is a range node.
     pub(super) fn range_owner(&self, id: SelectorId) -> Option<&RangeShape> {
         match &self.owner(id)?.kind {
-            PushKind::Range(shape) => Some(shape),
+            Stage::Range(shape) => Some(shape),
             _ => None,
         }
     }
 
     /// The accepted nodes, in verdict (written) order.
     pub(super) fn nodes(&self) -> impl DoubleEndedIterator<Item = &PushShape> + Clone {
-        self.verdicts.iter().filter_map(|(_, v)| v.as_ref().ok())
+        self.verdicts
+            .iter()
+            .filter_map(|verdict| verdict.as_ref().ok())
     }
 
     /// The accepted joins, in the same order.
     pub(super) fn joins(&self) -> impl Iterator<Item = (&PushShape, &JoinShape)> {
         self.nodes().filter_map(|node| match &node.kind {
-            PushKind::Join(shape) => Some((node, &**shape)),
+            Stage::Join(shape) => Some((node, &**shape)),
             _ => None,
         })
     }
 
     /// Why each declined node is not offered, in verdict order.
-    pub(super) fn declined(&self) -> impl Iterator<Item = impl std::fmt::Debug> {
-        self.verdicts.iter().filter_map(|(_, v)| v.as_ref().err())
+    pub(super) fn declined(&self) -> impl Iterator<Item = NodeDecline> {
+        self.refused().map(|refused| refused.why)
     }
 
-    /// The declined entries dropped, so only accepted nodes are held through
-    /// the read loop.
+    /// Why the node at `self_pos` is declined, if it is.
+    pub(super) fn refusal(&self, self_pos: usize) -> Option<NodeDecline> {
+        self.refused()
+            .find(|refused| refused.self_pos == Some(self_pos))
+            .map(|refused| refused.why)
+    }
+
+    fn refused(&self) -> impl Iterator<Item = &Refused> {
+        self.verdicts
+            .iter()
+            .filter_map(|verdict| verdict.as_ref().err())
+    }
+
+    /// The declined entries dropped, and the room they took, so only accepted
+    /// nodes are held through the read loop.
     pub(super) fn keep_accepted(&mut self) {
-        self.verdicts.retain(|(_, v)| v.is_ok());
-        // With no accepted node left, the allocation is released, as the
-        // base released the verdicts it consumed.
-        if self.verdicts.is_empty() {
-            self.verdicts = Vec::new();
+        let asked = self.verdicts.len();
+        self.verdicts.retain(Result::is_ok);
+        if self.verdicts.len() < asked {
+            self.verdicts.shrink_to_fit();
         }
     }
 }
@@ -458,10 +472,12 @@ impl<'n> Shape<'_, 'n> {
     }
 }
 
-/// A selector's shape. Issue #989 step 9b-1: a staging decline is
-/// recorded by the one fit (`fit_node`), not here.
+/// A selector's shape, and why its node is declined, where the selector's
+/// own read is all that is left of it. Issue #989 step 9b-1: a staging
+/// decline is recorded by the one fit (`fit_node`), not here.
 pub(super) struct Choice<'s, 'n> {
     pub shape: Shape<'s, 'n>,
+    pub declined: Option<&'static Decline>,
 }
 
 /// The only place a selector's shape is decided, from its source, its push
@@ -475,37 +491,40 @@ pub(super) fn choose<'s, 'n>(
     candidates: &'n Candidates,
     arms: &'n HashMap<SelectorId, Arm>,
 ) -> Choice<'s, 'n> {
-    let chosen = |shape| Choice { shape };
+    let chosen = |shape| Choice {
+        shape,
+        declined: None,
+    };
     match taken {
         Taken::Excluded => chosen(Shape::Empty),
         Taken::ByIndex(by_index) => {
             let node = candidates.owner(id).map(|node| (node, &node.kind));
             chosen(match node {
-                Some((node, PushKind::Instant(shape))) => Shape::IndexPush {
+                Some((node, Stage::Instant(shape))) => Shape::IndexPush {
                     node,
                     shape,
                     by_index,
                 },
-                Some((node, PushKind::Range(shape))) => Shape::IndexRange {
+                Some((node, Stage::Range(shape))) => Shape::IndexRange {
                     node,
                     shape,
                     by_index,
                 },
-                Some((_, PushKind::Join(_))) | None => Shape::IndexRead(by_index),
+                Some((_, Stage::Join(_))) | None => Shape::IndexRead(by_index),
             })
         }
         Taken::Groups(groups) if groups.names_len() == 0 => chosen(Shape::Empty),
         Taken::Groups(groups) => match candidates.owner(id).map(|node| (node, &node.kind)) {
-            Some((node, PushKind::Instant(shape))) => {
+            Some((node, Stage::Instant(shape))) => {
                 let push = instant_push(shape, members_of_groups(groups.groups()));
                 chosen(Shape::GroupsInstant { node, push, groups })
             }
-            Some((node, PushKind::Range(shape))) => chosen(Shape::GroupsRange {
+            Some((node, Stage::Range(shape))) => chosen(Shape::GroupsRange {
                 node,
                 shape,
                 groups,
             }),
-            Some((_, PushKind::Join(_))) | None => chosen(Shape::FanOut(groups)),
+            Some((_, Stage::Join(_))) | None => chosen(Shape::FanOut(groups)),
         },
         Taken::Concrete { series, name } => {
             let node = candidates.owner(id).map(|node| (node, &node.kind));
@@ -514,13 +533,9 @@ pub(super) fn choose<'s, 'n>(
                 _ => None,
             };
             // P4b: the naming, read once; a grouped instant read's push over
-            // the cache's list, made once: on the raw arm, or on a level arm on
-            // a grid of a range query's steps (`over_steps`, the one
-            // owner).
+            // the cache's list, at a level, made once.
             let listed_push = match (node, series.naming_ref()) {
-                (Some((_, PushKind::Instant(shape))), NamingRef::Listed(list))
-                    if level.is_some() && super::exec::over_steps(shape.grid) =>
-                {
+                (Some((_, Stage::Instant(shape))), NamingRef::Listed(list)) if level.is_some() => {
                     Some(listed_push(shape, list, name))
                 }
                 _ => None,
@@ -528,18 +543,18 @@ pub(super) fn choose<'s, 'n>(
             match (node, level) {
                 // Issue #579 part 4: a range or join node's side whose arm
                 // is a level reads the level inside the node's statement.
-                (Some((node, PushKind::Range(shape))), Some(route)) => chosen(Shape::LevelRange {
+                (Some((node, Stage::Range(shape))), Some(route)) => chosen(Shape::LevelRange {
                     node,
                     shape,
                     route,
                     series,
                 }),
-                (Some((_, PushKind::Join(_))), Some(route)) => {
+                (Some((_, Stage::Join(_))), Some(route)) => {
                     chosen(Shape::LevelJoinSide { route, series })
                 }
                 // P4b: a listed selector routed to a level, under a grouped
-                // instant read on a grid of a range query's steps.
-                (Some((node, PushKind::Instant(_))), Some(route)) if listed_push.is_some() => {
+                // instant read.
+                (Some((node, Stage::Instant(_))), Some(route)) if listed_push.is_some() => {
                     let push = listed_push.expect("a listed push");
                     chosen(Shape::LevelInstant {
                         node,
@@ -549,23 +564,27 @@ pub(super) fn choose<'s, 'n>(
                     })
                 }
                 // Issue #18 part B: any other routed selector is read by its
-                // routed read.
-                (_, Some(route)) => chosen(Shape::Routed { route, series }),
+                // routed read; a grouped instant read over it, whose series
+                // are a lookup inside that read, is declined.
+                (node, Some(route)) => Choice {
+                    shape: Shape::Routed { route, series },
+                    declined: node.map(|_| &super::exec::NODE_NOT_LISTED),
+                },
                 // Issue #989 step P4a: the members are the naming's list, a
                 // split lookup's list included.
                 // P4a2: a lookup reads its members inside the statement.
-                (Some((node, PushKind::Instant(shape))), None) => chosen(Shape::RawInstant {
+                (Some((node, Stage::Instant(shape))), None) => chosen(Shape::RawInstant {
                     node,
                     shape,
                     name,
                     instant: raw_instant(shape, series.into_naming(), name),
                 }),
-                (Some((node, PushKind::Range(shape))), None) => chosen(Shape::RawRange {
+                (Some((node, Stage::Range(shape))), None) => chosen(Shape::RawRange {
                     node,
                     shape,
                     series,
                 }),
-                (Some((_, PushKind::Join(_))), None) => chosen(Shape::RawJoinSide { series }),
+                (Some((_, Stage::Join(_))), None) => chosen(Shape::RawJoinSide { series }),
                 (None, None) => chosen(Shape::Plain { series }),
             }
         }
@@ -705,7 +724,7 @@ impl super::exec::MetricsEngine {
         );
         let compiled = self.compile(params, front.tenant, front.planned?);
         let (plan, route) = (&compiled.plan, &compiled.route);
-        let candidates = Candidates::new(super::grouped::node_verdicts(
+        let candidates = Candidates::new(super::stage::node_verdicts(
             plan,
             &plan.params,
             self.push,
@@ -731,7 +750,7 @@ impl super::exec::MetricsEngine {
                 Taken::Concrete { series, .. } if matches!(series.naming_ref(), NamingRef::Lookup)
             );
             alloc_meter::watch();
-            let Choice { shape } = choose(taken, id, &candidates, &route.arms);
+            let Choice { shape, .. } = choose(taken, id, &candidates, &route.arms);
             let allocations = alloc_meter::count();
             alloc_meter::stop();
             out.push(ChoiceCount {
@@ -776,7 +795,7 @@ mod tests {
         let start =
             find(exec, 0, |l| l.starts_with("async fn read_selectors(")).expect("read_selectors");
         let body = block(exec, start);
-        for token in ["PushKind::", "owners"] {
+        for token in ["Stage::", "owners"] {
             if count(body, token) != 0 {
                 failures.push(format!("read_selectors: `{token}` {}", count(body, token)));
             }
@@ -829,7 +848,7 @@ mod tests {
             ));
         }
         let series = file("series.rs");
-        for token in ["HashSet<SelectorId>", "PushKind::"] {
+        for token in ["HashSet<SelectorId>", "Stage::"] {
             if count(series, token) != 0 {
                 failures.push(format!("series.rs: `{token}` {}", count(series, token)));
             }
@@ -856,13 +875,46 @@ mod tests {
         assert!(failures.is_empty(), "T4-5:\n{}", failures.join("\n"));
     }
 
+    /// **T-P8s-5**: the aggregates that are read in take no room through the
+    /// read, however many are beside one that is worked out.
+    #[test]
+    fn t_p8s_5_a_refused_aggregate_takes_no_room_in_the_read() {
+        for (query, kept) in [
+            (
+                "sum(m) + sum(m / n) + sum(m or n) + sum(abs(m)) + sum(m * time())",
+                1,
+            ),
+            ("sum(m / n)", 0),
+        ] {
+            let params = pulsus_promql::PlanParams {
+                start_ms: 0,
+                end_ms: 3_600_000,
+                step_ms: 60_000,
+                experimental_functions: false,
+                lookback_ms: 300_000,
+            };
+            let expr = pulsus_promql::parse(query).expect("parses");
+            let plan = pulsus_promql::plan(&expr, params).expect("plans");
+            let mut candidates = super::Candidates::new(super::super::stage::node_verdicts(
+                &plan,
+                &plan.params,
+                true,
+                &std::collections::HashMap::new(),
+            ));
+            candidates.keep_accepted();
+            assert_eq!(candidates.verdicts.len(), kept, "{query}");
+            assert_eq!(candidates.verdicts.capacity(), kept, "{query}");
+        }
+    }
+
     /// **T4-6**: the candidates answer ownership: a join's two sides are
     /// owned by its one node; two range nodes each own their selector; every
     /// side on a raw arm is a raw side.
     #[test]
     fn the_candidates_answer_ownership() {
         use super::super::exec::MetricQueryParams;
-        use super::super::grouped::{Arm, node_verdicts};
+        use super::super::grouped::Arm;
+        use super::super::stage::node_verdicts;
         use super::Candidates;
         let params = MetricQueryParams {
             // Fixture D's hour (explain_only_stub_tests' `T`).
@@ -924,7 +976,7 @@ mod tests {
             ("owners.get(", 0),
             ("arms.get(", 0),
             (".get(&selector_id)", 0),
-            ("PushKind::", 0),
+            ("Stage::", 0),
             ("Arm::Level", 0),
             ("grouped::decide(", 0),
             ("members_of", 0),
@@ -945,7 +997,7 @@ mod tests {
             if lines.is_empty() {
                 failures.push(format!("exec.rs: no `{owner}`"));
             }
-            for token in ["PushKind::", "owner.map("] {
+            for token in ["Stage::", "owner.map("] {
                 if count(lines, token) != 0 {
                     failures.push(format!("`{owner}`: `{token}` {}", count(lines, token)));
                 }
@@ -959,10 +1011,10 @@ mod tests {
         if lines.is_empty() {
             failures.push("names.rs: no `pub fn side_form(`".to_string());
         }
-        if count(lines, "PushKind::") != 0 {
+        if count(lines, "Stage::") != 0 {
             failures.push(format!(
-                "`fn side_form`: `PushKind::` {}",
-                count(lines, "PushKind::")
+                "`fn side_form`: `Stage::` {}",
+                count(lines, "Stage::")
             ));
         }
         let shape = file("shape.rs");
