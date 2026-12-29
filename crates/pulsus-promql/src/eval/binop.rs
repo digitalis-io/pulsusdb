@@ -1001,10 +1001,10 @@ pub fn vector_vector(
     // duplicate signature here is many-to-many, an error for every
     // cardinality.
     let mut one_by_key: HashMap<MatchKey, &InstantSample> = HashMap::with_capacity(one.len());
-    for r in one {
-        let key = matching_key(&r.labels, &r.metric_name, matching);
-        if let Some(duplicate) = one_by_key.insert(key.clone(), r) {
-            return Err(duplicate_one_side(&key, swapped, r, duplicate));
+    for one_sample in one {
+        let key = matching_key(&one_sample.labels, &one_sample.metric_name, matching);
+        if let Some(duplicate) = one_by_key.insert(key.clone(), one_sample) {
+            return Err(duplicate_one_side(&key, swapped, one_sample, duplicate));
         }
     }
 
