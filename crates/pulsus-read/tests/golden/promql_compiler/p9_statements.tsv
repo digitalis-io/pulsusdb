@@ -1,4 +1,4 @@
-# T-P9-9 (issue #989 step P9): "base" blocks recorded on step 9a, "p9" blocks on the change, again at steps P8a, P7a and P8a2 (regenerate_p9_lines).
+# T-P9-9 (issue #989 step P9): "base" blocks recorded on step 9a, "p9" blocks on the change, again at steps P8a, P7a, P8a2 and P8b2 (regenerate_p9_lines).
 === base	lag	k12	''	-	ok	9942	1	2863f38b7828d1e2
 phase	0	other:6552:0dd6f18d43ecfa24:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3328:ba58ee4b5894c8ac:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 phase	1	re-read list:2055:ef9290dbb07ed0d4:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
@@ -2773,9 +2773,9 @@ stage	series_resolution	label cache: 6 matching series
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
-stage	pushed_aggregate	level range push:5385	29b27a379e4ee192	the series are sent beside the statement as an external table: ids_lhs (12 rows)
+stage	pushed_aggregate	level range push:5385	29b27a379e4ee192	sum; * on (i); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (12 rows)
 stage	rollup_piece	routed list:3669	0114695ed3625142	native histograms: read raw ({A-21300000}, {A+0}]
-stage	pushed_aggregate	raw range push:5136	8eae3ff8de8e28d9	native histograms in the query: pushed again raw
+stage	pushed_aggregate	raw range push:5136	8eae3ff8de8e28d9	sum; * on (i); rate[5m]; rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	pushed_aggregate	declined: Operator
@@ -2805,9 +2805,9 @@ stage	series_resolution	label cache: 6 matching series
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
-stage	pushed_aggregate	level range push:5385	29b27a379e4ee192	the series are sent beside the statement as an external table: ids_lhs (12 rows)
+stage	pushed_aggregate	level range push:5385	29b27a379e4ee192	sum; * on (i); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (12 rows)
 stage	rollup_piece	routed list:3669	0114695ed3625142	native histograms: read raw ({A-21300000}, {A+0}]
-stage	pushed_aggregate	raw range push:5136	8eae3ff8de8e28d9	native histograms in the query: pushed again raw
+stage	pushed_aggregate	raw range push:5136	8eae3ff8de8e28d9	sum; * on (i); rate[5m]; rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	pushed_aggregate	declined: Operator
@@ -2857,9 +2857,9 @@ stage	series_resolution	label cache: 7 matching series
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
-stage	pushed_aggregate	level range push:5391	2314daa495d283e9	the series are sent beside the statement as an external table: ids_lhs (14 rows)
+stage	pushed_aggregate	level range push:5391	2314daa495d283e9	sum; * on (i); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (14 rows)
 stage	rollup_piece	routed list:3763	148ffb0b5088943e	native histograms: read raw ({A-21300000}, {A+0}]
-stage	pushed_aggregate	raw range push:5140	5268406cedec7526	native histograms in the query: pushed again raw
+stage	pushed_aggregate	raw range push:5140	5268406cedec7526	sum; * on (i); rate[5m]; rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	pushed_aggregate	declined: Operator
@@ -2889,9 +2889,9 @@ stage	series_resolution	label cache: 7 matching series
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
-stage	pushed_aggregate	level range push:5391	2314daa495d283e9	the series are sent beside the statement as an external table: ids_lhs (14 rows)
+stage	pushed_aggregate	level range push:5391	2314daa495d283e9	sum; * on (i); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (14 rows)
 stage	rollup_piece	routed list:3763	148ffb0b5088943e	native histograms: read raw ({A-21300000}, {A+0}]
-stage	pushed_aggregate	raw range push:5140	5268406cedec7526	native histograms in the query: pushed again raw
+stage	pushed_aggregate	raw range push:5140	5268406cedec7526	sum; * on (i); rate[5m]; rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	pushed_aggregate	declined: Operator
@@ -3965,9 +3965,9 @@ stage	series_resolution	label cache: 4000 matching series
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
-stage	pushed_aggregate	level range push:5385	f7ba03ff95f555af	the series are sent beside the statement as an external table: ids_lhs (4000 rows)
+stage	pushed_aggregate	level range push:5385	f7ba03ff95f555af	sum; /; rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4000 rows)
 stage	rollup_piece	routed list:344657	472291415149ef49	native histograms: read raw ({A-21300000}, {A+0}]
-stage	pushed_aggregate	raw range push:5136	3a632ff93b06f989	native histograms in the query: pushed again raw
+stage	pushed_aggregate	raw range push:5136	3a632ff93b06f989	sum; /; rate[5m]; rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	pushed_aggregate	declined: Operator
@@ -3997,9 +3997,9 @@ stage	series_resolution	label cache: 4000 matching series
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
-stage	pushed_aggregate	level range push:5385	f7ba03ff95f555af	the series are sent beside the statement as an external table: ids_lhs (4000 rows)
+stage	pushed_aggregate	level range push:5385	f7ba03ff95f555af	sum; /; rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4000 rows)
 stage	rollup_piece	routed list:344657	472291415149ef49	native histograms: read raw ({A-21300000}, {A+0}]
-stage	pushed_aggregate	raw range push:5136	3a632ff93b06f989	native histograms in the query: pushed again raw
+stage	pushed_aggregate	raw range push:5136	3a632ff93b06f989	sum; /; rate[5m]; rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	pushed_aggregate	declined: Operator
@@ -4049,9 +4049,9 @@ stage	series_resolution	label cache: 4000 matching series
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
-stage	pushed_aggregate	level range push:5391	2caab6c1f8cb7323	the series are sent beside the statement as an external table: ids_lhs (4000 rows)
+stage	pushed_aggregate	level range push:5391	2caab6c1f8cb7323	sum; /; rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4000 rows)
 stage	rollup_piece	routed list:344665	fe0ae322759bdeda	native histograms: read raw ({A-21300000}, {A+0}]
-stage	pushed_aggregate	raw range push:5140	84e3210b6094fcf2	native histograms in the query: pushed again raw
+stage	pushed_aggregate	raw range push:5140	84e3210b6094fcf2	sum; /; rate[5m]; rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	pushed_aggregate	declined: Operator
@@ -4081,9 +4081,9 @@ stage	series_resolution	label cache: 4000 matching series
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
-stage	pushed_aggregate	level range push:5391	2caab6c1f8cb7323	the series are sent beside the statement as an external table: ids_lhs (4000 rows)
+stage	pushed_aggregate	level range push:5391	2caab6c1f8cb7323	sum; /; rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4000 rows)
 stage	rollup_piece	routed list:344665	fe0ae322759bdeda	native histograms: read raw ({A-21300000}, {A+0}]
-stage	pushed_aggregate	raw range push:5140	84e3210b6094fcf2	native histograms in the query: pushed again raw
+stage	pushed_aggregate	raw range push:5140	84e3210b6094fcf2	sum; /; rate[5m]; rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	pushed_aggregate	declined: Operator
@@ -4131,9 +4131,9 @@ stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 6 matching series	
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
-stage	pushed_aggregate	level range push:9190	b55d39082a99a0a3	the series are sent beside the statement as external tables: ids_lhs (6 rows), ids_rhs (6 rows)
+stage	pushed_aggregate	level range push:9190	b55d39082a99a0a3	sum; +; rate[5m]; irate[5m]; the series are sent beside the statement as external tables: ids_lhs (6 rows), ids_rhs (6 rows)
 stage	rollup_piece	routed list:3328	ba58ee4b5894c8ac	native histograms: read raw ({A-21300000}, {A+0}]
-stage	pushed_aggregate	raw range push:8894	c6e7c0497f02353d	native histograms in the query: pushed again raw
+stage	pushed_aggregate	raw range push:8894	c6e7c0497f02353d	sum; +; rate[5m]; irate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	pushed_aggregate	declined: Operator
 eo_stage	series_resolution	label cache: 6 matching series
@@ -4159,9 +4159,9 @@ stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 6 matching series	
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
-stage	pushed_aggregate	level range push:9190	b55d39082a99a0a3	the series are sent beside the statement as external tables: ids_lhs (6 rows), ids_rhs (6 rows)
+stage	pushed_aggregate	level range push:9190	b55d39082a99a0a3	sum; +; rate[5m]; irate[5m]; the series are sent beside the statement as external tables: ids_lhs (6 rows), ids_rhs (6 rows)
 stage	rollup_piece	routed list:3328	ba58ee4b5894c8ac	native histograms: read raw ({A-21300000}, {A+0}]
-stage	pushed_aggregate	raw range push:8894	c6e7c0497f02353d	native histograms in the query: pushed again raw
+stage	pushed_aggregate	raw range push:8894	c6e7c0497f02353d	sum; +; rate[5m]; irate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	pushed_aggregate	declined: Operator
 eo_stage	series_resolution	label cache: 6 matching series
@@ -4205,9 +4205,9 @@ stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 7 matching series	
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
-stage	pushed_aggregate	level range push:9198	ffdaf53f11ecd2e0	the series are sent beside the statement as external tables: ids_lhs (7 rows), ids_rhs (7 rows)
+stage	pushed_aggregate	level range push:9198	ffdaf53f11ecd2e0	sum; +; rate[5m]; irate[5m]; the series are sent beside the statement as external tables: ids_lhs (7 rows), ids_rhs (7 rows)
 stage	rollup_piece	routed list:3379	45dd3158b9e28417	native histograms: read raw ({A-21300000}, {A+0}]
-stage	pushed_aggregate	raw range push:8900	0e58893e1461986c	native histograms in the query: pushed again raw
+stage	pushed_aggregate	raw range push:8900	0e58893e1461986c	sum; +; rate[5m]; irate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	pushed_aggregate	declined: Operator
 eo_stage	series_resolution	label cache: 7 matching series
@@ -4233,9 +4233,9 @@ stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 7 matching series	
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
-stage	pushed_aggregate	level range push:9198	ffdaf53f11ecd2e0	the series are sent beside the statement as external tables: ids_lhs (7 rows), ids_rhs (7 rows)
+stage	pushed_aggregate	level range push:9198	ffdaf53f11ecd2e0	sum; +; rate[5m]; irate[5m]; the series are sent beside the statement as external tables: ids_lhs (7 rows), ids_rhs (7 rows)
 stage	rollup_piece	routed list:3379	45dd3158b9e28417	native histograms: read raw ({A-21300000}, {A+0}]
-stage	pushed_aggregate	raw range push:8900	0e58893e1461986c	native histograms in the query: pushed again raw
+stage	pushed_aggregate	raw range push:8900	0e58893e1461986c	sum; +; rate[5m]; irate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	pushed_aggregate	declined: Operator
 eo_stage	series_resolution	label cache: 7 matching series
