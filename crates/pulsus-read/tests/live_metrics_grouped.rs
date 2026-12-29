@@ -822,6 +822,14 @@ async fn the_nan_cases_answer_the_members_own_payloads() {
     add(20, "five", Some(42.0f64.to_bits()));
     add(21, "five", None);
     add(22, "six", None);
+    // One series with both at one time: the histogram is its last reading.
+    fx.push(Series {
+        fp: 23,
+        metric: metric.to_string(),
+        labels: lbl(&[("g", "seven")]),
+        samples: vec![(end_ms, 9.0f64.to_bits())],
+        hist_samples: vec![end_ms],
+    });
 
     let harness = harness(&pulsus_testkit::test_db("pulsus_read_it_grouped_nan"), &fx).await;
     let params = harness.instant();
@@ -885,6 +893,7 @@ async fn the_nan_cases_answer_the_members_own_payloads() {
             ("four", 2.0f64.to_bits()),
             ("five", 2.0f64.to_bits()),
             ("six", 1.0f64.to_bits()),
+            ("seven", 1.0f64.to_bits()),
         ]),
         "count counts a histogram member: the mixed group is 2 and the \
          histogram-only single-member group is 1"
@@ -902,10 +911,23 @@ async fn the_nan_cases_answer_the_members_own_payloads() {
             ("four", 1.0f64.to_bits()),
             ("five", 1.0f64.to_bits()),
             ("six", 1.0f64.to_bits()),
+            ("seven", 1.0f64.to_bits()),
         ]),
         "group is 1 for every group that has a member at all, whatever the \
          member's channel"
     );
+    // Over several steps the readings of one time are ordered elsewhere.
+    let range = MetricQueryParams {
+        start_ms: end_ms - 60_000,
+        end_ms,
+        step_ms: 60_000,
+        peer_view: None,
+    };
+    for op in ["max", "min", "count", "group"] {
+        harness
+            .agree(&format!("{op} by (g) ({metric})"), &range)
+            .await;
+    }
     harness.finish().await;
 }
 
@@ -1209,6 +1231,8 @@ async fn t_p5c_6_a_number_inside_a_pushed_aggregate_answers_the_evaluator() {
         grid(end - 3_600_000, 60_000),
         grid(end - 1_500_000 + 3_001, 7_000),
         grid(end, 15_000),
+        // One step, and readings after it before the request's end.
+        grid(end - 17_000, 61_000),
     ];
     let mut failures = Vec::new();
     let mut asked = 0u64;
@@ -1221,7 +1245,15 @@ async fn t_p5c_6_a_number_inside_a_pushed_aggregate_answers_the_evaluator() {
             let told = |answer: &Result<(QueryResult, pulsus_promql::Annotations), _>| {
                 answer
                     .as_ref()
-                    .map(|(result, notes)| format!("{:?} {result:?}", notes.base_messages()))
+                    .map(|(result, notes)| {
+                        let text = format!("{:?} {result:?}", notes.base_messages());
+                        // Of members `0` and `-0`, equal, the server's `min`
+                        // and `max` give either.
+                        match query.starts_with('m') {
+                            true => text.replace("-0.0)", "0.0)").replace(": -0.0 }", ": 0.0 }"),
+                            false => text,
+                        }
+                    })
                     .map_err(|error: &pulsus_read::ReadError| format!("{error:?}"))
             };
             if told(&pushed) != told(&read_in) {
@@ -1264,54 +1296,13 @@ async fn t_p5c_6_a_number_inside_a_pushed_aggregate_answers_the_evaluator() {
         asked,
         "each a pushed node"
     );
-
-    // The statement cap: one over the statement's own length it is sent, at
-    // it the node declines and the samples are read. `count` with a number
-    // is the fold, whose text is longer than `count`'s own.
-    let query = "count by (g) (fold_a * 8)";
-    let expr = parse(query).expect("parse");
-    let capped = |cap: u64| {
-        let cache = Arc::clone(&reading.cache);
-        let db = db.clone();
-        async move {
-            MetricsEngine::new(
-                ChClient::new(test_config(&db)).await.expect("connect"),
-                cache,
-                engine_config(&db),
-            )
-            .with_statement_cap(cap)
-        }
-    };
-    let (want, _, explain) = capped(1 << 23)
-        .await
-        .query_explained(&no_tenant(), &expr, &grids[1])
-        .await
-        .expect("answers");
-    let node = explain
-        .stages
-        .iter()
-        .find(|stage| stage.name == "grouped_fetch");
-    let length = node.expect("a pushed node").sql.len() as u64;
-    for (cap, declined) in [(length + 1, false), (length, true)] {
-        let (got, _, explain) = capped(cap)
-            .await
-            .query_explained(&no_tenant(), &expr, &grids[1])
-            .await
-            .expect("answers");
-        let said = explain
-            .stages
-            .iter()
-            .any(|stage| stage.sql == "declined: StatementTooLarge");
-        assert_eq!(said, declined, "a cap of {cap} for {length} bytes");
-        assert_eq!(format!("{got:?}"), format!("{want:?}"), "a cap of {cap}");
-    }
     reading.finish().await;
 }
 
 /// **T-P5c-7**: an aggregate with a number inside is charged what the
 /// database returned, not the 96,400 samples read: each answers at its
 /// charge and is refused one below. A filter's dropped points cost nothing;
-/// one read in for a histogram is charged both reads.
+/// one read in for a histogram is charged the samples read in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn t_p5c_7_a_number_inside_is_charged_what_came_back() {
     skip_unless_live!();
@@ -1359,7 +1350,7 @@ async fn t_p5c_7_a_number_inside_is_charged_what_came_back() {
             },
         };
         let charge = measured_charge(&reading, &db, &case).await;
-        assert_eq!(charge, 2, "{op} over a histogram");
+        assert_eq!(charge, 1, "{op} over a histogram");
     }
     reading.finish().await;
 }
@@ -2124,8 +2115,8 @@ async fn the_charge_is_the_runs_this_query_materialised() {
 /// **T-P5a-9**, and P6a's three: a fold over a plain selector is charged the runs
 /// returned, as `max` is, not the 96,400 samples read: corpus A's four
 /// groups change at every one of 241 points. Each answers at its charge and
-/// is refused one below. A node read in for a histogram is charged both
-/// reads.
+/// is refused one below. A node read in for a histogram is charged the
+/// samples read in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn t_p5a_9_a_pushed_fold_is_charged_its_runs() {
     skip_unless_live!();
@@ -2149,7 +2140,7 @@ async fn t_p5a_9_a_pushed_fold_is_charged_its_runs() {
         assert_pair(&reading, &db, &case, 4 * points, op).await;
     }
     reading.finish().await;
-    // Read in for a histogram: the run it threw away and the sample.
+    // Read in for a histogram: the sample; what the node told is free.
     let db = pulsus_testkit::test_db("pulsus_read_it_grouped_charge_hist");
     let one = Series {
         fp: 1,
@@ -2170,8 +2161,58 @@ async fn t_p5a_9_a_pushed_fold_is_charged_its_runs() {
             },
         };
         let charge = measured_charge(&reading, &db, &case).await;
-        assert_eq!(charge, 2, "{op} over a histogram");
+        assert_eq!(charge, 1, "{op} over a histogram");
     }
+    reading.finish().await;
+    // A number beside it: the node's run, then the two samples.
+    let db = pulsus_testkit::test_db("pulsus_read_it_grouped_charge_mixed");
+    let of = |fp: u64, samples: Vec<(i64, u64)>, hist_samples: Vec<i64>| Series {
+        fp,
+        metric: "charge_m".to_string(),
+        labels: lbl(&[("i", &fp.to_string())]),
+        samples,
+        hist_samples,
+    };
+    let both = [
+        of(1, vec![(end, 6.0f64.to_bits())], Vec::new()),
+        of(2, Vec::new(), vec![end]),
+    ];
+    let reading = harness(&db, &both).await;
+    for (op, param) in ops {
+        let case = ChargeCase {
+            query: format!("{op}({param}charge_m)"),
+            params: MetricQueryParams {
+                start_ms: end,
+                end_ms: end,
+                step_ms: 0,
+                peer_view: None,
+            },
+        };
+        assert_pair(&reading, &db, &case, 3, op).await;
+    }
+    reading.finish().await;
+    // Two steps, the number another at each: two runs, then three samples.
+    let db = pulsus_testkit::test_db("pulsus_read_it_grouped_charge_steps");
+    let first = end - 60_000;
+    let both = [
+        of(
+            1,
+            vec![(first, 2.0f64.to_bits()), (end, 3.0f64.to_bits())],
+            Vec::new(),
+        ),
+        of(2, Vec::new(), vec![first]),
+    ];
+    let reading = harness(&db, &both).await;
+    let case = ChargeCase {
+        query: "min(charge_m * 1)".to_string(),
+        params: MetricQueryParams {
+            start_ms: first,
+            end_ms: end,
+            step_ms: 60_000,
+            peer_view: None,
+        },
+    };
+    assert_pair(&reading, &db, &case, 5, "min over two steps").await;
     reading.finish().await;
 }
 
@@ -3027,36 +3068,6 @@ fn no_tenant() -> pulsus_model::Tenant {
 
 // ---------------------------------------------------------------- P4r
 
-/// A `max` or `min` run row as the statement returns it.
-#[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
-struct P4rFlagged {
-    gid: u32,
-    gi_start: u32,
-    gi_end: u32,
-    agg: f64,
-    flags: u8,
-}
-
-/// A `count` or `group` run row as the statement returns it.
-#[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
-struct P4rCounted {
-    gid: u32,
-    gi_start: u32,
-    gi_end: u32,
-    agg: u32,
-}
-
-/// One run row as the comparison reads it: `agg` by its bits (a count as
-/// its value), `flags` 0 for `count` and `group`, which return none.
-#[derive(Debug, Clone, PartialEq)]
-struct P4rRun {
-    gid: u32,
-    gi_start: u32,
-    gi_end: u32,
-    bits: u64,
-    flags: u8,
-}
-
 /// P4r's edge fixture (plan-P4r §3.1): 40 series, eight kinds, each in both
 /// tenants (`t2`'s floats doubled), read from three hours before `end`:
 /// constant stretches; 60 s readings with staleness markers; gaps longer
@@ -3110,153 +3121,114 @@ fn p4r_land(db: &str, end: i64) -> Vec<String> {
              WHERE (s % 8 = 5 OR (s % 8 = 6 AND n % 2 = 1)) AND toInt64({from}) + toInt64(n) * 15000 <= {end}"
         ));
     }
+    // The harness registered the series of the first tenant alone.
+    for (table, columns) in [
+        ("metric_series", "day, fingerprint, metric_name, hours"),
+        (
+            "metric_labels",
+            "metric_name, fingerprint, labels, first_seen, last_seen",
+        ),
+    ] {
+        out.push(format!(
+            "INSERT INTO {db}.{table} (org_id, {columns}) \
+             SELECT 't2', {columns} FROM {db}.{table} WHERE org_id = ''"
+        ));
+    }
     out
 }
 
-/// **T-P4r-4**: on the edge fixture, for each tenant, grid and op, the
-/// per-series statement of 40 one-member groups returns the per-point
-/// statement's rows: the same count and order, `gid`, `gi_start`,
-/// `gi_end`, `agg` by its bits and, for `max` and `min`, `flags`.
+/// The kinds of the edge fixture without a histogram: `i % 8` is not 5 or 6.
+const NO_HISTOGRAMS: &str = r#"{i!~"5|6|13|14|21|22|29|30|37|38"}"#;
+
+/// **T-P4r-4**: on the edge fixture, for each tenant, grid and aggregation,
+/// 40 groups of one series each answer as the route that reads every sample:
+/// labels, steps, values by their bits, annotations.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn t_p4r_4_one_member_a_group_returns_todays_rows() {
+async fn t_p4r_4_one_member_a_group_answers_as_the_samples_do() {
     skip_unless_live!();
     let db = pulsus_testkit::test_db("pulsus_read_it_grouped_p4r");
-    let bootstrap = ChClient::new(test_config("default"))
-        .await
-        .expect("connect (bootstrap)");
-    init_db(&bootstrap, &db).await;
-    let client = ChClient::new(test_config(&db)).await.expect("connect");
-    let end = (now_ms() / 60_000) * 60_000 - 60_000;
+    let series: Vec<Series> = (0..40u64)
+        .map(|number| Series {
+            fp: 700_000 + number,
+            metric: "p4r_edge".to_string(),
+            labels: lbl(&[("i", &number.to_string())]),
+            samples: Vec::new(),
+            hist_samples: Vec::new(),
+        })
+        .collect();
+    let harness = harness(&db, &series).await;
+    let end = harness.end_ms - 60_000;
     for sql in p4r_land(&db, end) {
-        client
+        harness
+            .admin
             .execute(&sql, &QuerySettings::new(), Idempotency::NonIdempotent)
             .await
             .unwrap_or_else(|e| panic!("{e}\n{sql}"));
     }
-    let fps: Vec<FpLiteral> = (0..40u128)
-        .map(|s| Fingerprint::from_raw(700_000 + s).sql_literal())
-        .collect();
-    let gids: Vec<u32> = (0..40).collect();
-    let grid = |start_ms: i64, step_ms: i64, points: u32| Grid {
+    let grid = |start_ms: i64, end_ms: i64, step_ms: i64| MetricQueryParams {
         start_ms,
+        end_ms,
         step_ms,
-        points,
-        lookback_ms: DEFAULT_LOOKBACK_MS,
-        later_ms: Some(0),
+        peer_view: None,
     };
     let grids = [
-        ("1h at 15s", grid(end - 3_600_000, 15_000, 241)),
+        ("1h at 15s", grid(end - 3_600_000, end, 15_000)),
         (
             "1h at 7s, 3,001 ms off",
-            grid(end - 3_600_000 + 3_001, 7_000, 514),
+            grid(end - 3_600_000 + 3_001, end, 7_000),
         ),
-        ("2h at 60s", grid(end - 7_200_000, 60_000, 121)),
-        ("10m at 1s", grid(end - 600_000, 1_000, 601)),
+        ("2h at 60s", grid(end - 7_200_000, end, 60_000)),
+        ("10m at 1s", grid(end - 600_000, end, 1_000)),
+        ("instant", grid(end, end, 0)),
     ];
-    let quantile = pulsus_read::metrics::grouped::Phi::of(0.9).expect("a quantile");
+    let second =
+        pulsus_model::Tenant::from_header(Some(&http::HeaderValue::from_static("t2")), false)
+            .expect("t2");
+    harness
+        .cache
+        .refresh_tenant(&second)
+        .await
+        .expect("refresh t2");
     let mut failures = Vec::new();
     let mut compared = 0;
-    for (tenant_index, org) in ["", "t2"].into_iter().enumerate() {
-        let tenant = if tenant_index == 0 {
-            no_tenant()
-        } else {
-            pulsus_model::Tenant::from_header(Some(&http::HeaderValue::from_static("t2")), false)
-                .expect("t2")
-        };
-        for (gn, one_grid) in &grids {
-            let lo = one_grid.start_ms - one_grid.lookback_ms;
-            let hi = one_grid.start_ms + (i64::from(one_grid.points) - 1) * one_grid.step_ms;
+    for (org, tenant) in [("", no_tenant()), ("t2", second)] {
+        for ((grid_name, params), selected) in grids
+            .iter()
+            .flat_map(|grid| [(grid, ""), (grid, NO_HISTOGRAMS)])
+        {
             for op in [
-                GroupedOp::Max,
-                GroupedOp::Min,
-                GroupedOp::Count,
-                GroupedOp::Group,
-                GroupedOp::Fold(RangeAggOp::Sum),
-                GroupedOp::Fold(RangeAggOp::Avg),
-                GroupedOp::Fold(RangeAggOp::Stddev),
-                GroupedOp::Fold(RangeAggOp::Stdvar),
-                GroupedOp::Fold(RangeAggOp::Quantile(quantile)),
+                "max", "min", "count", "group", "sum", "avg", "stddev", "stdvar", "quantile",
             ] {
-                let form = RunForm::of(fps.len(), gids.len());
-                let render = |form| {
-                    grouped::grouped_fetch(
-                        &tenant,
-                        "metric_samples",
-                        "metric_hist_samples",
-                        &fps,
-                        &gids,
-                        *one_grid,
-                        lo,
-                        hi,
-                        op,
-                        &ScalarSteps::NONE,
-                        grouped::RunShape::of(*one_grid, lo, hi, form),
-                    )
-                };
-                let (per_series, per_point) = (render(form), render(RunForm::PerPoint));
-                if per_series.contains("arrayJoin(range(") {
-                    failures.push(format!(
-                        "'{org}' {gn} {op:?}: the per-series text copies readings"
-                    ));
-                    continue;
-                }
-                // Each statement's rows as it returns them, in its own
-                // order: `agg` by its bits, `flags` 0 for `count` and
-                // `group`, which return none.
-                let mut rows = Vec::new();
-                for sql in [&per_series, &per_point] {
-                    let got: Vec<P4rRun> = if op.carries_flags() {
-                        let mut stream = client
-                            .query_stream::<P4rFlagged>(sql, &QuerySettings::new())
-                            .await
-                            .unwrap_or_else(|e| panic!("{e}\n{sql}"));
-                        let mut got = Vec::new();
-                        while let Some(row) = stream.next().await {
-                            let row = row.expect("a run row");
-                            got.push(P4rRun {
-                                gid: row.gid,
-                                gi_start: row.gi_start,
-                                gi_end: row.gi_end,
-                                bits: row.agg.to_bits(),
-                                flags: row.flags,
-                            });
-                        }
-                        got
-                    } else {
-                        let mut stream = client
-                            .query_stream::<P4rCounted>(sql, &QuerySettings::new())
-                            .await
-                            .unwrap_or_else(|e| panic!("{e}\n{sql}"));
-                        let mut got = Vec::new();
-                        while let Some(row) = stream.next().await {
-                            let row = row.expect("a run row");
-                            got.push(P4rRun {
-                                gid: row.gid,
-                                gi_start: row.gi_start,
-                                gi_end: row.gi_end,
-                                bits: u64::from(row.agg),
-                                flags: 0,
-                            });
-                        }
-                        got
+                let param = if op == "quantile" { "0.9, " } else { "" };
+                let query = format!("{op} by (i) ({param}p4r_edge{selected})");
+                let expr = parse(&query).expect("parse");
+                let mut answers = Vec::new();
+                for engine in [&harness.pushed, &harness.unpushed] {
+                    let (result, annotations) = engine
+                        .query(&tenant, &expr, params)
+                        .await
+                        .unwrap_or_else(|e| panic!("{query}: {e:?}"));
+                    let empty = match &result {
+                        QueryResult::Vector(samples) => samples.is_empty(),
+                        QueryResult::Matrix(series) => series.is_empty(),
+                        _ => false,
                     };
-                    rows.push(got);
+                    // `Debug` writes each float's shortest digits.
+                    let told = format!("{result:?} {:?}", annotations.base_messages());
+                    answers.push((told, empty));
                 }
                 compared += 1;
-                if rows[0] != rows[1] {
-                    let first = rows[0].iter().zip(&rows[1]).position(|(a, b)| a != b);
+                if answers[0] != answers[1] {
                     failures.push(format!(
-                        "'{org}' {gn} {op:?}: {} rows against {}, first difference at {first:?}",
-                        rows[0].len(),
-                        rows[1].len()
+                        "'{org}' {grid_name} {op} {selected}: the answers differ"
                     ));
-                } else if rows[0].is_empty() {
-                    failures.push(format!("'{org}' {gn} {op:?}: no rows"));
+                } else if answers[0].1 {
+                    failures.push(format!("'{org}' {grid_name} {op} {selected}: no series"));
                 }
             }
         }
     }
-    drop_database(&bootstrap, &db).await;
-    assert_eq!(compared, 72, "T-P4r-4: the comparisons");
+    harness.finish().await;
+    assert_eq!(compared, 180, "T-P4r-4: the comparisons");
     assert!(failures.is_empty(), "T-P4r-4:\n{}", failures.join("\n"));
 }

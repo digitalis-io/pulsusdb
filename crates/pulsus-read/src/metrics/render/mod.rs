@@ -5,6 +5,7 @@
 //! and label source.
 
 pub mod grouped;
+pub mod last;
 pub mod names;
 pub mod routed;
 pub mod sample;

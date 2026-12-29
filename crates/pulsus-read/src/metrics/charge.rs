@@ -480,10 +480,12 @@ mod tests {
 
     /// **T-P8a-2: a statement written from stages is charged one unit a run,
     /// and none for its facts.** A run ends at a missing step and where the
-    /// value's bits change.
+    /// value's bits change; step P8a2: a point that says the value before it
+    /// holds makes one run longer.
     #[test]
     fn t_p8a_2_a_run_is_one_unit_and_a_fact_none() {
         use super::super::grouped_rows::RunsRow;
+        use super::super::render::stages::HOLDS;
         let nan = f64::from_bits(0x7ff8_0000_0000_0001);
         let points = vec![
             (0, 0.),
@@ -493,6 +495,10 @@ mod tests {
             (4, nan),
             (6, nan),
             (7, 5.),
+            (HOLDS | 9, 5.),
+            (10, 5.),
+            (HOLDS | 12, 5.),
+            (14, 5.),
         ];
         let row = RunsRow { sn: 1, points };
         let runs: Vec<(u32, u32, u64)> = row
@@ -505,11 +511,12 @@ mod tests {
             (2, 2, bits(-0.)),
             (3, 4, bits(nan)),
             (6, 6, bits(nan)),
-            (7, 7, bits(5.)),
+            (7, 12, bits(5.)),
+            (14, 14, bits(5.)),
         ];
         assert_eq!(runs, want);
-        for (sn, units) in [(1, 5), (0, 0)] {
-            let budget = SampleBudget::new(5);
+        for (sn, units) in [(1, 6), (0, 0)] {
+            let budget = SampleBudget::new(6);
             let points = row.points.clone();
             let mut meter = Meter::new(ChargeRule::Runs, &budget);
             RunsRow { sn, points }
@@ -517,11 +524,47 @@ mod tests {
                 .expect("within the limit");
             assert_eq!(budget.used(), units, "number {sn}");
         }
-        let budget = SampleBudget::new(4);
+        let budget = SampleBudget::new(5);
         assert!(
             row.take(&mut Meter::new(ChargeRule::Runs, &budget))
                 .is_err()
         );
+    }
+
+    /// **T-P8a2-9: a group's row that passes the limit ends the read there:**
+    /// the refusal is told, not the error that would have come later.
+    #[tokio::test]
+    async fn t_p8a2_9_the_limit_is_met_before_a_later_error() {
+        use super::super::grouped_rows::RunsRow;
+        use crate::logql::error::TooBroadReason;
+        use futures::StreamExt;
+        let polls = std::cell::Cell::new(0u32);
+        let rows = futures::stream::iter(vec![
+            Ok(RunsRow {
+                sn: 1,
+                points: vec![(0, 1.), (1, 2.)],
+            }),
+            Ok(RunsRow {
+                sn: 2,
+                points: vec![(0, 1.)],
+            }),
+            Err(pulsus_clickhouse::ChError::Decode("later".to_string())),
+        ])
+        .inspect(|_| polls.set(polls.get() + 1));
+        let budget = SampleBudget::new(2);
+        let mut meter = Meter::new(ChargeRule::Runs, &budget);
+        let got = super::super::dispatch::drain_charged(rows, &mut meter, 0, |_, _| Ok(())).await;
+        assert!(
+            matches!(
+                got,
+                Err(ReadError::QueryTooBroad(TooBroadReason::MetricSamples {
+                    cap: 2
+                }))
+            ),
+            "{got:?}"
+        );
+        assert_eq!(polls.get(), 2, "nothing is read after the refused row");
+        assert_eq!(budget.used(), 3);
     }
 
     fn hist() -> HistTuple {

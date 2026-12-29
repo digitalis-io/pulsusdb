@@ -335,6 +335,66 @@ mod tests {
         Labels::new(pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())))
     }
 
+    /// The series `met` of a selector, which names its metric `own` or none,
+    /// numbered for `grouping`: their IDs and groups, and each group's labels
+    /// and name.
+    #[allow(clippy::type_complexity)]
+    fn numbered(
+        grouping: &Grouping,
+        _own: Option<&str>,
+        met: &[(&str, u128, &str)],
+    ) -> (Vec<Fingerprint>, Vec<u32>, Vec<(Labels, Option<String>)>) {
+        let mut numbering = Numbering::new(Some(grouping), 0);
+        for (name, id, value) in met {
+            let pairs = [("i", *value)];
+            numbering.meet(name, Fingerprint::from_raw(*id), pairs.into_iter());
+        }
+        let table = numbering.finish();
+        let groups = (1..=table.groups.len() as u32).map(|number| (table.group(number), None));
+        let groups = groups.collect();
+        (table.ids, table.grouped, groups)
+    }
+
+    /// **T-P8a2-5**: `by (__name__)` keeps the metric's name in the group,
+    /// after its labels; a selector's own name is every series'.
+    #[test]
+    fn t_p8a2_5_a_group_may_keep_the_metrics_name() {
+        let clause = Grouping {
+            without: false,
+            labels: vec!["__name__".to_string(), "i".to_string()],
+        };
+        let met = [("n", 1u128, "a"), ("m", 2, "b"), ("m", 3, "a")];
+        type Row<'a> = (
+            Option<&'a str>,
+            [u128; 3],
+            [u32; 3],
+            Vec<(&'a str, &'a str)>,
+        );
+        let rows: [Row<'_>; 2] = [
+            (
+                None,
+                [2, 3, 1],
+                [3, 1, 2],
+                vec![("a", "m"), ("a", "n"), ("b", "m")],
+            ),
+            (
+                Some("up"),
+                [1, 2, 3],
+                [1, 2, 1],
+                vec![("a", "up"), ("b", "up")],
+            ),
+        ];
+        for (own, ids, grouped, want) in rows {
+            let got = numbered(&clause, own, &met);
+            let want: Vec<_> = want
+                .into_iter()
+                .map(|(value, name)| (labels(&[("i", value)]), Some(name.to_string())))
+                .collect();
+            let ids = ids.map(Fingerprint::from_raw).to_vec();
+            assert_eq!(got, (ids, grouped.to_vec(), want), "{own:?}");
+        }
+    }
+
     /// **T-P8a-1: a series' number is its place among the names, then the
     /// IDs; a group's its place among the labels.** Met in any order.
     #[test]

@@ -208,6 +208,18 @@ impl GroupedOp {
     }
 }
 
+/// Issue #989 step P8a2: what a native histogram among a leaf's readings does
+/// to the aggregate over it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnHistogram {
+    /// It counts as a reading.
+    Counted,
+    /// It is passed over, and the answer says so, naming the aggregation.
+    LeftOut(&'static str),
+    /// The database has no answer: the selector is read in instead.
+    ReadIn,
+}
+
 /// The evaluation grid the statement reduces onto.
 ///
 /// `step_ms` is always `>= 1`: an instant query (`params.step_ms == 0`)
@@ -1079,6 +1091,12 @@ impl BuiltLeaves {
     }
 }
 
+/// `items`, and none more once the request is cancelled.
+#[cfg(test)]
+fn until_cancelled<T>(items: Vec<T>, _cancel: &CancelToken) -> impl Iterator<Item = T> {
+    items.into_iter()
+}
+
 /// The node's answer from its rows, its groups in label order: their numbers'
 /// order, but where two parts of a number make a group ([`NodeSeries`]).
 ///
@@ -1656,6 +1674,125 @@ mod tests {
                 "{query} was eligible"
             );
         }
+    }
+
+    /// What a native histogram does to the aggregate `query`.
+    fn on_histogram(_query: &str) -> OnHistogram {
+        OnHistogram::ReadIn
+    }
+
+    /// The answer of the aggregate `query`, over one series of the group `0`,
+    /// from the points `sent`, at one step.
+    fn answered(
+        query: &str,
+        sent: Vec<(u32, Vec<(u32, f64)>)>,
+        _cancel: &CancelToken,
+    ) -> Result<PushedNode, PromqlError> {
+        let grouping = Grouping {
+            without: false,
+            labels: vec!["g".to_string()],
+        };
+        let shape = shape_for(query);
+        let mut numbering = super::super::series_table::Numbering::new(Some(&grouping), 1);
+        let id = Fingerprint::from_raw(1);
+        numbering.meet("m", id, [("g", "0")].into_iter());
+        let push = RangePush {
+            grid: shape.grid,
+            series: super::super::series_table::NodeSeries::One(numbering.finish()).into(),
+            drop_name: false,
+        };
+        let mut read = RangeRows::default();
+        for (sn, points) in sent {
+            let row = super::super::grouped_rows::RunsRow { sn, points };
+            let class = runs_class(&row);
+            read.push_runs_as(row, class, shape.grid.points);
+        }
+        Ok(range_rows_node(&push, read))
+    }
+
+    /// **T-P8a2-8**: a cancelled request ends before its groups are named, or
+    /// between two of them.
+    #[test]
+    fn t_p8a2_8_a_cancelled_request_names_no_group() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let ask =
+            |cancel: &CancelToken| answered("max by (g) (m)", vec![(1, vec![(0, 2.5)])], cancel);
+        let node = ask(&CancelToken::never()).expect("a node");
+        assert_eq!(node.vectors()[0][0].v, 2.5);
+        let left = std::sync::Arc::new(AtomicBool::new(true));
+        assert!(matches!(
+            ask(&CancelToken::new(left.clone())),
+            Err(PromqlError::Cancelled)
+        ));
+        left.store(false, Ordering::Relaxed);
+        let cancel = CancelToken::new(left.clone());
+        let named: Vec<u32> = until_cancelled(vec![1, 2, 3], &cancel)
+            .inspect(|number| left.store(*number == 2, Ordering::Relaxed))
+            .collect();
+        assert_eq!(named, [1, 2]);
+    }
+
+    /// **T-P8a2-6**: what a native histogram does to an aggregate is said in
+    /// one place, and the answer over a number and a histogram, its notes
+    /// with it, is the evaluator's; an aggregate it says nothing for is read
+    /// in, as one with a number applied or over a range function is.
+    #[test]
+    fn t_p8a2_6_a_histogram_does_what_the_evaluator_does() {
+        for (op, agg_op, said) in [
+            ("max", AggOp::Max, OnHistogram::LeftOut("max")),
+            ("min", AggOp::Min, OnHistogram::LeftOut("min")),
+            ("count", AggOp::Count, OnHistogram::Counted),
+            ("group", AggOp::Group, OnHistogram::Counted),
+        ] {
+            let query = format!("{op} by (g) (m)");
+            assert_eq!(on_histogram(&query), said, "{query}");
+            for read_in in [format!("{op}(m * 2)"), format!("{op}(rate(m[5m]))")] {
+                assert_eq!(on_histogram(&read_in), OnHistogram::ReadIn, "{read_in}");
+            }
+            let shape = shape_for(&query);
+            let sample = |histogram: Option<pulsus_model::FloatHistogram>| InstantSample {
+                labels: Labels::new([("g".to_string(), "0".to_string())]),
+                metric_name: Some("m".to_string()),
+                drop_name: false,
+                t_ms: shape.grid.start_ms,
+                v: if histogram.is_some() { 0.0 } else { 42.0 },
+                h: histogram.map(Box::new),
+            };
+            let mut want = Annotations::new();
+            let reference = pulsus_promql::eval::aggregation::aggregate(
+                agg_op,
+                &[sample(None), sample(Some(one_histogram()))],
+                shape.grouping.as_ref(),
+                None,
+                pulsus_promql::eval::aggregation::AggPos {
+                    expr_pos: shape.expr_pos,
+                    param_pos: 0,
+                    self_pos: 0,
+                },
+                &mut want,
+            )
+            .expect("aggregate");
+            // What the database sends: the value at the step, and, where a
+            // histogram is left out, that one was.
+            let mut sent = vec![(1, vec![(0, reference[0].v)])];
+            let left_out = said != OnHistogram::Counted;
+            if left_out {
+                let told = shape.grid.points + super::super::render::stages::NODE_HISTOGRAMS;
+                sent.push((0, vec![(told, 1.)]));
+            }
+            let node = answered(&query, sent, &CancelToken::never()).expect("a node");
+            assert_eq!(node.vectors()[0], reference, "{query}");
+            assert_eq!(node.annotations.base_messages(), want.base_messages());
+            assert_eq!(want.base_messages().1.len(), usize::from(left_out));
+        }
+        for op in ["sum", "avg", "stddev", "stdvar"] {
+            assert_eq!(
+                on_histogram(&format!("{op}(m)")),
+                OnHistogram::ReadIn,
+                "{op}"
+            );
+        }
+        assert_eq!(on_histogram("quantile(0.9, m)"), OnHistogram::ReadIn);
     }
 
     /// **T-P5a-1**: `sum` and `avg` over a plain selector are offered with

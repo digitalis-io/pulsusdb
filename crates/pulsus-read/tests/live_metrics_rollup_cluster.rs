@@ -11203,6 +11203,82 @@ async fn t_p5a_6_a_pushed_fold_answers_the_evaluator_on_the_cluster() {
     assert!(failures.is_empty(), "T-P5a-6:\n{}", failures.join("\n"));
 }
 
+/// **T-P5a-9** at a level (issue #989 step P8a2): beside a native histogram
+/// the level's rows are not read, so a fold is charged the samples read in
+/// and nothing for the level: a number and a histogram are 2, two numbers and
+/// a histogram 3. One less is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p5a_9_a_level_beside_a_histogram_is_charged_the_samples() {
+    if skipping() {
+        return;
+    }
+    let anchor = cc_text_anchor().await;
+    let landed = p4b_database(&pulsus_testkit::test_db("pulsus_read_it_p5a9"), anchor, 0).await;
+    let fixture = &landed.fixture;
+    let hi = fixture.hi;
+    let few = |metric: &'static str, index: usize, first: i64| CcSeries {
+        metric,
+        index,
+        labels: format!(r#"{{"i":"{index}","job":"few"}}"#),
+        value_type: u8::from(index == 0),
+        first,
+        last: hi,
+    };
+    // Series 0 has one histogram, at the first reading's time, and series 1
+    // the numbers.
+    for (metric, first) in [("few_one", hi), ("few_two", hi - MIN)] {
+        let series = [few(metric, 0, first), few(metric, 1, first)];
+        cc_register(fixture, "", &series).await;
+        cc_land_samples(fixture, "", &series[1..], "toFloat64(n + 1)", "n % 4 = 1").await;
+        exec(
+            &fixture.shard1,
+            &format!(
+                "INSERT INTO metric_hist_samples_dist (org_id, fingerprint, unix_milli, schema, zero_threshold, zero_count, \
+                                                       count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, \
+                                                       neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values) \
+                 {CC_DIST}SELECT '', {}, toInt64({first}), 0, 0., 0, 4, 5., [0], [3], [1, 1, -1], [], [], [], []",
+                cc_fp(metric, 0),
+            ),
+        )
+        .await;
+    }
+    let params = cc_range(anchor, 4 * HOUR, MIN);
+    let folds = ["sum", "avg", "stddev", "stdvar", "quantile"].map(|op| {
+        let number = if op == "quantile" { "0.9, " } else { "" };
+        (format!("{op}({number}few_one)"), 2)
+    });
+    let two = ("min(few_two * 1)".to_string(), 3);
+    let mut failures = Vec::new();
+    for (query, charge) in folds.into_iter().chain([two]) {
+        let expr = parse(&query).expect("parses");
+        for (limit, answers) in [(charge, true), (charge - 1, false)] {
+            let mut config = engine_config(&fixture.db);
+            config.max_samples = limit;
+            let engine = MetricsEngine::new(
+                ChClient::new(shard1_config(&fixture.db))
+                    .await
+                    .expect("connect"),
+                Arc::clone(&landed.warm),
+                config,
+            )
+            .with_rollup_levels(Arc::clone(&landed.slot))
+            .with_now_ms(anchor + MIN);
+            let got = engine.query(&cc_tenant(""), &expr, &params).await;
+            let ok = match &got {
+                Ok(_) => answers,
+                Err(pulsus_read::ReadError::QueryTooBroad(_)) => !answers,
+                Err(_) => false,
+            };
+            if !ok {
+                let got = got.map(|(answer, _)| answer);
+                failures.push(format!("{query} at a limit of {limit}: {got:?}"));
+            }
+        }
+    }
+    drop_database(&fixture.bootstrap, &fixture.db).await;
+    assert!(failures.is_empty(), "T-P5a-9:\n{}", failures.join("\n"));
+}
+
 /// T-P5c-8's requests: a name, the query, its grid, whether the short cache
 /// is used, the statements the pushed request sends, and what the pushed
 /// node's text holds.

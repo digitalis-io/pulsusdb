@@ -28,6 +28,10 @@ fn number(ids: &str) -> String {
 pub const NODE_HISTOGRAMS: u32 = 1;
 pub const SCOPE_HISTOGRAMS: u32 = 2;
 
+/// Issue #989 step P8a2: set in a point's step: the value before it holds up
+/// to there.
+pub const HOLDS: u32 = 1 << 31;
+
 /// Two results combined, each match's by its number (issue #989 step P8b).
 #[derive(Clone, Copy)]
 pub struct PairSql<'a> {
