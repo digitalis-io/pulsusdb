@@ -23,7 +23,7 @@ use pulsus_promql::{Grouping, KeptLabels};
 use crate::logql::escape::ch_string;
 
 use super::super::grouped::{
-    Grid, GridCall, JoinOp, LeafValue, Parameter, PushedRangeFn, RangeAggOp, ScalarSteps,
+    Grid, GridCall, JoinOp, LeafValue, Parameter, PushedRangeFn, RangeAggOp, ScalarSteps, WindowEnd,
 };
 use super::names::{Col, Set, TableName, member};
 use super::tenancy::{TenantLit, level_markers, level_rows, sql_text, table_read};
@@ -573,6 +573,13 @@ pub fn built_point_sql(shard: &str, time: &str, run: &str, shards: u32, lo: i64)
     )
 }
 
+/// Issue #989 step P8d: [`WindowEnd`] in a statement, over a level whose
+/// built point is the expression `_built`.
+#[cfg_attr(not(test), allow(dead_code))]
+fn window_end(end: WindowEnd, _built: &str) -> String {
+    end.asked_ms.to_string()
+}
+
 /// P3-cut: `[first, second][(condition) + 1]`: `second` on the carrier row
 /// (`condition`), `first` on every other. Both are computed on every row, as the `avg` readout's pick.
 fn pick<'a>(
@@ -957,6 +964,23 @@ mod tests {
             step_ms: 15_000,
             points: 241,
             later_ms: Some(0),
+        }
+    }
+
+    /// **T-P8d-4** (issue #989 step P8d): the statement and the reader end a
+    /// level's one window alike, by the one rule: 11:57 built, asked for at
+    /// 12:00, at 11:57 and at 11:00.
+    #[test]
+    fn t_p8d_4_the_statement_and_the_reader_end_a_window_alike() {
+        const BUILT_MS: i64 = 43_020_000;
+        for (asked_ms, text, end_ms) in [
+            (43_200_000, "least(toInt64(43200000), B)", BUILT_MS),
+            (BUILT_MS, "least(toInt64(43020000), B)", BUILT_MS),
+            (39_600_000, "least(toInt64(39600000), B)", 39_600_000),
+        ] {
+            let end = WindowEnd { asked_ms };
+            assert_eq!(window_end(end, "B"), text);
+            assert_eq!(end.at(BUILT_MS), end_ms);
         }
     }
 

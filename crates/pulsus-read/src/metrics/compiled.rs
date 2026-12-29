@@ -522,15 +522,26 @@ pub(crate) mod tests {
         grid: &'q super::MetricQueryParams,
         tenant: &'q super::Tenant,
     ) -> super::CompiledQuery<'q> {
+        compiled_with(grid, tenant, None)
+    }
+
+    /// [`compiled_for`], with `levels`; an instant is read at the first.
+    pub(crate) fn compiled_with<'q>(
+        grid: &'q super::MetricQueryParams,
+        tenant: &'q super::Tenant,
+        levels: Option<super::Arc<super::Levels>>,
+    ) -> super::CompiledQuery<'q> {
         let expr = pulsus_promql::parse("m").expect("parses");
         let plan = pulsus_promql::plan(&expr, grid.plan_params(false, 300_000)).expect("plans");
         let planned = super::Planned {
             plan,
             facts: super::OnceLock::new(),
-            levels: None,
+            grid_routing: levels
+                .as_ref()
+                .map(|levels| (super::Arc::clone(levels), levels.levels[0].res_ms)),
+            levels,
             kind: super::Kind::of(grid.step_ms),
             width: None,
-            grid_routing: None,
         };
         let mut plan = planned.plan.clone();
         let route = crate::metrics::route::decide(&planned, grid, &mut plan, false, 300_000);

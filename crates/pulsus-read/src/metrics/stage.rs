@@ -656,11 +656,10 @@ mod tests {
         );
     }
 
-    /// **T-P8s-2**: a plain metric read at a level for one point is read in,
-    /// `LevelPoint`; for more, pinned by an `@` over a range, raw, or
-    /// under a range function, it is not.
+    /// **T-P8s-2**: a plain metric read at a level is worked out for one
+    /// point as for more (issue #989 step P8d).
     #[test]
-    fn t_p8s_2_a_level_for_one_point_is_read_in() {
+    fn t_p8s_2_a_level_for_one_point_is_worked_out() {
         let level = Arm::Level(super::super::rollup::Route {
             level: 0,
             res_ms: 60_000,
@@ -671,9 +670,9 @@ mod tests {
         let one_step = asked_at(END, 60_000);
         let two_steps = asked_at(END - 60_000, 60_000);
         for (query, params, arms, want) in [
-            ("sum(m)", asked_at(END, 0), &at_level, "LevelPoint"),
-            ("max(m * 8)", asked_at(END, 0), &at_level, "LevelPoint"),
-            ("sum(m)", one_step, &at_level, "LevelPoint"),
+            ("sum(m)", asked_at(END, 0), &at_level, "plain"),
+            ("max(m * 8)", asked_at(END, 0), &at_level, "plain"),
+            ("sum(m)", one_step, &at_level, "plain"),
             ("sum(m)", two_steps, &at_level, "plain"),
             (
                 "sum(m @ end())",
@@ -681,7 +680,7 @@ mod tests {
                 &at_level,
                 "plain",
             ),
-            ("sum(m @ end())", asked_at(END, 0), &at_level, "LevelPoint"),
+            ("sum(m @ end())", asked_at(END, 0), &at_level, "plain"),
             ("sum(rate(m[5m]))", asked_at(END, 0), &at_level, "range"),
             ("sum(m)", asked_at(END, 0), &HashMap::new(), "plain"),
         ] {
@@ -689,7 +688,7 @@ mod tests {
         }
         assert_eq!(
             told("count(count by (i) (m))", one_step, &at_level),
-            ["Aggregation", "LevelPoint"]
+            ["Aggregation", "plain"]
         );
     }
 

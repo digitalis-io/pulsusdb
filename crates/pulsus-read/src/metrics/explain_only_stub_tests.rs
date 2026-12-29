@@ -6241,7 +6241,6 @@ mod split_lookup {
                     None,
                     vec![of("Aggregation")],
                 ),
-                ("sum(m)", instant(), true, 200, None, vec![of("LevelPoint")]),
                 // No series: the entry stands, though nothing is read.
                 (
                     "sum(abs(none))",
@@ -6256,6 +6255,7 @@ mod split_lookup {
                 ("sum(m)", grid(), false, 200, Some(1), vec![]),
                 ("sum(m)", early(), true, 200, None, vec![]),
                 ("sum(m)", instant(), false, 200, None, vec![]),
+                ("sum(m)", instant(), true, 200, None, vec![]),
                 ("sum(rate(m[12m]))", early(), true, 200, None, vec![]),
                 ("sum(none)", grid(), false, 200, None, vec![]),
                 // Explain only stops at a lookup, and shows it alone.
@@ -8475,7 +8475,7 @@ mod split_lookup {
                             missed,
                             true,
                             answers(vec![built(), looked(0)]),
-                            Ok((1, 0, vec![none])),
+                            Ok((2, 0, vec![none, "declined: NoSeriesListed"])),
                         ),
                         (
                             "the lookup fails",
@@ -8487,22 +8487,6 @@ mod split_lookup {
                             Err(1),
                         ),
                     ] {
-                        // A plain metric at one point of a level is read in,
-                        // whatever the lookup found: the read follows it.
-                        let read_in = name.ends_with("one point") && whole.contains("(m)");
-                        let want = if read_in {
-                            Ok((
-                                2,
-                                0,
-                                vec![
-                                    "OverCardinality { matched: 2, cap: 1 }; no series: read with the lookup inside",
-                                    "declined: LevelPoint",
-                                    "OverCardinality { matched: 2, cap: 1 }",
-                                ],
-                            ))
-                        } else {
-                            want
-                        };
                         let server = StubServer::start(mode);
                         let cache_server = StubServer::start(Mode::Code(60));
                         let case = Case {
@@ -9150,6 +9134,18 @@ mod split_lookup {
                         vec![empty()],
                         ("aggregate*", 0, Some("ids_lhs (0 rows)"), "aggregate"),
                     ),
+                    // Step P8d: so has one step alone.
+                    (
+                        "no right series, level, one step",
+                        no_right,
+                        Found::Listed,
+                        true,
+                        vec![(
+                            " AS grid_start",
+                            fold_rows(&[(0, &[(1, ROUTED_END as f64)])]),
+                        )],
+                        ("aggregate*", 0, Some("ids_lhs (0 rows)"), "aggregate"),
+                    ),
                     (
                         "no series, level",
                         none,
@@ -9262,6 +9258,10 @@ mod split_lookup {
                         let (statements, charge, tables, unsent) = want;
                         let asked = match found {
                             Found::Ahead => ahead(),
+                            Found::Listed if name.ends_with("one step") => MetricQueryParams {
+                                start_ms: ROUTED_END,
+                                ..grid()
+                            },
                             Found::Listed | Found::LookedUp => grid(),
                         };
                         let engine_at = async |max_samples: Option<u64>| {

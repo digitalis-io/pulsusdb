@@ -11775,6 +11775,78 @@ pub(crate) mod statement_tests {
         }
     }
 
+    /// **T-P8d-3** (issue #989 step P8d): a level read of one window starts
+    /// the level's build delay earlier, an instant query's or an `@`'s, and a
+    /// plain metric's a lookback more; one whose windows move with the steps,
+    /// or of samples, does not.
+    #[test]
+    fn t_p8d_3_a_level_read_of_one_window_starts_the_build_delay_earlier() {
+        use crate::metrics::grouped::Arm;
+        use crate::metrics::rollup::{Level, Levels, Route};
+        let tenant = Tenant::from_header(None, false).expect("a tenant");
+        let levels = Arc::new(Levels {
+            levels: vec![Level {
+                res_ms: 60_000,
+                table: "metric_samples_60s".to_string(),
+                from_ms: 10_800_000,
+            }],
+            shards: 1,
+            counter_buckets: 5,
+        });
+        let hour = 3_600_000;
+        let mut failures = Vec::new();
+        for (query, step_ms, at_level, want) in [
+            // Three hours and the lookback before noon, and the delay.
+            ("rate(a[3h])", 0, true, 9 * hour - 300_000 - 270_000),
+            ("rate(a[3h] offset 1h)", 0, true, 8 * hour - 570_000),
+            ("rate(a[3h] @ end())", 60_000, true, 9 * hour - 570_000),
+            ("rate(a[3h])", 60_000, true, 8 * hour - 300_000),
+            ("rate(a[3h])", 0, false, 9 * hour - 300_000),
+            ("rate(a[3h] @ end())", 60_000, false, 9 * hour - 300_000),
+            // A plain metric: its five minutes, five more and the delay.
+            ("a @ end()", 60_000, true, 12 * hour - 600_000 - 270_000),
+            ("a @ end()", 60_000, false, 12 * hour - 300_000),
+        ] {
+            // Noon, or the hour before it.
+            let start_ms = if step_ms == 0 { 12 * hour } else { 11 * hour };
+            let request = MetricQueryParams {
+                start_ms,
+                end_ms: 12 * hour,
+                step_ms,
+                peer_view: None,
+            };
+            let params = pulsus_promql::PlanParams {
+                start_ms,
+                end_ms: 12 * hour,
+                step_ms,
+                lookback_ms: pulsus_promql::DEFAULT_LOOKBACK_MS,
+                experimental_functions: false,
+            };
+            let mut cq = crate::metrics::compiled::tests::compiled_with(
+                &request,
+                &tenant,
+                Some(Arc::clone(&levels)),
+            );
+            let expr = pulsus_promql::parse(query).expect("a query");
+            let plan = pulsus_promql::plan(&expr, params).expect("a plan");
+            let level = Arm::Level(Route {
+                level: 0,
+                res_ms: 60_000,
+                table: "metric_samples_60s".to_string(),
+                use_: pulsus_promql::RollupUse::Counter,
+            });
+            let arm = if at_level { level } else { Arm::Raw };
+            cq.route.arms.insert(0, arm);
+            let (lo, _) = super::routed_window(&cq.route, &plan.selectors[0], &params);
+            if lo != want {
+                failures.push(format!(
+                    "{query}, step {step_ms}, level {at_level}: {lo}, want {want}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "T-P8d-3:\n{}", failures.join("\n"));
+    }
+
     /// **T9b2-6** (issue #989 step 9b-2): a routed read never sent, whose
     /// side is read again alone (the node has no raw push): (a) by its list,
     /// the list's text ascending, its labels by series; (b) by its lookup, no

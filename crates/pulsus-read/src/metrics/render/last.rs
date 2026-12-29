@@ -430,7 +430,8 @@ mod tests {
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum At {
         Raw(u32),
-        /// At a level, its built point read or not.
+        /// At a level, its windows moving with the steps, so that its built
+        /// point is told, or one window.
         Level(u32, bool),
     }
 
@@ -535,7 +536,7 @@ mod tests {
         At::Raw(10),
         At::Raw(1),
         At::Level(10, true),
-        At::Level(10, false),
+        At::Level(1, true),
         At::Level(1, false),
     ];
 

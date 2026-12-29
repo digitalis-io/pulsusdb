@@ -7113,6 +7113,381 @@ async fn t_p7a_l9_a_join_compares_numbers() {
     );
 }
 
+static DB_P8D: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_p8d_1");
+
+/// What T-P8d-1 expects of a query: the seconds after the first reading that
+/// the value of `clock` tells, a number, or no answer.
+#[derive(Debug, Clone, Copy)]
+enum Told {
+    Clock(i64),
+    Number(f64),
+    Nothing,
+}
+
+/// **T-P8d-1** (issue #989 step P8d): an answer read at a level for one
+/// window is that of the window ending where the level is built, if that is
+/// earlier than asked: in the database and read in, for each function, with
+/// `offset` and `@`, alone, in a pair and beside another selector. `clock`
+/// reads its own time, so its last value in a window tells where the window
+/// ends and its first where it starts; `c` rises 100 a second, `d` 7, `one`
+/// is 1. Every number expected is written here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t_p8d_1_one_window_at_a_level_ends_where_the_level_does() {
+    skip_unless_live!();
+    let now = minute_end();
+    let lo = now - 18 * HOUR;
+    let db = DB_P8D.name();
+    // Within five minutes and the longest a healthy level is behind.
+    let lag = 8 * MIN;
+    let mut land = Vec::new();
+    for (number, (metric, value)) in [
+        ("clock", "n * 15"),
+        ("c", "n * 1500"),
+        ("d", "n * 105"),
+        ("one", "1"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let id = format!("toUInt128('2400000000000000000000000000000098900{number}')");
+        land.push(format!(
+            "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
+             SELECT '', toInt64(toUnixTimestamp64Milli(now64(3))), 2, '{metric}', {id}, \
+                    {lo} + toInt64(number) * {HOUR} + 1000, '{{\"job\":\"p\"}}', 0 FROM numbers(19)"
+        ));
+        land.push(format!(
+            "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
+             SELECT '', toInt64(toUnixTimestamp64Milli(now64(3))), 0, '{metric}', {id}, {lo} + n * {SCRAPE}, toFloat64({value}) \
+             FROM (SELECT toInt64(number) AS n FROM numbers(1, {}))",
+            18 * HOUR / SCRAPE
+        ));
+    }
+    // One reading, 7, eleven minutes ago: within five minutes of where the
+    // level is built to, and within ten of nothing asked.
+    let once = "toUInt128('24000000000000000000000000000000989009')";
+    land.push(format!(
+        "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
+         SELECT '', toInt64(toUnixTimestamp64Milli(now64(3))), 2, 'once', {once}, \
+                {lo} + toInt64(number) * {HOUR} + 1000, '{{\"job\":\"p\"}}', 0 FROM numbers(19)"
+    ));
+    land.push(format!(
+        "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
+         SELECT '', toInt64(toUnixTimestamp64Milli(now64(3))), 0, 'once', {once}, {}, 7.",
+        now - 11 * MIN
+    ));
+    let (bootstrap, admin, ctx) = first_only(db, DEFAULTS, &land, lo, now - lag).await;
+    let built = warm(bootstrap, admin, ctx, &[]).await;
+    let on = built.pushed_engine(None).await;
+    let off = built.engine(true, None).await;
+    let tenant = no_tenant();
+    // Seconds after `lo`: the time asked, and the level's end.
+    let asked = 18 * 3_600;
+    let end = asked - lag / 1_000;
+    let hour = 3_600;
+    let (clock, number) = (Told::Clock, Told::Number);
+    let instant = [
+        ("sum(rate(c[3h]))", number(100.0)),
+        ("sum(increase(c[3h]))", number(1_080_000.0)),
+        ("sum(sum_over_time(one[3h]))", number(720.0)),
+        ("sum(avg_over_time(one[3h]))", number(1.0)),
+        ("max(last_over_time(clock[3h]))", clock(end)),
+        ("max(max_over_time(clock[3h]))", clock(end)),
+        ("min(min_over_time(clock[3h]))", clock(end - 3 * hour + 15)),
+        ("count(present_over_time(clock[3h]))", number(1.0)),
+        // A number inside, and beside.
+        ("sum(increase(c[3h]) + 3)", number(1_080_003.0)),
+        ("sum(increase(c[3h])) + 3", number(1_080_003.0)),
+        // A window that ends after the built time by less than the lag, and
+        // one that ends before it.
+        ("max(last_over_time(clock[3h] offset 1m))", clock(end)),
+        (
+            "max(last_over_time(clock[3h] offset 1h))",
+            clock(asked - hour),
+        ),
+        ("sum(rate(c[3h] offset 1h))", number(100.0)),
+        ("max(last_over_time(clock[3h] @ NOW))", clock(end)),
+        ("sum(increase(c[3h] @ NOW))", number(1_080_000.0)),
+        ("max(last_over_time(clock[3h] @ PAST))", clock(asked - hour)),
+        // Pairs: of one range, of two, of two times.
+        ("sum(rate(c[3h]) - rate(d[3h]))", number(93.0)),
+        ("sum(increase(c[4h]) - increase(c[3h]))", number(360_000.0)),
+        (
+            "sum(rate(c[3h]) / rate(d[3h] offset 1h))",
+            number(100.0 / 7.0),
+        ),
+        // Both sides of this one end past the built time.
+        (
+            "sum(increase(c[3h]) / increase(c[3h] offset 1m))",
+            number(1.0),
+        ),
+        (
+            "sum(last_over_time(clock[3h]) - rate(c[3h]))",
+            clock(end - 100),
+        ),
+        // Each side of a pair ends its own window.
+        (
+            "sum(last_over_time(clock[3h]) - last_over_time(clock[3h] offset 1h))",
+            clock(end - (asked - hour)),
+        ),
+        (
+            "last_over_time(clock[3h]) - last_over_time(clock[3h] offset 1h)",
+            clock(end - (asked - hour)),
+        ),
+        // The time asked, whatever reads it.
+        ("max_over_time(one[3h]) + scalar(minute())", number(1.0)),
+        // Beside a selector that is read in, and the time asked itself.
+        (
+            "sum(rate(c[3h])) + scalar(max_over_time(clock[3h]))",
+            clock(end + 100),
+        ),
+        ("sum(rate(c[3h])) * 0 + time() - EPOCH", clock(asked)),
+        ("max_over_time(one[3h]) * time() - EPOCH", clock(asked)),
+        // Beside a function that reads samples.
+        (
+            "sum(rate(c[3h])) + sum(stddev_over_time(one[3h]))",
+            number(100.0),
+        ),
+        // Read in alone.
+        ("rate(c[3h])", number(100.0)),
+        ("last_over_time(clock[3h] offset 1h)", clock(asked - hour)),
+        // The 12-minute level, of which nothing is built.
+        ("sum(rate(c[17h]))", Told::Nothing),
+        ("rate(c[17h])", Told::Nothing),
+        ("absent_over_time(c[17h])", number(1.0)),
+    ];
+    let at = |time: i64| MetricQueryParams {
+        start_ms: time,
+        end_ms: time,
+        step_ms: 0,
+        peer_view: None,
+    };
+    let steps = |start: i64, end: i64, step: i64| MetricQueryParams {
+        start_ms: start,
+        end_ms: end,
+        step_ms: step,
+        peer_view: None,
+    };
+    let mut asks: Vec<(String, MetricQueryParams, Vec<(i64, Told)>)> = Vec::new();
+    for (query, told) in instant {
+        asks.push((query.to_string(), at(now), vec![(now, told)]));
+    }
+    // A time long built, inside a build of an hour, so that its run row ends
+    // after it: nothing moves.
+    let long_built = now - HOUR - HOUR / 2;
+    let past = |query: &str, told| (query.to_string(), at(long_built), vec![(long_built, told)]);
+    asks.push(past(
+        "max(last_over_time(clock[3h]))",
+        clock(asked - hour - hour / 2),
+    ));
+    asks.push(past("sum(rate(c[3h]))", number(100.0)));
+    // At a time that is no bucket end of the 12-minute level its range allows,
+    // the one-minute level is read.
+    asks.push((
+        "last_over_time(clock[17h])".to_string(),
+        at(now - MIN),
+        vec![(now - MIN, clock(end))],
+    ));
+    // Over a range: `@` fixes one window for every step, the pair's other
+    // side moves with them.
+    let six = steps(now - 6 * HOUR, now - HOUR, HOUR);
+    let every = |told: fn(i64) -> Told| -> Vec<(i64, Told)> {
+        (1..=6)
+            .rev()
+            .map(|ago| (now - ago * HOUR, told(18 - ago)))
+            .collect()
+    };
+    asks.push((
+        "max(last_over_time(clock[3h] @ NOW))".to_string(),
+        six.clone(),
+        every(|_| Told::Clock(18 * 3_600 - 480)),
+    ));
+    asks.push((
+        "last_over_time(clock[3h] @ NOW)".to_string(),
+        six.clone(),
+        every(|_| Told::Clock(18 * 3_600 - 480)),
+    ));
+    // A plain metric: the last value of the window of five minutes.
+    for query in [
+        "sum(clock @ NOW)",
+        "min by (job) (clock @ NOW)",
+        "avg(clock @ NOW > 5)",
+        "clock @ NOW",
+    ] {
+        asks.push((
+            query.to_string(),
+            six.clone(),
+            every(|_| Told::Clock(18 * 3_600 - 480)),
+        ));
+    }
+    for query in ["sum(once @ NOW)", "once @ NOW"] {
+        asks.push((query.to_string(), six.clone(), every(|_| Told::Number(7.0))));
+    }
+    // Data time ends at a minute, the time asked half a one after it.
+    asks.push((
+        "last_over_time(clock[3h] offset 30s)".to_string(),
+        at(now + 30_000),
+        vec![(now + 30_000, clock(end))],
+    ));
+    for query in [
+        "sum(sum_over_time(one[3h] @ NOW))",
+        "sum_over_time(one[3h] @ NOW)",
+        "sum by (job) (sum_over_time(one[3h] @ NOW))",
+    ] {
+        asks.push((
+            query.to_string(),
+            six.clone(),
+            every(|_| Told::Number(720.0)),
+        ));
+    }
+    asks.push((
+        "sum(last_over_time(clock[3h] @ NOW) - last_over_time(clock[3h]))".to_string(),
+        six,
+        every(|hours| Told::Clock((18 - hours) * 3_600 - 480)),
+    ));
+    // One step alone: a request of no length reads raw, one of four hours
+    // reads the level, as the newest step of a panel refreshed from the read
+    // cache does. A step past the built time has no value.
+    for query in [
+        "sum(rate(c[3h]))",
+        "sum(sum_over_time(one[3h]))",
+        "rate(c[3h])",
+    ] {
+        let told = number(if query.contains("one") { 720.0 } else { 100.0 });
+        for (time, length, told) in [
+            (now, 0, told),
+            (now, 4 * HOUR, Told::Nothing),
+            (now - HOUR, 4 * HOUR, told),
+        ] {
+            let one = steps(time, time + length, 5 * HOUR);
+            asks.push((query.to_string(), one, vec![(time, told)]));
+        }
+    }
+    // A plain metric at one step: its last value within five minutes.
+    let plain = [
+        ("sum(clock)", clock(asked - hour)),
+        ("max by (job) (clock)", clock(asked - hour)),
+        ("sum(clock * 2)", clock(2 * (asked - hour))),
+        ("avg(clock > 5)", clock(asked - hour)),
+        ("count(clock)", number(1.0)),
+        ("clock", clock(asked - hour)),
+    ];
+    for (query, told) in plain {
+        for (time, told) in [(now, Told::Nothing), (now - HOUR, told)] {
+            let one = steps(time, time + 4 * HOUR, 5 * HOUR);
+            asks.push((query.to_string(), one, vec![(time, told)]));
+        }
+    }
+    let wide = steps(now - 4 * HOUR, now, 4 * HOUR);
+    asks.push((
+        "sum(rate(c[3h]))".to_string(),
+        wide,
+        vec![(now - 4 * HOUR, number(100.0)), (now, Told::Nothing)],
+    ));
+    // The labels an answer has: none under an aggregate or an absence, the
+    // metric's name where the reading itself is the answer.
+    let labels = |query: &str| -> Vec<(String, String)> {
+        let pair = |name: &str, value: &str| (name.to_string(), value.to_string());
+        let whole = [
+            "sum(",
+            "max(",
+            "min(",
+            "avg(",
+            "count(",
+            "absent_over_time(",
+        ];
+        let name = |metric: &str| vec![pair("__name__", metric), pair("job", "p")];
+        match query {
+            _ if whole.iter().any(|start| query.starts_with(start)) => vec![],
+            _ if query.contains(" - ") => vec![pair("job", "p")],
+            _ if query.starts_with("clock") || query.starts_with("last_over_time(clock") => {
+                name("clock")
+            }
+            _ if query.starts_with("once") => name("once"),
+            _ => vec![pair("job", "p")],
+        }
+    };
+    let mut failures = Vec::new();
+    for (query, params, told) in &asks {
+        let seconds = |ms: i64| format!("{}.000", ms / 1_000);
+        let query = query
+            .replace("NOW", &seconds(now))
+            .replace("PAST", &seconds(now - HOUR))
+            .replace("EPOCH", &format!("{}", lo / 1_000));
+        let (pushed, read_in) = futures::join!(
+            ask(&on, &tenant, &query, params),
+            ask(&off, &tenant, &query, params)
+        );
+        let aggregate = query.starts_with("sum") && !query.starts_with("sum_");
+        if aggregate && pushed.pushed().is_empty() {
+            failures.push(format!("{query}: not pushed"));
+        }
+        for (route, answer) in [("pushed", &pushed), ("read in", &read_in)] {
+            let want_labels = format!("{:?}", labels(&query));
+            if let Some(((got, _), _)) = answer
+                .points()
+                .iter()
+                .find(|((got, _), _)| *got != want_labels)
+            {
+                failures.push(format!(
+                    "{route}, {query}: labels {got}, want {want_labels}"
+                ));
+            }
+            let points: Vec<(i64, f64)> = answer
+                .points()
+                .into_iter()
+                .map(|((_, time), value)| {
+                    (
+                        // An instant's answer has no time of its own.
+                        if params.step_ms == 0 {
+                            params.end_ms
+                        } else {
+                            time
+                        },
+                        value,
+                    )
+                })
+                .collect();
+            let want: Vec<(i64, f64)> = told
+                .iter()
+                .filter_map(|(time, told)| match told {
+                    Told::Clock(value) => Some((*time, *value as f64)),
+                    Told::Number(value) => Some((*time, *value)),
+                    Told::Nothing => None,
+                })
+                .collect();
+            let alike = points.len() == want.len()
+                && points.iter().zip(&want).all(|((at, got), (step, value))| {
+                    at == step && (got - value).abs() <= 1e-9 * value.abs()
+                });
+            if !alike || answer.annotations.base_messages() != (vec![], vec![]) {
+                failures.push(format!(
+                    "{route}, {query} at {params:?}: {points:?}, want {want:?}"
+                ));
+            }
+        }
+    }
+    // Charged a bucket a minute, and read from 17 hours, the lookback and the
+    // minute level's own delay before the time asked, to where it is built.
+    let query = "last_over_time(clock[17h])";
+    let expr = parse(query).expect("parse");
+    let params = at(now - MIN);
+    let compiled = off.compile_whole(&expr, &params);
+    let got = off.query_whole(&tenant, &expr, &compiled, &params).await;
+    let charged = got.as_ref().map(|(.., facts)| facts.charged_samples);
+    if !matches!(charged, Ok(1_023)) {
+        failures.push(format!("charge of {query}: {charged:?}, want 1023"));
+    }
+    built.finish().await;
+    println!("T-P8d-1: {} requests", asks.len());
+    assert!(
+        failures.is_empty(),
+        "T-P8d-1: {} failures of {}\n{}",
+        failures.len(),
+        asks.len(),
+        failures.join("\n")
+    );
+}
+
 static DB_E3: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_t836_e3");
 
 /// **E3 (issue #836): an instant query reads the level as of its newest
@@ -7120,12 +7495,9 @@ static DB_E3: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_
 /// `T - 8 h - 2 min`, the first level built to `W = T - 4 min`; instant
 /// `max_over_time(g[8h])` at `T`. The spike is inside the window ending at
 /// `W` and outside the one ending at `T`: the answer is the routing-off
-/// value at `W`, 100, with the request's time; one statement. Beside a
-/// pushed aggregate, whose answer is at `T`, the query is answered at `T`.
-///
-/// **T-P5c-9**: so is an aggregate with a number inside, beside another
-/// selector or alone: `sum(increase(g[8h]) + 3)` answers what
-/// `sum(increase(g[8h])) + 3` does, the spike outside.
+/// value at `W`, 100, with the request's time; one statement. So is an
+/// aggregate the database works out (issue #989 step P8d), alone, with a
+/// number inside, or beside another selector.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_instant_query_reads_the_level_as_of_its_built_bucket() {
     skip_unless_live!();
@@ -7171,93 +7543,101 @@ async fn an_instant_query_reads_the_level_as_of_its_built_bucket() {
         .points();
     let at_t = ask(&off, &tenant, query, &instant(at)).await.points();
     let mut failures = Vec::new();
-    // Beside an aggregate the database answers at `T`, the other selector is
-    // read as of `T` too: the spike is outside.
     let pushed = built.pushed_engine(None).await;
     let read_in = built.pushed_engine(None).await.without_push();
-    // Issue #989 step P7b: with `@` too.
+    // Every query answers what the evaluator does over the samples at `W`,
+    // whoever works it out (issue #989 step P8d).
     let pinned = format!(
         "sum(rate(g[8h] @ {}.000)) + scalar(max_over_time(g[8h]))",
         at / 1_000
     );
-    for (query, value) in [
-        ("sum(rate(g[8h])) + scalar(max_over_time(g[8h]))", 1.0),
-        (
-            "sum(rate(g[8h] offset 1m)) + scalar(max_over_time(g[8h]))",
-            1.0,
-        ),
-        (pinned.as_str(), 1.0),
-        // Alone too: the whole query is evaluated at `T`.
-        ("count(rate(g[8h] offset 1m)) * time()", (at / 1_000) as f64),
-        ("max(increase(g[8h])) + scalar(max_over_time(g[8h]))", 1.0),
-        ("count(rate(g[8h])) / scalar(avg_over_time(g[8h]))", 1.0),
-        ("group(rate(g[8h])) + scalar(max_over_time(g[8h]))", 2.0),
-        ("stddev(rate(g[8h])) + scalar(max_over_time(g[8h]))", 1.0),
-        ("stdvar(rate(g[8h])) + scalar(max_over_time(g[8h]))", 1.0),
-        (
-            "quantile(0.9, rate(g[8h])) + scalar(max_over_time(g[8h]))",
-            1.0,
-        ),
-        ("count(rate(g[3h])) / scalar(avg_over_time(g[3h]))", 1.0),
-        (
-            "count(rate(g[8h]) == rate(g[8h])) + scalar(max_over_time(g[8h]))",
-            2.0,
-        ),
-        ("sum(max_over_time(g[8h]))", 1.0),
-        (
-            "avg(avg_over_time(g[8h])) + scalar(max_over_time(g[8h]))",
-            2.0,
-        ),
-        ("sum(increase(g[8h])) + 3", 3.0),
-        ("sum(increase(g[8h]) + 3)", 3.0),
-        ("count(increase(g[8h]) < 1)", 1.0),
-        ("count(rate(g[8h]) * 8) / count(rate(g[8h]))", 1.0),
-        (
-            "sum(rate(g[8h]) * 8 + 1) + scalar(max_over_time(g[8h]))",
-            2.0,
-        ),
+    for query in [
+        "sum(rate(g[8h])) + scalar(max_over_time(g[8h]))",
+        "sum(rate(g[8h] offset 1m)) + scalar(max_over_time(g[8h]))",
+        pinned.as_str(),
+        "max(increase(g[8h])) + scalar(max_over_time(g[8h]))",
+        "count(rate(g[8h])) / scalar(avg_over_time(g[8h]))",
+        "group(rate(g[8h])) + scalar(max_over_time(g[8h]))",
+        "stddev(rate(g[8h])) + scalar(max_over_time(g[8h]))",
+        "stdvar(rate(g[8h])) + scalar(max_over_time(g[8h]))",
+        "quantile(0.9, rate(g[8h])) + scalar(max_over_time(g[8h]))",
+        "count(rate(g[3h])) / scalar(avg_over_time(g[3h]))",
+        "count(rate(g[8h]) == rate(g[8h])) + scalar(max_over_time(g[8h]))",
+        "sum(max_over_time(g[8h]))",
+        "avg(avg_over_time(g[8h])) + scalar(max_over_time(g[8h]))",
+        "sum(increase(g[8h])) + 3",
+        "sum(increase(g[8h]) + 3)",
+        "count(increase(g[8h]) < 1)",
+        "count(rate(g[8h]) * 8) / count(rate(g[8h]))",
+        "sum(rate(g[8h]) * 8 + 1) + scalar(max_over_time(g[8h]))",
     ] {
-        let got = pushed
-            .query(&tenant, &parse(query).expect("parse"), &instant(at))
-            .await;
-        let answered = matches!(&got, Ok((QueryResult::Vector(samples), notes))
-            if notes.is_empty() && samples.len() == 1 && samples[0].value == value);
-        if !answered {
-            failures.push(format!("{query}: {got:?}, want {value}"));
+        let at_built = query
+            .replace(" offset 1m", "")
+            .replace(&format!("@ {}.000", at / 1_000), "");
+        let want = ask(&off, &tenant, &at_built, &instant(watermark))
+            .await
+            .points()
+            .into_values()
+            .next();
+        let asked = instant(at);
+        let (got, here) = futures::join!(
+            ask(&pushed, &tenant, query, &asked),
+            ask(&read_in, &tenant, query, &asked)
+        );
+        let (value, here) = (got.points().into_values().next(), here.points());
+        // A level's edges are whole buckets, so a counter's value differs
+        // from the samples' by a part of one bucket's; both routes' alike.
+        let near = match (value, want) {
+            (Some(value), Some(want)) => (value - want).abs() <= 2e-3 * want.abs(),
+            (value, want) => value == want,
+        };
+        let alike = value.map(f64::to_bits) == here.into_values().next().map(f64::to_bits);
+        if !near || !alike || got.annotations.base_messages() != (vec![], vec![]) {
+            failures.push(format!("{query}: {:?}, want {want:?}", got.points()));
         }
     }
-    // A range request whose one step is after the built bucket: the database
-    // answers it from what is built. Read in, it has no point.
+    let time = ask(
+        &pushed,
+        &tenant,
+        "count(rate(g[8h] offset 1m)) * time()",
+        &instant(at),
+    )
+    .await
+    .points();
+    if time.values().copied().collect::<Vec<f64>>() != [(at / 1_000) as f64] {
+        failures.push(format!("the time of the request: {time:?}"));
+    }
+    // A range request whose one step is after the built bucket has no point,
+    // whoever works it out.
     let one_step = MetricQueryParams {
         start_ms: at,
         end_ms: at + 9 * HOUR,
         step_ms: 12 * HOUR,
         peer_view: None,
     };
-    for (query, value) in [
-        ("group(rate(g[8h]))", 1.0),
-        ("count(rate(g[8h]))", 1.0),
-        ("stddev(rate(g[8h]))", 0.0),
-        ("stdvar(rate(g[8h]))", 0.0),
-        ("quantile(0.9, rate(g[8h]))", 0.0),
-        ("count(rate(g[8h] offset 1m))", 1.0),
-        ("stddev(rate(g[8h] offset 1m))", 0.0),
-        ("stdvar(rate(g[8h] offset 1m))", 0.0),
-        ("quantile(0.9, rate(g[8h] offset 1m))", 0.0),
-        ("min(max_over_time(g[8h]))", 1.0),
+    for query in [
+        "group(rate(g[8h]))",
+        "count(rate(g[8h]))",
+        "stddev(rate(g[8h]))",
+        "stdvar(rate(g[8h]))",
+        "quantile(0.9, rate(g[8h]))",
+        "count(rate(g[8h] offset 1m))",
+        "stddev(rate(g[8h] offset 1m))",
+        "stdvar(rate(g[8h] offset 1m))",
+        "quantile(0.9, rate(g[8h] offset 1m))",
+        "min(max_over_time(g[8h]))",
     ] {
         let got = pushed
             .query(&tenant, &parse(query).expect("parse"), &one_step)
             .await;
         let answered = matches!(&got, Ok((QueryResult::Matrix(series), notes))
-            if notes.is_empty() && series.len() == 1 && series[0].points == [(at, value)]);
+            if notes.is_empty() && series.is_empty());
         if !answered {
-            failures.push(format!("one step, {query}: {got:?}, want {value} at {at}"));
+            failures.push(format!("one step, {query}: {got:?}, want no point"));
         }
     }
     // The newest steps alone of a range read at a level, in one bucket of it,
-    // as the read cache can ask for them: each at its own time, past the
-    // built bucket. The selector's own read stops there.
+    // as the read cache can ask for them: past the built bucket, no point.
     let newest = |start_ms: i64, end_ms: i64, step_ms: i64| MetricQueryParams {
         start_ms,
         end_ms,
@@ -7266,22 +7646,19 @@ async fn an_instant_query_reads_the_level_as_of_its_built_bucket() {
     };
     let within = newest(watermark + 15_000, watermark + 60_000, 15_000);
     let last = newest(at, at, 300_000);
-    let four: Vec<(i64, f64)> = (1..=4)
-        .map(|step| (watermark + step * 15_000, 1.0))
-        .collect();
-    for (query, tail, want) in [
-        ("sum(increase(g[8h])) + 3", &last, vec![(at, 3.0)]),
-        ("sum(increase(g[8h]) + 3)", &last, vec![(at, 3.0)]),
-        ("sum(max_over_time(g[8h]))", &last, vec![(at, 1.0)]),
-        ("count(increase(g[8h]))", &within, four.clone()),
-        ("count(increase(g[8h]) * 2)", &within, four),
+    for (query, tail) in [
+        ("sum(increase(g[8h])) + 3", &last),
+        ("sum(increase(g[8h]) + 3)", &last),
+        ("sum(max_over_time(g[8h]))", &last),
+        ("count(increase(g[8h]))", &within),
+        ("count(increase(g[8h]) * 2)", &within),
     ] {
         let expr = parse(query).expect("parse");
         let whole = MetricQueryParams {
             start_ms: tail.end_ms - 10 * HOUR,
             ..tail.clone()
         };
-        for (engine, want) in [(&pushed, want), (&read_in, Vec::new())] {
+        for engine in [&pushed, &read_in] {
             let got = engine
                 .query_whole(&tenant, &expr, &engine.compile_whole(&expr, &whole), tail)
                 .await;
@@ -7292,14 +7669,14 @@ async fn an_instant_query_reads_the_level_as_of_its_built_bucket() {
                     .collect::<Vec<_>>(),
                 other => panic!("{query}: {other:?}"),
             });
-            if !matches!(&points, Ok(points) if *points == want) {
+            if !matches!(&points, Ok(points) if points.is_empty()) {
                 failures.push(format!(
-                    "{query} at the newest step: {got:?}, want {want:?}"
+                    "{query} at the newest step: {got:?}, want no point"
                 ));
             }
         }
     }
-    // Issue #989 step P7b: so are the four steps of one bucket past the built
+    // Issue #989 step P7b: so have the four steps of one bucket past the built
     // one, the newest of a longer request, as the read cache asks for them.
     let tail = MetricQueryParams {
         start_ms: watermark + 75_000,
@@ -7320,43 +7697,50 @@ async fn an_instant_query_reads_the_level_as_of_its_built_bucket() {
         step_ms: MIN,
         peer_view: None,
     };
+    // Over four hours the level is read: read in, a selector with `@` is
+    // charged a bucket for each of its five minutes, of the lookback and of
+    // the build delay before them, four and a half (issue #989 step P8d).
+    let four_hours = MetricQueryParams {
+        start_ms: watermark - 4 * HOUR,
+        ..hour.clone()
+    };
     for (query, charge) in [
+        ("rate(g[5m] @ end())", 5 + 5 + 5),
         ("sum(rate(g[5m]))", 1),
         ("sum(rate(g[5m] offset 1m))", 1),
         ("sum(rate(g[5m] @ end()))", 1),
         ("sum(rate(g[5m]) / rate(g[5m] @ end()))", 1),
     ] {
         let expr = parse(query).expect("parse");
-        let compiled = pushed.compile_whole(&expr, &hour);
-        let got = pushed.query_whole(&tenant, &expr, &compiled, &hour).await;
+        let asked = if query.starts_with("rate") {
+            &four_hours
+        } else {
+            &hour
+        };
+        let compiled = pushed.compile_whole(&expr, asked);
+        let got = pushed.query_whole(&tenant, &expr, &compiled, asked).await;
         let charged = got.as_ref().map(|(.., facts)| facts.charged_samples);
         if !matches!(charged, Ok(charged) if charged == charge) {
             failures.push(format!("charge of {query}: {charged:?}, want {charge}"));
         }
     }
-    let four: Vec<(i64, f64)> = (0..4)
-        .map(|step| (tail.start_ms + step * 15_000, 1.0))
-        .collect();
-    // Another selector's read stops at the built bucket, and the answer with it.
-    for (query, want) in [
-        ("count(rate(g[8h] offset 1m))", four),
-        (
-            "count(rate(g[8h] offset 1m)) + 0 * scalar(max_over_time(g[8h]))",
-            Vec::new(),
-        ),
+    for query in [
+        "count(rate(g[8h] offset 1m))",
+        "count(rate(g[8h] offset 1m)) + 0 * scalar(max_over_time(g[8h]))",
     ] {
         let expr = parse(query).expect("parse");
         let compiled = pushed.compile_whole(&expr, &whole);
         let got = pushed.query_whole(&tenant, &expr, &compiled, &tail).await;
-        let points = match &got {
-            Ok((QueryResult::Matrix(series), ..)) => {
-                series.iter().flat_map(|one| one.points.clone()).collect()
-            }
-            _ => vec![(0, 0.0)],
-        };
-        if points != want {
+        // Cut inside the statement, the one run is not charged either.
+        let charged = got.as_ref().map(|(.., facts)| facts.charged_samples);
+        if !query.contains("scalar") && !matches!(charged, Ok(0)) {
             failures.push(format!(
-                "four steps of one bucket, {query}: {got:?}, want {want:?}"
+                "four steps of one bucket, {query}: charged {charged:?}"
+            ));
+        }
+        if !matches!(&got, Ok((QueryResult::Matrix(series), ..)) if series.is_empty()) {
+            failures.push(format!(
+                "four steps of one bucket, {query}: {got:?}, want no point"
             ));
         }
     }

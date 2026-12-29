@@ -1021,6 +1021,20 @@ pub(super) fn later_ms(sel: &pulsus_promql::SelectorSpec) -> Option<i64> {
     sel.steps_move_it().then_some(sel.offset_ms)
 }
 
+/// Issue #989 step P8d: where the one window of a read at a level ends, asked
+/// for at the data time `asked_ms`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowEnd {
+    pub asked_ms: i64,
+}
+
+impl WindowEnd {
+    /// Its end, the level built to `_built_ms`.
+    pub fn at(self, _built_ms: i64) -> i64 {
+        self.asked_ms
+    }
+}
+
 /// Issue #989 step P7b: the request as `sel` reads it, in data time, and
 /// how much later its answers stand ([`Grid::later_ms`]): its window's end
 /// at a step is the step, or its `@` time, less its offset, as the
