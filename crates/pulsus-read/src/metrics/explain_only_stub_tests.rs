@@ -8938,7 +8938,7 @@ mod split_lookup {
                             .unwrap_or_else(|err| {
                                 panic!("{name} {org:?}: {err:?} {:#?}", server.requests())
                             });
-                        let sent: Vec<String> = server.recorded()[from..]
+                        let mut sent: Vec<String> = server.recorded()[from..]
                             .iter()
                             .map(|request| {
                                 let guarded = request.url_pairs().iter().any(|(key, _)| {
@@ -8948,6 +8948,13 @@ mod split_lookup {
                                 format!("{}{mark}", kind(&request.text()))
                             })
                             .collect();
+                        // The reads go in one round, so they arrive in any
+                        // order.
+                        let before = sent
+                            .iter()
+                            .take_while(|sent| !sent.starts_with("read"))
+                            .count();
+                        sent[before..].sort();
                         let sent = sent.join(", ");
                         // One below it is refused.
                         if charge > 1 {
