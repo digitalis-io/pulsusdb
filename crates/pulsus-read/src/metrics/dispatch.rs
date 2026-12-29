@@ -1600,7 +1600,8 @@ mod tests {
 
     /// **T-P3b-6** (plan-P3b §2.4–§2.5): 12j's explain-only statement at
     /// its node's length is sent with the default cap's parameters, lag
-    /// settings included, then the four table pairs.
+    /// settings included, then its table's pair. Since step P8b it is sent
+    /// with its table at either cap.
     #[tokio::test]
     async fn t_p3b_6_a_table_statement_keeps_its_settings() {
         use crate::metrics::exec::statement_tests::p3b_join_explain_only as run;
@@ -1626,9 +1627,13 @@ mod tests {
             "{}",
             sent.sql
         );
-        let mut want: Vec<(String, String)> = base.params.clone();
-        let mut got: Vec<(String, String)> = sent.params.clone();
-        let tables: Vec<(String, String)> = got.split_off(got.len().min(base.params.len()));
+        let split = |params: &[(String, String)]| -> (Vec<_>, Vec<_>) {
+            params
+                .iter()
+                .cloned()
+                .partition(|(name, _)| !name.starts_with("ids_"))
+        };
+        let ((mut want, _), (mut got, tables)) = (split(&base.params), split(&sent.params));
         want.sort();
         got.sort();
         let mut failures = Vec::new();
@@ -1645,14 +1650,7 @@ mod tests {
             }
         }
         let names: Vec<&str> = tables.iter().map(|(k, _)| k.as_str()).collect();
-        if names
-            != [
-                "ids_lhs_structure",
-                "ids_lhs_format",
-                "ids_rhs_structure",
-                "ids_rhs_format",
-            ]
-        {
+        if names != ["ids_lhs_structure", "ids_lhs_format"] {
             failures.push(format!("the table pairs: {tables:?}"));
         }
         assert!(failures.is_empty(), "T-P3b-6:\n{}", failures.join("\n"));

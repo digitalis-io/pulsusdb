@@ -796,76 +796,44 @@
     undetermined node 0: its selectors are read again if this statement's rows decline it
 === mixed join F6 | None | sum(rate(m[12m]) / on(job) irate(n[12m]))
   from 1: answers, charge 23
+    11682 3053f56564145387 "--pulsusdb-external-tables-7"
     1542 f6a237365c15081b "(SELECT toUInt8(3) AS arm, f"
     5866 83938c21dd884037 "WITH ifNull((SELECT count() "
   explained ["[] [(19af21df180, 3f3b2bbcd912d9a5), (19af228ee00, 3f3b2bbcd912d9a5)]"] Annotations { index: {}, items: [] }
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 20 matching series] None
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    stage pushed_aggregate [61731c1d0e224775] Some("the series are sent beside the statement as external tables: ids_lhs (20 rows), ids_rhs (20 rows)")
+    stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
     stage sample_fetch [d5332489cc8c5f77] None
     stage rollup_piece [d3c9483a9db04c1a] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup true started true plans 4372fbb551b94b65
-    undetermined selector 0: what it sends after this statement depends on its rows
-    requests, plain and explained: (2, 0) (2, 0)
+    undetermined node 0: its selectors are read again if this statement's rows decline it
+    requests, plain and explained: (3, 0) (3, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: f6a237365c15081b 83938c21dd884037 | 
-    plain's first round is the listing: true
+    plain's rounds: 3053f56564145387 | f6a237365c15081b 83938c21dd884037
+    plain's first round is the listing: false
     budget 23: Ok(()); Ok(())
     budget 22: Err(QueryTooBroad(MetricSamples { cap: 22 })); Err(QueryTooBroad(MetricSamples { cap: 22 }))
   explain-only requests (0, 0)
-    listed 1542 f6a237365c15081b "(SELECT toUInt8(3) AS arm, f"
-    listed 5866 83938c21dd884037 "WITH ifNull((SELECT count() "
+    listed 9766 cf5b756c84d67029 "WITH 1764984960000 AS grid_s"
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 20 matching series] None
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    stage sample_fetch [d5332489cc8c5f77] None
-    stage rollup_piece [d3c9483a9db04c1a] None
+    stage pushed_aggregate [61731c1d0e224775] Some("the series are sent beside the statement as external tables: ids_lhs (20 rows), ids_rhs (20 rows)")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup false started true plans 4372fbb551b94b65
-    undetermined selector 0: what it sends after this statement depends on its rows
+    undetermined node 0: its selectors are read again if this statement's rows decline it
   to 3669: the modes as at its first: true
   from 3670: answers, charge 23
+    11682 3053f56564145387 "--pulsusdb-external-tables-7"
     1542 f6a237365c15081b "(SELECT toUInt8(3) AS arm, f"
     3669 df3eb2f2be09a598 "WITH ifNull((SELECT count() "
   explained ["[] [(19af21df180, 3f3b2bbcd912d9a5), (19af228ee00, 3f3b2bbcd912d9a5)]"] Annotations { index: {}, items: [] }
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 20 matching series] None
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    stage sample_fetch [d5332489cc8c5f77] None
-    stage rollup_piece [09b062d46b374c69] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
-    metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup true started true plans 4372fbb551b94b65
-    undetermined selector 0: what it sends after this statement depends on its rows
-    requests, plain and explained: (2, 0) (2, 0)
-    plain answers the same: true
-    sent as plain: true
-    plain's rounds: f6a237365c15081b df3eb2f2be09a598 | 
-    plain's first round is the listing: true
-    budget 23: Ok(()); Ok(())
-    budget 22: Err(QueryTooBroad(MetricSamples { cap: 22 })); Err(QueryTooBroad(MetricSamples { cap: 22 }))
-  explain-only requests (0, 0)
-    listed 1542 f6a237365c15081b "(SELECT toUInt8(3) AS arm, f"
-    listed 3669 df3eb2f2be09a598 "WITH ifNull((SELECT count() "
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage series_resolution [label cache: 20 matching series] None
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    stage sample_fetch [d5332489cc8c5f77] None
-    stage rollup_piece [09b062d46b374c69] None
-    metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup false started true plans 4372fbb551b94b65
-    undetermined selector 0: what it sends after this statement depends on its rows
-  to 12857: the modes as at its first: true
-  from 12858: answers, charge 24
-    12857 67d65c9984c392d4 "WITH 1764984960000 AS grid_s"
-    1542 f6a237365c15081b "(SELECT toUInt8(3) AS arm, f"
-    3669 df3eb2f2be09a598 "WITH ifNull((SELECT count() "
-  explained ["[] [(19af21df180, 3f3b2bbcd912d9a5), (19af228ee00, 3f3b2bbcd912d9a5)]"] Annotations { index: {}, items: [] }
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage series_resolution [label cache: 20 matching series] None
-    stage pushed_aggregate [abf3d013d231ae12] None
+    stage pushed_aggregate [61731c1d0e224775] Some("the series are sent beside the statement as external tables: ids_lhs (20 rows), ids_rhs (20 rows)")
     stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
     stage sample_fetch [d5332489cc8c5f77] None
     stage rollup_piece [09b062d46b374c69] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
@@ -874,90 +842,58 @@
     requests, plain and explained: (3, 0) (3, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 67d65c9984c392d4 | f6a237365c15081b df3eb2f2be09a598
-    plain's first round is the listing: true
-    budget 24: Ok(()); Ok(())
-    budget 23: Err(QueryTooBroad(MetricSamples { cap: 23 })); Err(QueryTooBroad(MetricSamples { cap: 23 }))
+    plain's rounds: 3053f56564145387 | f6a237365c15081b df3eb2f2be09a598
+    plain's first round is the listing: false
+    budget 23: Ok(()); Ok(())
+    budget 22: Err(QueryTooBroad(MetricSamples { cap: 22 })); Err(QueryTooBroad(MetricSamples { cap: 22 }))
   explain-only requests (0, 0)
-    listed 12857 67d65c9984c392d4 "WITH 1764984960000 AS grid_s"
+    listed 9766 cf5b756c84d67029 "WITH 1764984960000 AS grid_s"
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 20 matching series] None
-    stage pushed_aggregate [abf3d013d231ae12] None
+    stage pushed_aggregate [61731c1d0e224775] Some("the series are sent beside the statement as external tables: ids_lhs (20 rows), ids_rhs (20 rows)")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup false started true plans 4372fbb551b94b65
     undetermined node 0: its selectors are read again if this statement's rows decline it
 === mixed join F6 | Some("t2") | sum(rate(m[12m]) / on(job) irate(n[12m]))
   from 1: answers, charge 23
+    11690 6c8d5acbde1438e9 "--pulsusdb-external-tables-7"
     1546 6f73c1bb63700b18 "(SELECT toUInt8(3) AS arm, f"
     5896 8da383f0b03b9b6d "WITH ifNull((SELECT count() "
   explained ["[] [(19af21df180, 3f3b2bbcd912d9a5), (19af228ee00, 3f3b2bbcd912d9a5)]"] Annotations { index: {}, items: [] }
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 20 matching series] None
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    stage pushed_aggregate [9c1a119a41cd550d] Some("the series are sent beside the statement as external tables: ids_lhs (20 rows), ids_rhs (20 rows)")
+    stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
     stage sample_fetch [d41ba2dc0f39a673] None
     stage rollup_piece [24c5f3e80d5429a3] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup true started true plans 4372fbb551b94b65
-    undetermined selector 0: what it sends after this statement depends on its rows
-    requests, plain and explained: (2, 0) (2, 0)
+    undetermined node 0: its selectors are read again if this statement's rows decline it
+    requests, plain and explained: (3, 0) (3, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 6f73c1bb63700b18 8da383f0b03b9b6d | 
-    plain's first round is the listing: true
+    plain's rounds: 6c8d5acbde1438e9 | 6f73c1bb63700b18 8da383f0b03b9b6d
+    plain's first round is the listing: false
     budget 23: Ok(()); Ok(())
     budget 22: Err(QueryTooBroad(MetricSamples { cap: 22 })); Err(QueryTooBroad(MetricSamples { cap: 22 }))
   explain-only requests (0, 0)
-    listed 1546 6f73c1bb63700b18 "(SELECT toUInt8(3) AS arm, f"
-    listed 5896 8da383f0b03b9b6d "WITH ifNull((SELECT count() "
+    listed 9774 b738b7f00c3a06d2 "WITH 1764984960000 AS grid_s"
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 20 matching series] None
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    stage sample_fetch [d41ba2dc0f39a673] None
-    stage rollup_piece [24c5f3e80d5429a3] None
+    stage pushed_aggregate [9c1a119a41cd550d] Some("the series are sent beside the statement as external tables: ids_lhs (20 rows), ids_rhs (20 rows)")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup false started true plans 4372fbb551b94b65
-    undetermined selector 0: what it sends after this statement depends on its rows
+    undetermined node 0: its selectors are read again if this statement's rows decline it
   to 3677: the modes as at its first: true
   from 3678: answers, charge 23
+    11690 6c8d5acbde1438e9 "--pulsusdb-external-tables-7"
     1546 6f73c1bb63700b18 "(SELECT toUInt8(3) AS arm, f"
     3677 05d1ada45b314cc5 "WITH ifNull((SELECT count() "
   explained ["[] [(19af21df180, 3f3b2bbcd912d9a5), (19af228ee00, 3f3b2bbcd912d9a5)]"] Annotations { index: {}, items: [] }
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 20 matching series] None
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    stage sample_fetch [d41ba2dc0f39a673] None
-    stage rollup_piece [7a3f2e821c06799b] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
-    metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup true started true plans 4372fbb551b94b65
-    undetermined selector 0: what it sends after this statement depends on its rows
-    requests, plain and explained: (2, 0) (2, 0)
-    plain answers the same: true
-    sent as plain: true
-    plain's rounds: 6f73c1bb63700b18 05d1ada45b314cc5 | 
-    plain's first round is the listing: true
-    budget 23: Ok(()); Ok(())
-    budget 22: Err(QueryTooBroad(MetricSamples { cap: 22 })); Err(QueryTooBroad(MetricSamples { cap: 22 }))
-  explain-only requests (0, 0)
-    listed 1546 6f73c1bb63700b18 "(SELECT toUInt8(3) AS arm, f"
-    listed 3677 05d1ada45b314cc5 "WITH ifNull((SELECT count() "
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage series_resolution [label cache: 20 matching series] None
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    stage sample_fetch [d41ba2dc0f39a673] None
-    stage rollup_piece [7a3f2e821c06799b] None
-    metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup false started true plans 4372fbb551b94b65
-    undetermined selector 0: what it sends after this statement depends on its rows
-  to 12867: the modes as at its first: true
-  from 12868: answers, charge 24
-    12867 c5f3501aa351f19d "WITH 1764984960000 AS grid_s"
-    1546 6f73c1bb63700b18 "(SELECT toUInt8(3) AS arm, f"
-    3677 05d1ada45b314cc5 "WITH ifNull((SELECT count() "
-  explained ["[] [(19af21df180, 3f3b2bbcd912d9a5), (19af228ee00, 3f3b2bbcd912d9a5)]"] Annotations { index: {}, items: [] }
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage series_resolution [label cache: 20 matching series] None
-    stage pushed_aggregate [7d680f347c169cb9] None
+    stage pushed_aggregate [9c1a119a41cd550d] Some("the series are sent beside the statement as external tables: ids_lhs (20 rows), ids_rhs (20 rows)")
     stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
     stage sample_fetch [d41ba2dc0f39a673] None
     stage rollup_piece [7a3f2e821c06799b] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
@@ -966,104 +902,98 @@
     requests, plain and explained: (3, 0) (3, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: c5f3501aa351f19d | 6f73c1bb63700b18 05d1ada45b314cc5
-    plain's first round is the listing: true
-    budget 24: Ok(()); Ok(())
-    budget 23: Err(QueryTooBroad(MetricSamples { cap: 23 })); Err(QueryTooBroad(MetricSamples { cap: 23 }))
+    plain's rounds: 6c8d5acbde1438e9 | 6f73c1bb63700b18 05d1ada45b314cc5
+    plain's first round is the listing: false
+    budget 23: Ok(()); Ok(())
+    budget 22: Err(QueryTooBroad(MetricSamples { cap: 22 })); Err(QueryTooBroad(MetricSamples { cap: 22 }))
   explain-only requests (0, 0)
-    listed 12867 c5f3501aa351f19d "WITH 1764984960000 AS grid_s"
+    listed 9774 b738b7f00c3a06d2 "WITH 1764984960000 AS grid_s"
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 20 matching series] None
-    stage pushed_aggregate [7d680f347c169cb9] None
+    stage pushed_aggregate [9c1a119a41cd550d] Some("the series are sent beside the statement as external tables: ids_lhs (20 rows), ids_rhs (20 rows)")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup false started true plans 4372fbb551b94b65
     undetermined node 0: its selectors are read again if this statement's rows decline it
 === level join F6 | None | sum(rate(m[12m]) / on(job) rate(n[12m]))
   from 1: answers, charge 6
     5866 620b38f91780e021 "WITH ifNull((SELECT count() "
     5866 83938c21dd884037 "WITH ifNull((SELECT count() "
+    7552 a77b08ad64c72552 "--pulsusdb-external-tables-7"
   explained ["[] [(19af212f500, 3ff0000000000000), (19af21df180, 3ff0000000000000), (19af228ee00, 3ff0000000000000)]"] Annotations { index: {}, items: [] }
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    stage pushed_aggregate [030395aaffa32df6] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
+    stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
     stage rollup_piece [d3c9483a9db04c1a] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
     stage rollup_piece [035360a0231218cc] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup true started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
-    requests, plain and explained: (2, 0) (2, 0)
+    undetermined node 0: its selectors are read again if this statement's rows decline it
+    requests, plain and explained: (3, 0) (3, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 620b38f91780e021 83938c21dd884037 | 
-    plain's first round is the listing: true
+    plain's rounds: a77b08ad64c72552 | 620b38f91780e021 83938c21dd884037
+    plain's first round is the listing: false
     budget 6: Ok(()); Ok(())
     budget 5: Err(QueryTooBroad(MetricSamples { cap: 5 })); Err(QueryTooBroad(MetricSamples { cap: 5 }))
   explain-only requests (0, 0)
-    listed 5866 83938c21dd884037 "WITH ifNull((SELECT count() "
-    listed 5866 620b38f91780e021 "WITH ifNull((SELECT count() "
+    listed 5793 cf26600f90ce1252 "WITH 1764984960000 AS grid_s"
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    stage rollup_piece [d3c9483a9db04c1a] None
-    stage rollup_piece [035360a0231218cc] None
+    stage pushed_aggregate [030395aaffa32df6] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
+    undetermined node 0: its selectors are read again if this statement's rows decline it
   to 3669: the modes as at its first: true
   from 3670: answers, charge 6
     3669 c121e9d21a8681d5 "WITH ifNull((SELECT count() "
     3669 df3eb2f2be09a598 "WITH ifNull((SELECT count() "
+    7552 a77b08ad64c72552 "--pulsusdb-external-tables-7"
   explained [] Annotations { index: {}, items: [] }
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    stage pushed_aggregate [030395aaffa32df6] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
+    stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
     stage rollup_piece [09b062d46b374c69] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
     stage rollup_piece [69d06962a17fedc0] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup true started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
-    requests, plain and explained: (2, 0) (2, 0)
+    undetermined node 0: its selectors are read again if this statement's rows decline it
+    requests, plain and explained: (3, 0) (3, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: c121e9d21a8681d5 df3eb2f2be09a598 | 
-    plain's first round is the listing: true
+    plain's rounds: a77b08ad64c72552 | c121e9d21a8681d5 df3eb2f2be09a598
+    plain's first round is the listing: false
     budget 6: Ok(()); Ok(())
     budget 5: Err(QueryTooBroad(MetricSamples { cap: 5 })); Err(QueryTooBroad(MetricSamples { cap: 5 }))
   explain-only requests (0, 0)
-    listed 3669 df3eb2f2be09a598 "WITH ifNull((SELECT count() "
-    listed 3669 c121e9d21a8681d5 "WITH ifNull((SELECT count() "
+    listed 5793 cf26600f90ce1252 "WITH 1764984960000 AS grid_s"
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    stage rollup_piece [09b062d46b374c69] None
-    stage rollup_piece [69d06962a17fedc0] None
+    stage pushed_aggregate [030395aaffa32df6] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
+    undetermined node 0: its selectors are read again if this statement's rows decline it
   to 3973: the modes as at its first: true
-  from 3974: answers, charge 7
-    13689 30c2fa3cfeb6a152 "--pulsusdb-external-tables-7"
+  from 3974: answers, charge 6
     3973 23db0ce6d6c22d83 "WITH ifNull((SELECT count() "
     3973 f49be8d87114b03b "WITH ifNull((SELECT count() "
+    7552 a77b08ad64c72552 "--pulsusdb-external-tables-7"
   explained [] Annotations { index: {}, items: [] }
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [176c320bcf3cfd3d] Some("P3b: the series lists are sent beside the statement as external tables: ids_lhs (20 rows), ids_rhs (20 rows)")
+    stage pushed_aggregate [030395aaffa32df6] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
     stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
     stage rollup_piece [d1666d2633470692] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
     stage rollup_piece [263e18ab41cfa8cf] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
@@ -1072,140 +1002,100 @@
     requests, plain and explained: (3, 0) (3, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 30c2fa3cfeb6a152 | 23db0ce6d6c22d83 f49be8d87114b03b
+    plain's rounds: a77b08ad64c72552 | 23db0ce6d6c22d83 f49be8d87114b03b
     plain's first round is the listing: false
-    budget 7: Ok(()); Ok(())
-    budget 6: Err(QueryTooBroad(MetricSamples { cap: 6 })); Err(QueryTooBroad(MetricSamples { cap: 6 }))
+    budget 6: Ok(()); Ok(())
+    budget 5: Err(QueryTooBroad(MetricSamples { cap: 5 })); Err(QueryTooBroad(MetricSamples { cap: 5 }))
   explain-only requests (0, 0)
-    listed 11283 0de91c4de69e4547 "WITH 1764984960000 AS grid_s"
+    listed 5793 cf26600f90ce1252 "WITH 1764984960000 AS grid_s"
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [176c320bcf3cfd3d] Some("P3b: the series lists are sent beside the statement as external tables: ids_lhs (20 rows), ids_rhs (20 rows)")
-    metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined node 0: its selectors are read again if this statement's rows decline it
-  to 14145: the modes as at its first: true
-  from 14146: answers, charge 7
-    14145 4beffac7ced73f7d "WITH 1764984960000 AS grid_s"
-    3973 23db0ce6d6c22d83 "WITH ifNull((SELECT count() "
-    3973 f49be8d87114b03b "WITH ifNull((SELECT count() "
-  explained [] Annotations { index: {}, items: [] }
-    stage rollup_lattice [] Some("lattice 12m on the request's steps")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [d6a41f510e3777d0] None
-    stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
-    stage rollup_piece [d1666d2633470692] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
-    stage rollup_piece [263e18ab41cfa8cf] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
-    metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup true started true plans 5319210a0fc63fb6
-    undetermined node 0: its selectors are read again if this statement's rows decline it
-    requests, plain and explained: (3, 0) (3, 0)
-    plain answers the same: true
-    sent as plain: true
-    plain's rounds: 4beffac7ced73f7d | 23db0ce6d6c22d83 f49be8d87114b03b
-    plain's first round is the listing: true
-    budget 7: Ok(()); Ok(())
-    budget 6: Err(QueryTooBroad(MetricSamples { cap: 6 })); Err(QueryTooBroad(MetricSamples { cap: 6 }))
-  explain-only requests (0, 0)
-    listed 14145 4beffac7ced73f7d "WITH 1764984960000 AS grid_s"
-    stage rollup_lattice [] Some("lattice 12m on the request's steps")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [d6a41f510e3777d0] None
+    stage pushed_aggregate [030395aaffa32df6] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
     undetermined node 0: its selectors are read again if this statement's rows decline it
 === level join F6 | Some("t2") | sum(rate(m[12m]) / on(job) rate(n[12m]))
   from 1: answers, charge 6
     5896 8da383f0b03b9b6d "WITH ifNull((SELECT count() "
     5896 f10ce298325282d2 "WITH ifNull((SELECT count() "
+    7556 a3fb6501cca2af08 "--pulsusdb-external-tables-7"
   explained ["[] [(19af212f500, 3ff0000000000000), (19af21df180, 3ff0000000000000), (19af228ee00, 3ff0000000000000)]"] Annotations { index: {}, items: [] }
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    stage pushed_aggregate [73b4e59c84e59e28] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
+    stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
     stage rollup_piece [24c5f3e80d5429a3] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
     stage rollup_piece [e1aa2ef87d8dbdc9] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup true started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
-    requests, plain and explained: (2, 0) (2, 0)
+    undetermined node 0: its selectors are read again if this statement's rows decline it
+    requests, plain and explained: (3, 0) (3, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 8da383f0b03b9b6d f10ce298325282d2 | 
-    plain's first round is the listing: true
+    plain's rounds: a3fb6501cca2af08 | 8da383f0b03b9b6d f10ce298325282d2
+    plain's first round is the listing: false
     budget 6: Ok(()); Ok(())
     budget 5: Err(QueryTooBroad(MetricSamples { cap: 5 })); Err(QueryTooBroad(MetricSamples { cap: 5 }))
   explain-only requests (0, 0)
-    listed 5896 8da383f0b03b9b6d "WITH ifNull((SELECT count() "
-    listed 5896 f10ce298325282d2 "WITH ifNull((SELECT count() "
+    listed 5797 a4b300ed59705fc5 "WITH 1764984960000 AS grid_s"
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    stage rollup_piece [24c5f3e80d5429a3] None
-    stage rollup_piece [e1aa2ef87d8dbdc9] None
+    stage pushed_aggregate [73b4e59c84e59e28] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
+    undetermined node 0: its selectors are read again if this statement's rows decline it
   to 3677: the modes as at its first: true
   from 3678: answers, charge 6
     3677 05d1ada45b314cc5 "WITH ifNull((SELECT count() "
     3677 d877f0c539496b4f "WITH ifNull((SELECT count() "
+    7556 a3fb6501cca2af08 "--pulsusdb-external-tables-7"
   explained [] Annotations { index: {}, items: [] }
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    stage pushed_aggregate [73b4e59c84e59e28] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
+    stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
     stage rollup_piece [7a3f2e821c06799b] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
     stage rollup_piece [90cd4e43010465f8] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup true started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
-    requests, plain and explained: (2, 0) (2, 0)
+    undetermined node 0: its selectors are read again if this statement's rows decline it
+    requests, plain and explained: (3, 0) (3, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 05d1ada45b314cc5 d877f0c539496b4f | 
-    plain's first round is the listing: true
+    plain's rounds: a3fb6501cca2af08 | 05d1ada45b314cc5 d877f0c539496b4f
+    plain's first round is the listing: false
     budget 6: Ok(()); Ok(())
     budget 5: Err(QueryTooBroad(MetricSamples { cap: 5 })); Err(QueryTooBroad(MetricSamples { cap: 5 }))
   explain-only requests (0, 0)
-    listed 3677 05d1ada45b314cc5 "WITH ifNull((SELECT count() "
-    listed 3677 d877f0c539496b4f "WITH ifNull((SELECT count() "
+    listed 5797 a4b300ed59705fc5 "WITH 1764984960000 AS grid_s"
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    stage rollup_piece [7a3f2e821c06799b] None
-    stage rollup_piece [90cd4e43010465f8] None
+    stage pushed_aggregate [73b4e59c84e59e28] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
+    undetermined node 0: its selectors are read again if this statement's rows decline it
   to 3981: the modes as at its first: true
-  from 3982: answers, charge 7
-    13697 5623bc75ace00c23 "--pulsusdb-external-tables-7"
+  from 3982: answers, charge 6
     3981 6ba8ccffa8407b44 "WITH ifNull((SELECT count() "
     3981 751e81f2cb834ae1 "WITH ifNull((SELECT count() "
+    7556 a3fb6501cca2af08 "--pulsusdb-external-tables-7"
   explained [] Annotations { index: {}, items: [] }
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [a0194f12f06d77fe] Some("P3b: the series lists are sent beside the statement as external tables: ids_lhs (20 rows), ids_rhs (20 rows)")
+    stage pushed_aggregate [73b4e59c84e59e28] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
     stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
     stage rollup_piece [509c88dd9a52b315] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
     stage rollup_piece [8b93cade5b389d3c] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
@@ -1214,52 +1104,18 @@
     requests, plain and explained: (3, 0) (3, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 5623bc75ace00c23 | 6ba8ccffa8407b44 751e81f2cb834ae1
+    plain's rounds: a3fb6501cca2af08 | 6ba8ccffa8407b44 751e81f2cb834ae1
     plain's first round is the listing: false
-    budget 7: Ok(()); Ok(())
-    budget 6: Err(QueryTooBroad(MetricSamples { cap: 6 })); Err(QueryTooBroad(MetricSamples { cap: 6 }))
+    budget 6: Ok(()); Ok(())
+    budget 5: Err(QueryTooBroad(MetricSamples { cap: 5 })); Err(QueryTooBroad(MetricSamples { cap: 5 }))
   explain-only requests (0, 0)
-    listed 11291 7038737fe9461b53 "WITH 1764984960000 AS grid_s"
+    listed 5797 a4b300ed59705fc5 "WITH 1764984960000 AS grid_s"
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [a0194f12f06d77fe] Some("P3b: the series lists are sent beside the statement as external tables: ids_lhs (20 rows), ids_rhs (20 rows)")
-    metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined node 0: its selectors are read again if this statement's rows decline it
-  to 14153: the modes as at its first: true
-  from 14154: answers, charge 7
-    14153 656f0ae54acc9f3c "WITH 1764984960000 AS grid_s"
-    3981 6ba8ccffa8407b44 "WITH ifNull((SELECT count() "
-    3981 751e81f2cb834ae1 "WITH ifNull((SELECT count() "
-  explained [] Annotations { index: {}, items: [] }
-    stage rollup_lattice [] Some("lattice 12m on the request's steps")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [f938cafe5e0669fd] None
-    stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
-    stage rollup_piece [509c88dd9a52b315] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
-    stage rollup_piece [8b93cade5b389d3c] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
-    metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup true started true plans 5319210a0fc63fb6
-    undetermined node 0: its selectors are read again if this statement's rows decline it
-    requests, plain and explained: (3, 0) (3, 0)
-    plain answers the same: true
-    sent as plain: true
-    plain's rounds: 656f0ae54acc9f3c | 6ba8ccffa8407b44 751e81f2cb834ae1
-    plain's first round is the listing: true
-    budget 7: Ok(()); Ok(())
-    budget 6: Err(QueryTooBroad(MetricSamples { cap: 6 })); Err(QueryTooBroad(MetricSamples { cap: 6 }))
-  explain-only requests (0, 0)
-    listed 14153 656f0ae54acc9f3c "WITH 1764984960000 AS grid_s"
-    stage rollup_lattice [] Some("lattice 12m on the request's steps")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [f938cafe5e0669fd] None
+    stage pushed_aggregate [73b4e59c84e59e28] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
     undetermined node 0: its selectors are read again if this statement's rows decline it
 === level join F6 | None | sum(rate(m[12m]) / on(job) rate(n[12m])) or max_over_time(h[12m])
@@ -1267,6 +1123,7 @@
     5866 341eeadb4ec00cc1 "WITH ifNull((SELECT count() "
     5866 620b38f91780e021 "WITH ifNull((SELECT count() "
     5866 83938c21dd884037 "WITH ifNull((SELECT count() "
+    7820 c6c07a6aeabf02b3 "--pulsusdb-external-tables-7"
   explained ["[] [(19af212f500, 3ff0000000000000), (19af21df180, 3ff0000000000000), (19af228ee00, 3ff0000000000000)]", "[(\"i\", \"0\"), (\"job\", \"x\")] [(19af212f500, 3ff0000000000000), (19af21df180, 3ff0000000000000), (19af228ee00, 3ff0000000000000)]"] Annotations { index: {}, items: [] }
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
@@ -1275,25 +1132,24 @@
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    stage pushed_aggregate [218ce25cefa0d8e6] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
+    stage rollup_piece [3a4c050f56f42264] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
+    stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
     stage rollup_piece [d3c9483a9db04c1a] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
     stage rollup_piece [035360a0231218cc] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
-    stage rollup_piece [3a4c050f56f42264] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup true started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
     undetermined selector 2: what it sends after this statement depends on its rows
-    requests, plain and explained: (3, 0) (3, 0)
+    undetermined node 0: its selectors are read again if this statement's rows decline it
+    requests, plain and explained: (4, 0) (4, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 341eeadb4ec00cc1 620b38f91780e021 83938c21dd884037 | 
-    plain's first round is the listing: true
+    plain's rounds: 341eeadb4ec00cc1 c6c07a6aeabf02b3 | 620b38f91780e021 83938c21dd884037
+    plain's first round is the listing: false
     budget 9: Ok(()); Ok(())
     budget 8: Err(QueryTooBroad(MetricSamples { cap: 8 })); Err(QueryTooBroad(MetricSamples { cap: 8 }))
   explain-only requests (0, 0)
+    listed 6061 98d12599a532acba "WITH 1764984960000 AS grid_s"
     listed 5866 341eeadb4ec00cc1 "WITH ifNull((SELECT count() "
-    listed 5866 83938c21dd884037 "WITH ifNull((SELECT count() "
-    listed 5866 620b38f91780e021 "WITH ifNull((SELECT count() "
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
@@ -1301,19 +1157,17 @@
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    stage rollup_piece [d3c9483a9db04c1a] None
-    stage rollup_piece [035360a0231218cc] None
+    stage pushed_aggregate [218ce25cefa0d8e6] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
     stage rollup_piece [3a4c050f56f42264] None
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
     undetermined selector 2: what it sends after this statement depends on its rows
+    undetermined node 0: its selectors are read again if this statement's rows decline it
   to 2833: the modes as at its first: true
   from 2834: answers, charge 9
     2833 904b1fe2127d1be8 "WITH ifNull((SELECT count() "
     5866 620b38f91780e021 "WITH ifNull((SELECT count() "
     5866 83938c21dd884037 "WITH ifNull((SELECT count() "
+    7820 c6c07a6aeabf02b3 "--pulsusdb-external-tables-7"
   explained ["[] [(19af212f500, 3ff0000000000000), (19af21df180, 3ff0000000000000), (19af228ee00, 3ff0000000000000)]"] Annotations { index: {}, items: [] }
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
@@ -1322,24 +1176,23 @@
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    stage pushed_aggregate [218ce25cefa0d8e6] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
+    stage rollup_piece [f533007e80e548d5] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
+    stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
     stage rollup_piece [d3c9483a9db04c1a] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
     stage rollup_piece [035360a0231218cc] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
-    stage rollup_piece [f533007e80e548d5] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup true started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
     undetermined selector 2: what it sends after this statement depends on its rows
-    requests, plain and explained: (3, 0) (3, 0)
+    undetermined node 0: its selectors are read again if this statement's rows decline it
+    requests, plain and explained: (4, 0) (4, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 904b1fe2127d1be8 620b38f91780e021 83938c21dd884037 | 
-    plain's first round is the listing: true
+    plain's rounds: 904b1fe2127d1be8 c6c07a6aeabf02b3 | 620b38f91780e021 83938c21dd884037
+    plain's first round is the listing: false
     budget 9: Ok(()); Ok(())
     budget 8: Err(QueryTooBroad(MetricSamples { cap: 8 })); Err(QueryTooBroad(MetricSamples { cap: 8 }))
   explain-only requests (0, 0)
-    listed 5866 83938c21dd884037 "WITH ifNull((SELECT count() "
-    listed 5866 620b38f91780e021 "WITH ifNull((SELECT count() "
+    listed 6061 98d12599a532acba "WITH 1764984960000 AS grid_s"
     listed 2833 904b1fe2127d1be8 "WITH ifNull((SELECT count() "
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
@@ -1348,19 +1201,17 @@
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    stage rollup_piece [d3c9483a9db04c1a] None
-    stage rollup_piece [035360a0231218cc] None
+    stage pushed_aggregate [218ce25cefa0d8e6] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
     stage rollup_piece [f533007e80e548d5] None
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
     undetermined selector 2: what it sends after this statement depends on its rows
+    undetermined node 0: its selectors are read again if this statement's rows decline it
   to 3441: the modes as at its first: true
   from 3442: answers, charge 9
     3441 0e121044c9eaab31 "WITH ifNull((SELECT count() "
     5866 620b38f91780e021 "WITH ifNull((SELECT count() "
     5866 83938c21dd884037 "WITH ifNull((SELECT count() "
+    7820 c6c07a6aeabf02b3 "--pulsusdb-external-tables-7"
   explained ["[] [(19af212f500, 3ff0000000000000), (19af21df180, 3ff0000000000000), (19af228ee00, 3ff0000000000000)]"] Annotations { index: {}, items: [] }
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
@@ -1369,24 +1220,23 @@
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    stage pushed_aggregate [218ce25cefa0d8e6] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
+    stage rollup_piece [568023d4111eeaa8] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
+    stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
     stage rollup_piece [d3c9483a9db04c1a] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
     stage rollup_piece [035360a0231218cc] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
-    stage rollup_piece [568023d4111eeaa8] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup true started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
     undetermined selector 2: what it sends after this statement depends on its rows
-    requests, plain and explained: (3, 0) (3, 0)
+    undetermined node 0: its selectors are read again if this statement's rows decline it
+    requests, plain and explained: (4, 0) (4, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 0e121044c9eaab31 620b38f91780e021 83938c21dd884037 | 
-    plain's first round is the listing: true
+    plain's rounds: 0e121044c9eaab31 c6c07a6aeabf02b3 | 620b38f91780e021 83938c21dd884037
+    plain's first round is the listing: false
     budget 9: Ok(()); Ok(())
     budget 8: Err(QueryTooBroad(MetricSamples { cap: 8 })); Err(QueryTooBroad(MetricSamples { cap: 8 }))
   explain-only requests (0, 0)
-    listed 5866 83938c21dd884037 "WITH ifNull((SELECT count() "
-    listed 5866 620b38f91780e021 "WITH ifNull((SELECT count() "
+    listed 6061 98d12599a532acba "WITH 1764984960000 AS grid_s"
     listed 3441 0e121044c9eaab31 "WITH ifNull((SELECT count() "
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
@@ -1395,19 +1245,17 @@
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    stage rollup_piece [d3c9483a9db04c1a] None
-    stage rollup_piece [035360a0231218cc] None
+    stage pushed_aggregate [218ce25cefa0d8e6] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
     stage rollup_piece [568023d4111eeaa8] None
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
     undetermined selector 2: what it sends after this statement depends on its rows
+    undetermined node 0: its selectors are read again if this statement's rows decline it
   to 3669: the modes as at its first: true
   from 3670: answers, charge 9
     3441 0e121044c9eaab31 "WITH ifNull((SELECT count() "
     3669 c121e9d21a8681d5 "WITH ifNull((SELECT count() "
     3669 df3eb2f2be09a598 "WITH ifNull((SELECT count() "
+    7820 c6c07a6aeabf02b3 "--pulsusdb-external-tables-7"
   explained [] Annotations { index: {}, items: [] }
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
@@ -1416,24 +1264,23 @@
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    stage pushed_aggregate [218ce25cefa0d8e6] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
+    stage rollup_piece [568023d4111eeaa8] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
+    stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
     stage rollup_piece [09b062d46b374c69] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
     stage rollup_piece [69d06962a17fedc0] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
-    stage rollup_piece [568023d4111eeaa8] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup true started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
     undetermined selector 2: what it sends after this statement depends on its rows
-    requests, plain and explained: (3, 0) (3, 0)
+    undetermined node 0: its selectors are read again if this statement's rows decline it
+    requests, plain and explained: (4, 0) (4, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 0e121044c9eaab31 c121e9d21a8681d5 df3eb2f2be09a598 | 
-    plain's first round is the listing: true
+    plain's rounds: 0e121044c9eaab31 c6c07a6aeabf02b3 | c121e9d21a8681d5 df3eb2f2be09a598
+    plain's first round is the listing: false
     budget 9: Ok(()); Ok(())
     budget 8: Err(QueryTooBroad(MetricSamples { cap: 8 })); Err(QueryTooBroad(MetricSamples { cap: 8 }))
   explain-only requests (0, 0)
-    listed 3669 df3eb2f2be09a598 "WITH ifNull((SELECT count() "
-    listed 3669 c121e9d21a8681d5 "WITH ifNull((SELECT count() "
+    listed 6061 98d12599a532acba "WITH 1764984960000 AS grid_s"
     listed 3441 0e121044c9eaab31 "WITH ifNull((SELECT count() "
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
@@ -1442,19 +1289,17 @@
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    stage rollup_piece [09b062d46b374c69] None
-    stage rollup_piece [69d06962a17fedc0] None
+    stage pushed_aggregate [218ce25cefa0d8e6] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
     stage rollup_piece [568023d4111eeaa8] None
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
     undetermined selector 2: what it sends after this statement depends on its rows
+    undetermined node 0: its selectors are read again if this statement's rows decline it
   to 4068: the modes as at its first: true
   from 4069: answers, charge 9
     3441 0e121044c9eaab31 "WITH ifNull((SELECT count() "
     4068 a33611f66bbecf7d "WITH ifNull((SELECT count() "
     4068 a39f187175d84fe7 "WITH ifNull((SELECT count() "
+    7820 c6c07a6aeabf02b3 "--pulsusdb-external-tables-7"
   explained [] Annotations { index: {}, items: [] }
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
@@ -1463,24 +1308,23 @@
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    stage pushed_aggregate [218ce25cefa0d8e6] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
+    stage rollup_piece [568023d4111eeaa8] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
+    stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
     stage rollup_piece [9cbbd0b283fe51c8] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
     stage rollup_piece [dd080dafd4144405] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
-    stage rollup_piece [568023d4111eeaa8] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup true started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
     undetermined selector 2: what it sends after this statement depends on its rows
-    requests, plain and explained: (3, 0) (3, 0)
+    undetermined node 0: its selectors are read again if this statement's rows decline it
+    requests, plain and explained: (4, 0) (4, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 0e121044c9eaab31 a33611f66bbecf7d a39f187175d84fe7 | 
-    plain's first round is the listing: true
+    plain's rounds: 0e121044c9eaab31 c6c07a6aeabf02b3 | a33611f66bbecf7d a39f187175d84fe7
+    plain's first round is the listing: false
     budget 9: Ok(()); Ok(())
     budget 8: Err(QueryTooBroad(MetricSamples { cap: 8 })); Err(QueryTooBroad(MetricSamples { cap: 8 }))
   explain-only requests (0, 0)
-    listed 4068 a33611f66bbecf7d "WITH ifNull((SELECT count() "
-    listed 4068 a39f187175d84fe7 "WITH ifNull((SELECT count() "
+    listed 6061 98d12599a532acba "WITH 1764984960000 AS grid_s"
     listed 3441 0e121044c9eaab31 "WITH ifNull((SELECT count() "
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
@@ -1489,98 +1333,7 @@
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    stage rollup_piece [9cbbd0b283fe51c8] None
-    stage rollup_piece [dd080dafd4144405] None
-    stage rollup_piece [568023d4111eeaa8] None
-    metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
-    undetermined selector 2: what it sends after this statement depends on its rows
-  to 14145: the modes as at its first: true
-  from 14146: answers, charge 10
-    14145 4beffac7ced73f7d "WITH 1764984960000 AS grid_s"
-    3441 0e121044c9eaab31 "WITH ifNull((SELECT count() "
-    4068 a33611f66bbecf7d "WITH ifNull((SELECT count() "
-    4068 a39f187175d84fe7 "WITH ifNull((SELECT count() "
-  explained [] Annotations { index: {}, items: [] }
-    stage rollup_lattice [] Some("lattice 12m on the request's steps")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage series_resolution [label cache: 1 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage pushed_aggregate [d6a41f510e3777d0] None
-    stage rollup_piece [568023d4111eeaa8] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
-    stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
-    stage rollup_piece [9cbbd0b283fe51c8] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
-    stage rollup_piece [dd080dafd4144405] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
-    metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup true started true plans 5319210a0fc63fb6
-    undetermined selector 2: what it sends after this statement depends on its rows
-    undetermined node 0: its selectors are read again if this statement's rows decline it
-    requests, plain and explained: (4, 0) (4, 0)
-    plain answers the same: true
-    sent as plain: true
-    plain's rounds: 4beffac7ced73f7d 0e121044c9eaab31 | a33611f66bbecf7d a39f187175d84fe7
-    plain's first round is the listing: true
-    budget 10: Ok(()); Ok(())
-    budget 9: Err(QueryTooBroad(MetricSamples { cap: 9 })); Err(QueryTooBroad(MetricSamples { cap: 9 }))
-  explain-only requests (0, 0)
-    listed 14145 4beffac7ced73f7d "WITH 1764984960000 AS grid_s"
-    listed 3441 0e121044c9eaab31 "WITH ifNull((SELECT count() "
-    stage rollup_lattice [] Some("lattice 12m on the request's steps")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage series_resolution [label cache: 1 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage pushed_aggregate [d6a41f510e3777d0] None
-    stage rollup_piece [568023d4111eeaa8] None
-    metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 2: what it sends after this statement depends on its rows
-    undetermined node 0: its selectors are read again if this statement's rows decline it
-  to 14240: the modes as at its first: true
-  from 14241: answers, charge 10
-    14240 b2c7b630b61e4b0c "WITH 1764984960000 AS grid_s"
-    3441 0e121044c9eaab31 "WITH ifNull((SELECT count() "
-    4068 a33611f66bbecf7d "WITH ifNull((SELECT count() "
-    4068 a39f187175d84fe7 "WITH ifNull((SELECT count() "
-  explained [] Annotations { index: {}, items: [] }
-    stage rollup_lattice [] Some("lattice 12m on the request's steps")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage series_resolution [label cache: 1 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage pushed_aggregate [2c3e0739c070608a] None
-    stage rollup_piece [568023d4111eeaa8] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
-    stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
-    stage rollup_piece [9cbbd0b283fe51c8] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
-    stage rollup_piece [dd080dafd4144405] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
-    metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup true started true plans 5319210a0fc63fb6
-    undetermined selector 2: what it sends after this statement depends on its rows
-    undetermined node 0: its selectors are read again if this statement's rows decline it
-    requests, plain and explained: (4, 0) (4, 0)
-    plain answers the same: true
-    sent as plain: true
-    plain's rounds: b2c7b630b61e4b0c 0e121044c9eaab31 | a33611f66bbecf7d a39f187175d84fe7
-    plain's first round is the listing: true
-    budget 10: Ok(()); Ok(())
-    budget 9: Err(QueryTooBroad(MetricSamples { cap: 9 })); Err(QueryTooBroad(MetricSamples { cap: 9 }))
-  explain-only requests (0, 0)
-    listed 14240 b2c7b630b61e4b0c "WITH 1764984960000 AS grid_s"
-    listed 3441 0e121044c9eaab31 "WITH ifNull((SELECT count() "
-    stage rollup_lattice [] Some("lattice 12m on the request's steps")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage series_resolution [label cache: 1 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage pushed_aggregate [2c3e0739c070608a] None
+    stage pushed_aggregate [218ce25cefa0d8e6] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
     stage rollup_piece [568023d4111eeaa8] None
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
     undetermined selector 2: what it sends after this statement depends on its rows
@@ -1590,6 +1343,7 @@
     5896 2522d0486b79f127 "WITH ifNull((SELECT count() "
     5896 8da383f0b03b9b6d "WITH ifNull((SELECT count() "
     5896 f10ce298325282d2 "WITH ifNull((SELECT count() "
+    7826 e848f7b1d1078ca5 "--pulsusdb-external-tables-7"
   explained ["[] [(19af212f500, 3ff0000000000000), (19af21df180, 3ff0000000000000), (19af228ee00, 3ff0000000000000)]", "[(\"i\", \"0\"), (\"job\", \"x\")] [(19af212f500, 3ff0000000000000), (19af21df180, 3ff0000000000000), (19af228ee00, 3ff0000000000000)]"] Annotations { index: {}, items: [] }
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
@@ -1598,25 +1352,24 @@
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    stage pushed_aggregate [e780ccfcfee5e49f] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
+    stage rollup_piece [51ad87212a2d8c70] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
+    stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
     stage rollup_piece [24c5f3e80d5429a3] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
     stage rollup_piece [e1aa2ef87d8dbdc9] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
-    stage rollup_piece [51ad87212a2d8c70] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup true started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
     undetermined selector 2: what it sends after this statement depends on its rows
-    requests, plain and explained: (3, 0) (3, 0)
+    undetermined node 0: its selectors are read again if this statement's rows decline it
+    requests, plain and explained: (4, 0) (4, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 2522d0486b79f127 8da383f0b03b9b6d f10ce298325282d2 | 
-    plain's first round is the listing: true
+    plain's rounds: 2522d0486b79f127 e848f7b1d1078ca5 | 8da383f0b03b9b6d f10ce298325282d2
+    plain's first round is the listing: false
     budget 9: Ok(()); Ok(())
     budget 8: Err(QueryTooBroad(MetricSamples { cap: 8 })); Err(QueryTooBroad(MetricSamples { cap: 8 }))
   explain-only requests (0, 0)
+    listed 6067 61897a5633cd64f4 "WITH 1764984960000 AS grid_s"
     listed 5896 2522d0486b79f127 "WITH ifNull((SELECT count() "
-    listed 5896 8da383f0b03b9b6d "WITH ifNull((SELECT count() "
-    listed 5896 f10ce298325282d2 "WITH ifNull((SELECT count() "
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
@@ -1624,19 +1377,17 @@
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    stage rollup_piece [24c5f3e80d5429a3] None
-    stage rollup_piece [e1aa2ef87d8dbdc9] None
+    stage pushed_aggregate [e780ccfcfee5e49f] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
     stage rollup_piece [51ad87212a2d8c70] None
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
     undetermined selector 2: what it sends after this statement depends on its rows
+    undetermined node 0: its selectors are read again if this statement's rows decline it
   to 2841: the modes as at its first: true
   from 2842: answers, charge 9
     2841 22a7b491865bee74 "WITH ifNull((SELECT count() "
     5896 8da383f0b03b9b6d "WITH ifNull((SELECT count() "
     5896 f10ce298325282d2 "WITH ifNull((SELECT count() "
+    7826 e848f7b1d1078ca5 "--pulsusdb-external-tables-7"
   explained ["[] [(19af212f500, 3ff0000000000000), (19af21df180, 3ff0000000000000), (19af228ee00, 3ff0000000000000)]"] Annotations { index: {}, items: [] }
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
@@ -1645,24 +1396,23 @@
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    stage pushed_aggregate [e780ccfcfee5e49f] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
+    stage rollup_piece [b597a97129038399] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
+    stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
     stage rollup_piece [24c5f3e80d5429a3] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
     stage rollup_piece [e1aa2ef87d8dbdc9] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
-    stage rollup_piece [b597a97129038399] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup true started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
     undetermined selector 2: what it sends after this statement depends on its rows
-    requests, plain and explained: (3, 0) (3, 0)
+    undetermined node 0: its selectors are read again if this statement's rows decline it
+    requests, plain and explained: (4, 0) (4, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 22a7b491865bee74 8da383f0b03b9b6d f10ce298325282d2 | 
-    plain's first round is the listing: true
+    plain's rounds: 22a7b491865bee74 e848f7b1d1078ca5 | 8da383f0b03b9b6d f10ce298325282d2
+    plain's first round is the listing: false
     budget 9: Ok(()); Ok(())
     budget 8: Err(QueryTooBroad(MetricSamples { cap: 8 })); Err(QueryTooBroad(MetricSamples { cap: 8 }))
   explain-only requests (0, 0)
-    listed 5896 8da383f0b03b9b6d "WITH ifNull((SELECT count() "
-    listed 5896 f10ce298325282d2 "WITH ifNull((SELECT count() "
+    listed 6067 61897a5633cd64f4 "WITH 1764984960000 AS grid_s"
     listed 2841 22a7b491865bee74 "WITH ifNull((SELECT count() "
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
@@ -1671,19 +1421,17 @@
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    stage rollup_piece [24c5f3e80d5429a3] None
-    stage rollup_piece [e1aa2ef87d8dbdc9] None
+    stage pushed_aggregate [e780ccfcfee5e49f] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
     stage rollup_piece [b597a97129038399] None
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
     undetermined selector 2: what it sends after this statement depends on its rows
+    undetermined node 0: its selectors are read again if this statement's rows decline it
   to 3449: the modes as at its first: true
   from 3450: answers, charge 9
     3449 e9d7530c1ee168bd "WITH ifNull((SELECT count() "
     5896 8da383f0b03b9b6d "WITH ifNull((SELECT count() "
     5896 f10ce298325282d2 "WITH ifNull((SELECT count() "
+    7826 e848f7b1d1078ca5 "--pulsusdb-external-tables-7"
   explained ["[] [(19af212f500, 3ff0000000000000), (19af21df180, 3ff0000000000000), (19af228ee00, 3ff0000000000000)]"] Annotations { index: {}, items: [] }
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
@@ -1692,24 +1440,23 @@
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    stage pushed_aggregate [e780ccfcfee5e49f] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
+    stage rollup_piece [bc7d0f30369846fb] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
+    stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
     stage rollup_piece [24c5f3e80d5429a3] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
     stage rollup_piece [e1aa2ef87d8dbdc9] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
-    stage rollup_piece [bc7d0f30369846fb] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup true started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
     undetermined selector 2: what it sends after this statement depends on its rows
-    requests, plain and explained: (3, 0) (3, 0)
+    undetermined node 0: its selectors are read again if this statement's rows decline it
+    requests, plain and explained: (4, 0) (4, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: e9d7530c1ee168bd 8da383f0b03b9b6d f10ce298325282d2 | 
-    plain's first round is the listing: true
+    plain's rounds: e9d7530c1ee168bd e848f7b1d1078ca5 | 8da383f0b03b9b6d f10ce298325282d2
+    plain's first round is the listing: false
     budget 9: Ok(()); Ok(())
     budget 8: Err(QueryTooBroad(MetricSamples { cap: 8 })); Err(QueryTooBroad(MetricSamples { cap: 8 }))
   explain-only requests (0, 0)
-    listed 5896 8da383f0b03b9b6d "WITH ifNull((SELECT count() "
-    listed 5896 f10ce298325282d2 "WITH ifNull((SELECT count() "
+    listed 6067 61897a5633cd64f4 "WITH 1764984960000 AS grid_s"
     listed 3449 e9d7530c1ee168bd "WITH ifNull((SELECT count() "
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
@@ -1718,19 +1465,17 @@
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    stage rollup_piece [24c5f3e80d5429a3] None
-    stage rollup_piece [e1aa2ef87d8dbdc9] None
+    stage pushed_aggregate [e780ccfcfee5e49f] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
     stage rollup_piece [bc7d0f30369846fb] None
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
     undetermined selector 2: what it sends after this statement depends on its rows
+    undetermined node 0: its selectors are read again if this statement's rows decline it
   to 3677: the modes as at its first: true
   from 3678: answers, charge 9
     3449 e9d7530c1ee168bd "WITH ifNull((SELECT count() "
     3677 05d1ada45b314cc5 "WITH ifNull((SELECT count() "
     3677 d877f0c539496b4f "WITH ifNull((SELECT count() "
+    7826 e848f7b1d1078ca5 "--pulsusdb-external-tables-7"
   explained [] Annotations { index: {}, items: [] }
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
@@ -1739,24 +1484,23 @@
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    stage pushed_aggregate [e780ccfcfee5e49f] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
+    stage rollup_piece [bc7d0f30369846fb] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
+    stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
     stage rollup_piece [7a3f2e821c06799b] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
     stage rollup_piece [90cd4e43010465f8] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
-    stage rollup_piece [bc7d0f30369846fb] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup true started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
     undetermined selector 2: what it sends after this statement depends on its rows
-    requests, plain and explained: (3, 0) (3, 0)
+    undetermined node 0: its selectors are read again if this statement's rows decline it
+    requests, plain and explained: (4, 0) (4, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: e9d7530c1ee168bd 05d1ada45b314cc5 d877f0c539496b4f | 
-    plain's first round is the listing: true
+    plain's rounds: e9d7530c1ee168bd e848f7b1d1078ca5 | 05d1ada45b314cc5 d877f0c539496b4f
+    plain's first round is the listing: false
     budget 9: Ok(()); Ok(())
     budget 8: Err(QueryTooBroad(MetricSamples { cap: 8 })); Err(QueryTooBroad(MetricSamples { cap: 8 }))
   explain-only requests (0, 0)
-    listed 3677 05d1ada45b314cc5 "WITH ifNull((SELECT count() "
-    listed 3677 d877f0c539496b4f "WITH ifNull((SELECT count() "
+    listed 6067 61897a5633cd64f4 "WITH 1764984960000 AS grid_s"
     listed 3449 e9d7530c1ee168bd "WITH ifNull((SELECT count() "
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
@@ -1765,19 +1509,17 @@
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    stage rollup_piece [7a3f2e821c06799b] None
-    stage rollup_piece [90cd4e43010465f8] None
+    stage pushed_aggregate [e780ccfcfee5e49f] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
     stage rollup_piece [bc7d0f30369846fb] None
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
     undetermined selector 2: what it sends after this statement depends on its rows
+    undetermined node 0: its selectors are read again if this statement's rows decline it
   to 4076: the modes as at its first: true
   from 4077: answers, charge 9
     3449 e9d7530c1ee168bd "WITH ifNull((SELECT count() "
     4076 e0b5b4c7dce73931 "WITH ifNull((SELECT count() "
     4076 eefbc87ce797d306 "WITH ifNull((SELECT count() "
+    7826 e848f7b1d1078ca5 "--pulsusdb-external-tables-7"
   explained [] Annotations { index: {}, items: [] }
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
@@ -1786,24 +1528,23 @@
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    stage pushed_aggregate [e780ccfcfee5e49f] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
+    stage rollup_piece [bc7d0f30369846fb] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
+    stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
     stage rollup_piece [d74ef83526eaa117] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
     stage rollup_piece [f44926942596850d] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
-    stage rollup_piece [bc7d0f30369846fb] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup true started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
     undetermined selector 2: what it sends after this statement depends on its rows
-    requests, plain and explained: (3, 0) (3, 0)
+    undetermined node 0: its selectors are read again if this statement's rows decline it
+    requests, plain and explained: (4, 0) (4, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: e9d7530c1ee168bd e0b5b4c7dce73931 eefbc87ce797d306 | 
-    plain's first round is the listing: true
+    plain's rounds: e9d7530c1ee168bd e848f7b1d1078ca5 | e0b5b4c7dce73931 eefbc87ce797d306
+    plain's first round is the listing: false
     budget 9: Ok(()); Ok(())
     budget 8: Err(QueryTooBroad(MetricSamples { cap: 8 })); Err(QueryTooBroad(MetricSamples { cap: 8 }))
   explain-only requests (0, 0)
-    listed 4076 eefbc87ce797d306 "WITH ifNull((SELECT count() "
-    listed 4076 e0b5b4c7dce73931 "WITH ifNull((SELECT count() "
+    listed 6067 61897a5633cd64f4 "WITH 1764984960000 AS grid_s"
     listed 3449 e9d7530c1ee168bd "WITH ifNull((SELECT count() "
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
@@ -1812,98 +1553,7 @@
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    stage rollup_piece [d74ef83526eaa117] None
-    stage rollup_piece [f44926942596850d] None
-    stage rollup_piece [bc7d0f30369846fb] None
-    metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
-    undetermined selector 2: what it sends after this statement depends on its rows
-  to 14153: the modes as at its first: true
-  from 14154: answers, charge 10
-    14153 656f0ae54acc9f3c "WITH 1764984960000 AS grid_s"
-    3449 e9d7530c1ee168bd "WITH ifNull((SELECT count() "
-    4076 e0b5b4c7dce73931 "WITH ifNull((SELECT count() "
-    4076 eefbc87ce797d306 "WITH ifNull((SELECT count() "
-  explained [] Annotations { index: {}, items: [] }
-    stage rollup_lattice [] Some("lattice 12m on the request's steps")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage series_resolution [label cache: 1 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage pushed_aggregate [f938cafe5e0669fd] None
-    stage rollup_piece [bc7d0f30369846fb] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
-    stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
-    stage rollup_piece [d74ef83526eaa117] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
-    stage rollup_piece [f44926942596850d] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
-    metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup true started true plans 5319210a0fc63fb6
-    undetermined selector 2: what it sends after this statement depends on its rows
-    undetermined node 0: its selectors are read again if this statement's rows decline it
-    requests, plain and explained: (4, 0) (4, 0)
-    plain answers the same: true
-    sent as plain: true
-    plain's rounds: 656f0ae54acc9f3c e9d7530c1ee168bd | e0b5b4c7dce73931 eefbc87ce797d306
-    plain's first round is the listing: true
-    budget 10: Ok(()); Ok(())
-    budget 9: Err(QueryTooBroad(MetricSamples { cap: 9 })); Err(QueryTooBroad(MetricSamples { cap: 9 }))
-  explain-only requests (0, 0)
-    listed 14153 656f0ae54acc9f3c "WITH 1764984960000 AS grid_s"
-    listed 3449 e9d7530c1ee168bd "WITH ifNull((SELECT count() "
-    stage rollup_lattice [] Some("lattice 12m on the request's steps")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage series_resolution [label cache: 1 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage pushed_aggregate [f938cafe5e0669fd] None
-    stage rollup_piece [bc7d0f30369846fb] None
-    metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 2: what it sends after this statement depends on its rows
-    undetermined node 0: its selectors are read again if this statement's rows decline it
-  to 14248: the modes as at its first: true
-  from 14249: answers, charge 10
-    14248 021ac3ecb5547dff "WITH 1764984960000 AS grid_s"
-    3449 e9d7530c1ee168bd "WITH ifNull((SELECT count() "
-    4076 e0b5b4c7dce73931 "WITH ifNull((SELECT count() "
-    4076 eefbc87ce797d306 "WITH ifNull((SELECT count() "
-  explained [] Annotations { index: {}, items: [] }
-    stage rollup_lattice [] Some("lattice 12m on the request's steps")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage series_resolution [label cache: 1 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage pushed_aggregate [f65f080aa60dfd18] None
-    stage rollup_piece [bc7d0f30369846fb] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
-    stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
-    stage rollup_piece [d74ef83526eaa117] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
-    stage rollup_piece [f44926942596850d] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
-    metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup true started true plans 5319210a0fc63fb6
-    undetermined selector 2: what it sends after this statement depends on its rows
-    undetermined node 0: its selectors are read again if this statement's rows decline it
-    requests, plain and explained: (4, 0) (4, 0)
-    plain answers the same: true
-    sent as plain: true
-    plain's rounds: 021ac3ecb5547dff e9d7530c1ee168bd | e0b5b4c7dce73931 eefbc87ce797d306
-    plain's first round is the listing: true
-    budget 10: Ok(()); Ok(())
-    budget 9: Err(QueryTooBroad(MetricSamples { cap: 9 })); Err(QueryTooBroad(MetricSamples { cap: 9 }))
-  explain-only requests (0, 0)
-    listed 14248 021ac3ecb5547dff "WITH 1764984960000 AS grid_s"
-    listed 3449 e9d7530c1ee168bd "WITH ifNull((SELECT count() "
-    stage rollup_lattice [] Some("lattice 12m on the request's steps")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage series_resolution [label cache: 1 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage pushed_aggregate [f65f080aa60dfd18] None
+    stage pushed_aggregate [e780ccfcfee5e49f] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
     stage rollup_piece [bc7d0f30369846fb] None
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
     undetermined selector 2: what it sends after this statement depends on its rows

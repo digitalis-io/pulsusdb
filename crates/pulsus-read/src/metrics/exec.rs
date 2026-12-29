@@ -12285,15 +12285,20 @@ mod routed_form_tests {
     }
 }
 
-/// **U-P2-3 (issue #989 step P2)**: a verdict row's error is the
-/// evaluator's own text, by kind and side.
+/// Where each decision of the read loop has its one place.
 #[cfg(test)]
 pub(super) mod verdict_tests {
 
     /// The functions `needle` occurs in, in order, its own `fn` aside.
     pub(in crate::metrics) fn homes(hay: &str, needle: &str) -> Vec<String> {
+        // A definition is no use, whether the needle starts at the name or at
+        // the blank before it.
+        let defines = |at: usize| {
+            let before = &hay[..at];
+            before.ends_with("fn ") || (needle.starts_with(' ') && before.ends_with("fn"))
+        };
         hay.match_indices(needle)
-            .filter(|(at, _)| !hay[..*at].ends_with("fn "))
+            .filter(|(at, _)| !defines(*at))
             .map(|(at, _)| {
                 let head = &hay[..at];
                 let from = head
