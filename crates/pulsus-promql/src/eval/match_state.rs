@@ -17,7 +17,7 @@ use super::binop::{
 use super::ordinals::{AddressMap, NONE, Pairs, weak};
 use crate::annotations::Annotations;
 use crate::error::PromqlError;
-use crate::plan::{BinOp, Group, KeptLabels, Matching, SetOp};
+use crate::plan::{BinOp, Group, KeptLabels, Matching, SetOp, result_has};
 use crate::value::{InstantSample, Labels};
 
 /// Whether a node's signature depends only on its label sets: not
@@ -444,7 +444,7 @@ fn pair_name(ctx: &Ctx<'_>, ls: &InstantSample, rs: &InstantSample) -> Option<St
     if let Some(include) = ctx.include
         && include.iter().any(|l| l == "__name__")
     {
-        name = rs.metric_name.clone().filter(|n| !n.is_empty());
+        name = rs.metric_name.clone().filter(|name| result_has(name));
     }
     name
 }
@@ -467,10 +467,10 @@ fn group_labels(ctx: &Ctx<'_>, ls: &InstantSample, rs: &InstantSample) -> Labels
         if ln == "__name__" {
             continue;
         }
-        if let Some(v) = rs.labels.get(ln)
-            && !v.is_empty()
+        if let Some(value) = rs.labels.get(ln)
+            && result_has(value)
         {
-            labels.set(ln.clone(), v.to_string());
+            labels.set(ln.clone(), value.to_string());
         }
     }
     drop_empty(&mut labels);

@@ -572,10 +572,10 @@ pub(crate) fn reference_identity_key(labels: &Labels, metric_name: Option<&str>)
     let mut pairs: Vec<(&str, &str)> = labels
         .0
         .iter()
-        .filter(|(_, v)| !v.is_empty())
+        .filter(|(_, value)| result_has(value))
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    if let Some(name) = metric_name.filter(|n| !n.is_empty()) {
+    if let Some(name) = metric_name.filter(|name| result_has(name)) {
         pairs.push(("__name__", name));
     }
     pairs.sort_unstable();
@@ -759,13 +759,13 @@ fn emit_pair(
                 // Plan v2 D2: `group_left(__name__)` copies the one
                 // side's name through the metric-name channel, never a
                 // `Labels` entry (that type's own invariant).
-                metric_name = rs.metric_name.clone().filter(|n| !n.is_empty());
-            } else if let Some(v) = rs.labels.get(ln)
+                metric_name = rs.metric_name.clone().filter(|name| result_has(name));
+            } else if let Some(value) = rs.labels.get(ln)
                 // Upstream `rhs.Get(ln)` treats an empty value as absent
                 // (`if v != ""`).
-                && !v.is_empty()
+                && result_has(value)
             {
-                labels.set(ln.clone(), v.to_string());
+                labels.set(ln.clone(), value.to_string());
             }
         }
     }
