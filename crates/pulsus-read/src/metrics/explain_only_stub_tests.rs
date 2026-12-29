@@ -14265,7 +14265,7 @@ mod shapes {
                 "count by (i) (m)",
                 Fixture::Level(fixture_d()),
                 at(ROUTED_END),
-                vec![Routed],
+                vec![LevelLeaf],
             ),
             (
                 20,
@@ -14383,11 +14383,10 @@ mod shapes {
     }
 
     /// **T-P4b-5**: `choose` for a grouped instant read's selector: a level
-    /// arm over the cache's list on a range grid is the level node; the raw
-    /// arm over a list is the raw push; a level arm over a lookup, and a
-    /// level arm on a one-point grid, keep the routed read.
+    /// arm, over the cache's list or a lookup, at many steps or one, is the
+    /// level node; the raw arm over a list is the raw push.
     #[tokio::test(flavor = "multi_thread")]
-    async fn t_p4b_5_a_level_list_on_a_range_grid_is_the_level_node() {
+    async fn t_p4b_5_a_level_arm_is_the_level_node() {
         use ShapeKind::*;
         let cases = [
             (
@@ -14412,7 +14411,7 @@ mod shapes {
                 "count by (i) (m)",
                 Fixture::Level(fixture_d()),
                 at(ROUTED_END),
-                Routed,
+                LevelLeaf,
             ),
         ];
         let mut failures = Vec::new();

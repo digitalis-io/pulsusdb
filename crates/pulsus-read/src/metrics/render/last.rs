@@ -23,7 +23,7 @@ use super::grouped::{
 use super::names::{Col, Set, member};
 use super::routed::last_events;
 use super::sample;
-use super::stages::{FoldSql, NODE_HISTOGRAMS, Points, by_step, sent};
+use super::stages::{FoldSql, NODE_HISTOGRAMS, Points, by_step, on_grid, sent};
 use super::tenancy::{TenantLit, level_markers, level_rows, sql_text, table_read};
 
 /// The step of what is gathered of a group's only series: past every grid's.
@@ -53,13 +53,20 @@ fn readings(side: &SideSql<'_>, hist_samples_table: &str) -> Readings {
         let events = last_events();
         // The run rows are read by the same scan, so the replica that answers
         // a shard's rows answers its point.
-        let (shard, markers, points) = match level.built {
-            Some(BuiltCut { shard, .. }) => (
+        let BuiltCut { shard, shards } = level.built;
+        let told = side.tells_built();
+        let (shard, markers, points) = match told {
+            true => (
                 shard,
                 format!("\n     OR {}", level_markers(lo, level.markers_hi)),
                 format!("if(kind = 0, {events}, [(t_end, 0., toUInt8(0), row_shard)])"),
             ),
-            None => ("0", String::new(), events),
+            false => ("0", String::new(), events),
+        };
+        // A shard can be built further than the window's end.
+        let until = match side.grid.one_window {
+            true => "\nWHERE ts <= grid_start",
+            false => "",
         };
         return Readings {
             rows: sql_text(format_args!(
@@ -69,15 +76,13 @@ FROM (
   FROM {from}
   WHERE {rows}{markers}
 )
-ARRAY JOIN {points} AS p",
+ARRAY JOIN {points} AS p{until}",
                 from = table.from(),
                 rows = level_rows(table.org(), (lo, hi), set),
             )),
             columns: "ts, y, stale, shard",
             histograms: false,
-            built: level
-                .built
-                .map(|cut| built_point_sql("shard", "ts", "num = 0", cut.shards, lo)),
+            built: told.then(|| built_point_sql("shard", "ts", "num = 0", shards, lo)),
         };
     }
     let (lo, hi) = range_window(side.grid, side.range_ms);
@@ -143,6 +148,11 @@ fn covered(readings: &Readings, side: &SideSql<'_>, number: &str) -> String {
             },
             " + ",
         );
+        // Of the run rows, each shard's newest; a series has no shard.
+        let of_shard = match readings.built {
+            Some(_) => ", shard",
+            None => "",
+        };
         return format!(
             "SELECT {number}, {columns_made}ts + {lookback} AS cover_end
 FROM (
@@ -150,7 +160,7 @@ SELECT fingerprint, argMax(({columns}), {latest}) AS last
 FROM (
 {rows}
 )
-GROUP BY fingerprint
+GROUP BY fingerprint{of_shard}
 )"
         );
     }
@@ -359,6 +369,7 @@ pub(super) fn rows(fold: &FoldSql<'_>, number: &str) -> (String, Option<&'static
     });
     let stretches = alone.is_some();
     let Leaf { rows, fact, built } = leaf(fold, &fold.side, number, gather.given, alone);
+    let rows = on_grid(rows, &fold.side, fold.grid);
     let (built, carried) = match &built {
         Some(built) => (format!("toFloat64({built}) AS built, "), " built,"),
         None => (String::new(), ""),
@@ -445,13 +456,14 @@ mod tests {
     ) -> FoldSql<'a> {
         let (points, level) = match at {
             At::Raw(points) => (points, None),
-            At::Level(points, built) => (points, Some(built)),
+            At::Level(points, moving) => (points, Some(moving)),
         };
         let grid = Grid {
             start_ms: START,
             step_ms: 60_000,
             points,
             later_ms: Some(0),
+            one_window: level == Some(false),
         };
         let window = range_window(grid, 300_000);
         let side = SideSql {
@@ -463,15 +475,15 @@ mod tests {
             scale: None,
             grid,
             window,
-            level: level.map(|built| LevelRead {
+            level: level.map(|_| LevelRead {
                 use_: pulsus_promql::RollupUse::Last,
                 table: "metric_samples_60s",
                 res_ms: 60_000,
                 served: window,
-                built: built.then_some(BuiltCut {
+                built: BuiltCut {
                     shard: "_shard_num",
                     shards: 2,
-                }),
+                },
                 markers_hi: window.1,
             }),
         };

@@ -7054,10 +7054,12 @@ async fn t_p7a_l9_a_join_compares_numbers() {
         );
         let sent = pushed.pushed().join("\n");
         let lines: Vec<&str> = sent.lines().collect();
-        // Each read's table of series, named in the line after its source.
+        // Each read's table of series, named in the line after its source;
+        // the read of how far a level is built names none.
         let mut reads: Vec<(&str, bool)> = lines
             .windows(2)
             .filter(|pair| pair[0].contains("FROM metric_samples"))
+            .filter(|pair| !pair[1].contains("fingerprint = 0"))
             .map(|pair| {
                 let table = ["ids_lhs", "ids_rhs"]
                     .into_iter()
@@ -7123,6 +7125,8 @@ enum Told {
     Number(f64),
     Nothing,
 }
+/// A request, and its answer by step.
+type Ask = (String, MetricQueryParams, Vec<(i64, Told)>);
 
 /// **T-P8d-1** (issue #989 step P8d): an answer read at a level for one
 /// window is that of the window ending where the level is built, if that is
@@ -7267,7 +7271,7 @@ async fn t_p8d_1_one_window_at_a_level_ends_where_the_level_does() {
         step_ms: step,
         peer_view: None,
     };
-    let mut asks: Vec<(String, MetricQueryParams, Vec<(i64, Told)>)> = Vec::new();
+    let mut asks: Vec<Ask> = Vec::new();
     for (query, told) in instant {
         asks.push((query.to_string(), at(now), vec![(now, told)]));
     }
@@ -10258,6 +10262,7 @@ fn t1_render(
         step_ms: step,
         points,
         later_ms: Some(0),
+        one_window: points == 1,
     };
     fold_statement(&FoldSql {
         grid,
@@ -10275,10 +10280,10 @@ fn t1_render(
                 table: "metric_samples_720s",
                 res_ms: 720_000,
                 served: (window.0, grid_end.min(window.1)),
-                built: Some(BuiltCut {
+                built: BuiltCut {
                     shard: "1",
                     shards: 1,
-                }),
+                },
                 markers_hi: window.1,
             }),
         },

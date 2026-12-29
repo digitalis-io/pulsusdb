@@ -192,6 +192,17 @@ pub(crate) fn level_markers(lo: i64, markers_hi: i64) -> impl std::fmt::Display 
     })
 }
 
+/// Issue #989 step P8d: a read of those run rows alone, from the table
+/// `level`: they are no tenant's, so it names none.
+pub(crate) fn shared_run_rows(
+    level: &str,
+    lo: i64,
+    markers_hi: i64,
+) -> impl std::fmt::Display + '_ {
+    let markers = level_markers(lo, markers_hi);
+    std::fmt::from_fn(move |formatter| write!(formatter, "FROM {level}\n  WHERE {markers}"))
+}
+
 /// Issue #989 step 6.4a: the number of [`SHARED_MARKERS`]' conjuncts.
 pub(crate) const MARKER_CONJUNCTS: usize = conjuncts(SHARED_MARKERS).0;
 

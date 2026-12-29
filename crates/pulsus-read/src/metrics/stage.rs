@@ -90,8 +90,6 @@ pub enum NodeDecline {
     /// An operand that is a number not worked out beforehand: one that can
     /// change with the step, or `pi()`.
     Parameter,
-    /// A plain metric read at a level for one point.
-    LevelPoint,
 }
 
 /// What [`Stage::of`] says of one aggregate of the query.
@@ -283,10 +281,6 @@ impl Stage {
                 let steps = steps?;
                 let range_ms = params.lookback_ms;
                 let grid = grid_of(selector, params, range_ms).ok_or(NodeDecline::GridOverflow)?;
-                let arm = asked.arm(*id);
-                if matches!(arm, Arm::Level(_)) && !super::exec::over_steps(grid) {
-                    return Err(NodeDecline::LevelPoint);
-                }
                 Ok(Stage::Fold(LeafShape {
                     op,
                     steps,
@@ -298,7 +292,7 @@ impl Stage {
                     range_ms,
                     scale: None,
                     expr_pos,
-                    arm,
+                    arm: asked.arm(*id),
                 }))
             }
             PlanExpr::Binary {

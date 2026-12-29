@@ -87,7 +87,6 @@ impl Planned {
 
 /// One evaluated grid, compiled.
 pub(super) struct CompiledQuery<'q> {
-    pub grid: &'q MetricQueryParams,
     /// Read once; #987's retry reads it.
     pub now_ms: i64,
     /// The planned plan: the routing-off view (D9).
@@ -435,7 +434,6 @@ impl MetricsEngine {
             self.lookback_ms,
         );
         CompiledQuery {
-            grid,
             now_ms,
             raw_plan: planned.plan,
             facts: planned.facts,
@@ -546,7 +544,6 @@ pub(crate) mod tests {
         let mut plan = planned.plan.clone();
         let route = crate::metrics::route::decide(&planned, grid, &mut plan, false, 300_000);
         super::CompiledQuery {
-            grid,
             now_ms: grid.end_ms,
             raw_plan: planned.plan,
             facts: planned.facts,
@@ -924,8 +921,6 @@ pub(crate) mod tests {
     const KIND_LINES: &[&str] = &[
         "metrics/compiled.rs: let width = whole.width.filter(|_| kind == Kind::Range);",
         "metrics/compiled.rs: let res = if kind == Kind::Instant {",
-        "metrics/exec.rs: && kind == Kind::Instant",
-        "metrics/exec.rs: Some(b) if kind == Kind::Range => answered_through(result, b),",
         "metrics/promql_recent.rs: Kind::Instant",
         "metrics/promql_recent.rs: Kind::Instant => (lo, hi, false),",
         "metrics/promql_recent.rs: Kind::Instant => self.count(outcome),",
@@ -936,7 +931,6 @@ pub(crate) mod tests {
         "metrics/promql_recent.rs: Kind::Range => {",
         "metrics/rollup.rs: if super::promql_recent::Kind::of(params.step_ms) != super::promql_recent::Kind::Range {",
         "metrics/route.rs: (Some(lv), Some(width), Some(routes)) if planned.kind == Kind::Range => {",
-        "metrics/route.rs: Some((lv, res)) if planned.kind == Kind::Instant => rollup::build_age_ms(lv, *res),",
         "metrics/route.rs: if kind != Kind::Range",
     ];
     /// U2-10 (c): the lines of `metrics/` that read a step on 0fbee739; step
@@ -970,7 +964,15 @@ pub(crate) mod tests {
         // and a leaf's own grid.
         "metrics/render/stages.rs: step_ms,",
         "metrics/render/stages.rs: step_ms,",
-        "metrics/render/stages.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n\\n{steps}\"",
+        "metrics/render/stages.rs: format!(\"WITH {start} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n\\n{steps}\");",
+        // P8d: whether one window serves the answer, asked of each selector.
+        "metrics/grouped.rs: one_window: one_window(sel, params.step_ms),",
+        "metrics/grouped.rs: pub(super) fn one_window(sel: &pulsus_promql::SelectorSpec, step_ms: i64) -> bool {",
+        "metrics/grouped.rs: sel.data_step(step_ms) == 0",
+        "metrics/exec.rs: if super::grouped::one_window(sel, params.step_ms) =>",
+        "metrics/exec.rs: fn read(&mut self, sel: &SelectorSpec, step_ms: i64, built_ms: i64) {",
+        "metrics/exec.rs: match super::grouped::one_window(sel, step_ms) {",
+        "metrics/exec.rs: built.read(sel, cq.plan.params.step_ms, built_ms);",
         "metrics/promql_cache_peer.rs: key.step_ms,",
         "metrics/promql_cache_peer.rs: let (step_ms, phase_ms, lookback_ms, resolution_ms) = (c.i64()?, c.i64()?, c.i64()?, c.i64()?);",
         "metrics/promql_cache_peer.rs: step_ms = key.step_ms,",

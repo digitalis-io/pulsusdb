@@ -776,6 +776,7 @@ mod tests {
             step_ms: 60_000,
             points: 5,
             later_ms: Some(0),
+            one_window: false,
         }
     }
 
@@ -956,7 +957,10 @@ mod tests {
             table: "metric_samples_60s",
             res_ms: 60_000,
             served: (1_000, 2_000),
-            built: None,
+            built: grouped::BuiltCut {
+                shard: "_shard_num",
+                shards: 2,
+            },
             markers_hi: 2_000,
         };
         let sent = |name| Form::Table { name };
@@ -1396,6 +1400,7 @@ mod tests {
                     step_ms: 60_000,
                     points: 1,
                     later_ms: Some(0),
+                    one_window: true,
                 }
             } else {
                 Grid {
@@ -1403,6 +1408,7 @@ mod tests {
                     step_ms: 60_000,
                     points,
                     later_ms: Some(0),
+                    one_window: false,
                 }
             };
             for (tn, tenant) in &tenants {
@@ -1618,15 +1624,15 @@ mod tests {
                 // builds it: a node with a level always counts its own part,
                 // alone or with another selector's; a node with none counts
                 // nothing, or the others' parts.
-                let level = |built: bool| LevelRead {
+                let level = || LevelRead {
                     use_: pulsus_promql::RollupUse::Counter,
                     table: "metric_samples_720s",
                     res_ms: 720_000,
                     served: (lo - 3_600_000, hi),
-                    built: built.then_some(BuiltCut {
+                    built: BuiltCut {
                         shard: "_shard_num",
                         shards: 2,
-                    }),
+                    },
                     markers_hi: hi,
                 };
                 let counts_of = |own: &[String], with_own: bool, with_other: bool| {
@@ -1644,19 +1650,25 @@ mod tests {
                     ("rate", PushedRangeFn::Rate),
                     ("irate", PushedRangeFn::Irate),
                 ] {
-                    for (bn, built) in [("built", true), ("not built", false)] {
+                    for (bn, one_window) in [("its steps' windows", false), ("one window", true)] {
                         let own = [routed::hist_part(Set::Table(names::TableName::Lhs), rw)];
                         for (cn, wo, wt) in level_counts {
                             for value in [LeafValue::LastReading, LeafValue::Window(func)] {
                                 let parts = counts_of(&own, wo, wt);
-                                let at = Some(level(built));
+                                let one = fold_sql(RangeAggOp::Sum, value, Some(level()));
+                                let side = grouped::SideSql {
+                                    grid: Grid { one_window, ..grid },
+                                    ..one.side
+                                };
                                 put(
                                     format!("fold level {bn} {fname} {value:?} {cn}"),
                                     fold(
                                         &cq,
                                         &stages::FoldSql {
+                                            side,
+                                            built: BuiltLeaves::of_sides(grid, &[Some(side)]),
                                             hist_parts: parts.as_deref(),
-                                            ..fold_sql(RangeAggOp::Sum, value, at)
+                                            ..one
                                         },
                                     ),
                                 );
@@ -1664,9 +1676,8 @@ mod tests {
                         }
                     }
                     // Pairs: each kind of match and of judging it, over one
-                    // read or two, each raw or at a level. The built cut on a
-                    // range grid only.
-                    let at_level = || Some(level(grid.points > 1));
+                    // read or two, each raw or at a level.
+                    let at_level = || Some(level());
                     let matches = [
                         ("one-to-one", None, false),
                         ("group_left", Some(false), false),

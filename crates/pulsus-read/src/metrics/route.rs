@@ -15,8 +15,8 @@ use super::rollup::{self, Lattice, Levels};
 
 /// Stage R's decisions for one evaluated grid.
 pub(super) struct Route {
-    /// The level list is not empty.
-    pub has_levels: bool,
+    /// The level list, when it is not empty.
+    pub levels: Option<Arc<Levels>>,
     /// The range width the whole request's span chooses.
     pub width: Option<i64>,
     /// The lattice the request is read at, when one is.
@@ -34,10 +34,6 @@ pub(super) struct Route {
     pub reads: ReadMix,
     /// How many selectors are read at a level.
     pub routed: usize,
-    /// The width the reads are routed at.
-    pub route_res: Option<i64>,
-    /// Issue #836: how much earlier an instant level read starts its window.
-    pub instant_lead: i64,
     /// Issue #836: the shard count a level's built point is taken over.
     pub shards: u32,
 }
@@ -154,7 +150,7 @@ pub(super) fn decide(
         _ => None,
     };
     let mut arms = HashMap::with_capacity(plan.selectors.len());
-    let (routing, read_grid, read_until, lattice) = match lattice {
+    let (read_grid, read_until, lattice) = match lattice {
         Some((lv, accepted, accepted_grid)) => {
             for ((sel, range), selector_route) in plan
                 .selectors
@@ -179,12 +175,7 @@ pub(super) fn decide(
                     Some(accepted_grid.t_last_ms),
                 ),
             };
-            (
-                Some((Arc::clone(&lv), accepted.width)),
-                read_grid,
-                read_until,
-                Some((lv, accepted)),
-            )
+            (read_grid, read_until, Some((lv, accepted)))
         }
         None => {
             let routing = planned.grid_routing.clone();
@@ -198,19 +189,14 @@ pub(super) fn decide(
                 };
                 arms.insert(sel.id, arm);
             }
-            (routing, grid.clone(), None, None)
+            (grid.clone(), None, None)
         }
     };
     let read_params = read_grid.plan_params(experimental, lookback_ms);
-    let instant_lead = match &routing {
-        Some((lv, res)) if planned.kind == Kind::Instant => rollup::build_age_ms(lv, *res),
-        _ => 0,
-    };
     let (reads, routed) = read_mix(&arms);
     Route {
-        has_levels: levels.is_some(),
+        levels: levels.cloned(),
         width: planned.width,
-        route_res: routing.as_ref().map(|(_, r)| *r),
         shards: levels.map_or(1, |l| l.shards.max(1)),
         lattice,
         reads,
@@ -219,7 +205,6 @@ pub(super) fn decide(
         read_params,
         read_until,
         arms,
-        instant_lead,
     }
 }
 
@@ -228,6 +213,13 @@ impl Route {
     /// ends and each step filled from the bucket that holds it.
     pub(super) fn filled(&self) -> bool {
         self.read_until.is_some()
+    }
+
+    /// Issue #836: how long the level of `route` is behind at worst while its
+    /// builds succeed ([`rollup::build_age_ms`]).
+    pub(super) fn build_age_ms(&self, route: &rollup::Route) -> i64 {
+        let levels = self.levels.as_ref();
+        levels.map_or(0, |levels| rollup::build_age_ms(levels, route.res_ms))
     }
 }
 

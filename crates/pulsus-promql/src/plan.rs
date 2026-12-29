@@ -222,6 +222,14 @@ impl SelectorSpec {
         i128::from(self.at_ms.unwrap_or(t_ms)) - i128::from(self.offset_ms)
     }
 
+    /// Issue #989 step P8d: ends the window that serves the evaluation time
+    /// `t_ms` at the data time `end_ms`, which [`Self::data_time`] then gives
+    /// for it. The `@` stays as written, so nothing becomes a fixed result
+    /// for where its window ends.
+    pub fn end_window_at(&mut self, t_ms: i64, end_ms: i64) {
+        self.offset_ms += self.data_time(t_ms) as i64 - end_ms;
+    }
+
     /// Whether a later step of a query is read at a later time
     /// ([`Self::data_time`]): not under an `@`.
     pub fn steps_move_it(&self) -> bool {
