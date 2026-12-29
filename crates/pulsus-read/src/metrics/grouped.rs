@@ -610,7 +610,9 @@ impl MatchSpec {
     pub fn grouping(&self) -> Option<&Vec<String>> {
         match &self.group {
             pulsus_promql::Group::OneToOne => None,
-            pulsus_promql::Group::Left(i) | pulsus_promql::Group::Right(i) => Some(i),
+            pulsus_promql::Group::Left(copied) | pulsus_promql::Group::Right(copied) => {
+                Some(copied)
+            }
         }
     }
 }
@@ -2866,8 +2868,12 @@ mod tests {
             for side in [0, 1] {
                 let query = "sum(rate(rx[1h]) + rate(tx[1h]))";
                 match verdict_of_query(query, &[(side, arm.clone())]).map(|n| n.kind) {
-                    Ok(Stage::Join(j)) => {
-                        let carried = if side == 0 { j.lhs.arm } else { j.rhs.arm };
+                    Ok(Stage::Join(join)) => {
+                        let carried = if side == 0 {
+                            join.lhs.arm
+                        } else {
+                            join.rhs.arm
+                        };
                         assert_eq!(carried, arm, "{query}, side {side}");
                     }
                     other => panic!("{query} under {arm:?} on side {side}: {other:?}"),
@@ -2924,7 +2930,7 @@ mod tests {
         ];
         for (query, want) in cases {
             match verdict_of_query(query, &[]).map(|n| n.kind) {
-                Ok(Stage::Join(j)) => assert_eq!(j.matching, Some(want), "{query}"),
+                Ok(Stage::Join(join)) => assert_eq!(join.matching, Some(want), "{query}"),
                 other => panic!("{query}: {other:?}"),
             }
         }

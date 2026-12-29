@@ -385,9 +385,9 @@ impl Case {
 /// Issue #967's 68 cases and #983's one, with the rows of groups each has.
 fn cases() -> Vec<(Case, usize)> {
     let mut out = Vec::new();
-    let with = |mut c: Case, func: PushedRangeFn| {
-        c.func = func;
-        c
+    let with = |mut case: Case, func: PushedRangeFn| {
+        case.func = func;
+        case
     };
     let funcs = [PushedRangeFn::Rate, PushedRangeFn::Increase];
     // 1-27: the 60 s level, three ranges.
