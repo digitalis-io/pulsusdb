@@ -2871,8 +2871,10 @@ pub fn join_aggregate_fetch(
         "arrayFilter(k -> k.2 != '', arrayFilter(kv -> kv.1 NOT IN ('__type__', '__unit__'), lm.kv))"
     };
     // A comparison without `bool` keeps the pairs it holds for, in both join
-    // forms below.
+    // forms below. `identity`: the server makes a bare `l.v = r.v` a key of
+    // the join, and keys compare bits, so 0 would not equal -0.
     let (val, keep) = binary_value(bin, bool_modifier, "l.v", "r.v", "l.v");
+    let keep = keep.map(|test| format!("identity({test})"));
     // P3-cut r6: with a level side's carrier, both joins are left joins,
     // so no join returns a row its built input left unmatched. The
     // statement reads from a carrying side (the left side when it carries,
@@ -5882,22 +5884,24 @@ UNION ALL
     /// The base's (b26d5c50) text of each T-Pcut-3 statement that carries
     /// no point, by the first 16 hex digits of its sha256. "instant
     /// level fold" is the aggregate's statement (step P8a).
+    /// Step P7a: a `Gt` join is the recorded text with its test inside
+    /// `identity(…)`.
     const T_PCUT_3_BASE: &[(&str, &str)] = &[
         ("range join raw, raw Div", "5f831d1d85073602"),
-        ("range join raw, raw Gt", "f135bb08d1f61f87"),
+        ("range join raw, raw Gt", "273ca1b490d55194"),
         ("range match raw, raw", "189fae8470406d1f"),
         ("instant level fold", "ee140439f9cf3da3"),
         ("instant join level, level Div", "bf4c4b25a9f63c75"),
-        ("instant join level, level Gt", "3f38ecb9a5dcbe5c"),
+        ("instant join level, level Gt", "545d3f52e94d0b28"),
         ("instant match level, level", "9737c8e0b8593338"),
         ("instant join raw, level Div", "aadb01ddd2ae9933"),
-        ("instant join raw, level Gt", "446f13f88267e5d8"),
+        ("instant join raw, level Gt", "787e611a93112849"),
         ("instant match raw, level", "ad74dcac4914576b"),
         ("instant join level, raw Div", "413d88bc8b8baa98"),
-        ("instant join level, raw Gt", "3f2029f0af04788b"),
+        ("instant join level, raw Gt", "0bb8ae4db238620c"),
         ("instant match level, raw", "8df3cc755833e01f"),
         ("instant join raw, raw Div", "5f831d1d85073602"),
-        ("instant join raw, raw Gt", "f135bb08d1f61f87"),
+        ("instant join raw, raw Gt", "273ca1b490d55194"),
         ("instant match raw, raw", "189fae8470406d1f"),
     ];
 
