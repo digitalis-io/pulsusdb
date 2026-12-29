@@ -21,10 +21,8 @@ use futures::StreamExt;
 use pulsus_clickhouse::{ChClient, Idempotency, QuerySettings, Row};
 use pulsus_model::{Fingerprint, Tenant};
 use pulsus_promql::Grouping;
-use pulsus_read::metrics::grouped::{Grid, PushedRangeFn, RangeAggOp};
-use pulsus_read::metrics::render::grouped::{
-    BuiltCut, LevelRead, SideSeries, SideSql, range_agg_expression,
-};
+use pulsus_read::metrics::grouped::{BuiltLeaves, Grid, PushedRangeFn, RangeAggOp};
+use pulsus_read::metrics::render::grouped::{BuiltCut, LevelRead, SideSql, range_agg_expression};
 use pulsus_read::metrics::render::names::{self, Set};
 use pulsus_read::metrics::render::routed::hist_part;
 use pulsus_read::metrics::render::stages;
@@ -556,26 +554,23 @@ fn staged(fx: &Fixture, case: &Case) -> (String, SeriesTable) {
     let suffix = if case.dist { "_dist" } else { "" };
     let level = format!("metric_samples_{}s{suffix}", case.res / 1000);
     let hist_parts = hist_part(Set::Table(names::TableName::Lhs), window);
+    let grid = Grid {
+        start_ms: start,
+        step_ms: case.step,
+        points: case.points,
+        lookback_ms: 300_000,
+        later_ms: Some(0),
+    };
     let text = stages::fold_statement(&stages::FoldSql {
+        grid,
         side: SideSql {
             tenant: &tenant,
             samples_table: "metric_samples",
-            labels_table: "",
-            series: SideSeries::Table {
-                name: names::TableName::Lhs,
-                ids: "",
-            },
-            metric_name: "node_cpu_seconds_total",
+            table: names::TableName::Lhs,
             func: case.func,
             range_ms: case.range,
             scale: case.scale,
-            grid: Grid {
-                start_ms: start,
-                step_ms: case.step,
-                points: case.points,
-                lookback_ms: 300_000,
-                later_ms: Some(0),
-            },
+            grid,
             window,
             level: Some(LevelRead {
                 use_: pulsus_promql::RollupUse::Counter,
@@ -589,10 +584,12 @@ fn staged(fx: &Fixture, case: &Case) -> (String, SeriesTable) {
                 markers_hi: window.1,
             }),
         },
+        pair: None,
         op: case.op,
         steps: &pulsus_read::metrics::grouped::ScalarSteps::NONE,
         hist_samples_table: &format!("metric_hist_samples{suffix}"),
         hist_parts: Some(&hist_parts),
+        built: BuiltLeaves::of([window.0].into_iter().filter(|_| case.points > 1)),
     });
     assert!(
         text.contains("FROM ids_lhs"),
@@ -936,15 +933,11 @@ async fn l4_every_statement_folds_its_members_in_id_order() {
     let table = table.finish();
     let hist_parts = hist_part(Set::Table(names::TableName::Lhs), window);
     let sql = stages::fold_statement(&stages::FoldSql {
+        grid,
         side: SideSql {
             tenant: &tenant,
             samples_table: "metric_samples",
-            labels_table: "",
-            series: SideSeries::Table {
-                name: names::TableName::Lhs,
-                ids: "",
-            },
-            metric_name: "o983_total",
+            table: names::TableName::Lhs,
             func: PushedRangeFn::Rate,
             range_ms: step,
             scale: None,
@@ -962,10 +955,12 @@ async fn l4_every_statement_folds_its_members_in_id_order() {
                 markers_hi: window.1,
             }),
         },
+        pair: None,
         op: RangeAggOp::Sum,
         steps: &pulsus_read::metrics::grouped::ScalarSteps::NONE,
         hist_samples_table: "metric_hist_samples",
         hist_parts: Some(&hist_parts),
+        built: BuiltLeaves::of([window.0].into_iter()),
     });
     let sum = format!("{sum}0");
     assert_eq!(sql.matches(&sum).count(), 1, "the sum, once");

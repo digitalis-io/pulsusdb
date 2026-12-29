@@ -55,7 +55,7 @@ for side in base new; do
 done
 gate="$work/new/ci/gates/eval_shapes_bench.tsv"
 # program -> crate
-crate_of() { case "$1" in eval_shapes_bench) echo pulsus-promql ;; range_node_bench) echo pulsus-read ;; esac; }
+crate_of() { case "$1" in eval_shapes_bench) echo pulsus-promql ;; esac; }
 programs=$(awk -F'\t' 'NF && $1 !~ /^#/ {print $2}' "$gate" | sort -u)
 for program in $programs; do
   f="crates/$(crate_of "$program")/examples/$program.rs"

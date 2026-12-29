@@ -16,7 +16,7 @@ use pulsus_model::{FloatHistogram, FloatHistogramOpError};
 use super::quote::go_quote;
 use crate::annotations::{Annotations, messages};
 use crate::error::PromqlError;
-use crate::plan::{BinOp, FillValues, Group, Matching, SetOp};
+use crate::plan::{BinOp, FillValues, Group, KeptLabels, Matching, SetOp, pair_keeps, result_has};
 use crate::value::{InstantSample, Labels};
 
 fn apply_arith(op: BinOp, left: f64, right: f64) -> f64 {
@@ -473,14 +473,9 @@ pub(super) type MatchKey = (Labels, Option<String>);
 /// Builds one side's [`MatchKey`] for [`vector_vector`]. See that type's
 /// own doc for the `__name__`-participation rule.
 fn matching_key(labels: &Labels, metric_name: &Option<String>, matching: &Matching) -> MatchKey {
-    let ordinary = if matching.on {
-        labels.only(&matching.labels)
-    } else {
-        labels.without(&matching.labels)
-    };
-    let name_participates = matching.on && matching.labels.iter().any(|l| l == "__name__");
-    let name_component = name_participates.then(|| metric_name.clone().unwrap_or_default());
-    (ordinary, name_component)
+    let (kept, by_name) = KeptLabels::matched_by(matching.on, &matching.labels);
+    let name_component = by_name.then(|| metric_name.clone().unwrap_or_default());
+    (labels.kept(kept), name_component)
 }
 
 /// Issue #37 code-review finding 3 (CONFIRM): whether `__name__` survives
@@ -577,10 +572,10 @@ pub(crate) fn reference_identity_key(labels: &Labels, metric_name: Option<&str>)
     let mut pairs: Vec<(&str, &str)> = labels
         .0
         .iter()
-        .filter(|(_, v)| !v.is_empty())
+        .filter(|(_, value)| result_has(value))
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    if let Some(name) = metric_name.filter(|n| !n.is_empty()) {
+    if let Some(name) = metric_name.filter(|name| result_has(name)) {
         pairs.push(("__name__", name));
     }
     pairs.sort_unstable();
@@ -655,6 +650,22 @@ impl MatchState {
         } else {
             self.many_matched.get(key).is_some_and(|s| !s.is_empty())
         }
+    }
+}
+
+/// A result's labels without those it does not have ([`result_has`]).
+pub(super) fn drop_empty(labels: &mut Labels) {
+    if !labels.0.iter().all(|(_, value)| result_has(value)) {
+        labels.make_mut().retain(|(_, value)| result_has(value));
+    }
+}
+
+/// Leaves `labels` those a pair's result has of its own side
+/// ([`pair_keeps`]). Issue #964: copied only when one is there to remove.
+pub(super) fn keep_own(labels: &mut Labels, copied: &[String], drops_metadata: bool) {
+    let keeps = |label: &str| pair_keeps(copied, drops_metadata, label);
+    if labels.0.iter().any(|(label, _)| !keeps(label)) {
+        labels.make_mut().retain(|(label, _)| keeps(label));
     }
 }
 
@@ -738,44 +749,28 @@ fn emit_pair(
         };
         (ls.labels.clone(), name)
     };
-    if immediate_drop {
-        // `Metadata{}.SetToLabels` deletes `__type__`/`__unit__` too —
-        // the single metadata drop that stays eager under delayed
-        // removal (see `eval::METADATA_LABEL_KEYS`'s doc).
-        // Issue #964: copied only when a metadata label is there to remove.
-        if labels
-            .0
-            .iter()
-            .any(|(k, _)| super::METADATA_LABEL_KEYS.contains(&k.as_str()))
-        {
-            labels
-                .make_mut()
-                .retain(|(k, _)| !super::METADATA_LABEL_KEYS.contains(&k.as_str()));
-        }
-    }
+    // `Metadata{}.SetToLabels` deletes `__type__`/`__unit__` too — the single
+    // metadata drop that stays eager under delayed removal (see
+    // `eval::METADATA_LABEL_KEYS`'s doc).
+    keep_own(&mut labels, ctx.include.unwrap_or(&[]), immediate_drop);
     if let Some(include) = ctx.include {
         for ln in include {
             if ln == "__name__" {
                 // Plan v2 D2: `group_left(__name__)` copies the one
                 // side's name through the metric-name channel, never a
                 // `Labels` entry (that type's own invariant).
-                metric_name = rs.metric_name.clone().filter(|n| !n.is_empty());
-            } else {
-                match rs.labels.get(ln) {
-                    // Upstream `rhs.Get(ln)` treats an empty value as
-                    // absent (`if v != ""`).
-                    Some(v) if !v.is_empty() => labels.set(ln.clone(), v.to_string()),
-                    _ => labels = labels.without(std::slice::from_ref(ln)),
-                }
+                metric_name = rs.metric_name.clone().filter(|name| result_has(name));
+            } else if let Some(value) = rs.labels.get(ln)
+                // Upstream `rhs.Get(ln)` treats an empty value as absent
+                // (`if v != ""`).
+                && result_has(value)
+            {
+                labels.set(ln.clone(), value.to_string());
             }
         }
     }
 
-    // Issue #579 part 5 (B4a): the reference removes an empty-valued
-    // label from every result before its identity and the aggregate.
-    if labels.0.iter().any(|(_, v)| v.is_empty()) {
-        labels.make_mut().retain(|(_, v)| !v.is_empty());
-    }
+    drop_empty(&mut labels);
 
     // Duplicate detection — BEFORE the keep filter (upstream registers the
     // signature/identity even for a filtered-out comparison). Issue #93
@@ -861,27 +856,6 @@ pub fn group_error() -> PromqlError {
         detail: "multiple matches for labels: grouping labels must ensure unique matches"
             .to_string(),
     }
-}
-
-/// Issue #989 step P2: [`duplicate_one_side`] from label pairs, as the
-/// reader holds them: the match group's labels and name component, the
-/// later sample's and the earlier duplicate's labels with their side's
-/// metric name.
-pub fn duplicate_one_side_of(
-    key: (Labels, Option<String>),
-    swapped: bool,
-    sample: (Labels, Option<String>),
-    duplicate: (Labels, Option<String>),
-) -> PromqlError {
-    let at = |(labels, metric_name): (Labels, Option<String>)| InstantSample {
-        labels,
-        metric_name,
-        drop_name: false,
-        t_ms: 0,
-        v: 0.0,
-        h: None,
-    };
-    duplicate_one_side(&key, swapped, &at(sample), &at(duplicate))
 }
 
 /// The upstream duplicate-"one"-side error (verbatim message shape,
@@ -1009,10 +983,10 @@ pub fn vector_vector(
     // duplicate signature here is many-to-many, an error for every
     // cardinality.
     let mut one_by_key: HashMap<MatchKey, &InstantSample> = HashMap::with_capacity(one.len());
-    for r in one {
-        let key = matching_key(&r.labels, &r.metric_name, matching);
-        if let Some(duplicate) = one_by_key.insert(key.clone(), r) {
-            return Err(duplicate_one_side(&key, swapped, r, duplicate));
+    for one_sample in one {
+        let key = matching_key(&one_sample.labels, &one_sample.metric_name, matching);
+        if let Some(duplicate) = one_by_key.insert(key.clone(), one_sample) {
+            return Err(duplicate_one_side(&key, swapped, one_sample, duplicate));
         }
     }
 
@@ -1854,11 +1828,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out.len(), 2);
-        for s in &out {
-            assert_eq!(s.metric_name, None, "arithmetic drops the many-side name");
-            assert_eq!(s.labels.get("status"), Some("200"));
-            assert_eq!(s.labels.get("owner"), Some("team-a"), "include copied");
-            assert!(s.labels.get("method").is_some(), "many-side labels kept");
+        for sample in &out {
+            assert_eq!(
+                sample.metric_name, None,
+                "arithmetic drops the many-side name"
+            );
+            assert_eq!(sample.labels.get("status"), Some("200"));
+            assert_eq!(sample.labels.get("owner"), Some("team-a"), "include copied");
+            assert!(
+                sample.labels.get("method").is_some(),
+                "many-side labels kept"
+            );
         }
     }
 

@@ -10,7 +10,7 @@
 //! inside it, handed to the decoder and dropped as the reader's stream
 //! does, so a decoder that keeps any row's own labels is charged for them.
 //!
-//! The bound: the cells, 16 bytes each, at twice their count (a growing
+//! The bound: the runs, 16 bytes each, at twice their count (a growing
 //! vector's capacity is at most double its length), plus 4 KiB per group
 //! for its one shared key, its interned copy and the tables over them.
 //!
@@ -21,8 +21,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::hint::black_box;
 
-use pulsus_read::metrics::grouped::{RangeCell, RangeRows, runs_class};
-use pulsus_read::metrics::grouped_rows::{RangeAggRow, RunsRow};
+use pulsus_read::metrics::grouped::{RangeRows, runs_class};
+use pulsus_read::metrics::grouped_rows::RunsRow;
 
 struct CountingAlloc;
 
@@ -84,52 +84,9 @@ fn peak_of<T>(run: impl FnOnce() -> T) -> (T, i64) {
     (out, PEAK.with(Cell::get))
 }
 
-/// `group`'s key: `w904_land`'s labels less `instance`, nine pairs.
-fn key(group: u32) -> Vec<(String, String)> {
-    let mut out = vec![("job".to_string(), "api".to_string())];
-    for (k, m) in [3u32, 5, 7, 11, 13, 17, 19, 23].into_iter().enumerate() {
-        let letter = (b'a' + k as u8) as char;
-        out.push((format!("k{}", k + 1), format!("{letter}{}", group % m)));
-    }
-    out
-}
-
-fn sentinels() -> [RangeAggRow; 2] {
-    [
-        RangeAggRow {
-            gid: vec![(String::new(), String::new())],
-            gi: 0,
-            agg: Some(0.0),
-        },
-        RangeAggRow {
-            gid: vec![(String::new(), "hist_n".to_string())],
-            gi: 0,
-            agg: Some(0.0),
-        },
-    ]
-}
-
 fn bound() -> i64 {
     let cells = i64::from(GROUPS) * i64::from(STEPS);
-    2 * cells * std::mem::size_of::<RangeCell>() as i64 + i64::from(GROUPS) * 4_096
-}
-
-/// Plain rows: each carries its group's key, built as it arrives.
-fn plain() -> RangeRows {
-    let mut rows = RangeRows::default();
-    for gi in 0..STEPS {
-        for group in 0..GROUPS {
-            rows.push_plain(RangeAggRow {
-                gid: key(group),
-                gi,
-                agg: Some(f64::from(group)),
-            });
-        }
-    }
-    for s in sentinels() {
-        rows.push_plain(s);
-    }
-    rows
+    2 * cells * 16 + i64::from(GROUPS) * 4_096
 }
 
 /// Runs: each series' points in one row, under its number, each a run of its own.
@@ -148,19 +105,13 @@ fn runs() -> RangeRows {
 
 #[test]
 fn a_large_node_holds_its_cells_and_one_key_a_group() {
-    assert_eq!(std::mem::size_of::<RangeCell>(), 16, "a cell");
     let bound = bound();
-    let mut failures = Vec::new();
-    for (form, build) in [("plain", plain as fn() -> RangeRows), ("runs", runs)] {
-        let (rows, peak) = peak_of(build);
-        drop(rows);
-        eprintln!("{form}: peak {peak} bytes, bound {bound}");
-        if peak > bound {
-            failures.push(format!(
-                "{form}: {peak} bytes allocated at the peak, over {bound} ({} B a cell)",
-                peak / (i64::from(GROUPS) * i64::from(STEPS))
-            ));
-        }
-    }
-    assert!(failures.is_empty(), "{failures:#?}");
+    let (rows, peak) = peak_of(runs);
+    drop(rows);
+    eprintln!("runs: peak {peak} bytes, bound {bound}");
+    assert!(
+        peak <= bound,
+        "{peak} bytes allocated at the peak, over {bound} ({} B a run)",
+        peak / (i64::from(GROUPS) * i64::from(STEPS))
+    );
 }

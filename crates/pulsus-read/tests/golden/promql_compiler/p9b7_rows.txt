@@ -1,13 +1,12 @@
 === each outcome in one round | None | max by (job) (m) or sum(rate(m[12m])) or sum(irate(n[12m])) or sum(irate(m[5m]) / on(job) irate(n[5m]))
 plain ["[] [(19af16e2980, 401c000000000000), (19af21df180, 400acccccccccccd)]", "[(\"job\", \"x\")] [(19af1632d00, 401c000000000000), (19af16e2980, 401c000000000000), (19af1792600, 401c000000000000), (19af1842280, 401c000000000000)]"] Annotations { index: {}, items: [] }
-charge 63
-  requests (8, 0)
-  sent 10400 28541733b852b1b9 "WITH 1764984960000 AS grid_s"
+charge 62
+  requests (7, 0)
   sent 3444 a9acb4b58b174414 "WITH 1764984960000 AS grid_s"
   sent 4758 e04c69304a278d4f "--pulsusdb-external-tables-7"
+  sent 5069 92b8e731da8e85f8 "--pulsusdb-external-tables-7"
   sent 5722 f454e3d56bafbe1b "--pulsusdb-external-tables-7"
   sent 1124 71f9ee25c8930183 "(SELECT toUInt8(3) AS arm, f"
-  sent 8949 192a51f014ca951d "WITH 1764984960000 AS grid_s"
   sent 1124 7790226b4395dd5b "(SELECT toUInt8(3) AS arm, f"
   sent 1124 e73b2b8109bae81c "(SELECT toUInt8(3) AS arm, f"
 explained ["[] [(19af16e2980, 401c000000000000), (19af21df180, 400acccccccccccd)]", "[(\"job\", \"x\")] [(19af1632d00, 401c000000000000), (19af16e2980, 401c000000000000), (19af1792600, 401c000000000000), (19af1842280, 401c000000000000)]"] Annotations { index: {}, items: [] }
@@ -21,11 +20,10 @@ explained ["[] [(19af16e2980, 401c000000000000), (19af21df180, 400acccccccccccd)
   stage pushed_aggregate [19649e3deff6356a] Some("the series are sent beside the statement as an external table: ids_lhs (1 rows)")
   stage series_resolution [label cache: 1 matching series] None
   stage series_resolution [label cache: 1 matching series] None
-  stage pushed_aggregate [4a78050426328741] None
+  stage pushed_aggregate [b87453ce1afa75c6] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
   stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
   stage sample_fetch [9723a0ee5c3d3446] None
-  stage pushed_aggregate [declined: MatchCardinality] Some("issue #579 part 5: a step of the vector match raises today's matching error; the node's selectors take today's route")
-  stage match_verdict [3769a26130090133] None
+  stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
   stage sample_fetch [41c34f938da2729c] None
   stage sample_fetch [03cf5bb575b8ce41] None
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 2 of 5 selectors; the rest raw" }) rollup true started true plans 7267dd99d958e578
@@ -33,12 +31,12 @@ explained ["[] [(19af16e2980, 401c000000000000), (19af21df180, 400acccccccccccd)
   undetermined node 20: its selectors are read again if this statement's rows decline it
   undetermined node 41: its selectors are read again if this statement's rows decline it
   undetermined node 63: its selectors are read again if this statement's rows decline it
-  requests (8, 0)
+  requests (7, 0)
   sent as plain: true
-budget 63: Ok(()); Ok(())
-budget 62: Err(QueryTooBroad(MetricSamples { cap: 62 })); Err(QueryTooBroad(MetricSamples { cap: 62 }))
+budget 62: Ok(()); Ok(())
+budget 61: Err(QueryTooBroad(MetricSamples { cap: 61 })); Err(QueryTooBroad(MetricSamples { cap: 61 }))
 explain-only
-  listed 10400 28541733b852b1b9 "WITH 1764984960000 AS grid_s"
+  listed 4697 3ab048d2dd704c60 "WITH 1764984960000 AS grid_s"
   listed 5393 51d2a819268853fb "WITH 1764984960000 AS grid_s"
   listed 4430 5035a8c1fcee0bc7 "WITH 1764984960000 AS grid_s"
   listed 3444 a9acb4b58b174414 "WITH 1764984960000 AS grid_s"
@@ -52,7 +50,7 @@ explain-only
   stage pushed_aggregate [19649e3deff6356a] Some("the series are sent beside the statement as an external table: ids_lhs (1 rows)")
   stage series_resolution [label cache: 1 matching series] None
   stage series_resolution [label cache: 1 matching series] None
-  stage pushed_aggregate [4a78050426328741] None
+  stage pushed_aggregate [b87453ce1afa75c6] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 2 of 5 selectors; the rest raw" }) rollup false started true plans 7267dd99d958e578
   undetermined node 0: its selectors are read again if this statement's rows decline it
   undetermined node 20: its selectors are read again if this statement's rows decline it
@@ -62,15 +60,14 @@ explain-only
 
 === each outcome in one round | Some("t2") | max by (job) (m) or sum(rate(m[12m])) or sum(irate(n[12m])) or sum(irate(m[5m]) / on(job) irate(n[5m]))
 plain ["[] [(19af16e2980, 401c000000000000), (19af21df180, 400acccccccccccd)]", "[(\"job\", \"x\")] [(19af1632d00, 401c000000000000), (19af16e2980, 401c000000000000), (19af1792600, 401c000000000000), (19af1842280, 401c000000000000)]"] Annotations { index: {}, items: [] }
-charge 63
-  requests (8, 0)
-  sent 10412 75259431cebd187d "WITH 1764984960000 AS grid_s"
+charge 62
+  requests (7, 0)
   sent 3448 aecdc536acebd477 "WITH 1764984960000 AS grid_s"
   sent 4762 a6585bb84227249f "--pulsusdb-external-tables-7"
+  sent 5073 c3a8b57e4e72d215 "--pulsusdb-external-tables-7"
   sent 5728 def613d1673a1b93 "--pulsusdb-external-tables-7"
-  sent 1128 39d3b256d5d422c9 "(SELECT toUInt8(3) AS arm, f"
-  sent 8957 c2fcf33a1d6e5a74 "WITH 1764984960000 AS grid_s"
   sent 1128 017e8ae57b4b9c8a "(SELECT toUInt8(3) AS arm, f"
+  sent 1128 39d3b256d5d422c9 "(SELECT toUInt8(3) AS arm, f"
   sent 1128 8bf89e9387f4bb9e "(SELECT toUInt8(3) AS arm, f"
 explained ["[] [(19af16e2980, 401c000000000000), (19af21df180, 400acccccccccccd)]", "[(\"job\", \"x\")] [(19af1632d00, 401c000000000000), (19af16e2980, 401c000000000000), (19af1792600, 401c000000000000), (19af1842280, 401c000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label cache: 1 matching series] None
@@ -83,11 +80,10 @@ explained ["[] [(19af16e2980, 401c000000000000), (19af21df180, 400acccccccccccd)
   stage pushed_aggregate [156e4c50885cbc13] Some("the series are sent beside the statement as an external table: ids_lhs (1 rows)")
   stage series_resolution [label cache: 1 matching series] None
   stage series_resolution [label cache: 1 matching series] None
-  stage pushed_aggregate [f9c4b94fd02d612a] None
+  stage pushed_aggregate [dd9e2c56a662d5d9] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
   stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
   stage sample_fetch [d58d65c700be8881] None
-  stage pushed_aggregate [declined: MatchCardinality] Some("issue #579 part 5: a step of the vector match raises today's matching error; the node's selectors take today's route")
-  stage match_verdict [da421e17c20a57ea] None
+  stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
   stage sample_fetch [f554f6307157df28] None
   stage sample_fetch [d9451337cae500ad] None
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 2 of 5 selectors; the rest raw" }) rollup true started true plans 7267dd99d958e578
@@ -95,12 +91,12 @@ explained ["[] [(19af16e2980, 401c000000000000), (19af21df180, 400acccccccccccd)
   undetermined node 20: its selectors are read again if this statement's rows decline it
   undetermined node 41: its selectors are read again if this statement's rows decline it
   undetermined node 63: its selectors are read again if this statement's rows decline it
-  requests (8, 0)
+  requests (7, 0)
   sent as plain: true
-budget 63: Ok(()); Ok(())
-budget 62: Err(QueryTooBroad(MetricSamples { cap: 62 })); Err(QueryTooBroad(MetricSamples { cap: 62 }))
+budget 62: Ok(()); Ok(())
+budget 61: Err(QueryTooBroad(MetricSamples { cap: 61 })); Err(QueryTooBroad(MetricSamples { cap: 61 }))
 explain-only
-  listed 10412 75259431cebd187d "WITH 1764984960000 AS grid_s"
+  listed 4701 88509a692a0e74fb "WITH 1764984960000 AS grid_s"
   listed 5399 f15024e8af6af5f5 "WITH 1764984960000 AS grid_s"
   listed 4434 9f0a20cab0b15a50 "WITH 1764984960000 AS grid_s"
   listed 3448 aecdc536acebd477 "WITH 1764984960000 AS grid_s"
@@ -114,7 +110,7 @@ explain-only
   stage pushed_aggregate [156e4c50885cbc13] Some("the series are sent beside the statement as an external table: ids_lhs (1 rows)")
   stage series_resolution [label cache: 1 matching series] None
   stage series_resolution [label cache: 1 matching series] None
-  stage pushed_aggregate [f9c4b94fd02d612a] None
+  stage pushed_aggregate [dd9e2c56a662d5d9] Some("the series are sent beside the statement as an external table: ids_lhs (2 rows)")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 2 of 5 selectors; the rest raw" }) rollup false started true plans 7267dd99d958e578
   undetermined node 0: its selectors are read again if this statement's rows decline it
   undetermined node 20: its selectors are read again if this statement's rows decline it
@@ -196,18 +192,18 @@ explain-only
 
 === each outcome in the raw round | None | sum(rate(m[12m])) or max by (job) (m) or sum(rate(n[12m]) / on(job) irate(m[12m])) or max_over_time(h[12m])
 plain ["[] [(19af21df180, 3f83e93e93e93e94), (19af228ee00, 3f91111111111110)]", "[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
-charge 65
+charge 64
   requests (10, 0)
-  sent 11234 2ec48810b4bff248 "WITH 1764984960000 AS grid_s"
+  sent 10223 bf790464b56a96b2 "--pulsusdb-external-tables-7"
   sent 3118 d914d8d87e8e74e4 "WITH ifNull((SELECT count() "
   sent 3634 a4077d1cce9b1d58 "WITH 1764984960000 AS grid_s"
   sent 5912 d500022a1197a75d "--pulsusdb-external-tables-7"
-  sent 11808 a6bb347c13ae8445 "WITH 1764984960000 AS grid_s"
   sent 2529 7773c4712cdbc02b "WITH 1764984960000 AS grid_s"
   sent 5188 4bebb53b74642183 "--pulsusdb-external-tables-7"
+  sent 9408 9bbcece72b7c7c32 "--pulsusdb-external-tables-7"
   sent 1124 71f9ee25c8930183 "(SELECT toUInt8(3) AS arm, f"
   sent 1124 a7c3843c38448864 "(SELECT toUInt8(3) AS arm, f"
-  sent 3134 b86f4e263c9f72b8 "(SELECT toUInt8(3) AS arm, f"
+  sent 1124 a7c3843c38448864 "(SELECT toUInt8(3) AS arm, f"
 explained ["[] [(19af21df180, 3f83e93e93e93e94), (19af228ee00, 3f91111111111110)]", "[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
@@ -220,16 +216,16 @@ explained ["[] [(19af21df180, 3f83e93e93e93e94), (19af228ee00, 3f91111111111110)
   stage series_resolution [label cache: 1 matching series] None
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-  stage pushed_aggregate [d57d970df6de5fc9] None
+  stage pushed_aggregate [79fe08744e0b2716] Some("the series are sent beside the statement as external tables: ids_lhs (1 rows), ids_rhs (1 rows)")
   stage rollup_piece [933c54c19bf76f2b] Some("native histograms: read raw (1764983940000, 1764999360000]")
   stage pushed_aggregate [670dd68f117e12e0] Some("native histograms in the query: pushed again raw")
   stage grouped_fetch [1ee03b0e0a2b242a] Some("native histograms in the query: pushed again raw")
-  stage pushed_aggregate [49e580320a9014ca] Some("native histograms in the query: pushed again raw")
+  stage pushed_aggregate [d373d8120aec3c97] Some("native histograms in the query: pushed again raw")
   stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
   stage sample_fetch [e3a49a8c2b280624] None
-  stage pushed_aggregate [declined: MatchCardinality] Some("issue #579 part 5: a step of the vector match raises today's matching error; the node's selectors take today's route")
+  stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
   stage sample_fetch [9723a0ee5c3d3446] None
-  stage sample_fetch [2a6300de7066bd71] None
+  stage sample_fetch [e3a49a8c2b280624] None
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 4 of 5 selectors; the rest raw" }) rollup false started true plans ef2194cd5085806d
   undetermined selector 4: what it sends after this statement depends on its rows
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -237,10 +233,10 @@ explained ["[] [(19af21df180, 3f83e93e93e93e94), (19af228ee00, 3f91111111111110)
   undetermined node 41: its selectors are read again if this statement's rows decline it
   requests (10, 0)
   sent as plain: true
-budget 65: Ok(()); Ok(())
-budget 64: Err(QueryTooBroad(MetricSamples { cap: 64 })); Err(QueryTooBroad(MetricSamples { cap: 64 }))
+budget 64: Ok(()); Ok(())
+budget 63: Err(QueryTooBroad(MetricSamples { cap: 63 })); Err(QueryTooBroad(MetricSamples { cap: 63 }))
 explain-only
-  listed 11234 2ec48810b4bff248 "WITH 1764984960000 AS grid_s"
+  listed 9694 6abb7f68ad999101 "WITH 1764984960000 AS grid_s"
   listed 5583 c847dac1c11cc440 "WITH 1764984960000 AS grid_s"
   listed 3634 a4077d1cce9b1d58 "WITH 1764984960000 AS grid_s"
   listed 3118 d914d8d87e8e74e4 "WITH ifNull((SELECT count() "
@@ -255,7 +251,7 @@ explain-only
   stage series_resolution [label cache: 1 matching series] None
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-  stage pushed_aggregate [d57d970df6de5fc9] None
+  stage pushed_aggregate [79fe08744e0b2716] Some("the series are sent beside the statement as external tables: ids_lhs (1 rows), ids_rhs (1 rows)")
   stage rollup_piece [933c54c19bf76f2b] None
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 4 of 5 selectors; the rest raw" }) rollup false started true plans ef2194cd5085806d
   undetermined selector 4: what it sends after this statement depends on its rows
@@ -266,18 +262,18 @@ explain-only
 
 === each outcome in the raw round | Some("t2") | sum(rate(m[12m])) or max by (job) (m) or sum(rate(n[12m]) / on(job) irate(m[12m])) or max_over_time(h[12m])
 plain ["[] [(19af21df180, 3f83e93e93e93e94), (19af228ee00, 3f91111111111110)]", "[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
-charge 65
+charge 64
   requests (10, 0)
-  sent 11244 95189dee2367bd91 "WITH 1764984960000 AS grid_s"
+  sent 10231 a848a2640e4ee602 "--pulsusdb-external-tables-7"
   sent 3126 ffdc1defa71acf6c "WITH ifNull((SELECT count() "
   sent 3638 56d56c4f4a22eb76 "WITH 1764984960000 AS grid_s"
   sent 5918 5c73fa528a8a4881 "--pulsusdb-external-tables-7"
-  sent 11830 f740968f8b29b31f "WITH 1764984960000 AS grid_s"
   sent 2533 8b8be3cf8bcbacb9 "WITH 1764984960000 AS grid_s"
   sent 5192 7c5d2198ac92fa24 "--pulsusdb-external-tables-7"
+  sent 9414 de44ddffe0d6d21c "--pulsusdb-external-tables-7"
   sent 1128 39d3b256d5d422c9 "(SELECT toUInt8(3) AS arm, f"
   sent 1128 5b1e4ba916677c66 "(SELECT toUInt8(3) AS arm, f"
-  sent 3152 b6c8179c7fdd532b "(SELECT toUInt8(3) AS arm, f"
+  sent 1128 5b1e4ba916677c66 "(SELECT toUInt8(3) AS arm, f"
 explained ["[] [(19af21df180, 3f83e93e93e93e94), (19af228ee00, 3f91111111111110)]", "[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
@@ -290,16 +286,16 @@ explained ["[] [(19af21df180, 3f83e93e93e93e94), (19af228ee00, 3f91111111111110)
   stage series_resolution [label cache: 1 matching series] None
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-  stage pushed_aggregate [f11f9d08ffc9a9da] None
+  stage pushed_aggregate [1e708e98eb03403d] Some("the series are sent beside the statement as external tables: ids_lhs (1 rows), ids_rhs (1 rows)")
   stage rollup_piece [24ff371a22a9af9d] Some("native histograms: read raw (1764983940000, 1764999360000]")
   stage pushed_aggregate [46220375f19fdda6] Some("native histograms in the query: pushed again raw")
   stage grouped_fetch [693880d23660e5c4] Some("native histograms in the query: pushed again raw")
-  stage pushed_aggregate [7841f4f40e680419] Some("native histograms in the query: pushed again raw")
+  stage pushed_aggregate [fe877fef37eaa27a] Some("native histograms in the query: pushed again raw")
   stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
   stage sample_fetch [3530093a483c70df] None
-  stage pushed_aggregate [declined: MatchCardinality] Some("issue #579 part 5: a step of the vector match raises today's matching error; the node's selectors take today's route")
+  stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
   stage sample_fetch [d58d65c700be8881] None
-  stage sample_fetch [550413cd5a4a7077] None
+  stage sample_fetch [3530093a483c70df] None
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 4 of 5 selectors; the rest raw" }) rollup false started true plans ef2194cd5085806d
   undetermined selector 4: what it sends after this statement depends on its rows
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -307,10 +303,10 @@ explained ["[] [(19af21df180, 3f83e93e93e93e94), (19af228ee00, 3f91111111111110)
   undetermined node 41: its selectors are read again if this statement's rows decline it
   requests (10, 0)
   sent as plain: true
-budget 65: Ok(()); Ok(())
-budget 64: Err(QueryTooBroad(MetricSamples { cap: 64 })); Err(QueryTooBroad(MetricSamples { cap: 64 }))
+budget 64: Ok(()); Ok(())
+budget 63: Err(QueryTooBroad(MetricSamples { cap: 63 })); Err(QueryTooBroad(MetricSamples { cap: 63 }))
 explain-only
-  listed 11244 95189dee2367bd91 "WITH 1764984960000 AS grid_s"
+  listed 9702 660aaa987ab8297c "WITH 1764984960000 AS grid_s"
   listed 5589 9c68b4d3e3321e1c "WITH 1764984960000 AS grid_s"
   listed 3638 56d56c4f4a22eb76 "WITH 1764984960000 AS grid_s"
   listed 3126 ffdc1defa71acf6c "WITH ifNull((SELECT count() "
@@ -325,7 +321,7 @@ explain-only
   stage series_resolution [label cache: 1 matching series] None
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-  stage pushed_aggregate [f11f9d08ffc9a9da] None
+  stage pushed_aggregate [1e708e98eb03403d] Some("the series are sent beside the statement as external tables: ids_lhs (1 rows), ids_rhs (1 rows)")
   stage rollup_piece [24ff371a22a9af9d] None
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 4 of 5 selectors; the rest raw" }) rollup false started true plans ef2194cd5085806d
   undetermined selector 4: what it sends after this statement depends on its rows

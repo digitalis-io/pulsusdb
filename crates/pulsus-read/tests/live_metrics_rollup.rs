@@ -66,6 +66,7 @@ static DB_Q13: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read
 static DB_Q14: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_q14");
 static DB_Q15: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_q15");
 static DB_Q18: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_q18");
+static DB_P8B: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_p8b");
 static DB_W904: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_w904");
 static DB_O904: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_o904");
 
@@ -3804,18 +3805,26 @@ fn reads_a_level(sql: &str) -> bool {
 }
 
 /// Issue #967: an answer as returned: its series in order, each with its
-/// labels in order and every value by its bits.
+/// labels in order and every value by its bits. One that is not a number is
+/// told as that alone: the sign of `0 / 0` is the processor's, and no client
+/// is sent it.
 fn as_returned(result: &QueryResult) -> Vec<String> {
+    fn bits(value: f64) -> String {
+        match value.is_nan() {
+            true => "NaN".to_string(),
+            false => format!("{:016x}", value.to_bits()),
+        }
+    }
     fn hof(value: &HistOrFloat) -> String {
         match value {
-            HistOrFloat::Float(f) => format!("{:016x}", f.to_bits()),
+            HistOrFloat::Float(float) => bits(*float),
             HistOrFloat::Hist(h) => format!("{h:?}"),
         }
     }
     match result {
         QueryResult::Vector(v) => v
             .iter()
-            .map(|s| format!("{:?} {:016x}", s.labels, s.value.to_bits()))
+            .map(|sample| format!("{:?} {}", sample.labels, bits(sample.value)))
             .collect(),
         QueryResult::Matrix(series_list) => series_list
             .iter()
@@ -3823,7 +3832,7 @@ fn as_returned(result: &QueryResult) -> Vec<String> {
                 let pts: Vec<String> = series
                     .points
                     .iter()
-                    .map(|(t, v)| format!("{t}:{:016x}", v.to_bits()))
+                    .map(|(time, value)| format!("{time}:{}", bits(*value)))
                     .collect();
                 format!("{:?} {}", series.labels, pts.join(","))
             })
@@ -3843,7 +3852,7 @@ fn as_returned(result: &QueryResult) -> Vec<String> {
                 format!("{:?} {}", series.labels, pts.join(","))
             })
             .collect(),
-        QueryResult::Scalar(f) => vec![format!("scalar {:016x}", f.to_bits())],
+        QueryResult::Scalar(value) => vec![format!("scalar {}", bits(*value))],
         other => panic!("unexpected result shape: {other:?}"),
     }
 }
@@ -4401,10 +4410,10 @@ async fn a_vector_match_under_an_aggregate_answers_as_in_process() {
                 if on_answer
                     .pushed()
                     .iter()
-                    .any(|s| s.matches("FROM metric_samples_60s\n").count() != 2)
+                    .any(|s| s.matches("FROM metric_samples_60s\n").count() != 1)
                 {
                     failures.push(format!(
-                        "{query}: the pushed statement does not read the level twice"
+                        "{query}: the pushed statement does not read the level once"
                     ));
                 }
             }
@@ -5117,7 +5126,10 @@ async fn a_pushed_node_reads_no_more_than_in_process() {
             .cloned()
             .collect();
         for read in &mut data {
-            read.query = with_its_table(&built.admin, db, &read.query, "p_rx_total").await;
+            let metrics = ["p_rx_total", "p_tx_total"];
+            let metrics = metrics.into_iter().filter(|metric| query.contains(metric));
+            let metrics: Vec<&str> = metrics.collect();
+            read.query = with_its_table(&built.admin, db, &read.query, &metrics).await;
         }
         let data: Vec<&LoggedRead> = data.iter().collect();
         let with = data.len() as u64;
@@ -6317,8 +6329,8 @@ fn then_two_level_fetches(
 }
 
 /// **T13 (issue #579 part 5): a matching error takes today's route**: both
-/// engines fail with the same text, and the pushed engine sent S3c, then
-/// today's level fetches.
+/// engines fail with the same text, and the pushed engine sent the pair, then
+/// its sides' level fetches.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_matching_error_takes_todays_route() {
     skip_unless_live!();
@@ -6406,13 +6418,13 @@ async fn a_matching_error_takes_todays_route() {
             }
         }
         let sent = statements_in_order(&built.admin, &comment).await;
-        if !then_two_level_fetches(&sent, |(q, _)| q.contains("CAST([('', 'match')]")) {
+        if !then_two_level_fetches(&sent, |(q, _)| q.contains("AS matched")) {
             let brief: Vec<String> = sent
                 .iter()
                 .map(|(q, failed)| format!("{failed}: {}", q.lines().next().unwrap_or("")))
                 .collect();
             failures.push(format!(
-                "({row}): no S3c then two level fetches: {brief:#?}"
+                "({row}): no pair then two level fetches: {brief:#?}"
             ));
         }
     }
@@ -6487,10 +6499,10 @@ async fn a_filled_request_pushes_its_match_node() {
     if !on_answer
         .pushed()
         .iter()
-        .any(|s| s.contains("60000 AS grid_step") && s.contains("CAST([('', 'match')]"))
+        .any(|s| s.contains("60000 AS grid_step") && s.contains("AS matched"))
     {
         failures.push(format!(
-            "no S3c on the bucket ends: {} pushed",
+            "no pair on the bucket ends: {} pushed",
             on_answer.pushed().len()
         ));
     }
@@ -6590,21 +6602,28 @@ struct ListText {
 }
 
 /// `sql`, a range node's, able to run on its own: the table sent beside it
-/// written in its place, the series of `metric` numbered by ID, in one group.
-async fn with_its_table(admin: &ChClient, db: &str, sql: &str, metric: &str) -> String {
-    let ids = format!(
-        "SELECT toString(arraySort(groupUniqArray(toString(fingerprint)))) AS text \
-         FROM {db}.metric_labels WHERE metric_name = '{metric}'"
-    );
-    let mut found = admin
-        .query_stream::<ListText>(&ids, &QuerySettings::new())
-        .await
-        .expect("the series");
-    let list = found.next().await.expect("a row").expect("decode").text;
-    let table = format!(
-        "(SELECT row.1 AS fp, row.2 AS rank, '1' AS labels FROM (SELECT arrayJoin(arrayZip(\
-         CAST({list}, 'Array(UInt128)'), arrayEnumerate({list}))) AS row))"
-    );
+/// written in its place. The series of its one metric are numbered by ID, in
+/// one group; those of a pair's two are matched by their places.
+async fn with_its_table(admin: &ChClient, db: &str, sql: &str, metrics: &[&str]) -> String {
+    let mut rows = Vec::new();
+    for (metric, side) in metrics.iter().zip([1, 2]) {
+        let ids = format!(
+            "SELECT toString(arraySort(groupUniqArray(toString(fingerprint)))) AS text \
+             FROM {db}.metric_labels WHERE metric_name = '{metric}'"
+        );
+        let mut found = admin
+            .query_stream::<ListText>(&ids, &QuerySettings::new())
+            .await
+            .expect("the series");
+        let list = found.next().await.expect("a row").expect("decode").text;
+        rows.push(format!(
+            "SELECT row.1 AS fp, row.2 * 2 + {side} AS rank, '1' AS labels, \
+             toUInt32(row.2) AS matched, toUInt8({side}) AS side, toUInt32(1) AS grouped \
+             FROM (SELECT arrayJoin(arrayZip(\
+             CAST({list}, 'Array(UInt128)'), arrayEnumerate({list}))) AS row)"
+        ));
+    }
+    let table = format!("({})", rows.join(" UNION ALL "));
     sql.replace("FROM ids_lhs", &format!("FROM {table}"))
 }
 
@@ -7035,21 +7054,24 @@ async fn t_p7a_l9_a_join_compares_numbers() {
         );
         let sent = pushed.pushed().join("\n");
         let lines: Vec<&str> = sent.lines().collect();
-        // Each read's metric, by the series the line after its table lists.
+        // Each read's table of series, named in the line after its source.
         let mut reads: Vec<(&str, bool)> = lines
             .windows(2)
             .filter(|pair| pair[0].contains("FROM metric_samples"))
             .map(|pair| {
-                let metric = match (pair[1].contains("098100"), pair[1].contains("098200")) {
-                    (true, false) => "a",
-                    (false, true) => "b",
-                    _ => pair[1],
-                };
-                (metric, reads_a_level(pair[0]))
+                let table = ["ids_lhs", "ids_rhs"]
+                    .into_iter()
+                    .find(|table| pair[1].contains(table));
+                (table.unwrap_or(pair[1]), reads_a_level(pair[0]))
             })
             .collect();
         reads.sort_unstable();
-        if reads != [("a", read[0]), ("b", read[1])] {
+        // Two sides of one function and source are one read.
+        let mut wanted = vec![("ids_lhs", read[0])];
+        if read[0] != read[1] {
+            wanted.push(("ids_rhs", read[1]));
+        }
+        if reads != wanted {
             failures.push(format!("{query} at {window:?}: read {reads:?}"));
         }
         let times = if window.step_ms == 0 {
@@ -7302,7 +7324,7 @@ async fn an_instant_query_reads_the_level_as_of_its_built_bucket() {
         ("sum(rate(g[5m]))", 1),
         ("sum(rate(g[5m] offset 1m))", 1),
         ("sum(rate(g[5m] @ end()))", 1),
-        ("sum(rate(g[5m]) / rate(g[5m] @ end()))", 61 + 1),
+        ("sum(rate(g[5m]) / rate(g[5m] @ end()))", 1),
     ] {
         let expr = parse(query).expect("parse");
         let compiled = pushed.compile_whole(&expr, &hour);
@@ -7766,7 +7788,7 @@ async fn a_pushed_node_over_histograms_reads_raw() {
         let (_, _, found) = gate_check(
             &built.admin,
             &db,
-            &with_its_table(&built.admin, &db, &sent[0].query, "c").await,
+            &with_its_table(&built.admin, &db, &sent[0].query, &["c"]).await,
             "metric_samples_60s",
             level_reads,
         )
@@ -7984,19 +8006,7 @@ async fn a_mixed_node_is_read_again_one_statement_a_side() {
     // list (its IDs written in, their labels looked up by them) and `e` by
     // its ID statement over `metric_series`; nothing read again.
     let pushes: Vec<&LoggedRead> = sent.iter().filter(|r| is_raw_push(&r.query)).collect();
-    let flat = |q: &str| q.split_whitespace().collect::<Vec<_>>().join(" ");
-    let forms = |statement: &str| {
-        let flat_statement = flat(statement);
-        let ids_statements: Vec<&str> =
-            flat_statement.split("FROM metric_series").skip(1).collect();
-        flat_statement.contains("metric_name = 'd' AND fingerprint IN ('")
-            && !ids_statements.is_empty()
-            && ids_statements.iter().all(|w| {
-                w.split(" AS fingerprint").next().is_some_and(|w| {
-                    w.contains("metric_name = 'e'") && !w.contains("metric_name = 'd'")
-                })
-            })
-    };
+    let forms = |sql: &str| sql.contains("FROM ids_lhs)") && sql.contains("FROM ids_rhs)");
     if sent.iter().any(|r| is_raw_again(&r.query)) || pushes.len() != 1 || !forms(&pushes[0].query)
     {
         failures.push(format!("not one raw push of d and e: {:#?}", brief(&sent)));
@@ -8012,74 +8022,17 @@ async fn a_mixed_node_is_read_again_one_statement_a_side() {
     assert!(failures.is_empty(), "T42:\n{}", failures.join("\n"));
 }
 
-/// Issue #989 step 8 (T8-J): T42's mixed node, tenant `''` (corpus H's),
-/// at a fixed statement cap in every band between its shortest and longest
-/// form on either build, and at every sample budget that answers on one
-/// build and refuses on the other (plan §A.2). `(cap, max_samples, outcome)`.
-/// Issue #989 step 8: the node is 10,451 bytes with `c`'s count and
-/// 10,241 without, against the entry's 11,643 and 11,433, so each band
-/// between them sends a different form, charges differently, and switches
-/// answer and refusal at the budgets shown (commit 1 holds the entry's).
-const T8J: [(T8jCap, Option<u64>, T8jOutcome); 11] = [
-    (
-        T8jCap::At(pulsus_read::querytext::MAX_QUERY_TEXT_BYTES),
-        None,
-        T8jOutcome::Answered("with", 3, 0, 3_123),
-    ),
-    (
-        T8jCap::At(pulsus_read::querytext::MAX_QUERY_TEXT_BYTES),
-        Some(3_123),
-        T8jOutcome::Answered("with", 3, 0, 3_123),
-    ),
-    (
-        T8jCap::At(pulsus_read::querytext::MAX_QUERY_TEXT_BYTES),
-        Some(3_122),
-        T8jOutcome::Refused,
-    ),
-    (
-        T8jCap::At(11_540),
-        None,
-        T8jOutcome::Answered("with", 3, 0, 3_123),
-    ),
-    (
-        T8jCap::RawJoin(1),
-        None,
-        T8jOutcome::Answered("with", 3, 0, 3_123),
-    ),
-    (
-        T8jCap::RawJoin(0),
-        None,
-        T8jOutcome::Answered("with", 4, 0, 6_722),
-    ),
-    (
-        T8jCap::At(11_000),
-        None,
-        T8jOutcome::Answered("with", 4, 0, 6_722),
-    ),
-    (T8jCap::At(11_000), Some(6_720), T8jOutcome::Refused),
-    (
-        T8jCap::At(10_346),
-        None,
-        T8jOutcome::Answered("without", 4, 0, 6_961),
-    ),
-    (T8jCap::At(10_346), Some(6_720), T8jOutcome::Refused),
-    (
-        T8jCap::At(10_000),
-        None,
-        T8jOutcome::Answered("declined", 3, 0, 6_720),
-    ),
+/// T8-J (issue #989 step 8, changed by step P8b): T42's mixed node at a
+/// statement cap, and at sample budgets one under and at its charge. No list
+/// is in its text, so a cap that chose between four forms chooses none.
+/// `(cap, max_samples, outcome)`.
+const T8J: [(u64, Option<u64>, T8jOutcome); 4] = [
+    (MAX_TEXT, None, T8jOutcome::Answered(3, 0, 2_885)),
+    (MAX_TEXT, Some(2_885), T8jOutcome::Answered(3, 0, 2_885)),
+    (MAX_TEXT, Some(2_884), T8jOutcome::Refused),
+    (10_000, None, T8jOutcome::Answered(3, 0, 2_885)),
 ];
-
-/// Issue #989 step P9: a T8-J cap, fixed or relative to the raw join's own
-/// length. The raw join names `e` by its ID statement, whose hour masks
-/// follow the fixture's clock-anchored end, so its length moves by a few
-/// bytes from hour to hour; the level node's does not. The join fits a
-/// cap one above its explained length (`RawJoin(1)`) and not at it.
-#[derive(Clone, Copy, Debug)]
-enum T8jCap {
-    At(u64),
-    RawJoin(i64),
-}
+const MAX_TEXT: u64 = pulsus_read::querytext::MAX_QUERY_TEXT_BYTES;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn t8_j_a_mixed_node_at_fixed_caps() {
@@ -8095,28 +8048,7 @@ async fn t8_j_a_mixed_node_at_fixed_caps() {
     let off = built.engine(false, None).await;
     let want_answer = ask(&off, &tenant, query, &params).await;
     let mut failures = Vec::new();
-    let mut lengths = Vec::new();
-    // The raw join's length this hour: its explain stage's statement.
-    let probe = t8j_engine(
-        &built,
-        pulsus_read::querytext::MAX_QUERY_TEXT_BYTES,
-        None,
-        None,
-    )
-    .await;
-    let raw_join = ask(&probe, &tenant, query, &params)
-        .await
-        .explain
-        .stages
-        .iter()
-        .find(|s| s.note.as_deref() == Some("native histograms in the query: pushed again raw"))
-        .map(|s| s.sql.len() as i64)
-        .expect("the raw join's stage");
     for (case_index, (cap, budget, want)) in T8J.iter().enumerate() {
-        let cap = &match cap {
-            T8jCap::At(c) => *c,
-            T8jCap::RawJoin(d) => (raw_join + d) as u64,
-        };
         let comment = comment_for(&db, &format!("t8j{case_index}"));
         let got = match t8j_engine(&built, *cap, *budget, None)
             .await
@@ -8134,43 +8066,12 @@ async fn t8_j_a_mixed_node_at_fixed_caps() {
                 {
                     failures.push(format!("cap {cap} {budget:?}: differs from routing off"));
                 }
-                let answer = ask(
-                    &t8j_engine(&built, *cap, *budget, Some(&comment)).await,
-                    &tenant,
-                    query,
-                    &params,
-                )
-                .await;
+                let engine = t8j_engine(&built, *cap, *budget, Some(&comment)).await;
+                ask(&engine, &tenant, query, &params).await;
                 let sent = logged(&built.admin, &comment).await;
-                // The node's stage: `d`'s and `e`'s, not `c`'s own.
-                let node: Vec<&str> = answer
-                    .explain
-                    .stages
-                    .iter()
-                    .filter(|s| {
-                        s.name == "pushed_aggregate"
-                            && s.note.as_deref()
-                                != Some("native histograms in the query: pushed again raw")
-                    })
-                    .map(|s| s.sql.as_str())
-                    .filter(|s| {
-                        s.starts_with("declined: StatementTooLarge")
-                            || s.contains("metric_name = 'e'")
-                    })
-                    .collect();
-                lengths.push((*cap, node.iter().map(|s| s.len()).collect::<Vec<_>>()));
-                // Issue #989 step P9: the level node's stage first; a raw
-                // join declined at the cap adds its own decline after it.
-                let form = match node.as_slice() {
-                    [s] if s.starts_with("declined: StatementTooLarge") => "declined",
-                    // `c`'s first ID, in its listed count.
-                    [s] | [s, _] if s.contains("24000000000000000000000000000000810001") => "with",
-                    [_] | [_, _] => "without",
-                    _ => "other",
-                };
                 let sends = sent.len();
                 let again = sent.iter().filter(|r| is_raw_again(&r.query)).count();
-                T8jOutcome::Answered(form, sends, again, facts.charged_samples)
+                T8jOutcome::Answered(sends, again, facts.charged_samples)
             }
         };
         if got != *want {
@@ -8180,11 +8081,7 @@ async fn t8_j_a_mixed_node_at_fixed_caps() {
         }
     }
     built.finish().await;
-    assert!(
-        failures.is_empty(),
-        "T8-J (raw join {raw_join}, node lengths {lengths:?}):\n{}",
-        failures.join("\n")
-    );
+    assert!(failures.is_empty(), "T8-J:\n{}", failures.join("\n"));
 }
 
 /// T8-J's engine: the pushed engine at statement cap `cap`, with the sample
@@ -8211,8 +8108,8 @@ async fn t8j_engine(
 /// T8-J's outcome of one request.
 #[derive(Debug, PartialEq, Eq)]
 enum T8jOutcome {
-    /// `(form, statements, raw re-reads, charge)`.
-    Answered(&'static str, usize, usize, u64),
+    /// `(statements, raw re-reads, charge)`.
+    Answered(usize, usize, u64),
     /// Refused at its sample budget.
     Refused,
 }
@@ -9938,17 +9835,16 @@ fn t1_grid(sql: &str) -> ((i64, i64, u32), (i64, i64)) {
     ((start, step, points), (lo, hi))
 }
 
-/// The 720 s level statement for `sum(rate(<metric>[24m]))`, whose series
+/// The 720 s level statement for an aggregate of `rate` over 24 minutes, whose series
 /// are in the table sent beside it, with `others`' histogram parts.
 fn t1_render(
-    metric: &str,
     others: &[&[(u128, pulsus_model::LabelSet)]],
     grid: (i64, i64, u32),
     window: (i64, i64),
 ) -> String {
     use pulsus_model::{Fingerprint, FpLiteral};
-    use pulsus_read::metrics::grouped::{Grid, PushedRangeFn, RangeAggOp};
-    use pulsus_read::metrics::render::grouped::{BuiltCut, LevelRead, SideSeries, SideSql};
+    use pulsus_read::metrics::grouped::{BuiltLeaves, Grid, PushedRangeFn, RangeAggOp};
+    use pulsus_read::metrics::render::grouped::{BuiltCut, LevelRead, SideSql};
     use pulsus_read::metrics::render::names::{Set, TableName};
     use pulsus_read::metrics::render::routed::hist_part;
     use pulsus_read::metrics::render::sample::render_fingerprint_list;
@@ -9971,26 +9867,23 @@ fn t1_render(
     );
     let (start, step, points) = grid;
     let grid_end = start + (i64::from(points) - 1) * step;
+    let grid = Grid {
+        start_ms: start,
+        step_ms: step,
+        points,
+        lookback_ms: 300_000,
+        later_ms: Some(0),
+    };
     fold_statement(&FoldSql {
+        grid,
         side: SideSql {
             tenant: &no_tenant(),
             samples_table: "metric_samples",
-            labels_table: "metric_labels",
-            series: SideSeries::Table {
-                name: TableName::Lhs,
-                ids: "",
-            },
-            metric_name: metric,
+            table: TableName::Lhs,
             func: PushedRangeFn::Rate,
             range_ms: 24 * MIN,
             scale: None,
-            grid: Grid {
-                start_ms: start,
-                step_ms: step,
-                points,
-                lookback_ms: 300_000,
-                later_ms: Some(0),
-            },
+            grid,
             window,
             level: Some(LevelRead {
                 use_: pulsus_promql::RollupUse::Counter,
@@ -10004,10 +9897,12 @@ fn t1_render(
                 markers_hi: window.1,
             }),
         },
+        pair: None,
         op: RangeAggOp::Sum,
         steps: &pulsus_read::metrics::grouped::ScalarSteps::NONE,
         hist_samples_table: "metric_hist_samples",
         hist_parts: Some(&parts.join(" OR ")),
+        built: BuiltLeaves::of([window.0].into_iter()),
     })
 }
 
@@ -10070,7 +9965,7 @@ async fn t1a_the_cap_does_not_judge_the_series_sent_beside() {
             .expect("pushed with no cap")
             .to_string();
         let (grid, window) = t1_grid(&sent);
-        assert_eq!(sent, t1_render(metric, &[], grid, window), "{query}");
+        assert_eq!(sent, t1_render(&[], grid, window), "{query}");
         // Pushed at the cap, and the answer the in-process route gives.
         let (at_cap, _, found) = pushed_against_in_process(&capped, &off, &query, &params).await;
         failures.extend(found);
@@ -10143,7 +10038,7 @@ async fn t1b_the_drop_check_judges_the_statement_sent() {
         .unwrap_or_else(|| panic!("t983s's statement, with no cap: {:?}", sent.declines()))
         .to_string();
     let (grid, window) = t1_grid(&sent);
-    assert_eq!(sent, t1_render("t983s_total", &[&other], grid, window));
+    assert_eq!(sent, t1_render(&[&other], grid, window));
 
     // At the cap: u983's smallest ID inside hist_n's condition.
     let answer = ask(&capped, &no_tenant(), query, &params).await;
@@ -10291,6 +10186,8 @@ static DB_FUT_P: pulsus_testkit::TestDb =
     pulsus_testkit::TestDb::new("pulsus_read_it_rollup_fut_p");
 static DB_FUT_W904: pulsus_testkit::TestDb =
     pulsus_testkit::TestDb::new("pulsus_read_it_rollup_fut_w904");
+static DB_P8B_10: pulsus_testkit::TestDb =
+    pulsus_testkit::TestDb::new("pulsus_read_it_rollup_p8b_10");
 
 /// The golden file `name` of issue #980 part 3, its first line (the
 /// derivation's clock) dropped.
@@ -10466,4 +10363,797 @@ async fn a_future_end_over_4000_series_is_charged_as_today() {
 /// P4e: `engine`, or `engine` with no aggregate node pushed when `push` is false.
 fn pushed_or_not(engine: MetricsEngine, push: bool) -> MetricsEngine {
     if push { engine } else { engine.without_push() }
+}
+
+// ------------------------------------------------- issue #989, step P8b
+
+/// **T-P8b-10 (issue #989 step P8b): two sides that differ by their
+/// function's number alone are two reads.** Of 2 and 8 the greatest over the
+/// least is 4; one read of both sides gives 1.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pair_told_apart_by_its_functions_number_is_two_reads() {
+    skip_unless_live!();
+    let end = p_end();
+    let db = DB_P8B_10.name();
+    let land = [
+        format!(
+            "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
+             SELECT '', toInt64(toUnixTimestamp64Milli(now64(3))), 2, 'm', toUInt128(7), toInt64({end}) - {HOUR} + 1000, '{{\"i\":\"1\"}}', 0"
+        ),
+        format!(
+            "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
+             SELECT '', toInt64(toUnixTimestamp64Milli(now64(3))), 0, 'm', toUInt128(7), toInt64({end}) - 60000 * (n.number + 1), 2. + 6. * n.number \
+             FROM numbers(2) AS n"
+        ),
+    ];
+    let built = build(db, DEFAULTS, &land, end - HOUR, end, &[]).await;
+    let on = built.pushed_engine(None).await;
+    for (query, want) in [
+        (
+            "sum(quantile_over_time(1, m[5m]) / quantile_over_time(0, m[5m]))",
+            ("two reads", 4.0),
+        ),
+        (
+            "sum(quantile_over_time(1, m[5m]) / quantile_over_time(1, m[5m]))",
+            ("one read", 1.0),
+        ),
+    ] {
+        let expr = parse(query).expect("parse");
+        let (answer, _, explain) = on
+            .query_explained(&no_tenant(), &expr, &range(end, end, 0))
+            .await
+            .expect("answers");
+        let forms: Vec<String> = explain
+            .stages
+            .iter()
+            .filter(|stage| stage.name == "pushed_aggregate" && stage.sql.contains(" AS matched"))
+            .map(|stage| p8b_form(&stage.sql))
+            .collect();
+        let QueryResult::Vector(points) = &answer else {
+            panic!("{query}: {answer:?}");
+        };
+        let values: Vec<f64> = points.iter().map(|point| point.value).collect();
+        assert_eq!(
+            (&*forms, &*values),
+            (&[want.0.to_string()][..], &[want.1][..]),
+            "{query}"
+        );
+    }
+    built.finish().await;
+}
+
+/// How a P8b series' value goes, sample by sample (`i`, from 0).
+const P8B_VALUES: &str = "multiIf(kind = 'five', 5., \
+     kind = 'zero', if(i % 2 = 1, -0., 0.), \
+     kind = 'nan', if(i % 4 = 0, nan, toFloat64(i)), \
+     kind = 'huge', 1e308 * (i % 2), \
+     kind = 'stale' AND i % 40 = 39, reinterpretAsFloat64(toUInt64(9218868437227405314)), \
+     sum(toFloat64(1 + cityHash64(seed, i) % 97) / 7.) OVER (PARTITION BY metric, labels, \
+        if(kind = 'reset', intDiv(i + seed, 37), 0) ORDER BY i, twin ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW))";
+
+/// Corpus P8b (issue #989 step P8b): `(metric, labels, kind, from, to)`,
+/// scraped every 15 s over the five hours before `end`, `mid` two hours
+/// before it. Tenant `team-b` has the same series, each value 3 times and 1.
+fn p8b_series() -> Vec<(&'static str, String, &'static str, i64, i64)> {
+    let (every, mid) = (5 * 240, 3 * 240);
+    let labels = |pairs: &[(&str, &str)]| {
+        let pairs = pairs
+            .iter()
+            .map(|(key, value)| format!("\"{key}\":\"{value}\""));
+        format!("{{{}}}", pairs.collect::<Vec<_>>().join(","))
+    };
+    let mut series = Vec::new();
+    let mut add = |metric, pairs: &[(&str, &str)], kind, from, to| {
+        series.push((metric, labels(pairs), kind, from, to));
+    };
+    for pod in 0..6 {
+        let (name, ns) = (format!("p{pod}"), format!("n{}", pod % 3));
+        let pairs = [("ns", &*ns), ("pod", &*name)];
+        add(
+            "a_total",
+            &pairs,
+            if pod == 1 { "reset" } else { "plain" },
+            0,
+            every,
+        );
+        let (from, to) = (
+            if pod == 2 { mid + 9 } else { 0 },
+            if pod == 3 { mid + 9 } else { every },
+        );
+        let kind = ["plain", "stale", "plain", "plain", "reset", "twin"][pod];
+        add("b_total", &pairs, kind, from, to);
+    }
+    add(
+        "a_total",
+        &[("ns", "n0"), ("pod", "lone")],
+        "plain",
+        0,
+        every,
+    );
+    add(
+        "b_total",
+        &[("ns", "n0"), ("pod", "alone")],
+        "plain",
+        0,
+        every,
+    );
+    for (pod, left, right) in [
+        ("z1", "five", "zero"),
+        ("z2", "nan", "nan"),
+        ("z3", "plain", "five"),
+        ("z4", "huge", "plain"),
+        ("z5", "zero", "five"),
+    ] {
+        add("a_total", &[("ns", pod), ("pod", pod)], left, 0, every);
+        add("b_total", &[("ns", pod), ("pod", pod)], right, 0, every);
+    }
+    for typed in ["counter", "gauge"] {
+        let pairs = [("__type__", typed), ("__unit__", "bytes"), ("pod", "t")];
+        add("typed_total", &pairs, "plain", 0, every);
+        add("typed_too_total", &pairs, "plain", 0, every);
+    }
+    // `load`: many a pod; `seen`: one a pod, replaced at `mid` for r0 and r1.
+    for pod in 0..4 {
+        let (name, ns) = (format!("r{pod}"), format!("n{}", pod % 2));
+        for (cpu, node) in [("x", "own"), ("y", "mine")] {
+            let pairs = [("cpu", cpu), ("node", node), ("ns", &*ns), ("pod", &*name)];
+            add("load_total", &pairs, "plain", 0, every);
+        }
+    }
+    for (pod, node, uid, from, to) in [
+        ("r0", "k1", "1", 0, mid - 30),
+        ("r0", "k2", "2", mid, every),
+        ("r1", "k1", "3", 0, mid - 30),
+        ("r1", "k3", "4", mid, every),
+        ("r2", "k2", "5", 0, every),
+    ] {
+        add(
+            "seen_total",
+            &[("node", node), ("pod", pod), ("uid", uid)],
+            "plain",
+            from,
+            to,
+        );
+    }
+    add(
+        "seen_total",
+        &[("pod", "r3"), ("uid", "6")],
+        "plain",
+        0,
+        every,
+    );
+    // Two of a match at one step from `mid` on; two nobody asks for; a side
+    // that begins later; two told apart by `node` alone, in turn and together.
+    add(
+        "twice_total",
+        &[("node", "k1"), ("pod", "r0")],
+        "plain",
+        0,
+        every,
+    );
+    add(
+        "twice_total",
+        &[("node", "k2"), ("pod", "r0")],
+        "plain",
+        mid,
+        every,
+    );
+    add(
+        "twice_total",
+        &[("node", "k1"), ("pod", "r1")],
+        "plain",
+        0,
+        every,
+    );
+    add(
+        "off_total",
+        &[("node", "k1"), ("pod", "nobody")],
+        "plain",
+        0,
+        every,
+    );
+    add(
+        "off_total",
+        &[("node", "k2"), ("pod", "nobody")],
+        "plain",
+        0,
+        every,
+    );
+    add(
+        "off_total",
+        &[("node", "k9"), ("pod", "r0")],
+        "plain",
+        0,
+        every,
+    );
+    add(
+        "late_total",
+        &[("cpu", "x"), ("pod", "r0")],
+        "plain",
+        mid + 20,
+        every,
+    );
+    add(
+        "turn_total",
+        &[("node", "x"), ("pod", "r0")],
+        "plain",
+        0,
+        mid - 30,
+    );
+    add(
+        "turn_total",
+        &[("node", "y"), ("pod", "r0")],
+        "plain",
+        mid,
+        every,
+    );
+    add(
+        "turn_total",
+        &[("node", "q"), ("pod", "r2")],
+        "plain",
+        0,
+        every,
+    );
+    add(
+        "same_total",
+        &[("node", "x"), ("pod", "r0")],
+        "plain",
+        0,
+        every,
+    );
+    add(
+        "same_total",
+        &[("node", "y"), ("pod", "r0")],
+        "plain",
+        0,
+        every,
+    );
+    // Native histograms: in a series that matches, and in one that does not.
+    add("h_total", &[("ns", "n0"), ("pod", "p0")], "plain", 0, every);
+    add(
+        "h_total",
+        &[("ns", "n1"), ("pod", "p1")],
+        "histogram",
+        0,
+        every,
+    );
+    add("g_total", &[("ns", "n0"), ("pod", "p0")], "plain", 0, every);
+    add(
+        "g_total",
+        &[("ns", "n9"), ("pod", "p9")],
+        "histogram",
+        0,
+        every,
+    );
+    // Both kinds of reading in one series, which matches nothing; and one
+    // histogram, seven minutes before the request's one point.
+    add("x_total", &[("ns", "n0"), ("pod", "p0")], "plain", 0, every);
+    add("x_total", &[("ns", "n9"), ("pod", "p9")], "both", 0, every);
+    add("y_total", &[("ns", "n0"), ("pod", "p0")], "once", 0, every);
+    series
+}
+
+fn p8b_land(db: &str, end: i64) -> Vec<String> {
+    let lo = end - 5 * HOUR;
+    let rows: Vec<String> = p8b_series()
+        .iter()
+        .enumerate()
+        .map(|(seed, (metric, labels, kind, from, to))| {
+            format!("('{metric}', '{labels}', '{kind}', {from}, {to}, {seed})")
+        })
+        .collect();
+    let columns =
+        "metric String, labels String, kind String, from_i Int64, to_i Int64, seed UInt32";
+    let series = format!(
+        "CREATE TABLE {db}.p8b_series ENGINE = Memory AS \
+         SELECT *, bitOr(bitShiftLeft(toUInt128(bitShiftRight(cityHash64(metric), 32)), 96), \
+                         toUInt128(cityHash64(labels))) AS fp FROM values('{columns}', {})",
+        rows.join(", ")
+    );
+    let mut land = vec![series];
+    for (tenant, scaled) in [("", ""), ("team-b", " * 3 + 1")] {
+        land.push(format!(
+            "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
+             SELECT '{tenant}', toInt64(toUnixTimestamp64Milli(now64(3))), 2, metric, fp, \
+                    toInt64({lo}) + toInt64(n.number) * {HOUR} + 1000, labels, 0 \
+             FROM {db}.p8b_series, numbers(6) AS n"
+        ));
+        // `twin`: two readings at one time, the later landed the greater.
+        land.push(format!(
+            "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
+             SELECT '{tenant}', toInt64(toUnixTimestamp64Milli(now64(3))), 0, metric, fp, t, \
+                    if(isFinite(v) AND abs(v) < 1e300, v{scaled}, v) \
+             FROM (SELECT metric, fp, toInt64({lo}) + {SCRAPE} * (i + 1) AS t, {P8B_VALUES} AS v \
+                   FROM (SELECT metric, labels, kind, fp, seed, toInt64(n.number) AS i, twin \
+                         FROM {db}.p8b_series, numbers({every}) AS n ARRAY JOIN if(kind = 'twin' AND n.number % 9 = 4, [0, 1], [0]) AS twin \
+                         WHERE i >= from_i AND i < to_i AND kind != 'histogram' AND (kind != 'both' OR i % 2 = 0)))",
+            every = 5 * 240
+        ));
+        land.push(format!(
+            "INSERT INTO {db}.metric_hist_samples (org_id, fingerprint, unix_milli, schema, zero_threshold, zero_count, \
+                                                   count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, \
+                                                   neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values) \
+             SELECT '{tenant}', fp, toInt64({lo}) + {SCRAPE} * toInt64(n.number + 1), 0, 0., 0, 4 + n.number, \
+                    5. + toFloat64(n.number), [0], [3], [1, 1, -1], [], [], [], [] \
+             FROM {db}.p8b_series, numbers({}) AS n \
+             WHERE kind = 'histogram' OR kind = 'both' AND n.number % 2 = 1 OR kind = 'once' AND n.number = 3 * 240 - 13",
+            5 * 240
+        ));
+    }
+    land
+}
+
+/// What the request sent: the pairs' statements by form, and how many
+/// statements in all.
+fn p8b_form(sql: &str) -> String {
+    let mut form = Vec::new();
+    form.push(match sql.contains("AS second,") {
+        true => "two reads",
+        false => "one read",
+    });
+    if sql.contains("groupBitOr'") {
+        form.push("checked");
+    }
+    if sql.contains("copied[os]") {
+        form.push("added");
+    }
+    form.join(", ")
+}
+
+/// **T-P8b-1 (issue #989 step P8b): every way two results are combined
+/// answers as the evaluator does**, bit for bit and in its order, or fails
+/// with its error; and each query's statement has the form its labels call
+/// for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_combination_of_two_results_answers_as_in_process() {
+    skip_unless_live!();
+    let end = p_end();
+    let db = DB_P8B.name();
+    let team = tenant("team-b");
+    let built = build(
+        db,
+        DEFAULTS,
+        &p8b_land(db, end),
+        end - 5 * HOUR,
+        end,
+        std::slice::from_ref(&team),
+    )
+    .await;
+    let on = built.pushed_engine(None).await;
+    let off = built.engine(true, None).await;
+    // A cache that knows no series: each side is looked up.
+    let unread = Arc::new(LabelCache::new(built.client().await, cache_config(db)));
+    let looks_up = MetricsEngine::new(built.client().await, unread, engine_config(db))
+        .with_rollup_levels(Arc::clone(&built.slot));
+    let mid = end - 2 * HOUR;
+    let windows = [
+        ("raw", range(mid - 12 * MIN, mid + 12 * MIN, SCRAPE)),
+        (
+            "raw, no wrong match",
+            range(mid - HOUR, mid - 40 * MIN, SCRAPE),
+        ),
+        ("one point", range(mid + 4 * MIN, mid + 4 * MIN, 0)),
+        (
+            "level",
+            range(end - 3 * HOUR - 30 * MIN, end - 20 * MIN, MIN),
+        ),
+        // Two steps a bucket: read at its ends and filled.
+        (
+            "filled",
+            range(
+                end - 3 * HOUR - 30 * MIN + 30_000,
+                end - 20 * MIN - 30_000,
+                30_000,
+            ),
+        ),
+    ];
+    const COMPARISONS: [&str; 6] = ["==", "!=", ">", "<", ">=", "<="];
+    let (plain, checked, added) = ("one read", "one read, checked", "one read, checked, added");
+    let mut rows: Vec<(String, &str)> = Vec::new();
+    let mut add = |form, query: String| rows.push((query, form));
+    let (left, right) = ("rate(a_total[5m])", "rate(b_total[5m])");
+    let (load, seen) = ("rate(load_total[5m])", "rate(seen_total[5m])");
+    for op in ["+", "-", "*", "/"].into_iter().chain(COMPARISONS) {
+        add(plain, format!("sum by (ns) ({left} {op} {right})"));
+        add(
+            plain,
+            format!("sum by (pod) ({left} {op} on (pod) {right})"),
+        );
+        add(
+            added,
+            format!("sum by (node) ({load} {op} on (pod) group_left (node) {seen})"),
+        );
+        add(
+            added,
+            format!("sum by (node, ns) ({seen} {op} on (pod) group_right (node) {load})"),
+        );
+        if COMPARISONS.contains(&op) {
+            add(plain, format!("sum by (ns) ({left} {op} bool {right})"));
+            add(
+                plain,
+                format!("sum by (ns) ({left} {op} ignoring () {right})"),
+            );
+            add(
+                plain,
+                format!("sum by (__type__) (rate(typed_total[5m]) {op} rate(typed_too_total[5m]))"),
+            );
+            add(
+                added,
+                format!("sum by (node) ({load} {op} bool on (pod) group_left (node) {seen})"),
+            );
+        }
+    }
+    for agg in AGGREGATIONS {
+        add(
+            plain,
+            aggregated(agg, "by (ns) ", &format!("{left} / {right}")),
+        );
+        let copied = format!("{load} * on (pod) group_left (node) {seen}");
+        add(added, aggregated(agg, "by (node) ", &copied));
+    }
+    // The functions of step P7a whose answers are the evaluator's bits; its
+    // other six are held to a distance, by that step's own tests.
+    for func in [
+        "max_over_time(M[5m])",
+        "min_over_time(M[5m])",
+        "sum_over_time(M[5m])",
+        "count_over_time(M[5m])",
+        "last_over_time(M[5m])",
+        "present_over_time(M[5m])",
+        "quantile_over_time(0.9, M[5m])",
+        "changes(M[5m])",
+        "resets(M[5m])",
+        "idelta(M[5m])",
+    ] {
+        let of = |metric: &str| func.replace('M', metric);
+        // Without the two readings at one time and the 0 beside −0, which
+        // step P7a declares.
+        let other = r#"b_total{pod!~"p5|z1"}"#;
+        let (this, other) = (of("a_total"), of(other));
+        add(plain, format!("sum by (ns) ({this} / {other})"));
+        add("two reads", format!("sum by (ns) ({this} >= {right})"));
+        let (many, one) = (of("load_total"), of("seen_total"));
+        add(
+            added,
+            format!("max by (node) ({many} * on (pod) group_left (node) {one})"),
+        );
+    }
+    for agg in AGGREGATIONS {
+        add(
+            plain,
+            aggregated(agg, "by (ns) ", &format!("{left} / {right}")),
+        );
+        let copied = format!("{load} * on (pod) group_left (node) {seen}");
+        add(added, aggregated(agg, "by (node) ", &copied));
+    }
+    for (form, query) in [
+        // Q3 to Q5: matching and grouping.
+        (plain, "sum(rate(a_total[5m]) / rate(b_total[5m]))"),
+        (
+            plain,
+            "sum without (pod) (rate(a_total[5m]) / rate(b_total[5m]))",
+        ),
+        (
+            plain,
+            "sum by (__type__) (rate(typed_total[5m]) / rate(typed_too_total[5m]))",
+        ),
+        (
+            plain,
+            "sum by (__type__) (rate(typed_total[5m]) > bool rate(typed_too_total[5m]))",
+        ),
+        (
+            plain,
+            "sum by (pod) (rate(a_total[5m]) - ignoring (ns) rate(b_total[5m]))",
+        ),
+        (
+            plain,
+            "sum by (ns) (rate(a_total[5m]) - ignoring (ns) rate(b_total[5m]))",
+        ),
+        (
+            checked,
+            "sum by (ns) (rate(load_total[5m]) * on (pod) group_left rate(seen_total[5m]))",
+        ),
+        (
+            added,
+            "sum without (cpu) (rate(load_total[5m]) * on (pod) group_left (uid, node) rate(seen_total[5m]))",
+        ),
+        (
+            checked,
+            "sum by (pod) (rate(load_total[5m]) * on (pod) group_left (gone) rate(seen_total[5m]))",
+        ),
+        (
+            checked,
+            "sum by (pod) (rate(load_total[5m]) * on () rate(seen_total[5m]))",
+        ),
+        (
+            plain,
+            "sum by (ns) (rate(load_total[5m]) * on () group_left rate(seen_total{uid=\"5\"}[5m]))",
+        ),
+        (
+            plain,
+            "sum by (pod) (rate(a_total[5m]) + on (__name__, pod) rate(a_total[5m]))",
+        ),
+        // Q7: one selector twice, and a part of one metric over the whole.
+        (plain, "sum by (ns) (rate(a_total[5m]) / rate(a_total[5m]))"),
+        (
+            plain,
+            "sum by (ns) (rate(load_total{cpu=\"x\"}[5m]) / rate(load_total[5m]))",
+        ),
+        (
+            plain,
+            "sum by (ns, cpu) (rate(load_total{cpu=\"x\"}[5m]) / on (pod, cpu) rate(load_total[5m]))",
+        ),
+        (
+            plain,
+            "sum by (ns) (rate(load_total{cpu=\"x\"}[5m]) / ignoring (cpu, node) rate(load_total{cpu!=\"x\"}[5m]))",
+        ),
+        // Q1, Q6, Q8: two reads.
+        (
+            "two reads",
+            "sum by (ns) (rate(load_total[5m]) / rate(load_total[15m]))",
+        ),
+        (
+            "two reads",
+            "sum by (ns) (rate(load_total[5m]) / rate(load_total[5m] offset 10m))",
+        ),
+        (
+            "two reads, checked, added",
+            "sum by (node) (rate(load_total[5m] offset 10m) * on (pod) group_left (node) rate(seen_total[5m]))",
+        ),
+        (
+            "two reads",
+            "sum by (ns) (irate(a_total[5m]) == rate(b_total[5m]))",
+        ),
+        (
+            "two reads",
+            "sum by (ns) (increase(a_total[5m]) / rate(b_total[5m]))",
+        ),
+        (
+            plain,
+            "sum by (ns) (irate(a_total[5m]) <= irate(b_total[5m]))",
+        ),
+        // Q6 with M4: each side's reading of the wrong step is its own.
+        (
+            "two reads, checked",
+            "sum by (pod) (rate(late_total[5m]) / on (pod) rate(twice_total[5m] @ end()))",
+        ),
+        (
+            "two reads, checked",
+            "sum by (pod) (rate(late_total[5m]) / on (pod) rate(twice_total[5m] offset 5m))",
+        ),
+        // M2 to M9.
+        (
+            added,
+            "sum by (node) (rate(load_total[5m]) * on (pod) group_left (node) rate(twice_total[5m]))",
+        ),
+        (
+            checked,
+            "sum by (ns) (rate(load_total[5m]) > on (pod) group_left rate(twice_total[5m]))",
+        ),
+        (
+            checked,
+            "sum by (pod) (rate(late_total[5m]) / on (pod) group_left rate(twice_total[5m]))",
+        ),
+        (
+            checked,
+            "sum by (pod) (rate(late_total[5m]) / on (pod) rate(twice_total[5m]))",
+        ),
+        (
+            checked,
+            "sum by (ns) (rate(load_total[5m]) * on (pod) group_left rate(off_total[5m]))",
+        ),
+        (
+            checked,
+            "sum by (pod) (rate(late_total[5m]) - on (pod) rate(off_total[5m]))",
+        ),
+        (
+            checked,
+            "sum by (pod) (rate(load_total[5m]) / on (pod) rate(seen_total[5m]))",
+        ),
+        (
+            checked,
+            "sum by (pod) (rate(turn_total[5m]) / on (pod) rate(seen_total[5m]))",
+        ),
+        (
+            checked,
+            "sum by (pod) (rate(same_total[5m]) > on (pod) rate(late_total[5m]))",
+        ),
+        (
+            added,
+            "sum by (node) (rate(turn_total[5m]) * on (pod) group_left (node) rate(seen_total[5m]))",
+        ),
+        (
+            added,
+            "sum by (node) (rate(same_total[5m]) * on (pod) group_left (node) rate(seen_total[5m]))",
+        ),
+        (
+            added,
+            "sum by (pod) (rate(turn_total[5m]) > on (pod) group_left (node) rate(seen_total[5m]))",
+        ),
+        // Two ranges a level rounds alike; and beside a histogram of another
+        // selector, for which the request is read raw.
+        (
+            "two reads",
+            "sum by (ns) (rate(a_total[4m30s]) / rate(b_total[5m]))",
+        ),
+        (
+            "two reads",
+            "sum by (ns) (rate(a_total[4m30s]) / rate(b_total[5m])) + on () group_left () topk(1, max_over_time(h_total[5m]))",
+        ),
+        // R14, R15: a histogram met, and one in a series that matches nothing.
+        (plain, "sum by (ns) (rate(h_total[5m]) + rate(b_total[5m]))"),
+        (plain, "sum by (ns) (rate(g_total[5m]) + rate(b_total[5m]))"),
+        (
+            "two reads",
+            "sum by (ns) (rate(h_total[5m]) + irate(b_total[5m]))",
+        ),
+        (
+            "two reads",
+            "sum by (ns) (rate(b_total[5m]) + irate(g_total[5m]))",
+        ),
+        (
+            "two reads",
+            "sum by (ns) (rate(b_total[5m]) + irate(h_total[5m]))",
+        ),
+        // R15 beside another read at a level, which counts every selector's
+        // histograms; and a wrong match told only once the request is raw.
+        (
+            "two reads",
+            "sum by (ns) (increase(g_total[5m]) + rate(b_total[5m])) + on () group_left () sum(rate(a_total[5m]))",
+        ),
+        (
+            checked,
+            "sum by (pod) (rate(late_total[5m]) / on (pod) rate(twice_total[5m])) + on () group_left () topk(1, max_over_time(h_total[5m]))",
+        ),
+        // R15, floats and histograms in the one that matches nothing, alone
+        // and where the request is raw for another selector's.
+        (plain, "sum by (ns) (rate(x_total[5m]) + rate(b_total[5m]))"),
+        (
+            plain,
+            "sum by (ns) (rate(x_total[5m]) + rate(b_total[5m])) + on () group_left () topk(1, max_over_time(h_total[5m]))",
+        ),
+        (
+            "two reads",
+            "sum by (ns) (max_over_time(x_total[5m]) + rate(b_total[5m]))",
+        ),
+        // R14: a histogram the request's one point does not reach.
+        (plain, "sum by (ns) (rate(y_total[5m]) + rate(b_total[5m]))"),
+        // R15 where a match can be wrong: every series is read, so it is met.
+        (
+            "two reads, checked",
+            "sum by (pod) (increase(g_total[5m]) / on (pod) rate(seen_total[5m]))",
+        ),
+    ] {
+        add(form, query.to_string());
+    }
+    // R15: a histogram in a series that matches nothing is not met. The
+    // evaluator meets it, and then reads the query raw; its answer at a level
+    // is the one without that series.
+    // Beside another read at a level it is counted where the cache lists it.
+    let unmet = |query: &str, window: &str, name: &str| match window {
+        "level" | "filled" if name == "looked up" && query.contains("sum(rate(a_total") => {
+            query.replace("(g_total[5m])", "(g_total{ns=\"n0\"}[5m])")
+        }
+        "level" | "filled" => query.replace("rate(g_total[5m])", "rate(g_total{ns=\"n0\"}[5m])"),
+        _ => query.to_string(),
+    };
+    // Raw, or turned raw, the answer is the evaluator's and its warning or
+    // information about the series that holds both is not: no reading of it is read. At a level,
+    // the answer without it.
+    let mixed = |query: &str, window: &str| {
+        let raw = !matches!(window, "level" | "filled") || query.contains("topk(1");
+        (query.contains("x_total"), raw)
+    };
+    let last = rows.len() / 4;
+    let mut failures = Vec::new();
+    let (mut answers, mut errors, mut empty) = (0, 0, 0);
+    let routes = [
+        (no_tenant(), "listed", &on),
+        (no_tenant(), "looked up", &looks_up),
+        (team, "team-b", &on),
+    ];
+    for (org, name, engine) in routes {
+        for (window, params) in &windows {
+            let rows = match name {
+                "listed" => &rows[..],
+                _ => &rows[rows.len() - last..],
+            };
+            let asked: Vec<_> = rows.iter().collect();
+            let done = side_by_side(&asked, 4, async |(query, form)| {
+                let expr = parse(query).expect("parse");
+                let mut asked = unmet(query, window, name);
+                let warned = match mixed(query, window) {
+                    (true, false) => {
+                        asked = asked.replace("x_total[", "x_total{ns=\"n0\"}[");
+                        false
+                    }
+                    (mixed, _) => mixed,
+                };
+                let evaluated = parse(&asked).expect("parse");
+                let (pushed, evaluated) = futures::join!(
+                    engine.query_explained(&org, &expr, params),
+                    off.query_explained(&org, &evaluated, params)
+                );
+                let at = format!("{name} {window}: {query}");
+                // At one point, a side pinned at the end is read as the other.
+                let form = match *window {
+                    "one point" if query.contains("@ end()") => &checked,
+                    _ => form,
+                };
+                let (pushed, evaluated) = match (pushed, evaluated) {
+                    (Err(pushed), Err(evaluated)) => {
+                        let same = pushed.to_string() == evaluated.to_string();
+                        let told = format!("{at}: {pushed}, in process {evaluated}");
+                        return (1, (!same).then_some(told));
+                    }
+                    (Ok(pushed), Ok(evaluated)) => (pushed, evaluated),
+                    (pushed, evaluated) => {
+                        let (pushed, evaluated) = (pushed.map(|_| ()), evaluated.map(|_| ()));
+                        return (
+                            0,
+                            Some(format!("{at}: {pushed:?}, in process {evaluated:?}")),
+                        );
+                    }
+                };
+                let points = as_returned(&evaluated.0);
+                let mut wrong = String::new();
+                let given = as_returned(&pushed.0);
+                if given != points {
+                    let apart = given.iter().zip(&points).find(|(one, other)| one != other);
+                    wrong += &format!("differs: {apart:?}; ");
+                }
+                let (told, want) = (pushed.1.base_messages(), evaluated.1.base_messages());
+                // The one the evaluator gives is not told.
+                let unwarned =
+                    told.0.is_empty() && told.1.is_empty() && want.0.len() + want.1.len() == 1;
+                if !(if warned { unwarned } else { told == want }) {
+                    wrong += &format!("annotations {told:?}, in process {want:?}; ");
+                }
+                let declined = pushed.2.stages.iter();
+                let declined = declined.filter(|stage| stage.sql.starts_with("declined"));
+                if query.contains("y_total") && *window == "one point" && declined.count() > 0 {
+                    wrong += "read in; ";
+                }
+                let sent = pushed
+                    .2
+                    .stages
+                    .iter()
+                    .filter(|stage| stage.name == "pushed_aggregate");
+                let forms: Vec<String> = sent
+                    .filter(|stage| stage.sql.contains(" AS matched"))
+                    .map(|stage| p8b_form(&stage.sql))
+                    .collect();
+                // Beside a histogram met at a level: there, then raw.
+                let met = query.contains("topk(1")
+                    || query.contains("sum(rate(a_total") && name != "looked up";
+                let twice = met
+                    && query.contains("on () group_left ()")
+                    && matches!(*window, "level" | "filled");
+                if forms.len() != 1 + usize::from(twice) {
+                    wrong += &format!("{} pushed; ", forms.len());
+                }
+                if !forms.is_empty() && forms.iter().any(|sent| sent != *form) || forms.is_empty() {
+                    wrong += &format!("sent {forms:?}, want {form}");
+                }
+                let kind = if points.is_empty() { 2 } else { 0 };
+                (kind, (!wrong.is_empty()).then(|| format!("{at}: {wrong}")))
+            })
+            .await;
+            for (kind, failure) in done {
+                match kind {
+                    0 => answers += 1,
+                    1 => errors += 1,
+                    _ => empty += 1,
+                }
+                failures.extend(failure);
+            }
+        }
+    }
+    built.finish().await;
+    eprintln!("T-P8b-1: {answers} answers, {empty} empty, {errors} errors");
+    assert!(failures.is_empty(), "T-P8b-1:\n{}", failures.join("\n"));
+    assert!(
+        answers > 300 && errors > 30,
+        "{answers} answers, {errors} errors"
+    );
 }

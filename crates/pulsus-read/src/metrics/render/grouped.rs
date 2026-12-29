@@ -97,7 +97,7 @@ use super::super::grouped::{
     FLOAT_FLAG, Grid, GridCall, GroupedOp, HIST_FLAG, JoinOp, Parameter, PushedRangeFn, RangeAggOp,
     RunForm, ScalarSteps,
 };
-use super::names::{self, Col, Set, member, scope};
+use super::names::{Col, Set, TableName, member};
 use super::routed::hist_n;
 use super::sample;
 use super::tenancy::{TenantLit, level_markers, level_rows, sql_text, table_read};
@@ -803,7 +803,7 @@ fn number_text(number: f64) -> impl std::fmt::Display {
 /// `left op right` for a join's pair and for a number inside an aggregate:
 /// the value, and for a comparison without `bool`, which passes `passed` on,
 /// the test it is kept by.
-fn binary_value(
+pub(super) fn binary_value(
     op: JoinOp,
     bool_modifier: bool,
     left: &str,
@@ -1348,8 +1348,8 @@ pub fn sql_condition(form: RunForm) -> String {
 
 /// Issue #989 step P7a: how a range function is written over raw samples.
 pub(super) struct RangeWindows {
-    /// The stage that gives each series its steps, `sts`; numbered, each
-    /// step `st` a row.
+    /// The stage that gives each series, numbered, its steps, each step `st`
+    /// a row.
     pub(super) stage: String,
     /// One step `st` read into its columns: `gi` first, the value `v` last.
     pub(super) columns: String,
@@ -1362,13 +1362,12 @@ pub const RAW_POINTS: &str = "arraySort(arrayZip(groupArray(unix_milli), arrayMa
 
 /// Issue #989 step P7a: `func`'s [`RangeWindows`]: the one place a raw
 /// statement asks which kind of function it computes. `gather` writes the
-/// read of a series' samples around what is made of them; `carry`, `number`,
-/// `range` and `scale` are [`series_windows`]' and [`value_text`]'s.
+/// read of a series' samples around what is made of them; `number`, `range`
+/// and `scale` are [`series_windows`]' and [`value_text`]'s.
 pub(super) fn range_windows(
     func: PushedRangeFn,
     gather: impl Fn(&str) -> String,
-    carry: &str,
-    number: Option<&str>,
+    number: &str,
     range: &str,
     scale: Option<f64>,
 ) -> RangeWindows {
@@ -1376,7 +1375,7 @@ pub(super) fn range_windows(
     match func {
         PushedRangeFn::Rate | PushedRangeFn::Increase | PushedRangeFn::Irate => {
             RangeWindows {
-                stage: series_windows(&gather(RAW_POINTS), carry, number, range, func),
+                stage: series_windows(&gather(RAW_POINTS), number, range, func),
                 columns: format!(
                     "toUInt32(st.4) AS gi,
   st.1.2 AS i_f, st.1.1 AS t_f, st.1.3 AS y_f, st.2.2 AS i_l, st.2.1 AS t_l, st.2.3 AS y_l, st.3 AS result,
@@ -1391,10 +1390,7 @@ pub(super) fn range_windows(
             let steps = grid_steps(call, range, "unix_milli", "value", None);
             let series = gather(&format!("{steps} AS sts"));
             RangeWindows {
-                stage: match number {
-                    Some(number) => format!("SELECT {number},{carry} arrayJoin(sts) AS st FROM (\n{series}\n)"),
-                    None => series,
-                },
+                stage: format!("SELECT {number}, arrayJoin(sts) AS st FROM (\n{series}\n)"),
                 columns: format!("toUInt32(st.1) AS gi,\n{value}"),
                 keep: None,
             }
@@ -1431,10 +1427,9 @@ fn grid_steps(call: GridCall, range: &str, time: &str, value: &str, when: Option
 }
 
 /// Issue #579: the stage that turns each series' gathered points into its
-/// steps, `sts`: one `(first, last, result, step)` per grid index with two
-/// or more points in its window. `gather` returns `fingerprint[, arm], raw`;
-/// `carry` is the columns carried beside `fingerprint` (part 4's ` arm,`);
-/// `range` is the window width as SQL.
+/// steps, each a row `st`: one `(first, last, result, step)` per grid index
+/// with two or more points in its window. `gather` returns `fingerprint, raw`;
+/// `number` gives the series' number `sn`; `range` is the window width as SQL.
 ///
 /// Issue #913 part 5: each step's first and last sample by where the
 /// sample falls on the regular grid, with no sort.
@@ -1448,8 +1443,7 @@ fn grid_steps(call: GridCall, range: &str, time: &str, value: &str, when: Option
 /// is the bases alone, and nothing is sorted.
 pub(super) fn series_windows(
     gather: &str,
-    carry: &str,
-    number: Option<&str>,
+    number: &str,
     range: &str,
     func: PushedRangeFn,
 ) -> String {
@@ -1468,20 +1462,15 @@ pub(super) fn series_windows(
             ", toUInt32(0), 0.)",
         )
     };
-    // A numbered side's series are each numbered once, as its steps are
-    // spread into rows.
-    let (key, open, close) = match number {
-        Some(number) => (number, "arrayJoin(", ") AS st"),
-        None => ("fingerprint", "", " AS sts"),
-    };
+    // Each series is numbered once, as its steps are spread into rows.
     format!(
-        "        SELECT {key},{carry}
-          {open}arrayFilter(x -> x.1.2 > 0 AND x.2.2 > x.1.2, arrayZip(firsts, lasts,
+        "        SELECT {number},
+          arrayJoin(arrayFilter(x -> x.1.2 > 0 AND x.2.2 > x.1.2, arrayZip(firsts, lasts,
             if(length(ks) = grid_n, ks.2,
                arrayMap(x -> arrayCumSum(x)[-1], arraySplit((x, k) -> k % 4294967296 = 0, arraySort((x, k) -> k, ks.2, ks.1), arraySort(ks.1)))),
-            range(grid_n))){close}
+            range(grid_n)))) AS st
         FROM (
-          SELECT fingerprint,{carry}
+          SELECT fingerprint,
             arrayConcat(arrayMap(g -> (grid_start + toInt64(g) * grid_step{marker_tail}, range(c[1])),
                         arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, c, arrayPushBack(arrayPopFront(c), toUInt32(grid_n))))) AS lasts,
             arrayConcat(arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, arrayPushFront(arrayPopBack(d), toUInt32(0)), d)),
@@ -1490,18 +1479,18 @@ pub(super) fn series_windows(
                         arrayFlatten(arrayMap((x, p, a, z) -> arrayMap(g -> (g * 4294967296 + x.2, p.3), range(a, if(x.3 < p.3, z, a))),
                                               pts, arrayPushFront(arrayPopBack(pts), pts[1]), c, arrayPushFront(arrayPopBack(d), d[1])))) AS ks
           FROM (
-            SELECT fingerprint,{carry} pts,
+            SELECT fingerprint, pts,
               arrayMap(x -> toUInt32(if(x.1 <= grid_start, 0, least(intDiv(x.1 - grid_start + grid_step - 1, grid_step), grid_n))), pts) AS c,
               arrayMap(x -> toUInt32(if(x.1 <= grid_start - {range}, 0, least(intDiv(x.1 - (grid_start - {range}) + grid_step - 1, grid_step), grid_n))), pts) AS d
             FROM (
-              SELECT fingerprint,{carry}
+              SELECT fingerprint,
                 {pts} AS pts
               FROM (
-                SELECT fingerprint,{carry}
+                SELECT fingerprint,
                   arrayFilter((t, k) -> k, arrayMap(x -> x.1, raw), keep) AS ts,
                   arrayMap(b -> reinterpretAsFloat64(b), arrayFilter((b, k) -> k, arrayMap(x -> x.2, raw), keep)) AS ys
                 FROM (
-                  SELECT fingerprint,{carry} raw,
+                  SELECT fingerprint, raw,
                     arrayMap((x, p) -> x.1 != p.1 OR x.2 != p.2, raw, arrayPushFront(arrayPopBack(raw), (toInt64(-9223372036854775808), toUInt64(0)))) AS keep
                   FROM (
 {gather}
@@ -1586,11 +1575,6 @@ fn value_parts(func: PushedRangeFn, range: &str, scale: Option<f64>) -> [Vec<Str
         ],
     ]
 }
-
-/// Issue #579 part 3: the `gid` of the row that carries the count of
-/// histogram samples in a join statement's window. No series' group
-/// key can take it: no label name is empty.
-pub const HISTOGRAM_SENTINEL_KEY: &str = "CAST([('', '')], 'Array(Tuple(String, String))')";
 
 /// Issue #579 part 3: the group key of one series, computed in the
 /// statement from its stored label JSON `l` — [`pulsus_promql::group_key_of`]'s
@@ -1744,10 +1728,6 @@ pub struct LevelRead<'a> {
     pub use_: pulsus_promql::RollupUse,
 }
 
-/// P3-cut: the key of the carrier row, the built point a level side's own
-/// scan observed. No series' group key can take it.
-pub const BUILT_SENTINEL_KEY: &str = "CAST([('', 'built')], 'Array(Tuple(String, String))')";
-
 /// P3-cut: [`super::super::rollup::built_point`]'s rule over one scan's run
 /// rows: each `shard`'s newest `time`, the least over `shards` shards, `lo`
 /// when a shard has none. The only built-point text. Its aggregate takes the
@@ -1761,12 +1741,6 @@ pub fn built_point_sql(shard: &str, time: &str, shards: u32, lo: i64) -> String 
     )
 }
 
-/// P3-cut: whether a side carries its built point out of its statement: a
-/// level side whose point is read, on a range grid.
-pub fn carries(side: &SideSql<'_>) -> bool {
-    side.level.is_some_and(|l| l.built.is_some())
-}
-
 /// P3-cut: `[first, second][(condition) + 1]`: `second` on the carrier row
 /// (`condition`), `first` on every other. Both are computed on every row, as the `avg` readout's pick.
 fn pick<'a>(
@@ -1777,77 +1751,8 @@ fn pick<'a>(
     std::fmt::from_fn(move |f| write!(f, "[{first}, {second}][({condition}) + 1]"))
 }
 
-/// P3-cut: the carrier row's point in a two-sided statement: over the
-/// carrying sides, the least of each one's carrier value (`value` where
-/// `present`) or, where that side's scan saw no run row, its window start:
-/// [`super::super::grouped::observed`]'s rule, a side at a time.
-fn carrier_point<'a>(
-    grid: Grid,
-    sides: [(&'a SideSql<'a>, &'a str, &'a str); 2],
-) -> impl std::fmt::Display + 'a {
-    std::fmt::from_fn(move |formatter| {
-        let mut terms =
-            sides
-                .iter()
-                .filter(|(side, ..)| carries(side))
-                .filter_map(|(side, present, value)| {
-                    let level = side.level.as_ref()?;
-                    let lo = grid.told(side.grid, level.served.0);
-                    Some((lo, *present, *value))
-                });
-        let term = |f: &mut std::fmt::Formatter<'_>, (lo, present, value): (i64, &str, &str)| {
-            write!(f, "if({present}, {value}, toFloat64({lo}))")
-        };
-        match (terms.next(), terms.next()) {
-            (Some(value_text), Some(time_text)) => {
-                formatter.write_str("least(")?;
-                term(formatter, value_text)?;
-                formatter.write_str(", ")?;
-                term(formatter, time_text)?;
-                formatter.write_str(")")
-            }
-            (Some(x), None) => term(formatter, x),
-            _ => Ok(()),
-        }
-    })
-}
-
 /// P3-cut: the carrier row's test, its grid index past the last step.
 const CARRIER_GI: &str = "gi = grid_n";
-
-/// P3-cut: a join row that holds a side's carrier.
-const JOIN_CARRIER: &str = "(l.gi = grid_n OR r.gi = grid_n)";
-
-/// P3-cut: a member join's group key, or the carrier's key on the carrier
-/// row.
-fn carrier_key(key: &str, carrier: bool) -> impl std::fmt::Display + '_ {
-    std::fmt::from_fn(move |formatter| {
-        if carrier {
-            write!(formatter, "if(s.{CARRIER_GI}, {BUILT_SENTINEL_KEY}, {key})")
-        } else {
-            formatter.write_str(key)
-        }
-    })
-}
-
-/// P3-cut: a side's members join. With a carrier, a left join that passes
-/// the carrier row unmatched and no other (every member's rank is at least
-/// 1); otherwise the inner join.
-fn members_join<'a>(members: &'a str, carrier: bool, pad: &'a str) -> impl std::fmt::Display + 'a {
-    std::fmt::from_fn(move |formatter| {
-        if carrier {
-            write!(
-                formatter,
-                "LEFT JOIN (\n{members}\n{pad}) AS m USING (fingerprint)\n{pad}WHERE s.{CARRIER_GI} OR m.rank != 0"
-            )
-        } else {
-            write!(
-                formatter,
-                "INNER JOIN (\n{members}\n{pad}) AS m USING (fingerprint)"
-            )
-        }
-    })
-}
 
 /// Issue #836: how a level side's built point is read: the expression
 /// naming a row's shard (`_shard_num` over a distributed table, else `1`)
@@ -1858,113 +1763,13 @@ pub struct BuiltCut<'a> {
     pub shards: u32,
 }
 
-/// Issue #18 part 2c: how a side's statements name its series: the ID
-/// statement, or, for a side the label cache answered, the cache's own
-/// fingerprints and members as literals.
-#[derive(Debug, Clone, Copy)]
-pub enum SideSeries<'a> {
-    Ids {
-        ids: &'a str,
-    },
-    Known {
-        list: &'a str,
-        members: &'a str,
-    },
-    /// P3b: the list and members read from an external table; `ids`, the
-    /// selector's ID statement, is held for `SideForm::named` only.
-    Table {
-        name: names::TableName,
-        ids: &'a str,
-    },
-    /// Issue #989 step 8: a raw join side's listed IDs, read where its ID
-    /// statement was, its members from the label table over them; `ids`
-    /// is held for `SideForm::named` only.
-    ListedIds {
-        list: &'a str,
-        ids: &'a str,
-    },
-}
-
-/// Issue #810 (D9): what a pushed statement counts beside its groups:
-/// `hist_n`, the histogram samples of the node's `Level` sides and the
-/// other routed selectors the cache lists (`{HIST_WHERE}`, addendum r6).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Counts<'a> {
-    /// `hist_n`'s alternatives, ` OR `-joined, with no tenant and no
-    /// brackets: [`super::routed::HistN`] writes both.
-    pub hist_parts: Option<&'a str>,
-}
-
-/// Issue #18 part 2c: `MEMBERS_KNOWN` — a side's members from the label
-/// cache's pairs, in the order given (ascending fingerprint), ranked from 1.
-/// Issue #904: one ID array and one JSON label string per series.
-pub fn members_known(pairs: &[(FpLiteral, &pulsus_model::LabelSet)]) -> String {
-    #[cfg(test)]
-    members_probe::CALLS.with(|c| c.set(c.get() + 1));
-    let fps: Vec<FpLiteral> = pairs.iter().map(|(fp, _)| *fp).collect();
-    let labels = pairs
-        .iter()
-        .map(|(_, labels)| {
-            let mut body = String::new();
-            member_json(labels, &mut body);
-            ch_string(&body)
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    let fingerprints = sample::render_fingerprint_array(&fps);
-    format!(
-        "SELECT m.1 AS fingerprint, toUInt64(m.2) AS rank, JSONExtractKeysAndValues(m.3, 'String') AS kv
-FROM (SELECT arrayJoin(arrayZip(f, arrayEnumerate(f), CAST([{labels}], 'Array(String)'))) AS m
-      FROM (SELECT {fingerprints} AS f))"
-    )
-}
-
-/// The labels a member is written with: all but `__name__`. A node's fit
-/// counts these, and [`member_json`] writes them.
-pub fn member_labels(labels: &pulsus_model::LabelSet) -> impl Iterator<Item = (&str, &str)> {
-    labels.iter().filter(|(k, _)| *k != "__name__")
-}
-
-/// P3b: the one member-JSON writer: `{"k":"v",…}` over `labels` but
-/// `__name__`.
-pub fn member_json(labels: &pulsus_model::LabelSet, out: &mut String) {
-    let json = |s: &str| serde_json::to_string(s).expect("a str encodes as a JSON string");
-    out.push('{');
-    let mut first = true;
-    for (key, value) in member_labels(labels) {
-        if !first {
-            out.push(',');
-        }
-        first = false;
-        out.push_str(&json(key));
-        out.push(':');
-        out.push_str(&json(value));
-    }
-    out.push('}');
-}
-
-impl<'a> SideSeries<'a> {
-    /// The set the side's statements name: the literal list for a known
-    /// side, else its ID statement (issue #989 step 6.2a). The one mapping
-    /// from a side to the source of its IDs (step 8).
-    pub fn set(&self) -> Set<'a> {
-        match *self {
-            SideSeries::Ids { ids } => Set::Lookup(ids),
-            SideSeries::Known { list, .. } | SideSeries::ListedIds { list, .. } => Set::List(list),
-            SideSeries::Table { name, .. } => Set::Table(name),
-        }
-    }
-}
-
 /// Issue #579 part 4: one side of a pushed node, as its statements read it.
 #[derive(Debug, Clone, Copy)]
 pub struct SideSql<'a> {
     pub tenant: &'a Tenant,
     pub samples_table: &'a str,
-    pub labels_table: &'a str,
-    /// Issue #18 part 2c: how the statements name the side's series.
-    pub series: SideSeries<'a>,
-    pub metric_name: &'a str,
+    /// The table sent beside the statement that holds the side's series.
+    pub table: TableName,
     pub func: PushedRangeFn,
     pub range_ms: i64,
     /// A rounded range's factor, `asked / read`.
@@ -2035,7 +1840,7 @@ fn grid_rows(
 /// native-histogram sample (`hist_n = 0`, D9).
 fn level_scan(
     tenant: &Tenant,
-    series: &SideSeries<'_>,
+    table: TableName,
     level: &LevelRead<'_>,
     rows: LevelSeries,
 ) -> String {
@@ -2043,7 +1848,7 @@ fn level_scan(
     let (lo, hi) = level.served;
     let lit = TenantLit::of(tenant);
     let reads = table_read(level.table, None, &lit);
-    let filter = member(Col::Fp, series.set()).global();
+    let filter = member(Col::Fp, Set::Table(table));
     // Issue #836: the scan also returns the level's run rows overlapping the
     // fetch window, so the replica answering a shard's rows answers its
     // built point: each shard's newest run-row end, the minimum over the
@@ -2085,7 +1890,7 @@ HAVING notEmpty(e)",
     }
 }
 
-/// Issue #967: `LEVEL_STEPS` — a level side's `fingerprint, gi, v`, from
+/// Issue #967: `LEVEL_STEPS` — a level side's `sn, gi, v`, from
 /// the level rows directly. The counter `c` is one running sum of the
 /// stored `inc` from the first row with a number (`s`); `cv` is a row's
 /// value (its NaN kept). Each row gives its points as tuples `(index, time,
@@ -2096,15 +1901,10 @@ HAVING notEmpty(e)",
 /// resets summed after the `arrayJoin`, and the rate or increase
 /// arithmetic split over two SELECTs. With a built point, no step after
 /// it. `ahead_ms` and `number` are [`level_steps`]'.
-fn counter_steps(
-    side: &SideSql<'_>,
-    level: &LevelRead<'_>,
-    ahead_ms: i64,
-    number: Option<&str>,
-) -> String {
+fn counter_steps(side: &SideSql<'_>, level: &LevelRead<'_>, ahead_ms: i64, number: &str) -> String {
     let range = side.range_ms.to_string();
     let res = level.res_ms;
-    let scan = level_scan(side.tenant, &side.series, level, counter_rows(&range));
+    let scan = level_scan(side.tenant, side.table, level, counter_rows(&range));
     let carry = level.built.is_some();
     let (body, cut) = level_cut(carry);
     let (rows, points) = if res < super::super::rollup::START_POINT_FROM_MS {
@@ -2138,7 +1938,6 @@ fn counter_steps(
     };
     let second = with_built(second, carry.then_some(ahead_ms));
     let (first, second) = (indent(first), indent(second));
-    let (key, first_key) = step_key(number);
     let zip = "arrayFilter(x -> x.1.1 > 0 AND x.2.1 > x.1.1, arrayZip(
         arrayConcat(arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), ft, arrayPushFront(arrayPopBack(e.6), toUInt32(0)), e.6)),
                     arrayWithConstant(grid_n - e.6[-1], (toUInt32(0), toInt64(0), 0.))),
@@ -2156,18 +1955,18 @@ fn counter_steps(
         }
     });
     format!(
-        "SELECT {key}, gi,
+        "SELECT sn, gi,
 {second}
 FROM (
-  SELECT {key},{body} gi, i_f, t_f, y_f, i_l, t_l, y_l,
+  SELECT sn,{body} gi, i_f, t_f, y_f, i_l, t_l, y_l,
     if(y_f < 0., (y_l - y_f) + 0., y_l - y_f) AS base,
     if(empty(rs), base, arrayCumSum(arrayPushFront(arrayMap(x -> x.2, arrayFilter(x -> x.1 > i_f AND x.1 <= i_l, rs)), base))[-1]) AS result,
 {first}
   FROM (
-    SELECT {key},{body} rs, toUInt32(st.3) AS gi,
+    SELECT sn,{body} rs, toUInt32(st.3) AS gi,
       st.1.1 AS i_f, st.1.2 AS t_f, st.1.3 AS y_f, st.2.1 AS i_l, st.2.2 AS t_l, st.2.3 AS y_l
     FROM (
-      SELECT {first_key},{body}
+      SELECT {number},{body}
 {rows}
       arrayJoin({st}) AS st
       FROM (
@@ -2214,15 +2013,6 @@ fn with_built(mut lines: Vec<String>, ahead_ms: Option<i64>) -> Vec<String> {
     lines
 }
 
-/// The column that names a level side's series, and what gives it:
-/// `number`, or its ID.
-fn step_key(number: Option<&str>) -> (&'static str, &str) {
-    match number {
-        Some(number) => ("sn", number),
-        None => ("fingerprint", "fingerprint"),
-    }
-}
-
 /// Issue #989 step P7a: a level side under a function ClickHouse computes,
 /// its value at each step over the rows' samples, cut at the built point as
 /// [`counter_steps`] is.
@@ -2230,29 +2020,28 @@ fn sample_steps(
     side: &SideSql<'_>,
     level: &LevelRead<'_>,
     ahead_ms: i64,
-    number: Option<&str>,
+    number: &str,
     call: GridCall,
     sample: super::super::rollup::LevelSample,
 ) -> String {
     let rows = grid_rows(call, &side.range_ms.to_string(), sample);
-    let scan = level_scan(side.tenant, &side.series, level, rows);
+    let scan = level_scan(side.tenant, side.table, level, rows);
     let carry = level.built.is_some();
     let (body, cut) = level_cut(carry);
     let value = value_parts(side.func, "", side.scale).concat();
     let value = with_built(value, carry.then_some(ahead_ms)).join(",\n  ");
-    let (key, first_key) = step_key(number);
     let steps = if carry {
         "if(fingerprint = 0, [(toUInt32(grid_n), CAST(0, 'Nullable(Float64)'))], e)"
     } else {
         "e"
     };
     format!(
-        "SELECT {key}, gi,
+        "SELECT sn, gi,
   {value}
 FROM (
-  SELECT {key},{body} st, toUInt32(st.1) AS gi
+  SELECT sn,{body} st, toUInt32(st.1) AS gi
   FROM (
-    SELECT {first_key},{body} arrayJoin({steps}) AS st
+    SELECT {number},{body} arrayJoin({steps}) AS st
     FROM (
 {scan}
     )
@@ -2261,15 +2050,14 @@ FROM (
     )
 }
 
-/// A level side's `fingerprint, gi, v`, or `sn` for the ID where `number`
-/// gives one: the counter's from its running sum, any other use's from the
+/// A level side's `sn, gi, v`, `number` giving its series' numbers: the counter's from its running sum, any other use's from the
 /// sample each row gives it. `ahead_ms` takes the built point to the node's
 /// data time ([`Grid::ahead_of`]).
 pub(super) fn level_steps(
     side: &SideSql<'_>,
     level: &LevelRead<'_>,
     ahead_ms: i64,
-    number: Option<&str>,
+    number: &str,
 ) -> String {
     match (side.func, super::super::rollup::LevelSample::of(level.use_)) {
         (PushedRangeFn::Grid(call), Some(sample)) => {
@@ -2277,141 +2065,6 @@ pub(super) fn level_steps(
         }
         _ => counter_steps(side, level, ahead_ms, number),
     }
-}
-
-/// Issue #579 part 4: a side's raw points over the intervals `within`, its
-/// `arm` 1: part 3's gather over a list of intervals. `of_series` is what is
-/// made of a series' samples.
-pub fn raw_gather_within(
-    tenant: &Tenant,
-    samples_table: &str,
-    series: &SideSeries<'_>,
-    within: &[(i64, i64)],
-    of_series: &str,
-) -> String {
-    let filter = member(Col::Fp, series.set());
-    let window = sample::intervals_predicate(within);
-    let lit = TenantLit::of(tenant);
-    let reads = table_read(samples_table, None, &lit);
-    sql_text(format_args!(
-        "                      SELECT fingerprint, toUInt8(1) AS arm, {of_series}
-                      FROM {}
-                      WHERE {} AND {window} AND {filter}
-                        AND reinterpretAsUInt64(value) != {STALE_NAN_DECIMAL}
-                      GROUP BY fingerprint",
-        reads.from(),
-        reads.org()
-    ))
-}
-
-/// Issue #579 part 4: `SERIES_STEPS` — one row per series and grid index,
-/// `fingerprint, gi, v`: a level side's from its level's rows
-/// ([`level_steps`], issue #967), a raw side's from its raw samples over the
-/// grid's windows. Issue #989 step P7b: a side whose grid is not the node's
-/// is the same text under its own grid's names, `gi` counting the same
-/// steps; one pinned by `@` in a node that is not answers at each of them.
-pub fn series_steps(side: &SideSql<'_>, grid: Grid) -> impl std::fmt::Display {
-    let steps = side_steps(side, side.grid, grid.ahead_of(side.grid));
-    // The text around `steps` is written where the statement is, not copied.
-    let repeated = side.grid.is_pinned() && !grid.is_pinned();
-    let own = (side.grid != grid).then_some(side.grid);
-    std::fmt::from_fn(move |formatter| {
-        if repeated {
-            let points = grid.points;
-            writeln!(
-                formatter,
-                "SELECT fingerprint, toUInt32(arrayJoin(range({points}))) AS gi, v FROM ("
-            )?;
-        }
-        if let Some(Grid {
-            start_ms,
-            step_ms,
-            points,
-            ..
-        }) = own
-        {
-            writeln!(
-                formatter,
-                "WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n"
-            )?;
-        }
-        formatter.write_str(&steps)?;
-        if repeated {
-            formatter.write_str("\n)")?;
-        }
-        Ok(())
-    })
-}
-
-/// [`series_steps`] on the side's own `grid`.
-fn side_steps(side: &SideSql<'_>, grid: Grid, ahead_ms: i64) -> String {
-    // Issue #967: a level side works on its level's rows.
-    if let Some(level) = &side.level {
-        return level_steps(side, level, ahead_ms, None);
-    }
-    let range = side.range_ms.to_string();
-    // Issue #810 (D1): a raw side reads its raw samples over the grid's
-    // windows.
-    let (lo, hi) = range_window(grid, side.range_ms);
-    let gather = |of_series: &str| {
-        raw_gather_within(
-            side.tenant,
-            side.samples_table,
-            &side.series,
-            &[(lo, hi)],
-            of_series,
-        )
-    };
-    let carry = " arm,";
-    let RangeWindows {
-        stage,
-        columns,
-        keep: kept,
-    } = range_windows(side.func, gather, carry, None, &range, side.scale);
-    let mut keep = vec![format!(
-        "arm = toUInt8(arrayExists(x -> gi >= x.1 AND gi < x.2, [(0, {})]))",
-        grid.points
-    )];
-    keep.extend(kept);
-    let keep = keep.join(" AND ");
-    format!(
-        "SELECT fingerprint, {columns}
-FROM (
-  SELECT fingerprint,{carry} arrayJoin(sts) AS st
-  FROM (
-{stage}
-  )
-)
-WHERE {keep}"
-    )
-}
-
-/// Issue #579 part 4: `MEMBERS` — each series' rank in `(name, ID)` order,
-/// the order the evaluator folds in, and its stored label pairs.
-pub fn members(side: &SideSql<'_>) -> String {
-    let set = match side.series {
-        // Issue #989 step 8: a listed raw join side's members are read over
-        // its IDs.
-        SideSeries::Ids { .. } | SideSeries::ListedIds { .. } => side.series.set(),
-        // Issue #18 part 2c: the label cache's own members.
-        SideSeries::Known { members, .. } => return members.to_string(),
-        SideSeries::Table { name, .. } => return names::members_from(name),
-    };
-    let name = ch_string(side.metric_name);
-    let lit = TenantLit::of(side.tenant);
-    let reads = table_read(side.labels_table, None, &lit);
-    sql_text(format_args!(
-        "SELECT fingerprint, row_number() OVER (ORDER BY name, fingerprint) AS rank, JSONExtractKeysAndValues(l, 'String') AS kv
-FROM (
-  SELECT fingerprint, any(metric_name) AS name, any(labels) AS l
-  FROM {}
-  WHERE {} AND {}
-  GROUP BY fingerprint
-)",
-        reads.from(),
-        reads.org(),
-        scope(Some(&name), set, Some("    "))
-    ))
 }
 
 /// The labels of the pairs `kv` that a series' group keeps, by
@@ -2429,661 +2082,33 @@ pub fn group_key_over(grouping: Option<&Grouping>, kv: &str) -> String {
     )
 }
 
-/// Issue #810 (D9): the key of the row carrying `hist_n`, the statement's
-/// routed selectors' native-histogram samples.
-pub const HIST_N_SENTINEL_KEY: &str = "CAST([('', 'hist_n')], 'Array(Tuple(String, String))')";
-
 /// P3-cut: the fold's readout, and with a carrier, on the carrier's group
 /// (`gi = grid_n`) the least point its rows carry, never the op's fold.
 pub(super) fn agg_with_carrier(op: RangeAggOp, carrier: bool) -> String {
-    let agg = range_agg_expression(op);
     if !carrier {
-        return agg;
+        return range_agg_expression(op);
     }
+    agg_with_fact(op, pick("agg0", "arrayMin(vs)", CARRIER_GI))
+}
+
+/// Issue #989 step P8b: the fold's readout named `agg0`, and `told`, which
+/// chooses between it and what a row of no group holds.
+pub(super) fn agg_with_fact(op: RangeAggOp, told: impl std::fmt::Display) -> String {
+    let agg = range_agg_expression(op);
     let agg0 = agg.strip_suffix(" AS agg").expect("the readout names agg");
-    format!(
-        "{agg0} AS agg0,\n  {} AS agg",
-        pick("agg0", "arrayMin(vs)", CARRIER_GI)
-    )
-}
-
-/// The groups stage a join's statements share: `inner` gives `gid, rank, gi,
-/// v`; the sentinel row carries the histogram count of `sentinel_where`.
-/// Issue #810: with `counts.hist_parts`, `hist_n` and its row. Both counts
-/// read `hist_samples_table` for `tenant`.
-#[allow(clippy::too_many_arguments)]
-fn aggregate_over(
-    tenant: &Tenant,
-    grid: Grid,
-    op: RangeAggOp,
-    steps: &ScalarSteps,
-    inner: &str,
-    hist_samples_table: &str,
-    sentinel_where: &str,
-    counts: &Counts<'_>,
-    carrier: bool,
-) -> String {
-    let Grid {
-        start_ms,
-        step_ms,
-        points,
-        ..
-    } = grid;
-    let agg = agg_with_carrier(op, carrier);
-    let (member_value, kept) = grouped_value(steps, carrier);
-    let values = values_in_order(&member_value, "rank");
-    let mut with = format!("{start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n");
-    let mut rows = String::new();
-    if let Some(parts) = counts.hist_parts {
-        {
-            let lit = TenantLit::of(tenant);
-            let hist_read = table_read(hist_samples_table, None, &lit);
-            with.push_str(&sql_text(format_args!(
-                ",\n     {}",
-                hist_n(hist_read, parts)
-            )));
-        }
-        rows.push_str(&format!(
-            "\nUNION ALL\nSELECT {HIST_N_SENTINEL_KEY} AS gid, toUInt32(0) AS gi, toFloat64(hist_n) AS agg"
-        ));
-    }
-    let lit = TenantLit::of(tenant);
-    let hist_read = table_read(hist_samples_table, None, &lit);
-    sql_text(format_args!(
-        "WITH {with}
-SELECT gid, gi, agg FROM (
-SELECT gid, gi,
-{agg}
-FROM (
-  SELECT gid, gi, {values}
-  FROM (
-{inner}
-  ){kept}
-  GROUP BY gid, gi
-)
-)
-UNION ALL
-SELECT {HISTOGRAM_SENTINEL_KEY} AS gid, toUInt32(0) AS gi,
-  toFloat64((SELECT count() FROM {h_from} WHERE {h_org} AND {sentinel_where})) AS agg{rows}
-ORDER BY gid, gi",
-        h_from = hist_read.from(),
-        h_org = hist_read.org(),
-    ))
-}
-
-/// Issue #989 step 6.1: one side's histogram samples in its window: the
-/// one writer of that window and filter.
-fn hist_window(window: (i64, i64), series: &SideSeries<'_>) -> String {
-    sql_text(format_args!(
-        "{} AND {}",
-        sample::sample_window(window),
-        member(Col::Fp, series.set())
-    ))
-}
-
-/// Issue #989 step 6.1: the two sides' histogram condition, sides in
-/// written order: `(({lhs}) OR ({rhs}))`.
-fn sides_histograms(lhs: &SideSql<'_>, rhs: &SideSql<'_>) -> String {
-    sql_text(format_args!(
-        "(({}) OR ({}))",
-        hist_window(lhs.window, &lhs.series),
-        hist_window(rhs.window, &rhs.series)
-    ))
-}
-
-/// Issue #579 part 5: the key of S3c's matching sentinel row — a step at
-/// which today's evaluator raises a matching error. No series' labels make
-/// it, as [`HISTOGRAM_SENTINEL_KEY`].
-pub const MATCH_SENTINEL_KEY: &str = "CAST([('', 'match')], 'Array(Tuple(String, String))')";
-
-/// Issue #579 part 5: shape C with `on`, `ignoring` or `group_*`, one time
-/// chunk (S3c), its sides in `(many, one)` order: `(lhs, rhs)`, or `(rhs,
-/// lhs)` under `group_right`. Both sides' step rows are grouped by
-/// `(signature, step)`; a step at which today's evaluator raises a matching
-/// error gives the matching sentinel row instead of its outputs (plan
-/// section 5, E1-E3), and every output drops its empty-valued labels.
-#[allow(clippy::too_many_arguments)]
-pub fn match_aggregate_fetch(
-    many: &SideSql<'_>,
-    one: &SideSql<'_>,
-    hist_samples_table: &str,
-    grouping: Option<&Grouping>,
-    grid: Grid,
-    op: RangeAggOp,
-    bin: JoinOp,
-    bool_modifier: bool,
-    spec: &super::super::grouped::MatchSpec,
-    counts: &Counts<'_>,
-) -> String {
-    let texts = match_texts(many, one, grouping, bin, bool_modifier, spec);
-    let out = &texts.out;
-    let carrier = carries(many) || carries(one);
-    let point = carrier_point(
-        grid,
-        [
-            (many, "notEmpty(many)", "many[1].2"),
-            (one, "notEmpty(one)", "one[1].2"),
-        ],
-    );
-    let pairs = std::fmt::from_fn(|formatter| {
-        if carrier {
-            write!(
-                formatter,
-                "if({CARRIER_GI}, [({BUILT_SENTINEL_KEY}, toUInt64(0), {point})], "
-            )?;
-        }
-        write!(
-            formatter,
-            "if(bad, [({MATCH_SENTINEL_KEY}, toUInt64(0), nan)], {out})"
-        )?;
-        if carrier {
-            formatter.write_str(")")?;
-        }
-        Ok(())
-    });
-    // The relation's parts are dropped with it, before the aggregate is
-    // written around `inner`.
-    let inner = sql_text(format_args!(
-        "    SELECT o.1 AS gid, o.2 AS rank, gi, o.3 AS v
-    FROM (
-{}
-    )
-    ARRAY JOIN {pairs} AS o",
-        match_relation(many, one, grid, &texts)
-    ));
-    // S3b's histogram condition, its sides in written order.
-    let (lhs, rhs) = if texts.right {
-        (one, many)
-    } else {
-        (many, one)
-    };
-    let sentinel = sides_histograms(lhs, rhs);
-    aggregate_over(
-        lhs.tenant,
-        grid,
-        op,
-        &ScalarSteps::NONE,
-        &inner,
-        hist_samples_table,
-        &sentinel,
-        counts,
-        carrier,
-    )
-}
-
-/// Issue #989 step P2: S3c's texts, written once for the pushed statement
-/// and the verdict statement: each side's signature, the step's error
-/// condition, the outputs, and whether the sides are swapped.
-struct MatchTexts {
-    /// The many-to-many condition on one signature at one step: two
-    /// series on the "one" side while some many-side series is present.
-    e1: &'static str,
-    /// The match labels, quoted and joined.
-    labels: String,
-    /// `on (__name__, …)`: the signature carries the side's name.
-    name_on: bool,
-    on: bool,
-    bad: String,
-    out: String,
-    right: bool,
-}
-
-/// Issue #989 step P2: [`MatchTexts`] for one S3c node.
-fn match_texts(
-    many: &SideSql<'_>,
-    one: &SideSql<'_>,
-    grouping: Option<&Grouping>,
-    bin: JoinOp,
-    bool_modifier: bool,
-    spec: &super::super::grouped::MatchSpec,
-) -> MatchTexts {
-    let list = |labels: &[String]| {
-        labels
-            .iter()
-            .map(|l| ch_string(l))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let labels = list(&spec.labels);
-    let right = spec.one_is_left();
-    let include = spec.grouping();
-    let (left_value, right_value) = if right {
-        ("one[1].2", "x.2")
-    } else {
-        ("x.2", "one[1].2")
-    };
-    let (val, keep) = binary_value(bin, bool_modifier, left_value, right_value, left_value);
-    let keep = keep.unwrap_or_else(|| "1".to_string());
-    let arith = !bin.is_cmp();
-    // Each label list is built as a vector and joined, so a list never
-    // renders empty or with a leading comma. An include list holding only
-    // `__name__` takes the empty list's form: the name is `{IDNAME}`'s.
-    let kept = include.map(|labels| {
-        labels
-            .iter()
-            .filter(|l| *l != "__name__")
-            .map(|l| ch_string(l))
-            .collect::<Vec<_>>()
-    });
-    let outkv = match &kept {
-        None if arith => {
-            "arrayFilter(k -> k.1 NOT IN ('__name__', '__type__', '__unit__'), sig)".to_string()
-        }
-        None => "arrayFilter(k -> k.1 != '__name__', sig)".to_string(),
-        Some(inc) if inc.is_empty() && arith => {
-            "arrayFilter(k -> k.1 NOT IN ('__type__', '__unit__'), x.3)".to_string()
-        }
-        Some(inc) if inc.is_empty() => "x.3".to_string(),
-        Some(inc) => {
-            let mut removed = inc.clone();
-            if arith {
-                removed.extend(["'__type__'".to_string(), "'__unit__'".to_string()]);
-            }
-            format!(
-                "arraySort(arrayConcat(arrayFilter(k -> k.1 NOT IN ({}), x.3), \
-                 arrayFilter(k -> k.1 IN ({}) AND k.2 != '', one[1].3)))",
-                removed.join(", "),
-                inc.join(", ")
-            )
-        }
-    };
-    let outkv = format!("arrayFilter(k -> k.2 != '', {outkv})");
-    let e1 = "(length(one) >= 2 AND any_many = 1)";
-    let bad = match include {
-        None => format!("{e1} OR (length(many) >= 2 AND notEmpty(one))"),
-        Some(include_labels) => {
-            let idname = if include_labels.iter().any(|l| l == "__name__") {
-                format!("[('__name__', {})]", ch_string(one.metric_name))
-            } else if !arith {
-                format!("[('__name__', {})]", ch_string(many.metric_name))
-            } else {
-                "CAST([], 'Array(Tuple(String, String))')".to_string()
-            };
-            let enc = |text: &str| {
-                format!(
-                    "if(length({text}) < 255, concat(char(length({text})), {text}), concat(char(255), \
-                     char(length({text}) % 256), char(intDiv(length({text}), 256) % 256), \
-                     char(intDiv(length({text}), 65536) % 256), {text}))"
-                )
-            };
-            let idkey = format!(
-                "xxHash64(arrayStringConcat(arrayMap(k -> concat({}, {}), arraySort(arrayConcat({outkv}, {idname})))))",
-                enc("k.1"),
-                enc("k.2")
-            );
-            format!(
-                "{e1} OR (length(one) = 1 AND length(arrayDistinct(arrayMap(x -> {idkey}, many))) < length(many))"
-            )
-        }
-    };
-    let gkey = group_key_over(grouping, &outkv);
-    let out = format!(
-        "if(length(one) = 1, arrayMap(x -> ({gkey}, x.1, {val}), arrayFilter(x -> {keep}, many)), \
-         CAST([], 'Array(Tuple(Array(Tuple(String, String)), UInt64, Float64))'))"
-    );
-    MatchTexts {
-        e1,
-        name_on: spec.on && spec.labels.iter().any(|l| l == "__name__"),
-        on: spec.on,
-        labels,
-        bad,
-        out,
-        right,
-    }
-}
-
-impl MatchTexts {
-    /// A side's match signature over its members' label pairs `m.kv`.
-    fn sig(&self, name: &str) -> String {
-        let labels = &self.labels;
-        if self.name_on {
-            format!(
-                "arrayConcat(arrayFilter(k -> k.1 IN ({labels}), m.kv), [('__name__', {})])",
-                ch_string(name)
-            )
-        } else if self.on {
-            format!("arrayFilter(k -> k.1 IN ({labels}), m.kv)")
-        } else {
-            format!("arrayFilter(k -> k.1 NOT IN ({labels}), m.kv)")
-        }
-    }
-}
-
-/// Issue #989 step P2: S3c's step relation, one row per `(signature,
-/// step)` with both sides' members at that step and whether the step
-/// raises the evaluator's matching error, written once for the pushed
-/// statement and the verdict statement.
-fn match_relation<'a>(
-    many: &'a SideSql<'a>,
-    one: &'a SideSql<'a>,
-    grid: Grid,
-    texts: &'a MatchTexts,
-) -> impl std::fmt::Display + 'a {
-    // Each side's parts are written once, here, and not again on each pass
-    // the caller's `sql_text` makes over the relation.
-    let parts = [many, one].map(|side| {
-        (
-            side,
-            texts.sig(side.metric_name),
-            series_steps(side, grid),
-            members(side),
-        )
-    });
-    std::fmt::from_fn(move |formatter| {
-        let side_rows = |side_index: usize| {
-            let (side, sig, steps, members) = &parts[side_index];
-            let carried = carries(side);
-            std::fmt::from_fn(move |formatter| {
-                write!(
-                    formatter,
-                    "            SELECT toUInt8({side_index}) AS side, s.gi AS gi, m.rank AS rank, s.v AS v, m.kv AS kv, {} AS sig
-            FROM (
-{steps}
-            ) AS s
-            {}",
-                    carrier_key(sig, carried),
-                    members_join(members, carried, "            ")
-                )
-            })
-        };
-        let bad = &texts.bad;
-        write!(
-            formatter,
-            "      SELECT gi, sig, many, one, any_many, {bad} AS bad
-      FROM (
-        SELECT sig, gi, many, one, max(notEmpty(many)) OVER (PARTITION BY gi) AS any_many
-        FROM (
-          SELECT sig, gi,
-            groupArrayIf((rank, v, kv), side = 0) AS many,
-            groupArrayIf((rank, v, kv), side = 1) AS one
-          FROM (
-{}
-            UNION ALL
-{}
-          )
-          GROUP BY sig, gi
-        )
-      )",
-            side_rows(0),
-            side_rows(1)
-        )
-    })
-}
-
-/// Issue #989 step P2: the verdict at one step of an S3c node whose pushed
-/// statement returned the matching sentinel: over the node's sides, on the
-/// one-point grid `at`, at most one row: `e1` (a duplicate signature on
-/// the "one" side), the signature, and the first duplicate pair in the
-/// evaluator's input order (rank order), `sample` the later, `duplicate`
-/// the earlier. No row: the step raises nothing.
-pub fn match_verdict_fetch(
-    many: &SideSql<'_>,
-    one: &SideSql<'_>,
-    at: Grid,
-    bin: JoinOp,
-    spec: &super::super::grouped::MatchSpec,
-) -> String {
-    let texts = match_texts(many, one, None, bin, false, spec);
-    let relation = match_relation(many, one, at, &texts);
-    let e1 = texts.e1;
-    let Grid {
-        start_ms,
-        step_ms,
-        points,
-        ..
-    } = at;
-    sql_text(format_args!(
-        "WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n
-SELECT e1, sig, o[2].3 AS sample, o[1].3 AS duplicate
-FROM (
-  SELECT sig, {e1} AS e1, arraySort(x -> x.1, one) AS o
-  FROM (
-{relation}
-  )
-  WHERE bad
-)
-ORDER BY e1 DESC, o[2].1
-LIMIT 1"
-    ))
-}
-
-/// Issue #579 part 4: shape C (S3b): both sides' steps,
-/// their series paired by label set, the operator, and the aggregate over
-/// the left member's rank. Arithmetic drops `__type__`/`__unit__` from the
-/// output labels; a comparison keeps them, filtering on its result or,
-/// under `bool`, answering it. Issue #579 part 5: every output drops its
-/// empty-valued labels, as the reference's result builder does.
-#[allow(clippy::too_many_arguments)]
-pub fn join_aggregate_fetch(
-    lhs: &SideSql<'_>,
-    rhs: &SideSql<'_>,
-    hist_samples_table: &str,
-    grouping: Option<&Grouping>,
-    grid: Grid,
-    op: RangeAggOp,
-    bin: JoinOp,
-    bool_modifier: bool,
-    counts: &Counts<'_>,
-) -> String {
-    let outkv = if bin.is_cmp() {
-        "arrayFilter(k -> k.2 != '', lm.kv)"
-    } else {
-        "arrayFilter(k -> k.2 != '', arrayFilter(kv -> kv.1 NOT IN ('__type__', '__unit__'), lm.kv))"
-    };
-    // A comparison without `bool` keeps the pairs it holds for, in both join
-    // forms below. `identity`: the server makes a bare `l.v = r.v` a key of
-    // the join, and keys compare bits, so 0 would not equal -0.
-    let (val, keep) = binary_value(bin, bool_modifier, "l.v", "r.v", "l.v");
-    let keep = keep.map(|test| format!("identity({test})"));
-    // P3-cut r6: with a level side's carrier, both joins are left joins,
-    // so no join returns a row its built input left unmatched. The
-    // statement reads from a carrying side (the left side when it carries,
-    // else the right); its carrier passes the pair join unmatched
-    // (`p.rank = 0`, `p`'s IDs 0) and meets the other side's carrier, if
-    // any (both are fingerprint 0 at `gi = grid_n`); every other row keeps
-    // today's test.
-    let carrier = carries(lhs) || carries(rhs);
-    let inner = {
-        let (lhs_steps, rhs_steps) = (series_steps(lhs, grid), series_steps(rhs, grid));
-        let (gkey, lm, rm) = (group_key_over(grouping, outkv), members(lhs), members(rhs));
-        let pairs = std::fmt::from_fn(|formatter| {
-            write!(
-                formatter,
-                "      SELECT lm.fingerprint AS lfp, rm.fingerprint AS rfp, lm.rank AS rank, {gkey} AS gkey
-      FROM (
-{lm}
-      ) AS lm
-      INNER JOIN (
-{rm}
-      ) AS rm ON lm.kv = rm.kv"
-            )
-        });
-        let joins = std::fmt::from_fn(|formatter| {
-            if !carrier {
-                write!(
-                    formatter,
-                    "    FROM (
-{lhs_steps}
-    ) AS l
-    INNER JOIN (
-{pairs}
-    ) AS p ON l.fingerprint = p.lfp
-    INNER JOIN (
-{rhs_steps}
-    ) AS r ON r.fingerprint = p.rfp AND r.gi = l.gi"
-                )?;
-                return match &keep {
-                    Some(k) => write!(formatter, "\n    WHERE {k}"),
-                    None => Ok(()),
-                };
-            }
-            // The reading side `a` and the joined side `b`, by alias.
-            let (first, a_steps, second, b_steps) = if carries(lhs) {
-                ("l", &lhs_steps, "r", &rhs_steps)
-            } else {
-                ("r", &rhs_steps, "l", &lhs_steps)
-            };
-            write!(
-                formatter,
-                "    FROM (
-{a_steps}
-    ) AS {first}
-    LEFT JOIN (
-{pairs}
-    ) AS p ON {first}.fingerprint = p.{first}fp
-    LEFT JOIN (
-{b_steps}
-    ) AS {second} ON {second}.fingerprint = p.{second}fp AND {second}.gi = {first}.gi
-    WHERE {JOIN_CARRIER} OR p.rank != 0 AND {second}.fingerprint = p.{second}fp"
-            )?;
-            match &keep {
-                Some(k) => write!(formatter, " AND {k}"),
-                None => Ok(()),
-            }
-        });
-        // The carrier's value: each carrying side's point, the least of them.
-        let point = carrier_point(
-            grid,
-            [(lhs, "l.gi = grid_n", "l.v"), (rhs, "r.gi = grid_n", "r.v")],
-        );
-        let carried = carrier.then(|| pick(&val, point, JOIN_CARRIER));
-        let head = std::fmt::from_fn(|formatter| match &carried {
-            Some(v) => write!(
-                formatter,
-                "if({JOIN_CARRIER}, {BUILT_SENTINEL_KEY}, p.gkey) AS gid, p.rank AS rank, if({JOIN_CARRIER}, grid_n, l.gi) AS gi, {v} AS v"
-            ),
-            None => write!(
-                formatter,
-                "p.gkey AS gid, p.rank AS rank, l.gi AS gi, {val} AS v"
-            ),
-        });
-        sql_text(format_args!("    SELECT {head}\n{joins}"))
-    };
-    let sentinel = sides_histograms(lhs, rhs);
-    aggregate_over(
-        lhs.tenant,
-        grid,
-        op,
-        &ScalarSteps::NONE,
-        &inner,
-        hist_samples_table,
-        &sentinel,
-        counts,
-        carrier,
-    )
-}
-
-/// Issue #989 step 7: a listed side's list and members, the one writer of
-/// both; `pairs`, minted by the caller, in any order, written in ascending ID
-/// order (`FpLiteral` orders as the ID).
-pub fn listed_side(
-    kind: names::FormKind,
-    mut pairs: Vec<(FpLiteral, &pulsus_model::LabelSet)>,
-) -> names::Written {
-    names::ascending(&mut pairs);
-    // Issue #989 step 8: a `ListedIds` side's members stay on the label
-    // table, so none are written. The members are built before the list,
-    // as before step 8, so the list is not held while they are built.
-    let members = (kind != names::FormKind::ListedIds).then(|| members_known(&pairs));
-    let fps: Vec<FpLiteral> = pairs.iter().map(|(fp, _)| *fp).collect();
-    let list = sample::render_fingerprint_list(&fps);
-    match members {
-        Some(members) => names::Written::Known { list, members },
-        None => names::Written::Ids { list },
-    }
-}
-
-/// Issue #983, tests only: the [`members_known`] calls on this thread.
-#[cfg(test)]
-pub(crate) mod members_probe {
-    thread_local! {
-        pub(crate) static CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    }
+    format!("{agg0} AS agg0,\n  {told} AS agg")
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::grouped::BuiltLeaves;
     use super::super::super::grouped::ScalarStep;
-    use super::super::stages::{FoldSql, fold_statement};
+    use super::super::stages::{FoldSql, PairSql, fold_statement};
     use super::*;
     use pulsus_model::Fingerprint;
     use pulsus_promql::BinOp;
 
     // -- issue #989 step 7: a listed side's list and members -------------
-
-    /// `count` series of `m`, IDs `count..=1` (given in descending order),
-    /// labelled `i`, `job` and `k`, their IDs minted.
-    fn u7_pairs(count: u128) -> Vec<(FpLiteral, &'static pulsus_model::LabelSet)> {
-        (1..=count)
-            .rev()
-            .map(|i| {
-                let labels: &'static pulsus_model::LabelSet =
-                    Box::leak(Box::new(pulsus_model::LabelSet::from_verbatim([
-                        ("i".to_string(), format!("v{i}")),
-                        ("job".to_string(), "x".to_string()),
-                        ("k".to_string(), "z".to_string()),
-                    ])));
-                (Fingerprint::from_raw(i).sql_literal(), labels)
-            })
-            .collect()
-    }
-
-    /// **U8-6** (issue #989 step 8): every mapping of a `ListedIds` side in
-    /// this module, each asserted directly: its set, and the one writer's
-    /// output for the kind (the list in ascending ID order, no members).
-    #[test]
-    fn u8_6_every_listed_ids_side_mapping() {
-        let side = SideSeries::ListedIds {
-            list: "L",
-            ids: "Q",
-        };
-        assert_eq!(
-            member(Col::Fp, side.set()).to_string(),
-            "fingerprint IN (L)"
-        );
-        assert_eq!(
-            listed_side(names::FormKind::ListedIds, u7_pairs(3)),
-            names::Written::Ids {
-                list: "'1', '2', '3'".to_string()
-            }
-        );
-    }
-
-    /// **U8-7** (issue #989 step 8): the one writer's peak for a listed side
-    /// over 1,000 series is 126,177 bytes: the members are built before the
-    /// list, so the list and its IDs are not held while the members are.
-    #[test]
-    fn u8_7_the_members_are_built_before_the_list() {
-        use crate::metrics::promql_recent::tests::alloc_meter;
-        let pairs = u7_pairs(1_000);
-        alloc_meter::watch();
-        let written = listed_side(names::FormKind::Listed, pairs);
-        let peak = alloc_meter::stop();
-        assert!(matches!(written, names::Written::Known { .. }));
-        assert_eq!(peak, 126_177, "U8-7: the writer's peak bytes");
-    }
-
-    /// **U7-7**: the list is written in ascending ID order whatever order
-    /// the cache gives, and the members follow it.
-    #[test]
-    fn u7_7_the_list_is_ascending() {
-        let names::Written::Known { list, members } =
-            listed_side(names::FormKind::Listed, u7_pairs(3))
-        else {
-            panic!("a `Listed` side writes its members")
-        };
-        assert_eq!(list, "'1', '2', '3'");
-        assert!(
-            members.contains(
-                r#"CAST(['{"i":"v1","job":"x","k":"z"}', '{"i":"v2","job":"x","k":"z"}', "#
-            ),
-            "{members}"
-        );
-        assert!(
-            members.contains("FROM (SELECT CAST(['1', '2', '3'], 'Array(UInt128)') AS f))"),
-            "{members}"
-        );
-    }
 
     /// The single-tenant deployment's tenant: no `X-Scope-OrgID`.
     fn no_tenant() -> Tenant {
@@ -3483,6 +2508,7 @@ mod tests {
     // ------------------------- issue #989 step P8a, an aggregate's stages
 
     const FOLDS: &str = include_str!("../../../tests/golden/promql_compiler/p8a_folds.txt");
+    const PAIRS: &str = include_str!("../../../tests/golden/promql_compiler/p8b_pairs.txt");
 
     /// The design's example grid: 52 steps of 60 s from 03:48 UTC.
     fn plan_grid() -> Grid {
@@ -3531,23 +2557,22 @@ mod tests {
         steps: &ScalarSteps,
     ) -> String {
         let window = range_window(grid, 300_000);
+        let side = SideSql {
+            tenant,
+            samples_table: "metric_samples",
+            table: TableName::Lhs,
+            func,
+            range_ms: 300_000,
+            scale: None,
+            grid,
+            window,
+            level,
+        };
         fold_statement(&FoldSql {
-            side: SideSql {
-                tenant,
-                samples_table: "metric_samples",
-                labels_table: "metric_labels",
-                series: SideSeries::Table {
-                    name: names::TableName::Lhs,
-                    ids: "",
-                },
-                metric_name: "m",
-                func,
-                range_ms: 300_000,
-                scale: None,
-                grid,
-                window,
-                level,
-            },
+            grid,
+            side,
+            built: BuiltLeaves::of_sides(grid, &[Some(side)]),
+            pair: None,
             op,
             steps,
             hist_samples_table: "metric_hist_samples",
@@ -3647,6 +2672,92 @@ mod tests {
         assert_eq!(got, FOLDS);
     }
 
+    /// The two sides of a recorded pair: `rate` over five minutes on the
+    /// left, and on the right the same, or over another range (`two`), read
+    /// raw beside a level or not (`mixed`).
+    fn pair_sql(key: &str) -> String {
+        let has = |word: &str| key.split(' ').any(|part| part == word);
+        let grid = plan_grid();
+        let level = || has("level").then(|| fold_level(grid, true));
+        let tenant = no_tenant();
+        let side = |table, range_ms| SideSql {
+            tenant: &tenant,
+            samples_table: "metric_samples",
+            table,
+            func: PushedRangeFn::Rate,
+            range_ms,
+            scale: None,
+            grid,
+            window: range_window(grid, range_ms),
+            level: level(),
+        };
+        let second = SideSql {
+            level: if has("mixed") { None } else { level() },
+            ..side(TableName::Rhs, 600_000)
+        };
+        let first = side(TableName::Lhs, 300_000);
+        let second = has("two").then_some(second);
+        let pair = PairSql {
+            second,
+            op: if has("above") {
+                JoinOp::Gt
+            } else {
+                JoinOp::Div
+            },
+            bool_modifier: false,
+            one_is_left: match (has("group_left"), has("group_right")) {
+                (true, _) => Some(false),
+                (_, true) => Some(true),
+                _ => None,
+            },
+            checked: has("checked"),
+            adds: has("added"),
+        };
+        fold_statement(&FoldSql {
+            grid,
+            side: first,
+            built: BuiltLeaves::of_sides(grid, &[Some(first), second]),
+            pair: Some(pair),
+            op: RangeAggOp::Sum,
+            steps: &ScalarSteps::NONE,
+            hist_samples_table: "metric_hist_samples",
+            hist_parts: has("level").then_some("P"),
+        })
+    }
+
+    /// Each way to pair, one read and two, raw and at a level.
+    const PAIR_SECTIONS: [&str; 15] = [
+        "one raw",
+        "one raw above",
+        "one raw checked",
+        "one raw checked above",
+        "one raw group_left",
+        "one raw group_right",
+        "one raw group_left checked",
+        "one raw group_left checked added",
+        "two raw",
+        "two raw group_left checked added",
+        "one level",
+        "one level checked",
+        "two level",
+        "two level group_right checked added",
+        "two level mixed",
+    ];
+
+    /// **T-P8b-7** (issue #989 step P8b): a pair's statement is the recorded
+    /// one, byte for byte.
+    #[test]
+    fn t_p8b_7_every_pair_section_renders_its_golden() {
+        let mut got = String::new();
+        for key in PAIR_SECTIONS {
+            got.push_str(&format!("-- golden[{key}]\n{}\n", pair_sql(key)));
+        }
+        if let Ok(path) = std::env::var("P8B_WRITE") {
+            std::fs::write(path, &got).expect("write the statements");
+        }
+        assert_eq!(got, PAIRS);
+    }
+
     /// The window is `(grid start - range, grid end]` on both tables, and
     /// the stale literal is the model's stale marker.
     #[test]
@@ -3666,30 +2777,28 @@ mod tests {
     /// fill, for every carry and every range function.
     #[test]
     fn the_windows_stage_places_steps_without_sorting() {
-        for carry in ["", " arm,", " arm, built,"] {
-            for func in [
-                PushedRangeFn::Rate,
-                PushedRangeFn::Irate,
-                PushedRangeFn::Increase,
-            ] {
-                let sql = series_windows("  SELECT 1", carry, None, "range_ms", func);
-                let at = format!("carry {carry:?}, {func:?}");
-                for unwanted in ["arrayFill(", "arrayReverseFill(", "* 2"] {
-                    assert!(!sql.contains(unwanted), "{at}: `{unwanted}` in {sql}");
-                }
-                // The steps and the falls in them, only where one falls.
-                let falls = "if(length(ks) = grid_n, ks.2,\n";
-                let after = sql.split_once(falls).expect("the falls").1;
-                let sorts = |text: &str| text.matches("arraySort(").count();
-                assert_eq!((sorts(&sql), sorts(after)), (2, 2), "{at}: {sql}");
-                assert_eq!(
-                    sql.matches("arrayWithConstant(z - a, x)").count(),
-                    2,
-                    "{at}: {sql}"
-                );
-                assert_eq!(sql.matches(") AS c,").count(), 1, "{at}: {sql}");
-                assert_eq!(sql.matches(") AS d").count(), 1, "{at}: {sql}");
+        for func in [
+            PushedRangeFn::Rate,
+            PushedRangeFn::Irate,
+            PushedRangeFn::Increase,
+        ] {
+            let sql = series_windows("  SELECT 1", "1 AS sn", "range_ms", func);
+            let at = format!("{func:?}");
+            for unwanted in ["arrayFill(", "arrayReverseFill(", "* 2"] {
+                assert!(!sql.contains(unwanted), "{at}: `{unwanted}` in {sql}");
             }
+            // The steps and the falls in them, only where one falls.
+            let falls = "if(length(ks) = grid_n, ks.2,\n";
+            let after = sql.split_once(falls).expect("the falls").1;
+            let sorts = |text: &str| text.matches("arraySort(").count();
+            assert_eq!((sorts(&sql), sorts(after)), (2, 2), "{at}: {sql}");
+            assert_eq!(
+                sql.matches("arrayWithConstant(z - a, x)").count(),
+                2,
+                "{at}: {sql}"
+            );
+            assert_eq!(sql.matches(") AS c,").count(), 1, "{at}: {sql}");
+            assert_eq!(sql.matches(") AS d").count(), 1, "{at}: {sql}");
         }
     }
 
@@ -3766,40 +2875,6 @@ mod tests {
 
     // ------------------------------------------ issue #579 part 4, T11
 
-    const JOIN_GOLDEN: &str = include_str!("../../../tests/golden/join_aggregate_statements.txt");
-
-    /// T11's ID statement of one metric.
-    fn t11_ids(name: &str) -> String {
-        format!(
-            "SELECT fingerprint\n\
-             FROM metric_series\n\
-             WHERE day BETWEEN '2026-10-29' AND '2026-10-30'\n\
-             \x20 AND bitAnd(hours, 16777215) != 0\n\
-             \x20 AND fingerprint IN (\n\
-             \x20   SELECT fingerprint\n\
-             \x20   FROM metric_labels\n\
-             \x20   WHERE metric_name = '{name}'\n\
-             \x20 )"
-        )
-    }
-
-    /// The golden's sections, keyed by their marker.
-    fn join_golden() -> Vec<(String, String)> {
-        JOIN_GOLDEN
-            .split("-- golden[")
-            .skip(1)
-            .map(|part| {
-                let (key, body) = part.split_once("]\n").expect("a marker line");
-                (
-                    key.to_string(),
-                    body.strip_suffix('\n')
-                        .expect("a section ends in a newline")
-                        .to_string(),
-                )
-            })
-            .collect()
-    }
-
     const T11_START: i64 = 1_793_300_400_000;
     const T11_END: i64 = T11_START + 720 * 120_000;
     const T11_WINDOW: (i64, i64) = (T11_START - 600_000, T11_END);
@@ -3812,145 +2887,6 @@ mod tests {
             built: None,
             markers_hi: T11_WINDOW.1,
         }
-    }
-
-    /// A level side's statement counts the query's histograms (`hist_n`).
-    fn t11_counts() -> Counts<'static> {
-        Counts {
-            hist_parts: Some(
-                "(fingerprint IN (\nSELECT fingerprint FROM metric_series\n) AND unix_milli > 1782906600000 AND unix_milli <= 1782993600000)",
-            ),
-        }
-    }
-
-    fn t11_grid() -> Grid {
-        Grid {
-            start_ms: T11_START,
-            step_ms: 120_000,
-            points: 721,
-            lookback_ms: 300_000,
-            later_ms: Some(0),
-        }
-    }
-
-    /// **T-P7b-7** (issue #989 step P7b): a join side whose grid is not the
-    /// node's is its own statement under its own grid's names; one pinned in
-    /// a node that is not is repeated at each of the node's steps; the built
-    /// point a shifted side carries is told in the node's data time.
-    #[test]
-    fn t_p7b_7_a_join_side_is_read_on_its_own_grid() {
-        const WEEK: i64 = 604_800_000;
-        let node = t11_grid();
-        let earlier = Grid {
-            start_ms: T11_START - WEEK,
-            later_ms: Some(WEEK),
-            ..node
-        };
-        let pinned = Grid {
-            start_ms: T11_START - 1,
-            step_ms: 1,
-            points: 1,
-            later_ms: None,
-            ..node
-        };
-        let tenant = no_tenant();
-        let side = |grid, level| SideSql {
-            tenant: &tenant,
-            samples_table: "metric_samples",
-            labels_table: "metric_labels",
-            series: SideSeries::Ids { ids: "IDS" },
-            metric_name: "m",
-            func: PushedRangeFn::Rate,
-            range_ms: 300_000,
-            scale: None,
-            grid,
-            window: (grid.start_ms - 600_000, grid.end_ms()),
-            level,
-        };
-        let raw = |grid| side(grid, None);
-        assert!(
-            series_steps(&raw(node), node)
-                .to_string()
-                .starts_with("SELECT fingerprint, toUInt32(st.4)")
-        );
-        assert_eq!(
-            series_steps(&raw(earlier), node).to_string(),
-            format!(
-                "WITH {} AS grid_start, 120000 AS grid_step, 721 AS grid_n\n{}",
-                T11_START - WEEK,
-                series_steps(&raw(earlier), earlier)
-            )
-        );
-        assert_eq!(
-            series_steps(&raw(pinned), node).to_string(),
-            format!(
-                "SELECT fingerprint, toUInt32(arrayJoin(range(721))) AS gi, v FROM (\n\
-                 WITH {} AS grid_start, 1 AS grid_step, 1 AS grid_n\n{}\n)",
-                T11_START - 1,
-                series_steps(&raw(pinned), pinned)
-            )
-        );
-        // A level side's point: `built` in its statement and, where its scan
-        // saw no run row, its window's start.
-        let level = |grid: Grid| {
-            let window = (grid.start_ms - 600_000, grid.end_ms());
-            LevelRead {
-                use_: pulsus_promql::RollupUse::Counter,
-                served: window,
-                built: Some(BuiltCut {
-                    shard: "1",
-                    shards: 1,
-                }),
-                markers_hi: window.1,
-                ..t11_level()
-            }
-        };
-        let (own, moved) = (
-            side(node, Some(level(node))),
-            side(earlier, Some(level(earlier))),
-        );
-        let join = |lhs: &SideSql<'_>, rhs: &SideSql<'_>, grid| {
-            join_aggregate_fetch(
-                lhs,
-                rhs,
-                "metric_hist_samples",
-                None,
-                grid,
-                RangeAggOp::Sum,
-                JoinOp::of(BinOp::Div).expect("a pushed operator"),
-                false,
-                &Counts::default(),
-            )
-        };
-        let sql = join(&own, &moved, node);
-        assert_eq!(sql.matches("toFloat64(built)").count(), 1, "{sql}");
-        assert_eq!(
-            sql.matches("toFloat64(built + 604800000)").count(),
-            1,
-            "{sql}"
-        );
-        let lo = T11_START - 600_000;
-        let point = format!(
-            "least(if(l.gi = grid_n, l.v, toFloat64({lo})), if(r.gi = grid_n, r.v, toFloat64({lo})))"
-        );
-        assert_eq!(sql.matches(&point).count(), 1, "{sql}");
-        let sql = join(&moved, &moved, earlier);
-        assert_eq!(
-            sql.matches("WITH ").count(),
-            1,
-            "one shift is the node's: {sql}"
-        );
-        assert_eq!(sql.matches("toFloat64(built)").count(), 2, "{sql}");
-    }
-
-    /// The section `key` of the golden, which a script rendered from part
-    /// 4's plan, section 6, before any builder existed.
-    fn join_section(key: &str) -> String {
-        join_golden()
-            .into_iter()
-            .find(|(k, _)| k == key)
-            .unwrap_or_else(|| panic!("no section {key}"))
-            .1
     }
 
     /// **T6-3** (issue #989 step 6.1), render/grouped.rs's helpers: the member
@@ -3987,65 +2923,64 @@ mod tests {
             .to_string(),
             "fingerprint IN (\nIDS\n            )",
         );
-        let series = SideSeries::Ids { ids: "IDS" };
-        let window = hist_window((1, 2), &series);
-        if window.capacity() != window.len() {
-            failures.push(format!(
-                "hist_window: capacity {} for length {}",
-                window.capacity(),
-                window.len()
-            ));
-        }
-        eq(
-            &mut failures,
-            "hist_window",
-            window,
-            "unix_milli > 1 AND unix_milli <= 2 AND fingerprint IN (\nIDS\n)",
-        );
+        // The histograms of one read's series, and of two reads'.
         let tenant = no_tenant();
-        let side = |ids, window| SideSql {
+        let side = |table, range_ms| SideSql {
             tenant: &tenant,
             samples_table: "metric_samples",
-            labels_table: "metric_labels",
-            series: SideSeries::Ids { ids },
-            metric_name: "m",
+            table,
             func: PushedRangeFn::Rate,
-            range_ms: 300_000,
+            range_ms,
             scale: None,
-            grid: t11_grid(),
-            window,
+            grid: grid(),
+            window: (1, 2),
             level: None,
         };
-        let (left, right) = (side("L", (1, 2)), side("R", (3, 4)));
+        let fold = |second| FoldSql {
+            grid: grid(),
+            side: side(TableName::Lhs, 300_000),
+            pair: Some(PairSql {
+                second,
+                op: JoinOp::of(BinOp::Add).expect("a pushed operator"),
+                bool_modifier: false,
+                one_is_left: None,
+                checked: false,
+                adds: false,
+            }),
+            op: RangeAggOp::Sum,
+            steps: &ScalarSteps::NONE,
+            hist_samples_table: "metric_hist_samples",
+            hist_parts: None,
+            built: None,
+        };
+        let one = "(fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1782906900000 AND unix_milli <= 1782910800000)";
         eq(
             &mut failures,
-            "sides_histograms",
-            sides_histograms(&left, &right),
-            "((unix_milli > 1 AND unix_milli <= 2 AND fingerprint IN (\nL\n)) OR (unix_milli > 3 AND unix_milli <= 4 AND fingerprint IN (\nR\n)))",
+            "one read's",
+            fold(None).own_histograms(),
+            one,
+        );
+        eq(
+            &mut failures,
+            "two reads'",
+            fold(Some(side(TableName::Rhs, 600_000))).own_histograms(),
+            &format!(
+                "{one} OR (fingerprint IN (SELECT fp FROM ids_rhs) AND unix_milli > 1782906600000 AND unix_milli <= 1782910800000)"
+            ),
         );
         assert!(failures.is_empty(), "T6-3:\n{}", failures.join("\n"));
     }
 
-    /// T6-4's `Counts` with the count's alternatives `parts`.
-    fn t2_counts(parts: &'static str) -> Counts<'static> {
-        Counts {
-            hist_parts: Some(parts),
-        }
-    }
-
-    /// **T6-4** (issue #989 step 6.1), render/grouped.rs's sites S19–S27 for
+    /// **T6-4** (issue #989 step 6.1), render/grouped.rs's sites S19–S26 for
     /// tenant `t2`: each text equals the base's, at its exact length.
     #[test]
     fn t6_4_grouped_sql_rs_sites_are_exact() {
         use crate::metrics::t6_4::{check, t2};
         let t2 = t2();
-        let ids = SideSeries::Ids { ids: "IDS" };
-        let side = |level| SideSql {
+        let side = |table, level| SideSql {
             tenant: &t2,
             samples_table: "metric_samples",
-            labels_table: "metric_labels",
-            series: SideSeries::Ids { ids: "IDS" },
-            metric_name: "m",
+            table,
             func: PushedRangeFn::Rate,
             range_ms: 300_000,
             scale: None,
@@ -4053,25 +2988,16 @@ mod tests {
             window: T11_WINDOW,
             level,
         };
-        let raw = side(None);
-        let other = SideSql {
-            metric_name: "n",
-            series: SideSeries::Ids { ids: "IDS2" },
-            ..side(None)
-        };
-        let fold = |level, hist_parts| {
+        let fold = |level, pair, hist_parts| {
             fold_statement(&FoldSql {
-                side: SideSql {
-                    series: SideSeries::Table {
-                        name: names::TableName::Lhs,
-                        ids: "",
-                    },
-                    ..side(level)
-                },
+                grid: grid(),
+                side: side(TableName::Lhs, level),
+                pair,
                 op: RangeAggOp::Sum,
                 steps: &ScalarSteps::NONE,
                 hist_samples_table: "metric_hist_samples",
                 hist_parts,
+                built: None,
             })
         };
         check(
@@ -4087,38 +3013,35 @@ mod tests {
                         "",
                     ),
                 ),
-                ("S20", fold(None, None)),
+                ("S20", fold(None, None, None)),
                 (
                     "S22",
-                    level_scan(&t2, &ids, &t11_level(), counter_rows("RANGE")),
+                    level_scan(&t2, TableName::Lhs, &t11_level(), counter_rows("RANGE")),
                 ),
-                (
-                    "S23",
-                    raw_gather_within(&t2, "metric_samples", &ids, &[(1, 2)], RAW_POINTS),
-                ),
-                ("S24", members(&raw)),
                 (
                     "S25",
-                    join_aggregate_fetch(
-                        &raw,
-                        &other,
-                        "metric_hist_samples",
+                    fold(
                         None,
-                        grid(),
-                        RangeAggOp::Sum,
-                        JoinOp::of(BinOp::Add).expect("a pushed operator"),
-                        false,
-                        &t2_counts("P"),
+                        Some(PairSql {
+                            second: Some(side(TableName::Rhs, Some(t11_level()))),
+                            op: JoinOp::of(BinOp::Add).expect("a pushed operator"),
+                            bool_modifier: false,
+                            one_is_left: None,
+                            checked: false,
+                            adds: false,
+                        }),
+                        Some("P"),
                     ),
                 ),
-                ("S26", fold(Some(t11_level()), Some("P"))),
+                ("S26", fold(Some(t11_level()), None, Some("P"))),
             ],
             T6_4_GROUPED_SQL,
         );
     }
 
     /// T6-4: grouped_sql.rs's texts on the base (ddc06311); S20 and S26 are
-    /// the aggregate's statement, read raw and at a level (step P8a).
+    /// the aggregate's statement, read raw and at a level (step P8a), and S25 is
+    /// a pair's, raw beside a level (step P8b).
     const T6_4_GROUPED_SQL: &[(&str, &str)] = &[
         (
             "S19",
@@ -4126,19 +3049,11 @@ mod tests {
         ),
         (
             "S22",
-            "SELECT fingerprint, arraySort(groupArrayIf((t_end, t_last, last, inc,\n    toUInt32(if(t_end <= grid_start, 0, least(intDiv(t_end - grid_start + grid_step - 1, grid_step), grid_n))),\n    toUInt32(if(t_end <= grid_start - RANGE, 0, least(intDiv(t_end - (grid_start - RANGE) + grid_step - 1, grid_step), grid_n)))), t_last > 0)) AS e\nFROM metric_samples_60s\nWHERE kind = 0 AND org_id = 't2' AND t_end > 1793299800000 AND t_end <= 1793386800000 AND fingerprint GLOBAL IN (\nIDS\n) AND hist_n = 0\nGROUP BY fingerprint\nHAVING notEmpty(e)",
-        ),
-        (
-            "S23",
-            "                      SELECT fingerprint, toUInt8(1) AS arm, arraySort(arrayZip(groupArray(unix_milli), arrayMap(v -> reinterpretAsUInt64(v), groupArray(value)))) AS raw\n                      FROM metric_samples\n                      WHERE org_id = 't2' AND unix_milli > 1 AND unix_milli <= 2 AND fingerprint IN (\nIDS\n)\n                        AND reinterpretAsUInt64(value) != 9218868437227405314\n                      GROUP BY fingerprint",
-        ),
-        (
-            "S24",
-            "SELECT fingerprint, row_number() OVER (ORDER BY name, fingerprint) AS rank, JSONExtractKeysAndValues(l, 'String') AS kv\nFROM (\n  SELECT fingerprint, any(metric_name) AS name, any(labels) AS l\n  FROM metric_labels\n  WHERE org_id = 't2' AND metric_name = 'm'\n    AND fingerprint IN (\nIDS\n    )\n  GROUP BY fingerprint\n)",
+            "SELECT fingerprint, arraySort(groupArrayIf((t_end, t_last, last, inc,\n    toUInt32(if(t_end <= grid_start, 0, least(intDiv(t_end - grid_start + grid_step - 1, grid_step), grid_n))),\n    toUInt32(if(t_end <= grid_start - RANGE, 0, least(intDiv(t_end - (grid_start - RANGE) + grid_step - 1, grid_step), grid_n)))), t_last > 0)) AS e\nFROM metric_samples_60s\nWHERE kind = 0 AND org_id = 't2' AND t_end > 1793299800000 AND t_end <= 1793386800000 AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0\nGROUP BY fingerprint\nHAVING notEmpty(e)",
         ),
         (
             "S25",
-            "WITH 1782907200000 AS grid_start, 15000 AS grid_step, 241 AS grid_n,\n     ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = 't2' AND (P)), 0) AS hist_n\nSELECT gid, gi, agg FROM (\nSELECT gid, gi,\n  arrayCumSum(arrayPushFront(vs, 0.)) AS t,\n  arrayLastIndex(x -> isInfinite(x), t) AS inf_at,\n  arrayMap((p, x, s, j) -> if(j <= inf_at, 0., if(abs(p) >= abs(x), (p - s) + x, (x - s) + p)),\n           arrayPopBack(t), vs, arrayPopFront(t), arrayEnumerate(vs)) AS terms,\n  t[-1] + arrayCumSum(arrayPushFront(terms, 0.))[-1] AS agg\nFROM (\n  SELECT gid, gi, arraySort((x, r) -> r, groupArray(v), groupArray(rank)) AS vs\n  FROM (\n    SELECT p.gkey AS gid, p.rank AS rank, l.gi AS gi, l.v + r.v AS v\n    FROM (\nSELECT fingerprint, toUInt32(st.4) AS gi,\n  st.1.2 AS i_f, st.1.1 AS t_f, st.1.3 AS y_f, st.2.2 AS i_l, st.2.1 AS t_l, st.2.3 AS y_l, st.3 AS result,\n        i_l - i_f + 1 AS n,\n        toFloat64(t_f - (grid_start + gi * grid_step - 300000)) / 1000. AS d_start_raw,\n        toFloat64((grid_start + gi * grid_step) - t_l) / 1000. AS d_end_raw,\n        toFloat64(t_l - t_f) / 1000. AS sampled,\n        sampled / toFloat64(n - 1) AS avg_dur,\n        avg_dur * 1.1 AS threshold,\n        if(d_start_raw >= threshold, avg_dur / 2., d_start_raw) AS d_start_1,\n        if(result > 0. AND y_f >= 0., sampled * (y_f / result), d_start_1) AS d_zero,\n        if(d_zero < d_start_1, d_zero, d_start_1) AS d_start,\n        if(d_end_raw >= threshold, avg_dur / 2., d_end_raw) AS d_end,\n        ((sampled + d_start + d_end) / sampled) / (toFloat64(300000) / 1000.) AS factor,\n        result * factor AS v\nFROM (\n  SELECT fingerprint, arm, arrayJoin(sts) AS st\n  FROM (\n        SELECT fingerprint, arm,\n          arrayFilter(x -> x.1.2 > 0 AND x.2.2 > x.1.2, arrayZip(firsts, lasts,\n            if(length(ks) = grid_n, ks.2,\n               arrayMap(x -> arrayCumSum(x)[-1], arraySplit((x, k) -> k % 4294967296 = 0, arraySort((x, k) -> k, ks.2, ks.1), arraySort(ks.1)))),\n            range(grid_n))) AS sts\n        FROM (\n          SELECT fingerprint, arm,\n            arrayConcat(arrayMap(g -> (grid_start + toInt64(g) * grid_step, toUInt32(0), 0.), range(c[1])),\n                        arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, c, arrayPushBack(arrayPopFront(c), toUInt32(grid_n))))) AS lasts,\n            arrayConcat(arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, arrayPushFront(arrayPopBack(d), toUInt32(0)), d)),\n                        arrayMap(g -> (grid_start + toInt64(g) * grid_step - 300000, toUInt32(0), 0.), range(d[-1], grid_n))) AS firsts,\n            arrayConcat(arrayMap((f, l, g) -> (g * 4294967296, if(f.3 < 0., (l.3 - f.3) + 0., l.3 - f.3)), firsts, lasts, range(grid_n)),\n                        arrayFlatten(arrayMap((x, p, a, z) -> arrayMap(g -> (g * 4294967296 + x.2, p.3), range(a, if(x.3 < p.3, z, a))),\n                                              pts, arrayPushFront(arrayPopBack(pts), pts[1]), c, arrayPushFront(arrayPopBack(d), d[1])))) AS ks\n          FROM (\n            SELECT fingerprint, arm, pts,\n              arrayMap(x -> toUInt32(if(x.1 <= grid_start, 0, least(intDiv(x.1 - grid_start + grid_step - 1, grid_step), grid_n))), pts) AS c,\n              arrayMap(x -> toUInt32(if(x.1 <= grid_start - 300000, 0, least(intDiv(x.1 - (grid_start - 300000) + grid_step - 1, grid_step), grid_n))), pts) AS d\n            FROM (\n              SELECT fingerprint, arm,\n                arrayMap((t, j, y) -> (t, toUInt32(j), y), ts, arrayEnumerate(ts), ys) AS pts\n              FROM (\n                SELECT fingerprint, arm,\n                  arrayFilter((t, k) -> k, arrayMap(x -> x.1, raw), keep) AS ts,\n                  arrayMap(b -> reinterpretAsFloat64(b), arrayFilter((b, k) -> k, arrayMap(x -> x.2, raw), keep)) AS ys\n                FROM (\n                  SELECT fingerprint, arm, raw,\n                    arrayMap((x, p) -> x.1 != p.1 OR x.2 != p.2, raw, arrayPushFront(arrayPopBack(raw), (toInt64(-9223372036854775808), toUInt64(0)))) AS keep\n                  FROM (\n                      SELECT fingerprint, toUInt8(1) AS arm, arraySort(arrayZip(groupArray(unix_milli), arrayMap(v -> reinterpretAsUInt64(v), groupArray(value)))) AS raw\n                      FROM metric_samples\n                      WHERE org_id = 't2' AND unix_milli > 1782906900000 AND unix_milli <= 1782910800000 AND fingerprint IN (\nIDS\n)\n                        AND reinterpretAsUInt64(value) != 9218868437227405314\n                      GROUP BY fingerprint\n                  )\n                )\n              )\n            )\n          )\n        )\n  )\n)\nWHERE arm = toUInt8(arrayExists(x -> gi >= x.1 AND gi < x.2, [(0, 241)]))\n    ) AS l\n    INNER JOIN (\n      SELECT lm.fingerprint AS lfp, rm.fingerprint AS rfp, lm.rank AS rank, CAST([], 'Array(Tuple(String, String))') AS gkey\n      FROM (\nSELECT fingerprint, row_number() OVER (ORDER BY name, fingerprint) AS rank, JSONExtractKeysAndValues(l, 'String') AS kv\nFROM (\n  SELECT fingerprint, any(metric_name) AS name, any(labels) AS l\n  FROM metric_labels\n  WHERE org_id = 't2' AND metric_name = 'm'\n    AND fingerprint IN (\nIDS\n    )\n  GROUP BY fingerprint\n)\n      ) AS lm\n      INNER JOIN (\nSELECT fingerprint, row_number() OVER (ORDER BY name, fingerprint) AS rank, JSONExtractKeysAndValues(l, 'String') AS kv\nFROM (\n  SELECT fingerprint, any(metric_name) AS name, any(labels) AS l\n  FROM metric_labels\n  WHERE org_id = 't2' AND metric_name = 'n'\n    AND fingerprint IN (\nIDS2\n    )\n  GROUP BY fingerprint\n)\n      ) AS rm ON lm.kv = rm.kv\n    ) AS p ON l.fingerprint = p.lfp\n    INNER JOIN (\nSELECT fingerprint, toUInt32(st.4) AS gi,\n  st.1.2 AS i_f, st.1.1 AS t_f, st.1.3 AS y_f, st.2.2 AS i_l, st.2.1 AS t_l, st.2.3 AS y_l, st.3 AS result,\n        i_l - i_f + 1 AS n,\n        toFloat64(t_f - (grid_start + gi * grid_step - 300000)) / 1000. AS d_start_raw,\n        toFloat64((grid_start + gi * grid_step) - t_l) / 1000. AS d_end_raw,\n        toFloat64(t_l - t_f) / 1000. AS sampled,\n        sampled / toFloat64(n - 1) AS avg_dur,\n        avg_dur * 1.1 AS threshold,\n        if(d_start_raw >= threshold, avg_dur / 2., d_start_raw) AS d_start_1,\n        if(result > 0. AND y_f >= 0., sampled * (y_f / result), d_start_1) AS d_zero,\n        if(d_zero < d_start_1, d_zero, d_start_1) AS d_start,\n        if(d_end_raw >= threshold, avg_dur / 2., d_end_raw) AS d_end,\n        ((sampled + d_start + d_end) / sampled) / (toFloat64(300000) / 1000.) AS factor,\n        result * factor AS v\nFROM (\n  SELECT fingerprint, arm, arrayJoin(sts) AS st\n  FROM (\n        SELECT fingerprint, arm,\n          arrayFilter(x -> x.1.2 > 0 AND x.2.2 > x.1.2, arrayZip(firsts, lasts,\n            if(length(ks) = grid_n, ks.2,\n               arrayMap(x -> arrayCumSum(x)[-1], arraySplit((x, k) -> k % 4294967296 = 0, arraySort((x, k) -> k, ks.2, ks.1), arraySort(ks.1)))),\n            range(grid_n))) AS sts\n        FROM (\n          SELECT fingerprint, arm,\n            arrayConcat(arrayMap(g -> (grid_start + toInt64(g) * grid_step, toUInt32(0), 0.), range(c[1])),\n                        arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, c, arrayPushBack(arrayPopFront(c), toUInt32(grid_n))))) AS lasts,\n            arrayConcat(arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, arrayPushFront(arrayPopBack(d), toUInt32(0)), d)),\n                        arrayMap(g -> (grid_start + toInt64(g) * grid_step - 300000, toUInt32(0), 0.), range(d[-1], grid_n))) AS firsts,\n            arrayConcat(arrayMap((f, l, g) -> (g * 4294967296, if(f.3 < 0., (l.3 - f.3) + 0., l.3 - f.3)), firsts, lasts, range(grid_n)),\n                        arrayFlatten(arrayMap((x, p, a, z) -> arrayMap(g -> (g * 4294967296 + x.2, p.3), range(a, if(x.3 < p.3, z, a))),\n                                              pts, arrayPushFront(arrayPopBack(pts), pts[1]), c, arrayPushFront(arrayPopBack(d), d[1])))) AS ks\n          FROM (\n            SELECT fingerprint, arm, pts,\n              arrayMap(x -> toUInt32(if(x.1 <= grid_start, 0, least(intDiv(x.1 - grid_start + grid_step - 1, grid_step), grid_n))), pts) AS c,\n              arrayMap(x -> toUInt32(if(x.1 <= grid_start - 300000, 0, least(intDiv(x.1 - (grid_start - 300000) + grid_step - 1, grid_step), grid_n))), pts) AS d\n            FROM (\n              SELECT fingerprint, arm,\n                arrayMap((t, j, y) -> (t, toUInt32(j), y), ts, arrayEnumerate(ts), ys) AS pts\n              FROM (\n                SELECT fingerprint, arm,\n                  arrayFilter((t, k) -> k, arrayMap(x -> x.1, raw), keep) AS ts,\n                  arrayMap(b -> reinterpretAsFloat64(b), arrayFilter((b, k) -> k, arrayMap(x -> x.2, raw), keep)) AS ys\n                FROM (\n                  SELECT fingerprint, arm, raw,\n                    arrayMap((x, p) -> x.1 != p.1 OR x.2 != p.2, raw, arrayPushFront(arrayPopBack(raw), (toInt64(-9223372036854775808), toUInt64(0)))) AS keep\n                  FROM (\n                      SELECT fingerprint, toUInt8(1) AS arm, arraySort(arrayZip(groupArray(unix_milli), arrayMap(v -> reinterpretAsUInt64(v), groupArray(value)))) AS raw\n                      FROM metric_samples\n                      WHERE org_id = 't2' AND unix_milli > 1782906900000 AND unix_milli <= 1782910800000 AND fingerprint IN (\nIDS2\n)\n                        AND reinterpretAsUInt64(value) != 9218868437227405314\n                      GROUP BY fingerprint\n                  )\n                )\n              )\n            )\n          )\n        )\n  )\n)\nWHERE arm = toUInt8(arrayExists(x -> gi >= x.1 AND gi < x.2, [(0, 241)]))\n    ) AS r ON r.fingerprint = p.rfp AND r.gi = l.gi\n  )\n  GROUP BY gid, gi\n)\n)\nUNION ALL\nSELECT CAST([('', '')], 'Array(Tuple(String, String))') AS gid, toUInt32(0) AS gi,\n  toFloat64((SELECT count() FROM metric_hist_samples WHERE org_id = 't2' AND ((unix_milli > 1793299800000 AND unix_milli <= 1793386800000 AND fingerprint IN (\nIDS\n)) OR (unix_milli > 1793299800000 AND unix_milli <= 1793386800000 AND fingerprint IN (\nIDS2\n))))) AS agg\nUNION ALL\nSELECT CAST([('', 'hist_n')], 'Array(Tuple(String, String))') AS gid, toUInt32(0) AS gi, toFloat64(hist_n) AS agg\nORDER BY gid, gi",
+            "WITH 1782907200000 AS grid_start, 15000 AS grid_step, 241 AS grid_n,\n  (SELECT arraySort(groupArray((rank, fp, matched, side, grouped))) FROM ids_lhs) AS series,\n  series.2 AS series_ids,\n  (SELECT arraySort(groupArray((rank, fp, matched, side, grouped))) FROM ids_rhs) AS second,\n  second.2 AS second_ids,\n  arrayConcat(series.3, second.3) AS matched,\n  arrayConcat(series.4, second.4) AS side,\n  arrayConcat(series.5, second.5) AS grouped,\n  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = 't2' AND ((fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1782906900000 AND unix_milli <= 1782910800000) OR (fingerprint IN (SELECT fp FROM ids_rhs) AND unix_milli > 1793299800000 AND unix_milli <= 1793386800000))), 0) AS own_n,\n  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = 't2' AND (P)), 0) AS hist_n\nSELECT g AS sn, arraySort(groupArray((gi, agg))) AS points\nFROM (\nSELECT g, gi,\n  arrayCumSum(arrayPushFront(vs, 0.)) AS t,\n  arrayLastIndex(x -> isInfinite(x), t) AS inf_at,\n  arrayMap((p, x, s, j) -> if(j <= inf_at, 0., if(abs(p) >= abs(x), (p - s) + x, (x - s) + p)),\n           arrayPopBack(t), vs, arrayPopFront(t), arrayEnumerate(vs)) AS terms,\n  t[-1] + arrayCumSum(arrayPushFront(terms, 0.))[-1] AS agg\nFROM (\n  SELECT grouped[sn] AS g, gi, arraySort((x, r) -> r, groupArray(v), groupArray(sn)) AS vs\n  FROM (\nSELECT k AS sn, gi, mv + ov AS v\nFROM (\nSELECT matched[sn] AS k, gi, anyIf(v, bitTest(side[sn], 0)) AS mv, anyIf(v, bitTest(side[sn], 1)) AS ov, groupBitOr(side[sn]) AS sides\nFROM (\nSELECT sn, gi, v FROM (\nSELECT sn, toUInt32(st.4) AS gi,\n  st.1.2 AS i_f, st.1.1 AS t_f, st.1.3 AS y_f, st.2.2 AS i_l, st.2.1 AS t_l, st.2.3 AS y_l, st.3 AS result,\n        i_l - i_f + 1 AS n,\n        toFloat64(t_f - (grid_start + gi * grid_step - 300000)) / 1000. AS d_start_raw,\n        toFloat64((grid_start + gi * grid_step) - t_l) / 1000. AS d_end_raw,\n        toFloat64(t_l - t_f) / 1000. AS sampled,\n        sampled / toFloat64(n - 1) AS avg_dur,\n        avg_dur * 1.1 AS threshold,\n        if(d_start_raw >= threshold, avg_dur / 2., d_start_raw) AS d_start_1,\n        if(result > 0. AND y_f >= 0., sampled * (y_f / result), d_start_1) AS d_zero,\n        if(d_zero < d_start_1, d_zero, d_start_1) AS d_start,\n        if(d_end_raw >= threshold, avg_dur / 2., d_end_raw) AS d_end,\n        ((sampled + d_start + d_end) / sampled) / (toFloat64(300000) / 1000.) AS factor,\n        result * factor AS v\nFROM (\n        SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn,\n          arrayJoin(arrayFilter(x -> x.1.2 > 0 AND x.2.2 > x.1.2, arrayZip(firsts, lasts,\n            if(length(ks) = grid_n, ks.2,\n               arrayMap(x -> arrayCumSum(x)[-1], arraySplit((x, k) -> k % 4294967296 = 0, arraySort((x, k) -> k, ks.2, ks.1), arraySort(ks.1)))),\n            range(grid_n)))) AS st\n        FROM (\n          SELECT fingerprint,\n            arrayConcat(arrayMap(g -> (grid_start + toInt64(g) * grid_step, toUInt32(0), 0.), range(c[1])),\n                        arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, c, arrayPushBack(arrayPopFront(c), toUInt32(grid_n))))) AS lasts,\n            arrayConcat(arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, arrayPushFront(arrayPopBack(d), toUInt32(0)), d)),\n                        arrayMap(g -> (grid_start + toInt64(g) * grid_step - 300000, toUInt32(0), 0.), range(d[-1], grid_n))) AS firsts,\n            arrayConcat(arrayMap((f, l, g) -> (g * 4294967296, if(f.3 < 0., (l.3 - f.3) + 0., l.3 - f.3)), firsts, lasts, range(grid_n)),\n                        arrayFlatten(arrayMap((x, p, a, z) -> arrayMap(g -> (g * 4294967296 + x.2, p.3), range(a, if(x.3 < p.3, z, a))),\n                                              pts, arrayPushFront(arrayPopBack(pts), pts[1]), c, arrayPushFront(arrayPopBack(d), d[1])))) AS ks\n          FROM (\n            SELECT fingerprint, pts,\n              arrayMap(x -> toUInt32(if(x.1 <= grid_start, 0, least(intDiv(x.1 - grid_start + grid_step - 1, grid_step), grid_n))), pts) AS c,\n              arrayMap(x -> toUInt32(if(x.1 <= grid_start - 300000, 0, least(intDiv(x.1 - (grid_start - 300000) + grid_step - 1, grid_step), grid_n))), pts) AS d\n            FROM (\n              SELECT fingerprint,\n                arrayMap((t, j, y) -> (t, toUInt32(j), y), ts, arrayEnumerate(ts), ys) AS pts\n              FROM (\n                SELECT fingerprint,\n                  arrayFilter((t, k) -> k, arrayMap(x -> x.1, raw), keep) AS ts,\n                  arrayMap(b -> reinterpretAsFloat64(b), arrayFilter((b, k) -> k, arrayMap(x -> x.2, raw), keep)) AS ys\n                FROM (\n                  SELECT fingerprint, raw,\n                    arrayMap((x, p) -> x.1 != p.1 OR x.2 != p.2, raw, arrayPushFront(arrayPopBack(raw), (toInt64(-9223372036854775808), toUInt64(0)))) AS keep\n                  FROM (\nSELECT fingerprint, arraySort(arrayZip(groupArray(unix_milli), arrayMap(v -> reinterpretAsUInt64(v), groupArray(value)))) AS raw\nFROM metric_samples\nWHERE org_id = 't2' AND unix_milli > 1782906900000 AND unix_milli <= 1782910800000 AND fingerprint IN (SELECT fp FROM ids_lhs)\n  AND reinterpretAsUInt64(value) != 9218868437227405314 AND hist_n = 0 AND own_n = 0\nGROUP BY fingerprint\n                  )\n                )\n              )\n            )\n          )\n        )\n)\n)\nUNION ALL\nSELECT if(sn = 0, 0, sn + length(series_ids)) AS sn, gi, v FROM (\nSELECT sn, gi,\n  avg_dur * 1.1 AS threshold,\n  if(d_start_raw >= threshold, avg_dur / 2., d_start_raw) AS d_start_1,\n  if(result > 0. AND y_f >= 0., sampled * (y_f / result), d_start_1) AS d_zero,\n  if(d_zero < d_start_1, d_zero, d_start_1) AS d_start,\n  if(d_end_raw >= threshold, avg_dur / 2., d_end_raw) AS d_end,\n  ((sampled + d_start + d_end) / sampled) / (toFloat64(300000) / 1000.) AS factor,\n  result * factor AS v\nFROM (\n  SELECT sn, gi, i_f, t_f, y_f, i_l, t_l, y_l,\n    if(y_f < 0., (y_l - y_f) + 0., y_l - y_f) AS base,\n    if(empty(rs), base, arrayCumSum(arrayPushFront(arrayMap(x -> x.2, arrayFilter(x -> x.1 > i_f AND x.1 <= i_l, rs)), base))[-1]) AS result,\n  i_l - i_f + 1 AS n,\n  toFloat64(t_f - (grid_start + gi * grid_step - 300000)) / 1000. AS d_start_raw,\n  toFloat64((grid_start + gi * grid_step) - t_l) / 1000. AS d_end_raw,\n  toFloat64(t_l - t_f) / 1000. AS sampled,\n  sampled / toFloat64(n - 1) AS avg_dur\n  FROM (\n    SELECT sn, rs, toUInt32(st.3) AS gi,\n      st.1.1 AS i_f, st.1.2 AS t_f, st.1.3 AS y_f, st.2.1 AS i_l, st.2.2 AS t_l, st.2.3 AS y_l\n    FROM (\n      SELECT transform(fingerprint, second_ids, arrayEnumerate(second_ids), toUInt32(0)) AS sn,\n      arrayZip(arrayEnumerate(cv), e.2, cv) AS lt, lt AS ft,\n      arrayFilter(x -> x.1 > 0, arrayMap((y, yp, j) -> if(j > 1 AND y < yp, (toUInt32(j), yp), (toUInt32(0), 0.)),\n                                          cv, arrayPushFront(arrayPopBack(cv), 0.), arrayEnumerate(cv))) AS rs,\n      arrayJoin(arrayFilter(x -> x.1.1 > 0 AND x.2.1 > x.1.1, arrayZip(\n        arrayConcat(arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), ft, arrayPushFront(arrayPopBack(e.6), toUInt32(0)), e.6)),\n                    arrayWithConstant(grid_n - e.6[-1], (toUInt32(0), toInt64(0), 0.))),\n        arrayConcat(arrayWithConstant(e.5[1], (toUInt32(0), toInt64(0), 0.)),\n                    arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), lt, e.5, arrayPushBack(arrayPopFront(e.5), toUInt32(grid_n))))),\n        range(grid_n)))) AS st\n      FROM (\n      SELECT fingerprint, e,\n      arrayFirstIndex(y -> NOT isNaN(y), e.3) AS s,\n      arrayCumSum(arrayMap((y, x, i) -> if(i < s, 0., if(i = s, y, x)), e.3, e.4, arrayEnumerate(e.3))) AS c,\n      arrayMap((y, x) -> if(isNaN(y), y, x), e.3, c) AS cv\n      FROM (\nSELECT fingerprint, arraySort(groupArrayIf((t_end, t_last, last, inc,\n    toUInt32(if(t_end <= grid_start, 0, least(intDiv(t_end - grid_start + grid_step - 1, grid_step), grid_n))),\n    toUInt32(if(t_end <= grid_start - 300000, 0, least(intDiv(t_end - (grid_start - 300000) + grid_step - 1, grid_step), grid_n)))), t_last > 0)) AS e\nFROM metric_samples_60s\nWHERE kind = 0 AND org_id = 't2' AND t_end > 1793299800000 AND t_end <= 1793386800000 AND fingerprint IN (SELECT fp FROM ids_rhs) AND hist_n = 0\nGROUP BY fingerprint\nHAVING notEmpty(e)\n      )\n      )\n    )\n  )\n)\n)\n)\nGROUP BY k, gi\nHAVING sides = 3\n)\n  )\n  GROUP BY g, gi\n)\n)\nGROUP BY g\nUNION ALL\nSELECT toUInt32(0) AS sn, CAST([(grid_n + 1, own_n), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points\nWHERE hist_n > 0 OR own_n > 0",
         ),
         (
             "S20",
@@ -4149,537 +3064,6 @@ mod tests {
             "WITH 1782907200000 AS grid_start, 15000 AS grid_step, 241 AS grid_n,\n  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,\n  series.2 AS series_ids,\n  series.3 AS grouped,\n  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = 't2' AND (P)), 0) AS hist_n\nSELECT g AS sn, arraySort(groupArray((gi, agg))) AS points\nFROM (\nSELECT g, gi,\n  arrayCumSum(arrayPushFront(vs, 0.)) AS t,\n  arrayLastIndex(x -> isInfinite(x), t) AS inf_at,\n  arrayMap((p, x, s, j) -> if(j <= inf_at, 0., if(abs(p) >= abs(x), (p - s) + x, (x - s) + p)),\n           arrayPopBack(t), vs, arrayPopFront(t), arrayEnumerate(vs)) AS terms,\n  t[-1] + arrayCumSum(arrayPushFront(terms, 0.))[-1] AS agg\nFROM (\n  SELECT grouped[sn] AS g, gi, arraySort((x, r) -> r, groupArray(v), groupArray(sn)) AS vs\n  FROM (\nSELECT sn, gi,\n  avg_dur * 1.1 AS threshold,\n  if(d_start_raw >= threshold, avg_dur / 2., d_start_raw) AS d_start_1,\n  if(result > 0. AND y_f >= 0., sampled * (y_f / result), d_start_1) AS d_zero,\n  if(d_zero < d_start_1, d_zero, d_start_1) AS d_start,\n  if(d_end_raw >= threshold, avg_dur / 2., d_end_raw) AS d_end,\n  ((sampled + d_start + d_end) / sampled) / (toFloat64(300000) / 1000.) AS factor,\n  result * factor AS v\nFROM (\n  SELECT sn, gi, i_f, t_f, y_f, i_l, t_l, y_l,\n    if(y_f < 0., (y_l - y_f) + 0., y_l - y_f) AS base,\n    if(empty(rs), base, arrayCumSum(arrayPushFront(arrayMap(x -> x.2, arrayFilter(x -> x.1 > i_f AND x.1 <= i_l, rs)), base))[-1]) AS result,\n  i_l - i_f + 1 AS n,\n  toFloat64(t_f - (grid_start + gi * grid_step - 300000)) / 1000. AS d_start_raw,\n  toFloat64((grid_start + gi * grid_step) - t_l) / 1000. AS d_end_raw,\n  toFloat64(t_l - t_f) / 1000. AS sampled,\n  sampled / toFloat64(n - 1) AS avg_dur\n  FROM (\n    SELECT sn, rs, toUInt32(st.3) AS gi,\n      st.1.1 AS i_f, st.1.2 AS t_f, st.1.3 AS y_f, st.2.1 AS i_l, st.2.2 AS t_l, st.2.3 AS y_l\n    FROM (\n      SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn,\n      arrayZip(arrayEnumerate(cv), e.2, cv) AS lt, lt AS ft,\n      arrayFilter(x -> x.1 > 0, arrayMap((y, yp, j) -> if(j > 1 AND y < yp, (toUInt32(j), yp), (toUInt32(0), 0.)),\n                                          cv, arrayPushFront(arrayPopBack(cv), 0.), arrayEnumerate(cv))) AS rs,\n      arrayJoin(arrayFilter(x -> x.1.1 > 0 AND x.2.1 > x.1.1, arrayZip(\n        arrayConcat(arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), ft, arrayPushFront(arrayPopBack(e.6), toUInt32(0)), e.6)),\n                    arrayWithConstant(grid_n - e.6[-1], (toUInt32(0), toInt64(0), 0.))),\n        arrayConcat(arrayWithConstant(e.5[1], (toUInt32(0), toInt64(0), 0.)),\n                    arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), lt, e.5, arrayPushBack(arrayPopFront(e.5), toUInt32(grid_n))))),\n        range(grid_n)))) AS st\n      FROM (\n      SELECT fingerprint, e,\n      arrayFirstIndex(y -> NOT isNaN(y), e.3) AS s,\n      arrayCumSum(arrayMap((y, x, i) -> if(i < s, 0., if(i = s, y, x)), e.3, e.4, arrayEnumerate(e.3))) AS c,\n      arrayMap((y, x) -> if(isNaN(y), y, x), e.3, c) AS cv\n      FROM (\nSELECT fingerprint, arraySort(groupArrayIf((t_end, t_last, last, inc,\n    toUInt32(if(t_end <= grid_start, 0, least(intDiv(t_end - grid_start + grid_step - 1, grid_step), grid_n))),\n    toUInt32(if(t_end <= grid_start - 300000, 0, least(intDiv(t_end - (grid_start - 300000) + grid_step - 1, grid_step), grid_n)))), t_last > 0)) AS e\nFROM metric_samples_60s\nWHERE kind = 0 AND org_id = 't2' AND t_end > 1793299800000 AND t_end <= 1793386800000 AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0\nGROUP BY fingerprint\nHAVING notEmpty(e)\n      )\n      )\n    )\n  )\n)\n  )\n  GROUP BY g, gi\n)\n)\nGROUP BY g\nUNION ALL\nSELECT toUInt32(0) AS sn, CAST([(grid_n + 1, ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = 't2' AND (fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1793299800000 AND unix_milli <= 1793386800000)), 0)), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points\nWHERE hist_n > 0",
         ),
     ];
-
-    /// One `p_rx_total` side over `level`, its series by T11's ID statement.
-    fn t11_side<'a>(tenant: &'a Tenant, ids: &'a str, level: LevelRead<'a>) -> SideSql<'a> {
-        SideSql {
-            tenant,
-            samples_table: "metric_samples",
-            labels_table: "metric_labels",
-            series: SideSeries::Ids { ids },
-            metric_name: "p_rx_total",
-            func: PushedRangeFn::Rate,
-            range_ms: 300_000,
-            scale: None,
-            grid: t11_grid(),
-            window: T11_WINDOW,
-            level: Some(level),
-        }
-    }
-
-    /// **U1 (issue #967): a level side renders the rows form**, byte for
-    /// byte the text of the plan's section 2: (a) a 60 s side; (b) a 720 s
-    /// side; (c) a 60 s side with its built point over two shards.
-    #[test]
-    fn a_level_side_renders_the_rows_form() {
-        let tenant = no_tenant();
-        let ids = t11_ids("p_rx_total");
-        let first = t11_side(&tenant, &ids, t11_level());
-        assert_eq!(
-            series_steps(&first, t11_grid()).to_string(),
-            join_section("level_steps 60s"),
-            "(a)"
-        );
-        let second = t11_side(
-            &tenant,
-            &ids,
-            LevelRead {
-                use_: pulsus_promql::RollupUse::Counter,
-                table: "metric_samples_720s",
-                res_ms: 720_000,
-                ..t11_level()
-            },
-        );
-        assert_eq!(
-            series_steps(&second, t11_grid()).to_string(),
-            join_section("level_steps 720s"),
-            "(b)"
-        );
-        let third = t11_side(
-            &tenant,
-            &ids,
-            LevelRead {
-                use_: pulsus_promql::RollupUse::Counter,
-                built: Some(BuiltCut {
-                    shard: "_shard_num",
-                    shards: 2,
-                }),
-                ..t11_level()
-            },
-        );
-        assert_eq!(
-            series_steps(&third, t11_grid()).to_string(),
-            join_section("level_steps 60s built"),
-            "(c)"
-        );
-    }
-
-    /// **U1 (issue #18 part 2c): a known side names its series**: the
-    /// members from the label cache's pairs, and a 720 s side's steps whose
-    /// every series filter is the literal list.
-    #[test]
-    fn a_known_side_names_its_series() {
-        use pulsus_model::{Fingerprint, LabelSet};
-        let pair = |pairs: &[(&str, &str)]| {
-            LabelSet::from_verbatim(pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())))
-        };
-        let (first, second) = (
-            pair(&[("instance", "i0"), ("device", "d0")]),
-            pair(&[("instance", "i'3"), ("__unit__", "bytes")]),
-        );
-        let members = members_known(&[
-            (Fingerprint::from_raw(101).sql_literal(), &first),
-            (Fingerprint::from_raw(205).sql_literal(), &second),
-        ]);
-        assert_eq!(members, join_section("members_known two series"), "members");
-        let tenant = no_tenant();
-        let level = LevelRead {
-            use_: pulsus_promql::RollupUse::Counter,
-            table: "metric_samples_720s",
-            res_ms: 720_000,
-            ..t11_level()
-        };
-        let side = SideSql {
-            tenant: &tenant,
-            samples_table: "metric_samples",
-            labels_table: "metric_labels",
-            series: SideSeries::Known {
-                list: "'101', '205'",
-                members: &members,
-            },
-            metric_name: "p_rx_total",
-            func: PushedRangeFn::Rate,
-            range_ms: 300_000,
-            scale: None,
-            grid: t11_grid(),
-            window: T11_WINDOW,
-            level: Some(level),
-        };
-        assert_eq!(
-            series_steps(&side, t11_grid()).to_string(),
-            join_section("series_steps 720s known"),
-            "steps"
-        );
-    }
-
-    /// **U4 (issue #904): known members add no term per series.** The
-    /// members of 1 and of 3,000 series of 10 labels each have the same
-    /// number of `(` and `[`, so their parse tree does not grow with the
-    /// series.
-    #[test]
-    fn known_members_add_no_term_per_series() {
-        let labels = |sql: u128| {
-            let mut pairs = vec![
-                ("instance".to_string(), format!("i{sql}")),
-                ("job".to_string(), "api".to_string()),
-            ];
-            for (position, (prefix, suffix)) in [
-                ("a", 3),
-                ("b", 5),
-                ("c", 7),
-                ("d", 11),
-                ("e", 13),
-                ("f", 17),
-                ("g", 19),
-                ("h", 23),
-            ]
-            .iter()
-            .enumerate()
-            {
-                pairs.push((
-                    format!("k{}", position + 1),
-                    format!("{prefix}{}", sql % suffix),
-                ));
-            }
-            pulsus_model::LabelSet::from_verbatim(pairs)
-        };
-        let render = |count: u128| {
-            let sets: Vec<pulsus_model::LabelSet> = (0..count).map(labels).collect();
-            let fps: Vec<FpLiteral> = (0..count)
-                .map(|s| Fingerprint::from_raw(s + 1).sql_literal())
-                .collect();
-            let pairs: Vec<(FpLiteral, &pulsus_model::LabelSet)> =
-                fps.iter().cloned().zip(sets.iter()).collect();
-            members_known(&pairs)
-        };
-        let terms = |text: &str| (text.matches('(').count(), text.matches('[').count());
-        let (one, many) = (render(1), render(3_000));
-        assert_eq!(terms(&one), (11, 2), "{one}");
-        assert_eq!(terms(&many), terms(&one), "3,000 series against 1");
-    }
-
-    /// T11: shape C under `+`, both sides at the level, and under `> bool`
-    /// with an `irate` side read raw, render the plan's text byte for byte.
-    #[test]
-    fn the_join_statements_render_the_plans_text() {
-        let tenant = no_tenant();
-        let (rx_ids, tx_ids) = (t11_ids("p_rx_total"), t11_ids("p_tx_total"));
-        fn side<'a>(
-            tenant: &'a Tenant,
-            name: &'a str,
-            ids: &'a str,
-            func: PushedRangeFn,
-            level: Option<LevelRead<'a>>,
-        ) -> SideSql<'a> {
-            SideSql {
-                tenant,
-                samples_table: "metric_samples",
-                labels_table: "metric_labels",
-                series: SideSeries::Ids { ids },
-                metric_name: name,
-                func,
-                range_ms: 300_000,
-                scale: None,
-                grid: t11_grid(),
-                window: T11_WINDOW,
-                level,
-            }
-        }
-        let rx = side(
-            &tenant,
-            "p_rx_total",
-            &rx_ids,
-            PushedRangeFn::Rate,
-            Some(t11_level()),
-        );
-        let tx = side(
-            &tenant,
-            "p_tx_total",
-            &tx_ids,
-            PushedRangeFn::Rate,
-            Some(t11_level()),
-        );
-        let tx_irate = side(&tenant, "p_tx_total", &tx_ids, PushedRangeFn::Irate, None);
-        let by_instance = grouping_of("by (instance)");
-        let without_device = grouping_of("without (device)");
-        assert_eq!(
-            join_aggregate_fetch(
-                &rx,
-                &tx,
-                "metric_hist_samples",
-                by_instance.as_ref(),
-                t11_grid(),
-                RangeAggOp::Sum,
-                JoinOp::of(BinOp::Add).expect("a pushed operator"),
-                false,
-                &t11_counts(),
-            ),
-            join_section("sum by (instance) (rate + rate)")
-        );
-        assert_eq!(
-            join_aggregate_fetch(
-                &rx,
-                &tx_irate,
-                "metric_hist_samples",
-                without_device.as_ref(),
-                t11_grid(),
-                RangeAggOp::Count,
-                JoinOp::of(BinOp::Gt).expect("a pushed operator"),
-                true,
-                &t11_counts(),
-            ),
-            join_section("count without (device) (rate > bool irate)")
-        );
-        // Issue #579 part 5, U6: the filtering comparison's arm.
-        assert_eq!(
-            join_aggregate_fetch(
-                &rx,
-                &tx_irate,
-                "metric_hist_samples",
-                without_device.as_ref(),
-                t11_grid(),
-                RangeAggOp::Count,
-                JoinOp::of(BinOp::Gt).expect("a pushed operator"),
-                false,
-                &t11_counts(),
-            ),
-            join_section("count without (device) (rate > irate)")
-        );
-    }
-
-    /// **U9 (issue #579 part 5, after #18 part 2c): a match statement over
-    /// two cache-answered sides reads one table per access**, so 2c's lag
-    /// guard stays on it; with a side the cache did not answer it does not.
-    #[test]
-    fn a_known_match_statement_is_one_table() {
-        use super::super::super::grouped::MatchSpec;
-        use crate::metrics::dispatch::one_table_per_access;
-        use pulsus_model::{Fingerprint, LabelSet};
-        use pulsus_promql::Group;
-        let labels = LabelSet::from_verbatim(
-            [("instance", "i0"), ("role", "")]
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string())),
-        );
-        let members = members_known(&[
-            (Fingerprint::from_raw(101).sql_literal(), &labels),
-            (Fingerprint::from_raw(205).sql_literal(), &labels),
-        ]);
-        let ids = t11_ids("p_tx_total");
-        fn side<'a>(name: &'static str, series: SideSeries<'a>) -> SideSql<'a> {
-            SideSql {
-                tenant: Box::leak(Box::new(no_tenant())),
-                samples_table: "metric_samples",
-                labels_table: "metric_labels",
-                series,
-                metric_name: name,
-                func: PushedRangeFn::Rate,
-                range_ms: 300_000,
-                scale: None,
-                grid: t11_grid(),
-                window: T11_WINDOW,
-                level: Some(t11_level()),
-            }
-        }
-        let known = |name: &'static str| {
-            side(
-                name,
-                SideSeries::Known {
-                    list: "'101', '205'",
-                    members: &members,
-                },
-            )
-        };
-        let (rx, tx) = (known("p_rx_total"), known("p_tx_total"));
-        let tx_ids = side("p_tx_total", SideSeries::Ids { ids: &ids });
-        let strs = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let matches = [
-            (
-                "* on () group_left (role)",
-                BinOp::Mul,
-                MatchSpec {
-                    on: true,
-                    labels: Vec::new(),
-                    group: Group::Left(strs(&["role"])),
-                },
-            ),
-            (
-                "> ignoring (a, b)",
-                BinOp::Gt,
-                MatchSpec {
-                    on: false,
-                    labels: strs(&["a", "b"]),
-                    group: Group::OneToOne,
-                },
-            ),
-        ];
-        for (what, bin, spec) in &matches {
-            for (sides, (many, one), want) in [
-                ("both known", (&rx, &tx), true),
-                ("one by ID", (&rx, &tx_ids), false),
-            ] {
-                let sql = match_aggregate_fetch(
-                    many,
-                    one,
-                    "metric_hist_samples",
-                    None,
-                    t11_grid(),
-                    RangeAggOp::Sum,
-                    JoinOp::of(*bin).expect("a pushed operator"),
-                    false,
-                    spec,
-                    &Counts::default(),
-                );
-                assert_eq!(
-                    one_table_per_access(&sql, &[]),
-                    want,
-                    "{what}, {sides}:\n{sql}"
-                );
-            }
-        }
-    }
-
-    /// **U2 (issue #579 part 5): the match statement renders the plan's
-    /// text**: section 6's `MATCHED` with each placeholder substituted, its
-    /// sides' `SERIES_STEPS` and `MEMBERS` part 4's builders, inside part
-    /// 4's aggregate with S3b's histogram condition.
-    #[test]
-    fn the_match_statement_renders_the_plans_text() {
-        use super::super::super::grouped::MatchSpec;
-        use pulsus_promql::Group;
-        let tenant = no_tenant();
-        let (rx_ids, tx_ids) = (t11_ids("p_rx_total"), t11_ids("p_tx_total"));
-        let side =
-            |name: &'static str, ids: &'static str, level: Option<LevelRead<'static>>| SideSql {
-                tenant: Box::leak(Box::new(no_tenant())),
-                samples_table: "metric_samples",
-                labels_table: "metric_labels",
-                series: SideSeries::Ids { ids },
-                metric_name: name,
-                func: PushedRangeFn::Rate,
-                range_ms: 300_000,
-                scale: None,
-                grid: t11_grid(),
-                window: T11_WINDOW,
-                level,
-            };
-        let rx_ids: &'static str = Box::leak(rx_ids.into_boxed_str());
-        let tx_ids: &'static str = Box::leak(tx_ids.into_boxed_str());
-        let rx = side("p_rx_total", rx_ids, Some(t11_level()));
-        let tx = side("p_tx_total", tx_ids, Some(t11_level()));
-        let (rx_raw, tx_raw) = (
-            side("p_rx_total", rx_ids, None),
-            side("p_tx_total", tx_ids, None),
-        );
-        let strs = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let on = |labels: &[&str], group: Group| MatchSpec {
-            on: true,
-            labels: strs(labels),
-            group,
-        };
-        let cases = [
-            (
-                "S3c (a) sum by (instance) (rate + on (instance) rate)",
-                (&rx, &tx, &rx, &tx),
-                grouping_of("by (instance)"),
-                RangeAggOp::Sum,
-                BinOp::Add,
-                false,
-                on(&["instance"], Group::OneToOne),
-            ),
-            (
-                "S3c (b) max without (device) (rate > on (instance) group_left (role) rate)",
-                (&rx, &tx, &rx, &tx),
-                grouping_of("without (device)"),
-                RangeAggOp::Max,
-                BinOp::Gt,
-                false,
-                on(&["instance"], Group::Left(strs(&["role"]))),
-            ),
-            (
-                "S3c (c) sum (rate / on (instance) group_right rate), raw",
-                (&tx_raw, &rx_raw, &rx_raw, &tx_raw),
-                None,
-                RangeAggOp::Sum,
-                BinOp::Div,
-                false,
-                on(&["instance"], Group::Right(Vec::new())),
-            ),
-            (
-                "S3c (d) sum by (instance) (rate != on (instance) rate)",
-                (&rx, &tx, &rx, &tx),
-                grouping_of("by (instance)"),
-                RangeAggOp::Sum,
-                BinOp::Ne,
-                false,
-                on(&["instance"], Group::OneToOne),
-            ),
-            (
-                "S3c (e) count (rate >= bool on (__name__, instance) group_left (__name__, role) rate)",
-                (&rx, &tx, &rx, &tx),
-                None,
-                RangeAggOp::Count,
-                BinOp::Ge,
-                true,
-                on(
-                    &["__name__", "instance"],
-                    Group::Left(strs(&["__name__", "role"])),
-                ),
-            ),
-            // Review r1, finding 1: `__name__` the only include label.
-            (
-                "S3c (f) sum (rate * on (instance) group_left (__name__) rate)",
-                (&rx, &tx, &rx, &tx),
-                None,
-                RangeAggOp::Sum,
-                BinOp::Mul,
-                false,
-                on(&["instance"], Group::Left(strs(&["__name__"]))),
-            ),
-            (
-                "S3c (g) sum (rate * on (instance) group_right (__name__) rate)",
-                (&tx, &rx, &rx, &tx),
-                None,
-                RangeAggOp::Sum,
-                BinOp::Mul,
-                false,
-                on(&["instance"], Group::Right(strs(&["__name__"]))),
-            ),
-        ];
-        for (key, (many, one, lhs, rhs), grouping, op, bin, bool_modifier, spec) in &cases {
-            let matched = join_section(key)
-                .replace(
-                    "{SERIES_STEPS(M)}",
-                    &series_steps(many, t11_grid()).to_string(),
-                )
-                .replace("{MEMBERS(M)}", &members(many))
-                .replace(
-                    "{SERIES_STEPS(O)}",
-                    &series_steps(one, t11_grid()).to_string(),
-                )
-                .replace("{MEMBERS(O)}", &members(one));
-            let sentinel = sides_histograms(lhs, rhs);
-            let want = aggregate_over(
-                &tenant,
-                t11_grid(),
-                *op,
-                &ScalarSteps::NONE,
-                &matched,
-                "metric_hist_samples",
-                &sentinel,
-                &Counts::default(),
-                false,
-            );
-            assert_eq!(
-                match_aggregate_fetch(
-                    many,
-                    one,
-                    "metric_hist_samples",
-                    grouping.as_ref(),
-                    t11_grid(),
-                    *op,
-                    JoinOp::of(*bin).expect("a pushed operator"),
-                    *bool_modifier,
-                    spec,
-                    &Counts::default(),
-                ),
-                want,
-                "{key}"
-            );
-            // U-P2-1 (issue #989 step P2): the verdict at grid index 5 reads
-            // the node's own relation, on that one point.
-            let at = Grid {
-                start_ms: T11_START + 5 * 120_000,
-                points: 1,
-                ..t11_grid()
-            };
-            let section = join_section(key);
-            let lines: Vec<&str> = section.lines().collect();
-            let from = lines
-                .iter()
-                .position(|l| l.starts_with("      SELECT gi, sig, many, one, any_many,"))
-                .expect("the relation");
-            let to = lines
-                .iter()
-                .position(|l| l.starts_with("    ARRAY JOIN if(bad"))
-                .expect("the outputs")
-                - 1;
-            let relation = lines[from..to]
-                .join("\n")
-                .replace("{SERIES_STEPS(M)}", &series_steps(many, at).to_string())
-                .replace("{MEMBERS(M)}", &members(many))
-                .replace("{SERIES_STEPS(O)}", &series_steps(one, at).to_string())
-                .replace("{MEMBERS(O)}", &members(one));
-            let verdict = format!(
-                "WITH {} AS grid_start, 120000 AS grid_step, 1 AS grid_n\n\
-                 SELECT e1, sig, o[2].3 AS sample, o[1].3 AS duplicate\n\
-                 FROM (\n  SELECT sig, (length(one) >= 2 AND any_many = 1) AS e1, arraySort(x -> x.1, one) AS o\n  FROM (\n{relation}\n  )\n  WHERE bad\n)\n\
-                 ORDER BY e1 DESC, o[2].1\nLIMIT 1",
-                T11_START + 5 * 120_000
-            );
-            assert_eq!(
-                match_verdict_fetch(
-                    many,
-                    one,
-                    at,
-                    JoinOp::of(*bin).expect("a pushed operator"),
-                    spec
-                ),
-                verdict,
-                "U-P2-1 {key}"
-            );
-        }
-    }
 
     /// The tenant `name`, built as a request's header builds it.
     fn tenant_named(name: &'static str) -> Tenant {
@@ -5622,392 +4006,4 @@ UNION ALL
     }
 
     // Issue #983 tests U1–U5: the level statement names its IDs once.
-
-    /// **U8-1** (issue #989 step 8): a raw join side named by its listed
-    /// IDs writes them at its read, its members' scope and the histogram
-    /// count, reads its members from the label table over them, and
-    /// leaves no table read inside `IN (…)`; beside a lookup side, the
-    /// lookup's three places are today's.
-    #[test]
-    fn u8_1_a_listed_raw_join_side_names_its_ids() {
-        use super::super::super::grouped::MatchSpec;
-        use pulsus_promql::Group;
-        let t2 = crate::metrics::t6_4::t2();
-        let side = |name: &'static str, series: SideSeries<'static>| SideSql {
-            tenant: &t2,
-            samples_table: "metric_samples",
-            labels_table: "metric_labels",
-            series,
-            metric_name: name,
-            func: PushedRangeFn::Rate,
-            range_ms: 300_000,
-            scale: None,
-            grid: t11_grid(),
-            window: T11_WINDOW,
-            level: None,
-        };
-        let lookup = "SELECT fingerprint FROM metric_series";
-        let many_side = side(
-            "m_total",
-            SideSeries::ListedIds {
-                list: "'1', '2', '3'",
-                ids: "UNUSED",
-            },
-        );
-        let listed_n = SideSeries::ListedIds {
-            list: "'4', '5'",
-            ids: "UNUSED",
-        };
-        let spec = MatchSpec {
-            on: true,
-            labels: vec!["i".to_string()],
-            group: Group::OneToOne,
-        };
-        let render = |rhs: SideSeries<'static>| {
-            let one_side = side("n_total", rhs);
-            [
-                join_aggregate_fetch(
-                    &many_side,
-                    &one_side,
-                    "metric_hist_samples",
-                    None,
-                    t11_grid(),
-                    RangeAggOp::Sum,
-                    JoinOp::of(BinOp::Div).expect("a pushed operator"),
-                    false,
-                    &Counts::default(),
-                ),
-                match_aggregate_fetch(
-                    &many_side,
-                    &one_side,
-                    "metric_hist_samples",
-                    None,
-                    t11_grid(),
-                    RangeAggOp::Sum,
-                    JoinOp::of(BinOp::Div).expect("a pushed operator"),
-                    false,
-                    &spec,
-                    &Counts::default(),
-                ),
-            ]
-        };
-        for (index, sql) in render(listed_n).iter().enumerate() {
-            for (text, want) in [
-                ("fingerprint IN ('1', '2', '3')", 3),
-                ("fingerprint IN ('4', '5')", 3),
-                (
-                    "FROM metric_labels\n  WHERE org_id = 't2' AND metric_name = 'm_total'\n    AND fingerprint IN ('1', '2', '3')\n",
-                    1,
-                ),
-                ("metric_labels", 2),
-                ("metric_series", 0),
-                ("UNUSED", 0),
-                ("org_id = 't2'", 5),
-                ("org_id = ''", 0),
-            ] {
-                assert_eq!(
-                    sql.matches(text).count(),
-                    want,
-                    "U8-1 builder {index}: {text:?}\n{sql}"
-                );
-            }
-            assert!(
-                crate::metrics::dispatch::one_table_per_access(sql, &[]),
-                "U8-1 builder {index}: a table read inside IN"
-            );
-        }
-        for (index, sql) in render(SideSeries::Ids { ids: lookup }).iter().enumerate() {
-            assert_eq!(
-                sql.matches("fingerprint IN (\nSELECT fingerprint FROM metric_series\n")
-                    .count(),
-                3,
-                "U8-1 builder {index}, lookup side:\n{sql}"
-            );
-            assert_eq!(sql.matches("fingerprint IN ('1', '2', '3')").count(), 3);
-            assert!(!crate::metrics::dispatch::one_table_per_access(sql, &[]));
-        }
-    }
-
-    /// T-Pcut-3's statements, `(label, text, level sides carrying a point)`:
-    /// every builder over level and raw sides, each on a range grid (a
-    /// level side's point read, `built`) and on an instant one (none).
-    fn t_pcut_3_statements() -> Vec<(String, String, usize)> {
-        use super::super::super::grouped::MatchSpec;
-        use pulsus_promql::Group;
-        let tenant: &'static Tenant = Box::leak(Box::new(no_tenant()));
-        let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
-        let (m_ids, n_ids) = (leak(t11_ids("m_total")), leak(t11_ids("n_total")));
-        let level = |built: bool| LevelRead {
-            use_: pulsus_promql::RollupUse::Counter,
-            built: built.then_some(BuiltCut {
-                shard: "_shard_num",
-                shards: 2,
-            }),
-            ..t11_level()
-        };
-        let side =
-            |name: &'static str, series: SideSeries<'static>, level: Option<LevelRead<'static>>| {
-                SideSql {
-                    tenant,
-                    samples_table: "metric_samples",
-                    labels_table: "metric_labels",
-                    series,
-                    metric_name: name,
-                    func: PushedRangeFn::Rate,
-                    range_ms: 300_000,
-                    scale: None,
-                    grid: t11_grid(),
-                    window: T11_WINDOW,
-                    level,
-                }
-            };
-        let grid = t11_grid();
-        let counts = t11_counts();
-        let mut out = Vec::new();
-        for built in [true, false] {
-            let kind = if built { "range" } else { "instant" };
-            let carried = usize::from(built);
-            let folded = fold_statement(&FoldSql {
-                side: side(
-                    "m_total",
-                    SideSeries::Table {
-                        name: names::TableName::Lhs,
-                        ids: "",
-                    },
-                    Some(level(built)),
-                ),
-                op: RangeAggOp::Sum,
-                steps: &ScalarSteps::NONE,
-                hist_samples_table: "metric_hist_samples",
-                hist_parts: counts.hist_parts,
-            });
-            out.push((format!("{kind} level fold"), folded, carried));
-            // Joins and matches over level and raw sides.
-            let many_side = |lv: bool| {
-                side(
-                    "m_total",
-                    SideSeries::Ids { ids: m_ids },
-                    lv.then(|| level(built)),
-                )
-            };
-            // On a range grid the second side's window starts earlier than
-            // the first's, so each side's own start is told apart.
-            let one_side = |lv: bool| {
-                side(
-                    "n_total",
-                    SideSeries::Ids { ids: n_ids },
-                    lv.then(|| LevelRead {
-                        use_: pulsus_promql::RollupUse::Counter,
-                        served: (
-                            if built { T_PCUT_3_N_LO } else { T11_WINDOW.0 },
-                            T11_WINDOW.1,
-                        ),
-                        ..level(built)
-                    }),
-                )
-            };
-            let spec = MatchSpec {
-                on: true,
-                labels: vec!["i".to_string()],
-                group: Group::OneToOne,
-            };
-            for (sides, (ml, nl)) in [
-                ("level, level", (true, true)),
-                ("raw, level", (false, true)),
-                ("level, raw", (true, false)),
-                ("raw, raw", (false, false)),
-            ] {
-                let level_sides = usize::from(ml) + usize::from(nl);
-                let carried = if built { level_sides } else { 0 };
-                for bin in [BinOp::Div, BinOp::Gt] {
-                    out.push((
-                        format!("{kind} join {sides} {bin:?}"),
-                        join_aggregate_fetch(
-                            &many_side(ml),
-                            &one_side(nl),
-                            "metric_hist_samples",
-                            None,
-                            grid,
-                            RangeAggOp::Sum,
-                            JoinOp::of(bin).expect("a pushed operator"),
-                            false,
-                            &counts,
-                        ),
-                        carried,
-                    ));
-                }
-                out.push((
-                    format!("{kind} match {sides}"),
-                    match_aggregate_fetch(
-                        &many_side(ml),
-                        &one_side(nl),
-                        "metric_hist_samples",
-                        None,
-                        grid,
-                        RangeAggOp::Sum,
-                        JoinOp::of(BinOp::Div).expect("a pushed operator"),
-                        false,
-                        &spec,
-                        &counts,
-                    ),
-                    carried,
-                ));
-            }
-        }
-        out
-    }
-
-    /// T-Pcut-3: the second side's window start on a range grid, 4 minutes
-    /// before the first's.
-    const T_PCUT_3_N_LO: i64 = T11_WINDOW.0 - 240_000;
-
-    /// T-Pcut-3: which of a statement's sides carry, `(first, second)`, by
-    /// its label.
-    fn t_pcut_3_carriers(label: &str) -> (usize, usize) {
-        if !label.starts_with("range ") {
-            return (0, 0);
-        }
-        if label.starts_with("range level ") {
-            return (1, 0);
-        }
-        let sides = label
-            .split_once(" join ")
-            .or_else(|| label.split_once(" match "))
-            .map(|(_, rest)| rest)
-            .unwrap_or("");
-        (
-            usize::from(sides.starts_with("level,")),
-            usize::from(sides.starts_with("raw, level") || sides.starts_with("level, level")),
-        )
-    }
-
-    /// The base's (b26d5c50) text of each T-Pcut-3 statement that carries
-    /// no point, by the first 16 hex digits of its sha256. "instant
-    /// level fold" is the aggregate's statement (step P8a).
-    /// Step P7a: a `Gt` join is the recorded text with its test inside
-    /// `identity(…)`.
-    const T_PCUT_3_BASE: &[(&str, &str)] = &[
-        ("range join raw, raw Div", "5f831d1d85073602"),
-        ("range join raw, raw Gt", "273ca1b490d55194"),
-        ("range match raw, raw", "189fae8470406d1f"),
-        ("instant level fold", "ee140439f9cf3da3"),
-        ("instant join level, level Div", "bf4c4b25a9f63c75"),
-        ("instant join level, level Gt", "545d3f52e94d0b28"),
-        ("instant match level, level", "9737c8e0b8593338"),
-        ("instant join raw, level Div", "aadb01ddd2ae9933"),
-        ("instant join raw, level Gt", "787e611a93112849"),
-        ("instant match raw, level", "ad74dcac4914576b"),
-        ("instant join level, raw Div", "413d88bc8b8baa98"),
-        ("instant join level, raw Gt", "0bb8ae4db238620c"),
-        ("instant match level, raw", "8df3cc755833e01f"),
-        ("instant join raw, raw Div", "5f831d1d85073602"),
-        ("instant join raw, raw Gt", "273ca1b490d55194"),
-        ("instant match raw, raw", "189fae8470406d1f"),
-    ];
-
-    /// **T-Pcut-3**: every builder over level and raw sides, on a range grid
-    /// and an instant one. A level side on a range grid carries its point:
-    /// the carrier key, and [`built_point_sql`] and the cut after the point
-    /// once per such side, the only built-point text (no
-    /// `arrayDistinct(groupArray(shard))`). Every
-    /// statement with no such side is byte for byte the base's.
-    #[test]
-    fn t_pcut_3_a_level_side_on_a_range_grid_carries_its_point() {
-        use sha2::Digest;
-        let lo = t11_level().served.0;
-        // The scan names each row's shard `shard`.
-        let point = built_point_sql("shard", "t_end", 2, lo);
-        let n_point = built_point_sql("shard", "t_end", 2, T_PCUT_3_N_LO);
-        let mut failures = Vec::new();
-        let mut digests = Vec::new();
-        for (label, sql, carried) in t_pcut_3_statements() {
-            let (m_c, n_c) = t_pcut_3_carriers(&label);
-            if carried > 0 {
-                // Each carrying side's built point over its own window start.
-                if sql.matches(point.as_str()).count() != m_c
-                    || sql.matches(n_point.as_str()).count() != n_c
-                {
-                    failures.push(format!(
-                        "{label}: a side's built point over another's start"
-                    ));
-                }
-                if point.is_empty() || m_c + n_c != carried {
-                    failures.push(format!(
-                        "{label}: the built point {} times, want {carried}",
-                        if point.is_empty() {
-                            0
-                        } else {
-                            sql.matches(point.as_str()).count()
-                        }
-                    ));
-                }
-                // An aggregate's statement tells the point under number 0.
-                let numbered = label.ends_with(" level fold");
-                if sql.contains(BUILT_SENTINEL_KEY) == numbered {
-                    failures.push(format!("{label}: its carrier's key"));
-                }
-                // Each side's steps after its point are cut, its carrier kept.
-                let cut = "WHERE gi = grid_n OR grid_start + gi * grid_step <= built";
-                if sql.matches(cut).count() != carried {
-                    failures.push(format!(
-                        "{label}: the cut {} times",
-                        sql.matches(cut).count()
-                    ));
-                }
-                if sql.contains("arrayDistinct(groupArray(shard))") {
-                    failures.push(format!("{label}: a second built-point text"));
-                }
-                // The point's aggregate takes the run rows alone, and the
-                // value array keeps main's condition: over every row they
-                // cost a level node about 5 % of its CPU on dev.
-                if sql.contains("maxMap([") || sql.contains("t_last > 0 OR fingerprint = 0") {
-                    failures.push(format!("{label}: the built point read over every row"));
-                }
-                // r6: no join returns its right input's unmatched rows, and
-                // a join reads from a carrying side.
-                if sql.contains("FULL JOIN") || sql.contains("RIGHT JOIN") {
-                    failures.push(format!("{label}: a full or right join"));
-                }
-                // r6: a two-sided carrier takes each carrying side's window
-                // start where that side saw no run row.
-                if (label.contains(" join ") || label.contains(" match "))
-                    && (sql.matches(&format!("toFloat64({lo})")).count() != m_c
-                        || sql.matches(&format!("toFloat64({T_PCUT_3_N_LO})")).count() != n_c)
-                {
-                    failures.push(format!("{label}: a carrying side without its window start"));
-                }
-                if label.contains(" join ") {
-                    let from = if label.contains("join raw, level") {
-                        "r"
-                    } else {
-                        "l"
-                    };
-                    if !sql.contains(&format!("    ) AS {from}\n    LEFT JOIN (")) {
-                        failures.push(format!("{label}: not read from side {from}"));
-                    }
-                }
-            } else {
-                let hex: String = sha2::Sha256::digest(sql.as_bytes())
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect();
-                let hex = hex[..16].to_string();
-                digests.push(format!("(\"{label}\", \"{hex}\"),"));
-                match T_PCUT_3_BASE.iter().find(|(l, _)| *l == label) {
-                    Some((_, want)) if *want == hex => {}
-                    Some(_) => failures.push(format!("{label}: not the base's text")),
-                    None => failures.push(format!("{label}: no base digest")),
-                }
-                if sql.contains(BUILT_SENTINEL_KEY) {
-                    failures.push(format!("{label}: a carrier with no point to carry"));
-                }
-            }
-        }
-        assert!(
-            failures.is_empty(),
-            "T-Pcut-3:\n{}\ndigests:\n{}",
-            failures.join("\n"),
-            digests.join("\n")
-        );
-    }
 }

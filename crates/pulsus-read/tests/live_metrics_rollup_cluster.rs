@@ -1307,8 +1307,8 @@ async fn a_match_node_answers_on_two_shards() {
     let st = stages(&explain);
     assert!(
         st.iter().any(|(n, sql)| n == "pushed_aggregate"
-            && sql.matches("FROM metric_samples_60s_dist\n").count() == 2),
-        "(i): no pushed statement reading the level twice: {st:#?}"
+            && sql.matches("FROM metric_samples_60s_dist\n").count() == 1),
+        "(i): no pushed statement reading the level once: {st:#?}"
     );
     assert!(
         !st.iter().any(|(_, sql)| sql.starts_with("declined:")),
@@ -1340,8 +1340,8 @@ async fn a_match_node_answers_on_two_shards() {
     );
     assert!(
         st.iter().any(|(n, sql)| n == "pushed_aggregate"
-            && sql.matches("FROM metric_samples_60s_dist\n").count() == 2),
-        "(i) cold: no pushed statement reading the level twice: {st:#?}"
+            && sql.matches("FROM metric_samples_60s_dist\n").count() == 1),
+        "(i) cold: no pushed statement reading the level once: {st:#?}"
     );
     assert!(
         !st.iter().any(|(_, sql)| sql.starts_with("declined:")),
@@ -1377,8 +1377,8 @@ async fn a_match_node_answers_on_two_shards() {
     let sent = statements(&fixture.shard1, &comment).await;
     let at = sent
         .iter()
-        .position(|q| q.contains("CAST([('', 'match')]"))
-        .unwrap_or_else(|| panic!("(ii): no S3c: {sent:#?}"));
+        .position(|q| q.contains(" AS grid_start") && q.contains("FROM ids_lhs"))
+        .unwrap_or_else(|| panic!("(ii): no pair: {sent:#?}"));
     let fetches = sent[at + 1..]
         .iter()
         // Issue #810: today's route for a routed selector is its one
@@ -1388,8 +1388,8 @@ async fn a_match_node_answers_on_two_shards() {
         })
         .count();
     assert!(
-        fetches >= 2,
-        "(ii): {fetches} level fetches after S3c: {sent:#?}"
+        fetches == 2 && sent.len() == at + 3,
+        "(ii): {fetches} level fetches after the pair's: {sent:#?}"
     );
     exec(
         &fixture.bootstrap,
@@ -1399,6 +1399,168 @@ async fn a_match_node_answers_on_two_shards() {
         ),
     )
     .await;
+}
+
+/// **T-P8b-8** (issue #989 step P8b): a pair on two shards. Two metrics of
+/// forty series on the shards their IDs hash to, two tenants with the same
+/// labels and other values. The 720 s level is built to 48 minutes before
+/// `mid`; the 60 s level to `mid` − 10 min on shard 2 and to `hi` on
+/// shard 1. Each answer is the evaluator's, in order, with its annotations;
+/// its last step is the earliest built time of the levels it reads; a
+/// level two sides share is read once.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p8b_8_a_pair_answers_on_two_shards() {
+    if skipping() {
+        return;
+    }
+    let fixture = fixture(
+        pulsus_testkit::test_db("pulsus_read_it_rollup_cluster_p8b8"),
+        &[],
+        true,
+    )
+    .await;
+    let scrapes = (fixture.hi - fixture.lo) / 15_000 - 1;
+    for (metric, offset) in [("m", 0), ("n", 5000)] {
+        let fp = fp_of(offset);
+        let lo = fixture.lo;
+        for insert in [
+            format!(
+                "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
+                 SETTINGS insert_distributed_sync = 1 SELECT org, toInt64(toUnixTimestamp64Milli(now64(3))), 2, '{metric}', {fp}, \
+                        toInt64({lo}) + toInt64(h) * {HOUR} + 1000, concat('{{\"s\":\"', toString(s), '\"}}'), 0 \
+                 FROM (SELECT toUInt32(number) AS s FROM numbers(40)) ARRAY JOIN [0, 1, 2] AS h ARRAY JOIN ['', 't2'] AS org"
+            ),
+            format!(
+                "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
+                 SETTINGS insert_distributed_sync = 1 SELECT org, toInt64(toUnixTimestamp64Milli(now64(3))), 0, '{metric}', {fp}, \
+                        toInt64({lo}) + toInt64(i) * 15000 + 2000, toFloat64(cityHash64(org, s, '{metric}', i) % 1000) \
+                 FROM (SELECT toUInt32(a.number) AS s, b.number AS i FROM numbers(40) AS a, numbers(1, {scrapes}) AS b) \
+                 ARRAY JOIN ['', 't2'] AS org"
+            ),
+        ] {
+            exec(&fixture.shard1, &insert).await;
+        }
+    }
+    let coarse = fixture.mid - 48 * MIN;
+    build_level_to(&fixture, coarse).await;
+    tokio::join!(
+        until_idle_on(&fixture.shard1, &fixture.db, 720),
+        until_idle_on(&fixture.shard2, &fixture.db, 720)
+    );
+    let behind = fixture.mid - 10 * MIN;
+    for (node, until) in [(&fixture.shard1, fixture.hi), (&fixture.shard2, behind)] {
+        exec(node, &first_level_insert(&fixture.ctx, coarse, until)).await;
+    }
+    for level in [60, 720] {
+        exec(
+            &fixture.shard1b,
+            &format!("SYSTEM SYNC REPLICA {}.metric_samples_{level}s", fixture.db),
+        )
+        .await;
+    }
+    let (cache, slot) = warm(&fixture).await;
+    let cold = cold_cache(&fixture).await;
+    let off = level_engine(&fixture, &cache, &slot, false, None).await;
+    let fine = MetricQueryParams {
+        start_ms: fixture.mid - 90 * MIN,
+        end_ms: fixture.hi,
+        step_ms: MIN,
+        peer_view: None,
+    };
+    let wide = MetricQueryParams {
+        start_ms: fixture.mid - 24 * HOUR,
+        end_ms: fixture.mid,
+        step_ms: 12 * MIN,
+        peer_view: None,
+    };
+    let mut failures = Vec::new();
+    // The query, its grid, the reads of the 60 s and the 720 s level, the
+    // last step answered, the series.
+    for (query, params, reads, last, series) in [
+        (
+            "sum by (s) (rate(m[5m]) / rate(n[5m]))",
+            &fine,
+            (1, 0),
+            behind,
+            40,
+        ),
+        (
+            "sum(rate(m[5m]) * on (s) group_left rate(n[5m]))",
+            &fine,
+            (1, 0),
+            behind,
+            1,
+        ),
+        (
+            "sum by (s) (rate(m[5m]) / rate(n[10m]))",
+            &fine,
+            (2, 0),
+            behind,
+            40,
+        ),
+        (
+            "sum by (s) (rate(m[12m]) / rate(n[5m]))",
+            &wide,
+            (0, 2),
+            coarse,
+            40,
+        ),
+        (
+            "sum by (s) (rate(m[24m]) > bool rate(n[12m]))",
+            &wide,
+            (0, 2),
+            coarse,
+            40,
+        ),
+    ] {
+        let expr = parse(query).expect("parse");
+        for org in CC_TENANTS {
+            let tenant = cc_tenant(org);
+            let (want, want_notes) = off
+                .query(&tenant, &expr, params)
+                .await
+                .expect("the evaluator");
+            for (kind, labels) in [("listed", &cache), ("looked up", &cold)] {
+                let what = format!("{query} {org:?} {kind}");
+                let engine = level_engine(&fixture, labels, &slot, true, None).await;
+                let (got, notes, explain) = engine
+                    .query_explained(&tenant, &expr, params)
+                    .await
+                    .unwrap_or_else(|err| panic!("{what}: {err}"));
+                if format!("{got:?} {notes:?}") != format!("{want:?} {want_notes:?}")
+                    || cells(&got) != cells(&want)
+                {
+                    failures.push(format!("{what}: not the evaluator's answer"));
+                }
+                let answered = cells(&got);
+                let newest = answered.values().filter_map(|points| points.last()).max();
+                if answered.len() != series || newest.map(|point| point.0) != Some(last) {
+                    failures.push(format!(
+                        "{what}: {} series to {newest:?}, want {series} to {last}",
+                        answered.len()
+                    ));
+                }
+                let sent: Vec<String> = stages(&explain)
+                    .into_iter()
+                    .filter(|(name, _)| name == "pushed_aggregate")
+                    .map(|(_, sql)| sql)
+                    .collect();
+                let read = |level: u32| {
+                    let table = format!("FROM metric_samples_{level}s_dist\n");
+                    sent.iter().map(|sql| sql.matches(&table).count()).sum()
+                };
+                let have: (usize, usize) = (read(60), read(720));
+                if sent.len() != 1 || have != reads {
+                    failures.push(format!(
+                        "{what}: {} statements reading {have:?}, want 1 reading {reads:?}",
+                        sent.len()
+                    ));
+                }
+            }
+        }
+    }
+    drop_database(&fixture.bootstrap, &fixture.db).await;
+    assert!(failures.is_empty(), "T-P8b-8:\n{}", failures.join("\n"));
 }
 
 /// **T-P7b-L3** (issue #989 step P7b): a shifted node answers on two shards
@@ -4826,7 +4988,8 @@ async fn pc_record(mode: PcMode) -> (String, String, String) {
 static PC_RECORD: tokio::sync::OnceCell<(String, String, String)> =
     tokio::sync::OnceCell::const_new();
 
-/// T-Pcut-1's committed lines.
+/// T-Pcut-1's committed lines. Issue #989 step P8b: a pair is charged a unit for
+/// each run of equal values a group has.
 const PC_CUT_WANT: &str = "\
 full\tc12\t''\tok\t24\t1\t6\td42682f3815f964d\n\
 full\tc12\t't2'\tok\t28\t1\t7\tab6bbb65b5b2a7b3\n\
@@ -4838,20 +5001,20 @@ full\tc12cnt\t''\tok\t6\t1\t7\te9eec5bdcf7b75ac\n\
 full\tc12cnt\t't2'\tok\t7\t1\t8\tea81aeb8903c15cd\n\
 full\tcwk\t''\tok\t3\t1\t2\td972d8d29840c356\n\
 full\tcwk\t't2'\tok\t3\t1\t2\tc75b5cfb5b79f819\n\
-full\tcjor\t''\tok\t32\t1\t1\t1a813a631b111d40\n\
-full\tcjor\t't2'\tok\t32\t1\t1\ta091f0a28705d2db\n\
-full\tcjgt\t''\tok\t2\t1\t1\t4b4c49b9bff48215\n\
-full\tcjgt\t't2'\tok\t2\t1\t1\t4b4c49b9bff48215\n\
-full\tcjon\t''\tok\t32\t1\t1\t1a813a631b111d40\n\
-full\tcjon\t't2'\tok\t32\t1\t1\ta091f0a28705d2db\n\
-full\tcjmix2\t''\tok\t32\t1\t1\te91d69a18a20a137\n\
-full\tcjmix2\t't2'\tok\t32\t1\t1\t82df037a1d43ab3e\n\
-full\tcjmix3\t''\tok\t32\t1\t1\ta290e9a574b1aebd\n\
-full\tcjmix3\t't2'\tok\t32\t1\t1\t5e170a19bf25451b\n\
-full\tcjmix4\t''\tok\t32\t1\t1\ta290e9a574b1aebd\n\
-full\tcjmix4\t't2'\tok\t32\t1\t1\t5e170a19bf25451b\n\
-full\tcjlvl\t''\tok\t32\t1\t1\t1a813a631b111d40\n\
-full\tcjlvl\t't2'\tok\t32\t1\t1\ta091f0a28705d2db\n\
+full\tcjor\t''\tok\t3\t1\t1\t1a813a631b111d40\n\
+full\tcjor\t't2'\tok\t3\t1\t1\ta091f0a28705d2db\n\
+full\tcjgt\t''\tok\t0\t1\t1\t4b4c49b9bff48215\n\
+full\tcjgt\t't2'\tok\t0\t1\t1\t4b4c49b9bff48215\n\
+full\tcjon\t''\tok\t3\t1\t1\t1a813a631b111d40\n\
+full\tcjon\t't2'\tok\t3\t1\t1\ta091f0a28705d2db\n\
+full\tcjmix2\t''\tok\t4\t1\t1\te91d69a18a20a137\n\
+full\tcjmix2\t't2'\tok\t4\t1\t1\t82df037a1d43ab3e\n\
+full\tcjmix3\t''\tok\t4\t1\t1\ta290e9a574b1aebd\n\
+full\tcjmix3\t't2'\tok\t4\t1\t1\t5e170a19bf25451b\n\
+full\tcjmix4\t''\tok\t4\t1\t1\ta290e9a574b1aebd\n\
+full\tcjmix4\t't2'\tok\t4\t1\t1\t5e170a19bf25451b\n\
+full\tcjlvl\t''\tok\t3\t1\t1\t1a813a631b111d40\n\
+full\tcjlvl\t't2'\tok\t3\t1\t1\ta091f0a28705d2db\n\
 full\tc12miss\t''\tok\t0\t1\t1\t4b4c49b9bff48215\n\
 full\tc12miss\t't2'\tok\t0\t1\t1\t4b4c49b9bff48215\n\
 full\tcee\t''\tok\t0\t2\t1\t4b4c49b9bff48215\n\
@@ -4864,8 +5027,8 @@ full\tc12ctail\t''\tok\t6\t1\t6\t1d043d616073c388\n\
 full\tc12ctail\t't2'\tok\t7\t1\t7\tc4678b03571806b1\n\
 full\tc1hctail\t''\tok\t6\t1\t6\tb646bad27b48201d\n\
 full\tc1hctail\t't2'\tok\t7\t1\t7\ted2de753feaacbcb\n\
-full\tcjtail\t''\tok\t3\t1\t1\te03a5581a8761ba4\n\
-full\tcjtail\t't2'\tok\t3\t1\t1\t3dc746687db9baa6\n\
+full\tcjtail\t''\tok\t1\t1\t1\te03a5581a8761ba4\n\
+full\tcjtail\t't2'\tok\t1\t1\t1\t3dc746687db9baa6\n\
 full\tc12p5tail\t''\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
 full\tc12p5tail\t''\tmax_samples 2\tok\n\
 full\tc12p5tail\t''\tmax_samples 1\tok\n\
@@ -4882,20 +5045,20 @@ cut\tc12cnt\t''\tok\t6\t1\t7\t55529c466f9dfd66\n\
 cut\tc12cnt\t't2'\tok\t7\t1\t8\t5f057bf418bb57c8\n\
 cut\tcwk\t''\tok\t3\t1\t2\tf87bb97146d9bea2\n\
 cut\tcwk\t't2'\tok\t3\t1\t2\t9831e869e1393445\n\
-cut\tcjor\t''\tok\t28\t1\t1\tee038e363b1ce5a8\n\
-cut\tcjor\t't2'\tok\t28\t1\t1\t1a0acd7fbf71d6fd\n\
-cut\tcjgt\t''\tok\t2\t1\t1\tb7baa855e73839e5\n\
-cut\tcjgt\t't2'\tok\t2\t1\t1\tb7baa855e73839e5\n\
-cut\tcjon\t''\tok\t28\t1\t1\tee038e363b1ce5a8\n\
-cut\tcjon\t't2'\tok\t28\t1\t1\t1a0acd7fbf71d6fd\n\
-cut\tcjmix2\t''\tok\t28\t1\t1\tb71b7760832fa4f3\n\
-cut\tcjmix2\t't2'\tok\t28\t1\t1\t052f3868d8c833ca\n\
-cut\tcjmix3\t''\tok\t28\t1\t1\tee8f2796726f1e3f\n\
-cut\tcjmix3\t't2'\tok\t28\t1\t1\t2bb3a6cd2b5fa655\n\
-cut\tcjmix4\t''\tok\t28\t1\t1\tee8f2796726f1e3f\n\
-cut\tcjmix4\t't2'\tok\t28\t1\t1\t2bb3a6cd2b5fa655\n\
-cut\tcjlvl\t''\tok\t28\t1\t1\tee038e363b1ce5a8\n\
-cut\tcjlvl\t't2'\tok\t28\t1\t1\t1a0acd7fbf71d6fd\n\
+cut\tcjor\t''\tok\t3\t1\t1\tee038e363b1ce5a8\n\
+cut\tcjor\t't2'\tok\t3\t1\t1\t1a0acd7fbf71d6fd\n\
+cut\tcjgt\t''\tok\t0\t1\t1\tb7baa855e73839e5\n\
+cut\tcjgt\t't2'\tok\t0\t1\t1\tb7baa855e73839e5\n\
+cut\tcjon\t''\tok\t3\t1\t1\tee038e363b1ce5a8\n\
+cut\tcjon\t't2'\tok\t3\t1\t1\t1a0acd7fbf71d6fd\n\
+cut\tcjmix2\t''\tok\t4\t1\t1\tb71b7760832fa4f3\n\
+cut\tcjmix2\t't2'\tok\t4\t1\t1\t052f3868d8c833ca\n\
+cut\tcjmix3\t''\tok\t4\t1\t1\tee8f2796726f1e3f\n\
+cut\tcjmix3\t't2'\tok\t4\t1\t1\t2bb3a6cd2b5fa655\n\
+cut\tcjmix4\t''\tok\t4\t1\t1\tee8f2796726f1e3f\n\
+cut\tcjmix4\t't2'\tok\t4\t1\t1\t2bb3a6cd2b5fa655\n\
+cut\tcjlvl\t''\tok\t3\t1\t1\tee038e363b1ce5a8\n\
+cut\tcjlvl\t't2'\tok\t3\t1\t1\t1a0acd7fbf71d6fd\n\
 cut\tc12miss\t''\tok\t0\t1\t1\tb7baa855e73839e5\n\
 cut\tc12miss\t't2'\tok\t0\t1\t1\tb7baa855e73839e5\n\
 cut\tcee\t''\tok\t0\t2\t1\tb7baa855e73839e5\n\
@@ -4908,8 +5071,8 @@ cut\tc12ctail\t''\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
 cut\tc12ctail\t't2'\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
 cut\tc1hctail\t''\tok\t6\t1\t6\te1001f78073c061d\n\
 cut\tc1hctail\t't2'\tok\t7\t1\t7\ta7f95a04877d0c42\n\
-cut\tcjtail\t''\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
-cut\tcjtail\t't2'\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
+cut\tcjtail\t''\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
+cut\tcjtail\t't2'\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
 cut\tc12p5tail\t''\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
 cut\tc12p5tail\t''\tmax_samples 2\tok\n\
 cut\tc12p5tail\t''\tmax_samples 1\tok\n\
@@ -4969,8 +5132,8 @@ full\tc27or\t''\tok\t1\t1\t1\td649dc06c604ac8c\tseries_resolution,rollup_route,p
 full\tc27or\t't2'\tok\t1\t1\t1\tf41c105d39d7a251\tseries_resolution,rollup_route,pushed_aggregate\n\
 full\tc27miss\t''\tok\t1\t1\t1\td649dc06c604ac8c\tseries_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route\n\
 full\tc27miss\t't2'\tok\t1\t1\t1\tf41c105d39d7a251\tseries_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route\n\
-full\tc27j\t''\tok\t3\t1\t1\td9c3702489b671de\tseries_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate\n\
-full\tc27j\t't2'\tok\t3\t1\t1\t74da62ce6c2a69ce\tseries_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate\n\
+full\tc27j\t''\tok\t1\t1\t1\td9c3702489b671de\tseries_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate\n\
+full\tc27j\t't2'\tok\t1\t1\t1\t74da62ce6c2a69ce\tseries_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate\n\
 full\tc27ee\t''\tok\t0\t0\t1\t0d1e9f7facc939cd\tseries_resolution,rollup_route\n\
 full\tc27ee\t't2'\tok\t0\t0\t1\t0d1e9f7facc939cd\tseries_resolution,rollup_route\n\
 cut\tc27\t''\tok\t1\t1\t1\t2a5affd699f06fab\tseries_resolution,rollup_route,pushed_aggregate\n\
@@ -4979,8 +5142,8 @@ cut\tc27or\t''\tok\t1\t1\t1\t2a5affd699f06fab\tseries_resolution,rollup_route,pu
 cut\tc27or\t't2'\tok\t1\t1\t1\t60dbb52803e6d4fa\tseries_resolution,rollup_route,pushed_aggregate\n\
 cut\tc27miss\t''\tok\t1\t1\t1\t2a5affd699f06fab\tseries_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route\n\
 cut\tc27miss\t't2'\tok\t1\t1\t1\t60dbb52803e6d4fa\tseries_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route\n\
-cut\tc27j\t''\tok\t3\t1\t1\td9c3702489b671de\tseries_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate\n\
-cut\tc27j\t't2'\tok\t3\t1\t1\t74da62ce6c2a69ce\tseries_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate\n\
+cut\tc27j\t''\tok\t1\t1\t1\td9c3702489b671de\tseries_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate\n\
+cut\tc27j\t't2'\tok\t1\t1\t1\t74da62ce6c2a69ce\tseries_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate\n\
 cut\tc27ee\t''\tok\t0\t0\t1\t0d1e9f7facc939cd\tseries_resolution,rollup_route\n\
 cut\tc27ee\t't2'\tok\t0\t0\t1\t0d1e9f7facc939cd\tseries_resolution,rollup_route\n\
 ";
@@ -5052,8 +5215,10 @@ async fn regenerate_p3cut_lines() {
 // P8a sends with its series beside it at every cap: their charges,
 // statements and stages were recorded again there, with every answer the
 // base's but `late12`'s at cap 1 (T-P3b-2b). Step P7a: `12h` asks its read in
-// as an operation, whose reason is `Operator`, and `FFg`'s text has its test
-// inside `identity(…)`, ten bytes more.
+// as an operation, whose reason is `Operator`. Step P8b: an aggregate over two
+// results combined is one statement at every cap too, so the charges,
+// statements and stages of its cases were recorded again there, every answer
+// and error the base's but `late12j`'s at cap 1.
 
 /// The database a P3b case reads.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -5091,9 +5256,6 @@ enum P3Cap {
     /// The node's statement without the other selectors' parts (try 2),
     /// as `len` pushes it: its escaped length.
     NoOthers,
-    /// The float side's fallback with the histogram part, as `len` routes
-    /// it: its escaped length, so the part is dropped and the list kept.
-    HistDrop,
     /// A cap a tenant.
     Fixed([u64; 2]),
     /// The least node statement's escaped length at the default cap, as
@@ -5111,7 +5273,6 @@ impl P3Cap {
             P3Cap::Len => "len",
             P3Cap::One => "one",
             P3Cap::NoOthers => "noothers",
-            P3Cap::HistDrop => "histdrop",
             P3Cap::Fixed(_) => "fixed",
             P3Cap::Under => "under",
             P3Cap::Over => "over",
@@ -5254,7 +5415,7 @@ fn p3_golden() -> std::collections::BTreeMap<String, Vec<String>> {
 
 /// P3b's cases (plan-P3b §3, §4).
 fn p3_cases(end: i64) -> Vec<P3Case> {
-    use P3Cap::{Fixed, HistDrop, Len, NoOthers, One, Over, Under};
+    use P3Cap::{Fixed, Len, NoOthers, One, Over, Under};
     use P3Want::{Default, Same};
     let days = || cc_range(end, 48 * HOUR, 12 * MIN);
     let three = || cc_range(end, 72 * HOUR, 24 * MIN);
@@ -5498,15 +5659,6 @@ fn p3_cases(end: i64) -> Vec<P3Case> {
             declined(),
             P3Budgets::None,
         ),
-        // T-P3b-14: the float side's fallback drops the histogram part.
-        new_case(
-            "HFd",
-            r#"sum(rate(h[12m]) / rate(m_total{job="x"}[12m]))"#,
-            days(),
-            Warm,
-            vec![(Len, Default), (HistDrop, Same)],
-            P3Budgets::None,
-        ),
         // T-P3b-15: the match error.
         new_case(
             "12e",
@@ -5514,7 +5666,7 @@ fn p3_cases(end: i64) -> Vec<P3Case> {
             days(),
             Warm,
             matrix(),
-            Listed([&[359, 360, 391, 392], &[419, 420, 451, 452]]),
+            Listed([&[11, 12], &[13, 14]]),
         ),
         // T-P3b-19: two nodes, each with a list of its own; the second alone.
         new_case(
@@ -5931,18 +6083,6 @@ fn p3_cap_of(
         P3Cap::NoOthers => len
             .and_then(node)
             .unwrap_or_else(|| panic!("{}: no node at len", case.id)),
-        // The longer first form of the two fallbacks: it drops the other
-        // side's histogram part, and both keep their lists.
-        P3Cap::HistDrop => len
-            .and_then(|outcome| {
-                outcome
-                    .explained
-                    .iter()
-                    .filter(|(n, _, _)| n == "rollup_piece")
-                    .map(|(_, sql, _)| p3_escaped(sql))
-                    .max()
-            })
-            .unwrap_or_else(|| panic!("{}: no float fallback at len", case.id)),
     }
 }
 
@@ -6029,7 +6169,7 @@ async fn p3_record(mode: PcMode) -> (Vec<P3Line>, Vec<String>) {
             let cap_value = p3_cap_of(case, *cap, tenant_index, &default, len_run.as_ref());
             // `Under` and `Over` are measured on the run, so their
             // lengths are no base figure.
-            if matches!(cap, P3Cap::Len | P3Cap::NoOthers | P3Cap::HistDrop) {
+            if matches!(cap, P3Cap::Len | P3Cap::NoOthers) {
                 caps.push(format!(
                     "{db}\t{}\t{}\t'{org}'\tbytes {cap_value}",
                     case.id,
@@ -6275,20 +6415,12 @@ async fn t_p3b_1_a_listed_node_over_the_cap_is_pushed_with_tables() {
         "T-P3b-1",
     );
     let mut failures = Vec::new();
-    let one_list = "the series are sent beside the statement as an external table";
-    let each_list = "P3b: the series lists are sent beside the statement as external tables";
-    for (id, wording, rows) in [
-        ("12", one_list, ["ids_lhs (6 rows)", "ids_lhs (7 rows)"]),
-        ("14", one_list, ["ids_lhs (6 rows)", "ids_lhs (7 rows)"]),
-        (
-            "12j",
-            each_list,
-            [
-                "ids_lhs (6 rows), ids_rhs (6 rows)",
-                "ids_lhs (7 rows), ids_rhs (7 rows)",
-            ],
-        ),
-        ("13p", one_list, ["ids_lhs (300 rows)"; 2]),
+    // 12j's two metrics are read together, so their series are one table.
+    for (id, rows) in [
+        ("12", [6, 7]),
+        ("14", [6, 7]),
+        ("12j", [12, 14]),
+        ("13p", [300; 2]),
     ] {
         if p3_left_out(id) {
             continue;
@@ -6296,7 +6428,10 @@ async fn t_p3b_1_a_listed_node_over_the_cap_is_pushed_with_tables() {
         for (tenant_index, org) in CC_TENANTS.iter().enumerate() {
             let outcome = p3_line(lines, id, "len", org);
             let pushed = p3_pushed(outcome);
-            let note = format!("{wording}: {}", rows[tenant_index]);
+            let note = format!(
+                "the series are sent beside the statement as an external table: ids_lhs ({} rows)",
+                rows[tenant_index]
+            );
             if outcome.stages.contains("declined") || pushed.len() != 1 {
                 failures.push(format!("{id} '{org}': stages {}", outcome.stages));
             } else if !pushed[0].0.contains("FROM ids_lhs") || pushed[0].1 != note {
@@ -6329,12 +6464,12 @@ async fn t_p3b_1_a_listed_node_over_the_cap_is_pushed_with_tables() {
     assert!(failures.is_empty(), "T-P3b-1:\n{}", failures.join("\n"));
 }
 
-/// **T-P3b-2**: at cap 1, or at `len`, a node with two sides, a raw one and
-/// an instant one over no function keep the base's decline, charges and
-/// answers; an aggregate over `rate` is sent with its series beside it,
-/// whatever finds them and whatever its grouping.
+/// **T-P3b-2**: at `len` an instant node over no function keeps the base's
+/// decline, charges and answers; an aggregate over `rate`, or over two results
+/// combined, is sent with its series beside it, at cap 1 as well, whatever
+/// finds them and whatever its grouping.
 #[tokio::test(flavor = "multi_thread")]
-async fn t_p3b_2_every_other_node_keeps_its_decline() {
+async fn t_p3b_2_a_node_over_no_function_keeps_its_decline() {
     if skipping() {
         return;
     }
@@ -6359,7 +6494,7 @@ async fn t_p3b_2_every_other_node_keeps_its_decline() {
     let mut failures = Vec::new();
     for (id, cap, declined) in [
         ("12", "one", false),
-        ("12j", "one", true),
+        ("12j", "one", false),
         ("14", "one", false),
         ("13p", "one", false),
         ("13b", "len", false),
@@ -6367,7 +6502,7 @@ async fn t_p3b_2_every_other_node_keeps_its_decline() {
         ("13q", "len", false),
         ("15", "len", false),
         ("27", "len", false),
-        ("11", "len", true),
+        ("11", "len", false),
         ("7b", "len", true),
         ("12h", "noothers", false),
     ] {
@@ -6385,10 +6520,9 @@ async fn t_p3b_2_every_other_node_keeps_its_decline() {
     assert!(failures.is_empty(), "T-P3b-2:\n{}", failures.join("\n"));
 }
 
-/// **T-P3b-2b**: on `late`, a list answers without the series landed after
-/// the cache's pass and a lookup with it: at `len` the table push is the
-/// base's in-cap list; at cap 1 a node with two sides is the base's lookup,
-/// and an aggregate over `rate` keeps its list.
+/// **T-P3b-2b**: on `late`, an aggregate over `rate`, or over two results
+/// combined, answers from the cache's list at every cap, without the series
+/// landed after the cache's pass, which a lookup would find.
 #[tokio::test(flavor = "multi_thread")]
 async fn t_p3b_2b_a_table_holds_the_list_not_the_lookup() {
     if skipping() {
@@ -6400,7 +6534,7 @@ async fn t_p3b_2b_a_table_holds_the_list_not_the_lookup() {
         "T-P3b-2b",
     );
     let mut failures = Vec::new();
-    for (id, looked_up) in [("late12", false), ("late12j", true)] {
+    for id in ["late12", "late12j"] {
         if p3_left_out(id) {
             continue;
         }
@@ -6409,7 +6543,7 @@ async fn t_p3b_2b_a_table_holds_the_list_not_the_lookup() {
                 p3_line(lines, id, "len", org),
                 p3_line(lines, id, "one", org),
             );
-            if (len.digest != one.digest) != looked_up || p3_too_large(one) != looked_up {
+            if len.digest != one.digest || p3_too_large(one) {
                 failures.push(format!(
                     "{id} '{org}': len {} one {}",
                     len.digest, one.digest
@@ -6421,7 +6555,7 @@ async fn t_p3b_2b_a_table_holds_the_list_not_the_lookup() {
 }
 
 /// **T-P3b-3**: the refusal moves with the charge: 12 `''` at `len` is
-/// refused at 23 and answered at 24; 12j `t2` at 31 and 32.
+/// refused at 23 and answered at 24; 12j `t2` at 2 and 3.
 #[tokio::test(flavor = "multi_thread")]
 async fn t_p3b_3_a_table_push_is_charged_as_the_in_cap_push() {
     if skipping() {
@@ -6431,15 +6565,15 @@ async fn t_p3b_3_a_table_push_is_charged_as_the_in_cap_push() {
     let got = [
         p3_budget(lines, "12", "len", "", 23),
         p3_budget(lines, "12", "len", "", 24),
-        p3_budget(lines, "12j", "len", "t2", 31),
-        p3_budget(lines, "12j", "len", "t2", 32),
+        p3_budget(lines, "12j", "len", "t2", 2),
+        p3_budget(lines, "12j", "len", "t2", 3),
     ];
     assert_eq!(
         got,
         [
             "MetricSamples { cap: 23 }",
             "ok",
-            "MetricSamples { cap: 31 }",
+            "MetricSamples { cap: 2 }",
             "ok"
         ],
         "T-P3b-3"
@@ -6514,45 +6648,18 @@ async fn t_p3b_13_a_table_push_is_cut_at_the_built_point() {
     }
 }
 
-/// **T-P3b-14**: where the float side's fallback keeps its list but drops
-/// the histogram part, the node declines, as the base.
+/// **T-P3b-15**: the match error at `len`: the pair, then its two sides at the
+/// one step it is told of, where a series has one bucket: refused one sample
+/// below theirs, the evaluator's error at it.
 #[tokio::test(flavor = "multi_thread")]
-async fn t_p3b_14_a_fallback_in_a_later_form_keeps_the_decline() {
-    if skipping() {
-        return;
-    }
-    let (lines, _) = p3_subject().await;
-    p3_check(&[("HFd", &["histdrop"])], "T-P3b-14");
-    for org in CC_TENANTS {
-        let outcome = p3_line(lines, "HFd", "histdrop", org);
-        assert!(
-            p3_too_large(outcome) && !outcome.sent.iter().any(|s| s.starts_with('T')),
-            "T-P3b-14 '{org}': {} {:?}",
-            outcome.stages,
-            outcome.sent
-        );
-        // Both fallbacks keep their lists: no routed read by a lookup.
-        let lookups = outcome
-            .explained
-            .iter()
-            .filter(|(n, sql, _)| n == "rollup_piece" && sql.contains("GLOBAL IN ("))
-            .count();
-        assert_eq!(lookups, 0, "T-P3b-14 '{org}': a fallback took its lookup");
-    }
-}
-
-/// **T-P3b-15**: the match error at `len`: the table node, then its two
-/// reads; refused for samples up to the band's top, the evaluator's error
-/// above it.
-#[tokio::test(flavor = "multi_thread")]
-async fn t_p3b_15_the_match_error_follows_the_in_cap_node() {
+async fn t_p3b_15_the_match_error_reads_one_step() {
     if skipping() {
         return;
     }
     let (lines, _) = p3_subject().await;
     p3_check(&[("12e", &["len"])], "T-P3b-15");
     let mut failures = Vec::new();
-    for (org, band) in [("", [359u64, 360, 391, 392]), ("t2", [419, 420, 451, 452])] {
+    for (org, least) in [("", 12u64), ("t2", 14)] {
         let outcome = p3_line(lines, "12e", "len", org);
         if outcome.statements != 3 || !outcome.status.starts_with("err ") {
             failures.push(format!(
@@ -6560,14 +6667,13 @@ async fn t_p3b_15_the_match_error_follows_the_in_cap_node() {
                 outcome.status, outcome.statements
             ));
         }
-        for budget in &band[..3] {
-            let status = p3_budget(lines, "12e", "len", org, *budget);
-            if status != format!("MetricSamples {{ cap: {budget} }}") {
-                failures.push(format!("12e '{org}' at {budget}: {status}"));
-            }
+        let below = p3_budget(lines, "12e", "len", org, least - 1);
+        if below != format!("MetricSamples {{ cap: {} }}", least - 1) {
+            failures.push(format!("12e '{org}' below {least}: {below}"));
         }
-        if p3_budget(lines, "12e", "len", org, band[3]) != outcome.status {
-            failures.push(format!("12e '{org}' at {}: not the match error", band[3]));
+        let at = p3_budget(lines, "12e", "len", org, least);
+        if at != outcome.status {
+            failures.push(format!("12e '{org}' at {least}: {at}"));
         }
     }
     assert!(failures.is_empty(), "T-P3b-15:\n{}", failures.join("\n"));
@@ -6733,11 +6839,11 @@ async fn t_p4e_8_the_default_engine_pushes() {
 /// node is sent, and whether `max_samples = T8C_BUDGET` answers are
 /// `T8C_WANT`'s.
 const T8C_CAP: u64 = 12_500;
-const T8C_BUDGET: u64 = 122;
+const T8C_BUDGET: u64 = 1;
 /// `(tenant, charge at the cap, the node sent, answered at the budget)`.
-/// Issue #989 step 8: the node is sent and charged as the node; at commit 1
-/// the cap declined it (charges 6,240 and 7,280, refused at the budget).
-const T8C_WANT: [(&str, u64, bool, bool); 2] = [("", 122, true, true), ("t2", 122, true, true)];
+/// The node is sent, and charged its one run of equal values (issue #989 step
+/// P8b).
+const T8C_WANT: [(&str, u64, bool, bool); 2] = [("", 1, true, true), ("t2", 1, true, true)];
 
 #[tokio::test(flavor = "multi_thread")]
 async fn t8_c_case_11_at_a_fixed_cap() {
@@ -6779,7 +6885,7 @@ async fn t8_c_case_11_at_a_fixed_cap() {
             .await
             .expect("the default cap answers");
         let want = cc_series(&base, &params);
-        if base_facts.charged_samples != 122 {
+        if base_facts.charged_samples != charge {
             failures.push(format!(
                 "'{org}' default cap: charge {}",
                 base_facts.charged_samples
@@ -6819,7 +6925,9 @@ async fn t8_c_case_11_at_a_fixed_cap() {
             .await;
         match (&budget, answered) {
             (Ok((r, _, _)), true) if cc_series(r, &params) == want => {}
-            (Err(e), false) if format!("{e:?}").contains("MetricSamples { cap: 122 }") => {}
+            (Err(e), false)
+                if format!("{e:?}").contains(&format!("MetricSamples {{ cap: {T8C_BUDGET} }}")) => {
+            }
             _ => failures.push(format!(
                 "'{org}' cap, max_samples {T8C_BUDGET}: {:?}, want answered {answered}",
                 budget.as_ref().err()
@@ -6832,8 +6940,8 @@ async fn t8_c_case_11_at_a_fixed_cap() {
 
 // ----------------------------------------------------------------- P4c
 //
-// Issue #989 step P4c (plan-P4c): a range join whose sides are all listed
-// level sides is not counted, and is pushed when its statement fits. Two
+// Issue #989 steps P4c and P8b: an aggregate over two results combined is one
+// statement over the series PulsusDB matched, whatever its sides read. Two
 // databases with C2's data and the wide fixture (4,000 series of
 // `w904_total`, ten labels each, 60 s) beside it: `wide`, levels built to
 // the end; `lag`, its 60 s level built to 48 minutes before the end. Each
@@ -6845,7 +6953,8 @@ async fn t8_c_case_11_at_a_fixed_cap() {
 // `read_bytes` summed from `query_log`. The expected lines are main's, in
 // `golden/promql_compiler/p4c_answers.tsv`, written by
 // `regenerate_p4c_lines` on the tests-first commit's build, whose count and
-// `cannot_fit` are main's, and never from the run under test.
+// `cannot_fit` are main's, and never from the run under test. The answers are
+// held to them; a pair's route is step P8b's, pinned by `p4_pair`.
 
 /// The database a P4c case reads.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -6935,7 +7044,7 @@ fn p4_cases() -> Vec<P4Case> {
         budgets,
     };
     vec![
-        new_case("jw", P4_JW, Wide, Warm, false, &[348, 347]),
+        new_case("jw", P4_JW, Wide, Warm, false, &[1, 0]),
         new_case(
             "jwb",
             "sum by (k1) (rate(w904_total[5m]) / rate(w904_total[5m]))",
@@ -6985,7 +7094,7 @@ fn p4_cases() -> Vec<P4Case> {
             false,
             &[],
         ),
-        new_case("jll", P4_JLL, Wide, Warm, false, &[348, 347]),
+        new_case("jll", P4_JLL, Wide, Warm, false, &[182, 181]),
         new_case("jlk", P4_JLL, Wide, Over(10), false, &[]),
         new_case("jkk", P4_JLL, Wide, Over(1), false, &[]),
         new_case(
@@ -6996,8 +7105,8 @@ fn p4_cases() -> Vec<P4Case> {
             false,
             &[],
         ),
-        new_case("jw", P4_JW, Lag, Warm, false, &[300, 299]),
-        new_case("jwor", P4_JWOR, Lag, Warm, false, &[300, 299]),
+        new_case("jw", P4_JW, Lag, Warm, false, &[1, 0]),
+        new_case("jwor", P4_JWOR, Lag, Warm, false, &[1, 0]),
         new_case("ilk", P4_JLL, Lag, Over(4), true, &[]),
     ]
 }
@@ -7375,19 +7484,18 @@ fn p4_answer_is_mains(key: &str, outcome: &P4Out, failures: &mut Vec<String>) {
     }
 }
 
-/// The run's route as main's committed line: charge, statements, stages
-/// and lag settings.
-fn p4_route_is_mains(key: &str, outcome: &P4Out, failures: &mut Vec<String>) {
-    for (field, have) in [
-        ("charge", outcome.charge.to_string()),
-        ("statements", outcome.statements.to_string()),
-        ("stages", outcome.stages.clone()),
-        ("lag", outcome.lag.join(",")),
-    ] {
-        let want = p4_main(key, field);
-        if have != want {
-            failures.push(format!("{key}: {field} {have}, main's {want}"));
-        }
+/// The run's route as a pair's: its one statement pushed, charged `charge`,
+/// and each sent statement's lag guard as `lag`, a lookup sent first having
+/// none.
+fn p4_pair(key: &str, outcome: &P4Out, charge: u64, lag: &str, failures: &mut Vec<String>) {
+    if (outcome.charge, outcome.lag.join(",").as_str()) != (charge, lag) {
+        failures.push(format!(
+            "{key}: charge {}, lag {:?}, want {charge}, {lag}",
+            outcome.charge, outcome.lag
+        ));
+    }
+    if !outcome.stages.ends_with(",pushed_aggregate") || outcome.stages.contains("declined") {
+        failures.push(format!("{key}: stages {}", outcome.stages));
     }
 }
 
@@ -7399,10 +7507,9 @@ fn p4_report(what: &str, failures: Vec<String>) {
     assert!(failures.is_empty(), "{what}:\n{}", failures.join("\n"));
 }
 
-/// **T-P4c-1**: jw, jwb, jwm, jwgt and jwor, both tenants: main's answers;
-/// the plan's §3.1 charge and one statement; no `SplitListedMembers`
-/// decline; the node carries the lag guard, `distributed_product_mode`
-/// and the join algorithm.
+/// **T-P4c-1**: jw, jwb, jwm, jwgt and jwor, both tenants: main's answers; one
+/// statement, its charge, and its settings: the memory cap and the lag guard,
+/// and neither a join's algorithm nor how a nested table is read.
 #[tokio::test(flavor = "multi_thread")]
 async fn t_p4c_1_a_listed_level_join_is_pushed() {
     if skipping() {
@@ -7410,46 +7517,24 @@ async fn t_p4c_1_a_listed_level_join_is_pushed() {
     }
     let rec = p4_subject().await;
     let mut failures = Vec::new();
-    for (id, charge) in [
-        ("jw", 348),
-        ("jwb", 1_040),
-        ("jwm", 348),
-        ("jwgt", 2),
-        ("jwor", 348),
-    ] {
+    for (id, charge) in [("jw", 1), ("jwb", 3), ("jwm", 1), ("jwgt", 0), ("jwor", 1)] {
         for org in CC_TENANTS {
             let key = p4_key(P4Db::Wide, id, org, None);
             let outcome = p4_get(rec, &key);
             p4_answer_is_mains(&key, outcome, &mut failures);
-            if (outcome.charge, outcome.statements) != (charge, 1) {
-                failures.push(format!(
-                    "{key}: charge {} in {} statements, want {charge} in 1",
-                    outcome.charge, outcome.statements
-                ));
-            }
-            let pushed = outcome.stages.split(',').any(|s| s == "pushed_aggregate");
-            if outcome.stages.contains("SplitListedMembers") || !pushed {
-                failures.push(format!("{key}: stages {}", outcome.stages));
-            }
-            for want in [
-                "max_replica_delay_for_distributed_queries=5",
-                "distributed_product_mode=local",
-                "join_algorithm=hash",
-            ] {
-                if !outcome
-                    .settings
-                    .iter()
-                    .all(|s| s.split(',').any(|kv| kv == want))
-                {
-                    failures.push(format!("{key}: {want} missing from {:?}", outcome.settings));
-                }
+            p4_pair(&key, outcome, charge, "5", &mut failures);
+            if outcome.settings
+                != ["max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5"]
+            {
+                failures.push(format!("{key}: settings {:?}", outcome.settings));
             }
         }
     }
     p4_report("T-P4c-1", failures);
 }
 
-/// **T-P4c-2**: jw and jll answer at a sample cap of 348 and refuse at 347.
+/// **T-P4c-2**: jw and jll answer at a sample cap of their charge and refuse
+/// one below it.
 #[tokio::test(flavor = "multi_thread")]
 async fn t_p4c_2_the_refusal_moves_with_the_charge() {
     if skipping() {
@@ -7457,23 +7542,37 @@ async fn t_p4c_2_the_refusal_moves_with_the_charge() {
     }
     let rec = p4_subject().await;
     let mut failures = Vec::new();
-    for id in ["jw", "jll"] {
+    for (id, charge) in [("jw", 1), ("jll", 182)] {
         for org in CC_TENANTS {
-            for (budget, want) in [(348, "ok"), (347, "MetricSamples { cap: 347 }")] {
-                let key = p4_key(P4Db::Wide, id, org, Some(budget));
-                let have = &p4_get(rec, &key).status;
-                if have != want {
-                    failures.push(format!("{key}: {have}, want {want}"));
-                }
-            }
+            p4_refused_below(rec, P4Db::Wide, id, org, charge, &mut failures);
         }
     }
     p4_report("T-P4c-2", failures);
 }
 
+/// Pushes to `failures` where `id` does not answer at a sample cap of `charge`
+/// or is not refused one below it.
+fn p4_refused_below(
+    rec: &std::collections::BTreeMap<String, P4Out>,
+    db: P4Db,
+    id: &str,
+    org: &str,
+    charge: u64,
+    failures: &mut Vec<String>,
+) {
+    let refused = format!("MetricSamples {{ cap: {} }}", charge - 1);
+    for (budget, want) in [(charge, "ok"), (charge - 1, refused.as_str())] {
+        let key = p4_key(db, id, org, Some(budget));
+        let have = &p4_get(rec, &key).status;
+        if have != want {
+            failures.push(format!("{key}: {have}, want {want}"));
+        }
+    }
+}
+
 /// **T-P4c-7**: with the 60 s level 48 minutes behind, `jw` and `jw or
 /// vector(0)` answer main's lines (no point after the built point), at a
-/// sample cap of 300, and refuse at 299.
+/// sample cap of their charge, and refuse one below it.
 #[tokio::test(flavor = "multi_thread")]
 async fn t_p4c_7_a_pushed_join_is_cut_at_the_built_point() {
     if skipping() {
@@ -7485,24 +7584,17 @@ async fn t_p4c_7_a_pushed_join_is_cut_at_the_built_point() {
         for org in CC_TENANTS {
             let key = p4_key(P4Db::Lag, id, org, None);
             p4_answer_is_mains(&key, p4_get(rec, &key), &mut failures);
-            for (budget, want) in [(300, "ok"), (299, "MetricSamples { cap: 299 }")] {
-                let key = p4_key(P4Db::Lag, id, org, Some(budget));
-                let have = &p4_get(rec, &key).status;
-                if have != want {
-                    failures.push(format!("{key}: {have}, want {want}"));
-                }
-            }
+            p4_refused_below(rec, P4Db::Lag, id, org, 1, &mut failures);
         }
     }
     p4_report("T-P4c-7", failures);
 }
 
-/// **T-P4c-9**: jwmix, a raw side, keeps the count: main's decline, two
-/// statements, charge 2,840,000 and answer; its `read_rows` and
-/// `read_bytes` main's within the fixture's run-to-run spread (plan-P4c
-/// §5: 8,640 rows; bytes within 1 %).
+/// **T-P4c-9**: jwmix, one side raw and one at a level, is one statement with
+/// main's answer. It reads main's rows and what the 4,000 series' marks add
+/// (at most 1.02 of them), and fewer bytes.
 #[tokio::test(flavor = "multi_thread")]
-async fn t_p4c_9_a_raw_side_keeps_the_count() {
+async fn t_p4c_9_a_raw_side_is_pushed_beside_a_level() {
     if skipping() {
         return;
     }
@@ -7512,20 +7604,10 @@ async fn t_p4c_9_a_raw_side_keeps_the_count() {
         let key = p4_key(P4Db::Wide, "jwmix", org, None);
         let outcome = p4_get(rec, &key);
         p4_answer_is_mains(&key, outcome, &mut failures);
-        p4_route_is_mains(&key, outcome, &mut failures);
-        if !outcome
-            .stages
-            .contains("pushed_aggregate[declined: SplitListedMembers]")
-            || (outcome.charge, outcome.statements) != (2_840_000, 2)
-        {
-            failures.push(format!(
-                "{key}: {} in {} statements, stages {}",
-                outcome.charge, outcome.statements, outcome.stages
-            ));
-        }
+        p4_pair(&key, outcome, 139, "5", &mut failures);
         let rows: u64 = p4_main(&key, "rows").parse().expect("rows");
         let bytes: u64 = p4_main(&key, "bytes").parse().expect("bytes");
-        if outcome.rows.abs_diff(rows) > 8_640 || outcome.bytes.abs_diff(bytes) > bytes / 100 {
+        if outcome.rows > rows + rows / 50 || outcome.bytes > bytes {
             failures.push(format!(
                 "{key}: read {} rows, {} bytes; main {rows}, {bytes}",
                 outcome.rows, outcome.bytes
@@ -7535,18 +7617,18 @@ async fn t_p4c_9_a_raw_side_keeps_the_count() {
     p4_report("T-P4c-9", failures);
 }
 
-/// **T-P4c-11**: native histograms in the join. jwh declines
-/// `HistogramSamples` and reads its fallbacks; jwhs's kept join is pushed
-/// again raw (issue #989 step P9: 1,769 in three statements). §3.3's
-/// charges and statement counts, main's answers.
+/// **T-P4c-11**: native histograms beside a pair. jwh divides by a metric of
+/// histograms alone, so no series matches with a number on both sides and
+/// nothing is charged; jwhs's pair is pushed again raw for the other
+/// selector's histograms (issue #989 step P9). Main's answers.
 #[tokio::test(flavor = "multi_thread")]
-async fn t_p4c_11_a_histogram_takes_todays_continuation() {
+async fn t_p4c_11_a_histogram_beside_a_pair() {
     if skipping() {
         return;
     }
     let rec = p4_subject().await;
     let mut failures = Vec::new();
-    for (id, charge, statements) in [("jwh", 1_421_422, 3), ("jwhs", 1_769, 3)] {
+    for (id, charge, statements) in [("jwh", 0, 1), ("jwhs", 1_421, 3)] {
         for org in CC_TENANTS {
             let key = p4_key(P4Db::Wide, id, org, None);
             let outcome = p4_get(rec, &key);
@@ -7557,22 +7639,22 @@ async fn t_p4c_11_a_histogram_takes_todays_continuation() {
                     outcome.charge, outcome.statements
                 ));
             }
-            let hist = outcome
-                .stages
-                .contains("pushed_aggregate[declined: HistogramSamples]");
-            if hist != (id == "jwh") || outcome.stages.contains("SplitListedMembers") {
-                failures.push(format!("{key}: stages {}", outcome.stages));
+            for decline in ["HistogramSamples", "SplitListedMembers"] {
+                if outcome.stages.contains(decline) {
+                    failures.push(format!("{key}: stages {}", outcome.stages));
+                }
             }
         }
     }
     p4_report("T-P4c-11", failures);
 }
 
-/// **T-P4c-12** (beside T-Pcut-11): an instant join on the lagging level,
-/// its 6 h side a lookup, keeps main's decline, two routed reads, charge
-/// 1,816,000 and answer, evaluated at the newest built bucket.
+/// **T-P4c-12** (beside T-Pcut-11): an instant pair on the lagging level, its
+/// 6 h side looked up first, is pushed, so it is answered for the time asked
+/// and each side misses the 48 minutes not built, as one selector does at a
+/// level. Issue #989 step P8d has both answer for the newest built time.
 #[tokio::test(flavor = "multi_thread")]
-async fn t_p4c_12_an_instant_join_keeps_mains_answer() {
+async fn t_p4c_12_an_instant_pair_is_answered_for_the_time_asked() {
     if skipping() {
         return;
     }
@@ -7589,51 +7671,41 @@ async fn t_p4c_12_an_instant_join_keeps_mains_answer() {
                 outcome.resolution
             ));
         }
-        p4_answer_is_mains(&key, outcome, &mut failures);
-        p4_route_is_mains(&key, outcome, &mut failures);
-        if !outcome
-            .stages
-            .contains("pushed_aggregate[declined: SplitListedMembers]")
-            || (outcome.charge, outcome.statements) != (1_816_000, 2)
-        {
-            failures.push(format!(
-                "{key}: {} in {} statements, stages {}",
-                outcome.charge, outcome.statements, outcome.stages
-            ));
+        p4_pair(&key, outcome, 1, "-,5", &mut failures);
+        let answer = (
+            outcome.status.as_str(),
+            outcome.series,
+            outcome.digest.as_str(),
+        );
+        if answer != ("ok", 1, "de6f5fe87bce9199") {
+            failures.push(format!("{key}: {answer:?}"));
         }
     }
     p4_report("T-P4c-12", failures);
 }
 
-/// **T-P4c-14**: the lag guard per statement (plan-P4c §3.5): jll's node
-/// keeps it; jlk's listed read keeps it and its lookup read does not; jkk's
-/// node, two lookups, does not; jlr's two reads keep it. jlk, jkk and jlr
-/// are main's route; every answer is main's.
+/// **T-P4c-14**: the lag guard per statement: a pair's own statement keeps it,
+/// whatever its sides read, and a lookup sent before it does not. jll's sides
+/// are both listed, jlk looks one up, jkk both, and jlr reads one raw. Every
+/// answer is main's.
 #[tokio::test(flavor = "multi_thread")]
-async fn t_p4c_14_each_statement_keeps_mains_lag_settings() {
+async fn t_p4c_14_the_pair_keeps_the_lag_guard_and_a_lookup_has_none() {
     if skipping() {
         return;
     }
     let rec = p4_subject().await;
     let mut failures = Vec::new();
-    for (id, lag) in [("jll", "5"), ("jlk", "-,5"), ("jkk", "-"), ("jlr", "5,5")] {
+    for (id, charge, lag) in [
+        ("jll", 182, "5"),
+        ("jlk", 182, "-,5"),
+        ("jkk", 182, "-,-,5"),
+        ("jlr", 346, "5"),
+    ] {
         for org in CC_TENANTS {
             let key = p4_key(P4Db::Wide, id, org, None);
             let outcome = p4_get(rec, &key);
             p4_answer_is_mains(&key, outcome, &mut failures);
-            if outcome.lag.join(",") != lag {
-                failures.push(format!("{key}: lag settings {:?}, want {lag}", outcome.lag));
-            }
-            if id == "jll" {
-                if (outcome.charge, outcome.statements) != (348, 1) {
-                    failures.push(format!(
-                        "{key}: {} in {} statements, want 348 in 1",
-                        outcome.charge, outcome.statements
-                    ));
-                }
-            } else {
-                p4_route_is_mains(&key, outcome, &mut failures);
-            }
+            p4_pair(&key, outcome, charge, lag, &mut failures);
         }
     }
     p4_report("T-P4c-14", failures);
@@ -9019,412 +9091,84 @@ fn p2_cases(end: i64) -> Vec<P2Case> {
         ),
     ]
 }
-/// plan-P2 §A's and §A.1's statement counts after the change: `(case,
-/// tenant '', tenant 't2')`.
+/// Each case's statement counts, tenant `''` and `'t2'`: the pair's own, a read
+/// a side of the one step its wrong match stands at, and the lookups sent
+/// first.
 const P2_STATEMENTS: [(&str, usize, usize); 36] = [
-    ("p1", 2, 2),
-    ("p1i", 2, 2),
-    ("p1l", 2, 2),
-    ("p1r", 2, 2),
-    ("p1inst", 2, 2),
+    ("p1", 3, 3),
+    ("p1i", 3, 3),
+    ("p1l", 3, 3),
+    ("p1r", 3, 3),
+    ("p1inst", 3, 3),
     ("p1lvl", 3, 3),
-    ("p1by", 2, 2),
-    ("p1irate", 2, 2),
-    ("p2", 2, 2),
-    ("p2inst", 2, 2),
-    ("p2c", 2, 2),
-    ("p2b", 2, 2),
-    ("p2t", 1, 2),
-    ("p3", 2, 2),
-    ("p3r", 2, 2),
-    ("pl", 2, 2),
-    ("ps", 2, 2),
-    ("pg", 4, 4),
-    ("pg2", 8, 8),
-    ("pgL", 4, 4),
-    ("pgLR", 4, 4),
-    ("pge", 3, 3),
-    ("pgr", 3, 3),
+    ("p1by", 3, 3),
+    ("p1irate", 3, 3),
+    ("p2", 3, 3),
+    ("p2inst", 3, 3),
+    ("p2c", 3, 3),
+    ("p2b", 3, 3),
+    ("p2t", 1, 3),
+    ("p3", 3, 3),
+    ("p3r", 3, 3),
+    ("pl", 3, 3),
+    ("ps", 3, 3),
+    ("pg", 1, 1),
+    ("pg2", 2, 2),
+    ("pgL", 1, 1),
+    ("pgLR", 1, 1),
+    ("pge", 0, 0),
+    ("pgr", 0, 0),
     ("pgb", 0, 0),
-    ("pgx", 4, 4),
+    ("pgx", 3, 3),
     ("ph", 3, 3),
-    ("pk", 2, 2),
-    ("pk2", 2, 2),
-    ("pn2", 4, 4),
-    ("pw", 2, 2),
-    ("p1short", 2, 2),
-    ("plk", 2, 2),
+    ("pk", 3, 3),
+    ("pk2", 3, 3),
+    ("pn2", 6, 6),
+    ("pw", 3, 3),
+    ("p1short", 5, 5),
+    ("plk", 4, 4),
     ("pok", 1, 1),
     ("pokl", 1, 1),
-    ("pok2", 3, 3),
+    ("pok2", 4, 4),
     ("pnp", 1, 1),
 ];
 
-/// plan-P2 §A.2: each form's sample caps, run in both tenants: below the
-/// node's charge `R`, at it, and at each tenant's `R + F − 1` and `R + F`.
-const P2_CAPS: [(&str, &[u64]); 32] = [
-    ("p1", &[121, 122, 6361, 6362, 7401, 7402]),
-    ("p1i", &[121, 122, 6361, 6362, 7401, 7402]),
-    ("p1l", &[121, 122, 6361, 6362, 7401, 7402]),
-    ("p1r", &[121, 122, 6361, 6362, 7401, 7402]),
-    ("p1inst", &[1, 2, 481, 482, 561, 562]),
-    ("p1lvl", &[121, 122, 499, 500, 559, 560]),
-    ("p1by", &[121, 122, 6361, 6362, 7401, 7402]),
-    ("p1irate", &[121, 122, 6361, 6362, 7401, 7402]),
-    ("p2", &[121, 122, 3761, 3762, 4281, 4282]),
-    ("p2inst", &[1, 2, 281, 282, 321, 322]),
-    ("p2c", &[121, 122, 3761, 3762, 4281, 4282]),
-    ("p2b", &[121, 122, 3761, 3762, 4281, 4282]),
-    ("p2t", &[121, 122, 1681, 1682]),
-    ("p3", &[121, 122, 3761, 3762, 4281, 4282]),
-    ("p3r", &[121, 122, 3761, 3762, 4281, 4282]),
-    ("pl", &[121, 122, 1683, 1684]),
-    ("ps", &[121, 122, 1443, 1444]),
-    ("pg", &[121, 122, 1161, 1162]),
-    ("pg2", &[243, 244, 2323, 2324]),
-    ("pgL", &[121, 122, 1161, 1162]),
-    ("pgLR", &[121, 122, 1161, 1162]),
-    ("pge", &[30, 31, 1070, 1071]),
-    ("pgr", &[30, 31, 550, 551]),
-    ("pgx", &[121, 122, 1322, 1323]),
-    ("ph", &[121, 122, 3761, 3762, 4281, 4282]),
-    ("pk", &[121, 122, 3241, 3242]),
-    ("pk2", &[121, 122, 3761, 3762]),
-    ("pn2", &[243, 244, 3127, 3128]),
-    ("pw", &[121, 122, 312_121, 312_122]),
-    ("pok2", &[243, 244, 3883, 3884, 4403, 4404]),
-    ("p1short", &[121, 122, 6361, 6362, 7401, 7402]),
-    ("plk", &[121, 122, 156_641, 156_642]),
+/// Each case's least sufficient sample cap, tenant `''` and `'t2'`: an answered
+/// request's charge, and a refused one's samples at the one step it reads.
+const P2_CAPS: [(&str, [u64; 2]); 32] = [
+    ("p1", [480, 560]),
+    ("p1i", [480, 560]),
+    ("p1l", [480, 560]),
+    ("p1r", [480, 560]),
+    ("p1inst", [480, 560]),
+    ("p1lvl", [12, 14]),
+    ("p1by", [480, 560]),
+    ("p1irate", [480, 560]),
+    ("p2", [280, 320]),
+    ("p2inst", [280, 320]),
+    ("p2c", [280, 320]),
+    ("p2b", [280, 320]),
+    ("p2t", [1, 120]),
+    ("p3", [281, 321]),
+    ("p3r", [281, 321]),
+    ("pl", [86, 86]),
+    ("ps", [87, 87]),
+    ("pg", [1, 1]),
+    ("pg2", [2, 2]),
+    ("pgL", [1, 1]),
+    ("pgLR", [1, 1]),
+    ("pge", [0, 0]),
+    ("pgr", [0, 0]),
+    ("pgx", [86, 86]),
+    ("ph", [3_640, 4_160]),
+    ("pk", [240, 240]),
+    ("pk2", [280, 280]),
+    ("pn2", [173, 173]),
+    ("pw", [24_000, 24_000]),
+    ("p1short", [480, 560]),
+    ("plk", [12_040, 12_040]),
+    ("pok2", [281, 321]),
 ];
-
-/// **T-P2-C**'s fixed list, after the change: `case, cap, tenant, outcome,
-/// statements`; the outcome `MetricSamples`, the matching error's kind
-/// (`match:m2m`, `match:m2o`, `match:grp`) or `ok:<charge>`.
-const P2_CAP_WANT: &str = "\
-p1	121	''	MetricSamples	1\n\
-p1	121	't2'	MetricSamples	1\n\
-p1	122	''	match:m2m	2\n\
-p1	122	't2'	match:m2m	2\n\
-p1	6361	''	match:m2m	2\n\
-p1	6361	't2'	match:m2m	2\n\
-p1	6362	''	match:m2m	2\n\
-p1	6362	't2'	match:m2m	2\n\
-p1	7401	''	match:m2m	2\n\
-p1	7401	't2'	match:m2m	2\n\
-p1	7402	''	match:m2m	2\n\
-p1	7402	't2'	match:m2m	2\n\
-p1i	121	''	MetricSamples	1\n\
-p1i	121	't2'	MetricSamples	1\n\
-p1i	122	''	match:m2m	2\n\
-p1i	122	't2'	match:m2m	2\n\
-p1i	6361	''	match:m2m	2\n\
-p1i	6361	't2'	match:m2m	2\n\
-p1i	6362	''	match:m2m	2\n\
-p1i	6362	't2'	match:m2m	2\n\
-p1i	7401	''	match:m2m	2\n\
-p1i	7401	't2'	match:m2m	2\n\
-p1i	7402	''	match:m2m	2\n\
-p1i	7402	't2'	match:m2m	2\n\
-p1l	121	''	MetricSamples	1\n\
-p1l	121	't2'	MetricSamples	1\n\
-p1l	122	''	match:m2m	2\n\
-p1l	122	't2'	match:m2m	2\n\
-p1l	6361	''	match:m2m	2\n\
-p1l	6361	't2'	match:m2m	2\n\
-p1l	6362	''	match:m2m	2\n\
-p1l	6362	't2'	match:m2m	2\n\
-p1l	7401	''	match:m2m	2\n\
-p1l	7401	't2'	match:m2m	2\n\
-p1l	7402	''	match:m2m	2\n\
-p1l	7402	't2'	match:m2m	2\n\
-p1r	121	''	MetricSamples	1\n\
-p1r	121	't2'	MetricSamples	1\n\
-p1r	122	''	match:m2m	2\n\
-p1r	122	't2'	match:m2m	2\n\
-p1r	6361	''	match:m2m	2\n\
-p1r	6361	't2'	match:m2m	2\n\
-p1r	6362	''	match:m2m	2\n\
-p1r	6362	't2'	match:m2m	2\n\
-p1r	7401	''	match:m2m	2\n\
-p1r	7401	't2'	match:m2m	2\n\
-p1r	7402	''	match:m2m	2\n\
-p1r	7402	't2'	match:m2m	2\n\
-p1inst	1	''	MetricSamples	1\n\
-p1inst	1	't2'	MetricSamples	1\n\
-p1inst	2	''	match:m2m	2\n\
-p1inst	2	't2'	match:m2m	2\n\
-p1inst	481	''	match:m2m	2\n\
-p1inst	481	't2'	match:m2m	2\n\
-p1inst	482	''	match:m2m	2\n\
-p1inst	482	't2'	match:m2m	2\n\
-p1inst	561	''	match:m2m	2\n\
-p1inst	561	't2'	match:m2m	2\n\
-p1inst	562	''	match:m2m	2\n\
-p1inst	562	't2'	match:m2m	2\n\
-p1lvl	121	''	MetricSamples	3\n\
-p1lvl	121	't2'	MetricSamples	3\n\
-p1lvl	122	''	MetricSamples	3\n\
-p1lvl	122	't2'	MetricSamples	3\n\
-p1lvl	499	''	match:m2m	3\n\
-p1lvl	499	't2'	match:m2m	3\n\
-p1lvl	500	''	match:m2m	3\n\
-p1lvl	500	't2'	match:m2m	3\n\
-p1lvl	559	''	match:m2m	3\n\
-p1lvl	559	't2'	match:m2m	3\n\
-p1lvl	560	''	match:m2m	3\n\
-p1lvl	560	't2'	match:m2m	3\n\
-p1by	121	''	MetricSamples	1\n\
-p1by	121	't2'	MetricSamples	1\n\
-p1by	122	''	match:m2m	2\n\
-p1by	122	't2'	match:m2m	2\n\
-p1by	6361	''	match:m2m	2\n\
-p1by	6361	't2'	match:m2m	2\n\
-p1by	6362	''	match:m2m	2\n\
-p1by	6362	't2'	match:m2m	2\n\
-p1by	7401	''	match:m2m	2\n\
-p1by	7401	't2'	match:m2m	2\n\
-p1by	7402	''	match:m2m	2\n\
-p1by	7402	't2'	match:m2m	2\n\
-p1irate	121	''	MetricSamples	1\n\
-p1irate	121	't2'	MetricSamples	1\n\
-p1irate	122	''	match:m2m	2\n\
-p1irate	122	't2'	match:m2m	2\n\
-p1irate	6361	''	match:m2m	2\n\
-p1irate	6361	't2'	match:m2m	2\n\
-p1irate	6362	''	match:m2m	2\n\
-p1irate	6362	't2'	match:m2m	2\n\
-p1irate	7401	''	match:m2m	2\n\
-p1irate	7401	't2'	match:m2m	2\n\
-p1irate	7402	''	match:m2m	2\n\
-p1irate	7402	't2'	match:m2m	2\n\
-p2	121	''	MetricSamples	1\n\
-p2	121	't2'	MetricSamples	1\n\
-p2	122	''	match:m2o	2\n\
-p2	122	't2'	match:m2o	2\n\
-p2	3761	''	match:m2o	2\n\
-p2	3761	't2'	match:m2o	2\n\
-p2	3762	''	match:m2o	2\n\
-p2	3762	't2'	match:m2o	2\n\
-p2	4281	''	match:m2o	2\n\
-p2	4281	't2'	match:m2o	2\n\
-p2	4282	''	match:m2o	2\n\
-p2	4282	't2'	match:m2o	2\n\
-p2inst	1	''	MetricSamples	1\n\
-p2inst	1	't2'	MetricSamples	1\n\
-p2inst	2	''	match:m2o	2\n\
-p2inst	2	't2'	match:m2o	2\n\
-p2inst	281	''	match:m2o	2\n\
-p2inst	281	't2'	match:m2o	2\n\
-p2inst	282	''	match:m2o	2\n\
-p2inst	282	't2'	match:m2o	2\n\
-p2inst	321	''	match:m2o	2\n\
-p2inst	321	't2'	match:m2o	2\n\
-p2inst	322	''	match:m2o	2\n\
-p2inst	322	't2'	match:m2o	2\n\
-p2c	121	''	MetricSamples	1\n\
-p2c	121	't2'	MetricSamples	1\n\
-p2c	122	''	match:m2o	2\n\
-p2c	122	't2'	match:m2o	2\n\
-p2c	3761	''	match:m2o	2\n\
-p2c	3761	't2'	match:m2o	2\n\
-p2c	3762	''	match:m2o	2\n\
-p2c	3762	't2'	match:m2o	2\n\
-p2c	4281	''	match:m2o	2\n\
-p2c	4281	't2'	match:m2o	2\n\
-p2c	4282	''	match:m2o	2\n\
-p2c	4282	't2'	match:m2o	2\n\
-p2b	121	''	MetricSamples	1\n\
-p2b	121	't2'	MetricSamples	1\n\
-p2b	122	''	match:m2o	2\n\
-p2b	122	't2'	match:m2o	2\n\
-p2b	3761	''	match:m2o	2\n\
-p2b	3761	't2'	match:m2o	2\n\
-p2b	3762	''	match:m2o	2\n\
-p2b	3762	't2'	match:m2o	2\n\
-p2b	4281	''	match:m2o	2\n\
-p2b	4281	't2'	match:m2o	2\n\
-p2b	4282	''	match:m2o	2\n\
-p2b	4282	't2'	match:m2o	2\n\
-p2t	121	''	MetricSamples	1\n\
-p2t	121	't2'	MetricSamples	1\n\
-p2t	122	''	ok:122	1\n\
-p2t	122	't2'	match:m2o	2\n\
-p2t	1681	''	ok:122	1\n\
-p2t	1681	't2'	match:m2o	2\n\
-p2t	1682	''	ok:122	1\n\
-p2t	1682	't2'	match:m2o	2\n\
-p3	121	''	MetricSamples	1\n\
-p3	121	't2'	MetricSamples	1\n\
-p3	122	''	match:grp	2\n\
-p3	122	't2'	match:grp	2\n\
-p3	3761	''	match:grp	2\n\
-p3	3761	't2'	match:grp	2\n\
-p3	3762	''	match:grp	2\n\
-p3	3762	't2'	match:grp	2\n\
-p3	4281	''	match:grp	2\n\
-p3	4281	't2'	match:grp	2\n\
-p3	4282	''	match:grp	2\n\
-p3	4282	't2'	match:grp	2\n\
-p3r	121	''	MetricSamples	1\n\
-p3r	121	't2'	MetricSamples	1\n\
-p3r	122	''	match:grp	2\n\
-p3r	122	't2'	match:grp	2\n\
-p3r	3761	''	match:grp	2\n\
-p3r	3761	't2'	match:grp	2\n\
-p3r	3762	''	match:grp	2\n\
-p3r	3762	't2'	match:grp	2\n\
-p3r	4281	''	match:grp	2\n\
-p3r	4281	't2'	match:grp	2\n\
-p3r	4282	''	match:grp	2\n\
-p3r	4282	't2'	match:grp	2\n\
-pl	121	''	MetricSamples	1\n\
-pl	121	't2'	MetricSamples	1\n\
-pl	122	''	match:m2o	2\n\
-pl	122	't2'	match:m2o	2\n\
-pl	1683	''	match:m2o	2\n\
-pl	1683	't2'	match:m2o	2\n\
-pl	1684	''	match:m2o	2\n\
-pl	1684	't2'	match:m2o	2\n\
-ps	121	''	MetricSamples	1\n\
-ps	121	't2'	MetricSamples	1\n\
-ps	122	''	match:m2m	2\n\
-ps	122	't2'	match:m2m	2\n\
-ps	1443	''	match:m2m	2\n\
-ps	1443	't2'	match:m2m	2\n\
-ps	1444	''	match:m2m	2\n\
-ps	1444	't2'	match:m2m	2\n\
-pg	121	''	MetricSamples	1\n\
-pg	121	't2'	MetricSamples	1\n\
-pg	122	''	MetricSamples	4\n\
-pg	122	't2'	MetricSamples	4\n\
-pg	1161	''	MetricSamples	4\n\
-pg	1161	't2'	MetricSamples	4\n\
-pg	1162	''	ok:1162	4\n\
-pg	1162	't2'	ok:1162	4\n\
-pg2	243	''	MetricSamples	2\n\
-pg2	243	't2'	MetricSamples	2\n\
-pg2	244	''	MetricSamples	8\n\
-pg2	244	't2'	MetricSamples	8\n\
-pg2	2323	''	MetricSamples	8\n\
-pg2	2323	't2'	MetricSamples	8\n\
-pg2	2324	''	ok:2324	8\n\
-pg2	2324	't2'	ok:2324	8\n\
-pgL	121	''	MetricSamples	1\n\
-pgL	121	't2'	MetricSamples	1\n\
-pgL	122	''	MetricSamples	4\n\
-pgL	122	't2'	MetricSamples	4\n\
-pgL	1161	''	MetricSamples	4\n\
-pgL	1161	't2'	MetricSamples	4\n\
-pgL	1162	''	ok:1162	4\n\
-pgL	1162	't2'	ok:1162	4\n\
-pgLR	121	''	MetricSamples	1\n\
-pgLR	121	't2'	MetricSamples	1\n\
-pgLR	122	''	MetricSamples	4\n\
-pgLR	122	't2'	MetricSamples	4\n\
-pgLR	1161	''	MetricSamples	4\n\
-pgLR	1161	't2'	MetricSamples	4\n\
-pgLR	1162	''	ok:1162	4\n\
-pgLR	1162	't2'	ok:1162	4\n\
-pge	30	''	MetricSamples	1\n\
-pge	30	't2'	MetricSamples	1\n\
-pge	31	''	MetricSamples	3\n\
-pge	31	't2'	MetricSamples	3\n\
-pge	1070	''	MetricSamples	3\n\
-pge	1070	't2'	MetricSamples	3\n\
-pge	1071	''	ok:1071	3\n\
-pge	1071	't2'	ok:1071	3\n\
-pgr	30	''	MetricSamples	1\n\
-pgr	30	't2'	MetricSamples	1\n\
-pgr	31	''	MetricSamples	3\n\
-pgr	31	't2'	MetricSamples	3\n\
-pgr	550	''	MetricSamples	3\n\
-pgr	550	't2'	MetricSamples	3\n\
-pgr	551	''	ok:551	3\n\
-pgr	551	't2'	ok:551	3\n\
-pgx	121	''	MetricSamples	1\n\
-pgx	121	't2'	MetricSamples	1\n\
-pgx	122	''	MetricSamples	4\n\
-pgx	122	't2'	MetricSamples	4\n\
-pgx	1322	''	MetricSamples	4\n\
-pgx	1322	't2'	MetricSamples	4\n\
-pgx	1323	''	match:m2m	4\n\
-pgx	1323	't2'	match:m2m	4\n\
-ph	121	''	MetricSamples	3\n\
-ph	121	't2'	MetricSamples	3\n\
-ph	122	''	MetricSamples	3\n\
-ph	122	't2'	MetricSamples	3\n\
-ph	3761	''	match:m2m	3\n\
-ph	3761	't2'	MetricSamples	3\n\
-ph	3762	''	match:m2m	3\n\
-ph	3762	't2'	MetricSamples	3\n\
-ph	4281	''	match:m2m	3\n\
-ph	4281	't2'	match:m2m	3\n\
-ph	4282	''	match:m2m	3\n\
-ph	4282	't2'	match:m2m	3\n\
-pk	121	''	MetricSamples	1\n\
-pk	121	't2'	MetricSamples	1\n\
-pk	122	''	match:m2m	2\n\
-pk	122	't2'	match:m2m	2\n\
-pk	3241	''	match:m2m	2\n\
-pk	3241	't2'	match:m2m	2\n\
-pk	3242	''	match:m2m	2\n\
-pk	3242	't2'	match:m2m	2\n\
-pk2	121	''	MetricSamples	1\n\
-pk2	121	't2'	MetricSamples	1\n\
-pk2	122	''	match:m2m	2\n\
-pk2	122	't2'	match:m2m	2\n\
-pk2	3761	''	match:m2m	2\n\
-pk2	3761	't2'	match:m2m	2\n\
-pk2	3762	''	match:m2m	2\n\
-pk2	3762	't2'	match:m2m	2\n\
-pn2	243	''	MetricSamples	2\n\
-pn2	243	't2'	MetricSamples	2\n\
-pn2	244	''	match:m2o	4\n\
-pn2	244	't2'	match:m2o	4\n\
-pn2	3127	''	match:m2o	4\n\
-pn2	3127	't2'	match:m2o	4\n\
-pn2	3128	''	match:m2o	4\n\
-pn2	3128	't2'	match:m2o	4\n\
-pw	121	''	MetricSamples	1\n\
-pw	121	't2'	MetricSamples	1\n\
-pw	122	''	match:m2m	2\n\
-pw	122	't2'	match:m2m	2\n\
-pw	312121	''	match:m2m	2\n\
-pw	312121	't2'	match:m2m	2\n\
-pw	312122	''	match:m2m	2\n\
-pw	312122	't2'	match:m2m	2\n\
-pok2	243	''	MetricSamples	2\n\
-pok2	243	't2'	MetricSamples	2\n\
-pok2	244	''	match:m2o	3\n\
-pok2	244	't2'	match:m2o	3\n\
-pok2	3883	''	match:m2o	3\n\
-pok2	3883	't2'	match:m2o	3\n\
-pok2	3884	''	match:m2o	3\n\
-pok2	3884	't2'	match:m2o	3\n\
-pok2	4403	''	match:m2o	3\n\
-pok2	4403	't2'	match:m2o	3\n\
-pok2	4404	''	match:m2o	3\n\
-pok2	4404	't2'	match:m2o	3\n\
-p1short	121	''	MetricSamples	1\n\
-p1short	121	't2'	MetricSamples	1\n\
-p1short	122	''	match:m2m	2\n\
-p1short	122	't2'	match:m2m	2\n\
-p1short	6361	''	match:m2m	2\n\
-p1short	6361	't2'	match:m2m	2\n\
-p1short	6362	''	match:m2m	2\n\
-p1short	6362	't2'	match:m2m	2\n\
-p1short	7401	''	match:m2m	2\n\
-p1short	7401	't2'	match:m2m	2\n\
-p1short	7402	''	match:m2m	2\n\
-p1short	7402	't2'	match:m2m	2\n\
-plk	121	''	MetricSamples	1\n\
-plk	121	't2'	MetricSamples	1\n\
-plk	122	''	match:m2m	2\n\
-plk	122	't2'	match:m2m	2\n\
-plk	156641	''	match:m2m	2\n\
-plk	156641	't2'	match:m2m	2\n\
-plk	156642	''	match:m2m	2\n\
-plk	156642	't2'	match:m2m	2\n";
 
 /// What one P2 run gave.
 #[derive(Default)]
@@ -9449,11 +9193,6 @@ fn p2_digest(text: &str, anchor: i64) -> String {
     use sha2::Digest;
     let digest = sha2::Sha256::digest(cc_text(text, anchor).as_bytes());
     digest.iter().take(6).map(|b| format!("{b:02x}")).collect()
-}
-
-/// Whether `query` is a matching node's verdict statement.
-fn p2_is_verdict(query: &str) -> bool {
-    query.contains("SELECT e1, sig, o[2].3 AS sample, o[1].3 AS duplicate")
 }
 
 /// A run's outcome as T-P2-C pins it.
@@ -9623,12 +9362,14 @@ async fn p2_record() -> (i64, std::collections::BTreeMap<String, P2Out>) {
     let requests: Vec<(&P2Case, &str, Option<u64>)> = cc_requests(&cases)
         .into_iter()
         .flat_map(|(case, org)| {
-            let budgets = P2_CAPS
+            let least = P2_CAPS
                 .iter()
                 .find(|(id, _)| *id == case.id)
-                .map_or(&[][..], |(_, b)| *b);
-            std::iter::once(None)
-                .chain(budgets.iter().copied().map(Some))
+                .map(|(_, least)| least[usize::from(!org.is_empty())]);
+            let below = least.and_then(|cap| cap.checked_sub(1));
+            [Some(None), below.map(Some), least.map(Some)]
+                .into_iter()
+                .flatten()
                 .map(move |budget| (case, org, budget))
         })
         .collect();
@@ -9685,36 +9426,13 @@ fn p2_answers_text(anchor: i64, rec: &std::collections::BTreeMap<String, P2Out>)
     text
 }
 
-/// The committed record's block for `key`: its answer, stages and sent
-/// statements.
-fn p2_golden(key: &str) -> (String, Vec<String>, Vec<String>) {
-    let want = include_str!("golden/promql_compiler/p2_answers.tsv");
-    let block = want
-        .split("=== ")
-        .find(|b| b.starts_with(&format!("{key}\n")))
-        .unwrap_or_else(|| panic!("{key}: no committed block"));
-    let body = &block[key.len() + 1..];
-    let (answer, rest) = body.split_once("\n-- explain\n").expect("an explain");
-    let (explain, sent) = rest.split_once("-- statements ").expect("statements");
-    let sent: Vec<String> = sent.lines().skip(1).map(str::to_string).collect();
-    (
-        answer.to_string(),
-        explain.lines().map(str::to_string).collect(),
-        sent,
-    )
-}
-
-/// **T-P2-C2** (plan-P2 §A, §A.1): every case, both tenants, plain and
-/// explained, at `CC_TEXT_ANCHOR`: each answer or error equal to the
-/// committed record's (`p2_answers.tsv`, the base's); the statements as
-/// §A's and §A.1's counts; the plain and explained requests send the same
-/// statements, text and settings; every statement but a verdict is one the
-/// base sent for the request, by its text's digest and settings; each
-/// verdict's settings as the dispatcher's rule gives them; each explain
-/// the base's stages with a `match_verdict` stage after each matching
-/// decline.
+/// **T-P2-C2** (plan-P2 §A, §A.1; issue #989 step P8b): every case, both
+/// tenants, plain and explained, at `CC_TEXT_ANCHOR`: each answer or error, the
+/// explain's stages and each sent statement, its text and settings, as
+/// `p2_answers.tsv`, whose answers and errors are the base's; the statement
+/// counts; the plain and explained requests send the same statements.
 #[tokio::test(flavor = "multi_thread")]
-async fn t_p2_c2_a_matching_error_reads_no_side() {
+async fn t_p2_c2_a_matching_error_reads_one_step() {
     if skipping() {
         return;
     }
@@ -9724,13 +9442,6 @@ async fn t_p2_c2_a_matching_error_reads_no_side() {
         for (org, want_count) in [("", default_count), ("t2", t2)] {
             let key = p2_key(id, org, None);
             let outcome = rec.get(&key).unwrap_or_else(|| panic!("{key}: not run"));
-            let (answer, explain, sent) = p2_golden(&key);
-            if outcome.answer != answer {
-                failures.push(format!(
-                    "{key}: the answer\n  got  {}\n  want {answer}",
-                    outcome.answer
-                ));
-            }
             if outcome.sent.len() != want_count {
                 failures.push(format!(
                     "{key}: {} statements, want {want_count}",
@@ -9743,104 +9454,42 @@ async fn t_p2_c2_a_matching_error_reads_no_side() {
                     outcome.explain_sent, outcome.sent
                 ));
             }
-            // Every statement but a verdict is one the base sent.
-            let mut base = sent.clone();
-            for st in &outcome.sent {
-                let (query, settings) = st.rsplit_once('\t').expect("query\tsettings");
-                if p2_is_verdict(query) {
-                    for want in [
-                        "distributed_product_mode=local",
-                        "join_algorithm=hash",
-                        "max_memory_usage=",
-                    ] {
-                        if !settings.contains(want) {
-                            failures.push(format!("{key}: a verdict without {want}: {settings}"));
-                        }
-                    }
-                    // The lag guard on every verdict whose sides are
-                    // listed; none on a verdict that nests a lookup.
-                    let lookup = matches!(id, "p1short" | "plk");
-                    if settings.contains("max_replica_delay_for_distributed_queries=") == lookup {
-                        failures.push(format!("{key}: a verdict's lag guard: {settings}"));
-                    }
-                    continue;
-                }
-                let line = format!("{}\t{settings}", p2_digest(query, *anchor));
-                match base.iter().position(|b| *b == line) {
-                    Some(i) => {
-                        base.remove(i);
-                    }
-                    None => {
-                        failures.push(format!("{key}: a statement the base did not send: {line}"))
-                    }
-                }
-            }
-            // The base's stages, a `match_verdict` after each matching
-            // decline.
-            let mut want_explain = Vec::new();
-            for stage in &explain {
-                want_explain.push(stage.clone());
-                if stage.starts_with("pushed_aggregate\t")
-                    && stage.ends_with("\tdeclined: MatchCardinality")
-                {
-                    want_explain.push("match_verdict".to_string());
-                }
-            }
-            let got_explain: Vec<String> = outcome
-                .explain
-                .iter()
-                .map(|statement| {
-                    if statement.starts_with("match_verdict\t") {
-                        "match_verdict".to_string()
-                    } else {
-                        statement.clone()
-                    }
-                })
-                .collect();
-            if got_explain != want_explain {
-                failures.push(format!(
-                    "{key}: the explain\n  got  {got_explain:?}\n  want {want_explain:?}"
-                ));
-            }
         }
     }
     assert!(failures.is_empty(), "T-P2-C2:\n{}", failures.join("\n"));
+    cc_compare(
+        &p2_answers_text(*anchor, rec),
+        include_str!("golden/promql_compiler/p2_answers.tsv"),
+        "p2_answers.tsv",
+    );
 }
 
-/// **T-P2-C** (plan-P2 §A.2): each form at its sample caps, both tenants:
-/// the outcome and statement count of the fixed list.
+/// **T-P2-C** (plan-P2 §A.2): at its least sufficient sample cap a case gives
+/// what it gives without one, in as many statements; one below it is refused.
 #[tokio::test(flavor = "multi_thread")]
-async fn t_p2_c_each_cap_band_takes_the_verdict() {
+async fn t_p2_c_each_case_at_its_least_cap_and_below() {
     if skipping() {
         return;
     }
     let (_, rec) = p2_subject().await;
-    let mut got = String::new();
-    for (id, caps) in P2_CAPS {
-        for &cap in caps {
-            for org in CC_TENANTS {
-                let outcome = rec
-                    .get(&p2_key(id, org, Some(cap)))
-                    .unwrap_or_else(|| panic!("{id} {cap}: not run"));
-                got.push_str(&format!(
-                    "{id}\t{cap}\t'{org}'\t{}\t{}\n",
-                    outcome.outcome,
-                    outcome.sent.len()
-                ));
+    let mut failures = Vec::new();
+    for (id, least) in P2_CAPS {
+        for (org, cap) in CC_TENANTS.into_iter().zip(least) {
+            let at = |cap| {
+                rec.get(&p2_key(id, org, cap))
+                    .unwrap_or_else(|| panic!("{id} '{org}' {cap:?}: not run"))
+            };
+            let (whole, enough) = (at(None), at(Some(cap)));
+            if (&enough.outcome, enough.sent.len()) != (&whole.outcome, whole.sent.len()) {
+                failures.push(format!("{id} '{org}' {cap}: {}", enough.outcome));
+            }
+            if let Some(below) = cap.checked_sub(1).map(|cap| at(Some(cap)))
+                && below.outcome != "MetricSamples"
+            {
+                failures.push(format!("{id} '{org}' below {cap}: {}", below.outcome));
             }
         }
     }
-    let mut failures = Vec::new();
-    for (got_line, want_line) in got.lines().zip(P2_CAP_WANT.lines()) {
-        if got_line != want_line {
-            failures.push(format!("  got  {got_line}\n  want {want_line}"));
-        }
-    }
-    assert_eq!(
-        got.lines().count(),
-        P2_CAP_WANT.lines().count(),
-        "T-P2-C: one line a run"
-    );
     assert!(failures.is_empty(), "T-P2-C:\n{}", failures.join("\n"));
 }
 
@@ -9851,17 +9500,6 @@ async fn regenerate_p2_lines() {
     let (anchor, rec) = p2_subject().await;
     if let Ok(p) = std::env::var("P2_ANSWERS_OUT") {
         std::fs::write(p, p2_answers_text(*anchor, rec)).expect("write");
-    }
-    if let Ok(path) = std::env::var("P2_CAPS_OUT") {
-        let mut text = String::new();
-        for (key, outcome) in rec.iter().filter(|(k, _)| !k.ends_with("\t-")) {
-            text.push_str(&format!(
-                "{key}\t{}\t{}\n",
-                outcome.outcome,
-                outcome.sent.len()
-            ));
-        }
-        std::fs::write(path, text).expect("write");
     }
 }
 
@@ -14251,14 +13889,14 @@ fn p9_declared(id: &str, org: &str) -> ((u64, usize, &'static str), (u64, usize,
             (1_423, 3, "5,5,5"),
         ),
         "k3" => ((1_421_422, 3, "5,5,5"), (1_623, 3, "5,5,5")),
-        "k5" => ((2_841_422, 4, "5,5,5,5"), (1_769, 3, "-,5,5")),
+        "k5" => ((2_841_422, 4, "5,5,5,5"), (1_421, 3, "5,5,5")),
         "k6" => (
             (if t2 { 21_302 } else { 18_462 }, 4, "-,5,5,5"),
-            (1_769, 3, "-,5,5"),
+            (1_423, 3, "5,5,5"),
         ),
         "k11" => (
             (if t2 { 21_302 } else { 18_462 }, 4, "5,5,5,5"),
-            (1_769, 3, "5,5,5"),
+            (1_423, 3, "5,5,5"),
         ),
         "k8" => (
             (if t2 { 11_364 } else { 9_944 }, 4, "5,5,5,5"),
@@ -14283,21 +13921,6 @@ fn p9_declared(id: &str, org: &str) -> ((u64, usize, &'static str), (u64, usize,
         "k15" => ((1_400, 2, "5,5"), (1, 2, "5,5")),
         "k16" => ((7_000, 4, "5,5,5,5"), (1_385, 4, "5,5,5,5")),
         other => panic!("{other}: not a P9 case"),
-    }
-}
-
-/// plan-P9 §A.1's statement caps that apply to a case, by tenant, beside
-/// the default: each band edge's two sides. The one edge §A's cases reach
-/// is k6's raw join's text cap: at its length `L` (11,896 bytes; `t2`
-/// 12,047) it declines and reads its sides by their fallbacks while the
-/// level node (11,702; `t2` 12,036) fits; at `L + 1` it is sent. Every
-/// other case's push is shorter than a statement the request sends first,
-/// so no cap declines it alone.
-fn p9_caps(id: &str, org: &str) -> &'static [u64] {
-    match (id, org == "t2") {
-        ("k6", false) => &[11_896, 11_897],
-        ("k6", true) => &[12_047, 12_048],
-        _ => &[],
     }
 }
 
@@ -14396,8 +14019,7 @@ struct P9Run {
 
 /// Every T-P9-9 run, keyed `db, id, tenant, cap`, and the anchor: each
 /// case in both tenants, plain, explained and explain-only at the default
-/// statement cap, at each of [`p9_caps`], at its charge (`at charge`) and
-/// one below (`below charge`).
+/// statement cap, at its charge (`at charge`) and one below (`below charge`).
 async fn p9_record() -> (i64, std::collections::BTreeMap<String, P9Run>) {
     let anchor = p9_anchor().await;
     let mut out = std::collections::BTreeMap::new();
@@ -14441,21 +14063,6 @@ async fn p9_record() -> (i64, std::collections::BTreeMap<String, P9Run>) {
                     p4b_run(database, anchor, &case, org, None, None, true, &mut outcome).await;
                 let charge = (outcome.status == "ok").then_some(outcome.charge);
                 runs.push((key("-"), outcome, run_comments));
-                for scap in p9_caps(id, org) {
-                    let mut outcome = P4bOut::default();
-                    let run_comments = p4b_run(
-                        database,
-                        anchor,
-                        &case,
-                        org,
-                        Some(*scap),
-                        None,
-                        true,
-                        &mut outcome,
-                    )
-                    .await;
-                    runs.push((key(&format!("text {scap}")), outcome, run_comments));
-                }
                 for (tag, cap) in charge
                     .filter(|c| *c > 0)
                     .map(|c| [("at charge", c), ("below charge", c - 1)])
@@ -14670,8 +14277,8 @@ fn p9_parts<'b>(block: &'b str, prefix: &str) -> Vec<&'b str> {
         .collect()
 }
 
-/// Whether `change` is `base` but for the aggregates over `rate`, which step
-/// P8a writes: each is one part for one, called `other` or a raw push in the
+/// Whether `change` is `base` but for the aggregates over `rate`, which steps
+/// P8a and P8b write: each is one part for one, called `other` or a raw push in the
 /// base's lines; but for the explain's line for an aggregate over an
 /// aggregate, which the base read in without a word; and, where step P7a asks
 /// the read in as an operation (`rewritten`), but for its reason.
@@ -14717,9 +14324,9 @@ async fn regenerate_p9_lines() {
 }
 
 /// **T-P9-9** (issue #989 step P9): plan-P9 §A's cases on P4c's two
-/// databases, both tenants, at the default statement cap, at each band
-/// edge that applies, and at the charge and one below, through P4b's
-/// recorder, each run plain, explained and explain-only. Each run's line
+/// databases, both tenants, without a sample cap and at the charge and one
+/// below, through P4b's recorder, each run plain, explained and explain-only.
+/// Each run's line
 /// equals the change's committed line field for field: every statement
 /// the plain and the explained request sent (kind, length, digest of its
 /// whole text — the query log keeps it whole, its length checked — and
@@ -14729,7 +14336,7 @@ async fn regenerate_p9_lines() {
 /// request's. Against the base's committed lines (recorded on step 9a):
 /// the answers, the explain-only listing and both requests' first phase
 /// are the base's in every run, but for the aggregates over `rate`, whose
-/// statement and charge are step P8a's, and the line the explain has gained
+/// statement and charge are steps P8a's and P8b's, and the line the explain has gained
 /// for `k8`'s outer aggregate; the charge, statement count and lag record
 /// move as §A declares, both builds pinned.
 #[tokio::test(flavor = "multi_thread")]
@@ -15029,18 +14636,18 @@ fn p9_against(
     }
 }
 
-/// **T-P9-12** (issue #989 step P9, plan-P9 §C; sample by window in
-/// `sweep-P9.md` §12): corpus J, a level join whose raw push names each
-/// side by its raw-window ID statement (its cached list of 501 series is
-/// over `RAW_JOIN_LISTED_AT_MOST`), so a pair landed after the cache's
-/// sweep is counted, as routing off counts it. `x{i}` and `y{i}` of a pair
-/// have identical samples, so each pair's ratio is exactly 1.0 when the
-/// window holds at least two of its samples. Over E − 6 h … E at 60 s:
-/// 502 at the 331 steps to T0 = E − 30 min (the new pair has one sample
-/// at T0, no rate), 503 at the 30 after, equal to routing off bit for bit;
-/// without the `h` term, 501 at every step.
+/// **T-P9-12** (issue #989 steps P9 and P8b; sample by window in
+/// `sweep-P9.md` §12): corpus J, a pair at a level whose raw push reads the
+/// series it was matched from, the label cache's, as every listed read does:
+/// a pair of series landed after the cache's sweep is not counted, and is once
+/// the cache has swept again. `x{i}` and `y{i}` have identical samples, so
+/// each ratio is exactly 1.0 when the window holds at least two of its
+/// samples. Over E − 6 h … E at 60 s, the `h` term adding one: 502 at every
+/// step; after the next sweep 502 at the 331 steps to T0 = E − 30 min (the new
+/// pair has one sample at T0, no rate) and 503 at the 30 after. Each is equal
+/// to routing off bit for bit; without the `h` term, 501 at every step.
 #[tokio::test(flavor = "multi_thread")]
-async fn t_p9_12_a_pair_landed_after_the_sweep_is_counted() {
+async fn t_p9_12_a_pair_landed_after_the_sweep_is_counted_at_the_next() {
     if skipping() {
         return;
     }
@@ -15078,38 +14685,26 @@ async fn t_p9_12_a_pair_landed_after_the_sweep_is_counted() {
             p9_land_counter(&fixture, org, name, "i", 501..=501, t0, 15_000, 121).await;
         }
     }
-    let on = p9_engine(&fixture, &cache, Some(&slot), end + MIN).await;
-    let off = p9_engine(&fixture, &cache, None, end + MIN).await;
+    let swept_again = cc_cache_at(&fixture, 16 * 24 * HOUR, end + MIN).await;
     let params = cc_range(end, 6 * HOUR, MIN);
     let query = "sum(rate(x[5m]) / rate(y[5m])) + count(last_over_time(h[5m]) unless vector(0))";
     let control = "sum(rate(x[5m]) / rate(y[5m]))";
     let mut failures = Vec::new();
-    for org in CC_TENANTS {
-        let got = p9_points(&on, org, query, &params).await;
-        let want = |k: usize| if k <= 330 { 502.0 } else { 503.0 };
-        p9_against(
-            &format!("'{org}' {query}"),
-            &got,
-            &params,
-            want,
-            &mut failures,
-        );
-        let routing_off = p9_points(&off, org, query, &params).await;
-        p9_against(
-            &format!("'{org}' {query}, routing off"),
-            &routing_off,
-            &params,
-            want,
-            &mut failures,
-        );
-        let got = p9_points(&on, org, control, &params).await;
-        p9_against(
-            &format!("'{org}' {control}"),
-            &got,
-            &params,
-            |_| 501.0,
-            &mut failures,
-        );
+    for (sweep, cache, counted) in [("held", &cache, 0.0), ("swept again", &swept_again, 1.0)] {
+        let on = p9_engine(&fixture, cache, Some(&slot), end + MIN).await;
+        let off = p9_engine(&fixture, cache, None, end + MIN).await;
+        for org in CC_TENANTS {
+            let want = |step: usize| if step <= 330 { 502.0 } else { 502.0 + counted };
+            for (routing, engine) in [("", &on), (", routing off", &off)] {
+                let got = p9_points(engine, org, query, &params).await;
+                let what = format!("{sweep}, '{org}' {query}{routing}");
+                p9_against(&what, &got, &params, want, &mut failures);
+            }
+            // The level does not hold the new pair.
+            let got = p9_points(&on, org, control, &params).await;
+            let what = format!("{sweep}, '{org}' {control}");
+            p9_against(&what, &got, &params, |_| 501.0, &mut failures);
+        }
     }
     drop_database(&fixture.bootstrap, &fixture.db).await;
     assert!(failures.is_empty(), "T-P9-12:\n{}", failures.join("\n"));

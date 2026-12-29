@@ -920,9 +920,7 @@ mod tests {
     /// **T64b-1** (issue #989 step 6.4b): the window rule on the walk. Each
     /// altered C1 `t2` statement whose read lost a bound is refused as
     /// `Window` at that read's `FROM`; the two-window merged read intact
-    /// passes; join_aggregate_statements.txt:197's section reports no
-    /// `Window` breach as written and passes with the tenant supplied on
-    /// its hand-written lookups.
+    /// passes, and so does a pair's statement (issue #989 step P8b).
     #[test]
     fn t64b_1_every_read_carries_its_window() {
         let tenant = t2();
@@ -951,18 +949,19 @@ mod tests {
             &format!(" AND {w3}))), 0)"),
             "))), 0)",
         );
-        let sentinel = s11
-            .find("toFloat64((SELECT count() ")
-            .expect("case 11's sentinel");
-        let side = format!(
-            "{}{}",
-            &s11[..sentinel],
-            first(
-                &s11[sentinel..],
-                "unix_milli > 1764991860000 AND unix_milli <= 1765000000000 AND ",
-                ""
-            )
-        );
+        // A pair at a level: its own histograms' count, and its leaf.
+        let own = "unix_milli > 1764991860000 AND unix_milli <= 1765000000000";
+        let own_at = s11.find(own).expect("case 11's own count");
+        let own_from = s11[..own_at]
+            .rfind("FROM metric_hist_samples")
+            .expect("its FROM");
+        let own_lost = first(&s11, &format!(" AND {own}"), "");
+        let leaf_from = s11
+            .find("FROM metric_samples_720s")
+            .expect("case 11's leaf");
+        let bound = s11[leaf_from..].find("t_end > ").expect("its bound") + leaf_from;
+        let bound_end = bound + s11[bound..].find(" AND ").expect("its end") + " AND ".len();
+        let leaf_lost = format!("{}{}", &s11[..bound], &s11[bound_end..]);
         let guard = crate::metrics::render::labelled(
             &cq,
             "metric_samples",
@@ -1010,7 +1009,6 @@ mod tests {
             let at = at(&s, anchor);
             (s, Some(at))
         };
-        let side_at = sentinel + side[sentinel..].find("FROM ").expect("its FROM");
         let cases: Vec<(&str, (String, Option<usize>))> = vec![
             (
                 "case 1 without its unix_milli > _",
@@ -1070,9 +1068,14 @@ mod tests {
                 ),
             ),
             (
-                "case 11's sentinel, one side's window removed",
-                (side, Some(side_at)),
+                "case 11's own histograms, their window removed",
+                (own_lost, Some(own_from)),
             ),
+            (
+                "case 11's leaf without t_end > _",
+                (leaf_lost, Some(leaf_from)),
+            ),
+            ("case 11 as written", (s11, None)),
             (
                 "the guard's read, a same-tenant alternative without a window after the comparison",
                 read(unbounded, "FROM metric_samples\nWHERE"),
@@ -1094,44 +1097,6 @@ mod tests {
             if !same {
                 failures.push(format!("{name}: {got:?}, want {want:?}"));
             }
-        }
-        // join_aggregate_statements.txt:197's section, tenant '': its
-        // hand-written lookups carry no tenant, so the walk may refuse it
-        // for tenancy, never for a window; with the tenant supplied where
-        // production writes it, it passes.
-        let golden = include_str!("../../../tests/golden/join_aggregate_statements.txt");
-        let head = "-- golden[sum by (instance) (rate + rate)]\n";
-        let from = golden.find(head).expect("the section") + head.len();
-        let section = &golden[from..from + golden[from..].find("\n-- golden[").expect("its end")];
-        let default = Tenant::from_header(None, false).expect("the default tenant");
-        let dq = compiled_for(&TEST_GRID, &default);
-        let dtables = ContractTables::of(&dq);
-        let got = walk(section, &dtables, &default);
-        if matches!(
-            got,
-            Err(Breach {
-                rule: Rule::Window,
-                ..
-            })
-        ) {
-            failures.push(format!("the join section as written: {got:?}"));
-        }
-        let supplied = regex::Regex::new(r"FROM metric_series\nWHERE ")
-            .expect("a pattern")
-            .replace_all(section, "FROM metric_series\nWHERE org_id = '' AND ");
-        let supplied = regex::Regex::new(r"FROM metric_series\n\)")
-            .expect("a pattern")
-            .replace_all(&supplied, "FROM metric_series WHERE org_id = ''\n)");
-        let supplied = regex::Regex::new(r"FROM metric_labels\n(\s*)WHERE ")
-            .expect("a pattern")
-            .replace_all(&supplied, "FROM metric_labels\n${1}WHERE org_id = '' AND ")
-            .replace(
-                "WHERE org_id = '' AND org_id = '' AND ",
-                "WHERE org_id = '' AND ",
-            );
-        let got = walk(&supplied, &dtables, &default);
-        if got.is_err() {
-            failures.push(format!("the join section, the tenant supplied: {got:?}"));
         }
         assert!(failures.is_empty(), "T64b-1:\n{}", failures.join("\n"));
     }

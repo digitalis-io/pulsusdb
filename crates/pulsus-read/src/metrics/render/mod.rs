@@ -15,10 +15,12 @@ pub mod tenancy;
 
 pub mod check;
 
-use pulsus_model::{FpLiteral, Tenant};
+use pulsus_model::FpLiteral;
+#[cfg(test)]
+use pulsus_model::Tenant;
 use pulsus_promql::Grouping;
 
-use self::names::{Form, LabelSource, Named, SideForm};
+use self::names::{Form, LabelSource, Named};
 use super::charge::ChargeRule;
 use super::compiled::CompiledQuery;
 use super::exec::SideSpec;
@@ -587,9 +589,8 @@ pub(in crate::metrics) fn level_grouped(
 }
 
 /// Issue #989 step 9a (design part 1 §4.3): what a staged statement's rows
-/// may decide is sent next. F12, the match sentinel, is not recorded: a
-/// node's candidate says it is an explicit-match join (exec.rs
-/// `MatchJoin::of`), which the verdict path needs.
+/// may decide is sent next. F12, a wrong match, is not recorded: the rows say
+/// it, and it needs nothing else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::metrics) enum Continuation {
     /// F6: its own histogram count discards the node; its sides' fallbacks
@@ -720,165 +721,45 @@ pub(in crate::metrics) fn grouped_by_mem(
 }
 
 /// An aggregate's statement, written from its stages (issue #989 step P8a).
-/// Its leaf's side names the table its text reads and the table sent with it.
+/// Each leaf's side names the table its text reads and the table sent with it.
 pub(in crate::metrics) fn fold(cq: &CompiledQuery<'_>, sql: &stages::FoldSql<'_>) -> Statement {
+    let table = |name| Form::Table { name };
+    let mut lists = sql.lists().map(table);
+    let first = lists.next().expect("a leaf");
+    let forms = match lists.next() {
+        Some(second) => Forms::Two(first, second),
+        None => Forms::One(first),
+    };
     built(
         cq,
         Statement::new(
             stages::fold_statement(sql),
-            one(
-                ChargeRule::Runs,
-                Form::Table { name: sql.lists() },
-                LabelSource::List,
-            )
-            .computing([sql.side.func]),
+            Facts::given(Some(ChargeRule::Runs), forms, LabelSource::List)
+                .computing(sql.leaves().map(|side| side.func)),
         ),
     )
 }
 
-/// One side of a pushed node, given once (review r2 finding 1): its form
-/// is the one source of both how the statement names the side's series
-/// and the form the statement records. Its fields are private, so the two
-/// cannot be set apart.
-pub(in crate::metrics) struct NodeSide<'a> {
-    form: &'a SideForm,
-    ids_sql: &'a str,
-    tenant: &'a Tenant,
-    samples_table: &'a str,
-    labels_table: &'a str,
-    spec: &'a SideSpec<'a>,
+/// A leaf of a node of stages: what `spec` says over `window`, its series
+/// those of the table `name`.
+pub(in crate::metrics) fn leaf_sql<'a>(
+    cq: &'a CompiledQuery<'_>,
+    name: names::TableName,
+    spec: &SideSpec,
     window: (i64, i64),
     level: Option<grouped::LevelRead<'a>>,
-}
-
-impl<'a> NodeSide<'a> {
-    /// The side named by `form`: by its list and members when listed,
-    /// else by its ID statement `ids_sql`.
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::metrics) fn new(
-        form: &'a SideForm,
-        ids_sql: &'a str,
-        cq: &'a CompiledQuery<'a>,
-        samples_table: &'a str,
-        labels_table: &'a str,
-        spec: &'a SideSpec<'a>,
-        window: (i64, i64),
-        level: Option<grouped::LevelRead<'a>>,
-    ) -> Self {
-        NodeSide {
-            form,
-            ids_sql,
-            tenant: cq.tenant(),
-            samples_table,
-            labels_table,
-            spec,
-            window,
-            level,
-        }
+) -> grouped::SideSql<'a> {
+    grouped::SideSql {
+        tenant: cq.tenant(),
+        samples_table: &cq.config().samples_table,
+        table: name,
+        func: spec.func,
+        range_ms: spec.range_ms,
+        scale: spec.scale,
+        grid: spec.grid,
+        window,
+        level,
     }
-
-    /// The side's builder input, its series named by its form. Made where
-    /// it is read and not stored, so a node's sides hold no more than the
-    /// inputs.
-    pub(in crate::metrics) fn sql(&self) -> grouped::SideSql<'a> {
-        grouped::SideSql {
-            tenant: self.tenant,
-            samples_table: self.samples_table,
-            labels_table: self.labels_table,
-            series: self.form.series(self.ids_sql),
-            metric_name: self.spec.metric_name,
-            func: self.spec.func,
-            range_ms: self.spec.range_ms,
-            scale: self.spec.scale,
-            grid: self.spec.grid,
-            window: self.window,
-            level: self.level,
-        }
-    }
-}
-
-/// A pushed node's statement, its text and facts from the same inputs:
-/// the node's form picks the builder, whose rows' form gives the charge
-/// rule; each side, given once, gives its builder input and its set's
-/// form, the left side first, and whether a level statement names the
-/// IDs once. Review r1 finding 2: no finished text comes in.
-pub(in crate::metrics) fn node(
-    cq: &CompiledQuery<'_>,
-    join: &super::grouped::JoinShape,
-    sides: &[NodeSide<'_>],
-    hist_samples_table: &str,
-    grid: Grid,
-    counts: &grouped::Counts<'_>,
-) -> Statement {
-    let lhs = sides[0].sql();
-    let rhs = sides[1].sql();
-    let sql = match &join.matching {
-        None => grouped::join_aggregate_fetch(
-            &lhs,
-            &rhs,
-            hist_samples_table,
-            join.grouping.as_ref(),
-            grid,
-            join.op,
-            join.bin,
-            join.bool_modifier,
-            counts,
-        ),
-        // Part 5: S3c, its sides in (many, one) order.
-        Some(spec) => {
-            let (many, one) = spec.many_one(&lhs, &rhs);
-            grouped::match_aggregate_fetch(
-                many,
-                one,
-                hist_samples_table,
-                join.grouping.as_ref(),
-                grid,
-                join.op,
-                join.bin,
-                join.bool_modifier,
-                spec,
-                counts,
-            )
-        }
-    };
-    let forms = match sides {
-        [l, r] => Forms::Two(l.form.form(), r.form.form()),
-        _ => Forms::One(sides[0].form.form()),
-    };
-    built(
-        cq,
-        Statement::new(
-            sql,
-            Facts::given(Some(ChargeRule::Every), forms, LabelSource::Rows)
-                .computing(sides.iter().map(|side| side.spec.func)),
-        ),
-    )
-}
-
-/// Issue #989 step P2: an S3c node's verdict at one step, over its sides
-/// as their fallbacks name them. Uncharged: its one row is no sample.
-pub(in crate::metrics) fn match_verdict(
-    cq: &CompiledQuery<'_>,
-    spec: &super::grouped::MatchSpec,
-    bin: super::grouped::JoinOp,
-    sides: &[NodeSide<'_>],
-    at: Grid,
-) -> Statement {
-    let (lhs, rhs) = (sides[0].sql(), sides[1].sql());
-    let (many, one) = spec.many_one(&lhs, &rhs);
-    let sql = grouped::match_verdict_fetch(many, one, at, bin, spec);
-    built(
-        cq,
-        Statement::new(
-            sql,
-            Facts::given(
-                None,
-                Forms::Two(sides[0].form.form(), sides[1].form.form()),
-                LabelSource::Rows,
-            )
-            .computing(sides.iter().map(|side| side.spec.func)),
-        ),
-    )
 }
 
 /// A routed read, its form chosen and written in one call, for tests.
@@ -1013,7 +894,7 @@ fn built(cq: &CompiledQuery<'_>, mut stmt: Statement) -> Statement {
 mod tests {
     use pulsus_model::Fingerprint;
 
-    use super::super::grouped::{PushedRangeFn, RangeAggOp};
+    use super::super::grouped::{BuiltLeaves, PushedRangeFn, RangeAggOp};
     use super::*;
 
     fn t2() -> Tenant {
@@ -1035,8 +916,6 @@ mod tests {
             later_ms: Some(0),
         }
     }
-
-    type Want = (ReadShape, Option<ChargeRule>, Forms, LabelSource);
 
     /// **T63a-2**: each constructor binds its row's facts (plan §2.2), and
     /// its text is the wrapped builder's for the same inputs. **T63c-3**
@@ -1218,15 +1097,11 @@ mod tests {
         // Issue #989 step P8a: an aggregate's statement, its series read from
         // the table sent beside it.
         let folded = stages::FoldSql {
+            grid: grid(),
             side: grouped::SideSql {
                 tenant: &case_tenant,
                 samples_table: "s",
-                labels_table: "l",
-                series: grouped::SideSeries::Table {
-                    name: names::TableName::Lhs,
-                    ids: "",
-                },
-                metric_name: "m",
+                table: names::TableName::Lhs,
                 func: PushedRangeFn::Rate,
                 range_ms: 300_000,
                 scale: None,
@@ -1234,10 +1109,12 @@ mod tests {
                 window: (1_000, 2_000),
                 level: None,
             },
+            pair: None,
             op: RangeAggOp::Sum,
             steps: &ScalarSteps::NONE,
             hist_samples_table: "h",
             hist_parts: None,
+            built: None,
         };
         row(
             "fold",
@@ -1259,7 +1136,7 @@ mod tests {
                 &cq,
                 &stages::FoldSql {
                     side: grouped::SideSql {
-                        series: grouped::SideSeries::Table { name, ids: "" },
+                        table: name,
                         ..folded.side
                     },
                     ..folded
@@ -1275,10 +1152,8 @@ mod tests {
             assert_eq!(text.matches("FROM ids_").count(), 3, "{text}");
         }
 
-        // Review r1 finding 2: a node's statement is built from the node's
-        // own inputs; its text is the builder's for the same inputs. Review
-        // r2 finding 1: each side is given once, as a `NodeSide`; the text
-        // here is the builder's over a side named, apart, by the same form.
+        // Issue #989 step P8b: a pair, of one read and of two, the second at a
+        // level: each read's series are a table's.
         let level = grouped::LevelRead {
             use_: pulsus_promql::RollupUse::Counter,
             table: "metric_samples_60s",
@@ -1287,148 +1162,40 @@ mod tests {
             built: None,
             markers_hi: 2_000,
         };
-        let spec = SideSpec {
-            func: PushedRangeFn::Rate,
-            range_ms: 300_000,
-            scale: None,
-            grid: grid(),
-            metric_name: "m",
-        };
-        let side = |series| grouped::SideSql {
-            tenant: &case_tenant,
-            samples_table: "s",
-            labels_table: "l",
-            series,
-            metric_name: "m",
-            func: PushedRangeFn::Rate,
-            range_ms: 300_000,
-            scale: None,
-            grid: grid(),
-            window: (1_000, 2_000),
+        let sent = |name| Form::Table { name };
+        let (first, second) = (names::TableName::Lhs, names::TableName::Rhs);
+        let own_leaf = grouped::SideSql {
+            table: second,
             level: Some(level),
+            ..folded.side
         };
-        let raw = |series| grouped::SideSql {
-            level: None,
-            ..side(series)
-        };
-        let node_side =
-            |form, level| NodeSide::new(form, "IDS", &cq, "s", "l", &spec, (1_000, 2_000), level);
-        let counts = grouped::Counts::default();
-
-        let join_side = |metric_name: &str| super::super::grouped::JoinSide {
-            func: PushedRangeFn::Rate,
-            selector: 0,
-            metric_name: metric_name.to_string(),
-            range_ms: 300_000,
-            scale: None,
-            grid: grid(),
-            arm: super::super::grouped::Arm::Raw,
-        };
-        let join = super::super::grouped::JoinShape {
-            op: RangeAggOp::Sum,
-            grouping: None,
-            bin: crate::metrics::grouped::JoinOp::of(pulsus_promql::BinOp::Add)
-                .expect("a pushed operator"),
-            bool_modifier: false,
-            lhs: join_side("a"),
-            rhs: join_side("b"),
-            matching: None,
-        };
-        let lhs = SideForm::Listed {
-            list: "L".to_string(),
-            members: "M".to_string(),
-        };
-        let rhs = SideForm::Lookup;
-        let text = grouped::join_aggregate_fetch(
-            &side(lhs.series("IDS")),
-            &raw(rhs.series("IDS")),
-            "h",
-            None,
-            grid(),
-            RangeAggOp::Sum,
-            crate::metrics::grouped::JoinOp::of(pulsus_promql::BinOp::Add)
-                .expect("a pushed operator"),
-            false,
-            &counts,
-        );
-        row(
-            "node, a join of a listed level side and a raw side",
-            node(
-                &cq,
-                &join,
-                &[node_side(&lhs, Some(level)), node_side(&rhs, None)],
-                "h",
-                grid(),
-                &counts,
-            ),
+        for (name, leaf, forms) in [
+            ("pair of one read", None, one(sent(first))),
             (
-                Series,
-                Some(ChargeRule::Every),
-                Forms::Two(Inline, Lookup),
-                Rows,
+                "pair of two reads",
+                Some(own_leaf),
+                Forms::Two(sent(first), sent(second)),
             ),
-            text,
-        );
-        // Issue #989 step 8 (U8-4): the raw side's IDs written where its
-        // lookup was: the statement records the raw side `Inline`.
-        let ids = SideForm::ListedIds {
-            list: "'7', '8'".to_string(),
-        };
-        let text = grouped::join_aggregate_fetch(
-            &side(lhs.series("IDS")),
-            &raw(ids.series("IDS")),
-            "h",
-            None,
-            grid(),
-            RangeAggOp::Sum,
-            crate::metrics::grouped::JoinOp::of(pulsus_promql::BinOp::Add)
-                .expect("a pushed operator"),
-            false,
-            &counts,
-        );
-        row(
-            "node, a join of a listed level side and a listed raw side",
-            node(
-                &cq,
-                &join,
-                &[node_side(&lhs, Some(level)), node_side(&ids, None)],
-                "h",
-                grid(),
-                &counts,
-            ),
-            (
-                Series,
-                Some(ChargeRule::Every),
-                Forms::Two(Inline, Inline),
-                Rows,
-            ),
-            text,
-        );
-        // Issue #989 step P2: a verdict over a listed left side (step 8's
-        // `ListedIds`) and a looked-up right side: uncharged, each side's
-        // form as sent.
-        let spec_on = super::super::grouped::MatchSpec {
-            on: true,
-            labels: vec!["job".to_string()],
-            group: pulsus_promql::Group::OneToOne,
-        };
-        let at = grid().point(0);
-        let verdict_sides = [node_side(&ids, None), node_side(&SideForm::Lookup, None)];
-        let bin = crate::metrics::grouped::JoinOp::of(pulsus_promql::BinOp::Div)
-            .expect("a pushed operator");
-        let text = grouped::match_verdict_fetch(
-            &verdict_sides[0].sql(),
-            &verdict_sides[1].sql(),
-            at,
-            bin,
-            &spec_on,
-        );
-        row(
-            "verdict, a listed raw side and a looked-up side",
-            match_verdict(&cq, &spec_on, bin, &verdict_sides, at),
-            (Series, None, Forms::Two(Inline, Lookup), Rows),
-            text,
-        );
+        ] {
+            let paired = stages::FoldSql {
+                pair: Some(stages::PairSql {
+                    second: leaf,
+                    op: crate::metrics::grouped::JoinOp::of(pulsus_promql::BinOp::Add)
+                        .expect("a pushed operator"),
+                    bool_modifier: false,
+                    one_is_left: None,
+                    checked: true,
+                    adds: false,
+                }),
+                ..folded
+            };
+            row(
+                name,
+                fold(&cq, &paired),
+                (Samples, Some(ChargeRule::Runs), forms, List),
+                stages::fold_statement(&paired),
+            );
+        }
         let tables = routed::RoutedTables {
             level: "metric_samples_60s",
             samples: "s",
@@ -1527,6 +1294,8 @@ mod tests {
         );
         assert!(failures.is_empty(), "T63a-2:\n{}", failures.join("\n"));
     }
+
+    type Want = (ReadShape, Option<ChargeRule>, Forms, LabelSource);
 
     /// **T63a-1**: only `render` makes a statement; the engine's PromQL
     /// entries take a meter or a statement, and every transport entry
@@ -1737,13 +1506,11 @@ mod tests {
     /// them. A branch added later needs a row here.
     #[test]
     fn t64_9_every_builder_branch_passes_the_check() {
-        use super::super::grouped::{Arm, JoinShape, JoinSide, MatchSpec};
         use crate::metrics::compiled::tests::{TEST_GRID, compiled_for};
         use crate::metrics::matcher::{DataWindow, LabelMatcher, MatchOp};
-        use grouped::{BuiltCut, Counts, LevelRead};
+        use grouped::{BuiltCut, LevelRead};
         use names::Set;
-        use pulsus_model::LabelSet;
-        use pulsus_promql::{BinOp, Group};
+        use pulsus_promql::BinOp;
         use series_where::SeriesTables;
         let quantile = super::super::grouped::Phi::of(0.9).expect("a quantile");
         const NOW_MS: i64 = 1_765_000_000_000;
@@ -1846,19 +1613,8 @@ mod tests {
         };
         let (samples, hists, labels_table) =
             ("metric_samples", "metric_hist_samples", "metric_labels");
-        let first_labels = LabelSet::from_verbatim([
-            ("job".to_string(), "x".to_string()),
-            ("i".to_string(), "a".to_string()),
-        ]);
-        let second_labels = LabelSet::from_verbatim([
-            ("job".to_string(), "x".to_string()),
-            ("i".to_string(), "b".to_string()),
-        ]);
         let (one_fp, two, three) = (fps(1), fps(2), fps(3));
-        let pairs: Vec<(FpLiteral, &LabelSet)> =
-            vec![(two[0], &first_labels), (two[1], &second_labels)];
         let list = sample::render_fingerprint_list(&two);
-        let known_members = grouped::members_known(&pairs);
         let (lo, hi) = (NOW_MS - 300_000, NOW_MS);
         let rw = (lo - 300_000, hi);
         let other = routed::hist_part(
@@ -1897,13 +1653,6 @@ mod tests {
                     lookback_ms: 300_000,
                     later_ms: Some(0),
                 }
-            };
-            let spec = |name: &'static str, func: PushedRangeFn| SideSpec {
-                func,
-                range_ms: 300_000,
-                scale: None,
-                grid,
-                metric_name: name,
             };
             for (tn, tenant) in &tenants {
                 let cq = compiled_for(&TEST_GRID, tenant);
@@ -1986,27 +1735,28 @@ mod tests {
                     window,
                     &matcher_sets[1].1,
                 );
-                let fold_sql = |op, func, level| stages::FoldSql {
-                    side: grouped::SideSql {
+                let fold_sql = |op, func, level| {
+                    let side = grouped::SideSql {
                         tenant,
                         samples_table: samples,
-                        labels_table,
-                        series: grouped::SideSeries::Table {
-                            name: names::TableName::Lhs,
-                            ids: "",
-                        },
-                        metric_name: "m_total",
+                        table: names::TableName::Lhs,
                         func,
                         range_ms: 300_000,
                         scale: None,
                         grid,
                         window: rw,
                         level,
-                    },
-                    op,
-                    steps: &ScalarSteps::NONE,
-                    hist_samples_table: hists,
-                    hist_parts: None,
+                    };
+                    stages::FoldSql {
+                        grid,
+                        side,
+                        pair: None,
+                        op,
+                        steps: &ScalarSteps::NONE,
+                        hist_samples_table: hists,
+                        hist_parts: None,
+                        built: BuiltLeaves::of_sides(grid, &[Some(side)]),
+                    }
                 };
                 let nameless_ids =
                     series::nameless_ids_query(tenant, indexed, &matcher_sets[1].1, window);
@@ -2172,9 +1922,8 @@ mod tests {
                         }
                     }
                 }
-                // Level nodes, joins and matches, through `node`. The
-                // histogram count as exec.rs builds it: a node with a level
-                // side always counts its own part (its form's `count_set`),
+                // Level nodes and pairs. The histogram count as exec.rs
+                // builds it: a node with a level always counts its own part,
                 // alone or with another selector's; a node with none counts
                 // nothing, or the others' parts.
                 let level = |built: bool| LevelRead {
@@ -2220,71 +1969,35 @@ mod tests {
                             );
                         }
                     }
-                    // Join and match sides: a level side listed or by its
-                    // lookup; a raw side by its lookup, or listed (builder
-                    // coverage). The built cut on a range grid only.
-                    let on_range = grid.points > 1;
-                    let listed_form = SideForm::Listed {
-                        list: list.clone(),
-                        members: known_members.clone(),
-                    };
-                    // P3b (T-P3b-7): a level side read from its table,
-                    // named by its place (`TableName::of_side`).
-                    let table_form = |i: usize| SideForm::Table {
-                        name: names::TableName::of_side(i),
-                    };
-                    let (table_l, table_r) = (table_form(0), table_form(1));
-                    let kinds: [(&str, &SideForm, bool, &str); 5] = [
-                        ("level Known", &listed_form, true, "m_total"),
-                        ("level Ids", &SideForm::Lookup, true, "m_total"),
-                        ("raw Known", &listed_form, false, "n_total"),
-                        ("raw Ids", &SideForm::Lookup, false, "n_total"),
-                        ("level Table", &table_l, true, "m_total"),
+                    // Pairs: each kind of match and of judging it, over one
+                    // read or two, each raw or at a level. The built cut on a
+                    // range grid only.
+                    let at_level = || Some(level(grid.points > 1));
+                    let matches = [
+                        ("one-to-one", None, false),
+                        ("group_left", Some(false), false),
+                        ("group_right", Some(true), false),
+                        ("group_left, two parts", Some(false), true),
+                        ("group_right, two parts", Some(true), true),
                     ];
-                    let (spec_m, spec_n) = (spec("m_total", func), spec("n_total", func));
-                    let join_side = |name: &str| JoinSide {
-                        func,
-                        selector: 0,
-                        metric_name: name.to_string(),
-                        range_ms: 300_000,
-                        scale: None,
-                        grid,
-                        arm: Arm::Raw,
-                    };
-                    for (ln, lform, llevel, lname) in kinds {
-                        for (rn, rform, rlevel, rname) in kinds {
-                            let rform = if rn == "level Table" { &table_r } else { rform };
-                            let (lf, llv, rf, rlv) = (lform, llevel, rform, rlevel);
-                            let lsp = if lname == "m_total" { &spec_m } else { &spec_n };
-                            let rsp = if rname == "m_total" { &spec_m } else { &spec_n };
-                            let sides = || {
-                                [
-                                    NodeSide::new(
-                                        lf,
-                                        &ids,
-                                        &cq,
-                                        samples,
-                                        labels_table,
-                                        lsp,
-                                        rw,
-                                        llv.then(|| level(on_range)),
-                                    ),
-                                    NodeSide::new(
-                                        rf,
-                                        &ids,
-                                        &cq,
-                                        samples,
-                                        labels_table,
-                                        rsp,
-                                        rw,
-                                        rlv.then(|| level(on_range)),
-                                    ),
-                                ]
-                            };
-                            let own: Vec<String> = [(lf, llv), (rf, rlv)]
+                    for (ln, first) in [("raw", None), ("level", at_level())] {
+                        for (rn, second) in [
+                            ("none", None),
+                            ("raw", Some(None)),
+                            ("level", Some(at_level())),
+                        ] {
+                            let one = fold_sql(RangeAggOp::Sum, func, first);
+                            let second = second.map(|level| grouped::SideSql {
+                                table: names::TableName::Rhs,
+                                level,
+                                ..one.side
+                            });
+                            let built = BuiltLeaves::of_sides(grid, &[Some(one.side), second]);
+                            let own: Vec<String> = [Some(one.side), second]
                                 .into_iter()
-                                .filter(|(_, lv)| *lv)
-                                .map(|(f, _)| routed::hist_part(f.count_set(&ids), rw))
+                                .flatten()
+                                .filter(|side| side.level.is_some())
+                                .map(|side| routed::hist_part(Set::Table(side.table), rw))
                                 .collect();
                             let forms = if own.is_empty() {
                                 raw_counts
@@ -2293,52 +2006,41 @@ mod tests {
                             };
                             for (cn, wo, wt) in forms {
                                 let parts = counts_of(&own, wo, wt);
-                                let counts = Counts {
-                                    hist_parts: parts.as_deref(),
-                                };
                                 for (bn, bin, bool_modifier) in [
                                     ("+", BinOp::Add, false),
                                     (">", BinOp::Gt, false),
                                     ("> bool", BinOp::Gt, true),
                                 ] {
-                                    let join = JoinShape {
-                                        op: RangeAggOp::Sum,
-                                        grouping: Some(grouping(false)),
-                                        bin: crate::metrics::grouped::JoinOp::of(bin)
-                                            .expect("a pushed operator"),
-                                        bool_modifier,
-                                        lhs: join_side(lname),
-                                        rhs: join_side(rname),
-                                        matching: None,
-                                    };
-                                    put(
-                                        format!("node Join {ln} {bn} {rn} {fname} {cn}"),
-                                        node(&cq, &join, &sides(), hists, grid, &counts),
-                                    );
-                                }
-                                for (gname, group) in [
-                                    ("one-to-one", Group::OneToOne),
-                                    ("group_left", Group::Left(vec!["role".into()])),
-                                    ("group_right", Group::Right(vec!["role".into()])),
-                                ] {
-                                    let join = JoinShape {
-                                        op: RangeAggOp::Sum,
-                                        grouping: None,
-                                        bin: crate::metrics::grouped::JoinOp::of(BinOp::Mul)
-                                            .expect("a pushed operator"),
-                                        bool_modifier: false,
-                                        lhs: join_side(lname),
-                                        rhs: join_side(rname),
-                                        matching: Some(MatchSpec {
-                                            on: true,
-                                            labels: vec!["i".into()],
-                                            group,
-                                        }),
-                                    };
-                                    put(
-                                        format!("node match {ln} {gname} {rn} {fname} {cn}"),
-                                        node(&cq, &join, &sides(), hists, grid, &counts),
-                                    );
+                                    for (gname, one_is_left, adds) in matches {
+                                        for checked in [false, true] {
+                                            put(
+                                                format!(
+                                                    "pair {ln} {bn} {rn} {gname} {checked} \
+                                                     {fname} {cn}"
+                                                ),
+                                                fold(
+                                                    &cq,
+                                                    &stages::FoldSql {
+                                                        pair: Some(stages::PairSql {
+                                                            second,
+                                                            op:
+                                                                crate::metrics::grouped::JoinOp::of(
+                                                                    bin,
+                                                                )
+                                                                .expect("a pushed operator"),
+                                                            bool_modifier,
+                                                            one_is_left,
+                                                            checked,
+                                                            adds,
+                                                        }),
+                                                        hist_parts: parts.as_deref(),
+                                                        built,
+                                                        ..one
+                                                    },
+                                                ),
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2399,12 +2101,9 @@ mod tests {
             failures.len(),
             failures.join("\n")
         );
-        // The matrix's size (plan §2.4: 2,908; P3b adds 1,056 table-form
-        // statements: 192 level ranges, 864 joins and matches; P5b's `group`
-        // adds 108; P8a writes an aggregate over a range function in one way,
-        // whatever its grouping and its lookup: 216 raw and 32 level for
-        // 1,068 and 480), so a dimension dropped later is seen.
-        assert_eq!(count, 3_180, "T64-9: the matrix's size");
+        // The matrix's size (P8b: 2,880 pairs), so a dimension dropped later
+        // is seen.
+        assert_eq!(count, 3_660, "T64-9: the matrix's size");
     }
 
     /// Each table's form, the left's first.
@@ -2713,12 +2412,9 @@ mod tests {
         );
     }
 
-    /// **Review r2, finding 1**: a pushed node's side is given once, so the
-    /// way its statement names the side's series and the form the statement
-    /// records cannot disagree. `node` takes neither a builder input nor a
-    /// form apart; a side's builder input is made in one place, `NodeSide`'s
-    /// own `impl`, its series from the side's form; and `NodeSide`'s fields
-    /// are private, so no caller sets one without the other.
+    /// **Review r2, finding 1**, since step P8b: what is read for a leaf of a
+    /// node is written in one place, from what the node says of its side and
+    /// the table that holds its series.
     #[test]
     fn a_node_side_is_given_once() {
         use crate::metrics::series::tests::metrics_product;
@@ -2727,40 +2423,10 @@ mod tests {
             .into_iter()
             .map(|(name, lines)| (name, code(&lines)))
             .collect();
-        let render = files
-            .iter()
-            .find(|(name, _)| name == "render/mod.rs")
-            .map(|(_, t)| t.as_str())
-            .expect("render/mod.rs");
         let mut failures = Vec::new();
-        let head = "pub(in crate::metrics) fn node(";
-        match render.find(head) {
-            None => failures.push(format!("render/mod.rs: no `{head}`")),
-            Some(at) => {
-                let sig = &render[at..at + render[at..].find('{').unwrap_or(0)];
-                for apart in ["SideSql", "SideForm"] {
-                    if sig.contains(apart) {
-                        failures.push(format!("`node` takes a `{apart}` apart: {sig}"));
-                    }
-                }
-                if !sig.contains("NodeSide") {
-                    failures.push(format!("`node` does not take `NodeSide`s: {sig}"));
-                }
-            }
-        }
-        match render.find("struct NodeSide") {
-            None => failures.push("render/mod.rs: no `struct NodeSide`".to_string()),
-            Some(at) => {
-                let body = &render[at..at + render[at..].find("\n}").unwrap_or(0)];
-                if body.lines().any(|l| l.trim_start().starts_with("pub")) {
-                    failures.push(format!("`NodeSide` has a public field:\n{body}"));
-                }
-            }
-        }
-        // Every place the product builds a side's builder input, but the
-        // builders' own module, which re-names a side it was given.
+        // Every place the product builds a leaf's input.
         let mut built = Vec::new();
-        for (name, text) in files.iter().filter(|(name, _)| name != "render/grouped.rs") {
+        for (name, text) in &files {
             for (at, _) in text.match_indices("SideSql {") {
                 let before = &text[text[..at].rfind('\n').map_or(0, |n| n + 1)..at];
                 if before.ends_with("struct ") {
@@ -2774,17 +2440,13 @@ mod tests {
                     .rev()
                     .find(|l| l.starts_with(|c: char| c.is_ascii_alphabetic()))
                     .unwrap_or("");
-                let fields = &text[at..at + text[at..].find('}').unwrap_or(0)];
-                let owned = name == "render/mod.rs"
-                    && item.starts_with("impl")
-                    && item.contains("NodeSide")
-                    && fields.contains("series: self.form.series(");
+                let owned = name == "render/mod.rs" && item.contains(" fn leaf_sql<");
                 built.push((format!("{name}:{line}"), owned));
             }
         }
         if built.len() != 1 || !built[0].1 {
             failures.push(format!(
-                "a side's builder input is built at {built:?}, want once, in `NodeSide`'s `impl`"
+                "a leaf's input is built at {built:?}, want once, in `leaf_sql`"
             ));
         }
         assert!(
@@ -2843,7 +2505,6 @@ mod tests {
                 "series_windows",
                 "value_text",
                 "value_parts",
-                "HISTOGRAM_SENTINEL_KEY",
                 "group_key_expression",
                 "range_window",
                 "kahan_inc",
@@ -2855,23 +2516,10 @@ mod tests {
                 "rank_columns",
                 "LevelRead",
                 "BuiltCut",
-                "SideSeries",
-                "Counts",
-                "members_known",
                 "SideSql",
                 "level_scan",
                 "level_steps",
-                "raw_gather_within",
-                "series_steps",
-                "members",
                 "group_key_over",
-                "HIST_N_SENTINEL_KEY",
-                "aggregate_over",
-                "hist_window",
-                "sides_histograms",
-                "MATCH_SENTINEL_KEY",
-                "match_aggregate_fetch",
-                "join_aggregate_fetch",
             ],
         ),
         (
@@ -2909,10 +2557,6 @@ mod tests {
                 "scope",
                 "has",
                 "has_decl",
-                "SideRole",
-                "FormKind",
-                "SideForm",
-                "side_form",
                 "Named",
                 "Form",
                 "LabelSource",
@@ -3141,7 +2785,7 @@ mod tests {
         if built == 0 {
             failures.push("(a) no `CompiledQuery` is built".to_string());
         }
-        // (b) 6.3a's constructors, the node's side, and the two statement
+        // (b) 6.3a's constructors, a node's leaf, and the two statement
         // choices the executor calls.
         for (name, ctors) in [
             (
@@ -3156,13 +2800,10 @@ mod tests {
                     "grouped",
                     "grouped_by_mem",
                     "fold",
-                    "node",
-                    "new",
+                    "leaf_sql",
                     "routed_as",
                     "routed_again",
                     "split_lookup",
-                    // Issue #989 step P2: the verdict.
-                    "match_verdict",
                 ][..],
             ),
             (
@@ -3232,15 +2873,13 @@ mod tests {
                 &[
                     "read_filled",
                     "read_selectors",
-                    "level_side",
-                    "concrete_raw_side",
+                    "level_leaf",
                     "concrete_fetch_plan",
                     "multi_fetch_plan",
-                    // Step 9b-3: the one stager, what its forms render,
-                    // and its declined nodes' reads.
+                    // Step 9b-3: the one stager and its declined nodes'
+                    // reads.
                     "stage_node",
                     "stage_form",
-                    "render_sides",
                     "write_fallbacks",
                     "read_listed_together",
                     "merged_listed_read",
@@ -3250,8 +2889,6 @@ mod tests {
                     "fetch_raw_again",
                     "grouped_statement",
                     "read_declined",
-                    // Issue #989 step P2: the verdict's sides.
-                    "render_verdict",
                     // Issue #989 step P9: the raw push's staging.
                     "stage_raw_again",
                     "raw_again",
@@ -3505,18 +3142,9 @@ mod tests {
             "mean_fold",
             "write_folded_points",
             "rank_columns",
-            "members_known",
             "level_scan",
             "level_steps",
-            "raw_gather_within",
-            "series_steps",
-            "members",
             "group_key_over",
-            "aggregate_over",
-            "hist_window",
-            "sides_histograms",
-            "match_aggregate_fetch",
-            "join_aggregate_fetch",
             "fold_statement",
             "sql_literal",
             "sql_text",
@@ -3577,13 +3205,12 @@ mod tests {
             "discovery_read",
             "name",
             "text",
-            "series",
             "from",
             "org",
         ];
         // Search X's signature pattern (plan §5), unchanged.
         let sig = regex::Regex::new(
-            r"->\s*(?:[a-z_]+::)*(String|&'static str|&'[a-z] str|&str|impl (?:std::fmt::)?Display[^{]*|Option<String>|Option<&'static str>|Vec<String>|Rendered|MultiSql|RoutedTables<[^>]*>|SideSeries<[^>]*>|\(String, bool\)|Result<String[^{]*|Result<Option<String>[^{]*|SeriesWhere|Option<\(Vec<SelectorId>, String\)>|Cow<[^>]*str>|Box<str>)\s*(\{|where)",
+            r"->\s*(?:[a-z_]+::)*(String|&'static str|&'[a-z] str|&str|impl (?:std::fmt::)?Display[^{]*|Option<String>|Option<&'static str>|Vec<String>|Rendered|MultiSql|RoutedTables<[^>]*>|\(String, bool\)|Result<String[^{]*|Result<Option<String>[^{]*|SeriesWhere|Option<\(Vec<SelectorId>, String\)>|Cow<[^>]*str>|Box<str>)\s*(\{|where)",
         )
         .expect("a pattern");
         let head = regex::Regex::new(r"^\s*(pub(\([^)]*\))? )?(const )?(async )?fn ([a-z_0-9]+)")

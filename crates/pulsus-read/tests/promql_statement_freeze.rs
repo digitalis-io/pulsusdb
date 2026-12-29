@@ -309,7 +309,7 @@ fn render() -> String {
                 // Issue #579: ONE statement per node, over both tables.
                 // Issue #989 step P8a: its series, numbered, are in the
                 // table sent beside it.
-                (Some(stage::Stage::Range(shape)), Some(name)) => {
+                (Some(stage::Stage::Range(shape)), Some(_)) => {
                     out.push_str(&format!(
                         "-- pushed op={:?} func={:?} grouping={:?}\n",
                         shape.op, shape.func, shape.grouping
@@ -317,15 +317,11 @@ fn render() -> String {
                     emit(
                         &mut out,
                         &render::stages::fold_statement(&render::stages::FoldSql {
+                            grid: shape.grid,
                             side: render::grouped::SideSql {
                                 tenant: &no_tenant(),
                                 samples_table: SAMPLES,
-                                labels_table: "metric_labels",
-                                series: render::grouped::SideSeries::Table {
-                                    name: render::names::TableName::Lhs,
-                                    ids: "",
-                                },
-                                metric_name: name,
+                                table: render::names::TableName::Lhs,
                                 func: shape.func,
                                 range_ms: shape.range_ms,
                                 scale: None,
@@ -333,10 +329,12 @@ fn render() -> String {
                                 window: (lo, hi),
                                 level: None,
                             },
+                            pair: None,
                             op: shape.op,
                             steps: &pulsus_read::metrics::grouped::ScalarSteps::NONE,
                             hist_samples_table: HIST,
                             hist_parts: None,
+                            built: None,
                         }),
                     );
                 }

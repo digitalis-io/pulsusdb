@@ -11,9 +11,9 @@ use pulsus_promql::{QueryPlan, SelectorId, SelectorSpec};
 
 use super::compiled::CompiledQuery;
 use super::exec::MetricsEngine;
-use super::grouped::RangeShape;
 use super::labels::{FallbackReason, LabelledResolution, MetricGroups, MultiMetricResolution};
 use super::matcher::{DataWindow, LabelMatcher};
+use super::series_table::{Numbered, Wanted};
 use super::shape::Candidates;
 use crate::logql::error::{ReadError, TooBroadReason};
 
@@ -27,7 +27,7 @@ pub(super) struct SeriesPlans {
     /// Why a miss keeps its lookup inside its read.
     inside: HashMap<SelectorId, &'static str>,
     /// A range node's series that the label cache could not list, looked up.
-    numbered: HashMap<SelectorId, super::series_table::SeriesTable>,
+    numbered: HashMap<SelectorId, Numbered>,
     /// The refusal of a selector whose name matchers cannot be evaluated,
     /// raised at its turn.
     refused: HashMap<SelectorId, ReadError>,
@@ -139,16 +139,6 @@ pub(super) enum Naming {
     Lookup(String),
 }
 
-impl Naming {
-    /// How many series it lists; `None` for a lookup.
-    pub(super) fn listed_len(&self) -> Option<usize> {
-        match self {
-            Naming::Listed(pairs) => Some(pairs.len()),
-            Naming::Lookup(_) => None,
-        }
-    }
-}
-
 /// [`Naming`]'s kind and list, borrowed from the selector (P4a2).
 pub(super) enum NamingRef<'a> {
     Listed(&'a [(Fingerprint, LabelSet)]),
@@ -220,7 +210,7 @@ pub(super) struct SelectorSeries<'s> {
     naming: LabelledResolution,
     replaced: &'s HashMap<SelectorId, LabelledResolution>,
     inside: &'s HashMap<SelectorId, &'static str>,
-    numbered: Option<super::series_table::SeriesTable>,
+    numbered: Option<Numbered>,
 }
 
 impl SeriesPlans {
@@ -257,13 +247,6 @@ impl SelectorSeries<'_> {
         }
     }
 
-    /// Issue #989 step 7: whether the read's list is every series the
-    /// label cache holds for the metric (part W); false for a lookup. The
-    /// one reader of that fact.
-    pub(super) fn naming_whole(&self) -> bool {
-        matches!(self.naming, LabelledResolution::Series { whole: true, .. })
-    }
-
     /// The `info()` cap's input: how many series the first answer lists.
     /// An `info()` selector keeps its lookup inside (`split`), so its first
     /// answer is its naming.
@@ -295,8 +278,9 @@ impl SelectorSeries<'_> {
         }
     }
 
-    /// A range node's series, looked up.
-    pub(super) fn take_numbered(&mut self) -> Option<super::series_table::SeriesTable> {
+    /// The series of a node of stages, looked up or numbered from the cache
+    /// for a window that ends ahead of now.
+    pub(super) fn take_numbered(&mut self) -> Option<Numbered> {
         self.numbered.take()
     }
 
@@ -411,7 +395,7 @@ pub(super) struct ByIndex {
     pub cap: u64,
     pub window: (i64, i64),
     /// Issue #989 step P8a: its series, looked up for a range node.
-    pub numbered: Option<super::series_table::SeriesTable>,
+    pub numbered: Option<Numbered>,
 }
 
 /// Issue #980 part 2: the most series statement 1 lists; past it the
@@ -592,13 +576,13 @@ impl MetricsEngine {
         }
     }
 
-    /// A node's series, numbered as its lookup's rows arrive.
+    /// A selector's series, numbered as its lookup's rows arrive.
     async fn numbered(
         &self,
-        shape: &RangeShape,
+        wanted: Wanted<'_>,
         stmt: &super::render::Statement,
-    ) -> Result<super::series_table::SeriesTable, ReadError> {
-        let mut table = super::series_table::Numbering::new(shape.grouping.as_ref(), 0);
+    ) -> Result<Numbered, ReadError> {
+        let mut table = wanted.numbering(0);
         self.fetch_lookup_each::<super::rows::NodeSeriesRow>(stmt, |row| {
             let labels = row.key.iter().map(|(k, v)| (k.as_str(), v.as_str()));
             table.meet(&row.metric_name, row.fingerprint, labels);
@@ -612,9 +596,8 @@ impl MetricsEngine {
     /// cannot list (a `SqlFallback` resolution), statement 1 — the series'
     /// IDs and labels alone — sent before its read, and its rows put in
     /// place of the miss, so the selector is read as a cache hit reads.
-    /// Not for an `info()` selector, a raw side of a pushed range or join
-    /// aggregate (that statement reads the ID statement whatever the cache
-    /// holds), or a selector the cache holds more than
+    /// Not for an `info()` selector, or a selector of its own that the cache
+    /// holds more than
     /// [`SPLIT_LOOKUP_MAX_HELD`] series for. The statements go out
     /// together. Each miss replaced is kept in `series.replaced`, and why each
     /// other miss keeps the lookup inside its read in `series.inside`.
@@ -626,14 +609,15 @@ impl MetricsEngine {
         window_of: impl Fn(&SelectorSpec) -> DataWindow,
         mut explain: Option<&mut super::explain::Trace>,
     ) -> Result<(), ReadError> {
-        let (plan, arms, now_ms) = (&cq.plan, &cq.route.arms, cq.now_ms);
+        let (plan, now_ms) = (&cq.plan, cq.now_ms);
         let mut lookups: Vec<(SelectorId, super::render::Statement)> = Vec::new();
         let mut node_lookups: Vec<(SelectorId, super::render::Statement)> = Vec::new();
         for (id, sel) in plan.selectors.iter().enumerate() {
-            // Issue #989 step P8a: a range node's series are looked up
-            // whatever their number, but where the label cache lists them.
-            let node = candidates.range_owner(id);
-            if let (Some(shape), Some(Slot::Index)) = (node, series.slots.get(id)) {
+            // Issue #989 steps P8a and P8b: the series of a node of stages are
+            // looked up whatever their number, but where the label cache lists
+            // them.
+            let wanted = candidates.wanted(id);
+            if let (Some(wanted), Some(Slot::Index)) = (wanted, series.slots.get(id)) {
                 let r_sql = super::render::series::nameless_resolution_query(
                     cq.tenant(),
                     self.series_tables(),
@@ -641,7 +625,8 @@ impl MetricsEngine {
                     window_of(sel),
                     self.limits().cache_max_series(),
                 );
-                let stmt = super::render::node_lookup(cq, &r_sql, true, shape.grouping.as_ref());
+                let labels = wanted.looked_up();
+                let stmt = super::render::node_lookup(cq, &r_sql, true, labels.as_deref());
                 if let Some(trace) = explain.as_mut() {
                     trace.lookup(id, &stmt);
                 }
@@ -656,10 +641,6 @@ impl MetricsEngine {
             };
             if sel.info_family {
                 series.inside.insert(id, "info()");
-                continue;
-            }
-            if node.is_none() && candidates.owns_raw_side(id, arms) {
-                series.inside.insert(id, "pushed raw aggregate");
                 continue;
             }
             let window = window_of(sel);
@@ -679,7 +660,7 @@ impl MetricsEngine {
                     end_ms: now_ms,
                 };
                 let cap = self.resolver.config.cache_max_series;
-                let found = if let Some(shape) = node {
+                let found = if let Some(wanted) = wanted {
                     let table = self.resolver.resident_each_upto(
                         self.access,
                         cq.tenant(),
@@ -689,10 +670,7 @@ impl MetricsEngine {
                         REASK_MAX_CANDIDATES,
                         usize::try_from(cap).unwrap_or(usize::MAX),
                         |index, ids| {
-                            let mut table = super::series_table::Numbering::new(
-                                shape.grouping.as_ref(),
-                                ids.len(),
-                            );
+                            let mut table = wanted.numbering(ids.len());
                             for &series in ids {
                                 let labels = index.label_pairs(series);
                                 table.meet("", index.fingerprint(series), labels);
@@ -728,7 +706,7 @@ impl MetricsEngine {
                     continue;
                 }
             }
-            if let Some(shape) = node {
+            if let Some(wanted) = wanted {
                 let r_sql = super::render::series::historical_resolution_query(
                     cq.tenant(),
                     &self.config.series_table,
@@ -737,7 +715,8 @@ impl MetricsEngine {
                     window,
                     &sel.matchers,
                 );
-                let stmt = super::render::node_lookup(cq, &r_sql, false, shape.grouping.as_ref());
+                let labels = wanted.looked_up();
+                let stmt = super::render::node_lookup(cq, &r_sql, false, labels.as_deref());
                 if let Some(trace) = explain.as_mut() {
                     trace.lookup(id, &stmt);
                 }
@@ -808,8 +787,8 @@ impl MetricsEngine {
                     .map(|(_, stmt)| self.fetch_lookup::<super::rows::SeriesRow>(stmt)),
             ),
             join_all(node_lookups.iter().map(|(id, stmt)| {
-                let shape = candidates.range_owner(*id).expect("a node's lookup");
-                self.numbered(shape, stmt)
+                let wanted = candidates.wanted(*id).expect("a node's lookup");
+                self.numbered(wanted, stmt)
             })),
         )
         .await;
@@ -1075,12 +1054,11 @@ mod tests {
     }
 
     /// The accessors of a selector's series, as its consumers call them.
-    const ACCESSORS: [&str; 5] = [
+    const ACCESSORS: [&str; 4] = [
         "info_first_answer_len(",
         ".note(",
         "basis_listed(",
         "naming_ref(",
-        "naming_whole(",
     ];
 
     /// **S3-8 (U3-2)**: each consumer of a selector's series reads one
@@ -1130,14 +1108,12 @@ mod tests {
                 }
             }
         }
-        // exec.rs: no map read, the threshold compared once, one refusal.
+        // exec.rs: no map read, one refusal.
         let exec = file("exec.rs");
         for (token, want) in [
             (".replaced(", 0),
             (".inside(", 0),
             ("take_naming(", 0),
-            // Step 6.2a: the threshold is compared inside `names::side_form`.
-            ("RAW_JOIN_LISTED_AT_MOST", 0),
             ("TooBroadReason::InfoCardinality {", 1),
         ] {
             if count(exec, token) != want {
@@ -1147,21 +1123,9 @@ mod tests {
                 ));
             }
         }
-        let names = file("render/names.rs");
-        let side_form = find(names, 0, |l| l.starts_with("pub fn side_form("))
-            .map_or(&[][..], |at| block(names, at));
-        let threshold = "RAW_JOIN_LISTED_AT_MOST";
-        if count(side_form, threshold) != 1 {
-            failures.push(format!(
-                "names.rs: `{threshold}` {} in `fn side_form`, want 1",
-                count(side_form, threshold)
-            ));
-        }
         // Each consumer's block calls its own accessor once and no other
-        // (step 4.1: the consumers sit in `Trace::series`, `choose`,
-        // `level_side` and the read loop's `Shape` arms; step 4.2: the raw
-        // range and join arms read through `concrete_raw_side`, and call no
-        // accessor themselves).
+        // (step 4.1: the consumers sit in `Trace::series`, `choose` and the
+        // read loop's `Shape` arms).
         let shape = file("shape.rs");
         let explain = file("explain.rs");
         let start =
@@ -1170,7 +1134,7 @@ mod tests {
             |anchor: &str| find(exec, start, |l| l.starts_with(anchor)).map(|at| (exec, at));
         // A consumer's block: its file's lines and where it starts.
         type Block<'a> = Option<(&'a Vec<String>, usize)>;
-        let consumers: [(&str, Block<'_>, &[&str]); 7] = [
+        let consumers: [(&str, Block<'_>, &[&str]); 4] = [
             (
                 "info cap",
                 in_exec("if sel.info_family"),
@@ -1187,22 +1151,12 @@ mod tests {
                 find(shape, 0, |l| l.starts_with("pub(super) fn choose")).map(|at| (shape, at)),
                 &["naming_ref("],
             ),
+            // A node's leaf at a level reads no accessor.
             (
-                "level side",
-                find(exec, 0, |l| l.starts_with("fn level_side(")).map(|at| (exec, at)),
-                // Issue #989 step P9: part W's fact, for its raw push. Step
-                // 9b-3: the count is `Naming::listed_len`'s.
-                &["naming_whole("],
+                "level leaf",
+                find(exec, 0, |l| l.starts_with("fn level_leaf(")).map(|at| (exec, at)),
+                &[],
             ),
-            (
-                "raw side",
-                find(exec, 0, |l| l.starts_with("fn concrete_raw_side(")).map(|at| (exec, at)),
-                // Issue #989 step 7: part W's fact.
-                &["naming_whole("],
-            ),
-            // The arms themselves read no accessor.
-            ("range side", in_exec("Shape::RawRange {"), &[]),
-            ("join side", in_exec("Shape::RawJoinSide {"), &[]),
         ];
         for (consumer, at, own) in consumers {
             let Some((lines, at)) = at else {

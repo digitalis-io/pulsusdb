@@ -272,6 +272,7 @@ impl Stage {
                 grouping: grouping.cloned(),
                 grid,
                 range_ms,
+                scale: range_scale(func, selector),
                 instant,
                 arm: asked.arm(selector.id),
             }));
@@ -362,6 +363,7 @@ impl Stage {
                     op,
                     grouping: grouping.cloned(),
                     bin,
+                    drops_metadata: operator.changes_metric_schema(),
                     bool_modifier: *bool_modifier,
                     lhs,
                     rhs,
