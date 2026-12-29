@@ -6983,10 +6983,9 @@ async fn t_p7a_l9_a_join_compares_numbers() {
             format!("{function}(b[{span}])"),
         )
     };
-    // The reads of a level's table and of the samples, one a side.
-    const SAMPLES: (usize, usize) = (0, 2);
-    const LEVEL: (usize, usize) = (2, 0);
-    const ONE_OF_EACH: (usize, usize) = (1, 1);
+    // Whether `a` and `b` are each read from a level.
+    const SAMPLES: [bool; 2] = [false, false];
+    const LEVEL: [bool; 2] = [true, true];
     let mut asked = Vec::new();
     for (function, equal) in [("last_over_time", readings), ("rate", rates)] {
         let (left, right) = both(function, "3m");
@@ -7012,10 +7011,14 @@ async fn t_p7a_l9_a_join_compares_numbers() {
     for (pair, read, equal) in [
         (format!("{last_left} == {last_right}"), LEVEL, readings),
         (format!("{rate_left} == {rate_right}"), LEVEL, rates),
-        (format!("{rate_left} == irate(b[301m])"), ONE_OF_EACH, rates),
+        (
+            format!("{rate_left} == irate(b[301m])"),
+            [true, false],
+            rates,
+        ),
         (
             format!("irate(a[301m]) == {rate_right}"),
-            ONE_OF_EACH,
+            [false, true],
             rates,
         ),
     ] {
@@ -7031,12 +7034,23 @@ async fn t_p7a_l9_a_join_compares_numbers() {
             ask(&off, &tenant, query, window)
         );
         let sent = pushed.pushed().join("\n");
-        let from = sent
-            .lines()
-            .filter(|line| line.contains("FROM metric_samples"));
-        let (at_level, raw): (Vec<&str>, Vec<&str>) = from.partition(|line| reads_a_level(line));
-        if (at_level.len(), raw.len()) != *read {
-            failures.push(format!("{query} at {window:?}: read {at_level:?}, {raw:?}"));
+        let lines: Vec<&str> = sent.lines().collect();
+        // Each read's metric, by the series the line after its table lists.
+        let mut reads: Vec<(&str, bool)> = lines
+            .windows(2)
+            .filter(|pair| pair[0].contains("FROM metric_samples"))
+            .map(|pair| {
+                let metric = match (pair[1].contains("098100"), pair[1].contains("098200")) {
+                    (true, false) => "a",
+                    (false, true) => "b",
+                    _ => pair[1],
+                };
+                (metric, reads_a_level(pair[0]))
+            })
+            .collect();
+        reads.sort_unstable();
+        if reads != [("a", read[0]), ("b", read[1])] {
+            failures.push(format!("{query} at {window:?}: read {reads:?}"));
         }
         let times = if window.step_ms == 0 {
             // An instant's answer holds no time of its own.

@@ -14673,16 +14673,20 @@ fn p9_parts<'b>(block: &'b str, prefix: &str) -> Vec<&'b str> {
 /// Whether `change` is `base` but for the aggregates over `rate`, which step
 /// P8a writes: each is one part for one, called `other` or a raw push in the
 /// base's lines; but for the explain's line for an aggregate over an
-/// aggregate, which the base read in without a word; and but for the reason of
-/// the one read in, which step P7a's questions ask as an operation.
-fn p9_alike_beside_ranges(base: &[&str], change: &[&str]) -> bool {
+/// aggregate, which the base read in without a word; and, where step P7a asks
+/// the read in as an operation (`rewritten`), but for its reason.
+fn p9_alike_beside_ranges(base: &[&str], change: &[&str], rewritten: bool) -> bool {
     let mut left = base.to_vec();
     let mut ranges = 0;
     for part in change {
-        let asked_of_base = part.replace("declined: Operator", "declined: RangeFunction");
+        let asked_of_base = if rewritten {
+            part.replace("declined: Operator", "declined: RangeFunction")
+        } else {
+            part.to_string()
+        };
         let found = left
             .iter()
-            .position(|before| before == part || **before == asked_of_base);
+            .position(|before| *before == *part || **before == asked_of_base);
         match found {
             Some(at) => drop(left.remove(at)),
             None if part.contains(" range push:") => ranges += 1,
@@ -14818,6 +14822,9 @@ async fn t_p9_9_each_case_against_the_base() {
         if (status(&hb), &hb[2], &hb[3]) != (status(&hw), &hw[2], &hw[3]) {
             failures.push(format!("{key}: base {hb:?}, change {hw:?}"));
         }
+        let rewritten = P9_CASES
+            .iter()
+            .any(|case| case.0 == id && case.1.contains("unless vector(0)"));
         for prefix in [
             "explain_only",
             "eo_stage",
@@ -14826,7 +14833,7 @@ async fn t_p9_9_each_case_against_the_base() {
             "explain_phase\t0\t",
         ] {
             let (before, change) = (p9_parts(base_block, prefix), p9_parts(want_block, prefix));
-            if !p9_alike_beside_ranges(&before, &change) {
+            if !p9_alike_beside_ranges(&before, &change, rewritten) {
                 failures.push(format!(
                     "{key}: `{prefix}` lines differ from the base's: {before:?} / {change:?}"
                 ));
