@@ -124,11 +124,16 @@
 //! the markers after it moved. 42,635 bytes became 40,576, and the digest
 //! moved from `8fbf6019…` to `7f663927…`.
 //!
+//! Issue #989 step P8a2 writes an aggregate over a plain metric from the same
+//! stages: the four grouped statements are that statement, and the markers
+//! after them moved. 40,588 bytes became 41,845, and the
+//! digest moved from `102dd1e2…` to `042cf797…`.
+//!
 //! # Every boundary in this golden is writer-emitted
 //!
 //! The writer emits `-- statement[i]` before each statement, and the live
 //! corpus check (`tests/live_sql_corpus_ast.rs`) splits on those markers.
-//! No rule infers a boundary from a keyword: the four grouped statements
+//! No rule infers a boundary from a keyword: the pushed statements
 //! BEGIN with the binding keyword, so a "a line starting `SELECT ` in
 //! column 0" rule would find their inner `SELECT` and feed a parser only
 //! the tail — under which a prohibited relational binding becomes a clean
@@ -139,7 +144,6 @@ use sha2::{Digest, Sha256};
 
 use pulsus_model::{Fingerprint, FpLiteral};
 use pulsus_promql::{DEFAULT_LOOKBACK_MS, PlanParams, parse, plan};
-use pulsus_read::metrics::grouped::Grid;
 use pulsus_read::metrics::{grouped, render, stage};
 
 /// The marker the writer emits before every statement, and the prefix the
@@ -173,12 +177,6 @@ fn marker_line(index: usize, offset: usize, len: usize) -> String {
     line
 }
 
-/// The group id of each of [`FPS`], **stated here rather than resolved**:
-/// the grouped read assigns group ids in our own process from the label
-/// sets the resolver returned, and this freeze has no resolver. Writing
-/// them out keeps the golden from moving with a fixture it does not have.
-const GIDS: [u32; 3] = [0, 1, 0];
-
 const GOLDEN: &str = include_str!("golden/promql_statements.txt");
 const PINNED: &str = include_str!("golden/promql_statements.sha256");
 
@@ -190,8 +188,8 @@ const PINNED: &str = include_str!("golden/promql_statements.sha256");
 /// #399, whose fingerprint lists render as literals, and by issue #913,
 /// whose statement 1 holds its lookup in one scalar set.
 const ENTRIES: usize = 30;
-const LINES: usize = 746;
-const BYTES: usize = 40_576;
+const LINES: usize = 726;
+const BYTES: usize = 41_847;
 /// The statements the writer's markers declare. Sixty before issue #549;
 /// four entries now send ONE statement where they sent two, and issue #579
 /// made it five.
@@ -244,6 +242,31 @@ const QUERIES: &[(&str, bool)] = &[
     ("http_requests_total{status=\"500\"} * 100", false),
     ("{__name__=~\"http_.*\",status=\"500\"}", false),
 ];
+
+/// The statement of the aggregate `shape`, read raw.
+fn fold_statement(shape: &grouped::LeafShape, window: (i64, i64)) -> String {
+    render::stages::fold_statement(&render::stages::FoldSql {
+        grid: shape.grid,
+        pair: None,
+        side: render::grouped::SideSql {
+            tenant: &no_tenant(),
+            samples_table: SAMPLES,
+            table: render::names::TableName::Lhs,
+            value: shape.value,
+            range_ms: shape.range_ms,
+            scale: None,
+            grid: shape.grid,
+            window,
+            level: None,
+        },
+        op: shape.op,
+        steps: &shape.steps,
+        on_histogram: shape.on_histogram(),
+        hist_samples_table: HIST,
+        hist_parts: None,
+        built: None,
+    })
+}
 
 fn render() -> String {
     let mut out = String::new();
@@ -306,63 +329,14 @@ fn render() -> String {
                 .find(|n| n.selector() == sel.id)
                 .map(|n| &n.kind);
             match (owner, &sel.metric_name) {
-                // Issue #579: ONE statement per node, over both tables.
-                // Issue #989 step P8a: its series, numbered, are in the
-                // table sent beside it.
-                (Some(stage::Stage::Range(shape)), Some(_)) => {
+                // ONE statement a node, over both tables. Issue #989 step
+                // P8a: its series, numbered, are in the table sent beside it.
+                (Some(stage::Stage::Fold(shape)), Some(_)) => {
                     out.push_str(&format!(
-                        "-- pushed op={:?} func={:?} grouping={:?}\n",
-                        shape.op, shape.func, shape.grouping
+                        "-- pushed op={:?} value={:?} grouping={:?}\n",
+                        shape.op, shape.value, shape.grouping
                     ));
-                    emit(
-                        &mut out,
-                        &render::stages::fold_statement(&render::stages::FoldSql {
-                            grid: shape.grid,
-                            side: render::grouped::SideSql {
-                                tenant: &no_tenant(),
-                                samples_table: SAMPLES,
-                                table: render::names::TableName::Lhs,
-                                func: shape.func,
-                                range_ms: shape.range_ms,
-                                scale: None,
-                                grid: shape.grid,
-                                window: (lo, hi),
-                                level: None,
-                            },
-                            pair: None,
-                            op: shape.op,
-                            steps: &pulsus_read::metrics::grouped::ScalarSteps::NONE,
-                            hist_samples_table: HIST,
-                            hist_parts: None,
-                            built: None,
-                        }),
-                    );
-                }
-                // ONE statement, over both tables, with the group ids
-                // stated above.
-                (Some(stage::Stage::Instant(shape)), Some(_)) => {
-                    out.push_str(&format!("-- grouped op={:?} gids={GIDS:?}\n", shape.op));
-                    emit(
-                        &mut out,
-                        &render::grouped::grouped_fetch(
-                            &no_tenant(),
-                            SAMPLES,
-                            HIST,
-                            &fps(),
-                            &GIDS,
-                            shape.grid,
-                            lo,
-                            hi,
-                            shape.op,
-                            &pulsus_read::metrics::grouped::ScalarSteps::NONE,
-                            render::grouped::RunShape::of(
-                                shape.grid,
-                                lo,
-                                hi,
-                                grouped::RunForm::PerPoint,
-                            ),
-                        ),
-                    );
+                    emit(&mut out, &fold_statement(shape, (lo, hi)));
                 }
                 (_, Some(_)) => {
                     emit(
@@ -522,25 +496,25 @@ fn the_grouped_statement_in_schemas_md_is_the_one_the_builder_renders() {
         .and_then(std::path::Path::parent)
         .expect("workspace root");
     let schemas = std::fs::read_to_string(root.join("docs/schemas.md")).expect("read schemas.md");
-    let rendered = render::grouped::grouped_fetch(
-        &no_tenant(),
-        SAMPLES,
-        HIST,
-        &fps(),
-        &GIDS,
-        Grid {
-            start_ms: 1_782_907_200_000,
-            step_ms: 15_000,
-            points: 241,
-            lookback_ms: 300_000,
-            later_ms: Some(0),
+    let params = PlanParams {
+        start_ms: 1_782_907_200_000,
+        end_ms: 1_782_910_800_000,
+        step_ms: 15_000,
+        lookback_ms: DEFAULT_LOOKBACK_MS,
+        experimental_functions: true,
+    };
+    let parsed = parse("max by (status) (http_requests_total)").expect("parse");
+    let query_plan = plan(&parsed, params).expect("plan");
+    let nodes = stage::node_verdicts(&query_plan, &params, true, &Default::default());
+    let shape = match &nodes[..] {
+        [Ok(node)] => match &node.kind {
+            stage::Stage::Fold(shape) => shape,
+            _ => panic!("one fold"),
         },
-        1_782_906_900_000,
-        1_782_910_800_000,
-        grouped::GroupedOp::Max,
-        &pulsus_read::metrics::grouped::ScalarSteps::NONE,
-        render::grouped::RunShape::PerPoint,
-    );
+        _ => panic!("one node"),
+    };
+    let window = query_plan.selectors[0].fetch_window(&params);
+    let rendered = fold_statement(shape, window);
     assert!(
         schemas.contains(&rendered),
         "docs/schemas.md §2.3 must print the grouped instant read the builder renders, byte for \
@@ -550,8 +524,8 @@ fn the_grouped_statement_in_schemas_md_is_the_one_the_builder_renders() {
     for needle in [
         "the grouped instant read (issue #549)",
         "`min`, `max`, `count`, `group`, `stddev`, `stdvar` and `quantile`",
-        "group key never enters the SQL",
-        "`pushed_rows <= 2 * raw_rows`",
+        "The group key never enters the SQL",
+        "at most twice the raw rows",
     ] {
         assert!(
             schemas.contains(needle),

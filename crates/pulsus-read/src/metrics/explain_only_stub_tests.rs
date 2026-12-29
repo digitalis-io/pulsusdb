@@ -763,8 +763,8 @@ mod split_lookup {
     }
 
     /// **E7**: `count(m)` over a split selector pushes over the split's
-    /// list (issue #989 step P4a): the run statement names the listed IDs,
-    /// and its one run is charged 1.
+    /// list (issue #989 step P4a): the statement is sent beside the table of
+    /// the listed IDs, and its one run is charged 1.
     #[tokio::test(flavor = "multi_thread")]
     async fn e7_count_pushes_over_the_splits_list() {
         let rows = n_series(3);
@@ -793,9 +793,13 @@ mod split_lookup {
             .await;
         let sent = since(&server, from);
         assert_eq!(sent.len(), 2, "{sent:#?}");
-        assert!((0..3).all(|k| sent[1].contains(&lit(k))), "{}", sent[1]);
         assert!(
-            sent[1].contains("AS gids") && sent[1].contains("fingerprint IN (fps)"),
+            sent[1].contains("name=\"ids_lhs\""),
+            "the listed series' table: {}",
+            sent[1]
+        );
+        assert!(
+            sent[1].contains(LAST_TEXT) && sent[1].contains("FROM ids_lhs"),
             "the grouped statement: {}",
             sent[1]
         );
@@ -1160,7 +1164,8 @@ mod split_lookup {
             .filter(|stage| stage.name == "pushed_aggregate");
         nodes
             .next()
-            .is_some_and(|stage| stage.note.as_ref() == Some(&sent))
+            .and_then(|stage| stage.note.as_ref())
+            .is_some_and(|note| note.ends_with(&sent))
             && nodes.next().is_none()
     }
 
@@ -1722,6 +1727,9 @@ mod split_lookup {
     }
 
     /// A line that every pair's statement has, and no other's.
+    /// What an aggregate over a plain metric's statement alone holds: until
+    /// when a reading stands.
+    const LAST_TEXT: &str = " AS cover_end";
     const PAIR_TEXT: &str = "\nSELECT matched[sn] AS k";
 
     /// Issue #989 step P8b: an aggregate's reply: each number's points;
@@ -2536,7 +2544,7 @@ mod split_lookup {
             "(b) n's lookup: {routed_sent:#?}"
         );
         assert!(
-            pushed_sent.iter().any(|s| s.contains("gi_start")),
+            pushed_sent.iter().any(|sql| sql.contains(LAST_TEXT)),
             "(c) the grouped statement was sent: {pushed_sent:#?}"
         );
         let mut failures = Vec::new();
@@ -2593,16 +2601,19 @@ mod split_lookup {
     /// 5,337 → 5,171 and 4,779 → 4,722. Step P5a: the pushed count 4,722 →
     /// 4,739, the three replica settings it is now sent with.
     const S3_7_ROUTED: Phased = Phased {
-        count: 5_171,
-        peak: 1_707_830,
-        phases: [24_656, 1_707_830, 1_024_433],
-        after_loop: 938_857,
+        count: 5_160,
+        peak: 1_704_515,
+        phases: [24_656, 1_704_515, 989_983],
+        after_loop: 935_061,
     };
+    // Step P8a2: the plain metric is sent beside its series' table and its
+    // groups' numbers are held until its rows come: 4,739 allocations, peak
+    // 74,292, 18,201 held after the loop before.
     const S3_7_PUSHED: Phased = Phased {
-        count: 4_739,
-        peak: 74_292,
-        phases: [34_546, 33_862, 74_292],
-        after_loop: 18_201,
+        count: 1_384,
+        peak: 64_280,
+        phases: [33_938, 33_254, 64_280],
+        after_loop: 40_044,
     };
 
     // -- issue #989 step 3.3: stage S decides every selector's source ------
@@ -2619,28 +2630,6 @@ mod split_lookup {
             ("v", "Float64"),
             ("h", hist_type),
         ]
-    }
-
-    /// The pushed index statement's answer: one arm-6 row, its series and
-    /// group counts 0 and its group keys `[]`.
-    fn no_groups_row() -> Reply {
-        let mut out = vec![6u8];
-        out.extend_from_slice(&0u128.to_le_bytes());
-        out.extend_from_slice(&0i64.to_le_bytes());
-        out.extend_from_slice(&0f64.to_le_bytes());
-        // `h`: one tuple, zero-valued, its labels `[]`.
-        leb(&mut out, 1);
-        out.push(0);
-        out.extend_from_slice(&0f64.to_le_bytes());
-        out.extend_from_slice(&0u64.to_le_bytes());
-        out.extend_from_slice(&0u64.to_le_bytes());
-        out.extend_from_slice(&0f64.to_le_bytes());
-        for _ in 0..7 {
-            leb(&mut out, 0);
-        }
-        out.push(0);
-        string(&mut out, "[]");
-        Reply::Rows(labelled_header(), out)
     }
 
     /// Every statement answered with no rows of `header`.
@@ -2670,7 +2659,7 @@ mod split_lookup {
     }
 
     /// The five S3-10 cases: (a) a fan-out; (b) two fan-outs; (c) an index
-    /// read; (d) the pushed index statement; (e) a pushed range over groups.
+    /// read; (d) an instant over groups, looked up; (e) a pushed range over groups.
     fn nameless_cases() -> Vec<(&'static str, MeterCase)> {
         let at = MetricQueryParams {
             start_ms: NOW_MS,
@@ -2706,10 +2695,9 @@ mod split_lookup {
             (
                 "d",
                 nameless_case(
-                    Mode::Route {
-                        prefix: "",
-                        reply: no_groups_row(),
-                        otherwise: no_groups_row(),
+                    Mode::Needles {
+                        routes: vec![(LAST_TEXT, fold_rows(&[]))],
+                        otherwise: lookup_rows(1..2, 0),
                     },
                     r#"count({i="1"})"#,
                     at,
@@ -2765,7 +2753,7 @@ mod split_lookup {
                 "a" | "f" => sent.iter().any(|s| holds(s, &[0, 399])),
                 "b" => sent.iter().any(|s| holds(s, &[0])) && sent.iter().any(|s| holds(s, &[399])),
                 "c" => sent.iter().any(|s| s.contains("FROM metric_series")),
-                "d" => sent.iter().any(|s| s.contains("gi_start")),
+                "d" => sent.iter().any(|sql| sql.contains(LAST_TEXT)),
                 _ => sent.iter().any(|s| s.contains("AS gi")),
             };
             if !reached {
@@ -2816,30 +2804,33 @@ mod split_lookup {
     /// Step 9c re-recorded the counts: (a) 2,021 → 1,964; (b) 2,223 →
     /// 2,157; (c) 464 → 400; (d) 527 → 464; (e) 1,709 → 1,646; (f) 2,821 →
     /// 2,764.
+    // Step P8a2 records them again. (d) is looked up first, as a range is, and
+    // its series numbered: 464 allocations, peak 30,229, 8,324 held before,
+    // and 3,484 in the second phase, in which its lookup is now sent.
     const S3_10: [Phased; 6] = [
         Phased {
-            count: 1_964,
-            peak: 102_960,
-            phases: [1_754, 1_870, 102_960],
+            count: 1_963,
+            peak: 100_566,
+            phases: [1_754, 1_870, 100_566],
             after_loop: 66_278,
         },
         Phased {
-            count: 2_157,
-            peak: 113_979,
-            phases: [2_976, 3_092, 113_979],
+            count: 2_155,
+            peak: 111_937,
+            phases: [2_976, 3_092, 111_937],
             after_loop: 68_738,
         },
         Phased {
-            count: 400,
-            peak: 31_229,
-            phases: [1_512, 1_628, 31_229],
-            after_loop: 5_852,
+            count: 399,
+            peak: 28_769,
+            phases: [1_512, 1_628, 28_769],
+            after_loop: 4_837,
         },
         Phased {
-            count: 464,
-            peak: 30_229,
-            phases: [3_368, 3_484, 30_229],
-            after_loop: 8_324,
+            count: 760,
+            peak: 25_345,
+            phases: [2_760, 21_598, 25_345],
+            after_loop: 6_283,
         },
         // P3-cut: a pending range push holds one `Option<i64>` more
         // (`BuiltLeaves`): peak 116,720 on b26d5c50. Step 9b-2: its fan-out's
@@ -2851,17 +2842,17 @@ mod split_lookup {
         // 63,732 held on a1f99e27. Step P8b: a node has room for a pair's
         // match: 64 bytes in the first two phases, 48 held.
         Phased {
-            count: 1_614,
-            peak: 97_937,
-            phases: [3_034, 3_150, 97_937],
-            after_loop: 63_844,
+            count: 1_623,
+            peak: 96_041,
+            phases: [3_002, 3_118, 96_041],
+            after_loop: 63_492,
         },
         // (f), added for code review r1's note 1: recorded on 5395d7e3,
         // whose S3-10 values (a) to (e) are the base's, 20 runs agreeing.
         Phased {
-            count: 2_764,
-            peak: 1_761_760,
-            phases: [1_754, 1_870, 1_761_760],
+            count: 2_763,
+            peak: 1_759_366,
+            phases: [1_754, 1_870, 1_759_366],
             after_loop: 1_725_078,
         },
     ];
@@ -3752,7 +3743,7 @@ mod split_lookup {
                         && sent[0].contains("FROM metric_samples_720s")
                         && sent[0].contains(PAIR_TEXT)
                 }
-                _ => sent.iter().any(|s| s.contains("gi_start")),
+                _ => sent.iter().any(|sql| sql.contains(LAST_TEXT)),
             };
             if !reached {
                 failures.push(format!("({case}) statements: {sent:#?}"));
@@ -3817,44 +3808,47 @@ mod split_lookup {
     /// peak 121,329 → 129,201, live 68,665 → 91,337, the numbers held; (e)
     /// 8,425 → 2,623, 238,793 → 134,395, 138,361 → 96,427; (g) 720 → 522,
     /// 52,948 → 38,884; (h) 843 → 622, 60,771 → 43,524.
+    // Step P8a2 records them again. (c), (d): the series of a plain metric are
+    // numbered: 4,349 and 7,975 allocations, peaks 123,196 and 144,048 before;
+    // (d) holds its numbers after the loop, 21,934 before.
     const T4_3: [Phased; 8] = [
         Phased {
-            count: 1_493,
-            peak: 74_524,
-            phases: [34_345, 33_661, 74_524],
-            after_loop: 44_038,
+            count: 1_409,
+            peak: 70_292,
+            phases: [33_737, 33_053, 70_292],
+            after_loop: 42_943,
         },
         Phased {
-            count: 2_462,
-            peak: 129_201,
-            phases: [65_589, 64_905, 129_201],
-            after_loop: 91_337,
+            count: 2_470,
+            peak: 127_289,
+            phases: [65_541, 64_857, 127_289],
+            after_loop: 91_289,
         },
         Phased {
-            count: 4_349,
-            peak: 123_196,
-            phases: [34_458, 44_206, 123_196],
-            after_loop: 72_570,
+            count: 1_712,
+            peak: 80_780,
+            phases: [33_850, 41_764, 80_780],
+            after_loop: 52_872,
         },
         Phased {
-            count: 7_975,
-            peak: 144_048,
-            phases: [3_610, 3_726, 144_048],
-            after_loop: 21_934,
+            count: 2_381,
+            peak: 110_617,
+            phases: [3_002, 3_118, 110_617],
+            after_loop: 81_180,
         },
         // (e), step 4.2: recorded on 96a4aea1 (5395d7e3's product code),
         // 20 runs agreeing.
         Phased {
-            count: 2_623,
-            peak: 134_395,
-            phases: [65_659, 75_981, 134_395],
-            after_loop: 96_427,
+            count: 2_631,
+            peak: 134_347,
+            phases: [65_611, 75_933, 134_347],
+            after_loop: 96_379,
         },
         // (f), step 4.2 review r1: recorded on 96a4aea1, 20 runs agreeing.
         Phased {
-            count: 2_409,
-            peak: 71_711,
-            phases: [34_686, 34_002, 71_711],
+            count: 2_355,
+            peak: 69_493,
+            phases: [34_078, 33_394, 69_493],
             after_loop: 41_040,
         },
         // (g), (h), issue #989 step 8: two raw join sides of 6 and 16
@@ -3865,16 +3859,16 @@ mod split_lookup {
         // 9,824; (h) count 815 → 843, peak 65,445 → 60,771, live 12,797 →
         // 13,309 (each side's list held until the node is staged).
         Phased {
-            count: 522,
-            peak: 38_884,
-            phases: [5_925, 6_017, 38_884],
-            after_loop: 7_617,
+            count: 530,
+            peak: 36_972,
+            phases: [5_877, 5_969, 36_972],
+            after_loop: 7_569,
         },
         Phased {
-            count: 622,
-            peak: 43_524,
-            phases: [8_985, 9_037, 43_524],
-            after_loop: 11_917,
+            count: 630,
+            peak: 41_612,
+            phases: [8_937, 8_989, 41_612],
+            after_loop: 11_869,
         },
     ];
     /// T4-3 (c): the level node's statement.
@@ -3925,11 +3919,12 @@ mod split_lookup {
                     sel,
                     window,
                 ) {
-                    Ok(Taken::Concrete { series, name }) => {
+                    Ok(Taken::Concrete { series }) => {
                         let listed = match series.naming_ref() {
                             super::super::series::NamingRef::Listed(pairs) => Some(pairs.len()),
                             _ => None,
                         };
+                        let name = sel.metric_name.as_deref().unwrap_or_default();
                         format!("concrete {name} {listed:?}")
                     }
                     Ok(Taken::Excluded) => "excluded".to_string(),
@@ -4921,43 +4916,47 @@ mod split_lookup {
     /// statement is put together from parts: A and AS count +11, bytes +204,
     /// the first two phases +64, live after the loop +20, in both tenants;
     /// A's peak −372, AS's where it was.
+    /// Issue #989 step P8a2: every aggregate's explain entry begins with its
+    /// stages: A and AS count +10, bytes +10,562 (+10,568 in `t2`); a node is
+    /// smaller: the first two phases −32, live after the loop −352, A's peak
+    /// −1,896.
     const WHOLE_A: [WholeWant; 2] = [
         want(
             None,
-            15_844,
-            25_841_333,
-            3_863_993,
-            [320_550, 312_666, 3_863_993],
-            366_471,
+            15_854,
+            25_851_895,
+            3_862_097,
+            [320_518, 312_634, 3_862_097],
+            366_119,
             "series=200 points=72200 digest=c650259d1e065f02",
         ),
         want(
             Some("t2"),
-            15_844,
-            25_841_363,
-            3_863_993,
-            [320_550, 312_666, 3_863_993],
-            366_475,
+            15_854,
+            25_851_931,
+            3_862_097,
+            [320_518, 312_634, 3_862_097],
+            366_123,
             "series=200 points=72200 digest=7bdb0f8dbbab9988",
         ),
     ];
     const WHOLE_AS: [WholeWant; 2] = [
         want(
             None,
-            26_574,
-            12_358_133,
+            26_584,
+            12_368_695,
             2_289_990,
-            [217_650, 209_766, 2_289_990],
-            334_771,
+            [217_618, 209_734, 2_289_990],
+            334_419,
             "series=1999 points=28443 digest=b1e99c826a630e31",
         ),
         want(
             Some("t2"),
-            26_574,
-            12_358_163,
+            26_584,
+            12_368_731,
             2_289_990,
-            [217_650, 209_766, 2_289_990],
-            334_775,
+            [217_618, 209_734, 2_289_990],
+            334_423,
             "series=1999 points=28443 digest=88bef2e16714bddd",
         ),
     ];
@@ -5866,9 +5865,13 @@ mod split_lookup {
                     pulsus_promql::parse("sum(rate(m[12m])) + sum(rate(h[12m]))").expect("parses");
                 match engine.query_explained(&tenant(org), &expr, &grid()).await {
                     Ok((_, _, explain)) => {
-                        let raw = Some("native histograms in the query: pushed again raw");
+                        let raw = "native histograms in the query: pushed again raw";
                         let at = explain.stages.windows(2).position(|two| {
-                            two[0].note.as_deref() == raw && two[1].sql.starts_with("declined")
+                            two[0]
+                                .note
+                                .as_deref()
+                                .is_some_and(|note| note.contains(raw))
+                                && two[1].sql.starts_with("declined")
                         });
                         let next: Vec<(&str, &str)> = at
                             .map(|i| {
@@ -6073,7 +6076,11 @@ mod split_lookup {
                     .into_iter()
                     .chain((0..others).map(|k| ("h", 1_000 + k)))
                     .collect();
-                for (cap, passes) in [(charge, true), (charge - 1, false)] {
+                // An aggregate over a range function, and over a plain metric.
+                for (node, cap, passes) in ["rate(m[12m])", "m"]
+                    .into_iter()
+                    .flat_map(|node| [(node, charge, true), (node, charge - 1, false)])
+                {
                     let server = StubServer::start(mode(raw_from));
                     let cache_server = StubServer::start(Mode::Code(60));
                     let cache = cache_labelled(&cache_server, &residents, 20_000, &[]).await;
@@ -6085,8 +6092,8 @@ mod split_lookup {
                         .await
                         .with_rollup_levels(Arc::new(slot));
                     let query =
-                        "sum by (i) (rate(m[12m])) + on() group_left() max_over_time(h[12m])";
-                    let expr = pulsus_promql::parse(query).expect("parses");
+                        format!("sum by (i) ({node}) + on() group_left() max_over_time(h[12m])");
+                    let expr = pulsus_promql::parse(&query).expect("parses");
                     let from = server.answered();
                     let got = engine.query(&tenant(None), &expr, &grid()).await;
                     let sent = since(&server, from);
@@ -6235,14 +6242,6 @@ mod split_lookup {
                     vec![of("Aggregation")],
                 ),
                 ("sum(m)", instant(), true, 200, None, vec![of("LevelPoint")]),
-                (
-                    "sum(m)",
-                    early(),
-                    true,
-                    200,
-                    None,
-                    vec![of("SeriesNotListed")],
-                ),
                 // No series: the entry stands, though nothing is read.
                 (
                     "sum(abs(none))",
@@ -6252,26 +6251,10 @@ mod split_lookup {
                     None,
                     vec![of("Function")],
                 ),
-                // Known once the statement is written.
-                (
-                    "sum(m)",
-                    grid(),
-                    true,
-                    200,
-                    Some(1),
-                    vec![of("StatementTooLarge")],
-                ),
-                (
-                    "sum(m)",
-                    grid(),
-                    false,
-                    200,
-                    Some(1),
-                    vec!["grouped_push declined: StatementTooLarge".to_string()],
-                ),
                 // Worked out in the database.
-                ("sum(m)", grid(), true, 200, None, vec![]),
-                ("sum(m)", grid(), false, 200, None, vec![]),
+                ("sum(m)", grid(), true, 200, Some(1), vec![]),
+                ("sum(m)", grid(), false, 200, Some(1), vec![]),
+                ("sum(m)", early(), true, 200, None, vec![]),
                 ("sum(m)", instant(), false, 200, None, vec![]),
                 ("sum(rate(m[12m]))", early(), true, 200, None, vec![]),
                 ("sum(none)", grid(), false, 200, None, vec![]),
@@ -6316,8 +6299,7 @@ mod split_lookup {
                         want.iter().collect::<Vec<_>>(),
                         "{query} {org:?}: {stages:#?}"
                     );
-                    // `Stage::of`'s before every stage but the lattice's,
-                    // `SeriesNotListed` right after its selector's series.
+                    // Before every stage but the lattice's.
                     let names = |upto: usize| -> Vec<&str> {
                         let before = stages[..upto].iter();
                         before
@@ -6327,38 +6309,23 @@ mod split_lookup {
                             .collect()
                     };
                     for (at, stage) in stages.iter().enumerate() {
-                        match stage.sql.strip_prefix("declined: ") {
-                            None | Some("StatementTooLarge") => {}
-                            Some("SeriesNotListed") => {
-                                assert_eq!(names(at).last(), Some(&"series_resolution"), "{query}");
-                                assert_eq!(
-                                    stage.note.as_deref(),
-                                    Some(
-                                        "the label cache does not list this selector's series; \
-                                         the selector takes its read at the level"
-                                    ),
-                                    "{query}"
-                                );
-                            }
-                            Some(_) => {
-                                assert!(names(at).is_empty(), "{query}: {stages:#?}");
-                                assert_eq!(
-                                    stage.note.as_deref(),
-                                    Some(
-                                        "issue #579: this node is evaluated over the sample fetch"
-                                    ),
-                                    "{query}"
-                                );
-                            }
+                        if !stage.sql.starts_with("declined: ") {
+                            continue;
                         }
+                        assert!(names(at).is_empty(), "{query}: {stages:#?}");
+                        assert_eq!(
+                            stage.note.as_deref(),
+                            Some("issue #579: this node is evaluated over the sample fetch"),
+                            "{query}"
+                        );
                     }
                 }
             }
         }
 
         /// **T-P8s-6**: where a selector is looked up first and the lookup
-        /// answers, the entry stands between it and the read; a lookup that
-        /// finds more series than a statement lists says `SeriesNotListed`.
+        /// answers, the entry stands between it and the read; however many
+        /// series it finds, an aggregate over a plain metric is worked out.
         #[tokio::test]
         async fn t_p8s_6_an_entry_stands_between_the_lookup_and_the_read() {
             let early = MetricQueryParams {
@@ -6381,23 +6348,22 @@ mod split_lookup {
                     "sum(m)",
                     true,
                     257,
-                    routed_header(),
+                    vec![
+                        ("sn", "UInt32"),
+                        ("points", "Array(Tuple(UInt32, Float64))"),
+                    ],
                     vec![
                         ("rollup_lattice", ""),
                         ("series_resolution", "SELECT fingerprint"),
-                        (
-                            "series_resolution",
-                            "label lookup: made inside a statement below",
-                        ),
-                        ("pushed_aggregate", "declined: SeriesNotListed"),
                         ("rollup_route", ""),
-                        ("rollup_piece", "WITH ifNull((SELECT count()"),
+                        ("pushed_aggregate", "WITH 1764891360000 AS grid_start"),
                     ],
                 ),
             ] {
                 for org in [None, Some("t2")] {
                     let server = StubServer::start(Mode::Needles {
                         routes: vec![
+                            (" AS grid_start", Reply::Empty(reads.clone())),
                             (" AS arm", Reply::Empty(reads.clone())),
                             ("SELECT fingerprint, any(name)", lookup_rows(0..found, 0)),
                         ],
@@ -6463,12 +6429,12 @@ mod split_lookup {
                 let last = explain.stages.last();
                 let names: Vec<&str> = explain.stages.iter().map(|s| s.name).collect();
                 if push.len() != 1
-                    || last.map(|s| (s.name, push[0].contains(&s.sql), s.note.as_deref()))
-                        != Some((
-                            "pushed_aggregate",
-                            true,
-                            Some("native histograms in the query: pushed again raw"),
-                        ))
+                    || !last.is_some_and(|stage| {
+                        let note = stage.note.as_deref().unwrap_or_default();
+                        stage.name == "pushed_aggregate"
+                            && push[0].contains(&stage.sql)
+                            && note.contains("native histograms in the query: pushed again raw")
+                    })
                     || explain.stages.iter().any(|s| {
                         s.note
                             .as_deref()
@@ -6573,17 +6539,11 @@ mod split_lookup {
 
         const P9_8_Q: &str = "max by (job) (m) + max_over_time(h[12m])";
 
-        fn is_mem_push(text: &str) -> bool {
-            text.contains(" AS grid_start")
-                && !text.contains("_720s")
-                && !text.contains(" AS grouped")
-        }
-
         /// **T-P9-8**: P4b's level instant node `max by (job) (m)`, (a) kept
         /// on its level answer in a query `h`'s histograms make raw, (b) its
         /// count, which offered `h`'s condition, seeing one, and (c) alone,
-        /// its own count seeing one, is pushed again raw (P4a2's lookup
-        /// push): no re-read and no routed fallback.
+        /// its own count seeing one, is pushed again raw: no re-read and no
+        /// routed fallback.
         #[tokio::test]
         async fn t_p9_8_a_level_instant_node_is_pushed_again_raw() {
             let mut failures = Vec::new();
@@ -6612,7 +6572,7 @@ mod split_lookup {
                         .iter()
                         .filter(|s| s.starts_with("WITH ifNull((SELECT count()"))
                         .count();
-                    let pushes = sent.iter().filter(|s| is_mem_push(s)).count();
+                    let pushes = sent.iter().filter(|s| is_raw_push(s)).count();
                     if got.is_err()
                         || sent.len() != want
                         || routed != want - 2
@@ -6721,81 +6681,6 @@ mod split_lookup {
             assert!(failures.is_empty(), "T9b3-7:\n{}", failures.join("\n"));
         }
 
-        /// **T-P9-15** (issue #989 step P9, code review r1 finding 1): the
-        /// level instant's continuations drive its decline. With its set
-        /// given `Histograms` (the seam `LEVEL_INSTANT_SET`, as 9a's table
-        /// declared it), T-P9-8's node whose own count sees one is declined
-        /// and its routed fallback read, (b) beside `h`'s routed read, (c)
-        /// alone, with its decline stage; nothing is pushed again raw. The
-        /// table's own set is T-P9-8's.
-        #[tokio::test]
-        async fn t_p9_15_the_declared_set_drives_the_decline() {
-            use super::super::super::render::{Continuation, Then};
-            let mut failures = Vec::new();
-            super::super::super::exec::LEVEL_INSTANT_SET.with(|slot| {
-                slot.set(Some(Then::of(&[
-                    Continuation::Histograms,
-                    Continuation::Reread,
-                ])))
-            });
-            for (case, query, want) in [("b", P9_8_Q, 3), ("c", "max by (job) (m)", 2)] {
-                let mode = Mode::Needles {
-                    routes: vec![
-                        ("WITH ifNull((SELECT count()", rr_hist_reply(1)),
-                        ("metric_samples_720s", level_hist_n(1)),
-                        ("SELECT arm", Reply::Empty(routed_header())),
-                    ],
-                    otherwise: Reply::Empty(vec![
-                        ("gid", "UInt32"),
-                        ("gi_start", "UInt32"),
-                        ("gi_end", "UInt32"),
-                        ("agg", "Float64"),
-                        ("flags", "UInt8"),
-                    ]),
-                };
-                for org in [None, Some("t2")] {
-                    let (got, sent) = run(mode.clone(), query, org, true, 1_000).await;
-                    let routed = sent
-                        .iter()
-                        .filter(|s| s.starts_with("WITH ifNull((SELECT count()"))
-                        .count();
-                    let pushes = sent.iter().filter(|s| is_mem_push(s)).count();
-                    if got.is_err() || sent.len() != want || routed != want - 1 || pushes != 0 {
-                        failures.push(format!("({case}) {org:?}: {got:?}, {sent:#?}"));
-                    }
-                }
-                // Explained: the node's decline stage.
-                let server = StubServer::start(mode.clone());
-                let cache_server = StubServer::start(Mode::Code(60));
-                let slot = LevelSlot::new();
-                slot.set(levels());
-                let engine = engine_over(
-                    &server,
-                    cache(&cache_server, 1_000, 200).await,
-                    metrics_config(),
-                )
-                .await
-                .with_rollup_levels(Arc::new(slot));
-                let expr = pulsus_promql::parse(query).expect("parses");
-                match engine.query_explained(&tenant(None), &expr, &grid()).await {
-                    Ok((_, _, explain))
-                        if explain.stages.iter().any(|s| {
-                            s.name == "pushed_aggregate" && s.sql == "declined: HistogramSamples"
-                        }) => {}
-                    other => failures.push(format!(
-                        "({case}) explained: {:?}",
-                        other.map(|(_, _, explained)| explained
-                            .stages
-                            .iter()
-                            .map(|s| (s.name, s.sql.clone()))
-                            .collect::<Vec<_>>())
-                    )),
-                }
-            }
-            super::super::super::exec::LEVEL_INSTANT_SET.with(|s| s.set(None));
-            assert!(failures.is_empty(), "T-P9-15:\n{}", failures.join("\n"));
-        }
-
         /// A raw instant's one run, value 7 over grid indexes 2 to 5.
         fn raw_instant_run(flags: u8) -> Reply {
             let mut row = Vec::new();
@@ -6854,7 +6739,7 @@ mod split_lookup {
                     let query = format!("{op} by (job) ({param}m)");
                     let (got, sent) = run(mode.clone(), &query, org, routed, 1_000).await;
                     let read_in = sent.iter().filter(|sql| sql.contains(paired)).count();
-                    let pushes = sent.iter().filter(|sql| is_mem_push(sql)).count();
+                    let pushes = sent.iter().filter(|sql| is_raw_push(sql)).count();
                     let falls_back = usize::from(op != "max" && flags != 1);
                     if got.is_err() || (sent.len(), read_in, pushes) != (want, falls_back, 1) {
                         failures.push(format!(
@@ -6998,8 +6883,8 @@ mod split_lookup {
                     .explain
                     .stages
                     .iter()
-                    .find(|stage| stage.name == "pushed_aggregate")
-                    .map(|stage| stage.sql.as_str());
+                    .map(|stage| stage.sql.as_str())
+                    .find(|sql| sql.starts_with("declined"));
                 assert_eq!(stage, declined, "{query}");
                 assert_eq!(answer.statements.len(), 1, "{query}");
                 assert_eq!(answering.answered(), 0, "{query}: a statement was sent");
@@ -7387,9 +7272,6 @@ mod split_lookup {
                 /// left out: a round starts when the one before has
                 /// answered.
                 rounds: &'static [usize],
-                /// The level instant's continuations declare the histogram
-                /// decline (`LEVEL_INSTANT_SET`), which its table does not.
-                declines: bool,
             }
 
             fn case(
@@ -7413,7 +7295,6 @@ mod split_lookup {
                         n if n.ends_with("the query raw") || query.contains(" or ") => &[2],
                         _ => &[1],
                     },
-                    declines: false,
                 }
             }
 
@@ -7649,23 +7530,15 @@ mod split_lookup {
                                 (ROUTED, rr_hist_reply(1)),
                                 (LEVEL, level_run()),
                                 ("SELECT arm", Reply::Empty(routed_header())),
-                                (" AS grid_start", no_groups_row()),
+                                (" AS grid_start", raw_run()),
                             ],
                         )
                     },
-                    Case {
-                        declines: true,
-                        rounds: &[1, 1],
-                        ..case(
-                            "level instant F6, its set declaring the decline",
-                            "max by (job) (m)",
-                            vec![
-                                (ROUTED, level_reply()),
-                                (LEVEL, level_hist_n(1)),
-                                ("SELECT arm", Reply::Empty(routed_header())),
-                            ],
-                        )
-                    },
+                    case(
+                        "level instant F6",
+                        "max by (job) (m)",
+                        vec![(LEVEL, level_hist_n(1)), (" AS grid_start", raw_run())],
+                    ),
                     case(
                         "no series",
                         r#"sum(rate(m{i="none"}[12m]))"#,
@@ -7709,9 +7582,9 @@ mod split_lookup {
                     Case {
                         cap: Some(1),
                         ..case(
-                            "level instant too large",
+                            "level instant, a small text limit",
                             "max by (job) (m)",
-                            vec![(ROUTED, level_reply())],
+                            vec![(LEVEL, level_run())],
                         )
                     },
                 ]
@@ -7943,11 +7816,6 @@ mod split_lookup {
             /// One case in one tenant: plain, explained and explain-only,
             /// then plain and explained at a budget one below the charge.
             async fn record(case: &Case, org: Option<&'static str>) -> String {
-                use super::super::super::super::render::{Continuation, Then};
-                let set = case
-                    .declines
-                    .then(|| Then::of(&[Continuation::Histograms, Continuation::Reread]));
-                super::super::super::super::exec::LEVEL_INSTANT_SET.with(|s| s.set(set));
                 let (server, cache_server) = (stub(case), StubServer::start(Mode::Code(60)));
                 let tenant = tenant(org);
                 let expr = pulsus_promql::parse(case.query).expect("parses");
@@ -8023,7 +7891,6 @@ mod split_lookup {
                     Err(err) => out.push(format!("explain-only {err:?}")),
                 }
                 out.push(format!("  requests {:?}", arrived(from)));
-                super::super::super::super::exec::LEVEL_INSTANT_SET.with(|s| s.set(None));
                 out.push(String::new());
                 out.join("\n")
             }
@@ -8447,8 +8314,9 @@ mod split_lookup {
                 }
             }
 
-            /// **T-P8a-6**: what an aggregate over a range function sends, by
-            /// where its series come from: one statement where the label cache
+            /// **T-P8a-6**: and **T-P8a2-7**: what an aggregate over a range
+            /// function, and over a plain metric, sends, by where its series
+            /// come from, however many the lookup finds: one statement where the label cache
             /// lists them, a whole metric or a part of one, and the lookup
             /// before it where it does not. Where the lookup finds none there
             /// is no node, and at a level the built time is read for more than
@@ -8475,154 +8343,626 @@ mod split_lookup {
                 let part = "label cache: 1 matching series";
                 let found = "OverCardinality { matched: 2, cap: 1 }; label lookup: 2 series";
                 let none = "OverCardinality { matched: 2, cap: 1 }; label lookup: 0 series";
-                let sent = |series: usize| {
+                let sent = |stages: &str, series: usize| {
                     format!(
-                        "the series are sent beside the statement as an external table: \
+                        "{stages}; the series are sent beside the statement as an external table: \
                          ids_lhs ({series} rows)"
                     )
                 };
-                let (two, one) = (sent(2), sent(1));
-                let whole = "sum by (i) (rate(m[12m]))";
-                let failed = Mode::Code(60);
-                let answers = |routes: Vec<(&'static str, Reply)>| Mode::Needles {
-                    routes,
-                    otherwise: Reply::Code(60),
-                };
+                let many = "OverCardinality { matched: 2, cap: 1 }; label lookup: 300 series";
                 let mut failures = Vec::new();
-                for (name, query, params, cache, levels, mode, want) in [
+                for (whole, a_part, stages, read) in [
                     (
-                        "listed, raw",
-                        whole,
-                        grid(),
-                        listed,
-                        false,
-                        answers(vec![node(2)]),
-                        Ok((1, 4, vec![cached, two.as_str()])),
-                    ),
-                    (
-                        "listed, level",
-                        whole,
-                        grid(),
-                        listed,
-                        true,
-                        answers(vec![node(2)]),
-                        Ok((1, 4, vec![cached, two.as_str()])),
-                    ),
-                    (
-                        "a part, raw",
+                        "sum by (i) (rate(m[12m]))",
                         r#"sum by (i) (rate(m{i="0"}[12m]))"#,
-                        grid(),
-                        listed,
-                        false,
-                        answers(vec![node(1)]),
-                        Ok((1, 2, vec![part, one.as_str()])),
+                        "sum by (i); rate[12m]",
+                        "metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764983940000",
                     ),
                     (
-                        "a part, level",
-                        r#"sum by (i) (rate(m{i="0"}[12m]))"#,
-                        grid(),
-                        listed,
-                        true,
-                        answers(vec![node(1)]),
-                        Ok((1, 2, vec![part, one.as_str()])),
-                    ),
-                    (
-                        "looked up, raw",
-                        whole,
-                        grid(),
-                        missed,
-                        false,
-                        answers(vec![looked(2), node(2)]),
-                        Ok((2, 4, vec![found, two.as_str()])),
-                    ),
-                    (
-                        "looked up, level",
-                        whole,
-                        grid(),
-                        missed,
-                        true,
-                        answers(vec![looked(2), node(2)]),
-                        Ok((2, 4, vec![found, two.as_str()])),
-                    ),
-                    (
-                        "none found, raw",
-                        whole,
-                        grid(),
-                        missed,
-                        false,
-                        answers(vec![looked(0)]),
-                        Ok((1, 0, vec![none])),
-                    ),
-                    (
-                        "none found, level",
-                        whole,
-                        grid(),
-                        missed,
-                        true,
-                        answers(vec![built(), looked(0)]),
-                        Ok((2, 0, vec![none, "declined: NoSeriesListed"])),
-                    ),
-                    (
-                        "none found, level, one point",
-                        whole,
-                        point.clone(),
-                        missed,
-                        true,
-                        answers(vec![looked(0)]),
-                        Ok((1, 0, vec![none])),
-                    ),
-                    (
-                        "the lookup fails",
-                        whole,
-                        grid(),
-                        missed,
-                        true,
-                        failed,
-                        Err(1),
+                        "max by (i) (m)",
+                        r#"max by (i) (m{i="0"})"#,
+                        "max by (i); the last reading within 5m",
+                        "metric_samples_720s.last served (1764984660000, 1764999360000], built to 1764984660000",
                     ),
                 ] {
-                    let server = StubServer::start(mode);
-                    let cache_server = StubServer::start(Mode::Code(60));
-                    let case = Case {
-                        cache,
-                        levels,
-                        ..case(name, query, Vec::new())
+                    let (two, one) = (sent(stages, 2), sent(stages, 1));
+                    let level = |series: usize| format!("{}; {read}", sent(stages, series));
+                    let (two_level, one_level, many_level) = (level(2), level(1), level(300));
+                    let failed = Mode::Code(60);
+                    let answers = |routes: Vec<(&'static str, Reply)>| Mode::Needles {
+                        routes,
+                        otherwise: Reply::Code(60),
                     };
-                    let engine = engine_for(&server, &cache_server, &case, None).await;
-                    let expr = pulsus_promql::parse(query).expect("parses");
-                    let tenant = tenant(None);
-                    let from = server.answered();
-                    let plain = engine.query_with_facts(&tenant, &expr, &params).await;
-                    let statements = server.answered() - from;
-                    let explained = engine.query_explained(&tenant, &expr, &params).await;
-                    let got = match (plain, explained) {
-                        (Ok((_, _, facts)), Ok((_, _, explain))) => {
-                            let stages = explain
-                                .stages
-                                .iter()
-                                .filter(|stage| {
-                                    ["series_resolution", "pushed_aggregate"].contains(&stage.name)
-                                })
-                                .map(|stage| match &stage.note {
-                                    Some(note) if !stage.sql.starts_with("declined") => note,
-                                    _ => &stage.sql,
-                                })
-                                .cloned()
-                                .collect::<Vec<_>>();
-                            Ok((statements, facts.charged_samples, stages))
+                    for (name, query, params, cache, levels, mode, want) in [
+                        (
+                            "listed, raw",
+                            whole,
+                            grid(),
+                            listed,
+                            false,
+                            answers(vec![node(2)]),
+                            Ok((1, 4, vec![cached, two.as_str()])),
+                        ),
+                        (
+                            "listed, level",
+                            whole,
+                            grid(),
+                            listed,
+                            true,
+                            answers(vec![node(2)]),
+                            Ok((1, 4, vec![cached, two_level.as_str()])),
+                        ),
+                        // What the level is read over ends at the last step.
+                        (
+                            "listed, level, 17 s past the last step",
+                            whole,
+                            MetricQueryParams {
+                                end_ms: grid().end_ms + 17_000,
+                                ..grid()
+                            },
+                            listed,
+                            true,
+                            answers(vec![node(2)]),
+                            Ok((1, 4, vec![cached, two_level.as_str()])),
+                        ),
+                        (
+                            "a part, raw",
+                            a_part,
+                            grid(),
+                            listed,
+                            false,
+                            answers(vec![node(1)]),
+                            Ok((1, 2, vec![part, one.as_str()])),
+                        ),
+                        (
+                            "a part, level",
+                            a_part,
+                            grid(),
+                            listed,
+                            true,
+                            answers(vec![node(1)]),
+                            Ok((1, 2, vec![part, one_level.as_str()])),
+                        ),
+                        (
+                            "looked up, raw",
+                            whole,
+                            grid(),
+                            missed,
+                            false,
+                            answers(vec![looked(2), node(2)]),
+                            Ok((2, 4, vec![found, two.as_str()])),
+                        ),
+                        (
+                            "looked up, level",
+                            whole,
+                            grid(),
+                            missed,
+                            true,
+                            answers(vec![looked(2), node(2)]),
+                            Ok((2, 4, vec![found, two_level.as_str()])),
+                        ),
+                        (
+                            "300 looked up, level",
+                            whole,
+                            grid(),
+                            missed,
+                            true,
+                            answers(vec![looked(300), node(2)]),
+                            Ok((2, 4, vec![many, many_level.as_str()])),
+                        ),
+                        (
+                            "none found, raw",
+                            whole,
+                            grid(),
+                            missed,
+                            false,
+                            answers(vec![looked(0)]),
+                            Ok((1, 0, vec![none])),
+                        ),
+                        (
+                            "none found, level",
+                            whole,
+                            grid(),
+                            missed,
+                            true,
+                            answers(vec![built(), looked(0)]),
+                            Ok((2, 0, vec![none, "declined: NoSeriesListed"])),
+                        ),
+                        (
+                            "none found, level, one point",
+                            whole,
+                            point.clone(),
+                            missed,
+                            true,
+                            answers(vec![built(), looked(0)]),
+                            Ok((1, 0, vec![none])),
+                        ),
+                        (
+                            "the lookup fails",
+                            whole,
+                            grid(),
+                            missed,
+                            true,
+                            failed,
+                            Err(1),
+                        ),
+                    ] {
+                        // A plain metric at one point of a level is read in,
+                        // whatever the lookup found: the read follows it.
+                        let read_in = name.ends_with("one point") && whole.contains("(m)");
+                        let want = if read_in {
+                            Ok((
+                                2,
+                                0,
+                                vec![
+                                    "OverCardinality { matched: 2, cap: 1 }; no series: read with the lookup inside",
+                                    "declined: LevelPoint",
+                                    "OverCardinality { matched: 2, cap: 1 }",
+                                ],
+                            ))
+                        } else {
+                            want
+                        };
+                        let server = StubServer::start(mode);
+                        let cache_server = StubServer::start(Mode::Code(60));
+                        let case = Case {
+                            cache,
+                            levels,
+                            ..case(name, query, Vec::new())
+                        };
+                        let engine = engine_for(&server, &cache_server, &case, None).await;
+                        let expr = pulsus_promql::parse(query).expect("parses");
+                        let tenant = tenant(None);
+                        let from = server.answered();
+                        let plain = engine.query_with_facts(&tenant, &expr, &params).await;
+                        let statements = server.answered() - from;
+                        let explained = engine.query_explained(&tenant, &expr, &params).await;
+                        let got = match (plain, explained) {
+                            (Ok((_, _, facts)), Ok((_, _, explain))) => {
+                                let stages = explain
+                                    .stages
+                                    .iter()
+                                    .filter(|stage| {
+                                        ["series_resolution", "pushed_aggregate"]
+                                            .contains(&stage.name)
+                                    })
+                                    .map(|stage| match &stage.note {
+                                        Some(note) if !stage.sql.starts_with("declined") => note,
+                                        _ => &stage.sql,
+                                    })
+                                    .cloned()
+                                    .collect::<Vec<_>>();
+                                Ok((statements, facts.charged_samples, stages))
+                            }
+                            (Err(crate::ReadError::Clickhouse(_)), Err(_)) => Err(statements),
+                            (plain, explained) => panic!("{name}: {plain:?} {explained:?}"),
+                        };
+                        let want = want.map(|(statements, charge, stages)| {
+                            let stages = stages.into_iter().map(str::to_string).collect();
+                            (statements, charge, stages)
+                        });
+                        if got != want {
+                            failures.push(format!("{name}: {got:#?}, want {want:#?}"));
                         }
-                        (Err(crate::ReadError::Clickhouse(_)), Err(_)) => Err(statements),
-                        (plain, explained) => panic!("{name}: {plain:?} {explained:?}"),
-                    };
-                    let want = want.map(|(statements, charge, stages)| {
-                        let stages = stages.into_iter().map(str::to_string).collect();
-                        (statements, charge, stages)
-                    });
-                    if got != want {
-                        failures.push(format!("{name}: {got:#?}, want {want:#?}"));
                     }
                 }
                 assert!(failures.is_empty(), "T-P8a-6:\n{}", failures.join("\n"));
+            }
+
+            /// What a request sent, or would send: a lookup of a node's series,
+            /// an aggregate, or a read of samples.
+            fn kind_of(sql: &str) -> &'static str {
+                match sql {
+                    sql if sql.starts_with("SELECT fingerprint") => "lookup",
+                    sql if sql.contains(" AS grid_start") => "aggregate",
+                    _ => "read",
+                }
+            }
+
+            /// **T-P8a2-7**: what follows an aggregate over a plain metric, by
+            /// what a native histogram does to it, and what a listing says of
+            /// it unsent, beside an aggregate over a range function: raw,
+            /// `max` answers with the histogram left out and `sum` is read in;
+            /// at a level `max` is asked again raw, by the numbers it has.
+            /// Each is named in `undetermined` where its rows may decide a
+            /// read. `plans` says the statement works it out where it is read
+            /// raw, and at a level has no entry.
+            #[tokio::test]
+            async fn t_p8a2_7_what_follows_a_histogram_and_what_is_listed() {
+                // One group, 1 over two steps, then 2; with a histogram met.
+                const POINTS: &[(u32, f64)] = &[(0, 1.), (1, 1.), (2, 2.)];
+                let node = || (" AS grid_start", fold_rows(&[(1, POINTS)]));
+                let met = |points| {
+                    (
+                        " AS grid_start",
+                        fold_rows(&[(1, points), (0, &[(22, 1.)])]),
+                    )
+                };
+                // At a level nothing is read where a histogram is counted, by
+                // the node and by the request, whose only selector it reads.
+                let met_level = || {
+                    (
+                        "FROM metric_samples_720s",
+                        fold_rows(&[(0, &[(22, 1.), (23, 1.)])]),
+                    )
+                };
+                let samples = || ("(SELECT toUInt8(3) AS arm", Reply::Empty(paired_header()));
+                let routed = || (ROUTED, rr_hist_reply(1));
+                let looked = || ("SELECT fingerprint", lookup_rows(0..2, 0));
+                let (max, sum, rate) = (
+                    "max by (i) (m)",
+                    "sum by (i) (m)",
+                    "sum by (i) (rate(m[12m]))",
+                );
+                let no_name = r#"max by (i) ({job="x"})"#;
+                let (listed, missed) = (1_000, 1);
+                let mut failures = Vec::new();
+                for (query, cache, levels, routes, want) in [
+                    (
+                        max,
+                        listed,
+                        false,
+                        vec![node()],
+                        ("aggregate", 2, "aggregate", 0, 1),
+                    ),
+                    (
+                        max,
+                        listed,
+                        false,
+                        vec![met(POINTS)],
+                        ("aggregate", 2, "aggregate", 0, 1),
+                    ),
+                    (
+                        max,
+                        listed,
+                        true,
+                        vec![node()],
+                        ("aggregate", 2, "aggregate", 1, 0),
+                    ),
+                    (
+                        max,
+                        listed,
+                        true,
+                        vec![met_level(), met(POINTS)],
+                        ("aggregate, aggregate", 2, "aggregate", 1, 0),
+                    ),
+                    (
+                        max,
+                        missed,
+                        true,
+                        vec![met_level(), met(POINTS), looked()],
+                        ("lookup, aggregate, aggregate", 2, "lookup", 0, 0),
+                    ),
+                    (
+                        max,
+                        missed,
+                        false,
+                        vec![node(), looked()],
+                        ("lookup, aggregate", 2, "lookup", 0, 0),
+                    ),
+                    (
+                        no_name,
+                        listed,
+                        false,
+                        vec![node(), looked()],
+                        ("lookup, aggregate", 2, "lookup", 0, 0),
+                    ),
+                    (
+                        sum,
+                        listed,
+                        false,
+                        vec![met(POINTS), samples()],
+                        ("aggregate, read", 2, "aggregate", 1, 1),
+                    ),
+                    (
+                        sum,
+                        listed,
+                        true,
+                        vec![routed(), met_level(), samples()],
+                        ("aggregate, read", 0, "aggregate", 1, 0),
+                    ),
+                    (
+                        sum,
+                        missed,
+                        false,
+                        vec![met(POINTS), samples(), looked()],
+                        ("lookup, aggregate, read", 2, "lookup", 0, 0),
+                    ),
+                    (
+                        rate,
+                        listed,
+                        false,
+                        vec![met(&[]), samples()],
+                        ("aggregate, read", 0, "aggregate", 1, 1),
+                    ),
+                    (
+                        rate,
+                        listed,
+                        true,
+                        vec![routed(), met_level(), samples()],
+                        ("aggregate, read", 0, "aggregate", 1, 0),
+                    ),
+                    (
+                        rate,
+                        missed,
+                        false,
+                        vec![node(), looked()],
+                        ("lookup, aggregate", 2, "lookup", 0, 0),
+                    ),
+                ] {
+                    for org in [None, Some("t2")] {
+                        let name = format!("{query} cache {cache} levels {levels} {org:?}");
+                        let server = StubServer::start(Mode::Needles {
+                            routes: routes.clone(),
+                            otherwise: Reply::Code(60),
+                        });
+                        let cache_server = StubServer::start(Mode::Code(60));
+                        let case = Case {
+                            cache,
+                            levels,
+                            ..case("a node", query, Vec::new())
+                        };
+                        let engine = engine_for(&server, &cache_server, &case, None).await;
+                        let expr = pulsus_promql::parse(query).expect("parses");
+                        let from = server.answered();
+                        let answer = engine.query_with_facts(&tenant(org), &expr, &grid()).await;
+                        let charged = answer.map(|(_, _, facts)| facts.charged_samples);
+                        let sent: Vec<&str> = since(&server, from)
+                            .iter()
+                            .map(|sql| kind_of(sql))
+                            .collect();
+                        let unsent = engine_for(&server, &cache_server, &case, None)
+                            .await
+                            .explain_only()
+                            .query_explain_only(&tenant(org), &expr, &grid(), None, false)
+                            .await
+                            .expect("lists");
+                        let listed: Vec<&str> = unsent
+                            .statements
+                            .iter()
+                            .map(|statement| kind_of(&statement.sql))
+                            .collect();
+                        let open = unsent
+                            .explain
+                            .undetermined
+                            .iter()
+                            .filter(|entry| entry.starts_with("node "))
+                            .count();
+                        // The plans whose statement works the aggregate out.
+                        let worked_out = unsent
+                            .explain
+                            .plans
+                            .iter()
+                            .map(|plan| serde_json::to_value(plan).expect("serialize"))
+                            .filter(|plan| {
+                                plan["parts"]
+                                    .as_array()
+                                    .is_some_and(|parts| parts.len() == 1)
+                            })
+                            .count();
+                        let got = (
+                            &*sent.join(", "),
+                            charged.unwrap_or(u64::MAX),
+                            &*listed.join(", "),
+                            open,
+                            worked_out,
+                        );
+                        if got != want {
+                            failures.push(format!(
+                                "{name}: {got:?}, want {want:?}; {:?} {:?}",
+                                unsent.explain.undetermined, unsent.explain.plans
+                            ));
+                        }
+                    }
+                }
+                assert!(failures.is_empty(), "T-P8a2-7:\n{}", failures.join("\n"));
+            }
+
+            /// **T-P8a2-7**: the entry of an aggregate begins with its stages, a
+            /// range function's number with them.
+            #[tokio::test]
+            async fn t_p8a2_7_an_entry_begins_with_its_stages() {
+                for (query, stages) in [
+                    ("sum(rate(m[12m]))", "sum; rate[12m]"),
+                    ("sum by (i) (m)", "sum by (i); the last reading within 5m"),
+                    (
+                        "sum without (i) (m * 8 > 1)",
+                        "sum without (i); numbers applied: 2; the last reading within 5m",
+                    ),
+                    (
+                        "sum(quantile_over_time(0.1, m[5m]))",
+                        "sum; quantile_over_time(0.1)[5m]",
+                    ),
+                    (
+                        "sum(quantile_over_time(0.9, m[5m]))",
+                        "sum; quantile_over_time(0.9)[5m]",
+                    ),
+                ] {
+                    let server = StubServer::start(Mode::Needles {
+                        routes: vec![(" AS grid_start", fold_rows(&[(1, &[(0, 1.)])]))],
+                        otherwise: Reply::Code(60),
+                    });
+                    let cache_server = StubServer::start(Mode::Code(60));
+                    let case = Case {
+                        levels: false,
+                        ..case("an entry", query, Vec::new())
+                    };
+                    let engine = engine_for(&server, &cache_server, &case, None).await;
+                    let expr = pulsus_promql::parse(query).expect("parses");
+                    let (_, _, explain) = engine
+                        .query_explained(&tenant(None), &expr, &grid())
+                        .await
+                        .expect("answers");
+                    let told = explain
+                        .stages
+                        .iter()
+                        .find(|stage| stage.name == "pushed_aggregate")
+                        .and_then(|stage| stage.note.as_deref());
+                    let table = "the series are sent beside the statement as an external table: \
+                                 ids_lhs (2 rows)";
+                    assert_eq!(told, Some(&*format!("{stages}; {table}")), "{query}");
+                }
+            }
+
+            /// **T-P8a2-7**: `count` over 300 series looked up at a level, two of
+            /// them with readings, so that its steps hold 1, 2 and 1: three
+            /// runs, where the level's samples were read in. A limit of 2
+            /// refuses it.
+            #[tokio::test]
+            async fn t_p8a2_7_a_count_at_a_level_is_charged_its_runs() {
+                for (limit, answered) in [(3, true), (2, false)] {
+                    let server = StubServer::start(Mode::Needles {
+                        routes: vec![
+                            ("SELECT fingerprint, any(name)", lookup_rows(0..300, 0)),
+                            (
+                                " AS grid_start",
+                                fold_rows(&[(1, &[(0, 1.), (1, 2.), (2, 1.)])]),
+                            ),
+                        ],
+                        otherwise: Reply::Code(60),
+                    });
+                    let cache_server = StubServer::start(Mode::Code(60));
+                    let case = Case {
+                        cache: 1,
+                        ..case("a count", "count(m)", Vec::new())
+                    };
+                    let engine = engine_for(&server, &cache_server, &case, Some(limit)).await;
+                    let expr = pulsus_promql::parse("count(m)").expect("parses");
+                    let got = engine.query_with_facts(&tenant(None), &expr, &grid()).await;
+                    match got {
+                        Ok((_, _, facts)) => {
+                            assert!(answered, "a limit of {limit}");
+                            assert_eq!(facts.charged_samples, 3);
+                        }
+                        Err(crate::ReadError::QueryTooBroad(_)) => {
+                            assert!(!answered, "a limit of {limit}")
+                        }
+                        Err(error) => panic!("a limit of {limit}: {error:?}"),
+                    }
+                }
+            }
+
+            /// **T-P8a2-7**: off the level's rows a node's lookup asks from
+            /// where its raw read starts, which is before the level's start, so
+            /// a series heard of only between is numbered, and is in the table
+            /// of the raw statement that a histogram of another selector brings.
+            #[tokio::test]
+            async fn t_p8a2_7_the_lookup_covers_the_raw_read() {
+                let query = "max(m) + on () count(h * 2)";
+                let asked = grid_past(25 * 60_000);
+                let server = StubServer::start(Mode::Needles {
+                    routes: vec![
+                        ("SELECT fingerprint, any(name)", lookup_rows(0..2, 0)),
+                        (" AS grid_start", fold_rows(&[(0, &[(23, 1.)])])),
+                        (ROUTED, Reply::Empty(routed_header())),
+                        ("(SELECT toUInt8(3) AS arm", Reply::Empty(paired_header())),
+                    ],
+                    otherwise: Reply::Code(60),
+                });
+                let cache_server = StubServer::start(Mode::Code(60));
+                let case = Case {
+                    cache: 1,
+                    ..case("off the rows", query, Vec::new())
+                };
+                let engine = engine_for(&server, &cache_server, &case, None).await;
+                let expr = pulsus_promql::parse(query).expect("parses");
+                let from = server.answered();
+                engine
+                    .query(&tenant(None), &expr, &asked)
+                    .await
+                    .expect("answers");
+                let sent = since(&server, from);
+                let lookup = sent
+                    .iter()
+                    .find(|sql| kind_of(sql) == "lookup")
+                    .unwrap_or_else(|| panic!("no lookup: {sent:#?}"));
+                // The hours of the day are looked up from the one the raw read
+                // starts in; the level's rows start in the next.
+                let raw_start = asked.start_ms - 300_000;
+                let hour_of_day = |at_ms: i64| at_ms / HOUR % 24;
+                let hours: u32 = (hour_of_day(raw_start)..=hour_of_day(asked.end_ms))
+                    .map(|hour| 1 << hour)
+                    .sum();
+                assert!(lookup.contains(&format!("', {hours}, day")), "{lookup}");
+                let raw = sent
+                    .iter()
+                    .find(|sql| kind_of(sql) == "aggregate" && !sql.contains("metric_samples_720s"))
+                    .expect("the node again, raw");
+                assert!(raw.contains(&format!("unix_milli > {raw_start}")), "{raw}");
+                assert!(raw.contains("FROM ids_lhs"), "{raw}");
+            }
+
+            /// **T-P8a2-7**: `by (__name__)` over a metric that is looked up
+            /// answers with the metric's name.
+            #[tokio::test]
+            async fn t_p8a2_7_a_group_by_name_has_the_name() {
+                let query = "max by (__name__) (m)";
+                let server = StubServer::start(Mode::Needles {
+                    routes: vec![
+                        ("SELECT fingerprint, any(name)", lookup_rows(0..2, 0)),
+                        (" AS grid_start", fold_rows(&[(1, &[(0, 1.)])])),
+                    ],
+                    otherwise: Reply::Code(60),
+                });
+                let cache_server = StubServer::start(Mode::Code(60));
+                let case = Case {
+                    cache: 1,
+                    levels: false,
+                    ..case("by name", query, Vec::new())
+                };
+                let engine = engine_for(&server, &cache_server, &case, None).await;
+                let expr = pulsus_promql::parse(query).expect("parses");
+                let got = engine.query(&tenant(None), &expr, &grid()).await;
+                let (answer, _) = got.expect("answers");
+                let QueryResult::Matrix(series) = answer else {
+                    panic!("a range answers a matrix: {answer:?}");
+                };
+                let names: Vec<_> = series.iter().map(|one| &one.labels[..]).collect();
+                let name = ("__name__".to_string(), "m".to_string());
+                assert_eq!(names, [&[name][..]]);
+            }
+
+            /// **T-P8a2-7**: the histograms of a node's own series are counted
+            /// over the window they are read again raw, in the statement as in
+            /// the request's condition: once, for one selector or a pair at a
+            /// level off its rows; and once more with another selector's.
+            #[tokio::test]
+            async fn t_p8a2_7_a_nodes_histograms_have_one_window() {
+                let one = "sum(rate(m[12m]))";
+                let pair = "sum(rate(m[12m]) / rate(n[24m]))";
+                let plain = "sum(m)";
+                let beside = |query: &str| format!("{query} + scalar(max_over_time(h[12m]))");
+                for (query, counts) in [
+                    (plain.to_string(), 1),
+                    (one.to_string(), 1),
+                    (pair.to_string(), 1),
+                    (beside(plain), 2),
+                    (beside(one), 2),
+                    (beside(pair), 2),
+                ] {
+                    let server = StubServer::start(Mode::Code(60));
+                    let cache_server = StubServer::start(Mode::Code(60));
+                    let case = case("one window", "sum(m)", Vec::new());
+                    let engine = engine_for(&server, &cache_server, &case, None)
+                        .await
+                        .explain_only();
+                    let expr = pulsus_promql::parse(&query).expect("parses");
+                    let asked = grid_past(5 * 60_000);
+                    let listed = engine
+                        .query_explain_only(&tenant(None), &expr, &asked, None, false)
+                        .await
+                        .expect("lists");
+                    let node = listed
+                        .statements
+                        .iter()
+                        .find(|statement| kind_of(&statement.sql) == "aggregate")
+                        .unwrap_or_else(|| panic!("{query}: no aggregate"));
+                    let have = node
+                        .sql
+                        .matches("SELECT count() FROM metric_hist_samples")
+                        .count();
+                    assert_eq!(have, counts, "{query}: {}", node.sql);
+                }
             }
 
             /// [`grid`]'s steps, ending past the cache's tolerance after now.
@@ -9029,7 +9369,10 @@ mod split_lookup {
             /// where the node is kept (38,227), its series' numbers among it,
             /// and the allocations without a name (971), a lookup more. Step
             /// P8b: a range case 17 to 32 allocations more, its statement's
-            /// parts joined, and at most 40 bytes at its peak.
+            /// parts joined, and at most 40 bytes at its peak. Step P8a2: each
+            /// recorded again, 5 allocations more a pushed node; a level
+            /// instant's series are numbered: 9,175 and 1,853 allocations
+            /// before, and 37,953 bytes held where it is kept.
             #[tokio::test]
             async fn t9b2_5_an_unsent_fallback_holds_no_text() {
                 use super::super::super::super::promql_recent::tests::alloc_meter;
@@ -9041,40 +9384,40 @@ mod split_lookup {
                 const HELD: i64 = 64;
                 let mut failures = Vec::new();
                 for (name, count, peak, raw, want_held) in [
-                    ("range kept", 1_494, 75_331, 0, 0),
-                    ("range F6", 1_865, 88_403, 0, 0),
-                    ("kept, the query raw", 2_297, 101_353, 77_553, 41_455),
+                    ("range kept", 1_503, 73_435, 0, 0),
+                    ("range F6", 1_874, 88_323, 0, 0),
+                    ("kept, the query raw", 2_315, 99_457, 75_097, 41_375),
                     (
                         "level instant kept, the query raw",
-                        9_175,
-                        112_944,
-                        79_651,
-                        37_953,
+                        2_301,
+                        96_341,
+                        71_260,
+                        41_468,
                     ),
-                    ("names by regex F6", 3_180, 123_632, 0, 0),
-                    ("no name F6", 1_161, 33_679, 0, 0),
-                    ("range, a small text limit", 1_862, 47_024, 0, 0),
-                    ("looked up, range F6", 1_166, 37_611, 0, 0),
+                    ("names by regex F6", 3_189, 123_552, 0, 0),
+                    ("no name F6", 1_170, 31_783, 0, 0),
+                    ("range, a small text limit", 1_871, 46_992, 0, 0),
+                    ("looked up, range F6", 1_175, 37_531, 0, 0),
                     (
                         "looked up and kept, the query raw",
-                        1_610,
-                        58_196,
-                        36_680,
-                        5_731,
+                        1_628,
+                        56_300,
+                        34_224,
+                        5_651,
                     ),
                     (
                         "level instant looked up, the query raw",
-                        1_853,
-                        61_569,
-                        32_019,
-                        6_845,
+                        1_615,
+                        53_173,
+                        30_376,
+                        5_732,
                     ),
                     (
                         "level instant kept, its lookup recorded, the query raw",
-                        5_843,
-                        83_120,
-                        38_390,
-                        8_129,
+                        2_316,
+                        66_517,
+                        41_436,
+                        11_644,
                     ),
                 ] {
                     let mut case = cases()
@@ -9346,13 +9689,13 @@ mod split_lookup {
 
             /// **T-P7b-11** (issue #989 step P7b): explain's stages of a
             /// shifted node: the statement's, by its own name, and no
-            /// decline; a level's plain selector, which reports what it was
-            /// built to, does so in data time under an `@` too.
+            /// decline; one read at a level reports what it was built to, in
+            /// data time, but under an `@`, whose one step is not cut.
             #[tokio::test]
             async fn t_p7b_11_a_shifted_nodes_explain_names_its_statement() {
                 for (query, levels, want, noted) in [
-                    ("sum(m offset 24m)", false, "grouped_fetch", false),
-                    ("sum(m @ end())", false, "grouped_fetch", false),
+                    ("sum(m offset 24m)", false, "pushed_aggregate", false),
+                    ("sum(m @ end())", false, "pushed_aggregate", false),
                     (
                         "sum(rate(m[5m] offset 24m))",
                         false,
@@ -9360,35 +9703,35 @@ mod split_lookup {
                         false,
                     ),
                     ("sum(rate(m[5m] @ end()))", false, "pushed_aggregate", false),
-                    ("sum(m offset 24m)", true, "grouped_fetch", true),
-                    ("sum(m @ end())", true, "grouped_fetch", true),
+                    ("sum(m offset 24m)", true, "pushed_aggregate", true),
+                    ("sum(m @ end())", true, "pushed_aggregate", false),
                     (
                         "sum(rate(m[12m] offset 24m))",
                         true,
                         "pushed_aggregate",
-                        false,
+                        true,
                     ),
                     ("sum(rate(m[12m] @ end()))", true, "pushed_aggregate", false),
                     // Step P6a's aggregates, one in each form.
-                    ("stddev(m offset 24m)", false, "grouped_fetch", false),
+                    ("stddev(m offset 24m)", false, "pushed_aggregate", false),
                     (
                         "stdvar(rate(m[5m] @ end()))",
                         false,
                         "pushed_aggregate",
                         false,
                     ),
-                    ("quantile(0.9, m @ end())", true, "grouped_fetch", true),
+                    ("quantile(0.9, m @ end())", true, "pushed_aggregate", false),
                     (
                         "quantile(0.9, rate(m[12m] offset 24m))",
                         true,
                         "pushed_aggregate",
-                        false,
+                        true,
                     ),
                 ] {
                     let routes = vec![
-                        ("toInt64(0) AS t", level_run()),
+                        (" AS row_shard", level_run()),
                         (LEVEL, kept_row()),
-                        (" AS gi_start", raw_run()),
+                        (LAST_TEXT, raw_run()),
                         (" AS grouped", kept_row()),
                     ];
                     let case = Case {
@@ -9430,42 +9773,6 @@ mod split_lookup {
             mod s9b3 {
                 use super::*;
 
-                /// A statement-R-fed node's rows: one run of 9 over grid
-                /// indexes 2 to 5 of group 0, or none, then its count row.
-                pub(super) fn members(
-                    (series_n, groups_n): (i64, f64),
-                    keys: &str,
-                    ids: Option<&str>,
-                    run: bool,
-                ) -> Reply {
-                    let mut out = Vec::new();
-                    let mut row = |arm: u8, at_ms: i64, value: f64, texts: &[&str]| {
-                        out.push(arm);
-                        out.extend_from_slice(&0u128.to_le_bytes());
-                        out.extend_from_slice(&at_ms.to_le_bytes());
-                        out.extend_from_slice(&value.to_le_bytes());
-                        leb(&mut out, texts.len());
-                        for text in texts {
-                            out.push(0);
-                            out.extend_from_slice(&[0; 32]);
-                            for _ in 0..7 {
-                                leb(&mut out, 0);
-                            }
-                            // A run's flags: it holds a float.
-                            out.push(u8::from(arm == 5));
-                            string(&mut out, text);
-                        }
-                    };
-                    if run {
-                        row(5, (2 << 32) + 5, 9., &[""]);
-                    }
-                    let texts: Vec<&str> = std::iter::once(keys).chain(ids).collect();
-                    row(6, series_n, groups_n, &texts);
-                    Reply::Rows(labelled_header(), out)
-                }
-
-                pub(super) const JOB_X: &str = r#"[[["job","x"]]]"#;
-
                 fn raw(
                     name: &'static str,
                     query: &'static str,
@@ -9480,26 +9787,23 @@ mod split_lookup {
                 /// Every form with every outcome its staging has, by each
                 /// caller, but for those [`super::cases`] holds.
                 pub(super) fn cases() -> Vec<Case> {
-                    let end = ROUTED_END;
                     let run = || vec![(" AS grid_start", raw_run())];
                     let kept = || vec![(" AS grid_start", kept_row())];
-                    let read = || vec![(PAIRED, float_rows(paired_header(), 0..2, end))];
-                    let fan = || {
+                    let looked_up = || {
                         vec![
-                            (PAIRED, float_rows(paired_header(), 0..2, end)),
-                            ("FROM metric_hist_samples", Reply::Empty(hist_header())),
-                            (
-                                "SELECT fingerprint, unix_milli, value",
-                                multi_rows(0..2, end),
-                            ),
+                            (" AS grid_start", raw_run()),
+                            ("SELECT fingerprint", lookup_rows(0..2, 0)),
                         ]
                     };
-                    let one = || members((2, 1.), JOB_X, None, true);
                     vec![
                         raw("listed instant", "max by (job) (m)", run()),
                         Case {
                             cap: Some(1),
-                            ..raw("listed instant too large", "max by (job) (m)", read())
+                            ..raw(
+                                "listed instant, a small text limit",
+                                "max by (job) (m)",
+                                run(),
+                            )
                         },
                         raw(
                             "listed instant, no series",
@@ -9512,49 +9816,25 @@ mod split_lookup {
                             run(),
                         ),
                         Case {
-                            rounds: &[],
                             cap: Some(1),
                             ..raw(
-                                "groups instant too large",
+                                "groups instant, a small text limit",
                                 r#"max by (job) ({__name__=~"m|n"})"#,
-                                fan(),
-                            )
-                        },
-                        raw(
-                            "no-name instant",
-                            r#"max by (job) ({job="x"})"#,
-                            vec![(" AS mem", one())],
-                        ),
-                        Case {
-                            cap: Some(1),
-                            ..raw(
-                                "no-name instant, any length",
-                                r#"max by (job) ({job="x"})"#,
-                                vec![(" AS mem", one())],
+                                run(),
                             )
                         },
                         Case {
                             rounds: &[1, 1],
                             ..raw(
-                                "no-name instant, one member a group",
+                                "no-name instant",
                                 r#"max by (job) ({job="x"})"#,
-                                vec![
-                                    (
-                                        " AS mem",
-                                        members((1, 1.), JOB_X, Some(r#"["9060001"]"#), false),
-                                    ),
-                                    (" AS grid_start", raw_run()),
-                                ],
+                                looked_up(),
                             )
                         },
                         Case {
                             cache: 1,
                             rounds: &[1, 1],
-                            ..raw(
-                                "looked-up instant",
-                                "max by (job) (m)",
-                                vec![(" AS mem", one())],
-                            )
+                            ..raw("looked-up instant", "max by (job) (m)", looked_up())
                         },
                         raw("raw range", "sum(rate(m[5m]))", kept()),
                         Case {
@@ -9607,19 +9887,14 @@ mod split_lookup {
                         raw(
                             "a join before an instant",
                             "sum(rate(m[5m]) / on(job) rate(n[5m])) or max by (i) (n)",
-                            vec![(" AS lookback", raw_run()), (" AS grid_start", kept_row())],
+                            vec![(LAST_TEXT, raw_run()), (" AS grid_start", kept_row())],
                         ),
                         Case {
                             cap: Some(1),
-                            rounds: &[],
                             ..raw(
-                                "a join before an instant, the instant too large",
+                                "a join before an instant, a small text limit",
                                 "sum(rate(m[5m]) / on(job) rate(n[5m])) or max by (i) (n)",
-                                vec![
-                                    ("WITH CAST([", float_rows(paired_header(), 0..1, end)),
-                                    (" AS grid_start", kept_row()),
-                                    (PAIRED, float_rows(paired_header(), 0..1, end)),
-                                ],
+                                vec![(LAST_TEXT, raw_run()), (" AS grid_start", kept_row())],
                             )
                         },
                         // Both fail: the first staged is the one named.
@@ -9627,7 +9902,7 @@ mod split_lookup {
                             "a join before an instant, both failing",
                             "sum(rate(m[5m]) / on(job) rate(n[5m])) or max by (i) (n)",
                             vec![
-                                (" AS lookback", Reply::Code(62)),
+                                (LAST_TEXT, Reply::Code(62)),
                                 (" AS grid_start", Reply::Code(47)),
                             ],
                         ),
@@ -9668,14 +9943,10 @@ mod split_lookup {
                 async fn t9b3_2_each_form_is_declined_at_the_same_byte() {
                     let mut runs = Vec::new();
                     for (name, series, top) in [
-                        ("listed instant too large", 20, 4_000),
-                        ("groups instant too large", 20, 5_000),
+                        ("listed instant, a small text limit", 20, 4_000),
+                        ("groups instant, a small text limit", 20, 5_000),
                         ("raw range, a small text limit", 20, 6_000),
-                        (
-                            "a join before an instant, the instant too large",
-                            20,
-                            14_000,
-                        ),
+                        ("a join before an instant, a small text limit", 20, 14_000),
                     ] {
                         let mut case = cases()
                             .into_iter()
@@ -9683,7 +9954,7 @@ mod split_lookup {
                             .expect("a case");
                         case.series = series;
                         // An instant's statement, then a range's or a join's.
-                        let sent = [(" AS lookback", raw_run()), (" AS grid_start", kept_row())];
+                        let sent = [(LAST_TEXT, raw_run()), (" AS grid_start", kept_row())];
                         case.routes.splice(0..0, sent);
                         for org in [None, Some("t2")] {
                             runs.push(tokio::spawn(forms_of(case.clone(), org, top)));
@@ -9755,28 +10026,29 @@ mod split_lookup {
                 /// and its lookup's, past the text limit, 66,211. Step P7a: 72,471
                 /// on a1f99e27; the list of verdicts, as in S3-10 (e). Step
                 /// P8b: a join raw is 8 to 18 % more, its series matched and
-                /// numbered, and a level's 33 % less.
+                /// numbered, and a level's 33 % less. Step P8a2: every form less;
+                /// an instant without a name is looked up first.
                 #[test]
                 fn t9b3_6_no_form_holds_more() {
                     let mut failures = Vec::new();
                     for (name, statements, peak) in [
-                        ("listed instant", 1, 74188),
-                        ("listed instant too large", 1, 74188),
-                        ("groups instant", 1, 144537),
-                        ("groups instant too large", 2, 144537),
-                        ("no-name instant", 1, 33053),
-                        ("looked-up instant", 2, 32975),
-                        ("raw range", 1, 72551),
-                        ("raw range, a small text limit", 1, 72551),
-                        ("raw join", 1, 129219),
-                        ("level join kept", 1, 134873),
-                        ("a join before an instant", 2, 228647),
-                        ("a join before an instant, the instant too large", 2, 228647),
-                        ("two joins and a range", 3, 279478),
-                        ("four joins", 4, 445304),
-                        ("five joins", 5, 561801),
-                        ("nine joins", 9, 1012154),
-                        ("a join, two ranges, four joins", 7, 666776),
+                        ("listed instant", 1, 66446),
+                        ("listed instant, a small text limit", 1, 66446),
+                        ("groups instant", 1, 112996),
+                        ("groups instant, a small text limit", 1, 112996),
+                        ("no-name instant", 2, 27764),
+                        ("looked-up instant", 2, 27652),
+                        ("raw range", 1, 70310),
+                        ("raw range, a small text limit", 1, 70310),
+                        ("raw join", 1, 127307),
+                        ("level join kept", 1, 132961),
+                        ("a join before an instant", 2, 170204),
+                        ("a join before an instant, a small text limit", 2, 170204),
+                        ("two joins and a range", 3, 273822),
+                        ("four joins", 4, 437752),
+                        ("five joins", 5, 552337),
+                        ("nine joins", 9, 995106),
+                        ("a join, two ranges, four joins", 7, 653584),
                     ] {
                         let mut case = cases()
                             .into_iter()
@@ -10001,7 +10273,7 @@ mod split_lookup {
                             with(
                                 true,
                                 vec![
-                                    (" AS lookback", raw_run()),
+                                    (LAST_TEXT, raw_run()),
                                     (SECOND, told_wrong()),
                                     (GRID, kept_row()),
                                 ],
@@ -10056,7 +10328,7 @@ mod split_lookup {
                         ..case(
                             "four nodes kept",
                             MIXED,
-                            vec![(" AS lookback", raw_run()), (GRID, kept_row())],
+                            vec![(LAST_TEXT, raw_run()), (GRID, kept_row())],
                         )
                     };
                     let (server, cache_server) = (stub(&case), StubServer::start(Mode::Code(60)));
@@ -10074,7 +10346,9 @@ mod split_lookup {
 
                 /// **T9b4-2**: requests of many nodes, over 20 series, hold no
                 /// more than recorded ([`held`]), to the byte. Past 30 the
-                /// nodes are awaited by another future.
+                /// nodes are awaited by another future. Step P8a2: an instant's
+                /// series are sent beside it: 193,376 bytes for twelve, 671,048
+                /// for forty, before.
                 #[test]
                 fn t9b4_2_many_nodes_hold_no_more() {
                     let instant = |k: usize| format!("max by (job) (m) * {}", k + 1);
@@ -10092,19 +10366,14 @@ mod split_lookup {
                     };
                     let mut failures = Vec::new();
                     for (name, query, statements, peak) in [
-                        ("twelve instants", of(12, &instant), 12, 193376),
-                        ("forty instants", of(40, &instant), 40, 671048),
-                        (
-                            "twelve looked up in their statement",
-                            of(12, &looked),
-                            12,
-                            211724,
-                        ),
-                        ("twelve ranges", of(12, &range), 12, 240836),
-                        ("forty ranges", of(40, &range), 40, 829276),
-                        ("twelve joins", of(12, &join), 12, 467104),
-                        ("forty joins", of(40, &join), 40, 1595424),
-                        ("thirty of three kinds", of(30, &any), 30, 761880),
+                        ("twelve instants", of(12, &instant), 12, 213716),
+                        ("forty instants", of(40, &instant), 40, 735608),
+                        ("twelve looked up", of(12, &looked), 24, 181190),
+                        ("twelve ranges", of(12, &range), 12, 229424),
+                        ("forty ranges", of(40, &range), 40, 788108),
+                        ("twelve joins", of(12, &join), 12, 399856),
+                        ("forty joins", of(40, &join), 40, 1366860),
+                        ("thirty of three kinds", of(30, &any), 30, 714202),
                     ] {
                         let case = Case {
                             series: 20,
@@ -10113,17 +10382,9 @@ mod split_lookup {
                                 name,
                                 Box::leak(query.into_boxed_str()),
                                 vec![
-                                    (
-                                        " AS mem",
-                                        super::s9b3::members(
-                                            (2, 1.),
-                                            super::s9b3::JOB_X,
-                                            None,
-                                            true,
-                                        ),
-                                    ),
-                                    (" AS lookback", raw_run()),
+                                    (LAST_TEXT, raw_run()),
                                     (GRID, kept_row()),
+                                    ("SELECT fingerprint", lookup_rows(0..2, 0)),
                                 ],
                             )
                         };
@@ -10160,7 +10421,7 @@ mod split_lookup {
                 fn node(sql: &str) -> Option<&'static str> {
                     [
                         (PAIR_TEXT, "join"),
-                        (" AS lookback", "instant"),
+                        (LAST_TEXT, "instant"),
                         (" AS grid_start", "range"),
                     ]
                     .into_iter()
@@ -10183,7 +10444,7 @@ mod split_lookup {
                                 (ROUTED, rr_hist_reply(1)),
                                 (LEVEL, kept_row()),
                                 (PAIR_TEXT, or(join, kept_row())),
-                                (" AS lookback", or(instant, raw_run())),
+                                (LAST_TEXT, or(instant, raw_run())),
                                 (" AS grouped", or(range, kept_row())),
                                 (PAIRED, Reply::Empty(paired_header())),
                             ],
@@ -10244,7 +10505,7 @@ mod split_lookup {
                     let stages: Vec<String> = explain
                         .stages
                         .iter()
-                        .filter(|s| ["pushed_aggregate", "grouped_fetch"].contains(&s.name))
+                        .filter(|s| ["pushed_aggregate"].contains(&s.name))
                         .map(|s| {
                             let again = s.note.as_deref().is_some_and(|n| n.contains("again raw"));
                             let again = if again { " again" } else { "" };
@@ -10273,7 +10534,7 @@ mod split_lookup {
                     // and nothing of its round is sent.
                     let nodes = [
                         ("range", " AS grouped,\n  ifNull"),
-                        ("instant", " AS lookback"),
+                        ("instant", LAST_TEXT),
                         ("join", PAIR_TEXT),
                     ];
                     for (what, query, nodes) in [
@@ -10610,11 +10871,9 @@ mod split_lookup {
             /// Issue #989 step 9b-7: what each node's rows decide, beside
             /// other nodes' in one request.
             mod s9b7 {
-                use super::s9b3::{JOB_X, members};
                 use super::*;
 
                 pub(super) const GRID: &str = " AS grid_start";
-                const ONE_MEMBER: Option<&str> = Some(r#"["9060001"]"#);
 
                 /// A grouped instant's rows, read raw: group 0 at `value`.
                 fn run_of(value: f64) -> Reply {
@@ -10643,32 +10902,6 @@ mod split_lookup {
                     Reply::Rows(level_runs_header(), out)
                 }
 
-                /// The members of [`FOLLOWED`]'s last node: `m`'s second series.
-                fn second_members() -> Reply {
-                    let ids = Some(r#"["9060002"]"#);
-                    members((1, 1.), r#"[[["i","1"]]]"#, ids, false)
-                }
-
-                /// Two name-less aggregates, one member a group, a listed
-                /// read following each, around one answered at once.
-                const FOLLOWED: &str =
-                    r#"max by (job) ({job="x"}) or max by (i) (m) or min by (i) ({i="1"})"#;
-
-                /// [`FOLLOWED`]'s first replies, `direct` the middle node's.
-                fn followed(
-                    direct: Reply,
-                    first: Reply,
-                    second: Reply,
-                ) -> Vec<(&'static str, Reply)> {
-                    vec![
-                        ("IN ('i')", second_members()),
-                        (" AS mem", members((1, 1.), JOB_X, ONE_MEMBER, false)),
-                        ("CAST(['9060001', '9060002']", direct),
-                        ("'9060002'", second),
-                        (GRID, first),
-                    ]
-                }
-
                 pub(super) fn cases() -> Vec<Case> {
                     let end = ROUTED_END;
                     let sides = move || {
@@ -10680,11 +10913,6 @@ mod split_lookup {
                     let with = move |mut routes: Vec<(&'static str, Reply)>| {
                         routes.extend(sides());
                         routes
-                    };
-                    let raw = |name, rounds, routes| Case {
-                        levels: false,
-                        rounds,
-                        ..case(name, FOLLOWED, routes)
                     };
                     vec![
                         // The first round: two level answers kept, built to
@@ -10710,7 +10938,7 @@ mod split_lookup {
                                 "two level instants, each its own stage",
                                 "max by (job) (m) or min by (i) (n)",
                                 vec![
-                                    ("CAST(['9060201'", level_run_of(9., ENDS[1])),
+                                    ("arrayMin(vs)", level_run_of(9., ENDS[1])),
                                     (LEVEL, level_run_of(7., ENDS[2])),
                                 ],
                             )
@@ -10730,57 +10958,9 @@ mod split_lookup {
                                     (ROUTED, rr_hist_reply(1)),
                                     (" AS row_shard", level_run()),
                                     (LEVEL, kept_row()),
-                                    (" AS lookback", run_of(8.)),
+                                    (LAST_TEXT, run_of(8.)),
                                     (GRID, node_histograms(1.)),
                                 ]),
-                            )
-                        },
-                        raw(
-                            "two listed reads that follow",
-                            &[3, 2],
-                            followed(run_of(3.), run_of(5.), run_of(4.)),
-                        ),
-                        raw(
-                            "a listed read that follows, failing, after a node that fails",
-                            &[3, 2],
-                            followed(Reply::Code(62), run_of(5.), Reply::Code(47)),
-                        ),
-                        raw(
-                            "a listed read that follows, failing, before a node that fails",
-                            &[3, 2],
-                            followed(Reply::Code(62), Reply::Code(47), run_of(4.)),
-                        ),
-                        // The first's reply says one member a group and lists
-                        // none: nothing is sent for it, and the last's runs
-                        // are the last's.
-                        raw(
-                            "a listed read that follows, over no member, beside one over one",
-                            &[3, 1],
-                            vec![
-                                ("IN ('i')", second_members()),
-                                (" AS mem", members((1, 1.), JOB_X, None, false)),
-                                ("CAST(['9060001', '9060002']", run_of(5.)),
-                                ("'9060002'", run_of(4.)),
-                            ],
-                        ),
-                        // Each read's list passes the cap and its node does
-                        // not: pushed again raw, each looks its members up.
-                        Case {
-                            series: 200,
-                            cap: Some(9_000),
-                            rounds: &[3, 2],
-                            ..case(
-                                "two listed reads that follow in the raw round",
-                                "max by (job) (m) or max_over_time(h[12m]) or min by (i) (m)",
-                                vec![
-                                    (ROUTED, rr_hist_reply(1)),
-                                    (LEVEL, level_run()),
-                                    ("SELECT arm", Reply::Empty(routed_header())),
-                                    ("IN ('i')", second_members()),
-                                    (" AS mem", members((1, 1.), JOB_X, ONE_MEMBER, false)),
-                                    ("'9060002'", run_of(4.)),
-                                    (GRID, run_of(5.)),
-                                ],
                             )
                         },
                     ]
@@ -10806,8 +10986,8 @@ mod split_lookup {
 
                 /// **T9b7-2**: requests of many nodes, over 20 series, hold no
                 /// more than recorded ([`held`]), to the byte, whatever their
-                /// rows decide: kept at a level; pushed again raw; followed by
-                /// a listed read; declined; a join kept. Step 10: its level
+                /// rows decide: kept at a level; pushed again raw; looked up;
+                /// declined; a join kept. Step 10: its level
                 /// instants no more than step 9c's. Step P5a: explained, its
                 /// twelve and forty level instants +96 and +8 bytes, and forty
                 /// again raw +184: a staged node's room for its selector's
@@ -10824,7 +11004,12 @@ mod split_lookup {
                         (0..count).map(member).collect::<Vec<_>>().join(" or ")
                     };
                     let raw = " or max_over_time(h[12m])";
-                    let one = || members((1, 1.), JOB_X, ONE_MEMBER, false);
+                    let looked_up = || {
+                        vec![
+                            (GRID, raw_run()),
+                            ("SELECT fingerprint", lookup_rows(0..2, 0)),
+                        ]
+                    };
                     let answered = || vec![(LEVEL, level_run()), (GRID, raw_run())];
                     let again = || {
                         vec![
@@ -10891,18 +11076,18 @@ mod split_lookup {
                             [1342357, 2018196],
                         ),
                         (
-                            "one that a read follows",
+                            "one looked up",
                             of(1, &looked),
                             false,
-                            vec![(" AS mem", one()), (GRID, raw_run())],
+                            looked_up(),
                             2,
                             [33629, 41134],
                         ),
                         (
-                            "forty that a read follows",
+                            "forty looked up",
                             of(40, &looked),
                             false,
-                            vec![(" AS mem", one()), (GRID, raw_run())],
+                            looked_up(),
                             80,
                             [732208, 1016710],
                         ),
@@ -10954,8 +11139,6 @@ mod split_lookup {
 
             /// Issue #989 step 9c: a statement holds what it is sent with.
             mod s9c {
-                use super::super::super::super::super::exec::LEVEL_INSTANT_SET;
-                use super::super::super::super::super::render::{Continuation, Then};
                 use super::*;
 
                 /// Reads no case of the earlier steps makes: a selector's
@@ -11221,6 +11404,7 @@ mod split_lookup {
                                     "  toFloat64(1) AS agg",
                                 )
                                 .replace("Aggregate(count)", "Aggregate(group)")
+                                .replace("note: Some(\"count", "note: Some(\"group")
                             };
                             let want = (
                                 sent.iter().map(|text| as_group(text)).collect::<Vec<_>>(),
@@ -11271,8 +11455,7 @@ mod split_lookup {
 
                 /// **T-P6a-2**: `name` with `param`, over a plain selector, a
                 /// range function or two joined, is `sum`'s request but for the
-                /// value's own text (`op`'s fold, and `of_one` where a group has
-                /// one series) and the operator's name in the explain: every
+                /// value's own text (`op`'s fold) and the operator's name in the explain: every
                 /// text and its settings, the charge, the explain, and what
                 /// explain-only lists. Each form a node is sent in, on one
                 /// server in the default tenant and on a cluster in `t2`; as
@@ -11280,7 +11463,6 @@ mod split_lookup {
                 async fn is_a_sum_with_its_value_changed(
                     (name, param): (&str, &str),
                     op: super::super::super::super::super::grouped::RangeAggOp,
-                    of_one: &str,
                 ) {
                     use super::super::super::super::super::grouped::RangeAggOp;
                     use super::super::super::super::super::render::grouped::range_agg_expression;
@@ -11289,14 +11471,16 @@ mod split_lookup {
                     let selector =
                         regex::Regex::new(r"(?:\b[mnh]\b(?:\{[^}]*\})?|\{[^}]*\})(?:\[[^\]]*\])?")
                             .expect("a selector");
-                    let (sum, stage) = (
-                        range_agg_expression(RangeAggOp::Sum),
-                        range_agg_expression(op),
-                    );
+                    // A statement gives its readout a name of its own.
+                    let readout = |op| {
+                        let text = range_agg_expression(op);
+                        text.trim_end_matches(" AS agg").to_string()
+                    };
+                    let (sum, stage) = (readout(RangeAggOp::Sum), readout(op));
                     let as_op = |text: &str| {
                         text.replace(&sum, &stage)
-                            .replace("if(is_hist, 0., v + 0.)", of_one)
                             .replace("Aggregate(sum)", &format!("Aggregate({name})"))
+                            .replace("note: Some(\"sum", &format!("note: Some(\"{name}"))
                     };
                     // A node is named by its place in the query, which moves
                     // with the length of what is before it.
@@ -11356,10 +11540,8 @@ mod split_lookup {
                                     let joined = text.contains(PAIR_TEXT);
                                     for (form, marked) in [
                                         ("selector", folds && !ranged),
-                                        ("selector, one a group", text.contains(of_one)),
                                         ("range raw", folds && ranged && !level),
                                         ("level", folds && level),
-                                        ("looked up inside", folds && text.contains(" AS mem")),
                                         ("joined", folds && joined),
                                         ("tables", folds && text.contains("FROM ids_lhs")),
                                     ] {
@@ -11378,7 +11560,7 @@ mod split_lookup {
                     }
                     eprintln!("T-P6a-2 {name} {forms:?}");
                     assert!(
-                        forms.len() == 28 && forms.values().all(|sent| *sent > 0),
+                        forms.len() == 20 && forms.values().all(|sent| *sent > 0),
                         "{forms:?}"
                     );
                     assert!(
@@ -11391,25 +11573,20 @@ mod split_lookup {
                 #[tokio::test]
                 async fn t_p6a_2_a_stddev_is_a_sum_with_its_value_changed() {
                     use super::super::super::super::super::grouped::RangeAggOp;
-                    let of_one = "if(is_hist, 0., sqrt(0. + v * (v - v)))";
-                    is_a_sum_with_its_value_changed(("stddev", ""), RangeAggOp::Stddev, of_one)
-                        .await;
+                    is_a_sum_with_its_value_changed(("stddev", ""), RangeAggOp::Stddev).await;
                 }
 
                 #[tokio::test]
                 async fn t_p6a_2_a_stdvar_is_a_sum_with_its_value_changed() {
                     use super::super::super::super::super::grouped::RangeAggOp;
-                    let of_one = "if(is_hist, 0., 0. + v * (v - v))";
-                    is_a_sum_with_its_value_changed(("stdvar", ""), RangeAggOp::Stdvar, of_one)
-                        .await;
+                    is_a_sum_with_its_value_changed(("stdvar", ""), RangeAggOp::Stdvar).await;
                 }
 
                 #[tokio::test]
                 async fn t_p6a_2_a_quantile_is_a_sum_with_its_value_changed() {
                     use super::super::super::super::super::grouped::{Phi, RangeAggOp};
                     let op = RangeAggOp::Quantile(Phi::of(0.9).expect("a quantile"));
-                    let of_one = "if(is_hist, 0., v * 1. + v * 0.)";
-                    is_a_sum_with_its_value_changed(("quantile", "0.9, "), op, of_one).await;
+                    is_a_sum_with_its_value_changed(("quantile", "0.9, "), op).await;
                 }
 
                 /// **T-P7a-5** (issue #989 step P7a): a function ClickHouse
@@ -11648,10 +11825,6 @@ mod split_lookup {
                     org: Option<&'static str>,
                     clustered: bool,
                 ) -> String {
-                    let set = case
-                        .declines
-                        .then(|| Then::of(&[Continuation::Histograms, Continuation::Reread]));
-                    LEVEL_INSTANT_SET.with(|s| s.set(set));
                     let (server, cache_server) = (stub(case), StubServer::start(Mode::Code(60)));
                     let tenant = tenant(org);
                     let expr = pulsus_promql::parse(case.query).expect("parses");
@@ -11689,7 +11862,6 @@ mod split_lookup {
                         "{}: explain-only sends nothing",
                         case.name
                     );
-                    LEVEL_INSTANT_SET.with(|s| s.set(None));
                     out.join("\n") + "\n"
                 }
 
@@ -11934,8 +12106,6 @@ mod split_lookup {
             /// Issue #989 step 10: the explain is written from what was
             /// decided.
             mod s10 {
-                use super::super::super::super::super::exec::LEVEL_INSTANT_SET;
-                use super::super::super::super::super::render::{Continuation, Then};
                 use super::s9b7::GRID;
                 use super::s9c::{ENGINES, at_own_length, engine_as, more};
                 use super::*;
@@ -12172,10 +12342,6 @@ mod split_lookup {
                 /// or the error; and how the explained one differs from what
                 /// it sent.
                 async fn one(case: &Case, org: Option<&'static str>, clustered: bool) -> String {
-                    let set = case
-                        .declines
-                        .then(|| Then::of(&[Continuation::Histograms, Continuation::Reread]));
-                    LEVEL_INSTANT_SET.with(|s| s.set(set));
                     let (storage, labels) = (stub(case), StubServer::start(Mode::Code(60)));
                     let org_tenant = tenant(org);
                     let expr = pulsus_promql::parse(case.query).expect("parses");
@@ -12218,7 +12384,6 @@ mod split_lookup {
                         "{}: explain-only sends nothing",
                         case.name
                     );
-                    LEVEL_INSTANT_SET.with(|s| s.set(None));
                     out.join("\n") + "\n"
                 }
 
@@ -12536,692 +12701,6 @@ mod split_lookup {
             }
         }
     }
-
-    /// Issue #989 step P4a2: a shape B node whose members statement R reads
-    /// inside its statement: a concrete name whose split lookup returned
-    /// more than 256 rows, or a name-less selector over the label index.
-    mod p4a2 {
-        use super::*;
-        use crate::QueryResult;
-
-        /// The one-member-a-group condition as the statements write it.
-        const ONE: &str = "(series_n > 0 AND series_n = groups_n)";
-        const FOLLOWS: &str =
-            "node 0: a second statement follows if this statement's rows show one series a group";
-
-        /// One labelled histogram tuple carrying `text`.
-        fn h_tuple(out: &mut Vec<u8>, text: &str) {
-            out.push(0);
-            out.extend_from_slice(&0f64.to_le_bytes());
-            out.extend_from_slice(&0u64.to_le_bytes());
-            out.extend_from_slice(&0u64.to_le_bytes());
-            out.extend_from_slice(&0f64.to_le_bytes());
-            for _ in 0..7 {
-                leb(out, 0);
-            }
-            out.push(0);
-            string(out, text);
-        }
-
-        /// A statement-R-fed run statement's answer: `runs` as `(gid,
-        /// gi_start, gi_end, agg)`, then the sentinel with `series_n`,
-        /// `groups_n`, the keys text and, when given, the IDs text.
-        fn mem_reply(
-            runs: &[(u32, u32, u32, f64)],
-            (series_n, groups_n): (i64, f64),
-            keys: &str,
-            ids: Option<&str>,
-        ) -> Reply {
-            let mut out = Vec::new();
-            for (gid, lo, hi, agg) in runs {
-                out.push(5);
-                out.extend_from_slice(&u128::from(*gid).to_le_bytes());
-                out.extend_from_slice(&((i64::from(*lo) << 32) + i64::from(*hi)).to_le_bytes());
-                out.extend_from_slice(&agg.to_le_bytes());
-                leb(&mut out, 1);
-                h_tuple(&mut out, "");
-            }
-            out.push(6);
-            out.extend_from_slice(&0u128.to_le_bytes());
-            out.extend_from_slice(&series_n.to_le_bytes());
-            out.extend_from_slice(&groups_n.to_le_bytes());
-            let texts: Vec<&str> = std::iter::once(keys).chain(ids).collect();
-            leb(&mut out, texts.len());
-            for text in texts {
-                h_tuple(&mut out, text);
-            }
-            Reply::Rows(labelled_header(), out)
-        }
-
-        /// `[[["i","s0"]],…]`: one group a series of [`n_series`].
-        fn keys_of(series: usize) -> String {
-            let keys: Vec<String> = (0..series).map(|k| format!(r#"[["i","s{k}"]]"#)).collect();
-            format!("[{}]", keys.join(","))
-        }
-
-        /// The IDs text of [`n_series`]' first `series`, in gid order.
-        fn ids_of(series: usize) -> String {
-            let ids: Vec<String> = (0..series)
-                .map(|k| format!(r#""{}""#, FP + k as u128))
-                .collect();
-            format!("[{}]", ids.join(","))
-        }
-
-        /// A range answer: each series' labels and `(t, value bits)` points.
-        type Series = Vec<(Vec<(String, String)>, Vec<(i64, u64)>)>;
-
-        fn org(org_id: Option<&'static str>) -> String {
-            format!("org_id = '{}'", org_id.unwrap_or(""))
-        }
-
-        /// A range answer as `(labels, points)`, in order, values by bits.
-        fn series_of(
-            got: &Result<(QueryResult, pulsus_promql::Annotations), crate::ReadError>,
-        ) -> Series {
-            match got {
-                Ok((QueryResult::Matrix(matrix), _)) => matrix
-                    .iter()
-                    .map(|series| {
-                        (
-                            series.labels.clone(),
-                            series
-                                .points
-                                .iter()
-                                .map(|(t, v)| (*t, v.to_bits()))
-                                .collect(),
-                        )
-                    })
-                    .collect(),
-                other => panic!("{other:?}"),
-            }
-        }
-
-        /// `count by (i)`'s expected answer over `params`: series `s0`… `s{series-1}`,
-        /// each 1 at every point.
-        fn ones(series: usize, params: &MetricQueryParams) -> Series {
-            let points: Vec<(i64, u64)> = (0..)
-                .map(|k| params.start_ms + k * params.step_ms)
-                .take_while(|t| *t <= params.end_ms)
-                .map(|t| (t, 1f64.to_bits()))
-                .collect();
-            (0..series)
-                .map(|k| (vec![("i".to_string(), format!("s{k}"))], points.clone()))
-                .collect()
-        }
-
-        /// **T-P4a2-6**: a concrete name whose split lookup returned 257
-        /// rows, `count by (i)` over 30 h at 60 s, both tenants. (b) the
-        /// sentinel shows one member a group: the listed per-series read
-        /// of its IDs follows, and its runs are the answer; (a) several
-        /// members a group, (c) none: nothing follows. The first statement
-        /// is gated and scoped by the name, with no cap. (a)'s one run is
-        /// the answer: 300 at every point.
-        #[tokio::test(flavor = "multi_thread")]
-        async fn t_p4a2_6_the_sentinel_decides_the_second_statement() {
-            let query = r#"count by (i) (m{job="x"})"#;
-            let params = thirty_hours();
-            for org_id in [None, Some("t2")] {
-                for (case, mem, more, want) in [
-                    (
-                        "b",
-                        mem_reply(&[], (3, 3.0), &keys_of(3), Some(&ids_of(3))),
-                        Some(count_runs(&[
-                            (0, 0, 1800, 1),
-                            (1, 0, 1800, 1),
-                            (2, 0, 1800, 1),
-                        ])),
-                        ones(3, &params),
-                    ),
-                    (
-                        "a",
-                        mem_reply(&[(0, 0, 1800, 300.0)], (300, 1.0), &keys_of(1), None),
-                        None,
-                        ones(1, &params)
-                            .into_iter()
-                            .map(|(labels, pts)| {
-                                (
-                                    labels,
-                                    pts.into_iter()
-                                        .map(|(t, _)| (t, 300f64.to_bits()))
-                                        .collect(),
-                                )
-                            })
-                            .collect(),
-                    ),
-                    ("c", mem_reply(&[], (0, 0.0), "[]", None), None, Vec::new()),
-                ] {
-                    let mut script = vec![series_rows(&n_series(257)), mem];
-                    script.extend(more);
-                    let server = StubServer::start(Mode::Script(script));
-                    let cache_server = StubServer::start(Mode::Code(60));
-                    let tn = tenant(org_id);
-                    let engine = engine_over(
-                        &server,
-                        cache(&cache_server, None, &tn).await,
-                        metrics_config(),
-                    )
-                    .await;
-                    let from = server.answered();
-                    let expr = pulsus_promql::parse(query).expect("parses");
-                    let got = engine.query(&tn, &expr, &params).await;
-                    let sent = since(&server, from);
-                    let head = format!("({case}) {org_id:?}");
-                    assert_eq!(
-                        sent.len(),
-                        if case == "b" { 3 } else { 2 },
-                        "{head}: {sent:#?}"
-                    );
-                    assert!(sent[0].ends_with("\nLIMIT 257"), "{head}: {}", sent[0]);
-                    let gate =
-                        format!("fingerprint IN (if(NOT {ONE}, fps, CAST([], 'Array(UInt128)')))");
-                    assert_eq!(sent[1].matches(&gate).count(), 2, "{head}: {}", sent[1]);
-                    assert!(sent[1].contains("AS mem"), "{head}: {}", sent[1]);
-                    assert!(
-                        sent[1].contains("metric_name IN ('m')"),
-                        "{head}: {}",
-                        sent[1]
-                    );
-                    assert!(
-                        !sent[1].contains("series_n <="),
-                        "{head}: no cap: {}",
-                        sent[1]
-                    );
-                    assert!(!sent[1].contains("LIMIT"), "{head}: no cap: {}", sent[1]);
-                    if case == "b" {
-                        assert!(
-                            sent[2].contains("arraySort(groupArray((lo"),
-                            "{head}: {}",
-                            sent[2]
-                        );
-                        assert!(
-                            (0..3).all(|k| sent[2].contains(&lit(k))),
-                            "{head}: {}",
-                            sent[2]
-                        );
-                        assert!(!sent[2].contains("AS mem"), "{head}: {}", sent[2]);
-                    }
-                    for sql in &sent {
-                        assert!(sql.contains(&org(org_id)), "{head}: {sql}");
-                        if org_id.is_some() {
-                            assert!(!sql.contains("org_id = ''"), "{head}: {sql}");
-                        }
-                    }
-                    assert_eq!(series_of(&got), want, "{head}");
-                }
-            }
-        }
-
-        /// **T-P4a2-6 (g)**: the follow-up's runs are charged one unit a run
-        /// against the request's cap: case (b)'s three runs answer at
-        /// `max_samples` 3 and are refused at 2; both tenants.
-        #[tokio::test(flavor = "multi_thread")]
-        async fn t_p4a2_6_the_follow_up_is_charged_by_its_runs() {
-            let query = r#"count by (i) (m{job="x"})"#;
-            for org_id in [None, Some("t2")] {
-                for (cap, refused) in [(3u64, false), (2, true)] {
-                    let server = StubServer::start(Mode::Script(vec![
-                        series_rows(&n_series(257)),
-                        mem_reply(&[], (3, 3.0), &keys_of(3), Some(&ids_of(3))),
-                        count_runs(&[(0, 0, 1800, 1), (1, 0, 1800, 1), (2, 0, 1800, 1)]),
-                    ]));
-                    let cache_server = StubServer::start(Mode::Code(60));
-                    let tn = tenant(org_id);
-                    let mut cfg = metrics_config();
-                    cfg.max_samples = cap;
-                    let engine =
-                        engine_over(&server, cache(&cache_server, None, &tn).await, cfg).await;
-                    let expr = pulsus_promql::parse(query).expect("parses");
-                    let got = engine.query(&tn, &expr, &thirty_hours()).await;
-                    let head = format!("{org_id:?} cap {cap}");
-                    if refused {
-                        assert!(
-                            matches!(
-                                got,
-                                Err(crate::ReadError::QueryTooBroad(
-                                    crate::logql::error::TooBroadReason::MetricSamples { cap: 2 }
-                                ))
-                            ),
-                            "{head}: {got:?}"
-                        );
-                    } else {
-                        assert_eq!(series_of(&got), ones(3, &thirty_hours()), "{head}");
-                    }
-                }
-            }
-        }
-
-        /// **T-P4a2-6 (h)**: two pushed nodes with follow-ups in one request,
-        /// `count by (i) (m) + count by (i) (n)`, each over a 257-row lookup:
-        /// both first statements, then both listed reads, and each node's
-        /// runs kept for its own side (every point 1 + 1). Both nodes are
-        /// answered alike, so the order the stub answers them in is free.
-        #[tokio::test(flavor = "multi_thread")]
-        async fn t_p4a2_6_two_nodes_follow_up_together() {
-            let query = r#"count by (i) (m{job="x"}) + count by (i) (n{job="x"})"#;
-            let params = thirty_hours();
-            let runs = || count_runs(&[(0, 0, 1800, 1), (1, 0, 1800, 1), (2, 0, 1800, 1)]);
-            let first = || mem_reply(&[], (3, 3.0), &keys_of(3), Some(&ids_of(3)));
-            let server = StubServer::start(Mode::Script(vec![
-                series_rows(&n_series(257)),
-                series_rows(&n_series(257)),
-                first(),
-                first(),
-                runs(),
-                runs(),
-            ]));
-            let cache_server = StubServer::start(Mode::Code(60));
-            let tenant = tenant(None);
-            let engine = engine_over(
-                &server,
-                cache(&cache_server, None, &tenant).await,
-                metrics_config(),
-            )
-            .await;
-            let from = server.answered();
-            let expr = pulsus_promql::parse(query).expect("parses");
-            let got = engine.query(&tenant, &expr, &params).await;
-            let sent = since(&server, from);
-            assert_eq!(sent.len(), 6, "{sent:#?}");
-            for sql in &sent[2..4] {
-                assert!(
-                    sql.contains(ONE) && sql.contains("AS mem"),
-                    "a first statement: {sql}"
-                );
-            }
-            for statement in &sent[4..6] {
-                assert!(
-                    statement.contains("arraySort(groupArray((lo"),
-                    "a listed read: {statement}"
-                );
-            }
-            let want: Series = ones(3, &params)
-                .into_iter()
-                .map(|(labels, pts)| {
-                    (
-                        labels,
-                        pts.into_iter().map(|(t, _)| (t, 2f64.to_bits())).collect(),
-                    )
-                })
-                .collect();
-            assert_eq!(series_of(&got), want);
-        }
-
-        /// **T-P4a2-6 (i)**: the follow-ups are checked as one phase. (h)'s
-        /// request, the second node's IDs distinct (from `FP + 1000`), its
-        /// listed read altered: given another tenant, or without its lower
-        /// bound. Refused by that rule after the two lookups and the two
-        /// first statements; no listed read is sent, so neither the
-        /// unaltered one. Both tenants.
-        #[tokio::test(flavor = "multi_thread")]
-        async fn t_p4a2_6_a_follow_up_breach_refuses_every_follow_up() {
-            use crate::metrics::render::check::{Breach, Rule};
-            let query = r#"count by (i) (m{job="x"}) + count by (i) (n{job="x"})"#;
-            let params = thirty_hours();
-            let far: Vec<String> = (1000..1003).map(lit).collect();
-            let far_ids = format!(
-                "[{}]",
-                far.iter()
-                    .map(|l| format!(r#""{}""#, l.trim_matches('\'')))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            );
-            let lower = format!("unix_milli > {} AND ", params.start_ms - 300_000);
-            let mut failures = Vec::new();
-            for org_id in [None, Some("t2")] {
-                for (rule, from, to) in [
-                    (Rule::Tenancy, org(org_id), "org_id = 't9'".to_string()),
-                    (Rule::Window, lower.clone(), String::new()),
-                ] {
-                    let server = StubServer::start(Mode::Script(vec![
-                        series_rows(&n_series(257)),
-                        series_rows(&n_series(257)),
-                        mem_reply(&[], (3, 3.0), &keys_of(3), Some(&ids_of(3))),
-                        mem_reply(&[], (3, 3.0), &keys_of(3), Some(&far_ids)),
-                    ]));
-                    let cache_server = StubServer::start(Mode::Code(60));
-                    let tn = tenant(org_id);
-                    let from_n = server.answered();
-                    let engine = engine_over(
-                        &server,
-                        cache(&cache_server, None, &tn).await,
-                        metrics_config(),
-                    )
-                    .await;
-                    let expr = pulsus_promql::parse(query).expect("parses");
-                    crate::metrics::render::alteration::set(
-                        &[&far[0], "arraySort(groupArray((lo"],
-                        &from,
-                        &to,
-                    );
-                    let got = engine.query(&tn, &expr, &params).await.map(|_| ());
-                    crate::metrics::render::alteration::clear();
-                    let sent = since(&server, from_n);
-                    let refused = matches!(
-                        &got,
-                        Err(crate::ReadError::Contract(Breach { rule: r, .. })) if *r == rule
-                    );
-                    let firsts = sent.len() == 4
-                        && sent[..2].iter().all(|s| s.ends_with("\nLIMIT 257"))
-                        && sent[2..]
-                            .iter()
-                            .all(|s| s.contains(ONE) && s.contains("AS mem"));
-                    let listed = sent
-                        .iter()
-                        .filter(|s| s.contains("arraySort(groupArray((lo"))
-                        .count();
-                    if !refused || !firsts || listed != 0 {
-                        failures.push(format!(
-                            "{org_id:?} {rule:?}: {got:?}, {} sent, {listed} listed",
-                            sent.len()
-                        ));
-                    }
-                }
-            }
-            assert!(
-                failures.is_empty(),
-                "T-P4a2-6 (i):\n{}",
-                failures.join("\n")
-            );
-        }
-
-        /// **T-P4a2-6 (d), (e)**: a name-less selector over the label index,
-        /// `count by (i) ({i="1"})` over 1 h at 60 s. (d) a sentinel over
-        /// the cap is `OverCardinality` after the first statement; (e) one
-        /// member a group sends the listed read of its ID. (f) at an
-        /// instant nothing is gated and nothing follows.
-        #[tokio::test(flavor = "multi_thread")]
-        async fn t_p4a2_6_name_less_cap_and_follow_up() {
-            let query = r#"count by (i) ({i="1"})"#;
-            let hour_params = range(NOW_MS - HOUR, NOW_MS);
-            let id = r#"["9060001"]"#;
-            let keys = r#"[[["i","1"]]]"#;
-            let at = MetricQueryParams {
-                start_ms: NOW_MS,
-                end_ms: NOW_MS,
-                step_ms: 0,
-                peer_view: None,
-            };
-            for (case, script, params, sends) in [
-                (
-                    "d",
-                    vec![mem_reply(&[], (50_001, 50_001.0), keys, Some(id))],
-                    range(NOW_MS - HOUR, NOW_MS),
-                    1,
-                ),
-                (
-                    "e",
-                    vec![
-                        mem_reply(&[], (1, 1.0), keys, Some(id)),
-                        count_runs(&[(0, 0, 60, 1)]),
-                    ],
-                    hour_params,
-                    2,
-                ),
-                (
-                    "f",
-                    vec![mem_reply(&[(0, 0, 0, 1.0)], (1, 1.0), keys, None)],
-                    at,
-                    1,
-                ),
-            ] {
-                let server = StubServer::start(Mode::Script(script));
-                let cache_server = StubServer::start(Mode::Code(60));
-                let residents: Vec<(&str, usize)> = (0..200).map(|k| ("m", k)).collect();
-                let label_cache = cache_labelled(&cache_server, &residents, 1_000, &[]).await;
-                let engine = engine_over(&server, label_cache, metrics_config()).await;
-                let from = server.answered();
-                let expr = pulsus_promql::parse(query).expect("parses");
-                let got = engine.query(&tenant(None), &expr, &params).await;
-                let sent = since(&server, from);
-                assert_eq!(sent.len(), sends, "({case}): {sent:#?}");
-                assert_eq!(sent[0].contains(ONE), case != "f", "({case}): {}", sent[0]);
-                match case {
-                    "d" => assert!(
-                        matches!(
-                            &got,
-                            Err(crate::ReadError::NamelessSelectorUnresolvable { reason })
-                                if reason == "OverCardinality { matched: 50001, cap: 50000 }"
-                        ),
-                        "({case}): {got:?}"
-                    ),
-                    "e" => {
-                        assert!(sent[1].contains("'9060001'"), "({case}): {}", sent[1]);
-                        assert!(
-                            sent[1].contains("arraySort(groupArray((lo"),
-                            "({case}): {}",
-                            sent[1]
-                        );
-                        let points: Vec<(i64, u64)> = (0..=60)
-                            .map(|k| (NOW_MS - HOUR + k * 60_000, 1f64.to_bits()))
-                            .collect();
-                        let want = vec![(vec![("i".to_string(), "1".to_string())], points)];
-                        assert_eq!(series_of(&got), want, "({case})");
-                    }
-                    _ => match got {
-                        Ok((QueryResult::Vector(vector), _)) => {
-                            assert_eq!(vector.len(), 1, "({case}): {vector:?}");
-                            assert_eq!(vector[0].value.to_bits(), 1f64.to_bits());
-                        }
-                        other => panic!("({case}): {other:?}"),
-                    },
-                }
-            }
-        }
-
-        /// **T-P4a2-9**: explain of the follow-up and of a nested push over
-        /// a lookup. `count by (i)` (case (b) of T-P4a2-6): stages
-        /// `series_resolution`, `grouped_fetch`, then the follow-up's
-        /// `grouped_fetch` noted, its `sql` the statement sent. `count(max
-        /// by (job) (m))` at an instant: `max` lowered, `count` residual.
-        #[tokio::test(flavor = "multi_thread")]
-        async fn t_p4a2_9_explain_names_the_follow_up_and_the_pushed_node() {
-            let server = StubServer::start(Mode::Script(vec![
-                series_rows(&n_series(257)),
-                mem_reply(&[], (3, 3.0), &keys_of(3), Some(&ids_of(3))),
-                count_runs(&[(0, 0, 1800, 1), (1, 0, 1800, 1), (2, 0, 1800, 1)]),
-            ]));
-            let cache_server = StubServer::start(Mode::Code(60));
-            let tenant = tenant(None);
-            let engine = engine_over(
-                &server,
-                cache(&cache_server, None, &tenant).await,
-                metrics_config(),
-            )
-            .await;
-            let from = server.answered();
-            let expr = pulsus_promql::parse(r#"count by (i) (m{job="x"})"#).expect("parses");
-            let (_, _, explain) = engine
-                .query_explained(&tenant, &expr, &thirty_hours())
-                .await
-                .expect("answers");
-            let sent = since(&server, from);
-            let stages: Vec<(&str, Option<&str>)> = explain
-                .stages
-                .iter()
-                .map(|s| (s.name, s.note.as_deref()))
-                .collect();
-            assert_eq!(
-                stages.iter().map(|s| s.0).collect::<Vec<_>>(),
-                vec![
-                    "series_resolution",
-                    "series_resolution",
-                    "grouped_fetch",
-                    "grouped_fetch"
-                ],
-                "{stages:?}"
-            );
-            // T10b-2: the statement that reads the samples makes no lookup.
-            assert_eq!(
-                explain.stages[1].sql,
-                "label lookup: made inside a statement below"
-            );
-            assert!(sent[1].contains("FROM metric_series"), "{}", sent[1]);
-            assert!(!sent[2].contains("FROM metric_series"), "{}", sent[2]);
-            assert_eq!(stages[3].1, Some("sent: every group has one member"));
-            assert_eq!(explain.stages[3].sql, sent[2]);
-            assert_eq!(explain.stages[2].sql, sent[1]);
-
-            let server = StubServer::start(Mode::Script(vec![
-                series_rows(&n_series(257)),
-                mem_reply(&[(0, 0, 0, 1.0)], (257, 1.0), r#"[[["job","x"]]]"#, None),
-            ]));
-            let engine = engine_over(
-                &server,
-                cache(&cache_server, None, &tenant).await,
-                metrics_config(),
-            )
-            .await;
-            let expr = pulsus_promql::parse(r#"count(max by (job) (m{job="x"}))"#).expect("parses");
-            let at = MetricQueryParams {
-                start_ms: NOW_MS,
-                end_ms: NOW_MS,
-                step_ms: 0,
-                peer_view: None,
-            };
-            let (_, _, explain) = engine
-                .query_explained(&tenant, &expr, &at)
-                .await
-                .expect("answers");
-            let json = serde_json::to_value(&explain.plans[0]).expect("serialize");
-            let links: Vec<(String, String)> = json["links"]
-                .as_array()
-                .expect("links")
-                .iter()
-                .map(|l| (l["stage"].to_string(), l["how"].to_string()))
-                .collect();
-            let pair = |a: &str, b: &str| (format!("\"{a}\""), format!("\"{b}\""));
-            assert_eq!(
-                links,
-                vec![
-                    pair("Select(0)", "lowered"),
-                    pair("Aggregate(max)", "lowered"),
-                    pair("Aggregate(count)", "residual"),
-                ]
-            );
-        }
-
-        /// **T-P4a2-10**: explain-only. A name-less range node's first
-        /// statement is listed and its follow-up is the one undetermined
-        /// entry; at an instant there is none; a concrete name whose split
-        /// lookup is withheld stops before it, as the base does.
-        #[tokio::test(flavor = "multi_thread")]
-        async fn t_p4a2_10_explain_only_lists_the_first_statement_and_the_follow_up() {
-            let residents: Vec<(&str, usize)> = (0..200).map(|k| ("m", k)).collect();
-            let at = MetricQueryParams {
-                start_ms: NOW_MS,
-                end_ms: NOW_MS,
-                step_ms: 0,
-                peer_view: None,
-            };
-            for (case, params, want) in [
-                (
-                    "range",
-                    range(NOW_MS - HOUR, NOW_MS),
-                    vec![FOLLOWS.to_string()],
-                ),
-                ("instant", at, Vec::new()),
-            ] {
-                let server = StubServer::start(Mode::Code(60));
-                let cache_server = StubServer::start(Mode::Code(60));
-                let label_cache = cache_labelled(&cache_server, &residents, 1_000, &[]).await;
-                let only = engine_over(&server, label_cache, metrics_config())
-                    .await
-                    .explain_only();
-                let a0 = server.arrived();
-                let expr = pulsus_promql::parse(r#"count by (i) ({i="1"})"#).expect("parses");
-                let answer = only
-                    .query_explain_only(&tenant(None), &expr, &params, None, false)
-                    .await
-                    .expect("lists");
-                assert_eq!(
-                    answer.statements.len(),
-                    1,
-                    "{case}: {:#?}",
-                    answer.statements
-                );
-                assert_eq!(
-                    answer.statements[0].sql.contains(ONE),
-                    case == "range",
-                    "{case}"
-                );
-                assert_eq!(answer.explain.undetermined, want, "{case}");
-                assert_eq!(server.arrived(), a0, "{case}: nothing arrived");
-            }
-            // 7wski's route: 30 h starts before the cache's covered edge, so
-            // the cache cannot list `m`, and its 300 residents in the
-            // window's hours skip the split lookup; the naming stays the
-            // nested lookup; the gated statement is listed with the follow-up's
-            // entry, and nothing is sent.
-            for org_id in [None, Some("t2")] {
-                let server = StubServer::start(Mode::Code(60));
-                let cache_server = StubServer::start(Mode::Code(60));
-                let tn = tenant(org_id);
-                let only = engine_over(
-                    &server,
-                    cache(&cache_server, Some(300), &tn).await,
-                    metrics_config(),
-                )
-                .await
-                .explain_only();
-                let a0 = server.arrived();
-                let expr = pulsus_promql::parse(r#"count by (i) (m{job="x"})"#).expect("parses");
-                let answer = only
-                    .query_explain_only(&tn, &expr, &thirty_hours(), None, false)
-                    .await
-                    .expect("lists");
-                assert_eq!(
-                    answer.statements.len(),
-                    1,
-                    "{org_id:?}: {:#?}",
-                    answer.statements
-                );
-                let sql = &answer.statements[0].sql;
-                assert!(
-                    sql.contains(ONE) && sql.contains("AS mem"),
-                    "{org_id:?}: {sql}"
-                );
-                assert!(sql.contains(&org(org_id)), "{org_id:?}: {sql}");
-                assert_eq!(
-                    answer.explain.undetermined,
-                    vec![FOLLOWS.to_string()],
-                    "{org_id:?}"
-                );
-                assert_eq!(server.arrived(), a0, "{org_id:?}: nothing arrived");
-            }
-            for org_id in [None, Some("t2")] {
-                let server = StubServer::start(Mode::Code(60));
-                let cache_server = StubServer::start(Mode::Code(60));
-                let tn = tenant(org_id);
-                let only = engine_over(
-                    &server,
-                    cache(&cache_server, None, &tn).await,
-                    metrics_config(),
-                )
-                .await
-                .explain_only();
-                let expr = pulsus_promql::parse(r#"count by (i) (m{job="x"})"#).expect("parses");
-                let answer = only
-                    .query_explain_only(&tn, &expr, &thirty_hours(), None, false)
-                    .await
-                    .expect("lists");
-                assert_eq!(
-                    answer.statements.len(),
-                    1,
-                    "{org_id:?}: {:#?}",
-                    answer.statements
-                );
-                assert!(
-                    answer.statements[0].sql.ends_with("\nLIMIT 257"),
-                    "{org_id:?}"
-                );
-                assert_eq!(
-                    answer.explain.undetermined,
-                    vec![super::super::super::exec::STOPPED_ENTRY.to_string()],
-                    "{org_id:?}"
-                );
-            }
-        }
-    }
 }
 
 // -- issue #983 part 1: a level statement names its series once ------------
@@ -13337,9 +12816,9 @@ mod series_ids {
                 "{series}: the listed route: {sql}"
             );
             assert_eq!(sql.matches("AS series_ids").count(), 1, "{sql}");
-            assert_eq!(sql.matches("FROM ids_lhs)").count(), 4, "{sql}");
+            assert_eq!(sql.matches("FROM ids_lhs)").count(), 3, "{sql}");
             let read = sql.matches("IN (SELECT fp FROM ids_lhs)").count();
-            assert_eq!(read, 3, "{sql}");
+            assert_eq!(read, 2, "{sql}");
             assert!(!sql.contains("arrayJoin(series_ids)"), "{sql}");
             assert!(!sql.contains(&(FP + 1).to_string()), "{series}: {sql}");
             texts.push(sql);
@@ -14143,7 +13622,7 @@ mod listed_push {
         for (part, times) in [
             ("'{\"", 0),
             ("metric_labels", 0),
-            ("FROM ids_lhs", 4),
+            ("FROM ids_lhs", 3),
             ("SELECT grouped[sn] AS g, gi,", 1),
             ("GROUP BY g, gi", 1),
         ] {
@@ -14443,7 +13922,6 @@ mod listed_push {
 // -- issue #989 step 4.1: each selector's shape, chosen once ----------------
 
 mod shapes {
-    use std::collections::HashMap;
     use std::sync::Arc;
 
     use pulsus_model::{Fingerprint, LabelSet, Tenant};
@@ -14674,21 +14152,21 @@ mod shapes {
                 r#"count by (job) (m{job="x"})"#,
                 Fixture::Cached(fixture_a()),
                 at(NOW_MS),
-                vec![Instant],
+                vec![RawLeaf],
             ),
             (
                 4,
                 r#"count(m{job="x"})"#,
                 Fixture::Cold(e7_lookup()),
                 at(NOW_MS),
-                vec![Instant],
+                vec![RawLeaf],
             ),
             (
                 5,
                 r#"max by (i) (g{job="x"})"#,
                 Fixture::Cached(g_series()),
                 at(NOW_MS),
-                vec![Instant],
+                vec![RawLeaf],
             ),
             (
                 6,
@@ -14730,14 +14208,14 @@ mod shapes {
                 r#"count({i="1"})"#,
                 Fixture::Cached(fixture_d()),
                 at(NOW_MS),
-                vec![IndexPush],
+                vec![IndexFold],
             ),
             (
                 12,
                 r#"sum(rate({i="1"}[5m]))"#,
                 Fixture::Cached(fixture_d()),
                 hour(),
-                vec![IndexRange],
+                vec![IndexFold],
             ),
             (
                 13,
@@ -14751,14 +14229,14 @@ mod shapes {
                 r#"count({__name__=~"m|n"})"#,
                 Fixture::Cached(fixture_d()),
                 at(NOW_MS),
-                vec![GroupsInstant],
+                vec![GroupsFold],
             ),
             (
                 15,
                 r#"sum(rate({__name__=~"m|n"}[5m]))"#,
                 Fixture::Cached(fixture_d()),
                 hour(),
-                vec![GroupsRange],
+                vec![GroupsFold],
             ),
             (
                 16,
@@ -14793,7 +14271,7 @@ mod shapes {
                 r#"count by (i) ({__name__=~"m|n"})"#,
                 Fixture::Cached(fixture_d()),
                 at(NOW_MS),
-                vec![GroupsInstant],
+                vec![GroupsFold],
             ),
             // T-P4a2-12: a split lookup over 256 rows keeps the lookup,
             // read inside the pushed statement.
@@ -14802,7 +14280,7 @@ mod shapes {
                 r#"count by (i) (m{job="x"})"#,
                 Fixture::Cold(lookup_n(257)),
                 hour(),
-                vec![LookupPush],
+                vec![RawLeaf],
             ),
         ]
     }
@@ -14834,7 +14312,7 @@ mod shapes {
     }
 
     /// **T-P4b-5 (allocations)**: `choose` copies no lookup's text: the raw
-    /// instant push that reads it (`LookupPush`) takes it by move (step
+    /// instant push that reads it (`RawLeaf`) takes it by move (step
     /// 9b-3; one copy before); a plain or routed read, and a listed read,
     /// allocate nothing in it.
     #[tokio::test(flavor = "multi_thread")]
@@ -14859,20 +14337,20 @@ mod shapes {
                 r#"count by (i) (m{job="x"})"#,
                 Fixture::Cold(lookup_n(257)),
                 hour(),
-                (LookupPush, true, 0),
+                (RawLeaf, true, 0),
             ),
             // The level arm's push costs what the raw arm's costs.
             (
                 "max by (i) (m)",
                 Fixture::Cached(fixture_d()),
                 four_hours(),
-                (Instant, false, 3219),
+                (RawLeaf, false, 0),
             ),
             (
                 "max by (i) (m)",
                 Fixture::Level(fixture_d()),
                 four_hours(),
-                (LevelInstant, false, 3219),
+                (LevelLeaf, false, 0),
             ),
         ];
         let mut failures = Vec::new();
@@ -14915,19 +14393,19 @@ mod shapes {
                 "max by (i) (m)",
                 Fixture::Level(fixture_d()),
                 four_hours(),
-                LevelInstant,
+                LevelLeaf,
             ),
             (
                 "max by (i) (m)",
                 Fixture::Cached(fixture_d()),
                 four_hours(),
-                Instant,
+                RawLeaf,
             ),
             (
                 r#"count by (i) (m{job="x"})"#,
                 Fixture::ColdLevel(lookup_n(257)),
                 four_hours(),
-                Routed,
+                LevelLeaf,
             ),
             (
                 "count by (i) (m)",
@@ -14959,7 +14437,7 @@ mod shapes {
 
     /// **T-P4b-6**: explain-only over a level-routed list, both tenants: a
     /// grouped instant read (b13's `max by (job)`, b9's `count`) lists the
-    /// level node, staged after its `rollup_route` as `grouped_fetch`, with
+    /// level node, staged after its `rollup_route` as `pushed_aggregate`, with
     /// the three lag settings, and leaves `node 0` undetermined; a list of
     /// no series (b7e's) declines `NoSeriesListed` and lists the routed
     /// read, `selector 0` undetermined.
@@ -15029,10 +14507,9 @@ mod shapes {
                 }
                 if node {
                     let route = names.iter().position(|n| *n == "rollup_route");
-                    let fetch =
-                        got.explain.stages.iter().position(|s| {
-                            s.name == "grouped_fetch" && s.sql.contains("AS gi_start")
-                        });
+                    let fetch = got.explain.stages.iter().position(|s| {
+                        s.name == "pushed_aggregate" && s.sql.contains(" AS grid_start")
+                    });
                     let ok = matches!((route, fetch), (Some(r), Some(f)) if f == r + 1)
                         && !names.contains(&"rollup_piece")
                         && undetermined.len() == 1
@@ -15193,7 +14670,7 @@ mod shapes {
         let kind = |sql: &str| {
             if sql.contains(" AS grid_start") && !sql.contains("metric_samples_720s") {
                 "raw push"
-            } else if sql.contains("AS gi_start") && sql.contains(") AS arm") {
+            } else if sql.contains(" AS grid_start") {
                 "node"
             } else if sql.contains(") AS hist_n") && sql.contains("metric_samples_720s") {
                 "routed list"
@@ -15286,73 +14763,6 @@ mod shapes {
             2,
             "{query}: the lookup, then its statement"
         );
-    }
-
-    /// **T4-4**: a join owner over a name-less source, which the query path
-    /// cannot produce: an index source reads alone, and the cache's groups
-    /// fan out, neither declined.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn t4_4_a_join_owner_over_a_name_less_source_is_read_alone() {
-        use super::super::series::{ByIndex, Taken};
-        use super::super::shape::choose;
-        let query = "sum(rate(m[5m]) / on(job) rate(n[5m]))";
-        let plan = pulsus_promql::plan(
-            &pulsus_promql::parse(query).expect("parses"),
-            hour().plan_params(true, 300_000),
-        )
-        .expect("plans");
-        let arms = HashMap::new();
-        let owners = super::super::shape::Candidates::new(super::super::stage::node_verdicts(
-            &plan,
-            &plan.params,
-            true,
-            &arms,
-        ));
-        assert!(
-            owners
-                .owner(0)
-                .is_some_and(|node| matches!(node.kind, super::super::stage::Stage::Join(_))),
-            "a join candidate owns selector 0"
-        );
-        let index = choose(
-            Taken::ByIndex(ByIndex {
-                ids_sql: "s".into(),
-                cap: 1,
-                window: (0, 1),
-                numbered: None,
-            }),
-            0,
-            &owners,
-            &arms,
-        );
-        assert_eq!(index.shape.kind(), ShapeKind::IndexRead);
-        let server = StubServer::start(Mode::Code(60));
-        let cache_server = StubServer::start(Mode::Code(60));
-        let engine = engine(&server, &cache_server, &Fixture::Cached(fixture_d())).await;
-        let expr = pulsus_promql::parse(r#"{__name__=~"m|n"}"#).expect("parses");
-        let (plan, mut series) = engine
-            .series_for_plan(&tenant(), &expr, &hour())
-            .await
-            .expect("stage S");
-        let window = super::super::matcher::DataWindow {
-            start_ms: NOW_MS - HOUR,
-            end_ms: NOW_MS,
-        };
-        let taken = engine
-            .take_series(
-                &crate::metrics::compiled::tests::compiled_for(
-                    &crate::metrics::compiled::tests::TEST_GRID,
-                    &tenant(),
-                ),
-                &mut series,
-                0,
-                &plan.selectors[0],
-                window,
-            )
-            .expect("taken");
-        assert!(matches!(taken, Taken::Groups(_)), "the cache's groups");
-        let groups = choose(taken, 0, &owners, &arms);
-        assert_eq!(groups.shape.kind(), ShapeKind::FanOut);
     }
 
     /// Step 9b-1: the two tenants every witness runs in.
@@ -15476,12 +14886,13 @@ mod shapes {
 
     /// Step 9b-1: what `capped` gives for `query` in each tenant at each cap:
     /// `(org, cap, statements, stages)`, `None` uncapped.
-    type Want = [(
+    type Want = [WantRow];
+    type WantRow = (
         Option<&'static str>,
         Option<u64>,
         Listed,
         &'static [&'static str],
-    )];
+    );
 
     async fn check(
         query: &str,
@@ -15504,87 +14915,65 @@ mod shapes {
     }
 
     const ROUTING: &str = "result_type metrics routing Some(RoutingDecision { chosen: Raw, reason: \"no rollup levels\" })";
-    const DECLINED: &str = "grouped_push[declined: StatementTooLarge]\t\
-         Some(\"issue #549: this selector takes the sample fetch below\")";
-    const LISTED_SENT: &[&str] = &[
-        "series_resolution[label cache: 4 matching series]\tNone",
-        "grouped_fetch[=0]\tNone",
-        ROUTING,
-        "rollup false fetch_started true plans #023d12d450232d45",
-    ];
-    const LISTED_DECLINED: &[&str] = &[
-        "series_resolution[label cache: 4 matching series]\tNone",
-        DECLINED,
-        "sample_fetch[=0]\tNone",
-        ROUTING,
-        "rollup false fetch_started true plans #b4b3aa48670f428d",
-    ];
-
-    /// **T9b1-1**: a listed grouped instant (C1 case 7's query) whose run
-    /// statement is `L` bytes escaped (2,382 in the empty tenant, 2,386 in
-    /// `t2`): at a cap of `L + 1` its statement is listed; at `L` and `L -
-    /// 1` it is declined with the instant's record, its stage, reason and
-    /// note, and the selector takes its sample fetch.
+    /// **T9b1-1**: a listed grouped instant (C1 case 7's query) has one form,
+    /// whose text names no series, accepted at any text length, being sent
+    /// beside its table.
     #[tokio::test(flavor = "multi_thread")]
-    async fn t9b1_1_a_listed_instant_past_the_cap_takes_its_sample_fetch() {
-        let (run_e, fetch_e): (Listed, Listed) =
-            (&[(2382, "4256afa4796df701")], &[(1190, "c1188ccb588058b6")]);
-        let (run_t, fetch_t): (Listed, Listed) =
-            (&[(2386, "eb9e3fea5bc02b03")], &[(1194, "6e322946ce81b4f1")]);
-        let want: &Want = &[
-            (None, None, run_e, LISTED_SENT),
-            (None, Some(2383), run_e, LISTED_SENT),
-            (None, Some(2382), fetch_e, LISTED_DECLINED),
-            (None, Some(2381), fetch_e, LISTED_DECLINED),
-            (Some("t2"), None, run_t, LISTED_SENT),
-            (Some("t2"), Some(2387), run_t, LISTED_SENT),
-            (Some("t2"), Some(2386), fetch_t, LISTED_DECLINED),
-            (Some("t2"), Some(2385), fetch_t, LISTED_DECLINED),
+    async fn t9b1_1_a_listed_instant_has_one_form_at_any_length() {
+        let stages: &[&str] = &[
+            "series_resolution[label cache: 4 matching series]\tNone",
+            "pushed_aggregate[=0]\tSome(\"max by (i); the last reading within 5m; the series are sent \
+             beside the statement as an external table: ids_lhs (4 rows)\")",
+            ROUTING,
+            "rollup false fetch_started true plans #023d12d450232d45",
         ];
-        check(r#"max by (i) (g{job="x"})"#, g_series, &at(NOW_MS), want).await;
+        let want = one_form(
+            &[(1885, "28dae253341ae0d7")],
+            &[(1889, "86c8d4f5c036f5d5")],
+            stages,
+        );
+        check(r#"max by (i) (g{job="x"})"#, g_series, &at(NOW_MS), &want).await;
+    }
+
+    /// The same `stages` and statement, `sent` in the empty tenant and
+    /// `sent_t2` in `t2`, uncapped, at the statement's length and at 1.
+    fn one_form(sent: Listed, sent_t2: Listed, stages: &'static [&'static str]) -> [WantRow; 6] {
+        let rows = |org, sent: Listed| {
+            [None, Some(sent[0].0 as u64), Some(1)].map(|cap| (org, cap, sent, stages))
+        };
+        let ([a, b, c], [d, e, f]) = (rows(None, sent), rows(Some("t2"), sent_t2));
+        [a, b, c, d, e, f]
     }
 
     const GROUPS: &str = "series_resolution[label cache: 400 matching series across 2 metric names \
          (name-less selector fan-out, cap 1000)]\tNone";
-    const GROUPS_SENT: &[&str] = &[
-        GROUPS,
-        "grouped_fetch[=0]\tNone",
-        ROUTING,
-        "rollup false fetch_started true plans #811848fb8e7f3043",
-    ];
     const GROUPS_DECLINED: &[&str] = &[
+        "pushed_aggregate[declined: Function]\t\
+         Some(\"issue #579: this node is evaluated over the sample fetch\")",
         GROUPS,
-        DECLINED,
         "sample_fetch[=1]\tNone",
         "hist_sample_fetch[=0]\tNone",
         ROUTING,
-        "rollup false fetch_started true plans #cee41e95e492945e",
+        "rollup false fetch_started true plans #2647359e146ef58c",
     ];
-    /// T9b1-2's fan-out statements, `(empty tenant, t2)`.
-    const FAN_OUT: (Listed, Listed) = (
-        &[(4784, "fb116e2bc30f2830"), (4621, "63804cf817e91c1e")],
-        &[(4786, "2adcbfe07984b834"), (4623, "fe9a5b5d2392923b")],
-    );
 
-    /// **T9b1-2**: a name-less grouped instant (T4-1 case 14's query),
-    /// its run statement `L` bytes (7,535; 7,539 in `t2`): at `L + 1`
-    /// listed; at `L` and `L - 1` declined with the instant's record, and
-    /// the selector takes the fan-out, its two statements.
+    /// **T9b1-2**: a name-less grouped instant (T4-1 case 14's query): one
+    /// form at any length, as T9b1-1.
     #[tokio::test(flavor = "multi_thread")]
-    async fn t9b1_2_a_groups_instant_past_the_cap_takes_the_fan_out() {
-        let run_e: Listed = &[(7535, "b12ec127602c8326")];
-        let run_t: Listed = &[(7539, "50e5a7d7434d7930")];
-        let want: &Want = &[
-            (None, None, run_e, GROUPS_SENT),
-            (None, Some(7536), run_e, GROUPS_SENT),
-            (None, Some(7535), FAN_OUT.0, GROUPS_DECLINED),
-            (None, Some(7534), FAN_OUT.0, GROUPS_DECLINED),
-            (Some("t2"), None, run_t, GROUPS_SENT),
-            (Some("t2"), Some(7540), run_t, GROUPS_SENT),
-            (Some("t2"), Some(7539), FAN_OUT.1, GROUPS_DECLINED),
-            (Some("t2"), Some(7538), FAN_OUT.1, GROUPS_DECLINED),
+    async fn t9b1_2_a_groups_instant_has_one_form_at_any_length() {
+        let stages: &[&str] = &[
+            GROUPS,
+            "pushed_aggregate[=0]\tSome(\"count; the last reading within 5m; the series are sent \
+             beside the statement as an external table: ids_lhs (400 rows)\")",
+            ROUTING,
+            "rollup false fetch_started true plans #811848fb8e7f3043",
         ];
-        check(r#"count({__name__=~"m|n"})"#, fixture_d, &at(NOW_MS), want).await;
+        let want = one_form(
+            &[(1746, "c42ace87780a0659")],
+            &[(1750, "01bcd2a8430c54d1")],
+            stages,
+        );
+        check(r#"count({__name__=~"m|n"})"#, fixture_d, &at(NOW_MS), &want).await;
     }
 
     /// **T9b1-3**: a listed grouped instant whose list holds no series is
@@ -15629,7 +15018,7 @@ mod shapes {
                 .shapes_for(&tenant, &expr, &at(NOW_MS))
                 .await
                 .expect("shapes");
-            assert_eq!(shapes, vec![ShapeKind::Instant], "{org:?}");
+            assert_eq!(shapes, vec![ShapeKind::RawLeaf], "{org:?}");
             let (plain, _, facts) = engine
                 .query_with_facts(&tenant, &expr, &at(NOW_MS))
                 .await
@@ -15686,18 +15075,18 @@ mod shapes {
         }
     }
 
-    /// **T9b1-5**: T9b1-2's decline, sent. At its cap (7,531; 7,535 in
-    /// `t2`) `count({__name__=~"m|n"})` declines its node and sends the
-    /// fan-out's two statements, each answered by the stub: the float one
-    /// with one sample of `m` series 0 and one of `n` series 200, the
-    /// histogram one with one sample of `n` series 201, each at `NOW_MS - 1
-    /// min`. Plain and explained, both tenants: the answer is one sample of
-    /// value 3 (bits), no labels; the charge is 3 (plain: its figure; both:
-    /// a budget of 3 answers, 2 refuses); the statements sent (sorted)
-    /// equal, by text and settings without `query_id`, the ones the same
-    /// request lists explain-only, whose lengths are T9b1-2's; the
-    /// explained explain is fixed whole; no request reaches the cache's
-    /// stub during the request.
+    /// **T9b1-5**: an aggregate read in, over the fan-out's two statements.
+    /// At this cap (7,531; 7,535 in `t2`) `sum(abs({__name__=~"m|n"}))`, whose
+    /// node is declined by its function, sends them, each answered by the
+    /// stub: the float one with one sample of `m` series 0 and one of `n`
+    /// series 200, the histogram one with one sample of `n` series 201, each
+    /// at `NOW_MS - 1 min`. Plain and explained, both tenants: the answer is
+    /// one sample of value 2 (bits), `abs` having no histogram, no labels; the
+    /// charge is 3 (plain: its figure; both: a budget of 3 answers, 2
+    /// refuses); the statements sent (sorted) equal, by text and settings
+    /// without `query_id`, the ones the same request lists explain-only; the
+    /// explained explain is fixed whole; no request reaches the cache's stub
+    /// during the request.
     #[tokio::test(flavor = "multi_thread")]
     async fn t9b1_5_the_fan_out_after_a_decline_is_sent_and_answers() {
         let mut floats = Vec::new();
@@ -15747,7 +15136,7 @@ mod shapes {
             ],
             hist,
         );
-        let query = r#"count({__name__=~"m|n"})"#;
+        let query = r#"sum(abs({__name__=~"m|n"}))"#;
         let expr = pulsus_promql::parse(query).expect("parses");
         // A statement's text and its settings, sorted, all but `query_id`.
         let keyed = |sql: &str, params: &mut dyn Iterator<Item = (String, String)>| {
@@ -15760,10 +15149,13 @@ mod shapes {
         };
         let explained_want: &[&str] = GROUPS_DECLINED;
         let mut failures = Vec::new();
-        for (org, cap, listed) in [(None, 7_531, FAN_OUT.0), (Some("t2"), 7_535, FAN_OUT.1)] {
+        for (org, cap, listed) in [
+            (None, 7_531, [4_784, 4_621]),
+            (Some("t2"), 7_535, [4_786, 4_623]),
+        ] {
             let header = org.map(http::HeaderValue::from_static);
             let tenant = Tenant::from_header(header.as_ref(), false).expect("a tenant");
-            // T9b1-2's listing, whole: the statements this request sends.
+            // The listing, whole: the statements this request sends.
             let quiet = StubServer::start(Mode::Code(60));
             let engine = MetricsEngine::new(
                 stub_client(&[&quiet]).await,
@@ -15783,8 +15175,7 @@ mod shapes {
                 .iter()
                 .map(|w| w.sql.replace('?', "??").len())
                 .collect();
-            let listed_lens: Vec<usize> = listed.iter().map(|(l, _)| *l).collect();
-            assert_eq!(lens, listed_lens, "{org:?}: T9b1-2's listing");
+            assert_eq!(lens, listed, "{org:?}: the listing");
             let mut texts: Vec<String> =
                 withheld.statements.iter().map(|w| w.sql.clone()).collect();
             texts.sort();
@@ -15862,7 +15253,7 @@ mod shapes {
                     .map(|r| keyed(&r.text(), &mut r.url_pairs().into_iter()))
                     .collect();
                 sent.sort();
-                if answer != [(0, 3.0f64.to_bits())] {
+                if answer != [(0, 2.0f64.to_bits())] {
                     failures.push(format!("{head}: answer {answer:?}"));
                 }
                 if sent != want {
@@ -15892,10 +15283,10 @@ mod shapes {
     async fn t9b1_4_a_raw_range_has_one_form_at_any_length() {
         let stages: &[&str] = &[
             "series_resolution[label cache: 200 matching series]\tNone",
-            "pushed_aggregate[=0]\tSome(\"the series are sent beside the statement as an \
+            "pushed_aggregate[=0]\tSome(\"sum; rate[5m]; the series are sent beside the statement as an \
              external table: ids_lhs (200 rows)\")",
             ROUTING,
-            "rollup false fetch_started true plans #21ed4bc82e205dc3",
+            "rollup false fetch_started true plans #a567a3c5f03c2f8e",
             "undetermined\tnode 0: its selectors are read again if this statement's rows decline it",
         ];
         let sent: Listed = &[(4858, "ba710b994411424a")];

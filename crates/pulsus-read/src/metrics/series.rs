@@ -140,6 +140,7 @@ pub(super) enum Naming {
 }
 
 /// [`Naming`]'s kind and list, borrowed from the selector (P4a2).
+#[cfg(test)]
 pub(super) enum NamingRef<'a> {
     Listed(&'a [(Fingerprint, LabelSet)]),
     Lookup,
@@ -238,8 +239,8 @@ impl SelectorSeries<'_> {
         self.id
     }
 
-    /// Issue #989 steps P4a and P4a2: what the naming names, borrowed: a
-    /// shape B push's members, or that a statement looks them up.
+    /// What the naming names, borrowed.
+    #[cfg(test)]
     pub(super) fn naming_ref(&self) -> NamingRef<'_> {
         match &self.naming {
             LabelledResolution::Series { pairs, .. } => NamingRef::Listed(pairs),
@@ -371,13 +372,9 @@ pub(super) fn multi_answer(
 }
 
 /// A selector's series, taken at its turn in the read loop.
-pub(super) enum Taken<'s, 'a> {
-    /// A concrete name: its series, and the name borrowed from the
-    /// selector.
-    Concrete {
-        series: SelectorSeries<'s>,
-        name: &'a str,
-    },
+pub(super) enum Taken<'s> {
+    /// A concrete name: its series.
+    Concrete { series: SelectorSeries<'s> },
     /// Its name matchers exclude its concrete name: an empty answer.
     Excluded,
     /// Read through the label index.
@@ -419,14 +416,14 @@ impl MetricsEngine {
     /// a concrete selector's naming moved out; a name-less selector's index
     /// statement or cache groups made now; an excluded name; or the
     /// refusal stored for it.
-    pub(super) fn take_series<'s, 'a>(
+    pub(super) fn take_series<'s>(
         &self,
         cq: &CompiledQuery<'_>,
         series: &'s mut SeriesPlans,
         id: SelectorId,
-        sel: &'a SelectorSpec,
+        sel: &SelectorSpec,
         window: DataWindow,
-    ) -> Result<Taken<'s, 'a>, ReadError> {
+    ) -> Result<Taken<'s>, ReadError> {
         let slot = series
             .slots
             .get_mut(id)
@@ -440,10 +437,6 @@ impl MetricsEngine {
                     inside: &series.inside,
                     numbered: series.numbered.remove(&id),
                 },
-                name: sel
-                    .metric_name
-                    .as_deref()
-                    .expect("a concrete slot has a name"),
             }),
             Some(Slot::Excluded) => Ok(Taken::Excluded),
             Some(Slot::Refused) => Err(series
@@ -1091,7 +1084,6 @@ mod tests {
                 "fn basis_listed(&self, id: SelectorId)",
                 &["first_answer(", "listed("][..],
             ),
-            ("fn naming_ref(", &[][..]),
             ("fn info_first_answer_len(", &["listed("][..]),
             ("fn note(", &["first_answer("][..]),
         ] {
@@ -1126,7 +1118,6 @@ mod tests {
         // Each consumer's block calls its own accessor once and no other
         // (step 4.1: the consumers sit in `Trace::series`, `choose` and the
         // read loop's `Shape` arms).
-        let shape = file("shape.rs");
         let explain = file("explain.rs");
         let start =
             find(exec, 0, |l| l.starts_with("async fn read_selectors(")).expect("read_selectors");
@@ -1134,7 +1125,7 @@ mod tests {
             |anchor: &str| find(exec, start, |l| l.starts_with(anchor)).map(|at| (exec, at));
         // A consumer's block: its file's lines and where it starts.
         type Block<'a> = Option<(&'a Vec<String>, usize)>;
-        let consumers: [(&str, Block<'_>, &[&str]); 4] = [
+        let consumers: [(&str, Block<'_>, &[&str]); 3] = [
             (
                 "info cap",
                 in_exec("if sel.info_family"),
@@ -1145,11 +1136,6 @@ mod tests {
                 find(explain, 0, |l| l.starts_with("pub(super) fn series("))
                     .map(|at| (explain, at)),
                 &[".note("],
-            ),
-            (
-                "grouped instant",
-                find(shape, 0, |l| l.starts_with("pub(super) fn choose")).map(|at| (shape, at)),
-                &["naming_ref("],
             ),
             // A node's leaf at a level reads no accessor.
             (

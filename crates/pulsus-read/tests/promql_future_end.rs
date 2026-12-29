@@ -66,10 +66,10 @@ fn golden(name: &str) -> String {
 }
 
 /// The future-end request: [T − 30 min, T + 6 h] at 60 s.
-fn future(t: i64) -> MetricQueryParams {
+fn future(now: i64) -> MetricQueryParams {
     MetricQueryParams {
-        start_ms: t - 30 * MINUTE,
-        end_ms: t + 6 * HOUR,
+        start_ms: now - 30 * MINUTE,
+        end_ms: now + 6 * HOUR,
         step_ms: MINUTE,
         peer_view: None,
     }
@@ -117,7 +117,7 @@ async fn engine_on(
 /// index's own.
 fn lines(
     tag: &str,
-    r: &Result<
+    answer: &Result<
         (
             QueryResult,
             pulsus_promql::Annotations,
@@ -125,37 +125,41 @@ fn lines(
         ),
         ReadError,
     >,
-    p: &MetricQueryParams,
+    params: &MetricQueryParams,
 ) -> Vec<String> {
     let mut out = Vec::new();
-    let index = |t: i64| {
+    let index = |time: i64| {
         assert_eq!(
-            (t - p.start_ms) % p.step_ms,
+            (time - params.start_ms) % params.step_ms,
             0,
-            "{tag}: {t} is not on a step"
+            "{tag}: {time} is not on a step"
         );
-        (t - p.start_ms) / p.step_ms
+        (time - params.start_ms) / params.step_ms
     };
-    match r {
+    match answer {
         Err(e) => out.push(format!("{tag}\terr\t{e:?}")),
         Ok((res, ann, facts)) => {
             match res {
-                QueryResult::Matrix(m) => {
-                    for s in m {
-                        for (t, v) in &s.points {
+                QueryResult::Matrix(matrix) => {
+                    for series in matrix {
+                        for (time, value) in &series.points {
                             out.push(format!(
-                                "{tag}\t{:?}\t{}\t{:016x}\t{v:?}",
-                                s.labels,
-                                index(*t),
-                                v.to_bits()
+                                "{tag}\t{:?}\t{}\t{:016x}\t{value:?}",
+                                series.labels,
+                                index(*time),
+                                value.to_bits()
                             ));
                         }
                     }
                 }
-                QueryResult::MatrixHist(m) => {
-                    for s in m {
-                        for (t, v) in &s.points {
-                            out.push(format!("{tag}\t{:?}\t{}\t{v:?}", s.labels, index(*t)));
+                QueryResult::MatrixHist(matrix) => {
+                    for series in matrix {
+                        for (time, value) in &series.points {
+                            out.push(format!(
+                                "{tag}\t{:?}\t{}\t{value:?}",
+                                series.labels,
+                                index(*time)
+                            ));
                         }
                     }
                 }
@@ -194,37 +198,37 @@ fn without_age(line: &str) -> String {
 async fn l1_a_future_end_is_answered_as_today() {
     skip_unless_live!();
     let db = &pulsus_testkit::test_db("pulsus_read_it_future_end_l1");
-    let (bootstrap, t) = fixture(db).await;
+    let (bootstrap, now) = fixture(db).await;
     let admin = ChClient::new(test_config(db)).await.expect("connect");
     let cache = refreshed(db).await;
-    let p = future(t);
+    let params = future(now);
     let mut got = Vec::new();
     let mut lookups = Vec::new();
     for org in ["", "t2"] {
         for (route, pushed) in [("pushed", true), ("inproc", false)] {
-            for (qn, q) in QUERIES {
+            for (qn, query) in QUERIES {
                 let what = format!("{route}_{qn}_{}", if org.is_empty() { "d" } else { "t2" });
-                let c = comment(db, &what);
-                let e = engine_on(db, &cache, &c, pushed, 50_000_000).await;
-                let r = e
-                    .query_with_facts(&tenant(org), &parse(q).expect("parses"), &p)
+                let sent_as = comment(db, &what);
+                let engine = engine_on(db, &cache, &sent_as, pushed, 50_000_000).await;
+                let answer = engine
+                    .query_with_facts(&tenant(org), &parse(query).expect("parses"), &params)
                     .await;
                 let tag = format!("org={org}\troute={route}\tq={qn}");
-                got.extend(lines(&tag, &r, &p));
+                got.extend(lines(&tag, &answer, &params));
                 if ["1", "3", "5", "6"].contains(&qn) {
-                    let sent = initiating(&admin, &c).await;
+                    let sent = initiating(&admin, &sent_as).await;
                     // Queries 5 and 6 (shape B): pushed, exactly one statement,
                     // the grouped read over the listed members (#989 step
                     // P4a-2); in process, exactly the sample read.
                     if ["5", "6"].contains(&qn) {
                         assert_eq!(sent.len(), 1, "{tag}: {sent:#?}");
-                        let listed_grouped = sent[0].contains("'Array(UInt128)') AS fps")
-                            && sent[0].contains("AS gids")
+                        let listed_grouped = sent[0].contains("FROM ids_lhs")
+                            && sent[0].contains("AS grouped")
                             && !sent[0].contains("toUInt8(3) AS arm");
                         let sample_read = sent[0].contains("toUInt8(3) AS arm")
                             && sent[0].contains("fingerprint IN ('")
                             && !sent[0].contains("FROM metric_labels")
-                            && !sent[0].contains("AS gids");
+                            && !sent[0].contains("AS grouped");
                         assert!(
                             if pushed { listed_grouped } else { sample_read },
                             "{tag}: {sent:#?}"
@@ -238,8 +242,8 @@ async fn l1_a_future_end_is_answered_as_today() {
     let want: Vec<String> = golden("p3_golden.tsv").lines().map(without_age).collect();
     let got: Vec<String> = got.iter().map(|l| without_age(l)).collect();
     assert_eq!(got.len(), want.len(), "lines");
-    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
-        assert_eq!(g, w, "line {}", i + 1);
+    for (i, (line, wanted)) in got.iter().zip(&want).enumerate() {
+        assert_eq!(line, wanted, "line {}", i + 1);
     }
     let sent: Vec<&(String, usize)> = lookups.iter().filter(|(_, n)| *n > 0).collect();
     assert!(sent.is_empty(), "split lookups sent: {sent:#?}");
@@ -255,10 +259,10 @@ async fn l1_a_future_end_is_answered_as_today() {
 async fn l3_each_engine_is_charged_its_rows() {
     skip_unless_live!();
     let db = &pulsus_testkit::test_db("pulsus_read_it_future_end_l3");
-    let (bootstrap, t) = fixture(db).await;
+    let (bootstrap, now) = fixture(db).await;
     let cache = refreshed(db).await;
-    let p = future(t);
-    for (qn, q) in [&QUERIES[4], &QUERIES[5]] {
+    let params = future(now);
+    for (qn, query) in [&QUERIES[4], &QUERIES[5]] {
         for pushed in [true, false] {
             let charge: u64 = match (*qn, pushed) {
                 ("5", true) => 1,
@@ -266,24 +270,24 @@ async fn l3_each_engine_is_charged_its_rows() {
                 _ => 700,
             };
             for (cap, ok) in [(charge, true), (charge - 1, false)] {
-                let c = comment(db, &format!("l3_{qn}_{pushed}_{cap}"));
-                let e = engine_on(db, &cache, &c, pushed, cap).await;
-                let r = e
-                    .query_with_facts(&tenant(""), &parse(q).expect("parses"), &p)
+                let sent_as = comment(db, &format!("l3_{qn}_{pushed}_{cap}"));
+                let engine = engine_on(db, &cache, &sent_as, pushed, cap).await;
+                let answer = engine
+                    .query_with_facts(&tenant(""), &parse(query).expect("parses"), &params)
                     .await;
                 let what = format!("query {qn}, pushed {pushed}, cap {cap}");
                 if ok {
-                    assert!(r.is_ok(), "{what}: {:?}", r.err());
+                    assert!(answer.is_ok(), "{what}: {:?}", answer.err());
                 } else {
                     assert!(
                         matches!(
-                            r,
+                            answer,
                             Err(ReadError::QueryTooBroad(TooBroadReason::MetricSamples {
                                 cap: c
                             })) if c == cap
                         ),
                         "{what}: {:?}",
-                        r.err()
+                        answer.err()
                     );
                 }
             }
@@ -310,16 +314,17 @@ async fn l5_a_cache_stale_at_now_keeps_the_lookup() {
     cache.refresh_tenant(&tenant("")).await.expect("refresh");
     tokio::time::sleep(Duration::from_secs(5)).await;
     let now = server_now_ms(&admin).await;
-    let p = MetricQueryParams {
+    let params = MetricQueryParams {
         start_ms: now - 30 * MINUTE,
         end_ms: now + HOUR,
         step_ms: MINUTE,
         peer_view: None,
     };
     let before = cache.metrics().miss_stale_total;
-    let c = comment(db, "l5");
-    let e = engine_on(db, &cache, &c, true, 50_000_000).await;
-    e.query_with_facts(&tenant(""), &parse(QUERIES[0].1).expect("parses"), &p)
+    let sent_as = comment(db, "l5");
+    let engine = engine_on(db, &cache, &sent_as, true, 50_000_000).await;
+    engine
+        .query_with_facts(&tenant(""), &parse(QUERIES[0].1).expect("parses"), &params)
         .await
         .expect("answers");
     assert_eq!(
@@ -327,7 +332,7 @@ async fn l5_a_cache_stale_at_now_keeps_the_lookup() {
         before + 1,
         "one stale miss"
     );
-    let sent = initiating(&admin, &c).await;
+    let sent = initiating(&admin, &sent_as).await;
     assert_eq!(
         sent.iter().filter(|s| s.contains("LIMIT 257")).count(),
         1,
@@ -338,7 +343,7 @@ async fn l5_a_cache_stale_at_now_keeps_the_lookup() {
 
 /// `m{job="x", i=<i>}` registered now, with 40 samples 15 s apart over
 /// (T − 10 min, T], value `7 × k`.
-async fn register_late(client: &ChClient, db: &str, t: i64, i: &str) {
+async fn register_late(client: &ChClient, db: &str, end: i64, i: &str) {
     let now = server_now_ms(client).await;
     let org: Arc<str> = Arc::from("");
     let (labels, _) = LabelSet::from_normalized(pairs(&[("job", "x"), ("i", i)]).into_iter());
@@ -349,23 +354,23 @@ async fn register_late(client: &ChClient, db: &str, t: i64, i: &str) {
         fingerprint,
         labels,
     };
-    let times: Vec<i64> = (1..=40).map(|k| t - 10 * MINUTE + k * SCRAPE).collect();
+    let times: Vec<i64> = (1..=40).map(|k| end - 10 * MINUTE + k * SCRAPE).collect();
     let mut rows = vec![MetricLandingRow::series(
         &org,
         now,
         &series,
-        (t - 1).div_euclid(ACTIVITY_BUCKET_MS) * ACTIVITY_BUCKET_MS,
+        (end - 1).div_euclid(ACTIVITY_BUCKET_MS) * ACTIVITY_BUCKET_MS,
         0,
     )];
-    for (k, &x) in times.iter().enumerate() {
+    for (nth, &time) in times.iter().enumerate() {
         rows.push(MetricLandingRow::float_sample(
             &org,
             now,
             &MetricPoint {
                 metric_name: name.clone(),
                 fingerprint,
-                unix_milli: x,
-                value: 7.0 * k as f64,
+                unix_milli: time,
+                value: 7.0 * nth as f64,
             },
         ));
     }
@@ -386,26 +391,27 @@ async fn register_late(client: &ChClient, db: &str, t: i64, i: &str) {
 async fn l6_a_series_registered_after_the_pass_waits_for_the_next() {
     skip_unless_live!();
     let db = &pulsus_testkit::test_db("pulsus_read_it_future_end_l6");
-    let (bootstrap, t) = fixture(db).await;
+    let (bootstrap, now) = fixture(db).await;
     let client = ChClient::new(test_config(db)).await.expect("connect");
     let cache = refreshed(db).await;
-    register_late(&client, db, t, "new").await;
+    register_late(&client, db, now, "new").await;
     for pushed in [true, false] {
-        let e = engine_on(db, &cache, &comment(db, "l6"), pushed, 50_000_000).await;
-        let (res, _, _) = e
+        let engine = engine_on(db, &cache, &comment(db, "l6"), pushed, 50_000_000).await;
+        let (res, _, _) = engine
             .query_with_facts(
                 &tenant(""),
                 &parse(QUERIES[0].1).expect("parses"),
-                &future(t),
+                &future(now),
             )
             .await
             .expect("answers");
-        let QueryResult::Matrix(m) = res else {
+        let QueryResult::Matrix(matrix) = res else {
             panic!("a matrix: {res:?}")
         };
-        assert_eq!(m.len(), 5, "pushed {pushed}: a…e");
+        assert_eq!(matrix.len(), 5, "pushed {pushed}: a…e");
         assert!(
-            m.iter()
+            matrix
+                .iter()
                 .all(|s| !s.labels.iter().any(|(k, v)| k == "i" && v == "new")),
             "pushed {pushed}: not yet on the list"
         );
@@ -422,11 +428,11 @@ async fn l6_a_series_registered_after_the_pass_waits_for_the_next() {
 async fn l9_a_series_the_cache_does_not_hold_is_looked_up() {
     skip_unless_live!();
     let db = &pulsus_testkit::test_db("pulsus_read_it_future_end_l9");
-    let (bootstrap, t) = fixture(db).await;
+    let (bootstrap, now) = fixture(db).await;
     let client = ChClient::new(test_config(db)).await.expect("connect");
     let cache = refreshed(db).await;
-    register_late(&client, db, t, "z").await;
-    let p = future(t);
+    register_late(&client, db, now, "z").await;
+    let params = future(now);
     let want: Vec<String> = golden("p3_zero_fut.tsv")
         .lines()
         .map(String::from)
@@ -440,16 +446,16 @@ async fn l9_a_series_the_cache_does_not_hold_is_looked_up() {
             .iter()
             .filter(|l| l.starts_with(&format!("route={route}\t")) && !l.contains("\tstatements\t"))
             .collect();
-        for (what, q) in [
+        for (what, query) in [
             ("eq", r#"m{job="x",i="z"}"#),
             ("re", r#"m{job="x",i=~"z"}"#),
         ] {
-            let c = comment(db, &format!("l9_{route}_{what}"));
-            let e = engine_on(db, &cache, &c, pushed, 50_000_000).await;
-            let r = e
-                .query_with_facts(&tenant(""), &parse(q).expect("parses"), &p)
+            let sent_as = comment(db, &format!("l9_{route}_{what}"));
+            let engine = engine_on(db, &cache, &sent_as, pushed, 50_000_000).await;
+            let answer = engine
+                .query_with_facts(&tenant(""), &parse(query).expect("parses"), &params)
                 .await;
-            let answer: Vec<String> = lines(&format!("route={route}"), &r, &p)
+            let answer: Vec<String> = lines(&format!("route={route}"), &answer, &params)
                 .into_iter()
                 // The golden file's facts line carries the charge alone.
                 .map(|line| match line.find("\treads ") {
@@ -460,16 +466,16 @@ async fn l9_a_series_the_cache_does_not_hold_is_looked_up() {
             assert_eq!(
                 answer.iter().collect::<Vec<_>>(),
                 today,
-                "{q}, {route}: today's answer"
+                "{query}, {route}: today's answer"
             );
             if what == "eq" {
                 got.extend(answer);
             }
-            comments.push((route, what, c));
+            comments.push((route, what, sent_as));
         }
     }
-    for (route, what, c) in comments {
-        let sent = initiating(&client, &c).await;
+    for (route, what, sent_as) in comments {
+        let sent = initiating(&client, &sent_as).await;
         let line = format!(
             "route={route}\tstatements\t{}\tlookups\t{}",
             sent.len(),
@@ -486,7 +492,12 @@ async fn l9_a_series_the_cache_does_not_hold_is_looked_up() {
         }
     }
     // The golden order: each route's answer, then its statement count.
-    let order = |l: &String| (!l.starts_with("route=pushed"), l.contains("\tstatements\t"));
+    let order = |line: &String| {
+        (
+            !line.starts_with("route=pushed"),
+            line.contains("\tstatements\t"),
+        )
+    };
     got.sort_by_key(order);
     assert_eq!(got, want);
     exec(&bootstrap, &format!("DROP DATABASE IF EXISTS {db}")).await;

@@ -1369,40 +1369,12 @@ mod tests {
     #[tokio::test]
     async fn only_a_one_table_statement_carries_the_lag_guard() {
         use crate::metrics::exec::{ReadSettings, ReadShape};
-        use crate::metrics::grouped::{Grid, GroupedOp, ScalarSteps};
-        use pulsus_model::{Fingerprint, Tenant};
         const KEYS: [(&str, &str); 3] = [
             ("max_replica_delay_for_distributed_queries", "30"),
             ("fallback_to_stale_replicas_for_distributed_queries", "1"),
             ("prefer_localhost_replica", "1"),
         ];
-        // (f): the grouped instant statement as the code renders it, with
-        // `the_max_template_renders_this_statement`'s arguments.
-        let grouped = crate::metrics::render::grouped::grouped_fetch(
-            &Tenant::from_header(None, false).expect("the empty tenant"),
-            "metric_samples_dist",
-            "metric_hist_samples_dist",
-            &[
-                Fingerprint::from_raw(101).sql_literal(),
-                Fingerprint::from_raw(205).sql_literal(),
-                Fingerprint::from_raw(990).sql_literal(),
-            ],
-            &[0, 1, 0],
-            Grid {
-                start_ms: 1_782_907_200_000,
-                step_ms: 15_000,
-                points: 241,
-                lookback_ms: 300_000,
-                later_ms: Some(0),
-            },
-            1_782_906_900_000,
-            1_782_910_800_000,
-            GroupedOp::Max,
-            &ScalarSteps::NONE,
-            crate::metrics::render::grouped::RunShape::PerPoint,
-        );
-        assert!(grouped.contains("fingerprint IN (fps)"), "{grouped}");
-        let cases: [(&str, &str, bool); 11] = [
+        let cases: [(&str, &str, bool); 10] = [
             (
                 "a",
                 "SELECT fingerprint, unix_milli, value FROM metric_samples_dist \
@@ -1433,7 +1405,6 @@ mod tests {
                  WHERE fingerprint IN (SELECT toUInt128(arrayJoin(splitByChar(',', '1,2'))))",
                 true,
             ),
-            ("f", grouped.as_str(), true),
             (
                 "g",
                 "SELECT fingerprint FROM metric_samples_dist WHERE fingerprint IN (SELECT fingerprint",

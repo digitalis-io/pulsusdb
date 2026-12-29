@@ -324,7 +324,7 @@ WHERE fingerprint = 0 OR notEmpty(e)
 )
 GROUP BY g
 UNION ALL
-SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = 't2' AND (fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764983220000 AND unix_milli <= 1764999360000)), 0)), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, hist_n), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
 WHERE hist_n > 0
 allow_experimental_ts_to_grid_aggregate_function=1&compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&fallback_to_stale_replicas_for_distributed_queries=1&group_by_overflow_mode=throw&ids_lhs_format=RowBinary&ids_lhs_structure=fp UInt128, rank UInt64, labels String&join_overflow_mode=throw&log_comment=request 7&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&max_replica_delay_for_distributed_queries=5&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&prefer_localhost_replica=1&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw
 === level, at each reading's time | None | count(last_over_time(m[12m]))

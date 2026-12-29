@@ -56,12 +56,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
-use pulsus_clickhouse::{ChClient, ChConnConfig, ChProto, ChRow, Idempotency, QuerySettings, Row};
-use pulsus_model::{ACTIVITY_BUCKET_MS, Fingerprint, FpLiteral, STALE_NAN_BITS};
+use pulsus_clickhouse::{ChClient, ChConnConfig, ChProto, Idempotency, QuerySettings, Row};
+use pulsus_model::{ACTIVITY_BUCKET_MS, STALE_NAN_BITS};
 use pulsus_promql::DEFAULT_LOOKBACK_MS;
 use pulsus_promql::parser::parse;
-use pulsus_read::metrics::grouped::{Grid, GroupedOp, RangeAggOp, RunForm, ScalarSteps};
-use pulsus_read::metrics::render::{grouped, sample};
+use pulsus_read::metrics::grouped::{Grid, RangeAggOp};
+use pulsus_read::metrics::render::grouped;
 use pulsus_read::{
     HistOrFloat, LabelCache, LabelCacheConfig, MetricQueryParams, MetricsConfig, MetricsEngine,
     QueryResult,
@@ -158,14 +158,6 @@ struct SeedHistRow {
 struct CountRow {
     #[serde(rename = "n")]
     count: u64,
-}
-
-/// One `system.query_log` row of a statement this suite ran under a
-/// `query_id` it composed itself.
-#[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
-struct SentBytesRow {
-    query_id: String,
-    sent: u64,
 }
 
 fn hist_columns() -> pulsus_model::HistogramColumns {
@@ -504,127 +496,6 @@ impl Harness {
         panic!("the query log never settled for {sql}");
     }
 
-    /// Does `sql` drain fully under a `max_rows_to_read` of `rows`, which
-    /// throws when breached (issue #624, part 3d)? The pinned block size is
-    /// the engine's own (`metrics::exec::metrics_read_settings`).
-    ///
-    /// `true` means every row arrived; `false` means the server refused,
-    /// either at dispatch or mid-stream.
-    async fn drains_under_rows(&self, sql: &str, rows: u64) -> bool {
-        let settings = QuerySettings::new()
-            .set("max_rows_to_read", rows)
-            .set("read_overflow_mode", "throw")
-            .set("max_block_size", 65_409u64);
-        let mut stream = match self
-            .admin
-            .query_stream::<pulsus_read::metrics::grouped_rows::GroupedRunRow>(sql, &settings)
-            .await
-        {
-            Ok(s) => s,
-            Err(_) => return false,
-        };
-        while let Some(row) = stream.next().await {
-            if row.is_err() {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// Runs `sql` once under `query_id`, draining it, and discards the
-    /// rows — the point is what the server sent, not what it said.
-    async fn run_tagged<R: ChRow>(&self, sql: &str, query_id: &str) {
-        let settings = QuerySettings::new()
-            .set("query_id", query_id)
-            .set("max_block_size", 65_409u64)
-            .set("max_bytes_before_external_group_by", 0u64);
-        let mut stream = self
-            .admin
-            .query_stream::<R>(sql, &settings)
-            .await
-            .unwrap_or_else(|e| panic!("{query_id}: {e:?}"));
-        while let Some(row) = stream.next().await {
-            row.expect("decode");
-        }
-    }
-
-    /// `ProfileEvents['NetworkSendBytes']` for every `query_id` beginning
-    /// with `prefix`, read once the count has stopped moving, keyed by the
-    /// statement: each id is `<statement>_<run>`, and the runs fold to one
-    /// key.
-    ///
-    /// The `query_id`s are composed through `pulsus_testkit::test_ident`,
-    /// so two checkouts sharing one server cannot read each other's rows.
-    ///
-    /// **Exactly `expect` finish rows, one per run id**, or an error naming
-    /// what differs: a second row under one id is a stale one, from an
-    /// earlier run or a reused id, and would be folded into this run's
-    /// figure.
-    async fn sent_bytes(
-        &self,
-        prefix: &str,
-        expect: usize,
-    ) -> Result<BTreeMap<String, u64>, String> {
-        let sql = format!(
-            "SELECT query_id, toUInt64(ProfileEvents['NetworkSendBytes']) AS sent \
-             FROM system.query_log \
-             WHERE type = 'QueryFinish' AND startsWith(query_id, '{prefix}')"
-        );
-        let mut previous = 0usize;
-        for poll in 1..=30u32 {
-            self.admin
-                .execute(
-                    "SYSTEM FLUSH LOGS",
-                    &QuerySettings::new(),
-                    Idempotency::Idempotent,
-                )
-                .await
-                .expect("flush logs");
-            let mut stream = self
-                .admin
-                .query_stream::<SentBytesRow>(&sql, &QuerySettings::new())
-                .await
-                .expect("read the query log");
-            let mut rows: Vec<SentBytesRow> = Vec::new();
-            while let Some(r) = stream.next().await {
-                rows.push(r.expect("decode"));
-            }
-            if rows.len() >= expect && poll >= 2 && previous == rows.len() {
-                let mut per_run: BTreeMap<&str, usize> = BTreeMap::new();
-                for row in &rows {
-                    *per_run.entry(row.query_id.as_str()).or_default() += 1;
-                }
-                let repeated: Vec<(&str, usize)> =
-                    per_run.into_iter().filter(|&(_, n)| n != 1).collect();
-                if !repeated.is_empty() || rows.len() != expect {
-                    return Err(format!(
-                        "{} finish rows for {prefix}, expected {expect}, one per run id; \
-                         ids with more than one: {repeated:?}",
-                        rows.len()
-                    ));
-                }
-                let mut by_id: BTreeMap<String, Vec<u64>> = BTreeMap::new();
-                for row in rows {
-                    let (statement, _run) = row.query_id.rsplit_once('_').expect("a run suffix");
-                    by_id
-                        .entry(statement.to_string())
-                        .or_default()
-                        .push(row.sent);
-                }
-                return Ok(by_id
-                    .into_iter()
-                    .map(|(k, mut v)| {
-                        v.sort_unstable();
-                        (k, v[v.len() / 2])
-                    })
-                    .collect());
-            }
-            previous = rows.len();
-            tokio::time::sleep(Duration::from_millis(300)).await;
-        }
-        panic!("the query log never settled on {expect} rows for {prefix}");
-    }
-
     async fn finish(self) {
         drop_database(&self.bootstrap, &self.db).await;
     }
@@ -658,39 +529,6 @@ async fn the_twelve_query_and_grouping_combinations_agree_bit_for_bit() {
     }
     eprintln!("[549] twelve combinations, {total_points} matrix points compared");
     harness.finish().await;
-}
-
-/// **T-P4a2-5**: the statement text of each run form is `RunForm::of`'s
-/// rule. ClickHouse evaluates `sql_condition(form)` over `series_n` and
-/// `groups_n` bound to five pairs; it is true exactly where `RunForm::of`
-/// returns `form`, and `(0, 0)` is `PerPoint`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn t_p4a2_5_the_run_form_condition_is_run_forms_rule() {
-    if !should_run() {
-        return;
-    }
-    let client = ChClient::new(test_config("default"))
-        .await
-        .expect("connect");
-    assert_eq!(RunForm::of(0, 0), RunForm::PerPoint);
-    for form in [RunForm::PerPoint, RunForm::PerSeries] {
-        let cond = grouped::sql_condition(form);
-        for (series, groups) in [(0u64, 0u64), (1, 1), (3, 3), (3, 2), (4, 5)] {
-            let sql = format!(
-                "SELECT toString(toUInt8({cond})) AS s FROM (SELECT toUInt64({series}) AS series_n, toUInt64({groups}) AS groups_n)"
-            );
-            let got = client
-                .query_strings(&sql, &QuerySettings::new())
-                .await
-                .expect("evaluates");
-            let want = RunForm::of(series as usize, groups as usize) == form;
-            assert_eq!(
-                got,
-                vec![u8::from(want).to_string()],
-                "{form:?} ({series}, {groups}): {cond}"
-            );
-        }
-    }
 }
 
 /// Issue #904 part 2: a pushed `min`/`max`/`count`/`group` node is ONE
@@ -731,44 +569,6 @@ async fn a_grouped_node_is_one_statement_over_many_series() {
         ))
         .await;
     assert_eq!(sent, 24, "one statement per query, 24 queries");
-    harness.finish().await;
-}
-
-/// Issue #904 part 2: a node whose one statement would pass the query text
-/// cap is declined, and the selector takes the sample fetch, answering the
-/// same.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_grouped_statement_past_the_text_cap_takes_the_sample_fetch() {
-    skip_unless_live!();
-    let end_ms = (now_ms() / 60_000) * 60_000;
-    let db = pulsus_testkit::test_db("pulsus_read_it_grouped_cap");
-    let harness = harness(&db, &wide_corpus(end_ms)).await;
-    let engine = MetricsEngine::new(
-        ChClient::new(test_config(&db)).await.expect("connect"),
-        Arc::clone(&harness.cache),
-        engine_config(&db),
-    )
-    .with_statement_cap(1);
-    let query = format!("max by (status) ({WIDE_METRIC})");
-    let expr = parse(&query).expect("parse");
-    let (got, _, explain) = engine
-        .query_explained(&no_tenant(), &expr, &harness.range())
-        .await
-        .unwrap_or_else(|err| panic!("{query}: {err:?}"));
-    assert!(
-        explain
-            .stages
-            .iter()
-            .any(|s| s.name == "grouped_push" && s.sql == "declined: StatementTooLarge"),
-        "{query}: no StatementTooLarge decline: {:?}",
-        explain
-            .stages
-            .iter()
-            .map(|s| (&s.name, &s.sql))
-            .collect::<Vec<_>>()
-    );
-    let want = harness.agree(&query, &harness.range()).await;
-    assert_eq!(answer_of(got), want, "{query}: the declined node's answer");
     harness.finish().await;
 }
 
@@ -822,6 +622,14 @@ async fn the_nan_cases_answer_the_members_own_payloads() {
     add(20, "five", Some(42.0f64.to_bits()));
     add(21, "five", None);
     add(22, "six", None);
+    // One series with both at one time: the histogram is its last reading.
+    fx.push(Series {
+        fp: 23,
+        metric: metric.to_string(),
+        labels: lbl(&[("g", "seven")]),
+        samples: vec![(end_ms, 9.0f64.to_bits())],
+        hist_samples: vec![end_ms],
+    });
 
     let harness = harness(&pulsus_testkit::test_db("pulsus_read_it_grouped_nan"), &fx).await;
     let params = harness.instant();
@@ -885,6 +693,7 @@ async fn the_nan_cases_answer_the_members_own_payloads() {
             ("four", 2.0f64.to_bits()),
             ("five", 2.0f64.to_bits()),
             ("six", 1.0f64.to_bits()),
+            ("seven", 1.0f64.to_bits()),
         ]),
         "count counts a histogram member: the mixed group is 2 and the \
          histogram-only single-member group is 1"
@@ -902,10 +711,23 @@ async fn the_nan_cases_answer_the_members_own_payloads() {
             ("four", 1.0f64.to_bits()),
             ("five", 1.0f64.to_bits()),
             ("six", 1.0f64.to_bits()),
+            ("seven", 1.0f64.to_bits()),
         ]),
         "group is 1 for every group that has a member at all, whatever the \
          member's channel"
     );
+    // Over several steps the readings of one time are ordered elsewhere.
+    let range = MetricQueryParams {
+        start_ms: end_ms - 60_000,
+        end_ms,
+        step_ms: 60_000,
+        peer_view: None,
+    };
+    for op in ["max", "min", "count", "group"] {
+        harness
+            .agree(&format!("{op} by (g) ({metric})"), &range)
+            .await;
+    }
     harness.finish().await;
 }
 
@@ -995,7 +817,7 @@ async fn t_p5a_5_a_pushed_fold_answers_the_evaluators_digits() {
         grid(end - 300_000, 1_000),
     ];
     let mut failures = Vec::new();
-    let mut asked = 0u64;
+    let (mut asked, mut pushed_nodes) = (0u64, 0u64);
     let mut points = 0usize;
     for (op, param) in [
         ("sum", ""),
@@ -1046,8 +868,12 @@ async fn t_p5a_5_a_pushed_fold_answers_the_evaluators_digits() {
                     .iter()
                     .map(|(_, at)| at.len())
                     .sum::<usize>();
-                // The selector that matches nothing sends nothing.
+                // The selector that matches nothing sends nothing; the one
+                // without a name its lookup, which finds no series here.
                 asked += u64::from(!query.contains("none"));
+                pushed_nodes += u64::from(
+                    !query.contains("none") && !query.contains("({g") && !query.contains(", {g"),
+                );
             }
         }
     }
@@ -1068,7 +894,7 @@ async fn t_p5a_5_a_pushed_fold_answers_the_evaluators_digits() {
         reading
             .count(&logged(" AND query LIKE '%AS grid_start%'"))
             .await,
-        asked,
+        pushed_nodes,
         "each a pushed node"
     );
     reading.finish().await;
@@ -1209,6 +1035,8 @@ async fn t_p5c_6_a_number_inside_a_pushed_aggregate_answers_the_evaluator() {
         grid(end - 3_600_000, 60_000),
         grid(end - 1_500_000 + 3_001, 7_000),
         grid(end, 15_000),
+        // One step, and readings after it before the request's end.
+        grid(end - 17_000, 61_000),
     ];
     let mut failures = Vec::new();
     let mut asked = 0u64;
@@ -1221,7 +1049,15 @@ async fn t_p5c_6_a_number_inside_a_pushed_aggregate_answers_the_evaluator() {
             let told = |answer: &Result<(QueryResult, pulsus_promql::Annotations), _>| {
                 answer
                     .as_ref()
-                    .map(|(result, notes)| format!("{:?} {result:?}", notes.base_messages()))
+                    .map(|(result, notes)| {
+                        let text = format!("{:?} {result:?}", notes.base_messages());
+                        // Of members `0` and `-0`, equal, the server's `min`
+                        // and `max` give either.
+                        match query.starts_with('m') {
+                            true => text.replace("-0.0)", "0.0)").replace(": -0.0 }", ": 0.0 }"),
+                            false => text,
+                        }
+                    })
                     .map_err(|error: &pulsus_read::ReadError| format!("{error:?}"))
             };
             if told(&pushed) != told(&read_in) {
@@ -1264,54 +1100,13 @@ async fn t_p5c_6_a_number_inside_a_pushed_aggregate_answers_the_evaluator() {
         asked,
         "each a pushed node"
     );
-
-    // The statement cap: one over the statement's own length it is sent, at
-    // it the node declines and the samples are read. `count` with a number
-    // is the fold, whose text is longer than `count`'s own.
-    let query = "count by (g) (fold_a * 8)";
-    let expr = parse(query).expect("parse");
-    let capped = |cap: u64| {
-        let cache = Arc::clone(&reading.cache);
-        let db = db.clone();
-        async move {
-            MetricsEngine::new(
-                ChClient::new(test_config(&db)).await.expect("connect"),
-                cache,
-                engine_config(&db),
-            )
-            .with_statement_cap(cap)
-        }
-    };
-    let (want, _, explain) = capped(1 << 23)
-        .await
-        .query_explained(&no_tenant(), &expr, &grids[1])
-        .await
-        .expect("answers");
-    let node = explain
-        .stages
-        .iter()
-        .find(|stage| stage.name == "grouped_fetch");
-    let length = node.expect("a pushed node").sql.len() as u64;
-    for (cap, declined) in [(length + 1, false), (length, true)] {
-        let (got, _, explain) = capped(cap)
-            .await
-            .query_explained(&no_tenant(), &expr, &grids[1])
-            .await
-            .expect("answers");
-        let said = explain
-            .stages
-            .iter()
-            .any(|stage| stage.sql == "declined: StatementTooLarge");
-        assert_eq!(said, declined, "a cap of {cap} for {length} bytes");
-        assert_eq!(format!("{got:?}"), format!("{want:?}"), "a cap of {cap}");
-    }
     reading.finish().await;
 }
 
 /// **T-P5c-7**: an aggregate with a number inside is charged what the
 /// database returned, not the 96,400 samples read: each answers at its
 /// charge and is refused one below. A filter's dropped points cost nothing;
-/// one read in for a histogram is charged both reads.
+/// one read in for a histogram is charged the samples read in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn t_p5c_7_a_number_inside_is_charged_what_came_back() {
     skip_unless_live!();
@@ -1359,7 +1154,7 @@ async fn t_p5c_7_a_number_inside_is_charged_what_came_back() {
             },
         };
         let charge = measured_charge(&reading, &db, &case).await;
-        assert_eq!(charge, 2, "{op} over a histogram");
+        assert_eq!(charge, 1, "{op} over a histogram");
     }
     reading.finish().await;
 }
@@ -1582,7 +1377,6 @@ fn row_cases(end_ms: i64) -> Vec<RowCase> {
                 start_ms: start,
                 step_ms: 15_000,
                 points: 241,
-                lookback_ms: DEFAULT_LOOKBACK_MS,
                 later_ms: Some(0),
             },
             lower_excl_ms: start - DEFAULT_LOOKBACK_MS,
@@ -1623,7 +1417,6 @@ fn row_cases(end_ms: i64) -> Vec<RowCase> {
                 start_ms: start,
                 step_ms: 3_750,
                 points: 241,
-                lookback_ms: DEFAULT_LOOKBACK_MS,
                 later_ms: Some(0),
             },
             lower_excl_ms: start - DEFAULT_LOOKBACK_MS,
@@ -1670,7 +1463,6 @@ fn row_cases(end_ms: i64) -> Vec<RowCase> {
                 start_ms: start,
                 step_ms: 15_000,
                 points: 241,
-                lookback_ms: 300_000,
                 later_ms: Some(0),
             },
             lower_excl_ms: start - 300_000,
@@ -1699,7 +1491,6 @@ fn row_cases(end_ms: i64) -> Vec<RowCase> {
                 start_ms: start,
                 step_ms: 15_000,
                 points: 241,
-                lookback_ms: 300_000,
                 later_ms: Some(0),
             },
             lower_excl_ms: start - 300_000,
@@ -1735,7 +1526,6 @@ fn row_cases(end_ms: i64) -> Vec<RowCase> {
                 start_ms: start,
                 step_ms: 15_000,
                 points: 241,
-                lookback_ms: 300_000,
                 later_ms: Some(0),
             },
             lower_excl_ms: start - 300_000,
@@ -1748,7 +1538,7 @@ fn row_cases(end_ms: i64) -> Vec<RowCase> {
 /// Criterion 7: **one assertion, and it is the derived bound.**
 ///
 /// ```text
-///   pushed_rows <= 2 * raw_rows,  on every corpus in this suite
+///   runs returned <= 2 * raw rows,  on every corpus in this suite
 /// ```
 ///
 /// It follows from the structure rather than from a corpus: each sample
@@ -1758,63 +1548,33 @@ fn row_cases(end_ms: i64) -> Vec<RowCase> {
 /// only statement that survives, and it survives because it is not about
 /// a corpus.
 ///
-/// The ratios and the byte figures below are **observations, with their
-/// corpora named, asserted by nothing**: they move with block framing,
-/// compression, format and corpus compressibility, none of which the
-/// claim is about.
+/// A pushed node is charged the runs its statement returns, so the engine
+/// serves each query under a sample budget of twice the raw rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pushed_rows_never_exceed_twice_the_raw_rows() {
     skip_unless_live!();
     let end_ms = (now_ms() / 60_000) * 60_000;
-    let cases = row_cases(end_ms);
+    let mut cases = row_cases(end_ms);
+    // Each corpus its own fingerprints: they share one database.
+    for (case_number, case) in cases.iter_mut().enumerate() {
+        for series in &mut case.series {
+            series.fp += case_number as u64 * 1_000;
+        }
+    }
     let all: Vec<Series> = cases.iter().flat_map(|c| c.series.clone()).collect();
-    let harness = harness(
-        &pulsus_testkit::test_db("pulsus_read_it_grouped_rowbound"),
-        &all,
-    )
-    .await;
-
-    eprintln!(
-        "[549] corpus                                          op      pushed : raw    ratio"
-    );
+    let db = pulsus_testkit::test_db("pulsus_read_it_grouped_rowbound");
+    let harness = harness(&db, &all).await;
     for case in &cases {
-        let fps: Vec<FpLiteral> = case
+        let fps: Vec<String> = case
             .series
             .iter()
-            .map(|s| Fingerprint::from_raw(u128::from(s.fp)).sql_literal())
-            .collect();
-        // Every series of these corpora is in one `status` group per its
-        // own label, so the gid vector is the group index. Built here
-        // rather than taken from `decide`, so the row count is measured
-        // against a statement this test rendered.
-        let mut keys: Vec<String> = Vec::new();
-        let gids: Vec<u32> = case
-            .series
-            .iter()
-            .map(|series| {
-                let key = series
-                    .labels
-                    .iter()
-                    .find(|(n, _)| n == "status")
-                    .map(|(_, v)| v.clone())
-                    .expect("status");
-                match keys.iter().position(|x| *x == key) {
-                    Some(i) => i as u32,
-                    None => {
-                        keys.push(key);
-                        (keys.len() - 1) as u32
-                    }
-                }
-            })
+            .map(|series| format!("toUInt128({})", series.fp))
             .collect();
         let raw = harness
             .count(&format!(
                 "SELECT toUInt64(count()) AS n FROM metric_samples \
                  WHERE fingerprint IN ({}) AND unix_milli > {} AND unix_milli <= {}",
-                fps.iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", "),
+                fps.join(", "),
                 case.lower_excl_ms,
                 case.upper_incl_ms
             ))
@@ -1822,152 +1582,23 @@ async fn pushed_rows_never_exceed_twice_the_raw_rows() {
         // Every operation, not one: `count` changes at an arrival AND at
         // an expiry where `max` may not, so the ratio is a property of the
         // corpus and the operation together.
-        for op in [
-            GroupedOp::Max,
-            GroupedOp::Min,
-            GroupedOp::Count,
-            GroupedOp::Group,
-            GroupedOp::Fold(RangeAggOp::Sum),
-            GroupedOp::Fold(RangeAggOp::Avg),
-        ] {
-            let sql = grouped::grouped_fetch(
-                &no_tenant(),
-                "metric_samples",
-                "metric_hist_samples",
-                &fps,
-                &gids,
-                case.grid,
-                case.lower_excl_ms,
-                case.upper_incl_ms,
-                op,
-                &ScalarSteps::NONE,
-                grouped::RunShape::of(
-                    case.grid,
-                    case.lower_excl_ms,
-                    case.upper_incl_ms,
-                    RunForm::of(gids.len(), keys.len()),
-                ),
-            );
-            let pushed = harness
-                .count(&format!("SELECT toUInt64(count()) AS n FROM (\n{sql}\n)"))
-                .await;
+        for op in ["max", "min", "count", "group", "sum", "avg"] {
+            let bounded = ChargeCase {
+                query: format!("{op} by (status) ({})", case.series[0].metric),
+                params: MetricQueryParams {
+                    start_ms: case.grid.start_ms,
+                    end_ms: case.upper_incl_ms,
+                    step_ms: case.grid.step_ms,
+                    peer_view: None,
+                },
+            };
             assert!(
-                pushed <= 2 * raw,
-                "{} / {op:?}: {pushed} pushed rows from {raw} raw rows breaks the derived bound",
+                served_at(&harness, &db, &bounded, 2 * raw).await,
+                "{} / {op}: more than twice its {raw} raw rows",
                 case.name
             );
-            eprintln!(
-                "[549] {:<48} {:<6} {pushed:>7} : {raw:<7} {:.3}",
-                case.name,
-                format!("{op:?}"),
-                pushed as f64 / raw as f64
-            );
         }
     }
-
-    // The byte figures, printed and asserted by nothing: they move with
-    // block framing, compression, format and corpus compressibility, none
-    // of which the row bound is about. `NetworkSendBytes` is the
-    // COORDINATOR's hop — what the server sent this client — plus the
-    // statement text this client sent it. On a single node that is the
-    // metered hop; on a cluster the shard hop carries what it carries
-    // today, unchanged by this work.
-    let tag = pulsus_testkit::test_ident(&format!("pulsus_read_it_grouped_bytes_{}", now_ms()));
-    let mut ids: Vec<(String, String, usize)> = Vec::new();
-    for (case_number, case) in cases.iter().enumerate() {
-        let fps: Vec<FpLiteral> = case
-            .series
-            .iter()
-            .map(|s| Fingerprint::from_raw(u128::from(s.fp)).sql_literal())
-            .collect();
-        let gids = vec![0u32; fps.len()];
-        let pushed_sql = grouped::grouped_fetch(
-            &no_tenant(),
-            "metric_samples",
-            "metric_hist_samples",
-            &fps,
-            &gids,
-            case.grid,
-            case.lower_excl_ms,
-            case.upper_incl_ms,
-            GroupedOp::Max,
-            &ScalarSteps::NONE,
-            grouped::RunShape::of(
-                case.grid,
-                case.lower_excl_ms,
-                case.upper_incl_ms,
-                RunForm::PerPoint,
-            ),
-        );
-        let raw_sql = sample::sample_fetch(
-            &no_tenant(),
-            "metric_samples",
-            &fps,
-            case.lower_excl_ms,
-            case.upper_incl_ms,
-        );
-        let pushed_id = format!("{tag}_{case_number}_pushed");
-        for run in 0..3 {
-            harness
-                .run_tagged::<pulsus_read::metrics::grouped_rows::GroupedRunRow>(
-                    &pushed_sql,
-                    &format!("{pushed_id}_{run}"),
-                )
-                .await;
-        }
-        ids.push((pushed_id, pushed_sql.len().to_string(), 0));
-        let raw_id = format!("{tag}_{case_number}_raw");
-        for run in 0..3 {
-            harness
-                .run_tagged::<pulsus_read::metrics::SampleRow>(&raw_sql, &format!("{raw_id}_{run}"))
-                .await;
-        }
-        ids.push((raw_id, raw_sql.len().to_string(), 0));
-    }
-    let sent = harness
-        .sent_bytes(&tag, 3 * ids.len())
-        .await
-        .unwrap_or_else(|e| panic!("{e}"));
-    eprintln!(
-        "[549] corpus                                          route   NetworkSendBytes + text"
-    );
-    for (case_number, case) in cases.iter().enumerate() {
-        for kind in ["pushed", "raw"] {
-            let id = format!("{tag}_{case_number}_{kind}");
-            let text: usize = ids
-                .iter()
-                .find(|(i, _, _)| *i == id)
-                .map(|(_, t, _)| t.parse().expect("len"))
-                .expect("recorded");
-            let bytes = sent
-                .get(&id)
-                .copied()
-                .unwrap_or_else(|| panic!("{id}: no run of it in the query log"));
-            eprintln!("[549] {:<48} {kind:<7} {}", case.name, bytes + text as u64);
-        }
-    }
-    // A stale row: a second finish row under a run id already read, as an
-    // earlier run under a fixed tag leaves. The read refuses it rather than
-    // folding it into the figure.
-    let stale = format!("{tag}_0_pushed_0");
-    harness
-        .admin
-        .execute(
-            "SELECT 1",
-            &QuerySettings::new().set("query_id", stale.as_str()),
-            // Never resent, so it leaves exactly one more finish row.
-            Idempotency::NonIdempotent,
-        )
-        .await
-        .expect("the stale statement runs");
-    let refused = harness
-        .sent_bytes(&tag, 3 * ids.len() + 1)
-        .await
-        .expect_err("a second finish row under one run id is refused");
-    assert!(
-        refused.contains(&format!("(\"{stale}\", 2)")),
-        "the refusal names the repeated id: {refused}"
-    );
     harness.finish().await;
 }
 
@@ -2124,8 +1755,8 @@ async fn the_charge_is_the_runs_this_query_materialised() {
 /// **T-P5a-9**, and P6a's three: a fold over a plain selector is charged the runs
 /// returned, as `max` is, not the 96,400 samples read: corpus A's four
 /// groups change at every one of 241 points. Each answers at its charge and
-/// is refused one below. A node read in for a histogram is charged both
-/// reads.
+/// is refused one below. A node read in for a histogram is charged the
+/// samples read in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn t_p5a_9_a_pushed_fold_is_charged_its_runs() {
     skip_unless_live!();
@@ -2149,7 +1780,7 @@ async fn t_p5a_9_a_pushed_fold_is_charged_its_runs() {
         assert_pair(&reading, &db, &case, 4 * points, op).await;
     }
     reading.finish().await;
-    // Read in for a histogram: the run it threw away and the sample.
+    // Read in for a histogram: the sample; what the node told is free.
     let db = pulsus_testkit::test_db("pulsus_read_it_grouped_charge_hist");
     let one = Series {
         fp: 1,
@@ -2170,8 +1801,58 @@ async fn t_p5a_9_a_pushed_fold_is_charged_its_runs() {
             },
         };
         let charge = measured_charge(&reading, &db, &case).await;
-        assert_eq!(charge, 2, "{op} over a histogram");
+        assert_eq!(charge, 1, "{op} over a histogram");
     }
+    reading.finish().await;
+    // A number beside it: the node's run, then the two samples.
+    let db = pulsus_testkit::test_db("pulsus_read_it_grouped_charge_mixed");
+    let of = |fp: u64, samples: Vec<(i64, u64)>, hist_samples: Vec<i64>| Series {
+        fp,
+        metric: "charge_m".to_string(),
+        labels: lbl(&[("i", &fp.to_string())]),
+        samples,
+        hist_samples,
+    };
+    let both = [
+        of(1, vec![(end, 6.0f64.to_bits())], Vec::new()),
+        of(2, Vec::new(), vec![end]),
+    ];
+    let reading = harness(&db, &both).await;
+    for (op, param) in ops {
+        let case = ChargeCase {
+            query: format!("{op}({param}charge_m)"),
+            params: MetricQueryParams {
+                start_ms: end,
+                end_ms: end,
+                step_ms: 0,
+                peer_view: None,
+            },
+        };
+        assert_pair(&reading, &db, &case, 3, op).await;
+    }
+    reading.finish().await;
+    // Two steps, the number another at each: two runs, then three samples.
+    let db = pulsus_testkit::test_db("pulsus_read_it_grouped_charge_steps");
+    let first = end - 60_000;
+    let both = [
+        of(
+            1,
+            vec![(first, 2.0f64.to_bits()), (end, 3.0f64.to_bits())],
+            Vec::new(),
+        ),
+        of(2, Vec::new(), vec![first]),
+    ];
+    let reading = harness(&db, &both).await;
+    let case = ChargeCase {
+        query: "min(charge_m * 1)".to_string(),
+        params: MetricQueryParams {
+            start_ms: first,
+            end_ms: end,
+            step_ms: 60_000,
+            peer_view: None,
+        },
+    };
+    assert_pair(&reading, &db, &case, 5, "min over two steps").await;
     reading.finish().await;
 }
 
@@ -2398,126 +2079,61 @@ async fn the_budget_answers_before_a_later_statements_failure() {
     let harness = harness(&db, &fx).await;
     let params = corpus_a_params(end_ms);
     let query = "max by (status) (charge_prec_light) + max by (status) (charge_prec_heavy)";
-    let expr = parse(query).expect("parse");
 
-    // The first statement's own run count, measured directly: the query
-    // still sends the heavy second statement, so it cannot be read off a
+    // The first statement's own charge, measured alone: the query still
+    // sends the heavy second statement, so it cannot be read off a
     // served/refused boundary.
-    let first_chunk: Vec<FpLiteral> = (1..=400u128)
-        .map(|v| Fingerprint::from_raw(v).sql_literal())
-        .collect();
-    let sql = grouped::grouped_fetch(
-        &no_tenant(),
-        "metric_samples",
-        "metric_hist_samples",
-        &first_chunk,
-        &vec![0u32; 400],
-        Grid {
-            start_ms: params.start_ms,
-            step_ms: params.step_ms,
-            points: 241,
-            lookback_ms: DEFAULT_LOOKBACK_MS,
-            later_ms: Some(0),
-        },
-        params.start_ms - DEFAULT_LOOKBACK_MS,
-        params.end_ms,
-        GroupedOp::Max,
-        &ScalarSteps::NONE,
-        grouped::RunShape::PerPoint,
-    );
-    let first_charge = harness
-        .count(&format!("SELECT toUInt64(count()) AS n FROM (\n{sql}\n)"))
-        .await;
+    let light = ChargeCase {
+        query: "max by (status) (charge_prec_light)".to_string(),
+        params: params.clone(),
+    };
+    let first_charge = measured_charge(&harness, &db, &light).await;
     assert!(
         first_charge > 1,
         "the first statement must return more than one run, or there is no cap below it to read"
     );
 
     // A ceiling the light statement clears and the heavy one does not.
-    // **The sweep RUNS** (review round 1): it was a comment, and a table
-    // nobody executes is a claim about a tree nobody checked. Each of the
-    // two statements is executed alone and fully drained at each ceiling,
-    // and the window the test depends on is asserted rather than
-    // described.
+    // Each statement is sent alone at each ceiling below, and the window
+    // the test depends on is asserted rather than described.
     //
     // ```text
-    //   rows read   light (4,096 read)     heavy (100,400 read)
+    //   rows read   light                  heavy
     //     3,000     refused                refused
     //    50,000     ran                    refused      <- the test runs here
     //   200,000     ran                    ran
     // ```
     //
-    // Rows, not memory (issue #624, part 3d): the memory ceiling this
-    // used, 10 MiB, sat between the two statements' peaks on 26.3, and on
-    // 26.8 the peaks overlap (both 12.2 MB at one thread).
-    let heavy_chunk: Vec<FpLiteral> = (401..=800u128)
-        .map(|v| Fingerprint::from_raw(v).sql_literal())
-        .collect();
-    let heavy_sql = grouped::grouped_fetch(
-        &no_tenant(),
-        "metric_samples",
-        "metric_hist_samples",
-        &heavy_chunk,
-        &vec![0u32; 400],
-        Grid {
-            start_ms: params.start_ms,
-            step_ms: params.step_ms,
-            points: 241,
-            lookback_ms: DEFAULT_LOOKBACK_MS,
-            later_ms: Some(0),
-        },
-        params.start_ms - DEFAULT_LOOKBACK_MS,
-        params.end_ms,
-        GroupedOp::Max,
-        &ScalarSteps::NONE,
-        grouped::RunShape::PerPoint,
-    );
+    // Rows, not memory (issue #624, part 3d): the two statements' peaks
+    // overlap on 26.8.
     const ROWS: u64 = 50_000;
-    for (rows, light_ok, heavy_ok) in [
-        (3_000u64, false, false),
-        (ROWS, true, false),
-        (200_000, true, true),
-    ] {
-        for (which, stmt, want_ok) in [("light", &sql, light_ok), ("heavy", &heavy_sql, heavy_ok)] {
-            let got = harness.drains_under_rows(stmt, rows).await;
-            assert_eq!(
-                got,
-                want_ok,
-                "at a {rows}-row ceiling the {which} statement must {}",
-                if want_ok { "drain" } else { "be refused" }
-            );
-        }
-    }
     // The engine sends no rows-read limit, so it connects as a user whose
     // settings carry one. The user is dropped only here, before it is
     // created: a run leaves it behind and the next run's drop clears it.
-    let user = format!("{db}_rows");
-    for stmt in [
-        format!("DROP USER IF EXISTS {user}"),
-        format!(
-            "CREATE USER {user} IDENTIFIED WITH no_password SETTINGS max_rows_to_read = {ROWS}, read_overflow_mode = 'throw'"
-        ),
-        format!("GRANT SELECT ON {db}.* TO {user}"),
-    ] {
-        harness
-            .admin
-            .execute(
-                &stmt,
-                &QuerySettings::new(),
-                pulsus_clickhouse::Idempotency::Idempotent,
-            )
-            .await
-            .expect("the row-ceiling user");
+    for ceiling in [3_000, ROWS, 200_000] {
+        let user = format!("{db}_rows_{ceiling}");
+        for stmt in [
+            format!("DROP USER IF EXISTS {user}"),
+            format!(
+                "CREATE USER {user} IDENTIFIED WITH no_password SETTINGS max_rows_to_read = {ceiling}, read_overflow_mode = 'throw'"
+            ),
+            format!("GRANT SELECT ON {db}.* TO {user}"),
+        ] {
+            harness
+                .admin
+                .execute(&stmt, &QuerySettings::new(), Idempotency::Idempotent)
+                .await
+                .expect("the row-ceiling user");
+        }
     }
-    let run = |cap: u64| {
+    let run = |query: &'static str, ceiling: u64, cap: u64| {
         let db = db.clone();
-        let expr = expr.clone();
         let resolver = Arc::clone(&harness.cache);
         let params = params.clone();
         async move {
             let engine = MetricsEngine::new(
                 ChClient::new(ChConnConfig {
-                    user: format!("{db}_rows"),
+                    user: format!("{db}_rows_{ceiling}"),
                     ..test_config(&db)
                 })
                 .await
@@ -2529,28 +2145,49 @@ async fn the_budget_answers_before_a_later_statements_failure() {
                 },
             );
             engine
-                .query(&no_tenant(), &expr, &params)
+                .query(&no_tenant(), &parse(query).expect("parse"), &params)
                 .await
                 .err()
                 .map(|e| format!("{e:?}"))
         }
     };
+    for (ceiling, light_ok, heavy_ok) in [
+        (3_000, false, false),
+        (ROWS, true, false),
+        (200_000, true, true),
+    ] {
+        for (alone, want_ok) in [
+            ("max by (status) (charge_prec_light)", light_ok),
+            ("max by (status) (charge_prec_heavy)", heavy_ok),
+        ] {
+            let refused = run(alone, ceiling, 50_000_000).await;
+            assert_eq!(
+                refused.is_none(),
+                want_ok,
+                "{alone} at a {ceiling}-row ceiling: {refused:?}"
+            );
+        }
+    }
 
     // The ceiling bites: with the budget effectively unbounded, the only
     // refusal available is the heavy statement's rows-read ceiling.
-    let unbounded = run(50_000_000).await.expect("the heavy statement fails");
+    let unbounded = run(query, ROWS, 50_000_000)
+        .await
+        .expect("the heavy statement fails");
     assert!(
         unbounded.contains("code: 158"),
         "the row ceiling must be the thing that refuses, got {unbounded}"
     );
 
-    let at_charge = run(first_charge).await.expect("the heavy statement fails");
+    let at_charge = run(query, ROWS, first_charge)
+        .await
+        .expect("the heavy statement fails");
     assert!(
         at_charge.contains("code: 158"),
         "at a cap equal to the first statement's charge the rows refusal surfaces, got \
          {at_charge}"
     );
-    let below = run(first_charge - 1).await.expect("refused");
+    let below = run(query, ROWS, first_charge - 1).await.expect("refused");
     assert!(
         below.contains("MetricSamples"),
         "one below, the BUDGET answers first — which also shows the FIRST statement drained \
@@ -2562,154 +2199,6 @@ async fn the_budget_answers_before_a_later_statements_failure() {
         first_charge - 1
     );
     harness.finish().await;
-}
-
-/// **Issue #498 criterion 5: the grouped statement's `fps` array types as
-/// `Array(UInt128)` and assigns the right group id at the boundary.**
-///
-/// The grouped instant read hands ClickHouse two parallel arrays and lets
-/// `transform(fingerprint, fps, gids, …)` map each stored fingerprint to
-/// its group. That is the one place where a wrong literal **mis-assigns a
-/// group** rather than merely losing rows: a bare decimal above `2^64` is
-/// read as `Float64`, two neighbouring fingerprints round onto one value,
-/// and their samples are aggregated under whichever group won the
-/// rounding.
-///
-/// So this asserts the array's type and the mapping, at `2^64+1` and
-/// `2^64+2` — the pair that differs by one and rounds onto the same
-/// `Float64`.
-#[tokio::test]
-async fn the_grouped_fps_array_types_as_uint128_and_maps_each_boundary_value() {
-    skip_unless_live!();
-    let db = pulsus_testkit::test_db("pulsus_read_it_grouped_fp128");
-    let bootstrap = ChClient::new(test_config("default"))
-        .await
-        .expect("connect");
-    drop_database(&bootstrap, &db).await;
-    init_db(&bootstrap, &db).await;
-    let client = ChClient::new(test_config(&db))
-        .await
-        .expect("connect to db");
-
-    // The two values a bare literal cannot separate.
-    const LOW_BOUNDARY: u128 = 18_446_744_073_709_551_617;
-    const NEXT_BOUNDARY: u128 = 18_446_744_073_709_551_618;
-
-    client
-        .execute(
-            &format!(
-                "CREATE TABLE fp128_transform (fingerprint UInt128) ENGINE = MergeTree \
-                 ORDER BY fingerprint AS SELECT arrayJoin([toUInt128('{LOW_BOUNDARY}'), \
-                 toUInt128('{NEXT_BOUNDARY}')]) AS fingerprint"
-            ),
-            &QuerySettings::new(),
-            pulsus_clickhouse::Idempotency::Idempotent,
-        )
-        .await
-        .expect("create the two-row fixture");
-
-    #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize, Debug)]
-    struct TypeRow {
-        #[serde(rename = "t")]
-        type_name: String,
-    }
-    #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize, Debug)]
-    struct GidRow {
-        fingerprint: u128,
-        gid: u32,
-    }
-
-    // **The array text comes from the production renderer, not from this
-    // file.** `grouped::grouped_fetch` builds its `fps` array by
-    // calling `sample::render_fingerprint_array` (issue #399), so that
-    // is what is executed here. A test that writes out the SQL it expects cannot
-    // notice the renderer changing — with the elements hard-coded, making
-    // `FpLiteral` emit a bare decimal left this test green.
-    let rendered = sample::render_fingerprint_array(&[
-        Fingerprint::from_raw(LOW_BOUNDARY).sql_literal(),
-        Fingerprint::from_raw(NEXT_BOUNDARY).sql_literal(),
-    ]);
-
-    // It types as `Array(UInt128)`: the renderer's own `CAST`.
-    let sql = format!("WITH {rendered} AS fps SELECT toTypeName(fps) AS t");
-    let mut stream = client
-        .query_stream::<TypeRow>(&sql, &QuerySettings::new())
-        .await
-        .expect("type query");
-    let ty = stream
-        .next()
-        .await
-        .expect("one row")
-        .expect("decode")
-        .type_name;
-    drop(stream);
-    assert_eq!(
-        ty, "Array(UInt128)",
-        "the rendered `fps` array does not type as Array(UInt128): {ty}\n  rendered: {rendered}"
-    );
-
-    // And `transform` maps each of the two to its own group id, over the
-    // same rendered array.
-    let sql = format!(
-        "WITH {rendered} AS fps, \
-         CAST([101, 102], 'Array(UInt32)') AS gids \
-         SELECT fingerprint, transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid \
-         FROM fp128_transform WHERE fingerprint IN (fps) ORDER BY fingerprint"
-    );
-    let mut stream = client
-        .query_stream::<GidRow>(&sql, &QuerySettings::new())
-        .await
-        .expect("transform query");
-    let mut got: Vec<(u128, u32)> = Vec::new();
-    while let Some(row) = stream.next().await {
-        let row = row.expect("decode");
-        got.push((row.fingerprint, row.gid));
-    }
-    drop(stream);
-    assert_eq!(
-        got,
-        vec![(LOW_BOUNDARY, 101), (NEXT_BOUNDARY, 102)],
-        "the group ids at the 2^64 boundary are not the ones `fps`/`gids` name\n  \
-         rendered: {rendered}"
-    );
-
-    // The whole grouped statement carries the same array, so the check
-    // above is about the statement production sends rather than about a
-    // fragment assembled here.
-    let grid = Grid {
-        start_ms: 1_782_907_200_000,
-        step_ms: 15_000,
-        points: 2,
-        lookback_ms: DEFAULT_LOOKBACK_MS,
-        later_ms: Some(0),
-    };
-    let statement = grouped::grouped_fetch(
-        &no_tenant(),
-        "metric_samples",
-        "metric_hist_samples",
-        &[
-            Fingerprint::from_raw(LOW_BOUNDARY).sql_literal(),
-            Fingerprint::from_raw(NEXT_BOUNDARY).sql_literal(),
-        ],
-        &[101, 102],
-        grid,
-        1_782_907_200_000,
-        1_782_907_230_000,
-        GroupedOp::Max,
-        &ScalarSteps::NONE,
-        grouped::RunShape::of(
-            grid,
-            1_782_907_200_000,
-            1_782_907_230_000,
-            RunForm::PerPoint,
-        ),
-    );
-    assert!(
-        statement.contains(&format!("{rendered} AS fps")),
-        "the grouped statement does not carry the rendered array:\n{statement}"
-    );
-
-    drop_database(&bootstrap, &db).await;
 }
 
 /// Issue #623: a series is two rows now — its activity in `metric_series`
@@ -2818,7 +2307,7 @@ async fn the_group_key_rule_matches_the_evaluator() {
         for grouping in &groupings {
             let sql = format!(
                 "SELECT {} AS gkey FROM (SELECT '{json}' AS l)",
-                grouped::group_key_expression(grouping.as_ref())
+                grouped::group_key_over(grouping.as_ref(), "JSONExtractKeysAndValues(l, 'String')")
             );
             let mut stream = client
                 .query_stream::<KeyRow>(&sql, &QuerySettings::new())
@@ -3027,36 +2516,6 @@ fn no_tenant() -> pulsus_model::Tenant {
 
 // ---------------------------------------------------------------- P4r
 
-/// A `max` or `min` run row as the statement returns it.
-#[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
-struct P4rFlagged {
-    gid: u32,
-    gi_start: u32,
-    gi_end: u32,
-    agg: f64,
-    flags: u8,
-}
-
-/// A `count` or `group` run row as the statement returns it.
-#[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
-struct P4rCounted {
-    gid: u32,
-    gi_start: u32,
-    gi_end: u32,
-    agg: u32,
-}
-
-/// One run row as the comparison reads it: `agg` by its bits (a count as
-/// its value), `flags` 0 for `count` and `group`, which return none.
-#[derive(Debug, Clone, PartialEq)]
-struct P4rRun {
-    gid: u32,
-    gi_start: u32,
-    gi_end: u32,
-    bits: u64,
-    flags: u8,
-}
-
 /// P4r's edge fixture (plan-P4r §3.1): 40 series, eight kinds, each in both
 /// tenants (`t2`'s floats doubled), read from three hours before `end`:
 /// constant stretches; 60 s readings with staleness markers; gaps longer
@@ -3110,153 +2569,114 @@ fn p4r_land(db: &str, end: i64) -> Vec<String> {
              WHERE (s % 8 = 5 OR (s % 8 = 6 AND n % 2 = 1)) AND toInt64({from}) + toInt64(n) * 15000 <= {end}"
         ));
     }
+    // The harness registered the series of the first tenant alone.
+    for (table, columns) in [
+        ("metric_series", "day, fingerprint, metric_name, hours"),
+        (
+            "metric_labels",
+            "metric_name, fingerprint, labels, first_seen, last_seen",
+        ),
+    ] {
+        out.push(format!(
+            "INSERT INTO {db}.{table} (org_id, {columns}) \
+             SELECT 't2', {columns} FROM {db}.{table} WHERE org_id = ''"
+        ));
+    }
     out
 }
 
-/// **T-P4r-4**: on the edge fixture, for each tenant, grid and op, the
-/// per-series statement of 40 one-member groups returns the per-point
-/// statement's rows: the same count and order, `gid`, `gi_start`,
-/// `gi_end`, `agg` by its bits and, for `max` and `min`, `flags`.
+/// The kinds of the edge fixture without a histogram: `i % 8` is not 5 or 6.
+const NO_HISTOGRAMS: &str = r#"{i!~"5|6|13|14|21|22|29|30|37|38"}"#;
+
+/// **T-P4r-4**: on the edge fixture, for each tenant, grid and aggregation,
+/// 40 groups of one series each answer as the route that reads every sample:
+/// labels, steps, values by their bits, annotations.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn t_p4r_4_one_member_a_group_returns_todays_rows() {
+async fn t_p4r_4_one_member_a_group_answers_as_the_samples_do() {
     skip_unless_live!();
     let db = pulsus_testkit::test_db("pulsus_read_it_grouped_p4r");
-    let bootstrap = ChClient::new(test_config("default"))
-        .await
-        .expect("connect (bootstrap)");
-    init_db(&bootstrap, &db).await;
-    let client = ChClient::new(test_config(&db)).await.expect("connect");
-    let end = (now_ms() / 60_000) * 60_000 - 60_000;
+    let series: Vec<Series> = (0..40u64)
+        .map(|number| Series {
+            fp: 700_000 + number,
+            metric: "p4r_edge".to_string(),
+            labels: lbl(&[("i", &number.to_string())]),
+            samples: Vec::new(),
+            hist_samples: Vec::new(),
+        })
+        .collect();
+    let harness = harness(&db, &series).await;
+    let end = harness.end_ms - 60_000;
     for sql in p4r_land(&db, end) {
-        client
+        harness
+            .admin
             .execute(&sql, &QuerySettings::new(), Idempotency::NonIdempotent)
             .await
             .unwrap_or_else(|e| panic!("{e}\n{sql}"));
     }
-    let fps: Vec<FpLiteral> = (0..40u128)
-        .map(|s| Fingerprint::from_raw(700_000 + s).sql_literal())
-        .collect();
-    let gids: Vec<u32> = (0..40).collect();
-    let grid = |start_ms: i64, step_ms: i64, points: u32| Grid {
+    let grid = |start_ms: i64, end_ms: i64, step_ms: i64| MetricQueryParams {
         start_ms,
+        end_ms,
         step_ms,
-        points,
-        lookback_ms: DEFAULT_LOOKBACK_MS,
-        later_ms: Some(0),
+        peer_view: None,
     };
     let grids = [
-        ("1h at 15s", grid(end - 3_600_000, 15_000, 241)),
+        ("1h at 15s", grid(end - 3_600_000, end, 15_000)),
         (
             "1h at 7s, 3,001 ms off",
-            grid(end - 3_600_000 + 3_001, 7_000, 514),
+            grid(end - 3_600_000 + 3_001, end, 7_000),
         ),
-        ("2h at 60s", grid(end - 7_200_000, 60_000, 121)),
-        ("10m at 1s", grid(end - 600_000, 1_000, 601)),
+        ("2h at 60s", grid(end - 7_200_000, end, 60_000)),
+        ("10m at 1s", grid(end - 600_000, end, 1_000)),
+        ("instant", grid(end, end, 0)),
     ];
-    let quantile = pulsus_read::metrics::grouped::Phi::of(0.9).expect("a quantile");
+    let second =
+        pulsus_model::Tenant::from_header(Some(&http::HeaderValue::from_static("t2")), false)
+            .expect("t2");
+    harness
+        .cache
+        .refresh_tenant(&second)
+        .await
+        .expect("refresh t2");
     let mut failures = Vec::new();
     let mut compared = 0;
-    for (tenant_index, org) in ["", "t2"].into_iter().enumerate() {
-        let tenant = if tenant_index == 0 {
-            no_tenant()
-        } else {
-            pulsus_model::Tenant::from_header(Some(&http::HeaderValue::from_static("t2")), false)
-                .expect("t2")
-        };
-        for (gn, one_grid) in &grids {
-            let lo = one_grid.start_ms - one_grid.lookback_ms;
-            let hi = one_grid.start_ms + (i64::from(one_grid.points) - 1) * one_grid.step_ms;
+    for (org, tenant) in [("", no_tenant()), ("t2", second)] {
+        for ((grid_name, params), selected) in grids
+            .iter()
+            .flat_map(|grid| [(grid, ""), (grid, NO_HISTOGRAMS)])
+        {
             for op in [
-                GroupedOp::Max,
-                GroupedOp::Min,
-                GroupedOp::Count,
-                GroupedOp::Group,
-                GroupedOp::Fold(RangeAggOp::Sum),
-                GroupedOp::Fold(RangeAggOp::Avg),
-                GroupedOp::Fold(RangeAggOp::Stddev),
-                GroupedOp::Fold(RangeAggOp::Stdvar),
-                GroupedOp::Fold(RangeAggOp::Quantile(quantile)),
+                "max", "min", "count", "group", "sum", "avg", "stddev", "stdvar", "quantile",
             ] {
-                let form = RunForm::of(fps.len(), gids.len());
-                let render = |form| {
-                    grouped::grouped_fetch(
-                        &tenant,
-                        "metric_samples",
-                        "metric_hist_samples",
-                        &fps,
-                        &gids,
-                        *one_grid,
-                        lo,
-                        hi,
-                        op,
-                        &ScalarSteps::NONE,
-                        grouped::RunShape::of(*one_grid, lo, hi, form),
-                    )
-                };
-                let (per_series, per_point) = (render(form), render(RunForm::PerPoint));
-                if per_series.contains("arrayJoin(range(") {
-                    failures.push(format!(
-                        "'{org}' {gn} {op:?}: the per-series text copies readings"
-                    ));
-                    continue;
-                }
-                // Each statement's rows as it returns them, in its own
-                // order: `agg` by its bits, `flags` 0 for `count` and
-                // `group`, which return none.
-                let mut rows = Vec::new();
-                for sql in [&per_series, &per_point] {
-                    let got: Vec<P4rRun> = if op.carries_flags() {
-                        let mut stream = client
-                            .query_stream::<P4rFlagged>(sql, &QuerySettings::new())
-                            .await
-                            .unwrap_or_else(|e| panic!("{e}\n{sql}"));
-                        let mut got = Vec::new();
-                        while let Some(row) = stream.next().await {
-                            let row = row.expect("a run row");
-                            got.push(P4rRun {
-                                gid: row.gid,
-                                gi_start: row.gi_start,
-                                gi_end: row.gi_end,
-                                bits: row.agg.to_bits(),
-                                flags: row.flags,
-                            });
-                        }
-                        got
-                    } else {
-                        let mut stream = client
-                            .query_stream::<P4rCounted>(sql, &QuerySettings::new())
-                            .await
-                            .unwrap_or_else(|e| panic!("{e}\n{sql}"));
-                        let mut got = Vec::new();
-                        while let Some(row) = stream.next().await {
-                            let row = row.expect("a run row");
-                            got.push(P4rRun {
-                                gid: row.gid,
-                                gi_start: row.gi_start,
-                                gi_end: row.gi_end,
-                                bits: u64::from(row.agg),
-                                flags: 0,
-                            });
-                        }
-                        got
+                let param = if op == "quantile" { "0.9, " } else { "" };
+                let query = format!("{op} by (i) ({param}p4r_edge{selected})");
+                let expr = parse(&query).expect("parse");
+                let mut answers = Vec::new();
+                for engine in [&harness.pushed, &harness.unpushed] {
+                    let (result, annotations) = engine
+                        .query(&tenant, &expr, params)
+                        .await
+                        .unwrap_or_else(|e| panic!("{query}: {e:?}"));
+                    let empty = match &result {
+                        QueryResult::Vector(samples) => samples.is_empty(),
+                        QueryResult::Matrix(series) => series.is_empty(),
+                        _ => false,
                     };
-                    rows.push(got);
+                    // `Debug` writes each float's shortest digits.
+                    let told = format!("{result:?} {:?}", annotations.base_messages());
+                    answers.push((told, empty));
                 }
                 compared += 1;
-                if rows[0] != rows[1] {
-                    let first = rows[0].iter().zip(&rows[1]).position(|(a, b)| a != b);
+                if answers[0] != answers[1] {
                     failures.push(format!(
-                        "'{org}' {gn} {op:?}: {} rows against {}, first difference at {first:?}",
-                        rows[0].len(),
-                        rows[1].len()
+                        "'{org}' {grid_name} {op} {selected}: the answers differ"
                     ));
-                } else if rows[0].is_empty() {
-                    failures.push(format!("'{org}' {gn} {op:?}: no rows"));
+                } else if answers[0].1 {
+                    failures.push(format!("'{org}' {grid_name} {op} {selected}: no series"));
                 }
             }
         }
     }
-    drop_database(&bootstrap, &db).await;
-    assert_eq!(compared, 72, "T-P4r-4: the comparisons");
+    harness.finish().await;
+    assert_eq!(compared, 180, "T-P4r-4: the comparisons");
     assert!(failures.is_empty(), "T-P4r-4:\n{}", failures.join("\n"));
 }

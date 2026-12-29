@@ -122,8 +122,8 @@ fn try_http(
     let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(120))).ok();
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
-    for (k, v) in headers {
-        req.push_str(&format!("{k}: {v}\r\n"));
+    for (name, value) in headers {
+        req.push_str(&format!("{name}: {value}\r\n"));
     }
     req.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
     let mut bytes = req.into_bytes();
@@ -159,13 +159,13 @@ fn try_http(
     })
 }
 
-fn encode(s: &str) -> String {
+fn encode(text: &str) -> String {
     let mut out = String::new();
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-            out.push(b as char);
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+            out.push(byte as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            out.push_str(&format!("%{byte:02X}"));
         }
     }
     out
@@ -216,8 +216,8 @@ impl Server {
     }
 
     /// An instant query as `tenant`, with `headers`.
-    fn query(&self, tenant: &str, q: &str, t: i64, headers: &[(&str, &str)]) -> Resp {
-        let path = format!("/api/v1/query?query={}&time={}", encode(q), secs(t));
+    fn query(&self, tenant: &str, promql: &str, time: i64, headers: &[(&str, &str)]) -> Resp {
+        let path = format!("/api/v1/query?query={}&time={}", encode(promql), secs(time));
         let mut all = vec![("X-Scope-OrgID", tenant)];
         all.extend_from_slice(headers);
         http(self.port, "GET", &path, &all, b"")
@@ -227,13 +227,13 @@ impl Server {
     fn query_range(
         &self,
         tenant: &str,
-        q: &str,
+        promql: &str,
         (start, end, step_s): (i64, i64, u32),
         headers: &[(&str, &str)],
     ) -> Resp {
         let path = format!(
             "/api/v1/query_range?query={}&start={}&end={}&step={step_s}",
-            encode(q),
+            encode(promql),
             secs(start),
             secs(end)
         );
@@ -280,8 +280,8 @@ fn window_query((start, end): (i64, i64)) -> String {
 /// The UTC day of `ms`, `YYYY-MM-DD`, and its hour.
 fn utc_day_hour(ms: i64) -> (String, u32) {
     use chrono::Timelike;
-    let d = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms).expect("a time");
-    (d.format("%Y-%m-%d").to_string(), d.hour())
+    let day = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms).expect("a time");
+    (day.format("%Y-%m-%d").to_string(), day.hour())
 }
 
 /// The sum of `2^h` for `h` in `from..=to`.
@@ -290,13 +290,13 @@ fn hour_bits(from: u32, to: u32) -> u64 {
 }
 
 /// The note of the stage whose `sql` is `sql`.
-fn stage_note(e: &Value, sql: &str) -> Value {
-    e["stages"]
+fn stage_note(explain: &Value, sql: &str) -> Value {
+    explain["stages"]
         .as_array()
         .expect("stages")
         .iter()
         .find(|st| st["sql"] == sql)
-        .unwrap_or_else(|| panic!("a stage for {sql}: {e}"))["note"]
+        .unwrap_or_else(|| panic!("a stage for {sql}: {explain}"))["note"]
         .clone()
 }
 
@@ -343,7 +343,7 @@ fn remote_write(series: &[FloatSeries]) -> Vec<u8> {
 }
 
 fn push(port: u16, tenant: &str, body: &[u8]) {
-    let r = http(
+    let reply = http(
         port,
         "POST",
         "/api/v1/write",
@@ -353,7 +353,12 @@ fn push(port: u16, tenant: &str, body: &[u8]) {
         ],
         body,
     );
-    assert!(r.status / 100 == 2, "push: {} {}", r.status, r.body);
+    assert!(
+        reply.status / 100 == 2,
+        "push: {} {}",
+        reply.status,
+        reply.body
+    );
 }
 
 /// The fixture's series: `(tenant, job, i)`.
@@ -431,19 +436,19 @@ fn in_list(sql: &str) -> Vec<String> {
 
 /// Waits until a plain explain of `m914{job="api"}` shows the label cache
 /// listing each tenant's `api` series.
-fn wait_listed(s: &Server, t: i64) {
+fn wait_listed(server: &Server, now: i64) {
     let deadline = Instant::now() + Duration::from_secs(60);
-    for (tenant, n) in [("ta914", 2), ("tb914", 1)] {
-        let want = format!("label cache: {n} matching series");
+    for (tenant, series) in [("ta914", 2), ("tb914", 1)] {
+        let want = format!("label cache: {series} matching series");
         loop {
-            let r = s.query(tenant, r#"m914{job="api"}"#, t, &EXPLAIN);
-            if r.status == 200 && r.body.contains(&want) {
+            let reply = server.query(tenant, r#"m914{job="api"}"#, now, &EXPLAIN);
+            if reply.status == 200 && reply.body.contains(&want) {
                 break;
             }
             assert!(
                 Instant::now() < deadline,
-                "{tenant}: the label cache never listed {n} series: {}",
-                r.body
+                "{tenant}: the label cache never listed {series} series: {}",
+                reply.body
             );
             std::thread::sleep(Duration::from_millis(250));
         }
@@ -460,27 +465,27 @@ async fn explain_only_lists_what_the_plain_run_sends_and_sends_nothing() {
     let port: u16 = 31_560;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_explain_only_it")).await;
     live_db::state_retention(&db, 1).await;
-    let s = Server::spawn(port, &db);
-    let t = load_fixture(s.port);
-    wait_listed(&s, t);
-    let old = t - 48 * HOUR;
-    let range = (t - 30 * MINUTE, t, 60);
+    let server = Server::spawn(port, &db);
+    let now = load_fixture(server.port);
+    wait_listed(&server, now);
+    let old = now - 48 * HOUR;
+    let range = (now - 30 * MINUTE, now, 60);
 
     // The explain-only requests, before any of their plain runs.
-    let l1 = s.query("ta914", r#"m914{job="api"}"#, t, &ONLY);
-    let l2 = s.query("tb914", r#"m914{job="api"}"#, t, &ONLY);
-    let l3 = s.query_range("ta914", "sum by (job) (rate(m914[5m]))", range, &ONLY);
-    let l4 = s.query("ta914", r#"m914{job="api"}"#, old, &ONLY);
-    let l5 = s.query("ta914", r#"{job="api"}"#, t, &ONLY);
-    let l6 = s.query("ta914", "time()", t, &ONLY);
-    let l10 = s.query("ta914", r#"count({job="api"})"#, t, &ONLY);
-    for r in [&l1, &l2, &l3, &l4, &l5, &l6, &l10] {
-        assert_eq!(r.header("x-pulsus-read-cache"), None, "{}", r.body);
-        assert_eq!(r.header("x-pulsus-recent"), None, "{}", r.body);
+    let l1 = server.query("ta914", r#"m914{job="api"}"#, now, &ONLY);
+    let l2 = server.query("tb914", r#"m914{job="api"}"#, now, &ONLY);
+    let l3 = server.query_range("ta914", "sum by (job) (rate(m914[5m]))", range, &ONLY);
+    let l4 = server.query("ta914", r#"m914{job="api"}"#, old, &ONLY);
+    let l5 = server.query("ta914", r#"{job="api"}"#, now, &ONLY);
+    let l6 = server.query("ta914", "time()", now, &ONLY);
+    let l10 = server.query("ta914", r#"count({job="api"})"#, now, &ONLY);
+    for reply in [&l1, &l2, &l3, &l4, &l5, &l6, &l10] {
+        assert_eq!(reply.header("x-pulsus-read-cache"), None, "{}", reply.body);
+        assert_eq!(reply.header("x-pulsus-recent"), None, "{}", reply.body);
     }
 
     // L7: none of them sent a statement.
-    for (what, r) in [
+    for (what, reply) in [
         ("L1", &l1),
         ("L2", &l2),
         ("L3", &l3),
@@ -489,12 +494,16 @@ async fn explain_only_lists_what_the_plain_run_sends_and_sends_nothing() {
         ("L6", &l6),
         ("L10", &l10),
     ] {
-        assert_eq!(rows_of(&db, &r.id()).await, 0, "{what} sent a statement");
+        assert_eq!(
+            rows_of(&db, &reply.id()).await,
+            0,
+            "{what} sent a statement"
+        );
     }
 
     // L1.
     let e1 = explain_of(l1.status, &l1.body);
-    let p1 = s.query("ta914", r#"m914{job="api"}"#, t, &[]);
+    let p1 = server.query("ta914", r#"m914{job="api"}"#, now, &[]);
     assert_eq!(p1.status, 200, "{}", p1.body);
     let plain1 = plain_statements(&db, &p1.id()).await;
     let listed1 = listed(&e1);
@@ -517,7 +526,7 @@ async fn explain_only_lists_what_the_plain_run_sends_and_sends_nothing() {
 
     // L2.
     let e2 = explain_of(l2.status, &l2.body);
-    let p2 = s.query("tb914", r#"m914{job="api"}"#, t, &[]);
+    let p2 = server.query("tb914", r#"m914{job="api"}"#, now, &[]);
     let plain2 = plain_statements(&db, &p2.id()).await;
     let listed2 = listed(&e2);
     check_s("L2", &listed2, &l2.id(), &plain2, &p2.id(), 1);
@@ -535,7 +544,7 @@ async fn explain_only_lists_what_the_plain_run_sends_and_sends_nothing() {
 
     // L3.
     let e3 = explain_of(l3.status, &l3.body);
-    let p3 = s.query_range("ta914", "sum by (job) (rate(m914[5m]))", range, &[]);
+    let p3 = server.query_range("ta914", "sum by (job) (rate(m914[5m]))", range, &[]);
     let plain3 = plain_statements(&db, &p3.id()).await;
     check_s("L3", &listed(&e3), &l3.id(), &plain3, &p3.id(), 1);
     assert_eq!(plain3.len(), 1, "L3's plain run");
@@ -556,7 +565,7 @@ async fn explain_only_lists_what_the_plain_run_sends_and_sends_nothing() {
 
     // L4.
     let e4 = explain_of(l4.status, &l4.body);
-    let p4 = s.query("ta914", r#"m914{job="api"}"#, old, &[]);
+    let p4 = server.query("ta914", r#"m914{job="api"}"#, old, &[]);
     assert_eq!(
         p4.json()["data"]["result"].as_array().map(Vec::len),
         Some(2),
@@ -578,7 +587,7 @@ async fn explain_only_lists_what_the_plain_run_sends_and_sends_nothing() {
 
     // L5.
     let e5 = explain_of(l5.status, &l5.body);
-    let p5 = s.query("ta914", r#"{job="api"}"#, t, &[]);
+    let p5 = server.query("ta914", r#"{job="api"}"#, now, &[]);
     let plain5 = plain_statements(&db, &p5.id()).await;
     assert_eq!(plain5.len(), 1, "L5's plain run: {plain5:?}");
     let listed5 = listed(&e5);
@@ -612,37 +621,31 @@ async fn explain_only_lists_what_the_plain_run_sends_and_sends_nothing() {
     assert_eq!(undetermined(&e6), Vec::<String>::new());
     assert!(e6["routing"].is_object(), "{e6}");
 
-    // L10, issue #904 part 6: a pushed aggregate over a name-less
-    // selector is one statement, statement R inside it.
+    // L10: an aggregate over a name-less selector sends its lookup, then the
+    // node; the listing is the lookup, whose rows decide the node.
     let e10 = explain_of(l10.status, &l10.body);
-    let p10 = s.query("ta914", r#"count({job="api"})"#, t, &[]);
+    let p10 = server.query("ta914", r#"count({job="api"})"#, now, &[]);
     assert_eq!(p10.status, 200, "{}", p10.body);
     let plain10 = plain_statements(&db, &p10.id()).await;
-    assert_eq!(plain10.len(), 1, "L10's plain run: {plain10:?}");
+    assert_eq!(plain10.len(), 2, "L10's plain run: {plain10:?}");
     check_s("L10", &listed(&e10), &l10.id(), &plain10, &p10.id(), 1);
-    let resolution = e10["stages"]
-        .as_array()
-        .expect("stages")
-        .iter()
-        .find(|st| st["name"] == "series_resolution")
-        .unwrap_or_else(|| panic!("a series_resolution stage: {e10}"))
-        .clone();
+    assert!(listed(&e10)[0].sql.contains("\nLIMIT 50001"), "{e10}");
     assert_eq!(
-        resolution["sql"].as_str(),
-        Some("label index: read in the pushed statement (name-less selector, cap 50000)"),
+        undetermined(&e10),
+        ["statements after these depend on their rows"],
         "{e10}"
     );
 
     // L7's positive control: a plain run is in the query log.
     assert!(rows_of(&db, &p1.id()).await >= 1, "L1's plain run");
-    let p6 = s.query("ta914", "time()", t, &[]);
+    let p6 = server.query("ta914", "time()", now, &[]);
     assert_eq!(rows_of(&db, &p6.id()).await, 0, "L6's plain run");
 
     // L8: an unseen tenant's preview registers nothing.
     let t8 = now_ms();
-    let r8 = s.query("tc914", r#"m914{job="api"}"#, t, &ONLY);
+    let r8 = server.query("tc914", r#"m914{job="api"}"#, now, &ONLY);
     explain_of(r8.status, &r8.body);
-    let p8 = s.query("td914", r#"m914{job="api"}"#, t, &[]);
+    let p8 = server.query("td914", r#"m914{job="api"}"#, now, &[]);
     assert_eq!(p8.status, 200, "{}", p8.body);
     let sweep = |tenant: &str| {
         format!(
@@ -654,12 +657,12 @@ async fn explain_only_lists_what_the_plain_run_sends_and_sends_nothing() {
     };
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        let n: usize = settled(&db, &sweep("td914"))
+        let passes: usize = settled(&db, &sweep("td914"))
             .await
             .first()
             .and_then(|v| v.parse().ok())
             .expect("a count");
-        if n > 0 {
+        if passes > 0 {
             break;
         }
         assert!(Instant::now() < deadline, "no label-cache pass read td914");
@@ -674,12 +677,12 @@ async fn explain_only_lists_what_the_plain_run_sends_and_sends_nothing() {
 
     // L9: an invalid query is answered as without the header.
     let bad = "rate(m914[5m]";
-    let r9 = s.query("ta914", bad, t, &ONLY);
-    let p9 = s.query("ta914", bad, t, &[]);
+    let r9 = server.query("ta914", bad, now, &ONLY);
+    let p9 = server.query("ta914", bad, now, &[]);
     assert_eq!((r9.status, &r9.body), (p9.status, &p9.body));
 
     // -- part 2: the discovery routes, each sent with `only`, then plain.
-    let hour = (t - HOUR, t);
+    let hour = (now - HOUR, now);
     let wq = window_query(hour);
     let (ws, we) = (secs(hour.0), secs(hour.1));
     let window_form = [("start", ws.as_str()), ("end", we.as_str())];
@@ -688,9 +691,9 @@ async fn explain_only_lists_what_the_plain_run_sends_and_sends_nothing() {
 
     // L10.
     let path10 = format!("/api/v1/labels?{wq}");
-    let l10 = s.get("ta914", &path10, &ONLY);
+    let l10 = server.get("ta914", &path10, &ONLY);
     let e10 = explain_of(l10.status, &l10.body);
-    let p10 = s.get("ta914", &path10, &[]);
+    let p10 = server.get("ta914", &path10, &[]);
     assert_eq!(p10.status, 200, "{}", p10.body);
     let plain10 = plain_statements(&db, &p10.id()).await;
     let listed10 = listed(&e10);
@@ -713,9 +716,9 @@ async fn explain_only_lists_what_the_plain_run_sends_and_sends_nothing() {
         window_form[0],
         window_form[1],
     ];
-    let l11 = s.post_form("tb914", "/api/v1/series", &form11, &ONLY);
+    let l11 = server.post_form("tb914", "/api/v1/series", &form11, &ONLY);
     let e11 = explain_of(l11.status, &l11.body);
-    let p11 = s.post_form("tb914", "/api/v1/series", &form11, &[]);
+    let p11 = server.post_form("tb914", "/api/v1/series", &form11, &[]);
     assert_eq!(p11.status, 200, "{}", p11.body);
     let plain11 = plain_statements(&db, &p11.id()).await;
     let listed11 = listed(&e11);
@@ -730,9 +733,9 @@ async fn explain_only_lists_what_the_plain_run_sends_and_sends_nothing() {
         "/api/v1/label/i/values?match[]={}&{wq}",
         encode(r#"m914{job="web"}"#)
     );
-    let l12 = s.get("ta914", &path12, &ONLY);
+    let l12 = server.get("ta914", &path12, &ONLY);
     let e12 = explain_of(l12.status, &l12.body);
-    let p12 = s.get("ta914", &path12, &[]);
+    let p12 = server.get("ta914", &path12, &[]);
     assert_eq!(p12.status, 200, "{}", p12.body);
     assert_eq!(
         p12.json()["data"],
@@ -751,9 +754,9 @@ async fn explain_only_lists_what_the_plain_run_sends_and_sends_nothing() {
         encode(r#"{__name__=~"m914|zz914"}"#)
     );
     let path13 = format!("{by_name}&{wq}");
-    let l13 = s.get("ta914", &path13, &ONLY);
+    let l13 = server.get("ta914", &path13, &ONLY);
     let e13 = explain_of(l13.status, &l13.body);
-    let p13 = s.get("ta914", &path13, &[]);
+    let p13 = server.get("ta914", &path13, &[]);
     assert_eq!(p13.status, 200, "{}", p13.body);
     let plain13 = plain_statements(&db, &p13.id()).await;
     let listed13 = listed(&e13);
@@ -770,7 +773,7 @@ async fn explain_only_lists_what_the_plain_run_sends_and_sends_nothing() {
 
     // L14: a tenant the cache does not list.
     let t14 = now_ms();
-    let l14 = s.get("te914", &path13, &ONLY);
+    let l14 = server.get("te914", &path13, &ONLY);
     let e14 = explain_of(l14.status, &l14.body);
     let listed14 = listed(&e14);
     assert_eq!(listed14.len(), 1, "{e14}");
@@ -789,10 +792,10 @@ async fn explain_only_lists_what_the_plain_run_sends_and_sends_nothing() {
         "{sql14}"
     );
     if d0 == d1 {
-        let d = &d0;
+        let day = &d0;
         let predicate = format!(
-            "AND bitAnd(hours, multiIf(day = '{d}' AND day = '{d}', {}, day = '{d}', {}, \
-             day = '{d}', {}, 16777215)) != 0",
+            "AND bitAnd(hours, multiIf(day = '{day}' AND day = '{day}', {}, day = '{day}', {}, \
+             day = '{day}', {}, 16777215)) != 0",
             hour_bits(h0, h1),
             hour_bits(h0, 23),
             hour_bits(0, h1),
@@ -806,7 +809,7 @@ async fn explain_only_lists_what_the_plain_run_sends_and_sends_nothing() {
     let end = at + sql14[at..].find("16777215))").expect("the mask ends");
     assert!(sql14[end..].starts_with("16777215)) != 0"), "{sql14}");
     // Part 1 L8's check: the preview registered nothing.
-    let pg = s.get("tg914", &path13, &[]);
+    let pg = server.get("tg914", &path13, &[]);
     assert_eq!(pg.status, 200, "{}", pg.body);
     let sweep = |tenant: &str| {
         format!(
@@ -818,12 +821,12 @@ async fn explain_only_lists_what_the_plain_run_sends_and_sends_nothing() {
     };
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        let n: usize = settled(&db, &sweep("tg914"))
+        let passes: usize = settled(&db, &sweep("tg914"))
             .await
             .first()
             .and_then(|v| v.parse().ok())
             .expect("a count");
-        if n > 0 {
+        if passes > 0 {
             break;
         }
         assert!(Instant::now() < deadline, "no label-cache pass read tg914");
@@ -835,16 +838,16 @@ async fn explain_only_lists_what_the_plain_run_sends_and_sends_nothing() {
         .and_then(|v| v.parse().ok())
         .expect("a count");
     assert_eq!(te, 0, "a pass read the previewed tenant te914");
-    let p14 = s.get("te914", &path13, &[]);
+    let p14 = server.get("te914", &path13, &[]);
     assert_eq!(p14.status, 200, "{}", p14.body);
     let plain14 = plain_statements(&db, &p14.id()).await;
     check_s("L14", &listed14, &l14.id(), &plain14, &p14.id(), 1);
     answered.push(("L14", l14));
 
     // L15.
-    let l15 = s.get("ta914", "/api/v1/metadata", &ONLY);
+    let l15 = server.get("ta914", "/api/v1/metadata", &ONLY);
     let e15 = explain_of(l15.status, &l15.body);
-    let p15 = s.get("ta914", "/api/v1/metadata", &[]);
+    let p15 = server.get("ta914", "/api/v1/metadata", &[]);
     assert_eq!(p15.status, 200, "{}", p15.body);
     let plain15 = plain_statements(&db, &p15.id()).await;
     check_s("L15", &listed(&e15), &l15.id(), &plain15, &p15.id(), 1);
@@ -853,9 +856,9 @@ async fn explain_only_lists_what_the_plain_run_sends_and_sends_nothing() {
 
     // L16.
     let path16 = format!("/api/v1/query_exemplars?query=m914&{wq}");
-    let l16 = s.get("ta914", &path16, &ONLY);
+    let l16 = server.get("ta914", &path16, &ONLY);
     let e16 = explain_of(l16.status, &l16.body);
-    let p16 = s.get("ta914", &path16, &[]);
+    let p16 = server.get("ta914", &path16, &[]);
     assert_eq!(p16.status, 200, "{}", p16.body);
     let plain16 = plain_statements(&db, &p16.id()).await;
     check_s("L16", &listed(&e16), &l16.id(), &plain16, &p16.id(), 1);
@@ -864,7 +867,7 @@ async fn explain_only_lists_what_the_plain_run_sends_and_sends_nothing() {
     answered.push(("L16", l16));
 
     // L18 (control): a refused route.
-    let l18 = s.get("ta914", "/api/v1/status/tsdb", &ONLY);
+    let l18 = server.get("ta914", "/api/v1/status/tsdb", &ONLY);
     assert_eq!(
         (l18.status, l18.body.as_str()),
         (
@@ -875,8 +878,8 @@ async fn explain_only_lists_what_the_plain_run_sends_and_sends_nothing() {
 
     // L19 (control): a parameter error is answered as without the header.
     let path19 = format!("/api/v1/series?{wq}");
-    let l19 = s.get("ta914", &path19, &ONLY);
-    let p19 = s.get("ta914", &path19, &[]);
+    let l19 = server.get("ta914", &path19, &ONLY);
+    let p19 = server.get("ta914", &path19, &[]);
     assert_eq!(p19.status, 400, "{}", p19.body);
     assert_eq!((l19.status, &l19.body), (p19.status, &p19.body));
 
@@ -886,9 +889,9 @@ async fn explain_only_lists_what_the_plain_run_sends_and_sends_nothing() {
         encode(r#"m914{job="api"}"#),
         encode(r#"m914{job="web"}"#)
     );
-    let l20 = s.get("ta914", &path20, &ONLY);
+    let l20 = server.get("ta914", &path20, &ONLY);
     let e20 = explain_of(l20.status, &l20.body);
-    let p20 = s.get("ta914", &path20, &[]);
+    let p20 = server.get("ta914", &path20, &[]);
     assert_eq!(p20.status, 200, "{}", p20.body);
     let plain20 = plain_statements(&db, &p20.id()).await;
     check_s("L20", &listed(&e20), &l20.id(), &plain20, &p20.id(), 2);
@@ -902,9 +905,9 @@ async fn explain_only_lists_what_the_plain_run_sends_and_sends_nothing() {
         window_form[0],
         window_form[1],
     ];
-    let l21 = s.post_form("ta914", "/api/v1/labels", &form21, &ONLY);
+    let l21 = server.post_form("ta914", "/api/v1/labels", &form21, &ONLY);
     let e21 = explain_of(l21.status, &l21.body);
-    let p21 = s.post_form("ta914", "/api/v1/labels", &form21, &[]);
+    let p21 = server.post_form("ta914", "/api/v1/labels", &form21, &[]);
     assert_eq!(p21.status, 200, "{}", p21.body);
     let plain21 = plain_statements(&db, &p21.id()).await;
     check_s("L21", &listed(&e21), &l21.id(), &plain21, &p21.id(), 1);
@@ -913,9 +916,9 @@ async fn explain_only_lists_what_the_plain_run_sends_and_sends_nothing() {
 
     // L22.
     let form22 = [("query", "m914"), window_form[0], window_form[1]];
-    let l22 = s.post_form("ta914", "/api/v1/query_exemplars", &form22, &ONLY);
+    let l22 = server.post_form("ta914", "/api/v1/query_exemplars", &form22, &ONLY);
     let e22 = explain_of(l22.status, &l22.body);
-    let p22 = s.post_form("ta914", "/api/v1/query_exemplars", &form22, &[]);
+    let p22 = server.post_form("ta914", "/api/v1/query_exemplars", &form22, &[]);
     assert_eq!(p22.status, 200, "{}", p22.body);
     let plain22 = plain_statements(&db, &p22.id()).await;
     check_s("L22", &listed(&e22), &l22.id(), &plain22, &p22.id(), 1);
@@ -924,9 +927,9 @@ async fn explain_only_lists_what_the_plain_run_sends_and_sends_nothing() {
 
     // L23: before the cache's covered window.
     let path23 = format!("{by_name}&{}", window_query((old - 10 * MINUTE, old)));
-    let l23 = s.get("ta914", &path23, &ONLY);
+    let l23 = server.get("ta914", &path23, &ONLY);
     let e23 = explain_of(l23.status, &l23.body);
-    let p23 = s.get("ta914", &path23, &[]);
+    let p23 = server.get("ta914", &path23, &[]);
     assert_eq!(p23.status, 200, "{}", p23.body);
     let plain23 = plain_statements(&db, &p23.id()).await;
     let listed23 = listed(&e23);
@@ -940,9 +943,13 @@ async fn explain_only_lists_what_the_plain_run_sends_and_sends_nothing() {
     answered.push(("L23", l23));
 
     // L17: none of them sent a statement; a plain run did.
-    for (what, r) in &answered {
-        explain_of(r.status, &r.body);
-        assert_eq!(rows_of(&db, &r.id()).await, 0, "{what} sent a statement");
+    for (what, reply) in &answered {
+        explain_of(reply.status, &reply.body);
+        assert_eq!(
+            rows_of(&db, &reply.id()).await,
+            0,
+            "{what} sent a statement"
+        );
     }
     assert!(rows_of(&db, &p10.id()).await >= 1, "L10's plain run");
 }

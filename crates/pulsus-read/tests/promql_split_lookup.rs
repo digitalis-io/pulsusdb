@@ -378,13 +378,13 @@ async fn count_over_a_split_selector_is_charged_by_its_runs() {
     let sent = initiating(&admin, &log_comment).await;
     assert_eq!(sent.len(), 2, "at 5: {sent:#?}");
     assert!(
-        sent[0].contains("FROM metric_labels") && !sent[0].contains("AS gids"),
+        sent[0].contains("FROM metric_labels") && !sent[0].contains("AS grouped"),
         "at 5, the lookup first: {sent:#?}"
     );
     assert!(
-        sent[1].contains("'Array(UInt128)') AS fps")
-            && sent[1].contains("AS gids")
-            && sent[1].contains("fingerprint IN (fps)")
+        sent[1].contains("FROM ids_lhs")
+            && sent[1].contains("AS grouped")
+            && sent[1].contains("fingerprint IN (SELECT fp FROM ids_lhs)")
             && !sent[1].contains("toUInt8(3) AS arm"),
         "at 5, the grouped read second: {sent:#?}"
     );

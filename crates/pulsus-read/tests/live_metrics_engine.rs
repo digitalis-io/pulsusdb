@@ -337,14 +337,14 @@ async fn count_by_job_up_is_lookback_correct_and_excludes_a_silent_series() {
     let engines = [
         (
             MetricsEngine::new(engine_client, Arc::clone(&cache), engine_config(db)),
-            "grouped_fetch",
+            "pushed_aggregate",
             "sample_fetch",
         ),
         (
             MetricsEngine::new(push_off_client, Arc::clone(&cache), engine_config(db))
                 .without_push(),
             "sample_fetch",
-            "grouped_fetch",
+            "pushed_aggregate",
         ),
     ];
     for (engine, route, not_route) in engines {
@@ -938,7 +938,7 @@ async fn count_by_service_routes_grouped_fetch_for_both_instant_and_range() {
         .query_explained(&no_tenant(), &expr, &instant_params)
         .await
         .expect("instant query_explained");
-    stage(&instant_explain, "grouped_fetch");
+    stage(&instant_explain, "pushed_aggregate");
     assert!(
         instant_explain
             .stages
@@ -975,7 +975,7 @@ async fn count_by_service_routes_grouped_fetch_for_both_instant_and_range() {
         .query_explained(&no_tenant(), &expr, &range_params)
         .await
         .expect("range query_explained");
-    stage(&range_explain, "grouped_fetch");
+    stage(&range_explain, "pushed_aggregate");
     assert!(
         range_explain
             .stages

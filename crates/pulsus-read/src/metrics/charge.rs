@@ -9,7 +9,6 @@
 //! [`Metered::take`] for its class, which charges where the base charged.
 
 use super::exec::{SampleBudget, StatementGuard, StatementProbe};
-use super::grouped_rows::{GroupedCountRow, GroupedRunRow};
 use super::render::check::{Breach, Rule, UNCHECKED};
 use super::rollup::RoutedRow;
 use super::sample_rows::{LabelledPairedRow, MultiHistSampleRow, MultiSampleRow, PairedSampleRow};
@@ -33,13 +32,8 @@ pub(super) enum ChargeRule {
     Routed,
     /// A routed statement read again raw: its raw samples.
     RoutedRaw,
-    /// Statement R's runs: one unit a run (issue #989 step P4a).
-    MemRuns,
     /// The merged listed read: each delivered copy, by its `CopyCharger`.
     PerCopy,
-    /// P4b: a level node's runs, one unit a run; never its built point or
-    /// `hist_n` row.
-    LevelRuns,
     /// An aggregate's statement written from its stages: one unit a run,
     /// none for a fact (issue #989 step P8a).
     Runs,
@@ -171,7 +165,7 @@ fn not_taken(rule: ChargeRule, row: &str) -> ReadError {
     }
 }
 
-/// A labelled read's or statement R's row, by what it is.
+/// A labelled read's row, by what it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LabelledClass {
     /// Arm 4: the count of series IDs, in `t`.
@@ -180,12 +174,6 @@ pub(super) enum LabelledClass {
     Label,
     /// A sample row.
     Sample,
-    /// Arm 6: statement R's sentinel.
-    Sentinel,
-    /// Arm 5: a run.
-    Run,
-    /// Any other row on statement R's route.
-    Unexpected,
 }
 
 /// A labelled read's row: arm 4 counts the series IDs, arm 2 is a label
@@ -198,40 +186,6 @@ pub(super) fn labelled_read_class(row: &LabelledPairedRow) -> LabelledClass {
     }
 }
 
-/// P4b: a level node's row, by what it is.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) enum LevelClass {
-    /// Arm 5: a run.
-    Run,
-    /// Arm 0: the built point the scan observed.
-    Built(i64),
-    /// Arm 4: `hist_n`.
-    HistN(i64),
-    /// Any other row.
-    Unexpected,
-}
-
-/// P4b: a level node's row: arm 5 a run, arm 0 the built point (in `agg`),
-/// arm 4 `hist_n`.
-pub(super) fn level_class(row: &super::grouped_rows::LevelRunRow) -> LevelClass {
-    match row.arm {
-        5 => LevelClass::Run,
-        0 => LevelClass::Built(row.agg as i64),
-        4 => LevelClass::HistN(row.hist_n),
-        _ => LevelClass::Unexpected,
-    }
-}
-
-/// Statement R's row: arm 6 is the sentinel, arm 5 a run; anything else
-/// does not belong on the route.
-pub(super) fn mem_runs_class(row: &LabelledPairedRow) -> LabelledClass {
-    match row.arm {
-        6 => LabelledClass::Sentinel,
-        5 => LabelledClass::Run,
-        _ => LabelledClass::Unexpected,
-    }
-}
-
 impl Metered for LabelledPairedRow {
     type Class = LabelledClass;
     fn take(&self, meter: &mut Meter<'_>) -> Result<LabelledClass, ReadError> {
@@ -239,16 +193,6 @@ impl Metered for LabelledPairedRow {
             ChargeRule::SampleArms => {
                 let class = labelled_read_class(self);
                 if class == LabelledClass::Sample {
-                    meter
-                        .budget
-                        .charge_one()
-                        .map_err(ReadError::QueryTooBroad)?;
-                }
-                Ok(class)
-            }
-            ChargeRule::MemRuns => {
-                let class = mem_runs_class(self);
-                if class == LabelledClass::Run {
                     meter
                         .budget
                         .charge_one()
@@ -278,25 +222,6 @@ impl Metered for super::grouped_rows::RunsRow {
                 Ok(class)
             }
             rule => Err(not_taken(rule, "a row of runs")),
-        }
-    }
-}
-
-impl Metered for super::grouped_rows::LevelRunRow {
-    type Class = LevelClass;
-    fn take(&self, meter: &mut Meter<'_>) -> Result<LevelClass, ReadError> {
-        match meter.rule {
-            ChargeRule::LevelRuns => {
-                let class = level_class(self);
-                if class == LevelClass::Run {
-                    meter
-                        .budget
-                        .charge_one()
-                        .map_err(ReadError::QueryTooBroad)?;
-                }
-                Ok(class)
-            }
-            rule => Err(not_taken(rule, "a level run row")),
         }
     }
 }
@@ -350,12 +275,7 @@ macro_rules! every_row {
         }
     )*};
 }
-every_row!(
-    MultiSampleRow,
-    MultiHistSampleRow,
-    GroupedRunRow,
-    GroupedCountRow
-);
+every_row!(MultiSampleRow, MultiHistSampleRow);
 
 /// Issue #989 step 5.1, tests only: the rows each charged drain takes,
 /// counted for the statement probe its statement entered.
@@ -480,10 +400,12 @@ mod tests {
 
     /// **T-P8a-2: a statement written from stages is charged one unit a run,
     /// and none for its facts.** A run ends at a missing step and where the
-    /// value's bits change.
+    /// value's bits change; step P8a2: a point that says the value before it
+    /// holds makes one run longer.
     #[test]
     fn t_p8a_2_a_run_is_one_unit_and_a_fact_none() {
         use super::super::grouped_rows::RunsRow;
+        use super::super::render::stages::HOLDS;
         let nan = f64::from_bits(0x7ff8_0000_0000_0001);
         let points = vec![
             (0, 0.),
@@ -493,6 +415,10 @@ mod tests {
             (4, nan),
             (6, nan),
             (7, 5.),
+            (HOLDS | 9, 5.),
+            (10, 5.),
+            (HOLDS | 12, 5.),
+            (14, 5.),
         ];
         let row = RunsRow { sn: 1, points };
         let runs: Vec<(u32, u32, u64)> = row
@@ -505,11 +431,12 @@ mod tests {
             (2, 2, bits(-0.)),
             (3, 4, bits(nan)),
             (6, 6, bits(nan)),
-            (7, 7, bits(5.)),
+            (7, 12, bits(5.)),
+            (14, 14, bits(5.)),
         ];
         assert_eq!(runs, want);
-        for (sn, units) in [(1, 5), (0, 0)] {
-            let budget = SampleBudget::new(5);
+        for (sn, units) in [(1, 6), (0, 0)] {
+            let budget = SampleBudget::new(6);
             let points = row.points.clone();
             let mut meter = Meter::new(ChargeRule::Runs, &budget);
             RunsRow { sn, points }
@@ -517,11 +444,47 @@ mod tests {
                 .expect("within the limit");
             assert_eq!(budget.used(), units, "number {sn}");
         }
-        let budget = SampleBudget::new(4);
+        let budget = SampleBudget::new(5);
         assert!(
             row.take(&mut Meter::new(ChargeRule::Runs, &budget))
                 .is_err()
         );
+    }
+
+    /// **T-P8a2-9: a group's row that passes the limit ends the read there:**
+    /// the refusal is told, not the error that would have come later.
+    #[tokio::test]
+    async fn t_p8a2_9_the_limit_is_met_before_a_later_error() {
+        use super::super::grouped_rows::RunsRow;
+        use crate::logql::error::TooBroadReason;
+        use futures::StreamExt;
+        let polls = std::cell::Cell::new(0u32);
+        let rows = futures::stream::iter(vec![
+            Ok(RunsRow {
+                sn: 1,
+                points: vec![(0, 1.), (1, 2.)],
+            }),
+            Ok(RunsRow {
+                sn: 2,
+                points: vec![(0, 1.)],
+            }),
+            Err(pulsus_clickhouse::ChError::Decode("later".to_string())),
+        ])
+        .inspect(|_| polls.set(polls.get() + 1));
+        let budget = SampleBudget::new(2);
+        let mut meter = Meter::new(ChargeRule::Runs, &budget);
+        let got = super::super::dispatch::drain_charged(rows, &mut meter, 0, |_, _| Ok(())).await;
+        assert!(
+            matches!(
+                got,
+                Err(ReadError::QueryTooBroad(TooBroadReason::MetricSamples {
+                    cap: 2
+                }))
+            ),
+            "{got:?}"
+        );
+        assert_eq!(polls.get(), 2, "nothing is read after the refused row");
+        assert_eq!(budget.used(), 3);
     }
 
     fn hist() -> HistTuple {
@@ -898,18 +861,6 @@ mod tests {
                 (Sample, 1),
                 (IdCount(9), 0)
             ]
-        );
-        // Statement R's runs (T-P4a-6): one unit a run, whatever its
-        // index or marker.
-        let rows = vec![
-            labelled(6, 3, 2.0, Some("[]")),
-            labelled(5, 10 << 32, 7.0, Some("")),
-            labelled(5, 1 << 32, 1.0, Some("raw")),
-            labelled(5, 1 << 32, 1.0, Some("")),
-        ];
-        assert_eq!(
-            takes(ChargeRule::MemRuns, &rows),
-            vec![(Sentinel, 0), (Run, 1), (Run, 1), (Run, 1)]
         );
         // The routed read, and the read again raw by `Again::charge()`.
         let rows = vec![

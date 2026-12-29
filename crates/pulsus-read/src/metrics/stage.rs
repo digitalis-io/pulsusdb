@@ -10,21 +10,21 @@ use pulsus_promql::plan::{RangeSource, for_each_child};
 use pulsus_promql::{Grouping, PlanExpr, PlanParams, QueryPlan, SelectorId, SelectorSpec};
 
 use super::grouped::{
-    Arm, GroupedOp, GroupedShape, JoinOp, JoinShape, JoinSide, MatchSpec, PushedRangeFn,
-    RangeAggOp, RangeCall, RangeShape, ScalarStep, ScalarSteps, by_name, constant_of, grid_of,
-    range_grid_of, range_scale,
+    Arm, JoinOp, JoinShape, JoinSide, LeafShape, LeafValue, MatchSpec, PushedRangeFn, RangeAggOp,
+    RangeCall, ScalarStep, ScalarSteps, by_name, constant_of, grid_of, range_scale,
 };
 
 /// What the database works out for one aggregate. [`Stage::of`] is the one
 /// place that says so.
 #[derive(Debug, Clone, PartialEq)]
+// Nearly every node is a `Fold`; boxed, each would allocate once more.
+#[allow(clippy::large_enum_variant)]
 pub enum Stage {
-    /// Shape A: plan section 3.1.
-    Range(RangeShape),
-    /// Shape B: issue #549's grouped instant read, at any node.
-    Instant(GroupedShape),
-    /// Shape C: part 4. Boxed: each side has its own grid (step P7b), and
-    /// a node of another kind does not hold it.
+    /// An aggregate over one selector.
+    Fold(LeafShape),
+    /// An aggregate over a pair of range functions: part 4. Boxed: each side
+    /// has its own grid (step P7b), and a node of another kind does not hold
+    /// it.
     Join(Box<JoinShape>),
 }
 
@@ -40,9 +40,8 @@ impl PushShape {
     /// The first selector under this node: shape C's left side.
     pub fn selector(&self) -> SelectorId {
         match &self.kind {
-            Stage::Range(r) => r.selector,
-            Stage::Instant(g) => g.selector,
-            Stage::Join(j) => j.lhs.selector,
+            Stage::Fold(shape) => shape.selector,
+            Stage::Join(join) => join.lhs.selector,
         }
     }
 
@@ -51,8 +50,8 @@ impl PushShape {
     /// selector.
     pub fn selector_ids(&self) -> impl Iterator<Item = SelectorId> + '_ {
         let (first, rhs) = match &self.kind {
-            Stage::Join(j) => {
-                let [lhs, rhs] = j.sides();
+            Stage::Join(join) => {
+                let [lhs, rhs] = join.sides();
                 (lhs.selector, Some(rhs.selector))
             }
             _ => (self.selector(), None),
@@ -244,7 +243,6 @@ impl Stage {
         asked: &Asked<'_>,
     ) -> Result<Stage, NodeDecline> {
         let params = asked.params;
-        let instant = params.step_ms == 0;
         let Operand { leaf, steps } = Operand::of(expr);
         if let Some(call) = RangeCall::of(leaf) {
             let (func, source) = call.parts();
@@ -260,20 +258,19 @@ impl Stage {
                 return Err(NodeDecline::NameGrouping);
             }
             let steps = steps?;
-            let grid =
-                range_grid_of(selector, params, range_ms).ok_or(NodeDecline::GridOverflow)?;
+            let grid = grid_of(selector, params, range_ms).ok_or(NodeDecline::GridOverflow)?;
             let func = func.on(grid).ok_or(NodeDecline::RangeFunction)?;
-            return Ok(Stage::Range(RangeShape {
+            return Ok(Stage::Fold(LeafShape {
                 op,
                 steps,
-                func,
+                value: LeafValue::Window(func),
                 selector: selector.id,
                 metric_name,
                 grouping: grouping.cloned(),
                 grid,
                 range_ms,
                 scale: range_scale(func, selector),
-                instant,
+                expr_pos,
                 arm: asked.arm(selector.id),
             }));
         }
@@ -284,20 +281,24 @@ impl Stage {
                     .filter(|_| selector.range_ms.is_none())
                     .ok_or(NodeDecline::Selector)?;
                 let steps = steps?;
-                let grid = grid_of(selector, params).ok_or(NodeDecline::GridOverflow)?;
-                let at_level = matches!(asked.arms.get(id), Some(Arm::Level(_)));
-                if at_level && !super::exec::over_steps(grid) {
+                let range_ms = params.lookback_ms;
+                let grid = grid_of(selector, params, range_ms).ok_or(NodeDecline::GridOverflow)?;
+                let arm = asked.arm(*id);
+                if matches!(arm, Arm::Level(_)) && !super::exec::over_steps(grid) {
                     return Err(NodeDecline::LevelPoint);
                 }
-                Ok(Stage::Instant(GroupedShape {
-                    op: GroupedOp::of(op, !steps.is_empty()),
+                Ok(Stage::Fold(LeafShape {
+                    op,
                     steps,
+                    value: LeafValue::LastReading,
                     selector: *id,
                     metric_name,
                     grouping: grouping.cloned(),
                     grid,
+                    range_ms,
+                    scale: None,
                     expr_pos,
-                    instant,
+                    arm,
                 }))
             }
             PlanExpr::Binary {
@@ -332,7 +333,7 @@ impl Stage {
                         range_ms,
                     } = asked.ranged(source)?;
                     let metric_name = metric_name.ok_or(NodeDecline::Selector)?;
-                    let Some(grid) = range_grid_of(selector, params, range_ms) else {
+                    let Some(grid) = grid_of(selector, params, range_ms) else {
                         return Ok(None);
                     };
                     let func = func.on(grid).ok_or(NodeDecline::RangeFunction)?;
@@ -490,8 +491,10 @@ mod tests {
         node_verdicts(&plan, &plan.params, true, arms)
             .into_iter()
             .map(|verdict| match verdict.map(|node| node.kind) {
-                Ok(Stage::Range(_)) => "range".to_string(),
-                Ok(Stage::Instant(_)) => "plain".to_string(),
+                Ok(Stage::Fold(shape)) => match shape.value {
+                    LeafValue::Window(_) => "range".to_string(),
+                    LeafValue::LastReading => "plain".to_string(),
+                },
                 Ok(Stage::Join(_)) => "join".to_string(),
                 Err(refused) => format!("{:?}", refused.why),
             })
@@ -688,6 +691,35 @@ mod tests {
             told("count(count by (i) (m))", one_step, &at_level),
             ["Aggregation", "LevelPoint"]
         );
+    }
+
+    /// **T-P8a2-10**: a pair with a side that names no metric is read in, and
+    /// neither of its selectors is a node's: each has its own read. Under a
+    /// single function such a selector is a node's.
+    #[test]
+    fn t_p8a2_10_a_pair_without_a_metric_name_is_read_in() {
+        let params = asked_at(END - HOUR, 60_000);
+        let owned = |query: &str| {
+            let expr = pulsus_promql::parse(query).expect("parses");
+            let plan = pulsus_promql::plan(&expr, params).expect("plans");
+            let verdicts = node_verdicts(&plan, &plan.params, true, &HashMap::new());
+            let candidates = Candidates::new(verdicts);
+            let selectors = 0..plan.selectors.len();
+            selectors
+                .map(|id| candidates.owner(id).is_some() && candidates.wanted(id).is_some())
+                .collect::<Vec<bool>>()
+        };
+        let raw = HashMap::new();
+        for nameless in [r#"{job="x"}"#, r#"{__name__=~"a.+"}"#] {
+            for (lhs, rhs) in [(nameless, "m"), ("m", nameless), (nameless, nameless)] {
+                let query = format!("sum(rate({lhs}[5m]) / rate({rhs}[5m]))");
+                assert_eq!(told(&query, params, &raw), ["Selector"], "{query}");
+                assert_eq!(owned(&query), [false, false], "{query}");
+            }
+            let query = format!("sum(rate({nameless}[5m]))");
+            assert_eq!(told(&query, params, &raw), ["range"], "{query}");
+            assert_eq!(owned(&query), [true], "{query}");
+        }
     }
 
     /// **T-P8s-3**: a node is found by its place in the query, accepted or

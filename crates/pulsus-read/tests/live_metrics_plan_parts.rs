@@ -435,83 +435,64 @@ impl Harness {
 
     /// The grouped instant read (issue #549), written out the same way:
     /// one statement, reading BOTH sample tables in
-    /// a union, returning one row per run of an unchanging answer.
+    /// a union, returning one row a group.
     ///
     /// Written out here rather than rendered by `render::grouped`, for the
     /// reason at the top of this file: an expectation produced by the
     /// code under test agrees with whatever that code chose.
-    fn grouped_read(&self, fps: &str, gids: &str, back: i64) -> String {
+    fn grouped_read(&self, back: i64) -> String {
         let params = self.range();
         let lower = params.start_ms - back;
         let upper = params.end_ms;
         let points = (params.end_ms - params.start_ms) / params.step_ms + 1;
         format!(
-            "WITH {} AS grid_start, {} AS grid_step, {points} AS grid_n, {back} AS lookback,\n\
-             \x20    CAST([{fps}], 'Array(UInt128)') AS fps,\n\
-             \x20    CAST([{gids}], 'Array(UInt32)') AS gids\n\
-             SELECT gid, min(gi) AS gi_start, max(gi) AS gi_end, any(agg) AS agg, \
-             any(flags) AS flags\n\
-             FROM (\n\
-             \x20 SELECT gid, gi, agg, flags,\n\
-             \x20   sum(is_new) OVER (PARTITION BY gid ORDER BY gi \
-             ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run\n\
-             \x20 FROM (\n\
-             \x20   SELECT gid, gi, agg, flags,\n\
-             \x20     toUInt8(gi != lagInFrame(gi) OVER w + 1\n\
-             \x20             OR reinterpretAsUInt64(agg) != \
-             reinterpretAsUInt64(lagInFrame(agg) OVER w)\n\
-             \x20             OR flags != lagInFrame(flags) OVER w) AS is_new\n\
-             \x20   FROM (\n\
-             \x20     SELECT gid, gi,\n\
-             \x20       if(countIf(NOT is_hist AND NOT isNaN(v)) = 0, \
-             argMaxIf(v, transform(fingerprint, fps, arrayEnumerate(fps), toUInt32(0)), NOT is_hist),\n\
-             \x20          maxIf(v, NOT is_hist AND NOT isNaN(v))) AS agg,\n\
-             \x20       toUInt8(if(countIf(NOT is_hist) > 0, 1, 0) + \
-             if(countIf(is_hist) > 0, 2, 0)) AS flags\n\
-             \x20     FROM (\n\
-             \x20       SELECT gid, fingerprint, v, is_hist,\n\
-             \x20         arrayJoin(range(\n\
-             \x20           toUInt32(least(toInt64(grid_n),\n\
-             \x20             if(ts <= grid_start, 0, \
-             intDiv(ts - grid_start + grid_step - 1, grid_step)))),\n\
-             \x20           toUInt32(least(toInt64(grid_n),\n\
-             \x20             if(cover_end <= grid_start, 0, \
-             intDiv(cover_end - grid_start + grid_step - 1, grid_step))))\n\
-             \x20         )) AS gi\n\
-             \x20       FROM (\n\
-             \x20         SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, \
-             fingerprint,\n\
-             \x20           ts, v, is_hist, stale,\n\
-             \x20           least(leadInFrame(ts, 1, toInt64({upper}) + lookback + 1) OVER (\n\
-             \x20                   PARTITION BY fingerprint ORDER BY ts, is_hist, reinterpretAsUInt64(v)\n\
-             \x20                   ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),\n\
-             \x20                 ts + lookback) AS cover_end\n\
-             \x20         FROM (\n\
-             \x20           SELECT fingerprint, unix_milli AS ts, value AS v, \
-             CAST(0, 'UInt8') AS is_hist,\n\
-             \x20                  reinterpretAsUInt64(value) = 9218868437227405314 AS stale\n\
-             \x20           FROM metric_samples\n\
-             \x20           WHERE org_id = '' AND unix_milli > {lower} AND unix_milli <= {upper} \
-             AND fingerprint IN (fps)\n\
-             \x20           UNION ALL\n\
-             \x20           SELECT fingerprint, unix_milli AS ts, CAST(0, 'Float64') AS v, \
-             CAST(1, 'UInt8') AS is_hist,\n\
-             \x20                  reinterpretAsUInt64(sum) = 9218868437227405314 AS stale\n\
-             \x20           FROM metric_hist_samples\n\
-             \x20           WHERE org_id = '' AND unix_milli > {lower} AND unix_milli <= {upper} \
-             AND fingerprint IN (fps)\n\
-             \x20         )\n\
-             \x20       )\n\
-             \x20       WHERE NOT stale\n\
-             \x20     )\n\
-             \x20     GROUP BY gi, gid\n\
-             \x20   )\n\
-             \x20   WINDOW w AS (PARTITION BY gid ORDER BY gi \
-             ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)\n\
-             \x20 )\n\
-             )\n\
-             GROUP BY gid, run\n\
-             ORDER BY gid, gi_start",
+            "WITH {} AS grid_start, {} AS grid_step, {points} AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  arrayReduce('sumMap', arrayMap(g -> [g], grouped), arrayMap(g -> [toUInt32(1)], grouped)).2 AS sizes
+SELECT g AS sn, arrayFlatten(arrayMap(p -> if(p.2 = p.1 + 1, [(p.1, p.3)], [(p.1, p.3), (toUInt32(p.2 - 1 + 2147483648), p.3)]), arraySort(groupArray((gi, till, agg))))) AS points
+FROM (
+SELECT g, piece.1 AS gi, piece.2 AS till, piece.3 AS vs,
+  vs AS own,
+  if(gi >= grid_n, 1., own) AS agg
+FROM (
+  SELECT g, arrayJoin(if(gi < 4294967295, [(gi, toUInt32(gi + 1), members)],
+    arrayMap(r -> (toUInt32(bitShiftRight(places[r[1]], 32)), toUInt32(bitAnd(places[r[-1]], 4294967295)), whole[r[1]]),
+      arraySplit((i, o, p, x, y) -> bitShiftRight(o, 32) != bitAnd(p, 4294967295) OR reinterpretAsUInt64(x) != reinterpretAsUInt64(y),
+        arrayEnumerate(places), places, arrayShiftRight(places, 1), whole, arrayShiftRight(whole, 1))))) AS piece
+  FROM (
+  SELECT grouped[num] AS g, step AS gi, if(countIf(NOT isNaN(v)) = 0, argMax(v, ord), maxIf(v, NOT isNaN(v))) AS members,
+    arraySort(groupArrayIf(ord, step = 4294967295)) AS places,
+    arraySort((x, r) -> r, groupArrayIf(v, step = 4294967295), groupArrayIf(ord, step = 4294967295)) AS whole
+  FROM (
+SELECT if(is_hist, 0, sn) AS num, y AS v,
+  arrayJoin(multiIf(is_hist, [toUInt32(grid_n + 1)], sizes[grouped[sn]] = 1, [toUInt32(4294967295)], range(from_step, to_step))) AS step,
+  if(step < 4294967295, toUInt64(sn), bitShiftLeft(toUInt64(from_step), 32) + to_step) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, ts, y, stale, is_hist,
+  least(leadInFrame(ts, 1, toInt64({upper}) + {back} + 1) OVER (PARTITION BY fingerprint ORDER BY ts, is_hist, reinterpretAsUInt64(y)
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), ts + {back}) AS cover_end
+FROM (
+SELECT fingerprint, unix_milli AS ts, value AS y, toUInt8(0) AS is_hist, reinterpretAsUInt64(value) = 9218868437227405314 AS stale
+FROM metric_samples
+WHERE org_id = '' AND unix_milli > {lower} AND unix_milli <= {upper} AND fingerprint IN (SELECT fp FROM ids_lhs)
+UNION ALL
+SELECT fingerprint, unix_milli AS ts, 0. AS y, toUInt8(1) AS is_hist, reinterpretAsUInt64(sum) = 9218868437227405314 AS stale
+FROM metric_hist_samples
+WHERE org_id = '' AND unix_milli > {lower} AND unix_milli <= {upper} AND fingerprint IN (SELECT fp FROM ids_lhs)
+)
+)
+WHERE NOT stale AND from_step < to_step
+)
+  )
+  GROUP BY g, gi
+  )
+)
+)
+GROUP BY g",
             params.start_ms, params.step_ms
         )
     }
@@ -638,14 +619,8 @@ async fn every_statement_the_database_received_is_the_one_the_test_wrote_out() {
     );
     // Issue #549: `max by (status)` over a plain instant selector is ONE
     // statement, not two — and it reads both sample tables inside that
-    // one statement. The gid array is the group each fingerprint was
-    // assigned in THIS process; the selector narrows to `status="500"`,
-    // so the four matched series are one group and every gid is 0.
-    let want = sorted(vec![harness.grouped_read(
-        FPS_SQL,
-        "0, 0, 0, 0",
-        LOOKBACK_MS,
-    )]);
+    // one statement, its series in the table sent beside it.
+    let want = sorted(vec![harness.grouped_read(LOOKBACK_MS)]);
     assert_eq!(got, want, "the aggregation's one grouped statement");
 
     // 2 — the same query WITHOUT the header sends exactly the same two
@@ -793,6 +768,8 @@ async fn the_plans_sql_parts_are_the_statements_the_database_received() {
                         .unwrap_or(t)
                         .to_string()
                 })
+                // The series sent beside an aggregate's statement.
+                .filter(|table| !table.starts_with("_temporary_and_external_tables."))
                 .collect(),
         );
         let named = sorted(plan_part_names(&explain));

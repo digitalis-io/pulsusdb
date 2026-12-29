@@ -890,7 +890,7 @@ impl Answer {
             .iter()
             .filter(|s| s.name == "pushed_aggregate" && !s.sql.starts_with("declined:"))
             // Issue #989 step P9: a node pushed again raw is not a first push.
-            .filter(|s| s.note.as_deref() != Some(P9_NOTE))
+            .filter(|s| !s.note.as_ref().is_some_and(|note| note.ends_with(P9_NOTE)))
             .map(|s| s.sql.as_str())
             .collect()
     }
@@ -2514,7 +2514,7 @@ async fn a_pushed_aggregate_beside_a_routed_selector() {
         .stages
         .iter()
         .filter(|s| {
-            s.name == "grouped_fetch"
+            s.name == "pushed_aggregate"
                 && s.sql
                     .contains(&format!("{start} AS grid_start, 300000 AS grid_step"))
         })
@@ -8840,9 +8840,9 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
         .filter(|s| s.name == "pushed_aggregate")
         .filter_map(|s| s.note.as_ref())
         .collect();
-    if notes
-        != ["the series are sent beside the statement as an external table: ids_lhs (3200 rows)"]
-    {
+    let beside =
+        "the series are sent beside the statement as an external table: ids_lhs (3200 rows)";
+    if !matches!(&notes[..], [note] if note.contains(beside)) {
         failures.push(format!("(e) pushed_aggregate notes {notes:?}"));
     }
 
@@ -9843,7 +9843,9 @@ fn t1_render(
     window: (i64, i64),
 ) -> String {
     use pulsus_model::{Fingerprint, FpLiteral};
-    use pulsus_read::metrics::grouped::{BuiltLeaves, Grid, PushedRangeFn, RangeAggOp};
+    use pulsus_read::metrics::grouped::{
+        BuiltLeaves, Grid, LeafValue, OnHistogram, PushedRangeFn, RangeAggOp,
+    };
     use pulsus_read::metrics::render::grouped::{BuiltCut, LevelRead, SideSql};
     use pulsus_read::metrics::render::names::{Set, TableName};
     use pulsus_read::metrics::render::routed::hist_part;
@@ -9871,7 +9873,6 @@ fn t1_render(
         start_ms: start,
         step_ms: step,
         points,
-        lookback_ms: 300_000,
         later_ms: Some(0),
     };
     fold_statement(&FoldSql {
@@ -9880,7 +9881,7 @@ fn t1_render(
             tenant: &no_tenant(),
             samples_table: "metric_samples",
             table: TableName::Lhs,
-            func: PushedRangeFn::Rate,
+            value: LeafValue::Window(PushedRangeFn::Rate),
             range_ms: 24 * MIN,
             scale: None,
             grid,
@@ -9900,6 +9901,7 @@ fn t1_render(
         pair: None,
         op: RangeAggOp::Sum,
         steps: &pulsus_read::metrics::grouped::ScalarSteps::NONE,
+        on_histogram: OnHistogram::ReadIn,
         hist_samples_table: "metric_hist_samples",
         hist_parts: Some(&parts.join(" OR ")),
         built: BuiltLeaves::of([window.0].into_iter()),
@@ -9976,7 +9978,7 @@ async fn t1a_the_cap_does_not_judge_the_series_sent_beside() {
             .explain
             .stages
             .iter()
-            .any(|stage| stage.note.as_ref() == Some(&note));
+            .any(|stage| stage.note.as_ref().is_some_and(|said| said.contains(&note)));
         if at_cap.pushed() != [sent.as_str()] || !beside || !at_cap.declines().is_empty() {
             failures.push(format!(
                 "{query}: declines {:?}, stages {:#?}",

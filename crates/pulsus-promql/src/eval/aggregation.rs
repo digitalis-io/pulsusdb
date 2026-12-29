@@ -45,12 +45,27 @@ struct GroupKey {
 }
 
 impl GroupKey {
-    /// Deterministic iteration/output order: non-name labels first, the
-    /// name channel as tie-break — the same `(labels, metric_name)`
-    /// convention as the range accumulator's sort (`eval/mod.rs`).
+    /// Its place among the groups of an answer ([`group_order`]).
     fn output_cmp(&self, other: &Self) -> Ordering {
-        (&self.labels, &self.name).cmp(&(&other.labels, &other.name))
+        group_order(self.labels.cmp(&other.labels), || {
+            self.name.cmp(&other.name)
+        })
     }
+}
+
+/// The order an aggregate's groups are answered in: by their labels, then by
+/// the metric's name, which a group has under `by (__name__)` alone. The one
+/// place that says so, for the evaluator and for the numbers a statement's
+/// groups are given; `labels` and `names` compare two groups' own.
+pub fn group_order(labels: Ordering, names: impl FnOnce() -> Ordering) -> Ordering {
+    labels.then_with(names)
+}
+
+/// [`group_order`] of two groups' samples.
+fn sample_order(one: &InstantSample, other: &InstantSample) -> Ordering {
+    group_order(one.labels.cmp(&other.labels), || {
+        one.metric_name.cmp(&other.metric_name)
+    })
 }
 
 /// Computes the sample's [`GroupKey`] under `grouping`:
@@ -782,7 +797,7 @@ fn aggregate_reduce(
     // Deterministic output order (HashMap iteration order is not stable) —
     // not a correctness requirement, but keeps callers/tests from having
     // to sort themselves.
-    out.sort_by(|a, b| (&a.labels, &a.metric_name).cmp(&(&b.labels, &b.metric_name)));
+    out.sort_by(sample_order);
     out
 }
 
@@ -1077,7 +1092,7 @@ pub fn count_values(
             h: None,
         })
         .collect();
-    out.sort_by(|a, b| (&a.labels, &a.metric_name).cmp(&(&b.labels, &b.metric_name)));
+    out.sort_by(sample_order);
     out
 }
 
@@ -1146,10 +1161,10 @@ fn format_count_values_value(value: f64) -> String {
 /// require of ANY fixed offset.
 fn series_offset(sample: &InstantSample) -> f64 {
     let mut buf = Vec::new();
-    for (k, v) in full_labels(sample) {
-        buf.extend_from_slice(k.as_bytes());
+    for (label, value) in full_labels(sample) {
+        buf.extend_from_slice(label.as_bytes());
         buf.push(0xFF);
-        buf.extend_from_slice(v.as_bytes());
+        buf.extend_from_slice(value.as_bytes());
         buf.push(0xFF);
     }
     offset_from_hash(xxh64(&buf, 0))
@@ -2828,9 +2843,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out.len(), 3);
-        for s in &out {
-            assert!(vector.contains(s), "not a verbatim input member: {s:?}");
-            assert_eq!(s.metric_name.as_deref(), Some("test_metric"));
+        for sample in &out {
+            assert!(
+                vector.contains(sample),
+                "not a verbatim input member: {sample:?}"
+            );
+            assert_eq!(sample.metric_name.as_deref(), Some("test_metric"));
         }
     }
 
@@ -3080,10 +3098,10 @@ mod tests {
                 vector.len(),
                 "r={ratio}: union must be everything"
             );
-            for s in &selected {
+            for sample in &selected {
                 assert!(
-                    !complement.contains(s),
-                    "r={ratio}: {s:?} in both sides — not disjoint"
+                    !complement.contains(sample),
+                    "r={ratio}: {sample:?} in both sides — not disjoint"
                 );
             }
             // Union == input (both sides preserve input order, so a merge

@@ -945,30 +945,21 @@ pub(crate) mod tests {
         "metrics/grouped.rs: let (step_ms, points) = if params.step_ms == 0 {",
         "metrics/grouped.rs: pub step_ms: i64,",
         "metrics/grouped.rs: step_ms,",
-        "metrics/render/grouped.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, \\",
         // Issue #989 step P7b: a grid's end, the step its answer is read
         // at, an `@`'s one point, and a side's own grid.
         "metrics/grouped.rs: Some(start_ms) => (start_ms, self.step_ms),",
-        "metrics/grouped.rs: let (start_ms, step_ms) = push.grid.answered();",
         "metrics/grouped.rs: let (start_ms, step_ms) = push.grid.answered();",
         "metrics/grouped.rs: let later = match params.step_ms {",
         "metrics/grouped.rs: self.start_ms + (i64::from(self.points) - 1) * self.step_ms",
         "metrics/grouped.rs: step_ms: sel.data_step(params.step_ms),",
         "metrics/grouped.rs: step_ms,",
-        "metrics/grouped.rs: step_ms,",
-        "metrics/render/grouped.rs: step_ms,",
         // Issue #989 step P2: the one-point grid at a step.
         "metrics/grouped.rs: start_ms: self.start_ms + i64::from(index) * self.step_ms,",
-        "metrics/render/grouped.rs: step_ms,",
-        "metrics/render/grouped.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, {lookback_ms} AS lookback,\\n\\",
-        "metrics/render/grouped.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, {lookback_ms} AS lookback,\\n\\",
         // P8a: an aggregate's one statement, and the reading of its runs. P8b:
         // and a leaf's own grid.
-        "metrics/render/stages.rs: step = fold.grid.step_ms,",
+        "metrics/render/stages.rs: step_ms,",
         "metrics/render/stages.rs: step_ms,",
         "metrics/render/stages.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n\\n{steps}\"",
-        "metrics/render/grouped.rs: step_ms,",
-        "metrics/stage.rs: let instant = params.step_ms == 0;",
         "metrics/promql_cache_peer.rs: key.step_ms,",
         "metrics/promql_cache_peer.rs: let (step_ms, phase_ms, lookback_ms, resolution_ms) = (c.i64()?, c.i64()?, c.i64()?, c.i64()?);",
         "metrics/promql_cache_peer.rs: step_ms = key.step_ms,",
@@ -999,14 +990,14 @@ pub(crate) mod tests {
         "metrics/rollup.rs: super::promql_recent::Kind::of(params.step_ms),",
         "metrics/route.rs: params.step_ms,",
         "metrics/route.rs: step_ms: accepted.width,",
+        "metrics/grouped.rs: step_ms: 1,",
+        "metrics/render/stages.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n,",
     ];
     /// U2-10 (d): the compile path's lines that read a point count on 0fbee739.
     /// Step 4.2: a node's statement reads the grid from its form. Issue
     /// #989 step P4a: statement R's charge rule carries no point count.
     const POINT_LINES: &[&str] = &[
-        // P3-cut: the one owner of a node's built-point decision.
-        "metrics/exec.rs: grid.points > 1",
         // P8a: where a node's facts stand, past its steps.
-        "metrics/exec.rs: let read = self.range_rows(sql, grid.points, budget, tables);",
+        "metrics/exec.rs: let rows = self.range_rows(sql, grid.points, budget, tables).await?;",
     ];
 }

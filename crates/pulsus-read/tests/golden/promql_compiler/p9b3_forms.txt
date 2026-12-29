@@ -1,215 +1,81 @@
-=== listed instant too large | None | max by (job) (m)
-  from 1: answers, charge 40
-    1542 37853e7db778b688 "(SELECT toUInt8(3) AS arm, f"
-  explained ["[(\"job\", \"x\")] [(19af21df180, 402c000000000000), (19af228ee00, 4043000000000000)]"] Annotations { index: {}, items: [] }
-    stage series_resolution [label cache: 20 matching series] None
-    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
-    stage sample_fetch [72fa9e980794062d] None
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans b4b3aa48670f428d
-    requests, plain and explained: (1, 0) (1, 0)
-    plain answers the same: true
-    sent as plain: true
-    plain's rounds: 37853e7db778b688 | 
-    plain's first round is the listing: true
-    budget 40: Ok(()); Ok(())
-    budget 39: Err(QueryTooBroad(MetricSamples { cap: 39 })); Err(QueryTooBroad(MetricSamples { cap: 39 }))
-  explain-only requests (0, 0)
-    listed 1542 37853e7db778b688 "(SELECT toUInt8(3) AS arm, f"
-    stage series_resolution [label cache: 20 matching series] None
-    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
-    stage sample_fetch [72fa9e980794062d] None
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans b4b3aa48670f428d
-  to 2983: the modes as at its first: true
-  from 2984: answers, charge 1
-    2983 f719d834b75425d7 "WITH 1764984960000 AS grid_s"
+=== listed instant, a small text limit | None | max by (job) (m)
+  from 1: answers, charge 1
+    3780 070679068ca29e9b "--pulsusdb-external-tables-7"
   explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
     stage series_resolution [label cache: 20 matching series] None
-    stage grouped_fetch [ada01e09171d3249] None
+    stage pushed_aggregate [3000263473967e71] Some("max by (job); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
     requests, plain and explained: (1, 0) (1, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: f719d834b75425d7 | 
-    plain's first round is the listing: true
+    plain's rounds: 070679068ca29e9b | 
+    plain's first round is the listing: false
     budget 1: Ok(()); Ok(())
     budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
   explain-only requests (0, 0)
-    listed 2983 f719d834b75425d7 "WITH 1764984960000 AS grid_s"
+    listed 2881 b49865dc4c7a90bd "WITH 1764984960000 AS grid_s"
     stage series_resolution [label cache: 20 matching series] None
-    stage grouped_fetch [ada01e09171d3249] None
+    stage pushed_aggregate [3000263473967e71] Some("max by (job); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
 
-=== listed instant too large | Some("t2") | max by (job) (m)
-  from 1: answers, charge 40
-    1546 235caa4fb16ee270 "(SELECT toUInt8(3) AS arm, f"
-  explained ["[(\"job\", \"x\")] [(19af21df180, 402c000000000000), (19af228ee00, 4043000000000000)]"] Annotations { index: {}, items: [] }
-    stage series_resolution [label cache: 20 matching series] None
-    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
-    stage sample_fetch [e6c2e1f5784cc6b1] None
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans b4b3aa48670f428d
-    requests, plain and explained: (1, 0) (1, 0)
-    plain answers the same: true
-    sent as plain: true
-    plain's rounds: 235caa4fb16ee270 | 
-    plain's first round is the listing: true
-    budget 40: Ok(()); Ok(())
-    budget 39: Err(QueryTooBroad(MetricSamples { cap: 39 })); Err(QueryTooBroad(MetricSamples { cap: 39 }))
-  explain-only requests (0, 0)
-    listed 1546 235caa4fb16ee270 "(SELECT toUInt8(3) AS arm, f"
-    stage series_resolution [label cache: 20 matching series] None
-    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
-    stage sample_fetch [e6c2e1f5784cc6b1] None
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans b4b3aa48670f428d
-  to 2987: the modes as at its first: true
-  from 2988: answers, charge 1
-    2987 5151eba84d09487b "WITH 1764984960000 AS grid_s"
+=== listed instant, a small text limit | Some("t2") | max by (job) (m)
+  from 1: answers, charge 1
+    3784 b385b41fddc05745 "--pulsusdb-external-tables-7"
   explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
     stage series_resolution [label cache: 20 matching series] None
-    stage grouped_fetch [b020e503804dcab5] None
+    stage pushed_aggregate [fe924e11e2d41c8b] Some("max by (job); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
     requests, plain and explained: (1, 0) (1, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 5151eba84d09487b | 
-    plain's first round is the listing: true
+    plain's rounds: b385b41fddc05745 | 
+    plain's first round is the listing: false
     budget 1: Ok(()); Ok(())
     budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
   explain-only requests (0, 0)
-    listed 2987 5151eba84d09487b "WITH 1764984960000 AS grid_s"
+    listed 2885 6ebed0e6570e8de4 "WITH 1764984960000 AS grid_s"
     stage series_resolution [label cache: 20 matching series] None
-    stage grouped_fetch [b020e503804dcab5] None
+    stage pushed_aggregate [fe924e11e2d41c8b] Some("max by (job); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
 
-=== groups instant too large | None | max by (job) ({__name__=~"m|n"})
-  from 1: answers, charge 40
-    661 ed9bbefad6457457 "SELECT fingerprint, unix_mil"
-    824 e56d953d48cb45eb "SELECT fingerprint, unix_mil"
-  explained ["[(\"job\", \"x\")] [(19af21df180, 402c000000000000), (19af228ee00, 4043000000000000)]"] Annotations { index: {}, items: [] }
-    stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
-    stage sample_fetch [21d4f56854e21978] None
-    stage hist_sample_fetch [f56018131e9a27cc] None
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans b4b3aa48670f428d
-    requests, plain and explained: (2, 0) (2, 0)
-    plain answers the same: true
-    sent as plain: true
-    plain's rounds: ed9bbefad6457457 e56d953d48cb45eb | 
-    plain's first round is the listing: true
-    budget 40: Ok(()); Ok(())
-    budget 39: Err(QueryTooBroad(MetricSamples { cap: 39 })); Err(QueryTooBroad(MetricSamples { cap: 39 }))
-  explain-only requests (0, 0)
-    listed 824 e56d953d48cb45eb "SELECT fingerprint, unix_mil"
-    listed 661 ed9bbefad6457457 "SELECT fingerprint, unix_mil"
-    stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
-    stage sample_fetch [21d4f56854e21978] None
-    stage hist_sample_fetch [f56018131e9a27cc] None
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans b4b3aa48670f428d
-  to 1982: the modes as at its first: true
-  from 1983: answers, charge 40
-    1982 bd31008ea9f7fc9b "(SELECT toUInt8(3) AS arm, f"
-  explained ["[(\"job\", \"x\")] [(19af21df180, 402c000000000000), (19af228ee00, 4043000000000000)]"] Annotations { index: {}, items: [] }
-    stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
-    stage sample_fetch [91f8e0d1878916de] None
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans b4b3aa48670f428d
-    requests, plain and explained: (1, 0) (1, 0)
-    plain answers the same: true
-    sent as plain: true
-    plain's rounds: bd31008ea9f7fc9b | 
-    plain's first round is the listing: true
-    budget 40: Ok(()); Ok(())
-    budget 39: Err(QueryTooBroad(MetricSamples { cap: 39 })); Err(QueryTooBroad(MetricSamples { cap: 39 }))
-  explain-only requests (0, 0)
-    listed 1982 bd31008ea9f7fc9b "(SELECT toUInt8(3) AS arm, f"
-    stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
-    stage sample_fetch [91f8e0d1878916de] None
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans b4b3aa48670f428d
-  to 3263: the modes as at its first: true
-  from 3264: answers, charge 1
-    3263 7fd907d06a53d610 "WITH 1764984960000 AS grid_s"
+=== groups instant, a small text limit | None | max by (job) ({__name__=~"m|n"})
+  from 1: answers, charge 1
+    4360 01c62accad17c2c5 "--pulsusdb-external-tables-7"
   explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
     stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-    stage grouped_fetch [fa5ffcc0e7bf69ce] None
+    stage pushed_aggregate [3000263473967e71] Some("max by (job); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (40 rows)")
     metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
     requests, plain and explained: (1, 0) (1, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 7fd907d06a53d610 | 
-    plain's first round is the listing: true
+    plain's rounds: 01c62accad17c2c5 | 
+    plain's first round is the listing: false
     budget 1: Ok(()); Ok(())
     budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
   explain-only requests (0, 0)
-    listed 3263 7fd907d06a53d610 "WITH 1764984960000 AS grid_s"
+    listed 2881 b49865dc4c7a90bd "WITH 1764984960000 AS grid_s"
     stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-    stage grouped_fetch [fa5ffcc0e7bf69ce] None
+    stage pushed_aggregate [3000263473967e71] Some("max by (job); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (40 rows)")
     metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
 
-=== groups instant too large | Some("t2") | max by (job) ({__name__=~"m|n"})
-  from 1: answers, charge 40
-    663 a0a56a0d467c4e83 "SELECT fingerprint, unix_mil"
-    826 a2ea69ddf63315e3 "SELECT fingerprint, unix_mil"
-  explained ["[(\"job\", \"x\")] [(19af21df180, 402c000000000000), (19af228ee00, 4043000000000000)]"] Annotations { index: {}, items: [] }
-    stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
-    stage sample_fetch [f113c4fc951d1bb0] None
-    stage hist_sample_fetch [1d3177b85cff97df] None
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans b4b3aa48670f428d
-    requests, plain and explained: (2, 0) (2, 0)
-    plain answers the same: true
-    sent as plain: true
-    plain's rounds: a0a56a0d467c4e83 a2ea69ddf63315e3 | 
-    plain's first round is the listing: true
-    budget 40: Ok(()); Ok(())
-    budget 39: Err(QueryTooBroad(MetricSamples { cap: 39 })); Err(QueryTooBroad(MetricSamples { cap: 39 }))
-  explain-only requests (0, 0)
-    listed 826 a2ea69ddf63315e3 "SELECT fingerprint, unix_mil"
-    listed 663 a0a56a0d467c4e83 "SELECT fingerprint, unix_mil"
-    stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
-    stage sample_fetch [f113c4fc951d1bb0] None
-    stage hist_sample_fetch [1d3177b85cff97df] None
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans b4b3aa48670f428d
-  to 1986: the modes as at its first: true
-  from 1987: answers, charge 40
-    1986 d42a9b5a7643fd98 "(SELECT toUInt8(3) AS arm, f"
-  explained ["[(\"job\", \"x\")] [(19af21df180, 402c000000000000), (19af228ee00, 4043000000000000)]"] Annotations { index: {}, items: [] }
-    stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
-    stage sample_fetch [6da1c35806eaa201] None
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans b4b3aa48670f428d
-    requests, plain and explained: (1, 0) (1, 0)
-    plain answers the same: true
-    sent as plain: true
-    plain's rounds: d42a9b5a7643fd98 | 
-    plain's first round is the listing: true
-    budget 40: Ok(()); Ok(())
-    budget 39: Err(QueryTooBroad(MetricSamples { cap: 39 })); Err(QueryTooBroad(MetricSamples { cap: 39 }))
-  explain-only requests (0, 0)
-    listed 1986 d42a9b5a7643fd98 "(SELECT toUInt8(3) AS arm, f"
-    stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
-    stage sample_fetch [6da1c35806eaa201] None
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans b4b3aa48670f428d
-  to 3267: the modes as at its first: true
-  from 3268: answers, charge 1
-    3267 21076b1b24d485e1 "WITH 1764984960000 AS grid_s"
+=== groups instant, a small text limit | Some("t2") | max by (job) ({__name__=~"m|n"})
+  from 1: answers, charge 1
+    4364 f1ca38e72dc425fa "--pulsusdb-external-tables-7"
   explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
     stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-    stage grouped_fetch [3d0fb9cd6609ab49] None
+    stage pushed_aggregate [fe924e11e2d41c8b] Some("max by (job); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (40 rows)")
     metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
     requests, plain and explained: (1, 0) (1, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 21076b1b24d485e1 | 
-    plain's first round is the listing: true
+    plain's rounds: f1ca38e72dc425fa | 
+    plain's first round is the listing: false
     budget 1: Ok(()); Ok(())
     budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
   explain-only requests (0, 0)
-    listed 3267 21076b1b24d485e1 "WITH 1764984960000 AS grid_s"
+    listed 2885 6ebed0e6570e8de4 "WITH 1764984960000 AS grid_s"
     stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-    stage grouped_fetch [3d0fb9cd6609ab49] None
+    stage pushed_aggregate [fe924e11e2d41c8b] Some("max by (job); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (40 rows)")
     metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 023d12d450232d45
 
 === raw range, a small text limit | None | sum(rate(m[5m]))
@@ -217,8 +83,8 @@
     5758 32d406e6a6aafe08 "--pulsusdb-external-tables-7"
   explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
     stage series_resolution [label cache: 20 matching series] None
-    stage pushed_aggregate [fc0a4f3515194a8e] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
+    stage pushed_aggregate [fc0a4f3515194a8e] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans a567a3c5f03c2f8e
     undetermined node 0: its selectors are read again if this statement's rows decline it
     requests, plain and explained: (1, 0) (1, 0)
     plain answers the same: true
@@ -230,8 +96,8 @@
   explain-only requests (0, 0)
     listed 4859 320d06b2c5016b69 "WITH 1764984960000 AS grid_s"
     stage series_resolution [label cache: 20 matching series] None
-    stage pushed_aggregate [fc0a4f3515194a8e] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
+    stage pushed_aggregate [fc0a4f3515194a8e] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans a567a3c5f03c2f8e
     undetermined node 0: its selectors are read again if this statement's rows decline it
 
 === raw range, a small text limit | Some("t2") | sum(rate(m[5m]))
@@ -239,8 +105,8 @@
     5762 cb2ccf45f05bc4d6 "--pulsusdb-external-tables-7"
   explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
     stage series_resolution [label cache: 20 matching series] None
-    stage pushed_aggregate [70046c1da60dd939] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
+    stage pushed_aggregate [70046c1da60dd939] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans a567a3c5f03c2f8e
     undetermined node 0: its selectors are read again if this statement's rows decline it
     requests, plain and explained: (1, 0) (1, 0)
     plain answers the same: true
@@ -252,128 +118,66 @@
   explain-only requests (0, 0)
     listed 4863 c5f49fa54643528f "WITH 1764984960000 AS grid_s"
     stage series_resolution [label cache: 20 matching series] None
-    stage pushed_aggregate [70046c1da60dd939] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
+    stage pushed_aggregate [70046c1da60dd939] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans a567a3c5f03c2f8e
     undetermined node 0: its selectors are read again if this statement's rows decline it
 
-=== a join before an instant, the instant too large | None | sum(rate(m[5m]) / on(job) rate(n[5m])) or max by (i) (n)
-  from 1: answers, charge 21
-    1542 9c879bfb09ea454c "(SELECT toUInt8(3) AS arm, f"
-    7254 6ce4657834e8cb76 "--pulsusdb-external-tables-7"
-  explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
-    stage series_resolution [label cache: 20 matching series] None
-    stage series_resolution [label cache: 20 matching series] None
-    stage series_resolution [label cache: 20 matching series] None
-    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
-    stage sample_fetch [0ef72e29a04b46ee] None
-    stage pushed_aggregate [a45ad8df6222b987] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans c120e86196e7f48f
-    undetermined node 0: its selectors are read again if this statement's rows decline it
-    requests, plain and explained: (2, 0) (2, 0)
-    plain answers the same: true
-    sent as plain: true
-    plain's rounds: 9c879bfb09ea454c 6ce4657834e8cb76 | 
-    plain's first round is the listing: false
-    budget 21: Ok(()); Ok(())
-    budget 20: Err(QueryTooBroad(MetricSamples { cap: 20 })); Err(QueryTooBroad(MetricSamples { cap: 20 }))
-  explain-only requests (0, 0)
-    listed 1542 9c879bfb09ea454c "(SELECT toUInt8(3) AS arm, f"
-    listed 5495 27f0f1b99ebf7d7f "WITH 1764984960000 AS grid_s"
-    stage series_resolution [label cache: 20 matching series] None
-    stage series_resolution [label cache: 20 matching series] None
-    stage series_resolution [label cache: 20 matching series] None
-    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
-    stage sample_fetch [0ef72e29a04b46ee] None
-    stage pushed_aggregate [a45ad8df6222b987] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans c120e86196e7f48f
-    undetermined node 0: its selectors are read again if this statement's rows decline it
-  to 2805: the modes as at its first: true
-  from 2806: answers, charge 2
-    2805 02675a15d19b5a98 "WITH 1764984960000 AS grid_s"
+=== a join before an instant, a small text limit | None | sum(rate(m[5m]) / on(job) rate(n[5m])) or max by (i) (n)
+  from 1: answers, charge 2
+    3771 ca17219b007acb9c "--pulsusdb-external-tables-7"
     7254 6ce4657834e8cb76 "--pulsusdb-external-tables-7"
   explained ["[] [(19af16e2980, 401c000000000000)]", "[(\"i\", \"200\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
     stage series_resolution [label cache: 20 matching series] None
     stage series_resolution [label cache: 20 matching series] None
     stage series_resolution [label cache: 20 matching series] None
-    stage grouped_fetch [f2cdafe73134a717] None
+    stage pushed_aggregate [3000263473967e71] Some("max by (i); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     stage pushed_aggregate [a45ad8df6222b987] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
     metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
     undetermined node 0: its selectors are read again if this statement's rows decline it
     requests, plain and explained: (2, 0) (2, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 02675a15d19b5a98 6ce4657834e8cb76 | 
+    plain's rounds: ca17219b007acb9c 6ce4657834e8cb76 | 
     plain's first round is the listing: false
     budget 2: Ok(()); Ok(())
     budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))
   explain-only requests (0, 0)
     listed 5495 27f0f1b99ebf7d7f "WITH 1764984960000 AS grid_s"
-    listed 2805 02675a15d19b5a98 "WITH 1764984960000 AS grid_s"
+    listed 2881 b49865dc4c7a90bd "WITH 1764984960000 AS grid_s"
     stage series_resolution [label cache: 20 matching series] None
     stage series_resolution [label cache: 20 matching series] None
     stage series_resolution [label cache: 20 matching series] None
-    stage grouped_fetch [f2cdafe73134a717] None
+    stage pushed_aggregate [3000263473967e71] Some("max by (i); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     stage pushed_aggregate [a45ad8df6222b987] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
     metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
     undetermined node 0: its selectors are read again if this statement's rows decline it
 
-=== a join before an instant, the instant too large | Some("t2") | sum(rate(m[5m]) / on(job) rate(n[5m])) or max by (i) (n)
-  from 1: answers, charge 21
-    1546 e4bb35ba35046e0e "(SELECT toUInt8(3) AS arm, f"
-    7258 aba2954a0faac090 "--pulsusdb-external-tables-7"
-  explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
-    stage series_resolution [label cache: 20 matching series] None
-    stage series_resolution [label cache: 20 matching series] None
-    stage series_resolution [label cache: 20 matching series] None
-    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
-    stage sample_fetch [453f4f79cefda6b1] None
-    stage pushed_aggregate [2157d3981a95872c] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans c120e86196e7f48f
-    undetermined node 0: its selectors are read again if this statement's rows decline it
-    requests, plain and explained: (2, 0) (2, 0)
-    plain answers the same: true
-    sent as plain: true
-    plain's rounds: e4bb35ba35046e0e aba2954a0faac090 | 
-    plain's first round is the listing: false
-    budget 21: Ok(()); Ok(())
-    budget 20: Err(QueryTooBroad(MetricSamples { cap: 20 })); Err(QueryTooBroad(MetricSamples { cap: 20 }))
-  explain-only requests (0, 0)
-    listed 1546 e4bb35ba35046e0e "(SELECT toUInt8(3) AS arm, f"
-    listed 5499 22c5592ce06d3cc7 "WITH 1764984960000 AS grid_s"
-    stage series_resolution [label cache: 20 matching series] None
-    stage series_resolution [label cache: 20 matching series] None
-    stage series_resolution [label cache: 20 matching series] None
-    stage grouped_push [declined: StatementTooLarge] Some("issue #549: this selector takes the sample fetch below")
-    stage sample_fetch [453f4f79cefda6b1] None
-    stage pushed_aggregate [2157d3981a95872c] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans c120e86196e7f48f
-    undetermined node 0: its selectors are read again if this statement's rows decline it
-  to 2809: the modes as at its first: true
-  from 2810: answers, charge 2
-    2809 841b514639323eb2 "WITH 1764984960000 AS grid_s"
+=== a join before an instant, a small text limit | Some("t2") | sum(rate(m[5m]) / on(job) rate(n[5m])) or max by (i) (n)
+  from 1: answers, charge 2
+    3775 39e74b5c10a4343a "--pulsusdb-external-tables-7"
     7258 aba2954a0faac090 "--pulsusdb-external-tables-7"
   explained ["[] [(19af16e2980, 401c000000000000)]", "[(\"i\", \"200\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
     stage series_resolution [label cache: 20 matching series] None
     stage series_resolution [label cache: 20 matching series] None
     stage series_resolution [label cache: 20 matching series] None
-    stage grouped_fetch [a6bcb9c69032419e] None
+    stage pushed_aggregate [fe924e11e2d41c8b] Some("max by (i); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     stage pushed_aggregate [2157d3981a95872c] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
     metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
     undetermined node 0: its selectors are read again if this statement's rows decline it
     requests, plain and explained: (2, 0) (2, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 841b514639323eb2 aba2954a0faac090 | 
+    plain's rounds: 39e74b5c10a4343a aba2954a0faac090 | 
     plain's first round is the listing: false
     budget 2: Ok(()); Ok(())
     budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))
   explain-only requests (0, 0)
     listed 5499 22c5592ce06d3cc7 "WITH 1764984960000 AS grid_s"
-    listed 2809 841b514639323eb2 "WITH 1764984960000 AS grid_s"
+    listed 2885 6ebed0e6570e8de4 "WITH 1764984960000 AS grid_s"
     stage series_resolution [label cache: 20 matching series] None
     stage series_resolution [label cache: 20 matching series] None
     stage series_resolution [label cache: 20 matching series] None
-    stage grouped_fetch [a6bcb9c69032419e] None
+    stage pushed_aggregate [fe924e11e2d41c8b] Some("max by (i); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     stage pushed_aggregate [2157d3981a95872c] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
     metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
     undetermined node 0: its selectors are read again if this statement's rows decline it

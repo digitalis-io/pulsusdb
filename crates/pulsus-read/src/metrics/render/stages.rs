@@ -4,15 +4,17 @@
 //! and a value. Number 0 is no series: its rows are facts of the statement,
 //! told apart by their `gi`.
 
-use super::super::grouped::{BuiltLeaves, Grid, JoinOp, RangeAggOp, ScalarSteps};
+use super::super::grouped::{
+    BuiltLeaves, Grid, JoinOp, LeafValue, OnHistogram, PushedRangeFn, RangeAggOp, ScalarSteps,
+};
 use super::grouped::{
     self, RangeWindows, SideSql, agg_with_carrier, agg_with_fact, binary_value, grouped_value,
     level_steps, range_window, range_windows, values_in_order,
 };
 use super::names::{Col, SERIES_IDS, Set, TableName, member};
 use super::routed::{hist_alternatives, hist_n, hist_part};
-use super::sample;
 use super::tenancy::{TenantLit, sql_text, table_read};
+use super::{last, sample};
 
 /// The IDs of a second leaf's series, as [`SERIES_IDS`] are the first's.
 const SECOND_IDS: &str = "second_ids";
@@ -27,6 +29,10 @@ fn number(ids: &str) -> String {
 /// guard for levels covers.
 pub const NODE_HISTOGRAMS: u32 = 1;
 pub const SCOPE_HISTOGRAMS: u32 = 2;
+
+/// Issue #989 step P8a2: set in a point's step: the value before it holds up
+/// to there.
+pub const HOLDS: u32 = 1 << 31;
 
 /// Two results combined, each match's by its number (issue #989 step P8b).
 #[derive(Clone, Copy)]
@@ -55,6 +61,8 @@ pub struct FoldSql<'a> {
     pub op: RangeAggOp,
     pub steps: &'a ScalarSteps,
     pub hist_samples_table: &'a str,
+    /// What a native histogram does to the aggregate.
+    pub on_histogram: OnHistogram,
     /// Read at a level: the histogram counts of its scope.
     pub hist_parts: Option<&'a str>,
     /// The leaves that tell their built point.
@@ -125,8 +133,45 @@ impl<'a> FoldSql<'a> {
 }
 
 /// The statement: leaves, their pairs if they are two results, numbers applied
-/// to a value, fold, send.
+/// to a value, fold, send. The native histograms of its window are counted
+/// first, and nothing is read where there are any; but a plain metric read
+/// raw by itself tells of its own as it reads them.
 pub fn fold_statement(fold: &FoldSql<'_>) -> String {
+    if fold.pair.is_none() && fold.side.value == LeafValue::LastReading {
+        let (rows, sizes) = last::rows(fold, &number(SERIES_IDS));
+        return match fold.side.level {
+            Some(_) => counted(fold, &rows, sizes),
+            None => format!("{}\n{rows}", head(fold, sizes)),
+        };
+    }
+    let least = fold.least_built();
+    let mut rows = leaves(fold);
+    if let Some(pair) = &fold.pair {
+        rows = paired(&rows, pair, least.as_deref());
+    }
+    counted(fold, &folded(&rows, fold, least.is_some()), None)
+}
+
+/// What every stage names: the grid, the series by their numbers, and what
+/// is `beside` them.
+fn head(fold: &FoldSql<'_>, beside: Option<&str>) -> String {
+    let Grid {
+        start_ms,
+        step_ms,
+        points,
+        ..
+    } = fold.grid;
+    let beside = beside.map_or_else(String::new, |beside| format!(",\n  {beside}"));
+    format!(
+        "WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n,
+  {numbers}{beside}",
+        numbers = numbers(fold),
+    )
+}
+
+/// A statement that counts the native histograms of its window first: nothing
+/// is read where there are any, and its facts tell how many.
+fn counted(fold: &FoldSql<'_>, rows: &str, beside: Option<&str>) -> String {
     let own = fold.own_histograms();
     let parts = fold.hist_parts.unwrap_or(&own);
     let lit = TenantLit::of(fold.side.tenant);
@@ -144,12 +189,6 @@ pub fn fold_statement(fold: &FoldSql<'_>) -> String {
             hist_read.org()
         )
     });
-    let least = fold.least_built();
-    let mut rows = leaves(fold);
-    if let Some(pair) = &fold.pair {
-        rows = paired(&rows, pair, least.as_deref());
-    }
-    let rows = folded(&rows, fold, least.is_some());
     // The node's own count: before its raw leaf is read, and apart where the
     // scope has another selector.
     let first = fold.raw_beside_a_level();
@@ -170,17 +209,13 @@ pub fn fold_statement(fold: &FoldSql<'_>) -> String {
         false => Ok(()),
     });
     sql_text(format_args!(
-        "WITH {start} AS grid_start, {step} AS grid_step, {points} AS grid_n,
-  {numbers},
+        "{head},
   {counted_first}{hist}
 {rows}
 UNION ALL
 SELECT toUInt32(0) AS sn, CAST([{facts}], 'Array(Tuple(UInt32, Float64))') AS points
 WHERE hist_n > 0{or_own}",
-        start = fold.grid.start_ms,
-        step = fold.grid.step_ms,
-        points = fold.grid.points,
-        numbers = numbers(fold),
+        head = head(fold, beside),
         hist = hist_n(table_read(fold.hist_samples_table, None, &lit), parts),
         or_own = if first { " OR own_n > 0" } else { "" },
     ))
@@ -223,12 +258,15 @@ fn leaves(fold: &FoldSql<'_>) -> String {
         "hist_n = 0"
     };
     let leaf = |side: &SideSql<'_>, ids: &str| {
+        let LeafValue::Window(func) = side.value else {
+            unreachable!("a plain metric's leaf is `last`'s");
+        };
         let steps = match &side.level {
             Some(level) => {
                 let ahead_ms = fold.grid.ahead_of(side.grid);
-                level_steps(side, level, ahead_ms, &number(ids))
+                level_steps(side, func, level, ahead_ms, &number(ids))
             }
-            None => raw_leaf(side, &number(ids), unmet),
+            None => raw_leaf(side, func, &number(ids), unmet),
         };
         on_grid(steps, side.grid, fold.grid)
     };
@@ -273,7 +311,7 @@ fn on_grid(steps: String, own: Grid, grid: Grid) -> String {
 
 /// A raw leaf: each series' value at each step, none read unless `unmet`: a
 /// native histogram has the node read again.
-fn raw_leaf(side: &SideSql<'_>, number: &str, unmet: &str) -> String {
+fn raw_leaf(side: &SideSql<'_>, func: PushedRangeFn, number: &str, unmet: &str) -> String {
     let range = side.range_ms.to_string();
     let window = range_window(side.grid, side.range_ms);
     let lit = TenantLit::of(side.tenant);
@@ -292,7 +330,7 @@ GROUP BY fingerprint",
             grouped::STALE_NAN_DECIMAL,
         ))
     };
-    let steps = range_windows(side.func, gather, number, &range, side.scale);
+    let steps = range_windows(func, gather, number, &range, side.scale);
     let RangeWindows { stage, columns, .. } = &steps;
     let keep = match &steps.keep {
         Some(keep) => format!("\nWHERE {keep}"),
@@ -460,25 +498,60 @@ fn folded(rows: &str, fold: &FoldSql<'_>, carrier: bool) -> String {
     } else {
         "grouped[sn]"
     };
-    let sent = if checked {
+    let left_out = if checked {
         "\nWHERE g > 0 OR gi >= grid_n OR agg > 0"
     } else {
         ""
     };
-    let values = values_in_order(&value, "sn");
+    let values = format!("{} AS vs", values_in_order(&value, "sn"));
+    let groups = by_step(group, "gi", &values, rows, &kept);
+    sent(Points::Each, &agg, &groups, left_out)
+}
+
+/// The values of a group at a step, gathered: `group` tells a row's group,
+/// and `step` gives its step as `gi`.
+pub(super) fn by_step(group: &str, step: &str, gathered: &str, rows: &str, kept: &str) -> String {
     format!(
-        "SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
-FROM (
-SELECT g, gi,
-{agg}
-FROM (
-  SELECT {group} AS g, gi, {values}
+        "  SELECT {group} AS g, {step}, {gathered}
   FROM (
 {rows}
   ){kept}
-  GROUP BY g, gi
+  GROUP BY g, gi"
+    )
+}
+
+/// How a group's points are sent.
+#[derive(Clone, Copy)]
+pub(super) enum Points {
+    /// One a step.
+    Each,
+    /// One a `piece` of its rows, `(first step, the step after the last,
+    /// members)`, and one more, marked [`HOLDS`], for a piece longer than a
+    /// step.
+    Stretches,
+}
+
+/// What is sent: a row a group, `agg` over what `groups` gathered, its points
+/// in step order, but those `left_out` leaves out.
+pub(super) fn sent(points: Points, agg: &str, groups: &str, left_out: &str) -> String {
+    let (sorted, step) = match points {
+        Points::Each => ("arraySort(groupArray((gi, agg)))".to_string(), "gi"),
+        Points::Stretches => (
+            format!(
+                "arrayFlatten(arrayMap(p -> if(p.2 = p.1 + 1, [(p.1, p.3)], [(p.1, p.3), (toUInt32(p.2 - 1 + {HOLDS}), p.3)]), arraySort(groupArray((gi, till, agg)))))"
+            ),
+            "piece.1 AS gi, piece.2 AS till, piece.3 AS vs",
+        ),
+    };
+    format!(
+        "SELECT g AS sn, {sorted} AS points
+FROM (
+SELECT g, {step},
+{agg}
+FROM (
+{groups}
 )
-){sent}
+){left_out}
 GROUP BY g"
     )
 }

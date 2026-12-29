@@ -1,0 +1,1454 @@
+-- Sum Raw(10)
+WITH 1765000000000 AS grid_start, 60000 AS grid_step, 10 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  arrayReduce('sumMap', arrayMap(g -> [g], grouped), arrayMap(g -> [toUInt32(1)], grouped)).2 AS sizes
+SELECT g AS sn, arrayFlatten(arrayMap(p -> if(p.2 = p.1 + 1, [(p.1, p.3)], [(p.1, p.3), (toUInt32(p.2 - 1 + 2147483648), p.3)]), arraySort(groupArray((gi, till, agg))))) AS points
+FROM (
+SELECT g, piece.1 AS gi, piece.2 AS till, piece.3 AS vs,
+  arrayCumSum(arrayPushFront(vs, 0.)) AS t,
+  arrayLastIndex(x -> isInfinite(x), t) AS inf_at,
+  arrayMap((p, x, s, j) -> if(j <= inf_at, 0., if(abs(p) >= abs(x), (p - s) + x, (x - s) + p)),
+           arrayPopBack(t), vs, arrayPopFront(t), arrayEnumerate(vs)) AS terms,
+  t[-1] + arrayCumSum(arrayPushFront(terms, 0.))[-1] AS own,
+  if(gi >= grid_n, 1., own) AS agg
+FROM (
+  SELECT g, arrayJoin(if(gi < 4294967295, [(gi, toUInt32(gi + 1), members)],
+    arrayMap(r -> (toUInt32(bitShiftRight(places[r[1]], 32)), toUInt32(bitAnd(places[r[-1]], 4294967295)), [members[r[1]]]),
+      arraySplit((i, o, p, x, y) -> bitShiftRight(o, 32) != bitAnd(p, 4294967295) OR reinterpretAsUInt64(x) != reinterpretAsUInt64(y),
+        arrayEnumerate(places), places, arrayShiftRight(places, 1), members, arrayShiftRight(members, 1))))) AS piece
+  FROM (
+  SELECT grouped[num] AS g, step AS gi, arraySort((x, r) -> r, groupArray(v), groupArray(ord)) AS members,
+    arraySort(groupArrayIf(ord, step = 4294967295)) AS places
+  FROM (
+SELECT if(is_hist, 0, sn) AS num, y AS v,
+  arrayJoin(multiIf(is_hist, [toUInt32(grid_n + 1)], sizes[grouped[sn]] = 1, [toUInt32(4294967295)], range(from_step, to_step))) AS step,
+  if(step < 4294967295, toUInt64(sn), bitShiftLeft(toUInt64(from_step), 32) + to_step) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, ts, y, stale, is_hist,
+  least(leadInFrame(ts, 1, toInt64(1765000540000) + 300000 + 1) OVER (PARTITION BY fingerprint ORDER BY ts, is_hist, reinterpretAsUInt64(y)
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), ts + 300000) AS cover_end
+FROM (
+SELECT fingerprint, unix_milli AS ts, value AS y, toUInt8(0) AS is_hist, reinterpretAsUInt64(value) = 9218868437227405314 AS stale
+FROM metric_samples
+WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000540000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+UNION ALL
+SELECT fingerprint, unix_milli AS ts, 0. AS y, toUInt8(1) AS is_hist, reinterpretAsUInt64(sum) = 9218868437227405314 AS stale
+FROM metric_hist_samples
+WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000540000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+)
+)
+WHERE NOT stale AND from_step < to_step
+)
+  )
+  GROUP BY g, gi
+  )
+)
+)
+GROUP BY g
+-- Sum Raw(1)
+WITH 1765000000000 AS grid_start, 60000 AS grid_step, 1 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped
+SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
+FROM (
+SELECT g, gi,
+  arrayCumSum(arrayPushFront(vs, 0.)) AS t,
+  arrayLastIndex(x -> isInfinite(x), t) AS inf_at,
+  arrayMap((p, x, s, j) -> if(j <= inf_at, 0., if(abs(p) >= abs(x), (p - s) + x, (x - s) + p)),
+           arrayPopBack(t), vs, arrayPopFront(t), arrayEnumerate(vs)) AS terms,
+  t[-1] + arrayCumSum(arrayPushFront(terms, 0.))[-1] AS own,
+  if(gi >= grid_n, 1., own) AS agg
+FROM (
+  SELECT grouped[num] AS g, step AS gi, arraySort((x, r) -> r, groupArray(v), groupArray(ord)) AS vs
+  FROM (
+SELECT if(is_hist, 0, sn) AS num, y AS v,
+  arrayJoin(if(is_hist, [toUInt32(grid_n + 1)], range(from_step, to_step))) AS step,
+  toUInt64(sn) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, last.1 AS ts, last.2 AS y, last.3 AS stale, last.4 AS is_hist, ts + 300000 AS cover_end
+FROM (
+SELECT fingerprint, argMax((ts, y, stale, is_hist), bitShiftLeft(toUInt128(ts), 65) + bitShiftLeft(toUInt128(is_hist), 64) + toUInt128(reinterpretAsUInt64(y))) AS last
+FROM (
+SELECT fingerprint, unix_milli AS ts, value AS y, toUInt8(0) AS is_hist, reinterpretAsUInt64(value) = 9218868437227405314 AS stale
+FROM metric_samples
+WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+UNION ALL
+SELECT fingerprint, unix_milli AS ts, 0. AS y, toUInt8(1) AS is_hist, reinterpretAsUInt64(sum) = 9218868437227405314 AS stale
+FROM metric_hist_samples
+WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+)
+GROUP BY fingerprint
+)
+)
+WHERE NOT stale AND from_step < to_step
+)
+  )
+  GROUP BY g, gi
+)
+)
+GROUP BY g
+-- Sum Level(10, true)
+WITH 1765000000000 AS grid_start, 60000 AS grid_step, 10 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  arrayReduce('sumMap', arrayMap(g -> [g], grouped), arrayMap(g -> [toUInt32(1)], grouped)).2 AS sizes,
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (PARTS)), 0) AS hist_n
+SELECT g AS sn, arrayFlatten(arrayMap(p -> if(p.2 = p.1 + 1, [(p.1, p.3)], [(p.1, p.3), (toUInt32(p.2 - 1 + 2147483648), p.3)]), arraySort(groupArray((gi, till, agg))))) AS points
+FROM (
+SELECT g, piece.1 AS gi, piece.2 AS till, piece.3 AS vs,
+  arrayCumSum(arrayPushFront(vs, 0.)) AS t,
+  arrayLastIndex(x -> isInfinite(x), t) AS inf_at,
+  arrayMap((p, x, s, j) -> if(j <= inf_at, 0., if(abs(p) >= abs(x), (p - s) + x, (x - s) + p)),
+           arrayPopBack(t), vs, arrayPopFront(t), arrayEnumerate(vs)) AS terms,
+  t[-1] + arrayCumSum(arrayPushFront(terms, 0.))[-1] AS own,
+  if(gi >= grid_n, built, own) AS agg
+FROM (
+  SELECT g, built, arrayJoin(if(gi < 4294967295, [(gi, toUInt32(gi + 1), members)],
+    arrayMap(r -> (toUInt32(bitShiftRight(places[r[1]], 32)), toUInt32(bitAnd(places[r[-1]], 4294967295)), [members[r[1]]]),
+      arraySplit((i, o, p, x, y) -> bitShiftRight(o, 32) != bitAnd(p, 4294967295) OR reinterpretAsUInt64(x) != reinterpretAsUInt64(y),
+        arrayEnumerate(places), places, arrayShiftRight(places, 1), members, arrayShiftRight(members, 1))))) AS piece
+  FROM (
+  SELECT grouped[num] AS g, step AS gi, toFloat64(if(length(maxMapIf([shard], [ts], num = 0).1) < 2, toInt64(1764999700000), arrayMin(maxMapIf([shard], [ts], num = 0).2))) AS built, arraySort((x, r) -> r, groupArray(v), groupArray(ord)) AS members,
+    arraySort(groupArrayIf(ord, step = 4294967295)) AS places
+  FROM (
+SELECT sn AS num, y AS v, shard, ts,
+  arrayJoin(multiIf(sn = 0, [toUInt32(grid_n)], sizes[grouped[sn]] = 1, [toUInt32(4294967295)], range(from_step, to_step))) AS step,
+  if(step < 4294967295, toUInt64(sn), bitShiftLeft(toUInt64(from_step), 32) + to_step) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, ts, y, stale, shard,
+  least(leadInFrame(ts, 1, toInt64(1765000540000) + 300000 + 1) OVER (PARTITION BY fingerprint ORDER BY ts, reinterpretAsUInt64(y)
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), ts + 300000) AS cover_end
+FROM (
+SELECT fingerprint, p.1 AS ts, p.2 AS y, p.3 = 1 AS stale, p.4 AS shard
+FROM (
+  SELECT kind, fingerprint, t_end, t_last, last, flags, toUInt32(_shard_num) AS row_shard
+  FROM metric_samples_60s
+  WHERE kind = 0 AND org_id = '' AND t_end > 1764999700000 AND t_end <= 1765000540000 AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0
+     OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > 1764999700000 AND t_last < 1765000540000 AND hist_n = 0
+)
+ARRAY JOIN if(kind = 0, arrayConcat(if(t_last > 0, [(t_last, last, toUInt8(reinterpretAsUInt64(last) = 9218868437227405314), toUInt32(0))], []), if(bitAnd(flags, 1) != 0, [(t_end, last, toUInt8(1), toUInt32(0))], [])), [(t_end, 0., toUInt8(0), row_shard)]) AS p
+)
+)
+WHERE NOT stale AND (sn = 0 OR from_step < to_step)
+)
+  )
+  GROUP BY g, gi
+  )
+)
+)
+GROUP BY g
+UNION ALL
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764999700000 AND unix_milli <= 1765000540000)), 0)), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
+-- Sum Level(10, false)
+WITH 1765000000000 AS grid_start, 60000 AS grid_step, 10 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  arrayReduce('sumMap', arrayMap(g -> [g], grouped), arrayMap(g -> [toUInt32(1)], grouped)).2 AS sizes,
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (PARTS)), 0) AS hist_n
+SELECT g AS sn, arrayFlatten(arrayMap(p -> if(p.2 = p.1 + 1, [(p.1, p.3)], [(p.1, p.3), (toUInt32(p.2 - 1 + 2147483648), p.3)]), arraySort(groupArray((gi, till, agg))))) AS points
+FROM (
+SELECT g, piece.1 AS gi, piece.2 AS till, piece.3 AS vs,
+  arrayCumSum(arrayPushFront(vs, 0.)) AS t,
+  arrayLastIndex(x -> isInfinite(x), t) AS inf_at,
+  arrayMap((p, x, s, j) -> if(j <= inf_at, 0., if(abs(p) >= abs(x), (p - s) + x, (x - s) + p)),
+           arrayPopBack(t), vs, arrayPopFront(t), arrayEnumerate(vs)) AS terms,
+  t[-1] + arrayCumSum(arrayPushFront(terms, 0.))[-1] AS agg
+FROM (
+  SELECT g, arrayJoin(if(gi < 4294967295, [(gi, toUInt32(gi + 1), members)],
+    arrayMap(r -> (toUInt32(bitShiftRight(places[r[1]], 32)), toUInt32(bitAnd(places[r[-1]], 4294967295)), [members[r[1]]]),
+      arraySplit((i, o, p, x, y) -> bitShiftRight(o, 32) != bitAnd(p, 4294967295) OR reinterpretAsUInt64(x) != reinterpretAsUInt64(y),
+        arrayEnumerate(places), places, arrayShiftRight(places, 1), members, arrayShiftRight(members, 1))))) AS piece
+  FROM (
+  SELECT grouped[num] AS g, step AS gi, arraySort((x, r) -> r, groupArray(v), groupArray(ord)) AS members,
+    arraySort(groupArrayIf(ord, step = 4294967295)) AS places
+  FROM (
+SELECT sn AS num, y AS v,
+  arrayJoin(if(sizes[grouped[sn]] = 1, [toUInt32(4294967295)], range(from_step, to_step))) AS step,
+  if(step < 4294967295, toUInt64(sn), bitShiftLeft(toUInt64(from_step), 32) + to_step) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, ts, y, stale, shard,
+  least(leadInFrame(ts, 1, toInt64(1765000540000) + 300000 + 1) OVER (PARTITION BY fingerprint ORDER BY ts, reinterpretAsUInt64(y)
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), ts + 300000) AS cover_end
+FROM (
+SELECT fingerprint, p.1 AS ts, p.2 AS y, p.3 = 1 AS stale, p.4 AS shard
+FROM (
+  SELECT kind, fingerprint, t_end, t_last, last, flags, toUInt32(0) AS row_shard
+  FROM metric_samples_60s
+  WHERE kind = 0 AND org_id = '' AND t_end > 1764999700000 AND t_end <= 1765000540000 AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0
+)
+ARRAY JOIN arrayConcat(if(t_last > 0, [(t_last, last, toUInt8(reinterpretAsUInt64(last) = 9218868437227405314), toUInt32(0))], []), if(bitAnd(flags, 1) != 0, [(t_end, last, toUInt8(1), toUInt32(0))], [])) AS p
+)
+)
+WHERE NOT stale AND from_step < to_step
+)
+  )
+  GROUP BY g, gi
+  )
+)
+)
+GROUP BY g
+UNION ALL
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764999700000 AND unix_milli <= 1765000540000)), 0)), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
+-- Sum Level(1, false)
+WITH 1765000000000 AS grid_start, 60000 AS grid_step, 1 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (PARTS)), 0) AS hist_n
+SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
+FROM (
+SELECT g, gi,
+  arrayCumSum(arrayPushFront(vs, 0.)) AS t,
+  arrayLastIndex(x -> isInfinite(x), t) AS inf_at,
+  arrayMap((p, x, s, j) -> if(j <= inf_at, 0., if(abs(p) >= abs(x), (p - s) + x, (x - s) + p)),
+           arrayPopBack(t), vs, arrayPopFront(t), arrayEnumerate(vs)) AS terms,
+  t[-1] + arrayCumSum(arrayPushFront(terms, 0.))[-1] AS agg
+FROM (
+  SELECT grouped[num] AS g, step AS gi, arraySort((x, r) -> r, groupArray(v), groupArray(ord)) AS vs
+  FROM (
+SELECT sn AS num, y AS v,
+  arrayJoin(range(from_step, to_step)) AS step,
+  toUInt64(sn) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, last.1 AS ts, last.2 AS y, last.3 AS stale, last.4 AS shard, ts + 300000 AS cover_end
+FROM (
+SELECT fingerprint, argMax((ts, y, stale, shard), bitShiftLeft(toUInt128(ts), 65) + toUInt128(reinterpretAsUInt64(y))) AS last
+FROM (
+SELECT fingerprint, p.1 AS ts, p.2 AS y, p.3 = 1 AS stale, p.4 AS shard
+FROM (
+  SELECT kind, fingerprint, t_end, t_last, last, flags, toUInt32(0) AS row_shard
+  FROM metric_samples_60s
+  WHERE kind = 0 AND org_id = '' AND t_end > 1764999700000 AND t_end <= 1765000000000 AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0
+)
+ARRAY JOIN arrayConcat(if(t_last > 0, [(t_last, last, toUInt8(reinterpretAsUInt64(last) = 9218868437227405314), toUInt32(0))], []), if(bitAnd(flags, 1) != 0, [(t_end, last, toUInt8(1), toUInt32(0))], [])) AS p
+)
+GROUP BY fingerprint
+)
+)
+WHERE NOT stale AND from_step < to_step
+)
+  )
+  GROUP BY g, gi
+)
+)
+GROUP BY g
+UNION ALL
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000)), 0)), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
+-- Max Raw(10)
+WITH 1765000000000 AS grid_start, 60000 AS grid_step, 10 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  arrayReduce('sumMap', arrayMap(g -> [g], grouped), arrayMap(g -> [toUInt32(1)], grouped)).2 AS sizes
+SELECT g AS sn, arrayFlatten(arrayMap(p -> if(p.2 = p.1 + 1, [(p.1, p.3)], [(p.1, p.3), (toUInt32(p.2 - 1 + 2147483648), p.3)]), arraySort(groupArray((gi, till, agg))))) AS points
+FROM (
+SELECT g, piece.1 AS gi, piece.2 AS till, piece.3 AS vs,
+  vs AS own,
+  if(gi >= grid_n, 1., own) AS agg
+FROM (
+  SELECT g, arrayJoin(if(gi < 4294967295, [(gi, toUInt32(gi + 1), members)],
+    arrayMap(r -> (toUInt32(bitShiftRight(places[r[1]], 32)), toUInt32(bitAnd(places[r[-1]], 4294967295)), whole[r[1]]),
+      arraySplit((i, o, p, x, y) -> bitShiftRight(o, 32) != bitAnd(p, 4294967295) OR reinterpretAsUInt64(x) != reinterpretAsUInt64(y),
+        arrayEnumerate(places), places, arrayShiftRight(places, 1), whole, arrayShiftRight(whole, 1))))) AS piece
+  FROM (
+  SELECT grouped[num] AS g, step AS gi, if(countIf(NOT isNaN(v)) = 0, argMax(v, ord), maxIf(v, NOT isNaN(v))) AS members,
+    arraySort(groupArrayIf(ord, step = 4294967295)) AS places,
+    arraySort((x, r) -> r, groupArrayIf(v, step = 4294967295), groupArrayIf(ord, step = 4294967295)) AS whole
+  FROM (
+SELECT if(is_hist, 0, sn) AS num, y AS v,
+  arrayJoin(multiIf(is_hist, [toUInt32(grid_n + 1)], sizes[grouped[sn]] = 1, [toUInt32(4294967295)], range(from_step, to_step))) AS step,
+  if(step < 4294967295, toUInt64(sn), bitShiftLeft(toUInt64(from_step), 32) + to_step) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, ts, y, stale, is_hist,
+  least(leadInFrame(ts, 1, toInt64(1765000540000) + 300000 + 1) OVER (PARTITION BY fingerprint ORDER BY ts, is_hist, reinterpretAsUInt64(y)
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), ts + 300000) AS cover_end
+FROM (
+SELECT fingerprint, unix_milli AS ts, value AS y, toUInt8(0) AS is_hist, reinterpretAsUInt64(value) = 9218868437227405314 AS stale
+FROM metric_samples
+WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000540000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+UNION ALL
+SELECT fingerprint, unix_milli AS ts, 0. AS y, toUInt8(1) AS is_hist, reinterpretAsUInt64(sum) = 9218868437227405314 AS stale
+FROM metric_hist_samples
+WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000540000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+)
+)
+WHERE NOT stale AND from_step < to_step
+)
+  )
+  GROUP BY g, gi
+  )
+)
+)
+GROUP BY g
+-- Max Raw(1)
+WITH 1765000000000 AS grid_start, 60000 AS grid_step, 1 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped
+SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
+FROM (
+SELECT g, gi,
+  vs AS own,
+  if(gi >= grid_n, 1., own) AS agg
+FROM (
+  SELECT grouped[num] AS g, step AS gi, if(countIf(NOT isNaN(v)) = 0, argMax(v, ord), maxIf(v, NOT isNaN(v))) AS vs
+  FROM (
+SELECT if(is_hist, 0, sn) AS num, y AS v,
+  arrayJoin(if(is_hist, [toUInt32(grid_n + 1)], range(from_step, to_step))) AS step,
+  toUInt64(sn) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, last.1 AS ts, last.2 AS y, last.3 AS stale, last.4 AS is_hist, ts + 300000 AS cover_end
+FROM (
+SELECT fingerprint, argMax((ts, y, stale, is_hist), bitShiftLeft(toUInt128(ts), 65) + bitShiftLeft(toUInt128(is_hist), 64) + toUInt128(reinterpretAsUInt64(y))) AS last
+FROM (
+SELECT fingerprint, unix_milli AS ts, value AS y, toUInt8(0) AS is_hist, reinterpretAsUInt64(value) = 9218868437227405314 AS stale
+FROM metric_samples
+WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+UNION ALL
+SELECT fingerprint, unix_milli AS ts, 0. AS y, toUInt8(1) AS is_hist, reinterpretAsUInt64(sum) = 9218868437227405314 AS stale
+FROM metric_hist_samples
+WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+)
+GROUP BY fingerprint
+)
+)
+WHERE NOT stale AND from_step < to_step
+)
+  )
+  GROUP BY g, gi
+)
+)
+GROUP BY g
+-- Max Level(10, true)
+WITH 1765000000000 AS grid_start, 60000 AS grid_step, 10 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  arrayReduce('sumMap', arrayMap(g -> [g], grouped), arrayMap(g -> [toUInt32(1)], grouped)).2 AS sizes,
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (PARTS)), 0) AS hist_n
+SELECT g AS sn, arrayFlatten(arrayMap(p -> if(p.2 = p.1 + 1, [(p.1, p.3)], [(p.1, p.3), (toUInt32(p.2 - 1 + 2147483648), p.3)]), arraySort(groupArray((gi, till, agg))))) AS points
+FROM (
+SELECT g, piece.1 AS gi, piece.2 AS till, piece.3 AS vs,
+  vs AS own,
+  if(gi >= grid_n, built, own) AS agg
+FROM (
+  SELECT g, built, arrayJoin(if(gi < 4294967295, [(gi, toUInt32(gi + 1), members)],
+    arrayMap(r -> (toUInt32(bitShiftRight(places[r[1]], 32)), toUInt32(bitAnd(places[r[-1]], 4294967295)), whole[r[1]]),
+      arraySplit((i, o, p, x, y) -> bitShiftRight(o, 32) != bitAnd(p, 4294967295) OR reinterpretAsUInt64(x) != reinterpretAsUInt64(y),
+        arrayEnumerate(places), places, arrayShiftRight(places, 1), whole, arrayShiftRight(whole, 1))))) AS piece
+  FROM (
+  SELECT grouped[num] AS g, step AS gi, toFloat64(if(length(maxMapIf([shard], [ts], num = 0).1) < 2, toInt64(1764999700000), arrayMin(maxMapIf([shard], [ts], num = 0).2))) AS built, if(countIf(NOT isNaN(v)) = 0, argMax(v, ord), maxIf(v, NOT isNaN(v))) AS members,
+    arraySort(groupArrayIf(ord, step = 4294967295)) AS places,
+    arraySort((x, r) -> r, groupArrayIf(v, step = 4294967295), groupArrayIf(ord, step = 4294967295)) AS whole
+  FROM (
+SELECT sn AS num, y AS v, shard, ts,
+  arrayJoin(multiIf(sn = 0, [toUInt32(grid_n)], sizes[grouped[sn]] = 1, [toUInt32(4294967295)], range(from_step, to_step))) AS step,
+  if(step < 4294967295, toUInt64(sn), bitShiftLeft(toUInt64(from_step), 32) + to_step) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, ts, y, stale, shard,
+  least(leadInFrame(ts, 1, toInt64(1765000540000) + 300000 + 1) OVER (PARTITION BY fingerprint ORDER BY ts, reinterpretAsUInt64(y)
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), ts + 300000) AS cover_end
+FROM (
+SELECT fingerprint, p.1 AS ts, p.2 AS y, p.3 = 1 AS stale, p.4 AS shard
+FROM (
+  SELECT kind, fingerprint, t_end, t_last, last, flags, toUInt32(_shard_num) AS row_shard
+  FROM metric_samples_60s
+  WHERE kind = 0 AND org_id = '' AND t_end > 1764999700000 AND t_end <= 1765000540000 AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0
+     OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > 1764999700000 AND t_last < 1765000540000 AND hist_n = 0
+)
+ARRAY JOIN if(kind = 0, arrayConcat(if(t_last > 0, [(t_last, last, toUInt8(reinterpretAsUInt64(last) = 9218868437227405314), toUInt32(0))], []), if(bitAnd(flags, 1) != 0, [(t_end, last, toUInt8(1), toUInt32(0))], [])), [(t_end, 0., toUInt8(0), row_shard)]) AS p
+)
+)
+WHERE NOT stale AND (sn = 0 OR from_step < to_step)
+)
+  )
+  GROUP BY g, gi
+  )
+)
+)
+GROUP BY g
+UNION ALL
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764999700000 AND unix_milli <= 1765000540000)), 0)), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
+-- Max Level(10, false)
+WITH 1765000000000 AS grid_start, 60000 AS grid_step, 10 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  arrayReduce('sumMap', arrayMap(g -> [g], grouped), arrayMap(g -> [toUInt32(1)], grouped)).2 AS sizes,
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (PARTS)), 0) AS hist_n
+SELECT g AS sn, arrayFlatten(arrayMap(p -> if(p.2 = p.1 + 1, [(p.1, p.3)], [(p.1, p.3), (toUInt32(p.2 - 1 + 2147483648), p.3)]), arraySort(groupArray((gi, till, agg))))) AS points
+FROM (
+SELECT g, piece.1 AS gi, piece.2 AS till, piece.3 AS vs,
+  vs AS agg
+FROM (
+  SELECT g, arrayJoin(if(gi < 4294967295, [(gi, toUInt32(gi + 1), members)],
+    arrayMap(r -> (toUInt32(bitShiftRight(places[r[1]], 32)), toUInt32(bitAnd(places[r[-1]], 4294967295)), whole[r[1]]),
+      arraySplit((i, o, p, x, y) -> bitShiftRight(o, 32) != bitAnd(p, 4294967295) OR reinterpretAsUInt64(x) != reinterpretAsUInt64(y),
+        arrayEnumerate(places), places, arrayShiftRight(places, 1), whole, arrayShiftRight(whole, 1))))) AS piece
+  FROM (
+  SELECT grouped[num] AS g, step AS gi, if(countIf(NOT isNaN(v)) = 0, argMax(v, ord), maxIf(v, NOT isNaN(v))) AS members,
+    arraySort(groupArrayIf(ord, step = 4294967295)) AS places,
+    arraySort((x, r) -> r, groupArrayIf(v, step = 4294967295), groupArrayIf(ord, step = 4294967295)) AS whole
+  FROM (
+SELECT sn AS num, y AS v,
+  arrayJoin(if(sizes[grouped[sn]] = 1, [toUInt32(4294967295)], range(from_step, to_step))) AS step,
+  if(step < 4294967295, toUInt64(sn), bitShiftLeft(toUInt64(from_step), 32) + to_step) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, ts, y, stale, shard,
+  least(leadInFrame(ts, 1, toInt64(1765000540000) + 300000 + 1) OVER (PARTITION BY fingerprint ORDER BY ts, reinterpretAsUInt64(y)
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), ts + 300000) AS cover_end
+FROM (
+SELECT fingerprint, p.1 AS ts, p.2 AS y, p.3 = 1 AS stale, p.4 AS shard
+FROM (
+  SELECT kind, fingerprint, t_end, t_last, last, flags, toUInt32(0) AS row_shard
+  FROM metric_samples_60s
+  WHERE kind = 0 AND org_id = '' AND t_end > 1764999700000 AND t_end <= 1765000540000 AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0
+)
+ARRAY JOIN arrayConcat(if(t_last > 0, [(t_last, last, toUInt8(reinterpretAsUInt64(last) = 9218868437227405314), toUInt32(0))], []), if(bitAnd(flags, 1) != 0, [(t_end, last, toUInt8(1), toUInt32(0))], [])) AS p
+)
+)
+WHERE NOT stale AND from_step < to_step
+)
+  )
+  GROUP BY g, gi
+  )
+)
+)
+GROUP BY g
+UNION ALL
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764999700000 AND unix_milli <= 1765000540000)), 0)), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
+-- Max Level(1, false)
+WITH 1765000000000 AS grid_start, 60000 AS grid_step, 1 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (PARTS)), 0) AS hist_n
+SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
+FROM (
+SELECT g, gi,
+  vs AS agg
+FROM (
+  SELECT grouped[num] AS g, step AS gi, if(countIf(NOT isNaN(v)) = 0, argMax(v, ord), maxIf(v, NOT isNaN(v))) AS vs
+  FROM (
+SELECT sn AS num, y AS v,
+  arrayJoin(range(from_step, to_step)) AS step,
+  toUInt64(sn) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, last.1 AS ts, last.2 AS y, last.3 AS stale, last.4 AS shard, ts + 300000 AS cover_end
+FROM (
+SELECT fingerprint, argMax((ts, y, stale, shard), bitShiftLeft(toUInt128(ts), 65) + toUInt128(reinterpretAsUInt64(y))) AS last
+FROM (
+SELECT fingerprint, p.1 AS ts, p.2 AS y, p.3 = 1 AS stale, p.4 AS shard
+FROM (
+  SELECT kind, fingerprint, t_end, t_last, last, flags, toUInt32(0) AS row_shard
+  FROM metric_samples_60s
+  WHERE kind = 0 AND org_id = '' AND t_end > 1764999700000 AND t_end <= 1765000000000 AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0
+)
+ARRAY JOIN arrayConcat(if(t_last > 0, [(t_last, last, toUInt8(reinterpretAsUInt64(last) = 9218868437227405314), toUInt32(0))], []), if(bitAnd(flags, 1) != 0, [(t_end, last, toUInt8(1), toUInt32(0))], [])) AS p
+)
+GROUP BY fingerprint
+)
+)
+WHERE NOT stale AND from_step < to_step
+)
+  )
+  GROUP BY g, gi
+)
+)
+GROUP BY g
+UNION ALL
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000)), 0)), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
+-- Count Raw(10)
+WITH 1765000000000 AS grid_start, 60000 AS grid_step, 10 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  arrayReduce('sumMap', arrayMap(g -> [g], grouped), arrayMap(g -> [toUInt32(1)], grouped)).2 AS sizes
+SELECT g AS sn, arrayFlatten(arrayMap(p -> if(p.2 = p.1 + 1, [(p.1, p.3)], [(p.1, p.3), (toUInt32(p.2 - 1 + 2147483648), p.3)]), arraySort(groupArray((gi, till, agg))))) AS points
+FROM (
+SELECT g, piece.1 AS gi, piece.2 AS till, piece.3 AS vs,
+  toFloat64(vs) AS agg
+FROM (
+  SELECT g, arrayJoin(if(gi < 4294967295, [(gi, toUInt32(gi + 1), members)],
+    arrayMap(r -> (toUInt32(bitShiftRight(places[r[1]], 32)), toUInt32(bitAnd(places[r[-1]], 4294967295)), toUInt64(1)),
+      arraySplit((i, o, p, x, y) -> bitShiftRight(o, 32) != bitAnd(p, 4294967295) OR reinterpretAsUInt64(x) != reinterpretAsUInt64(y),
+        arrayEnumerate(places), places, arrayShiftRight(places, 1), whole, arrayShiftRight(whole, 1))))) AS piece
+  FROM (
+  SELECT grouped[num] AS g, step AS gi, count() AS members,
+    arraySort(groupArrayIf(ord, step = 4294967295)) AS places,
+    arraySort((x, r) -> r, groupArrayIf(v, step = 4294967295), groupArrayIf(ord, step = 4294967295)) AS whole
+  FROM (
+SELECT sn AS num, 1. AS v,
+  arrayJoin(if(sizes[grouped[sn]] = 1, [toUInt32(4294967295)], range(from_step, to_step))) AS step,
+  if(step < 4294967295, toUInt64(sn), bitShiftLeft(toUInt64(from_step), 32) + to_step) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, ts, y, stale, is_hist,
+  least(leadInFrame(ts, 1, toInt64(1765000540000) + 300000 + 1) OVER (PARTITION BY fingerprint ORDER BY ts, is_hist, reinterpretAsUInt64(y)
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), ts + 300000) AS cover_end
+FROM (
+SELECT fingerprint, unix_milli AS ts, value AS y, toUInt8(0) AS is_hist, reinterpretAsUInt64(value) = 9218868437227405314 AS stale
+FROM metric_samples
+WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000540000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+UNION ALL
+SELECT fingerprint, unix_milli AS ts, 0. AS y, toUInt8(1) AS is_hist, reinterpretAsUInt64(sum) = 9218868437227405314 AS stale
+FROM metric_hist_samples
+WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000540000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+)
+)
+WHERE NOT stale AND from_step < to_step
+)
+  )
+  GROUP BY g, gi
+  )
+)
+)
+GROUP BY g
+-- Count Raw(1)
+WITH 1765000000000 AS grid_start, 60000 AS grid_step, 1 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped
+SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
+FROM (
+SELECT g, gi,
+  toFloat64(vs) AS agg
+FROM (
+  SELECT grouped[num] AS g, step AS gi, count() AS vs
+  FROM (
+SELECT sn AS num, 1. AS v,
+  arrayJoin(range(from_step, to_step)) AS step,
+  toUInt64(sn) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, last.1 AS ts, last.2 AS y, last.3 AS stale, last.4 AS is_hist, ts + 300000 AS cover_end
+FROM (
+SELECT fingerprint, argMax((ts, y, stale, is_hist), bitShiftLeft(toUInt128(ts), 65) + bitShiftLeft(toUInt128(is_hist), 64) + toUInt128(reinterpretAsUInt64(y))) AS last
+FROM (
+SELECT fingerprint, unix_milli AS ts, value AS y, toUInt8(0) AS is_hist, reinterpretAsUInt64(value) = 9218868437227405314 AS stale
+FROM metric_samples
+WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+UNION ALL
+SELECT fingerprint, unix_milli AS ts, 0. AS y, toUInt8(1) AS is_hist, reinterpretAsUInt64(sum) = 9218868437227405314 AS stale
+FROM metric_hist_samples
+WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+)
+GROUP BY fingerprint
+)
+)
+WHERE NOT stale AND from_step < to_step
+)
+  )
+  GROUP BY g, gi
+)
+)
+GROUP BY g
+-- Count Level(10, true)
+WITH 1765000000000 AS grid_start, 60000 AS grid_step, 10 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  arrayReduce('sumMap', arrayMap(g -> [g], grouped), arrayMap(g -> [toUInt32(1)], grouped)).2 AS sizes,
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (PARTS)), 0) AS hist_n
+SELECT g AS sn, arrayFlatten(arrayMap(p -> if(p.2 = p.1 + 1, [(p.1, p.3)], [(p.1, p.3), (toUInt32(p.2 - 1 + 2147483648), p.3)]), arraySort(groupArray((gi, till, agg))))) AS points
+FROM (
+SELECT g, piece.1 AS gi, piece.2 AS till, piece.3 AS vs,
+  toFloat64(vs) AS own,
+  if(gi >= grid_n, built, own) AS agg
+FROM (
+  SELECT g, built, arrayJoin(if(gi < 4294967295, [(gi, toUInt32(gi + 1), members)],
+    arrayMap(r -> (toUInt32(bitShiftRight(places[r[1]], 32)), toUInt32(bitAnd(places[r[-1]], 4294967295)), toUInt64(1)),
+      arraySplit((i, o, p, x, y) -> bitShiftRight(o, 32) != bitAnd(p, 4294967295) OR reinterpretAsUInt64(x) != reinterpretAsUInt64(y),
+        arrayEnumerate(places), places, arrayShiftRight(places, 1), whole, arrayShiftRight(whole, 1))))) AS piece
+  FROM (
+  SELECT grouped[num] AS g, step AS gi, toFloat64(if(length(maxMapIf([shard], [ts], num = 0).1) < 2, toInt64(1764999700000), arrayMin(maxMapIf([shard], [ts], num = 0).2))) AS built, count() AS members,
+    arraySort(groupArrayIf(ord, step = 4294967295)) AS places,
+    arraySort((x, r) -> r, groupArrayIf(v, step = 4294967295), groupArrayIf(ord, step = 4294967295)) AS whole
+  FROM (
+SELECT sn AS num, 1. AS v, shard, ts,
+  arrayJoin(multiIf(sn = 0, [toUInt32(grid_n)], sizes[grouped[sn]] = 1, [toUInt32(4294967295)], range(from_step, to_step))) AS step,
+  if(step < 4294967295, toUInt64(sn), bitShiftLeft(toUInt64(from_step), 32) + to_step) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, ts, y, stale, shard,
+  least(leadInFrame(ts, 1, toInt64(1765000540000) + 300000 + 1) OVER (PARTITION BY fingerprint ORDER BY ts, reinterpretAsUInt64(y)
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), ts + 300000) AS cover_end
+FROM (
+SELECT fingerprint, p.1 AS ts, p.2 AS y, p.3 = 1 AS stale, p.4 AS shard
+FROM (
+  SELECT kind, fingerprint, t_end, t_last, last, flags, toUInt32(_shard_num) AS row_shard
+  FROM metric_samples_60s
+  WHERE kind = 0 AND org_id = '' AND t_end > 1764999700000 AND t_end <= 1765000540000 AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0
+     OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > 1764999700000 AND t_last < 1765000540000 AND hist_n = 0
+)
+ARRAY JOIN if(kind = 0, arrayConcat(if(t_last > 0, [(t_last, last, toUInt8(reinterpretAsUInt64(last) = 9218868437227405314), toUInt32(0))], []), if(bitAnd(flags, 1) != 0, [(t_end, last, toUInt8(1), toUInt32(0))], [])), [(t_end, 0., toUInt8(0), row_shard)]) AS p
+)
+)
+WHERE NOT stale AND (sn = 0 OR from_step < to_step)
+)
+  )
+  GROUP BY g, gi
+  )
+)
+)
+GROUP BY g
+UNION ALL
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764999700000 AND unix_milli <= 1765000540000)), 0)), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
+-- Count Level(10, false)
+WITH 1765000000000 AS grid_start, 60000 AS grid_step, 10 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  arrayReduce('sumMap', arrayMap(g -> [g], grouped), arrayMap(g -> [toUInt32(1)], grouped)).2 AS sizes,
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (PARTS)), 0) AS hist_n
+SELECT g AS sn, arrayFlatten(arrayMap(p -> if(p.2 = p.1 + 1, [(p.1, p.3)], [(p.1, p.3), (toUInt32(p.2 - 1 + 2147483648), p.3)]), arraySort(groupArray((gi, till, agg))))) AS points
+FROM (
+SELECT g, piece.1 AS gi, piece.2 AS till, piece.3 AS vs,
+  toFloat64(vs) AS agg
+FROM (
+  SELECT g, arrayJoin(if(gi < 4294967295, [(gi, toUInt32(gi + 1), members)],
+    arrayMap(r -> (toUInt32(bitShiftRight(places[r[1]], 32)), toUInt32(bitAnd(places[r[-1]], 4294967295)), toUInt64(1)),
+      arraySplit((i, o, p, x, y) -> bitShiftRight(o, 32) != bitAnd(p, 4294967295) OR reinterpretAsUInt64(x) != reinterpretAsUInt64(y),
+        arrayEnumerate(places), places, arrayShiftRight(places, 1), whole, arrayShiftRight(whole, 1))))) AS piece
+  FROM (
+  SELECT grouped[num] AS g, step AS gi, count() AS members,
+    arraySort(groupArrayIf(ord, step = 4294967295)) AS places,
+    arraySort((x, r) -> r, groupArrayIf(v, step = 4294967295), groupArrayIf(ord, step = 4294967295)) AS whole
+  FROM (
+SELECT sn AS num, 1. AS v,
+  arrayJoin(if(sizes[grouped[sn]] = 1, [toUInt32(4294967295)], range(from_step, to_step))) AS step,
+  if(step < 4294967295, toUInt64(sn), bitShiftLeft(toUInt64(from_step), 32) + to_step) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, ts, y, stale, shard,
+  least(leadInFrame(ts, 1, toInt64(1765000540000) + 300000 + 1) OVER (PARTITION BY fingerprint ORDER BY ts, reinterpretAsUInt64(y)
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), ts + 300000) AS cover_end
+FROM (
+SELECT fingerprint, p.1 AS ts, p.2 AS y, p.3 = 1 AS stale, p.4 AS shard
+FROM (
+  SELECT kind, fingerprint, t_end, t_last, last, flags, toUInt32(0) AS row_shard
+  FROM metric_samples_60s
+  WHERE kind = 0 AND org_id = '' AND t_end > 1764999700000 AND t_end <= 1765000540000 AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0
+)
+ARRAY JOIN arrayConcat(if(t_last > 0, [(t_last, last, toUInt8(reinterpretAsUInt64(last) = 9218868437227405314), toUInt32(0))], []), if(bitAnd(flags, 1) != 0, [(t_end, last, toUInt8(1), toUInt32(0))], [])) AS p
+)
+)
+WHERE NOT stale AND from_step < to_step
+)
+  )
+  GROUP BY g, gi
+  )
+)
+)
+GROUP BY g
+UNION ALL
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764999700000 AND unix_milli <= 1765000540000)), 0)), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
+-- Count Level(1, false)
+WITH 1765000000000 AS grid_start, 60000 AS grid_step, 1 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (PARTS)), 0) AS hist_n
+SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
+FROM (
+SELECT g, gi,
+  toFloat64(vs) AS agg
+FROM (
+  SELECT grouped[num] AS g, step AS gi, count() AS vs
+  FROM (
+SELECT sn AS num, 1. AS v,
+  arrayJoin(range(from_step, to_step)) AS step,
+  toUInt64(sn) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, last.1 AS ts, last.2 AS y, last.3 AS stale, last.4 AS shard, ts + 300000 AS cover_end
+FROM (
+SELECT fingerprint, argMax((ts, y, stale, shard), bitShiftLeft(toUInt128(ts), 65) + toUInt128(reinterpretAsUInt64(y))) AS last
+FROM (
+SELECT fingerprint, p.1 AS ts, p.2 AS y, p.3 = 1 AS stale, p.4 AS shard
+FROM (
+  SELECT kind, fingerprint, t_end, t_last, last, flags, toUInt32(0) AS row_shard
+  FROM metric_samples_60s
+  WHERE kind = 0 AND org_id = '' AND t_end > 1764999700000 AND t_end <= 1765000000000 AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0
+)
+ARRAY JOIN arrayConcat(if(t_last > 0, [(t_last, last, toUInt8(reinterpretAsUInt64(last) = 9218868437227405314), toUInt32(0))], []), if(bitAnd(flags, 1) != 0, [(t_end, last, toUInt8(1), toUInt32(0))], [])) AS p
+)
+GROUP BY fingerprint
+)
+)
+WHERE NOT stale AND from_step < to_step
+)
+  )
+  GROUP BY g, gi
+)
+)
+GROUP BY g
+UNION ALL
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000)), 0)), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
+-- Sum with numbers Raw(10)
+WITH 1765000000000 AS grid_start, 60000 AS grid_step, 10 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  arrayReduce('sumMap', arrayMap(g -> [g], grouped), arrayMap(g -> [toUInt32(1)], grouped)).2 AS sizes
+SELECT g AS sn, arrayFlatten(arrayMap(p -> if(p.2 = p.1 + 1, [(p.1, p.3)], [(p.1, p.3), (toUInt32(p.2 - 1 + 2147483648), p.3)]), arraySort(groupArray((gi, till, agg))))) AS points
+FROM (
+SELECT g, piece.1 AS gi, piece.2 AS till, piece.3 AS vs,
+  arrayCumSum(arrayPushFront(vs, 0.)) AS t,
+  arrayLastIndex(x -> isInfinite(x), t) AS inf_at,
+  arrayMap((p, x, s, j) -> if(j <= inf_at, 0., if(abs(p) >= abs(x), (p - s) + x, (x - s) + p)),
+           arrayPopBack(t), vs, arrayPopFront(t), arrayEnumerate(vs)) AS terms,
+  t[-1] + arrayCumSum(arrayPushFront(terms, 0.))[-1] AS own,
+  if(gi >= grid_n, 1., own) AS agg
+FROM (
+  SELECT g, arrayJoin(if(gi < 4294967295, [(gi, toUInt32(gi + 1), members)],
+    arrayMap(r -> (toUInt32(bitShiftRight(places[r[1]], 32)), toUInt32(bitAnd(places[r[-1]], 4294967295)), [members[r[1]]]),
+      arraySplit((i, o, p, x, y) -> bitShiftRight(o, 32) != bitAnd(p, 4294967295) OR reinterpretAsUInt64(x) != reinterpretAsUInt64(y),
+        arrayEnumerate(places), places, arrayShiftRight(places, 1), members, arrayShiftRight(members, 1))))) AS piece
+  FROM (
+  SELECT grouped[num] AS g, step AS gi, arraySort((x, r) -> r, groupArray(v), groupArray(ord)) AS members,
+    arraySort(groupArrayIf(ord, step = 4294967295)) AS places
+  FROM (
+SELECT if(is_hist, 0, sn) AS num, (y * 8.0) AS v,
+  arrayJoin(multiIf(is_hist, [toUInt32(grid_n + 1)], sizes[grouped[sn]] = 1, [toUInt32(4294967295)], range(from_step, to_step))) AS step,
+  if(step < 4294967295, toUInt64(sn), bitShiftLeft(toUInt64(from_step), 32) + to_step) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, ts, y, stale, is_hist,
+  least(leadInFrame(ts, 1, toInt64(1765000540000) + 300000 + 1) OVER (PARTITION BY fingerprint ORDER BY ts, is_hist, reinterpretAsUInt64(y)
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), ts + 300000) AS cover_end
+FROM (
+SELECT fingerprint, unix_milli AS ts, value AS y, toUInt8(0) AS is_hist, reinterpretAsUInt64(value) = 9218868437227405314 AS stale
+FROM metric_samples
+WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000540000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+UNION ALL
+SELECT fingerprint, unix_milli AS ts, 0. AS y, toUInt8(1) AS is_hist, reinterpretAsUInt64(sum) = 9218868437227405314 AS stale
+FROM metric_hist_samples
+WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000540000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+)
+)
+WHERE NOT stale AND (is_hist OR (y > 0.01)) AND from_step < to_step
+)
+  )
+  GROUP BY g, gi
+  )
+)
+)
+GROUP BY g
+-- Sum with numbers Raw(1)
+WITH 1765000000000 AS grid_start, 60000 AS grid_step, 1 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped
+SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
+FROM (
+SELECT g, gi,
+  arrayCumSum(arrayPushFront(vs, 0.)) AS t,
+  arrayLastIndex(x -> isInfinite(x), t) AS inf_at,
+  arrayMap((p, x, s, j) -> if(j <= inf_at, 0., if(abs(p) >= abs(x), (p - s) + x, (x - s) + p)),
+           arrayPopBack(t), vs, arrayPopFront(t), arrayEnumerate(vs)) AS terms,
+  t[-1] + arrayCumSum(arrayPushFront(terms, 0.))[-1] AS own,
+  if(gi >= grid_n, 1., own) AS agg
+FROM (
+  SELECT grouped[num] AS g, step AS gi, arraySort((x, r) -> r, groupArray(v), groupArray(ord)) AS vs
+  FROM (
+SELECT if(is_hist, 0, sn) AS num, (y * 8.0) AS v,
+  arrayJoin(if(is_hist, [toUInt32(grid_n + 1)], range(from_step, to_step))) AS step,
+  toUInt64(sn) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, last.1 AS ts, last.2 AS y, last.3 AS stale, last.4 AS is_hist, ts + 300000 AS cover_end
+FROM (
+SELECT fingerprint, argMax((ts, y, stale, is_hist), bitShiftLeft(toUInt128(ts), 65) + bitShiftLeft(toUInt128(is_hist), 64) + toUInt128(reinterpretAsUInt64(y))) AS last
+FROM (
+SELECT fingerprint, unix_milli AS ts, value AS y, toUInt8(0) AS is_hist, reinterpretAsUInt64(value) = 9218868437227405314 AS stale
+FROM metric_samples
+WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+UNION ALL
+SELECT fingerprint, unix_milli AS ts, 0. AS y, toUInt8(1) AS is_hist, reinterpretAsUInt64(sum) = 9218868437227405314 AS stale
+FROM metric_hist_samples
+WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+)
+GROUP BY fingerprint
+)
+)
+WHERE NOT stale AND (is_hist OR (y > 0.01)) AND from_step < to_step
+)
+  )
+  GROUP BY g, gi
+)
+)
+GROUP BY g
+-- Sum with numbers Level(10, true)
+WITH 1765000000000 AS grid_start, 60000 AS grid_step, 10 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  arrayReduce('sumMap', arrayMap(g -> [g], grouped), arrayMap(g -> [toUInt32(1)], grouped)).2 AS sizes,
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (PARTS)), 0) AS hist_n
+SELECT g AS sn, arrayFlatten(arrayMap(p -> if(p.2 = p.1 + 1, [(p.1, p.3)], [(p.1, p.3), (toUInt32(p.2 - 1 + 2147483648), p.3)]), arraySort(groupArray((gi, till, agg))))) AS points
+FROM (
+SELECT g, piece.1 AS gi, piece.2 AS till, piece.3 AS vs,
+  arrayCumSum(arrayPushFront(vs, 0.)) AS t,
+  arrayLastIndex(x -> isInfinite(x), t) AS inf_at,
+  arrayMap((p, x, s, j) -> if(j <= inf_at, 0., if(abs(p) >= abs(x), (p - s) + x, (x - s) + p)),
+           arrayPopBack(t), vs, arrayPopFront(t), arrayEnumerate(vs)) AS terms,
+  t[-1] + arrayCumSum(arrayPushFront(terms, 0.))[-1] AS own,
+  if(gi >= grid_n, built, own) AS agg
+FROM (
+  SELECT g, built, arrayJoin(if(gi < 4294967295, [(gi, toUInt32(gi + 1), members)],
+    arrayMap(r -> (toUInt32(bitShiftRight(places[r[1]], 32)), toUInt32(bitAnd(places[r[-1]], 4294967295)), [members[r[1]]]),
+      arraySplit((i, o, p, x, y) -> bitShiftRight(o, 32) != bitAnd(p, 4294967295) OR reinterpretAsUInt64(x) != reinterpretAsUInt64(y),
+        arrayEnumerate(places), places, arrayShiftRight(places, 1), members, arrayShiftRight(members, 1))))) AS piece
+  FROM (
+  SELECT grouped[num] AS g, step AS gi, toFloat64(if(length(maxMapIf([shard], [ts], num = 0).1) < 2, toInt64(1764999700000), arrayMin(maxMapIf([shard], [ts], num = 0).2))) AS built, arraySort((x, r) -> r, groupArray(v), groupArray(ord)) AS members,
+    arraySort(groupArrayIf(ord, step = 4294967295)) AS places
+  FROM (
+SELECT sn AS num, (y * 8.0) AS v, shard, ts,
+  arrayJoin(multiIf(sn = 0, [toUInt32(grid_n)], sizes[grouped[sn]] = 1, [toUInt32(4294967295)], range(from_step, to_step))) AS step,
+  if(step < 4294967295, toUInt64(sn), bitShiftLeft(toUInt64(from_step), 32) + to_step) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, ts, y, stale, shard,
+  least(leadInFrame(ts, 1, toInt64(1765000540000) + 300000 + 1) OVER (PARTITION BY fingerprint ORDER BY ts, reinterpretAsUInt64(y)
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), ts + 300000) AS cover_end
+FROM (
+SELECT fingerprint, p.1 AS ts, p.2 AS y, p.3 = 1 AS stale, p.4 AS shard
+FROM (
+  SELECT kind, fingerprint, t_end, t_last, last, flags, toUInt32(_shard_num) AS row_shard
+  FROM metric_samples_60s
+  WHERE kind = 0 AND org_id = '' AND t_end > 1764999700000 AND t_end <= 1765000540000 AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0
+     OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > 1764999700000 AND t_last < 1765000540000 AND hist_n = 0
+)
+ARRAY JOIN if(kind = 0, arrayConcat(if(t_last > 0, [(t_last, last, toUInt8(reinterpretAsUInt64(last) = 9218868437227405314), toUInt32(0))], []), if(bitAnd(flags, 1) != 0, [(t_end, last, toUInt8(1), toUInt32(0))], [])), [(t_end, 0., toUInt8(0), row_shard)]) AS p
+)
+)
+WHERE NOT stale AND (sn = 0 OR (y > 0.01)) AND (sn = 0 OR from_step < to_step)
+)
+  )
+  GROUP BY g, gi
+  )
+)
+)
+GROUP BY g
+UNION ALL
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764999700000 AND unix_milli <= 1765000540000)), 0)), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
+-- Sum with numbers Level(10, false)
+WITH 1765000000000 AS grid_start, 60000 AS grid_step, 10 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  arrayReduce('sumMap', arrayMap(g -> [g], grouped), arrayMap(g -> [toUInt32(1)], grouped)).2 AS sizes,
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (PARTS)), 0) AS hist_n
+SELECT g AS sn, arrayFlatten(arrayMap(p -> if(p.2 = p.1 + 1, [(p.1, p.3)], [(p.1, p.3), (toUInt32(p.2 - 1 + 2147483648), p.3)]), arraySort(groupArray((gi, till, agg))))) AS points
+FROM (
+SELECT g, piece.1 AS gi, piece.2 AS till, piece.3 AS vs,
+  arrayCumSum(arrayPushFront(vs, 0.)) AS t,
+  arrayLastIndex(x -> isInfinite(x), t) AS inf_at,
+  arrayMap((p, x, s, j) -> if(j <= inf_at, 0., if(abs(p) >= abs(x), (p - s) + x, (x - s) + p)),
+           arrayPopBack(t), vs, arrayPopFront(t), arrayEnumerate(vs)) AS terms,
+  t[-1] + arrayCumSum(arrayPushFront(terms, 0.))[-1] AS agg
+FROM (
+  SELECT g, arrayJoin(if(gi < 4294967295, [(gi, toUInt32(gi + 1), members)],
+    arrayMap(r -> (toUInt32(bitShiftRight(places[r[1]], 32)), toUInt32(bitAnd(places[r[-1]], 4294967295)), [members[r[1]]]),
+      arraySplit((i, o, p, x, y) -> bitShiftRight(o, 32) != bitAnd(p, 4294967295) OR reinterpretAsUInt64(x) != reinterpretAsUInt64(y),
+        arrayEnumerate(places), places, arrayShiftRight(places, 1), members, arrayShiftRight(members, 1))))) AS piece
+  FROM (
+  SELECT grouped[num] AS g, step AS gi, arraySort((x, r) -> r, groupArray(v), groupArray(ord)) AS members,
+    arraySort(groupArrayIf(ord, step = 4294967295)) AS places
+  FROM (
+SELECT sn AS num, (y * 8.0) AS v,
+  arrayJoin(if(sizes[grouped[sn]] = 1, [toUInt32(4294967295)], range(from_step, to_step))) AS step,
+  if(step < 4294967295, toUInt64(sn), bitShiftLeft(toUInt64(from_step), 32) + to_step) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, ts, y, stale, shard,
+  least(leadInFrame(ts, 1, toInt64(1765000540000) + 300000 + 1) OVER (PARTITION BY fingerprint ORDER BY ts, reinterpretAsUInt64(y)
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), ts + 300000) AS cover_end
+FROM (
+SELECT fingerprint, p.1 AS ts, p.2 AS y, p.3 = 1 AS stale, p.4 AS shard
+FROM (
+  SELECT kind, fingerprint, t_end, t_last, last, flags, toUInt32(0) AS row_shard
+  FROM metric_samples_60s
+  WHERE kind = 0 AND org_id = '' AND t_end > 1764999700000 AND t_end <= 1765000540000 AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0
+)
+ARRAY JOIN arrayConcat(if(t_last > 0, [(t_last, last, toUInt8(reinterpretAsUInt64(last) = 9218868437227405314), toUInt32(0))], []), if(bitAnd(flags, 1) != 0, [(t_end, last, toUInt8(1), toUInt32(0))], [])) AS p
+)
+)
+WHERE NOT stale AND (y > 0.01) AND from_step < to_step
+)
+  )
+  GROUP BY g, gi
+  )
+)
+)
+GROUP BY g
+UNION ALL
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764999700000 AND unix_milli <= 1765000540000)), 0)), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
+-- Sum with numbers Level(1, false)
+WITH 1765000000000 AS grid_start, 60000 AS grid_step, 1 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (PARTS)), 0) AS hist_n
+SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
+FROM (
+SELECT g, gi,
+  arrayCumSum(arrayPushFront(vs, 0.)) AS t,
+  arrayLastIndex(x -> isInfinite(x), t) AS inf_at,
+  arrayMap((p, x, s, j) -> if(j <= inf_at, 0., if(abs(p) >= abs(x), (p - s) + x, (x - s) + p)),
+           arrayPopBack(t), vs, arrayPopFront(t), arrayEnumerate(vs)) AS terms,
+  t[-1] + arrayCumSum(arrayPushFront(terms, 0.))[-1] AS agg
+FROM (
+  SELECT grouped[num] AS g, step AS gi, arraySort((x, r) -> r, groupArray(v), groupArray(ord)) AS vs
+  FROM (
+SELECT sn AS num, (y * 8.0) AS v,
+  arrayJoin(range(from_step, to_step)) AS step,
+  toUInt64(sn) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, last.1 AS ts, last.2 AS y, last.3 AS stale, last.4 AS shard, ts + 300000 AS cover_end
+FROM (
+SELECT fingerprint, argMax((ts, y, stale, shard), bitShiftLeft(toUInt128(ts), 65) + toUInt128(reinterpretAsUInt64(y))) AS last
+FROM (
+SELECT fingerprint, p.1 AS ts, p.2 AS y, p.3 = 1 AS stale, p.4 AS shard
+FROM (
+  SELECT kind, fingerprint, t_end, t_last, last, flags, toUInt32(0) AS row_shard
+  FROM metric_samples_60s
+  WHERE kind = 0 AND org_id = '' AND t_end > 1764999700000 AND t_end <= 1765000000000 AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0
+)
+ARRAY JOIN arrayConcat(if(t_last > 0, [(t_last, last, toUInt8(reinterpretAsUInt64(last) = 9218868437227405314), toUInt32(0))], []), if(bitAnd(flags, 1) != 0, [(t_end, last, toUInt8(1), toUInt32(0))], [])) AS p
+)
+GROUP BY fingerprint
+)
+)
+WHERE NOT stale AND (y > 0.01) AND from_step < to_step
+)
+  )
+  GROUP BY g, gi
+)
+)
+GROUP BY g
+UNION ALL
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000)), 0)), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
+-- Max with numbers Raw(10)
+WITH 1765000000000 AS grid_start, 60000 AS grid_step, 10 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  arrayReduce('sumMap', arrayMap(g -> [g], grouped), arrayMap(g -> [toUInt32(1)], grouped)).2 AS sizes
+SELECT g AS sn, arrayFlatten(arrayMap(p -> if(p.2 = p.1 + 1, [(p.1, p.3)], [(p.1, p.3), (toUInt32(p.2 - 1 + 2147483648), p.3)]), arraySort(groupArray((gi, till, agg))))) AS points
+FROM (
+SELECT g, piece.1 AS gi, piece.2 AS till, piece.3 AS vs,
+  vs AS own,
+  if(gi >= grid_n, 1., own) AS agg
+FROM (
+  SELECT g, arrayJoin(if(gi < 4294967295, [(gi, toUInt32(gi + 1), members)],
+    arrayMap(r -> (toUInt32(bitShiftRight(places[r[1]], 32)), toUInt32(bitAnd(places[r[-1]], 4294967295)), whole[r[1]]),
+      arraySplit((i, o, p, x, y) -> bitShiftRight(o, 32) != bitAnd(p, 4294967295) OR reinterpretAsUInt64(x) != reinterpretAsUInt64(y),
+        arrayEnumerate(places), places, arrayShiftRight(places, 1), whole, arrayShiftRight(whole, 1))))) AS piece
+  FROM (
+  SELECT grouped[num] AS g, step AS gi, if(countIf(NOT isNaN(v)) = 0, argMax(v, ord), maxIf(v, NOT isNaN(v))) AS members,
+    arraySort(groupArrayIf(ord, step = 4294967295)) AS places,
+    arraySort((x, r) -> r, groupArrayIf(v, step = 4294967295), groupArrayIf(ord, step = 4294967295)) AS whole
+  FROM (
+SELECT if(is_hist, 0, sn) AS num, (y * 8.0) AS v,
+  arrayJoin(multiIf(is_hist, [toUInt32(grid_n + 1)], sizes[grouped[sn]] = 1, [toUInt32(4294967295)], range(from_step, to_step))) AS step,
+  if(step < 4294967295, toUInt64(sn), bitShiftLeft(toUInt64(from_step), 32) + to_step) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, ts, y, stale, is_hist,
+  least(leadInFrame(ts, 1, toInt64(1765000540000) + 300000 + 1) OVER (PARTITION BY fingerprint ORDER BY ts, is_hist, reinterpretAsUInt64(y)
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), ts + 300000) AS cover_end
+FROM (
+SELECT fingerprint, unix_milli AS ts, value AS y, toUInt8(0) AS is_hist, reinterpretAsUInt64(value) = 9218868437227405314 AS stale
+FROM metric_samples
+WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000540000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+UNION ALL
+SELECT fingerprint, unix_milli AS ts, 0. AS y, toUInt8(1) AS is_hist, reinterpretAsUInt64(sum) = 9218868437227405314 AS stale
+FROM metric_hist_samples
+WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000540000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+)
+)
+WHERE NOT stale AND (is_hist OR (y > 0.01)) AND from_step < to_step
+)
+  )
+  GROUP BY g, gi
+  )
+)
+)
+GROUP BY g
+-- Max with numbers Raw(1)
+WITH 1765000000000 AS grid_start, 60000 AS grid_step, 1 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped
+SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
+FROM (
+SELECT g, gi,
+  vs AS own,
+  if(gi >= grid_n, 1., own) AS agg
+FROM (
+  SELECT grouped[num] AS g, step AS gi, if(countIf(NOT isNaN(v)) = 0, argMax(v, ord), maxIf(v, NOT isNaN(v))) AS vs
+  FROM (
+SELECT if(is_hist, 0, sn) AS num, (y * 8.0) AS v,
+  arrayJoin(if(is_hist, [toUInt32(grid_n + 1)], range(from_step, to_step))) AS step,
+  toUInt64(sn) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, last.1 AS ts, last.2 AS y, last.3 AS stale, last.4 AS is_hist, ts + 300000 AS cover_end
+FROM (
+SELECT fingerprint, argMax((ts, y, stale, is_hist), bitShiftLeft(toUInt128(ts), 65) + bitShiftLeft(toUInt128(is_hist), 64) + toUInt128(reinterpretAsUInt64(y))) AS last
+FROM (
+SELECT fingerprint, unix_milli AS ts, value AS y, toUInt8(0) AS is_hist, reinterpretAsUInt64(value) = 9218868437227405314 AS stale
+FROM metric_samples
+WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+UNION ALL
+SELECT fingerprint, unix_milli AS ts, 0. AS y, toUInt8(1) AS is_hist, reinterpretAsUInt64(sum) = 9218868437227405314 AS stale
+FROM metric_hist_samples
+WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+)
+GROUP BY fingerprint
+)
+)
+WHERE NOT stale AND (is_hist OR (y > 0.01)) AND from_step < to_step
+)
+  )
+  GROUP BY g, gi
+)
+)
+GROUP BY g
+-- Max with numbers Level(10, true)
+WITH 1765000000000 AS grid_start, 60000 AS grid_step, 10 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  arrayReduce('sumMap', arrayMap(g -> [g], grouped), arrayMap(g -> [toUInt32(1)], grouped)).2 AS sizes,
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (PARTS)), 0) AS hist_n
+SELECT g AS sn, arrayFlatten(arrayMap(p -> if(p.2 = p.1 + 1, [(p.1, p.3)], [(p.1, p.3), (toUInt32(p.2 - 1 + 2147483648), p.3)]), arraySort(groupArray((gi, till, agg))))) AS points
+FROM (
+SELECT g, piece.1 AS gi, piece.2 AS till, piece.3 AS vs,
+  vs AS own,
+  if(gi >= grid_n, built, own) AS agg
+FROM (
+  SELECT g, built, arrayJoin(if(gi < 4294967295, [(gi, toUInt32(gi + 1), members)],
+    arrayMap(r -> (toUInt32(bitShiftRight(places[r[1]], 32)), toUInt32(bitAnd(places[r[-1]], 4294967295)), whole[r[1]]),
+      arraySplit((i, o, p, x, y) -> bitShiftRight(o, 32) != bitAnd(p, 4294967295) OR reinterpretAsUInt64(x) != reinterpretAsUInt64(y),
+        arrayEnumerate(places), places, arrayShiftRight(places, 1), whole, arrayShiftRight(whole, 1))))) AS piece
+  FROM (
+  SELECT grouped[num] AS g, step AS gi, toFloat64(if(length(maxMapIf([shard], [ts], num = 0).1) < 2, toInt64(1764999700000), arrayMin(maxMapIf([shard], [ts], num = 0).2))) AS built, if(countIf(NOT isNaN(v)) = 0, argMax(v, ord), maxIf(v, NOT isNaN(v))) AS members,
+    arraySort(groupArrayIf(ord, step = 4294967295)) AS places,
+    arraySort((x, r) -> r, groupArrayIf(v, step = 4294967295), groupArrayIf(ord, step = 4294967295)) AS whole
+  FROM (
+SELECT sn AS num, (y * 8.0) AS v, shard, ts,
+  arrayJoin(multiIf(sn = 0, [toUInt32(grid_n)], sizes[grouped[sn]] = 1, [toUInt32(4294967295)], range(from_step, to_step))) AS step,
+  if(step < 4294967295, toUInt64(sn), bitShiftLeft(toUInt64(from_step), 32) + to_step) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, ts, y, stale, shard,
+  least(leadInFrame(ts, 1, toInt64(1765000540000) + 300000 + 1) OVER (PARTITION BY fingerprint ORDER BY ts, reinterpretAsUInt64(y)
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), ts + 300000) AS cover_end
+FROM (
+SELECT fingerprint, p.1 AS ts, p.2 AS y, p.3 = 1 AS stale, p.4 AS shard
+FROM (
+  SELECT kind, fingerprint, t_end, t_last, last, flags, toUInt32(_shard_num) AS row_shard
+  FROM metric_samples_60s
+  WHERE kind = 0 AND org_id = '' AND t_end > 1764999700000 AND t_end <= 1765000540000 AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0
+     OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > 1764999700000 AND t_last < 1765000540000 AND hist_n = 0
+)
+ARRAY JOIN if(kind = 0, arrayConcat(if(t_last > 0, [(t_last, last, toUInt8(reinterpretAsUInt64(last) = 9218868437227405314), toUInt32(0))], []), if(bitAnd(flags, 1) != 0, [(t_end, last, toUInt8(1), toUInt32(0))], [])), [(t_end, 0., toUInt8(0), row_shard)]) AS p
+)
+)
+WHERE NOT stale AND (sn = 0 OR (y > 0.01)) AND (sn = 0 OR from_step < to_step)
+)
+  )
+  GROUP BY g, gi
+  )
+)
+)
+GROUP BY g
+UNION ALL
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764999700000 AND unix_milli <= 1765000540000)), 0)), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
+-- Max with numbers Level(10, false)
+WITH 1765000000000 AS grid_start, 60000 AS grid_step, 10 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  arrayReduce('sumMap', arrayMap(g -> [g], grouped), arrayMap(g -> [toUInt32(1)], grouped)).2 AS sizes,
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (PARTS)), 0) AS hist_n
+SELECT g AS sn, arrayFlatten(arrayMap(p -> if(p.2 = p.1 + 1, [(p.1, p.3)], [(p.1, p.3), (toUInt32(p.2 - 1 + 2147483648), p.3)]), arraySort(groupArray((gi, till, agg))))) AS points
+FROM (
+SELECT g, piece.1 AS gi, piece.2 AS till, piece.3 AS vs,
+  vs AS agg
+FROM (
+  SELECT g, arrayJoin(if(gi < 4294967295, [(gi, toUInt32(gi + 1), members)],
+    arrayMap(r -> (toUInt32(bitShiftRight(places[r[1]], 32)), toUInt32(bitAnd(places[r[-1]], 4294967295)), whole[r[1]]),
+      arraySplit((i, o, p, x, y) -> bitShiftRight(o, 32) != bitAnd(p, 4294967295) OR reinterpretAsUInt64(x) != reinterpretAsUInt64(y),
+        arrayEnumerate(places), places, arrayShiftRight(places, 1), whole, arrayShiftRight(whole, 1))))) AS piece
+  FROM (
+  SELECT grouped[num] AS g, step AS gi, if(countIf(NOT isNaN(v)) = 0, argMax(v, ord), maxIf(v, NOT isNaN(v))) AS members,
+    arraySort(groupArrayIf(ord, step = 4294967295)) AS places,
+    arraySort((x, r) -> r, groupArrayIf(v, step = 4294967295), groupArrayIf(ord, step = 4294967295)) AS whole
+  FROM (
+SELECT sn AS num, (y * 8.0) AS v,
+  arrayJoin(if(sizes[grouped[sn]] = 1, [toUInt32(4294967295)], range(from_step, to_step))) AS step,
+  if(step < 4294967295, toUInt64(sn), bitShiftLeft(toUInt64(from_step), 32) + to_step) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, ts, y, stale, shard,
+  least(leadInFrame(ts, 1, toInt64(1765000540000) + 300000 + 1) OVER (PARTITION BY fingerprint ORDER BY ts, reinterpretAsUInt64(y)
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), ts + 300000) AS cover_end
+FROM (
+SELECT fingerprint, p.1 AS ts, p.2 AS y, p.3 = 1 AS stale, p.4 AS shard
+FROM (
+  SELECT kind, fingerprint, t_end, t_last, last, flags, toUInt32(0) AS row_shard
+  FROM metric_samples_60s
+  WHERE kind = 0 AND org_id = '' AND t_end > 1764999700000 AND t_end <= 1765000540000 AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0
+)
+ARRAY JOIN arrayConcat(if(t_last > 0, [(t_last, last, toUInt8(reinterpretAsUInt64(last) = 9218868437227405314), toUInt32(0))], []), if(bitAnd(flags, 1) != 0, [(t_end, last, toUInt8(1), toUInt32(0))], [])) AS p
+)
+)
+WHERE NOT stale AND (y > 0.01) AND from_step < to_step
+)
+  )
+  GROUP BY g, gi
+  )
+)
+)
+GROUP BY g
+UNION ALL
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764999700000 AND unix_milli <= 1765000540000)), 0)), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
+-- Max with numbers Level(1, false)
+WITH 1765000000000 AS grid_start, 60000 AS grid_step, 1 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (PARTS)), 0) AS hist_n
+SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
+FROM (
+SELECT g, gi,
+  vs AS agg
+FROM (
+  SELECT grouped[num] AS g, step AS gi, if(countIf(NOT isNaN(v)) = 0, argMax(v, ord), maxIf(v, NOT isNaN(v))) AS vs
+  FROM (
+SELECT sn AS num, (y * 8.0) AS v,
+  arrayJoin(range(from_step, to_step)) AS step,
+  toUInt64(sn) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, last.1 AS ts, last.2 AS y, last.3 AS stale, last.4 AS shard, ts + 300000 AS cover_end
+FROM (
+SELECT fingerprint, argMax((ts, y, stale, shard), bitShiftLeft(toUInt128(ts), 65) + toUInt128(reinterpretAsUInt64(y))) AS last
+FROM (
+SELECT fingerprint, p.1 AS ts, p.2 AS y, p.3 = 1 AS stale, p.4 AS shard
+FROM (
+  SELECT kind, fingerprint, t_end, t_last, last, flags, toUInt32(0) AS row_shard
+  FROM metric_samples_60s
+  WHERE kind = 0 AND org_id = '' AND t_end > 1764999700000 AND t_end <= 1765000000000 AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0
+)
+ARRAY JOIN arrayConcat(if(t_last > 0, [(t_last, last, toUInt8(reinterpretAsUInt64(last) = 9218868437227405314), toUInt32(0))], []), if(bitAnd(flags, 1) != 0, [(t_end, last, toUInt8(1), toUInt32(0))], [])) AS p
+)
+GROUP BY fingerprint
+)
+)
+WHERE NOT stale AND (y > 0.01) AND from_step < to_step
+)
+  )
+  GROUP BY g, gi
+)
+)
+GROUP BY g
+UNION ALL
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000)), 0)), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
+-- Count with numbers Raw(10)
+WITH 1765000000000 AS grid_start, 60000 AS grid_step, 10 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  arrayReduce('sumMap', arrayMap(g -> [g], grouped), arrayMap(g -> [toUInt32(1)], grouped)).2 AS sizes
+SELECT g AS sn, arrayFlatten(arrayMap(p -> if(p.2 = p.1 + 1, [(p.1, p.3)], [(p.1, p.3), (toUInt32(p.2 - 1 + 2147483648), p.3)]), arraySort(groupArray((gi, till, agg))))) AS points
+FROM (
+SELECT g, piece.1 AS gi, piece.2 AS till, piece.3 AS vs,
+  toFloat64(vs) AS own,
+  if(gi >= grid_n, 1., own) AS agg
+FROM (
+  SELECT g, arrayJoin(if(gi < 4294967295, [(gi, toUInt32(gi + 1), members)],
+    arrayMap(r -> (toUInt32(bitShiftRight(places[r[1]], 32)), toUInt32(bitAnd(places[r[-1]], 4294967295)), toUInt64(1)),
+      arraySplit((i, o, p, x, y) -> bitShiftRight(o, 32) != bitAnd(p, 4294967295) OR reinterpretAsUInt64(x) != reinterpretAsUInt64(y),
+        arrayEnumerate(places), places, arrayShiftRight(places, 1), whole, arrayShiftRight(whole, 1))))) AS piece
+  FROM (
+  SELECT grouped[num] AS g, step AS gi, count() AS members,
+    arraySort(groupArrayIf(ord, step = 4294967295)) AS places,
+    arraySort((x, r) -> r, groupArrayIf(v, step = 4294967295), groupArrayIf(ord, step = 4294967295)) AS whole
+  FROM (
+SELECT if(is_hist, 0, sn) AS num, 1. AS v,
+  arrayJoin(multiIf(is_hist, [toUInt32(grid_n + 1)], sizes[grouped[sn]] = 1, [toUInt32(4294967295)], range(from_step, to_step))) AS step,
+  if(step < 4294967295, toUInt64(sn), bitShiftLeft(toUInt64(from_step), 32) + to_step) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, ts, y, stale, is_hist,
+  least(leadInFrame(ts, 1, toInt64(1765000540000) + 300000 + 1) OVER (PARTITION BY fingerprint ORDER BY ts, is_hist, reinterpretAsUInt64(y)
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), ts + 300000) AS cover_end
+FROM (
+SELECT fingerprint, unix_milli AS ts, value AS y, toUInt8(0) AS is_hist, reinterpretAsUInt64(value) = 9218868437227405314 AS stale
+FROM metric_samples
+WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000540000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+UNION ALL
+SELECT fingerprint, unix_milli AS ts, 0. AS y, toUInt8(1) AS is_hist, reinterpretAsUInt64(sum) = 9218868437227405314 AS stale
+FROM metric_hist_samples
+WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000540000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+)
+)
+WHERE NOT stale AND (is_hist OR (y > 0.01)) AND from_step < to_step
+)
+  )
+  GROUP BY g, gi
+  )
+)
+)
+GROUP BY g
+-- Count with numbers Raw(1)
+WITH 1765000000000 AS grid_start, 60000 AS grid_step, 1 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped
+SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
+FROM (
+SELECT g, gi,
+  toFloat64(vs) AS own,
+  if(gi >= grid_n, 1., own) AS agg
+FROM (
+  SELECT grouped[num] AS g, step AS gi, count() AS vs
+  FROM (
+SELECT if(is_hist, 0, sn) AS num, 1. AS v,
+  arrayJoin(if(is_hist, [toUInt32(grid_n + 1)], range(from_step, to_step))) AS step,
+  toUInt64(sn) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, last.1 AS ts, last.2 AS y, last.3 AS stale, last.4 AS is_hist, ts + 300000 AS cover_end
+FROM (
+SELECT fingerprint, argMax((ts, y, stale, is_hist), bitShiftLeft(toUInt128(ts), 65) + bitShiftLeft(toUInt128(is_hist), 64) + toUInt128(reinterpretAsUInt64(y))) AS last
+FROM (
+SELECT fingerprint, unix_milli AS ts, value AS y, toUInt8(0) AS is_hist, reinterpretAsUInt64(value) = 9218868437227405314 AS stale
+FROM metric_samples
+WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+UNION ALL
+SELECT fingerprint, unix_milli AS ts, 0. AS y, toUInt8(1) AS is_hist, reinterpretAsUInt64(sum) = 9218868437227405314 AS stale
+FROM metric_hist_samples
+WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+)
+GROUP BY fingerprint
+)
+)
+WHERE NOT stale AND (is_hist OR (y > 0.01)) AND from_step < to_step
+)
+  )
+  GROUP BY g, gi
+)
+)
+GROUP BY g
+-- Count with numbers Level(10, true)
+WITH 1765000000000 AS grid_start, 60000 AS grid_step, 10 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  arrayReduce('sumMap', arrayMap(g -> [g], grouped), arrayMap(g -> [toUInt32(1)], grouped)).2 AS sizes,
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (PARTS)), 0) AS hist_n
+SELECT g AS sn, arrayFlatten(arrayMap(p -> if(p.2 = p.1 + 1, [(p.1, p.3)], [(p.1, p.3), (toUInt32(p.2 - 1 + 2147483648), p.3)]), arraySort(groupArray((gi, till, agg))))) AS points
+FROM (
+SELECT g, piece.1 AS gi, piece.2 AS till, piece.3 AS vs,
+  toFloat64(vs) AS own,
+  if(gi >= grid_n, built, own) AS agg
+FROM (
+  SELECT g, built, arrayJoin(if(gi < 4294967295, [(gi, toUInt32(gi + 1), members)],
+    arrayMap(r -> (toUInt32(bitShiftRight(places[r[1]], 32)), toUInt32(bitAnd(places[r[-1]], 4294967295)), toUInt64(1)),
+      arraySplit((i, o, p, x, y) -> bitShiftRight(o, 32) != bitAnd(p, 4294967295) OR reinterpretAsUInt64(x) != reinterpretAsUInt64(y),
+        arrayEnumerate(places), places, arrayShiftRight(places, 1), whole, arrayShiftRight(whole, 1))))) AS piece
+  FROM (
+  SELECT grouped[num] AS g, step AS gi, toFloat64(if(length(maxMapIf([shard], [ts], num = 0).1) < 2, toInt64(1764999700000), arrayMin(maxMapIf([shard], [ts], num = 0).2))) AS built, count() AS members,
+    arraySort(groupArrayIf(ord, step = 4294967295)) AS places,
+    arraySort((x, r) -> r, groupArrayIf(v, step = 4294967295), groupArrayIf(ord, step = 4294967295)) AS whole
+  FROM (
+SELECT sn AS num, 1. AS v, shard, ts,
+  arrayJoin(multiIf(sn = 0, [toUInt32(grid_n)], sizes[grouped[sn]] = 1, [toUInt32(4294967295)], range(from_step, to_step))) AS step,
+  if(step < 4294967295, toUInt64(sn), bitShiftLeft(toUInt64(from_step), 32) + to_step) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, ts, y, stale, shard,
+  least(leadInFrame(ts, 1, toInt64(1765000540000) + 300000 + 1) OVER (PARTITION BY fingerprint ORDER BY ts, reinterpretAsUInt64(y)
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), ts + 300000) AS cover_end
+FROM (
+SELECT fingerprint, p.1 AS ts, p.2 AS y, p.3 = 1 AS stale, p.4 AS shard
+FROM (
+  SELECT kind, fingerprint, t_end, t_last, last, flags, toUInt32(_shard_num) AS row_shard
+  FROM metric_samples_60s
+  WHERE kind = 0 AND org_id = '' AND t_end > 1764999700000 AND t_end <= 1765000540000 AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0
+     OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > 1764999700000 AND t_last < 1765000540000 AND hist_n = 0
+)
+ARRAY JOIN if(kind = 0, arrayConcat(if(t_last > 0, [(t_last, last, toUInt8(reinterpretAsUInt64(last) = 9218868437227405314), toUInt32(0))], []), if(bitAnd(flags, 1) != 0, [(t_end, last, toUInt8(1), toUInt32(0))], [])), [(t_end, 0., toUInt8(0), row_shard)]) AS p
+)
+)
+WHERE NOT stale AND (sn = 0 OR (y > 0.01)) AND (sn = 0 OR from_step < to_step)
+)
+  )
+  GROUP BY g, gi
+  )
+)
+)
+GROUP BY g
+UNION ALL
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764999700000 AND unix_milli <= 1765000540000)), 0)), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
+-- Count with numbers Level(10, false)
+WITH 1765000000000 AS grid_start, 60000 AS grid_step, 10 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  arrayReduce('sumMap', arrayMap(g -> [g], grouped), arrayMap(g -> [toUInt32(1)], grouped)).2 AS sizes,
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (PARTS)), 0) AS hist_n
+SELECT g AS sn, arrayFlatten(arrayMap(p -> if(p.2 = p.1 + 1, [(p.1, p.3)], [(p.1, p.3), (toUInt32(p.2 - 1 + 2147483648), p.3)]), arraySort(groupArray((gi, till, agg))))) AS points
+FROM (
+SELECT g, piece.1 AS gi, piece.2 AS till, piece.3 AS vs,
+  toFloat64(vs) AS agg
+FROM (
+  SELECT g, arrayJoin(if(gi < 4294967295, [(gi, toUInt32(gi + 1), members)],
+    arrayMap(r -> (toUInt32(bitShiftRight(places[r[1]], 32)), toUInt32(bitAnd(places[r[-1]], 4294967295)), toUInt64(1)),
+      arraySplit((i, o, p, x, y) -> bitShiftRight(o, 32) != bitAnd(p, 4294967295) OR reinterpretAsUInt64(x) != reinterpretAsUInt64(y),
+        arrayEnumerate(places), places, arrayShiftRight(places, 1), whole, arrayShiftRight(whole, 1))))) AS piece
+  FROM (
+  SELECT grouped[num] AS g, step AS gi, count() AS members,
+    arraySort(groupArrayIf(ord, step = 4294967295)) AS places,
+    arraySort((x, r) -> r, groupArrayIf(v, step = 4294967295), groupArrayIf(ord, step = 4294967295)) AS whole
+  FROM (
+SELECT sn AS num, 1. AS v,
+  arrayJoin(if(sizes[grouped[sn]] = 1, [toUInt32(4294967295)], range(from_step, to_step))) AS step,
+  if(step < 4294967295, toUInt64(sn), bitShiftLeft(toUInt64(from_step), 32) + to_step) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, ts, y, stale, shard,
+  least(leadInFrame(ts, 1, toInt64(1765000540000) + 300000 + 1) OVER (PARTITION BY fingerprint ORDER BY ts, reinterpretAsUInt64(y)
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), ts + 300000) AS cover_end
+FROM (
+SELECT fingerprint, p.1 AS ts, p.2 AS y, p.3 = 1 AS stale, p.4 AS shard
+FROM (
+  SELECT kind, fingerprint, t_end, t_last, last, flags, toUInt32(0) AS row_shard
+  FROM metric_samples_60s
+  WHERE kind = 0 AND org_id = '' AND t_end > 1764999700000 AND t_end <= 1765000540000 AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0
+)
+ARRAY JOIN arrayConcat(if(t_last > 0, [(t_last, last, toUInt8(reinterpretAsUInt64(last) = 9218868437227405314), toUInt32(0))], []), if(bitAnd(flags, 1) != 0, [(t_end, last, toUInt8(1), toUInt32(0))], [])) AS p
+)
+)
+WHERE NOT stale AND (y > 0.01) AND from_step < to_step
+)
+  )
+  GROUP BY g, gi
+  )
+)
+)
+GROUP BY g
+UNION ALL
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764999700000 AND unix_milli <= 1765000540000)), 0)), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
+-- Count with numbers Level(1, false)
+WITH 1765000000000 AS grid_start, 60000 AS grid_step, 1 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (PARTS)), 0) AS hist_n
+SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
+FROM (
+SELECT g, gi,
+  toFloat64(vs) AS agg
+FROM (
+  SELECT grouped[num] AS g, step AS gi, count() AS vs
+  FROM (
+SELECT sn AS num, 1. AS v,
+  arrayJoin(range(from_step, to_step)) AS step,
+  toUInt64(sn) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, last.1 AS ts, last.2 AS y, last.3 AS stale, last.4 AS shard, ts + 300000 AS cover_end
+FROM (
+SELECT fingerprint, argMax((ts, y, stale, shard), bitShiftLeft(toUInt128(ts), 65) + toUInt128(reinterpretAsUInt64(y))) AS last
+FROM (
+SELECT fingerprint, p.1 AS ts, p.2 AS y, p.3 = 1 AS stale, p.4 AS shard
+FROM (
+  SELECT kind, fingerprint, t_end, t_last, last, flags, toUInt32(0) AS row_shard
+  FROM metric_samples_60s
+  WHERE kind = 0 AND org_id = '' AND t_end > 1764999700000 AND t_end <= 1765000000000 AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0
+)
+ARRAY JOIN arrayConcat(if(t_last > 0, [(t_last, last, toUInt8(reinterpretAsUInt64(last) = 9218868437227405314), toUInt32(0))], []), if(bitAnd(flags, 1) != 0, [(t_end, last, toUInt8(1), toUInt32(0))], [])) AS p
+)
+GROUP BY fingerprint
+)
+)
+WHERE NOT stale AND (y > 0.01) AND from_step < to_step
+)
+  )
+  GROUP BY g, gi
+)
+)
+GROUP BY g
+UNION ALL
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000)), 0)), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
