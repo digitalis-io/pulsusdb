@@ -5000,9 +5000,8 @@ enum PcMode {
 }
 
 /// The three sections' records: `(cut, band, instant)`. In `Reference`
-/// mode each line's series count and digest are main's reference
-/// answer's (in process on a range grid, pushed on an instant), the rest
-/// the pushed run's.
+/// mode each line's series count and digest are the reference answer's,
+/// worked out in process, the rest the pushed run's.
 async fn pc_record(mode: PcMode) -> (String, String, String) {
     let dbs = pc_databases().await;
     let end = dbs.end;
@@ -5022,9 +5021,9 @@ async fn pc_record(mode: PcMode) -> (String, String, String) {
                 out,
             };
             let mut out = run(case, org, true, None, None, false).await;
-            // r6: a one-point tail is main's statement, so its reference
-            // is main pushed; a range grid's is main in process.
-            if mode == PcMode::Reference && !case.tail {
+            // The reference is the answer worked out in process, a tail's of
+            // one step too: it ends where the level does (step P8d).
+            if mode == PcMode::Reference {
                 let reference = run(case, org, false, None, None, false).await;
                 (out.series, out.digest) = (reference.series, reference.digest);
             }
@@ -5070,7 +5069,8 @@ async fn pc_record(mode: PcMode) -> (String, String, String) {
             all
         })
         .await;
-        // T-Pcut-11: main pushed is the reference, so one run each.
+        // T-Pcut-11: an instant's reference is the one worked out in process
+        // too, which is answered as of the built time (step P8d).
         let instant_cases = PC_INSTANTS.map(|(id, query)| PcCase {
             id,
             query,
@@ -5078,11 +5078,16 @@ async fn pc_record(mode: PcMode) -> (String, String, String) {
             tail: false,
         });
         let instant_ran = cc_side_by_side(&cc_requests(&instant_cases), async |(case, org)| {
+            let mut out = run(case, org, true, None, None, true).await;
+            if mode == PcMode::Reference {
+                let reference = run(case, org, false, None, None, false).await;
+                (out.series, out.digest) = (reference.series, reference.digest);
+            }
             vec![PcRan {
                 id: case.id,
                 org,
                 cap: None,
-                out: run(case, org, true, None, None, true).await,
+                out,
             }]
         })
         .await;
@@ -5176,12 +5181,12 @@ cut\tcee\t''\tok\t0\t2\t1\tb7baa855e73839e5\n\
 cut\tcee\t't2'\tok\t0\t2\t1\tb7baa855e73839e5\n\
 cut\tcdead\t''\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
 cut\tcdead\t't2'\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
-cut\tc12tail\t''\tok\t0\t1\t1\t82d43e36d0b240f5\n\
-cut\tc12tail\t't2'\tok\t0\t1\t1\t82d43e36d0b240f5\n\
+cut\tc12tail\t''\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
+cut\tc12tail\t't2'\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
 cut\tc12ctail\t''\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
 cut\tc12ctail\t't2'\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
-cut\tc1hctail\t''\tok\t6\t1\t6\te1001f78073c061d\n\
-cut\tc1hctail\t't2'\tok\t7\t1\t7\ta7f95a04877d0c42\n\
+cut\tc1hctail\t''\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
+cut\tc1hctail\t't2'\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
 cut\tcjtail\t''\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
 cut\tcjtail\t't2'\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
 cut\tc12p5tail\t''\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
@@ -5247,13 +5252,13 @@ full\tc27j\t''\tok\t1\t1\t1\td9c3702489b671de\tseries_resolution,rollup_route,se
 full\tc27j\t't2'\tok\t1\t1\t1\t74da62ce6c2a69ce\tseries_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate\n\
 full\tc27ee\t''\tok\t0\t0\t1\t0d1e9f7facc939cd\tseries_resolution,rollup_route\n\
 full\tc27ee\t't2'\tok\t0\t0\t1\t0d1e9f7facc939cd\tseries_resolution,rollup_route\n\
-cut\tc27\t''\tok\t1\t1\t1\t2a5affd699f06fab\tseries_resolution,rollup_route,pushed_aggregate\n\
-cut\tc27\t't2'\tok\t1\t1\t1\t60dbb52803e6d4fa\tseries_resolution,rollup_route,pushed_aggregate\n\
-cut\tc27or\t''\tok\t1\t1\t1\t2a5affd699f06fab\tseries_resolution,rollup_route,pushed_aggregate\n\
-cut\tc27or\t't2'\tok\t1\t1\t1\t60dbb52803e6d4fa\tseries_resolution,rollup_route,pushed_aggregate\n\
-cut\tc27miss\t''\tok\t1\t1\t1\t2a5affd699f06fab\tseries_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route\n\
-cut\tc27miss\t't2'\tok\t1\t1\t1\t60dbb52803e6d4fa\tseries_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route\n\
-cut\tc27j\t''\tok\t1\t1\t1\td9c3702489b671de\tseries_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate\n\
+cut\tc27\t''\tok\t1\t1\t1\t038f73a80a28223b\tseries_resolution,rollup_route,pushed_aggregate\n\
+cut\tc27\t't2'\tok\t1\t1\t1\tea630b6f3a748c97\tseries_resolution,rollup_route,pushed_aggregate\n\
+cut\tc27or\t''\tok\t1\t1\t1\t038f73a80a28223b\tseries_resolution,rollup_route,pushed_aggregate\n\
+cut\tc27or\t't2'\tok\t1\t1\t1\tea630b6f3a748c97\tseries_resolution,rollup_route,pushed_aggregate\n\
+cut\tc27miss\t''\tok\t1\t1\t1\t038f73a80a28223b\tseries_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route\n\
+cut\tc27miss\t't2'\tok\t1\t1\t1\tea630b6f3a748c97\tseries_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route\n\
+cut\tc27j\t''\tok\t1\t1\t1\t9814b9017ed2122a\tseries_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate\n\
 cut\tc27j\t't2'\tok\t1\t1\t1\t74da62ce6c2a69ce\tseries_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate\n\
 cut\tc27ee\t''\tok\t0\t0\t1\t0d1e9f7facc939cd\tseries_resolution,rollup_route\n\
 cut\tc27ee\t't2'\tok\t0\t0\t1\t0d1e9f7facc939cd\tseries_resolution,rollup_route\n\
@@ -5284,11 +5289,11 @@ async fn t_pcut_6_the_text_band_takes_mains_next_route() {
     cc_compare(band, PC_BAND_WANT, "T-Pcut-6");
 }
 
-/// **T-Pcut-11**: an instant on a lagging level keeps main pushed's answer,
-/// charge, statements and stages; no node is declined for listing no
-/// series.
+/// **T-Pcut-11**: an instant on a lagging level is answered as of the built
+/// time, as main in process answers it (step P8d), at main pushed's charge,
+/// statements and stages; no node is declined for listing no series.
 #[tokio::test(flavor = "multi_thread")]
-async fn t_pcut_11_an_instant_keeps_mains_answer() {
+async fn t_pcut_11_an_instant_is_answered_as_of_the_built_time() {
     if skipping() {
         return;
     }
@@ -10525,9 +10530,11 @@ fn p4b_declared(db: &str, id: &str, org: &str) -> Option<(u64, usize)> {
         "b7" => (5, 2),
         "b8" => (if cut { 1_575 } else { 1_868 }, 2),
         "b14" => (if cut { 4_683 } else { 4_824 }, 2),
-        "b2tail" => (if cut { 0 } else { 16 }, 1),
-        "b13tail" | "b5tail" => (if cut { 0 } else { 4 }, 1),
-        "b4gaptail" => (4, 1),
+        // Issue #989 step P8d: a plain metric at one step is charged a point a
+        // group, as over several steps.
+        "b2tail" | "b13tail" => (if cut { 0 } else { 1 }, 1),
+        "b5tail" => (if cut { 0 } else { 4 }, 1),
+        "b4gaptail" => (3, 1),
         "b2one" | "b11" => (1, 1),
         "b11i" => (4, 1),
         // Issue #989 step P8a: its aggregate over `rate` is charged its runs.
