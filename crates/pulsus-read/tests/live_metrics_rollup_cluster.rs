@@ -4929,16 +4929,16 @@ full\tc12band\t''\tmax_samples 23\tMetricSamples { cap: 23 }\n\
 full\tc12band\t't2'\tok\t28\t1\t7\tab6bbb65b5b2a7b3\trollup_lattice,series_resolution,rollup_route,pushed_aggregate\n\
 full\tc12band\t't2'\tmax_samples 28\tok\n\
 full\tc12band\t't2'\tmax_samples 27\tMetricSamples { cap: 27 }\n\
-full\tc12hdrop\t''\tok\t1443\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+full\tc12hdrop\t''\tok\t1443\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: Operator],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
 full\tc12hdrop\t''\tmax_samples 1443\tok\n\
 full\tc12hdrop\t''\tmax_samples 1442\tMetricSamples { cap: 1442 }\n\
-full\tc12hdrop\t't2'\tok\t1443\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+full\tc12hdrop\t't2'\tok\t1443\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: Operator],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
 full\tc12hdrop\t't2'\tmax_samples 1443\tok\n\
 full\tc12hdrop\t't2'\tmax_samples 1442\tMetricSamples { cap: 1442 }\n\
-full\tc12htry2\t''\tok\t1443\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+full\tc12htry2\t''\tok\t1443\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: Operator],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
 full\tc12htry2\t''\tmax_samples 1443\tok\n\
 full\tc12htry2\t''\tmax_samples 1442\tMetricSamples { cap: 1442 }\n\
-full\tc12htry2\t't2'\tok\t1443\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+full\tc12htry2\t't2'\tok\t1443\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: Operator],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
 full\tc12htry2\t't2'\tmax_samples 1443\tok\n\
 full\tc12htry2\t't2'\tmax_samples 1442\tMetricSamples { cap: 1442 }\n\
 cut\tc12band\t''\tok\t24\t1\t6\t3618ae8a47a76daa\trollup_lattice,series_resolution,rollup_route,pushed_aggregate\n\
@@ -4947,16 +4947,16 @@ cut\tc12band\t''\tmax_samples 23\tMetricSamples { cap: 23 }\n\
 cut\tc12band\t't2'\tok\t28\t1\t7\t4623a7d6ebab30db\trollup_lattice,series_resolution,rollup_route,pushed_aggregate\n\
 cut\tc12band\t't2'\tmax_samples 28\tok\n\
 cut\tc12band\t't2'\tmax_samples 27\tMetricSamples { cap: 27 }\n\
-cut\tc12hdrop\t''\tok\t1443\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+cut\tc12hdrop\t''\tok\t1443\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: Operator],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
 cut\tc12hdrop\t''\tmax_samples 1443\tok\n\
 cut\tc12hdrop\t''\tmax_samples 1442\tMetricSamples { cap: 1442 }\n\
-cut\tc12hdrop\t't2'\tok\t1443\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+cut\tc12hdrop\t't2'\tok\t1443\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: Operator],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
 cut\tc12hdrop\t't2'\tmax_samples 1443\tok\n\
 cut\tc12hdrop\t't2'\tmax_samples 1442\tMetricSamples { cap: 1442 }\n\
-cut\tc12htry2\t''\tok\t1443\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+cut\tc12htry2\t''\tok\t1443\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: Operator],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
 cut\tc12htry2\t''\tmax_samples 1443\tok\n\
 cut\tc12htry2\t''\tmax_samples 1442\tMetricSamples { cap: 1442 }\n\
-cut\tc12htry2\t't2'\tok\t1443\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+cut\tc12htry2\t't2'\tok\t1443\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: Operator],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
 cut\tc12htry2\t't2'\tmax_samples 1443\tok\n\
 cut\tc12htry2\t't2'\tmax_samples 1442\tMetricSamples { cap: 1442 }\n\
 ";
@@ -5051,7 +5051,9 @@ async fn regenerate_p3cut_lines() {
 // for the cases whose aggregate over `rate` stands by itself, which step
 // P8a sends with its series beside it at every cap: their charges,
 // statements and stages were recorded again there, with every answer the
-// base's but `late12`'s at cap 1 (T-P3b-2b).
+// base's but `late12`'s at cap 1 (T-P3b-2b). Step P7a: `12h` asks its read in
+// as an operation, whose reason is `Operator`, and `FFg`'s text has its test
+// inside `identity(…)`, ten bytes more.
 
 /// The database a P3b case reads.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -14670,13 +14672,18 @@ fn p9_parts<'b>(block: &'b str, prefix: &str) -> Vec<&'b str> {
 
 /// Whether `change` is `base` but for the aggregates over `rate`, which step
 /// P8a writes: each is one part for one, called `other` or a raw push in the
-/// base's lines; and but for the explain's line for an aggregate over an
-/// aggregate, which the base read in without a word.
+/// base's lines; but for the explain's line for an aggregate over an
+/// aggregate, which the base read in without a word; and but for the reason of
+/// the one read in, which step P7a's questions ask as an operation.
 fn p9_alike_beside_ranges(base: &[&str], change: &[&str]) -> bool {
     let mut left = base.to_vec();
     let mut ranges = 0;
     for part in change {
-        match left.iter().position(|before| before == part) {
+        let asked_of_base = part.replace("declined: Operator", "declined: RangeFunction");
+        let found = left
+            .iter()
+            .position(|before| before == part || **before == asked_of_base);
+        match found {
             Some(at) => drop(left.remove(at)),
             None if part.contains(" range push:") => ranges += 1,
             None if part.ends_with("pushed_aggregate\tdeclined: Aggregation") => {}

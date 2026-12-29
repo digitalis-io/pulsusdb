@@ -979,15 +979,20 @@ async fn engines(bootstrap: ChClient, client: ChClient, db: &str, end_ms: i64) -
     ));
     cache.refresh().await.expect("refresh");
     assert!(cache.is_warm());
+    // The range functions still read in beside a pushed one are experimental.
+    let config = || MetricsConfig {
+        experimental_functions: true,
+        ..engine_config(db)
+    };
     let pushed = MetricsEngine::new(
         ChClient::new(test_config(db)).await.expect("connect"),
         Arc::clone(&cache),
-        engine_config(db),
+        config(),
     );
     let unpushed = MetricsEngine::new(
         ChClient::new(test_config(db)).await.expect("connect"),
         Arc::clone(&cache),
-        engine_config(db),
+        config(),
     )
     .without_push();
     Harness {
