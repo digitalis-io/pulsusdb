@@ -748,7 +748,7 @@ WITH 1791431280000 AS grid_start, 60000 AS grid_step, 52 AS grid_n,
   arrayConcat(series.3, second.3) AS matched,
   arrayConcat(series.4, second.4) AS side,
   arrayConcat(series.5, second.5) AS grouped,
-  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (((fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1791430980000 AND unix_milli <= 1791434340000) OR (fingerprint IN (SELECT fp FROM ids_rhs) AND unix_milli > 1791430680000 AND unix_milli <= 1791434340000)))), 0) AS hist_n
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND ((fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1791430980000 AND unix_milli <= 1791434340000) OR (fingerprint IN (SELECT fp FROM ids_rhs) AND unix_milli > 1791430680000 AND unix_milli <= 1791434340000))), 0) AS hist_n
 SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
 FROM (
 SELECT g, gi,
@@ -904,7 +904,7 @@ WITH 1791431280000 AS grid_start, 60000 AS grid_step, 52 AS grid_n,
   arrayConcat(series.5, second.5) AS grouped,
   arrayConcat(series.6, second.6) AS copied,
   arrayConcat(series.7, second.7) AS out,
-  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND (((fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1791430980000 AND unix_milli <= 1791434340000) OR (fingerprint IN (SELECT fp FROM ids_rhs) AND unix_milli > 1791430680000 AND unix_milli <= 1791434340000)))), 0) AS hist_n
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND ((fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1791430980000 AND unix_milli <= 1791434340000) OR (fingerprint IN (SELECT fp FROM ids_rhs) AND unix_milli > 1791430680000 AND unix_milli <= 1791434340000))), 0) AS hist_n
 SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
 FROM (
 SELECT g, gi,

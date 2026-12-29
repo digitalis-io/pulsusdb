@@ -14526,6 +14526,28 @@ pub(crate) mod statement_tests {
         assert!(failures.is_empty(), "T-P4c-8:\n{}", failures.join("\n"));
     }
 
+    /// **T-P8b-12** (issue #989 step P8b): a pair of two reads at a level
+    /// counts its own histograms once; with another selector's beside them,
+    /// its own apart.
+    #[tokio::test]
+    async fn t_p8b_12_a_pairs_own_histograms_are_counted_once() {
+        let pair = r#"sum(rate(m_total{job="x"}[12m]) / rate(n_total{job="x"}[24m]))"#;
+        let beside = format!("{pair} + scalar(last_over_time(m_total{{job=\"x\"}}[12m]))");
+        for (query, counts) in [(pair, 1), (beside.as_str(), 2)] {
+            let got = p4c_explain_only(query, None, None).await;
+            let node = got
+                .statements
+                .iter()
+                .find(|statement| statement.sql.contains("FROM ids_rhs"))
+                .unwrap_or_else(|| panic!("{query}: no pair of two reads"));
+            let have = node
+                .sql
+                .matches("SELECT count() FROM metric_hist_samples")
+                .count();
+            assert_eq!(have, counts, "{query}: {}", node.sql);
+        }
+    }
+
     /// A routed fallback holding `pairs`.
     fn fallback_of(pairs: Vec<(Fingerprint, LabelSet)>) -> Fallback {
         Fallback::Routed(Box::new(RoutedRead {
