@@ -3143,7 +3143,7 @@ fn c3_load(port: u16, now0: i64) {
         } else {
             &["a", "b", "c", "d", "e", "f", "g"]
         };
-        for (nth, i) in pods.iter().enumerate() {
+        for (nth, pod) in pods.iter().enumerate() {
             let nth = nth as i64;
             let counter = |k: i64| {
                 let sample = if k < 400 { k } else { k - 400 };
@@ -3152,7 +3152,10 @@ fn c3_load(port: u16, now0: i64) {
             push_series(
                 port,
                 org,
-                labels("m_total", &[("i", i.to_string()), ("job", "x".to_string())]),
+                labels(
+                    "m_total",
+                    &[("i", pod.to_string()), ("job", "x".to_string())],
+                ),
                 (1..=samples).map(|k| (at(k), counter(k))).collect(),
             );
             if nth < 4 {
@@ -3160,7 +3163,7 @@ fn c3_load(port: u16, now0: i64) {
                 push_series(
                     port,
                     org,
-                    labels("g", &[("i", i.to_string()), ("job", "x".to_string())]),
+                    labels("g", &[("i", pod.to_string()), ("job", "x".to_string())]),
                     (1..=samples)
                         .map(|k| (at(k), ((mul * k + nth) % 50) as f64))
                         .collect(),

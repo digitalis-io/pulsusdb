@@ -34,11 +34,11 @@ impl TenantLit {
     /// literal is `'` + tenant + `'`; a literal that would need escaping
     /// never matches.
     pub(crate) fn is_of(text: &str, tenant: &pulsus_model::Tenant) -> bool {
-        let t = tenant.as_str();
-        text.len() == t.len() + 2
+        let name = tenant.as_str();
+        text.len() == name.len() + 2
             && text.starts_with('\'')
             && text.ends_with('\'')
-            && &text[1..text.len() - 1] == t
+            && &text[1..text.len() - 1] == name
     }
 }
 
@@ -85,21 +85,24 @@ pub(crate) fn atom(pred: &str, alias: Option<&str>, tenant: &pulsus_model::Tenan
 }
 
 /// An alias: `[A-Za-z0-9_]+`.
-fn is_name(a: &str) -> bool {
-    !a.is_empty() && a.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+fn is_name(alias: &str) -> bool {
+    !alias.is_empty()
+        && alias
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
 /// Whether `text` is one whole string literal, `'…'`, its escapes taken.
 fn is_literal(text: &str) -> bool {
-    let b = text.as_bytes();
-    if b.len() < 2 || b[0] != b'\'' {
+    let bytes = text.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'\'' {
         return false;
     }
     let mut i = 1;
-    while i < b.len() {
-        match b[i] {
+    while i < bytes.len() {
+        match bytes[i] {
             b'\\' => i += 2,
-            b'\'' => return i == b.len() - 1,
+            b'\'' => return i == bytes.len() - 1,
             _ => i += 1,
         }
     }
@@ -146,8 +149,8 @@ impl TableRead<'_> {
 pub(crate) fn sql_text(args: std::fmt::Arguments<'_>) -> String {
     struct Count(usize);
     impl std::fmt::Write for Count {
-        fn write_str(&mut self, s: &str) -> std::fmt::Result {
-            self.0 += s.len();
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            self.0 += text.len();
             Ok(())
         }
     }
@@ -212,26 +215,26 @@ pub(crate) const SHARED_TENANT_MARKER: usize = conjuncts(SHARED_MARKERS).1;
 
 /// `markers`' conjunct count, and the index of its first quoted conjunct.
 const fn conjuncts(markers: &str) -> (usize, usize) {
-    let b = markers.as_bytes();
-    let (mut i, mut n, mut quoted) = (0, 0, usize::MAX);
-    while i < b.len() {
-        if i + 5 <= b.len()
-            && b[i] == b' '
-            && b[i + 1] == b'A'
-            && b[i + 2] == b'N'
-            && b[i + 3] == b'D'
-            && b[i + 4] == b' '
+    let bytes = markers.as_bytes();
+    let (mut i, mut count, mut quoted) = (0, 0, usize::MAX);
+    while i < bytes.len() {
+        if i + 5 <= bytes.len()
+            && bytes[i] == b' '
+            && bytes[i + 1] == b'A'
+            && bytes[i + 2] == b'N'
+            && bytes[i + 3] == b'D'
+            && bytes[i + 4] == b' '
         {
-            n += 1;
+            count += 1;
             i += 5;
             continue;
         }
-        if b[i] == b'\'' && quoted == usize::MAX {
-            quoted = n;
+        if bytes[i] == b'\'' && quoted == usize::MAX {
+            quoted = count;
         }
         i += 1;
     }
-    (n + 1, quoted)
+    (count + 1, quoted)
 }
 
 #[cfg(test)]
