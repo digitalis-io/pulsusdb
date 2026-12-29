@@ -86,9 +86,19 @@ pub struct Grid {
     /// selector's offset. `None` when the one window answers every step of a
     /// range query (`@`).
     pub later_ms: Option<i64>,
+    /// Issue #989 step P8d: whether one window serves the whole answer
+    /// ([`one_window`]).
+    pub one_window: bool,
 }
 
 impl Grid {
+    /// Issue #989 step P8d: whether a leaf on this grid, read at a level or
+    /// not, tells the point the level is built to, and no step after it is
+    /// answered: at a level, and its windows move with the steps.
+    pub fn tells_built(self, at_level: bool) -> bool {
+        at_level && !self.one_window
+    }
+
     /// Issue #989 step P2: the one-point grid at index `index`; a pinned
     /// grid's one point is every index's.
     pub fn point(self, index: u32) -> Grid {
@@ -1031,6 +1041,35 @@ pub(super) fn later_ms(sel: &pulsus_promql::SelectorSpec) -> Option<i64> {
     sel.steps_move_it().then_some(sel.offset_ms)
 }
 
+/// Issue #989 step P8d: whether `sel` reads one window for the whole answer
+/// of a request of `step_ms`: an instant query's, or an `@`'s. Read at a
+/// level, such a window ends where the level is built, if that is earlier
+/// ([`WindowEnd`]); one that moves with the steps ends at its step, and a
+/// step past the built point has no value. The one place that is decided.
+pub(super) fn one_window(sel: &pulsus_promql::SelectorSpec, step_ms: i64) -> bool {
+    sel.data_step(step_ms) == 0
+}
+
+/// Issue #989 step P8d: where the one window of a read at a level ends, asked
+/// for at the data time `asked_ms`: there, or where the level is built. The
+/// one rule for a statement (`render::grouped::window_end`) and for the
+/// reader ([`WindowEnd::at`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowEnd {
+    pub asked_ms: i64,
+}
+
+impl WindowEnd {
+    /// Which of the two times it is: by the database's function and by the
+    /// reader's.
+    pub const EARLIER: (&'static str, fn(i64, i64) -> i64) = ("least", i64::min);
+
+    /// Its end, the level built to `built_ms`.
+    pub fn at(self, built_ms: i64) -> i64 {
+        Self::EARLIER.1(self.asked_ms, built_ms)
+    }
+}
+
 /// Issue #989 step P7b: the request as `sel` reads it, in data time, and
 /// how much later its answers stand ([`Grid::later_ms`]): its window's end
 /// at a step is the step, or its `@` time, less its offset, as the
@@ -1082,7 +1121,11 @@ pub(super) fn grid_of(
 ) -> Option<Grid> {
     let (request, later_ms) = shifted(sel, params)?;
     let grid = data_grid(&request, range_ms)?;
-    Some(Grid { later_ms, ..grid })
+    Some(Grid {
+        later_ms,
+        one_window: one_window(sel, params.step_ms),
+        ..grid
+    })
 }
 
 /// The grid of `params`' own times ([`grid_of`]'s guard).
@@ -1116,6 +1159,7 @@ fn data_grid(params: &PlanParams, range_ms: i64) -> Option<Grid> {
         step_ms,
         points,
         later_ms: Some(0),
+        one_window: false,
     })
 }
 
@@ -1148,6 +1192,7 @@ impl LeafShape {
                 step_ms: 1,
                 points: 1,
                 later_ms: Some(0),
+                one_window: true,
             },
             range_ms: 300_000,
             scale: None,
@@ -1682,6 +1727,7 @@ mod tests {
                 step_ms: 1,
                 points: 1,
                 later_ms: Some(0),
+                one_window: true,
             }
         );
     }
@@ -1785,6 +1831,7 @@ mod tests {
             step_ms: 10,
             points: 10,
             later_ms: Some(0),
+            one_window: false,
         };
         let spans = runs_node(&over_one("max(m)"), grid, vec![RunsRow { sn: 1, points }]);
         for i in 0..10i64 {

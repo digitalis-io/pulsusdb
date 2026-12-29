@@ -569,7 +569,7 @@ fn routing_decision(route: &Routing) -> RoutingDecision {
         chosen: RouteChoice::Raw,
         reason: reason.to_string(),
     };
-    if !route.has_levels {
+    if route.levels.is_none() {
         return raw("no rollup levels");
     }
     let mut widths: Vec<i64> = super::route::level_routes(&route.arms)

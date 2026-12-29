@@ -143,23 +143,21 @@ eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	node:3545	8c296d605d922870
 eo_statement	node:3545	8c296d605d922870	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === cut	b13tail	tenant ''	-	-	ok	0
-sent	routed list:3506	c7512341f8caa054	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_only	ok	undetermined ["selector 0: what it sends after this statement depends on its rows"]	sent 0
+sent	node:2517	e7b3924036aab18a	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_only	ok	undetermined ["node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: LevelPoint
 eo_stage	series_resolution	label cache: 4 matching series
 eo_stage	rollup_route	-
-eo_stage	rollup_piece	routed list:3506	c7512341f8caa054
-eo_statement	routed list:3506	c7512341f8caa054	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+eo_stage	pushed_aggregate	node:2517	e7b3924036aab18a
+eo_statement	node:2517	e7b3924036aab18a	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === cut	b13tail	tenant 't2'	-	-	ok	0
-sent	routed list:3514	a6bd53a956fe3a42	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_only	ok	undetermined ["selector 0: what it sends after this statement depends on its rows"]	sent 0
+sent	node:2521	6b843ec9137ff15d	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_only	ok	undetermined ["node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: LevelPoint
 eo_stage	series_resolution	label cache: 4 matching series
 eo_stage	rollup_route	-
-eo_stage	rollup_piece	routed list:3514	a6bd53a956fe3a42
-eo_statement	routed list:3514	a6bd53a956fe3a42	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+eo_stage	pushed_aggregate	node:2521	6b843ec9137ff15d
+eo_statement	node:2521	6b843ec9137ff15d	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === cut	b14	tenant ''	-	-	ok	4683
 sent	node:3539	023d0763034b5f2a	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 sent	paired:1452	892a4428fc13fe22	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
@@ -291,41 +289,37 @@ eo_stage	series_resolution	label cache: 4 matching series
 eo_stage	pushed_aggregate	raw instant push:1765	5e8cf4266f2d29d9
 eo_statement	raw instant push:1765	5e8cf4266f2d29d9	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === cut	b2tail	tenant ''	-	-	ok	0
-sent	routed list:3505	f56da413c7d7c0ee	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_only	ok	undetermined ["selector 0: what it sends after this statement depends on its rows"]	sent 0
+sent	node:2465	42aa860659dee628	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_only	ok	undetermined ["node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: LevelPoint
 eo_stage	series_resolution	label cache: 4 matching series
 eo_stage	rollup_route	-
-eo_stage	rollup_piece	routed list:3505	f56da413c7d7c0ee
-eo_statement	routed list:3505	f56da413c7d7c0ee	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+eo_stage	pushed_aggregate	node:2465	42aa860659dee628
+eo_statement	node:2465	42aa860659dee628	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === cut	b2tail	tenant 't2'	-	-	ok	0
-sent	routed list:3513	671728d93292531c	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_only	ok	undetermined ["selector 0: what it sends after this statement depends on its rows"]	sent 0
+sent	node:2469	c8d6d38e6ce07174	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_only	ok	undetermined ["node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: LevelPoint
 eo_stage	series_resolution	label cache: 4 matching series
 eo_stage	rollup_route	-
-eo_stage	rollup_piece	routed list:3513	671728d93292531c
-eo_statement	routed list:3513	671728d93292531c	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-=== cut	b4gaptail	tenant ''	-	-	ok	4
-sent	routed list:3506	7a411c7925e51998	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_only	ok	undetermined ["selector 0: what it sends after this statement depends on its rows"]	sent 0
+eo_stage	pushed_aggregate	node:2469	c8d6d38e6ce07174
+eo_statement	node:2469	c8d6d38e6ce07174	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+=== cut	b4gaptail	tenant ''	-	-	ok	3
+sent	node:2517	efd4fe096589e4ee	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_only	ok	undetermined ["node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: LevelPoint
 eo_stage	series_resolution	label cache: 4 matching series
 eo_stage	rollup_route	-
-eo_stage	rollup_piece	routed list:3506	7a411c7925e51998
-eo_statement	routed list:3506	7a411c7925e51998	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-=== cut	b4gaptail	tenant 't2'	-	-	ok	4
-sent	routed list:3514	6006a3d96eb5fa83	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_only	ok	undetermined ["selector 0: what it sends after this statement depends on its rows"]	sent 0
+eo_stage	pushed_aggregate	node:2517	efd4fe096589e4ee
+eo_statement	node:2517	efd4fe096589e4ee	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+=== cut	b4gaptail	tenant 't2'	-	-	ok	3
+sent	node:2521	8f586a7ab1377a2b	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_only	ok	undetermined ["node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: LevelPoint
 eo_stage	series_resolution	label cache: 4 matching series
 eo_stage	rollup_route	-
-eo_stage	rollup_piece	routed list:3514	6006a3d96eb5fa83
-eo_statement	routed list:3514	6006a3d96eb5fa83	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+eo_stage	pushed_aggregate	node:2521	8f586a7ab1377a2b
+eo_statement	node:2521	8f586a7ab1377a2b	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === cut	b5	tenant ''	-	-	ok	103
 sent	node:3541	61f048c3fcff6fd9	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain	rollup true	plans []
@@ -353,23 +347,21 @@ eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	node:3545	8c296d605d922870
 eo_statement	node:3545	8c296d605d922870	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === cut	b5tail	tenant ''	-	-	ok	0
-sent	routed list:3506	c7512341f8caa054	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_only	ok	undetermined ["selector 0: what it sends after this statement depends on its rows"]	sent 0
+sent	node:2517	e7b3924036aab18a	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_only	ok	undetermined ["node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: LevelPoint
 eo_stage	series_resolution	label cache: 4 matching series
 eo_stage	rollup_route	-
-eo_stage	rollup_piece	routed list:3506	c7512341f8caa054
-eo_statement	routed list:3506	c7512341f8caa054	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+eo_stage	pushed_aggregate	node:2517	e7b3924036aab18a
+eo_statement	node:2517	e7b3924036aab18a	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === cut	b5tail	tenant 't2'	-	-	ok	0
-sent	routed list:3514	a6bd53a956fe3a42	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_only	ok	undetermined ["selector 0: what it sends after this statement depends on its rows"]	sent 0
+sent	node:2521	6b843ec9137ff15d	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_only	ok	undetermined ["node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: LevelPoint
 eo_stage	series_resolution	label cache: 4 matching series
 eo_stage	rollup_route	-
-eo_stage	rollup_piece	routed list:3514	a6bd53a956fe3a42
-eo_statement	routed list:3514	a6bd53a956fe3a42	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+eo_stage	pushed_aggregate	node:2521	6b843ec9137ff15d
+eo_statement	node:2521	6b843ec9137ff15d	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === cut	b7e	tenant ''	-	-	ok	0
 sent	routed list:2825	cdc97dd3cef37c90	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain	rollup true	plans []
@@ -898,24 +890,22 @@ eo_stage	series_resolution	label cache: 4 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	node:3545	8c296d605d922870
 eo_statement	node:3545	8c296d605d922870	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-=== full	b13tail	tenant ''	-	-	ok	4
-sent	routed list:3506	c7512341f8caa054	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_only	ok	undetermined ["selector 0: what it sends after this statement depends on its rows"]	sent 0
+=== full	b13tail	tenant ''	-	-	ok	1
+sent	node:2517	e7b3924036aab18a	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_only	ok	undetermined ["node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: LevelPoint
 eo_stage	series_resolution	label cache: 4 matching series
 eo_stage	rollup_route	-
-eo_stage	rollup_piece	routed list:3506	c7512341f8caa054
-eo_statement	routed list:3506	c7512341f8caa054	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-=== full	b13tail	tenant 't2'	-	-	ok	4
-sent	routed list:3514	a6bd53a956fe3a42	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_only	ok	undetermined ["selector 0: what it sends after this statement depends on its rows"]	sent 0
+eo_stage	pushed_aggregate	node:2517	e7b3924036aab18a
+eo_statement	node:2517	e7b3924036aab18a	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+=== full	b13tail	tenant 't2'	-	-	ok	1
+sent	node:2521	6b843ec9137ff15d	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_only	ok	undetermined ["node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: LevelPoint
 eo_stage	series_resolution	label cache: 4 matching series
 eo_stage	rollup_route	-
-eo_stage	rollup_piece	routed list:3514	a6bd53a956fe3a42
-eo_statement	routed list:3514	a6bd53a956fe3a42	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+eo_stage	pushed_aggregate	node:2521	6b843ec9137ff15d
+eo_statement	node:2521	6b843ec9137ff15d	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === full	b14	tenant ''	-	-	ok	4824
 sent	node:3539	023d0763034b5f2a	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 sent	paired:1452	892a4428fc13fe22	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
@@ -1336,24 +1326,22 @@ explain_only	ok	undetermined []	sent 0
 eo_stage	series_resolution	label cache: 4 matching series
 eo_stage	pushed_aggregate	raw instant push:1765	5e8cf4266f2d29d9
 eo_statement	raw instant push:1765	5e8cf4266f2d29d9	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-=== full	b2tail	tenant ''	-	-	ok	16
-sent	routed list:3505	f56da413c7d7c0ee	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_only	ok	undetermined ["selector 0: what it sends after this statement depends on its rows"]	sent 0
+=== full	b2tail	tenant ''	-	-	ok	1
+sent	node:2465	42aa860659dee628	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_only	ok	undetermined ["node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: LevelPoint
 eo_stage	series_resolution	label cache: 4 matching series
 eo_stage	rollup_route	-
-eo_stage	rollup_piece	routed list:3505	f56da413c7d7c0ee
-eo_statement	routed list:3505	f56da413c7d7c0ee	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-=== full	b2tail	tenant 't2'	-	-	ok	16
-sent	routed list:3513	671728d93292531c	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_only	ok	undetermined ["selector 0: what it sends after this statement depends on its rows"]	sent 0
+eo_stage	pushed_aggregate	node:2465	42aa860659dee628
+eo_statement	node:2465	42aa860659dee628	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+=== full	b2tail	tenant 't2'	-	-	ok	1
+sent	node:2469	c8d6d38e6ce07174	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_only	ok	undetermined ["node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: LevelPoint
 eo_stage	series_resolution	label cache: 4 matching series
 eo_stage	rollup_route	-
-eo_stage	rollup_piece	routed list:3513	671728d93292531c
-eo_statement	routed list:3513	671728d93292531c	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+eo_stage	pushed_aggregate	node:2469	c8d6d38e6ce07174
+eo_statement	node:2469	c8d6d38e6ce07174	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === full	b3	tenant ''	-	-	ok	5
 sent	node:3489	5dade8cd537d0cfa	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain	rollup true	plans []
@@ -1406,24 +1394,22 @@ eo_stage	series_resolution	label cache: 4 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	node:3545	45ddca840fa9d6f5
 eo_statement	node:3545	45ddca840fa9d6f5	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-=== full	b4gaptail	tenant ''	-	-	ok	4
-sent	routed list:3506	7a411c7925e51998	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_only	ok	undetermined ["selector 0: what it sends after this statement depends on its rows"]	sent 0
+=== full	b4gaptail	tenant ''	-	-	ok	3
+sent	node:2517	efd4fe096589e4ee	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_only	ok	undetermined ["node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: LevelPoint
 eo_stage	series_resolution	label cache: 4 matching series
 eo_stage	rollup_route	-
-eo_stage	rollup_piece	routed list:3506	7a411c7925e51998
-eo_statement	routed list:3506	7a411c7925e51998	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-=== full	b4gaptail	tenant 't2'	-	-	ok	4
-sent	routed list:3514	6006a3d96eb5fa83	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_only	ok	undetermined ["selector 0: what it sends after this statement depends on its rows"]	sent 0
+eo_stage	pushed_aggregate	node:2517	efd4fe096589e4ee
+eo_statement	node:2517	efd4fe096589e4ee	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+=== full	b4gaptail	tenant 't2'	-	-	ok	3
+sent	node:2521	8f586a7ab1377a2b	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_only	ok	undetermined ["node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: LevelPoint
 eo_stage	series_resolution	label cache: 4 matching series
 eo_stage	rollup_route	-
-eo_stage	rollup_piece	routed list:3514	6006a3d96eb5fa83
-eo_statement	routed list:3514	6006a3d96eb5fa83	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+eo_stage	pushed_aggregate	node:2521	8f586a7ab1377a2b
+eo_statement	node:2521	8f586a7ab1377a2b	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === full	b5	tenant ''	-	-	ok	117
 sent	node:3541	61f048c3fcff6fd9	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain	rollup true	plans []
@@ -1451,23 +1437,21 @@ eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	node:3545	8c296d605d922870
 eo_statement	node:3545	8c296d605d922870	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === full	b5tail	tenant ''	-	-	ok	4
-sent	routed list:3506	c7512341f8caa054	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_only	ok	undetermined ["selector 0: what it sends after this statement depends on its rows"]	sent 0
+sent	node:2517	e7b3924036aab18a	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_only	ok	undetermined ["node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: LevelPoint
 eo_stage	series_resolution	label cache: 4 matching series
 eo_stage	rollup_route	-
-eo_stage	rollup_piece	routed list:3506	c7512341f8caa054
-eo_statement	routed list:3506	c7512341f8caa054	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+eo_stage	pushed_aggregate	node:2517	e7b3924036aab18a
+eo_statement	node:2517	e7b3924036aab18a	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === full	b5tail	tenant 't2'	-	-	ok	4
-sent	routed list:3514	a6bd53a956fe3a42	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_only	ok	undetermined ["selector 0: what it sends after this statement depends on its rows"]	sent 0
+sent	node:2521	6b843ec9137ff15d	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_only	ok	undetermined ["node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: LevelPoint
 eo_stage	series_resolution	label cache: 4 matching series
 eo_stage	rollup_route	-
-eo_stage	rollup_piece	routed list:3514	a6bd53a956fe3a42
-eo_statement	routed list:3514	a6bd53a956fe3a42	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+eo_stage	pushed_aggregate	node:2521	6b843ec9137ff15d
+eo_statement	node:2521	6b843ec9137ff15d	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === full	b6	tenant ''	-	-	ok	5
 sent	node:3490	1a1741eb7931173c	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain	rollup true	plans []
@@ -2644,6 +2628,52 @@ GROUP BY g
 UNION ALL
 SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, hist_n), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
 WHERE hist_n > 0
+=== node 42aa860659dee628
+WITH {A+0} AS grid_start, 60000 AS grid_step, 1 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  ifNull((SELECT count() FROM metric_hist_samples_dist WHERE org_id = '' AND ((fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > {A-310000} AND unix_milli <= {A-10000}))), 0) AS hist_n
+SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
+FROM (
+SELECT g, gi,
+  toFloat64(vs) AS own,
+  if(gi >= grid_n, built, own) AS agg
+FROM (
+  SELECT grouped[num] AS g, step AS gi, toFloat64(if(length(maxMapIf([shard], [ts], num = 0).1) < 2, toInt64({A-300000}), arrayMin(maxMapIf([shard], [ts], num = 0).2))) AS built, count() AS vs
+  FROM (
+SELECT sn AS num, 1. AS v, shard, ts,
+  arrayJoin(if(sn = 0, [toUInt32(grid_n)], range(from_step, to_step))) AS step,
+  toUInt64(sn) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, last.1 AS ts, last.2 AS y, last.3 AS stale, last.4 AS shard, ts + 300000 AS cover_end
+FROM (
+SELECT fingerprint, argMax((ts, y, stale, shard), bitShiftLeft(toUInt128(ts), 65) + toUInt128(reinterpretAsUInt64(y))) AS last
+FROM (
+SELECT fingerprint, p.1 AS ts, p.2 AS y, p.3 = 1 AS stale, p.4 AS shard
+FROM (
+  SELECT kind, fingerprint, t_end, t_last, last, flags, toUInt32(_shard_num) AS row_shard
+  FROM metric_samples_60s_dist
+  WHERE kind = 0 AND org_id = '' AND t_end > {A-300000} AND t_end <= {A-10000} AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0
+     OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > {A-300000} AND t_last < {A-10000} AND hist_n = 0
+)
+ARRAY JOIN if(kind = 0, arrayConcat(if(t_last > 0, [(t_last, last, toUInt8(reinterpretAsUInt64(last) = 9218868437227405314), toUInt32(0))], []), if(bitAnd(flags, 1) != 0, [(t_end, last, toUInt8(1), toUInt32(0))], [])), [(t_end, 0., toUInt8(0), row_shard)]) AS p
+)
+GROUP BY fingerprint, shard
+)
+)
+WHERE NOT stale AND (sn = 0 OR from_step < to_step)
+)
+  )
+  GROUP BY g, gi
+)
+)
+GROUP BY g
+UNION ALL
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, hist_n), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
 === node 45ddca840fa9d6f5
 WITH {A-172800000} AS grid_start, 720000 AS grid_step, 241 AS grid_n,
   (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
@@ -2909,6 +2939,52 @@ GROUP BY g
 UNION ALL
 SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, hist_n), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
 WHERE hist_n > 0
+=== node 6b843ec9137ff15d
+WITH {A+0} AS grid_start, 720000 AS grid_step, 1 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  ifNull((SELECT count() FROM metric_hist_samples_dist WHERE org_id = 't2' AND ((fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > {A-300000} AND unix_milli <= {A+0}))), 0) AS hist_n
+SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
+FROM (
+SELECT g, gi,
+  vs AS own,
+  if(gi >= grid_n, built, own) AS agg
+FROM (
+  SELECT grouped[num] AS g, step AS gi, toFloat64(if(length(maxMapIf([shard], [ts], num = 0).1) < 2, toInt64({A-300000}), arrayMin(maxMapIf([shard], [ts], num = 0).2))) AS built, if(countIf(NOT isNaN(v)) = 0, argMax(v, ord), maxIf(v, NOT isNaN(v))) AS vs
+  FROM (
+SELECT sn AS num, y AS v, shard, ts,
+  arrayJoin(if(sn = 0, [toUInt32(grid_n)], range(from_step, to_step))) AS step,
+  toUInt64(sn) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, last.1 AS ts, last.2 AS y, last.3 AS stale, last.4 AS shard, ts + 300000 AS cover_end
+FROM (
+SELECT fingerprint, argMax((ts, y, stale, shard), bitShiftLeft(toUInt128(ts), 65) + toUInt128(reinterpretAsUInt64(y))) AS last
+FROM (
+SELECT fingerprint, p.1 AS ts, p.2 AS y, p.3 = 1 AS stale, p.4 AS shard
+FROM (
+  SELECT kind, fingerprint, t_end, t_last, last, flags, toUInt32(_shard_num) AS row_shard
+  FROM metric_samples_720s_dist
+  WHERE kind = 0 AND org_id = 't2' AND t_end > {A-300000} AND t_end <= {A+0} AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0
+     OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > {A-300000} AND t_last < {A+0} AND hist_n = 0
+)
+ARRAY JOIN if(kind = 0, arrayConcat(if(t_last > 0, [(t_last, last, toUInt8(reinterpretAsUInt64(last) = 9218868437227405314), toUInt32(0))], []), if(bitAnd(flags, 1) != 0, [(t_end, last, toUInt8(1), toUInt32(0))], [])), [(t_end, 0., toUInt8(0), row_shard)]) AS p
+)
+GROUP BY fingerprint, shard
+)
+)
+WHERE NOT stale AND (sn = 0 OR from_step < to_step)
+)
+  )
+  GROUP BY g, gi
+)
+)
+GROUP BY g
+UNION ALL
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, hist_n), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
 === node 6dd5c66c64f06b6b
 WITH {A-14340000} AS grid_start, 60000 AS grid_step, 240 AS grid_n,
   (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
@@ -3062,6 +3138,52 @@ WHERE NOT stale AND (sn = 0 OR from_step < to_step)
   )
   GROUP BY g, gi
   )
+)
+)
+GROUP BY g
+UNION ALL
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, hist_n), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
+=== node 8f586a7ab1377a2b
+WITH {A-5760000} AS grid_start, 720000 AS grid_step, 1 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  ifNull((SELECT count() FROM metric_hist_samples_dist WHERE org_id = 't2' AND ((fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > {A-6060000} AND unix_milli <= {A-5760000}))), 0) AS hist_n
+SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
+FROM (
+SELECT g, gi,
+  vs AS own,
+  if(gi >= grid_n, built, own) AS agg
+FROM (
+  SELECT grouped[num] AS g, step AS gi, toFloat64(if(length(maxMapIf([shard], [ts], num = 0).1) < 2, toInt64({A-6060000}), arrayMin(maxMapIf([shard], [ts], num = 0).2))) AS built, if(countIf(NOT isNaN(v)) = 0, argMax(v, ord), maxIf(v, NOT isNaN(v))) AS vs
+  FROM (
+SELECT sn AS num, y AS v, shard, ts,
+  arrayJoin(if(sn = 0, [toUInt32(grid_n)], range(from_step, to_step))) AS step,
+  toUInt64(sn) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, last.1 AS ts, last.2 AS y, last.3 AS stale, last.4 AS shard, ts + 300000 AS cover_end
+FROM (
+SELECT fingerprint, argMax((ts, y, stale, shard), bitShiftLeft(toUInt128(ts), 65) + toUInt128(reinterpretAsUInt64(y))) AS last
+FROM (
+SELECT fingerprint, p.1 AS ts, p.2 AS y, p.3 = 1 AS stale, p.4 AS shard
+FROM (
+  SELECT kind, fingerprint, t_end, t_last, last, flags, toUInt32(_shard_num) AS row_shard
+  FROM metric_samples_720s_dist
+  WHERE kind = 0 AND org_id = 't2' AND t_end > {A-6060000} AND t_end <= {A-5760000} AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0
+     OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > {A-6060000} AND t_last < {A-5760000} AND hist_n = 0
+)
+ARRAY JOIN if(kind = 0, arrayConcat(if(t_last > 0, [(t_last, last, toUInt8(reinterpretAsUInt64(last) = 9218868437227405314), toUInt32(0))], []), if(bitAnd(flags, 1) != 0, [(t_end, last, toUInt8(1), toUInt32(0))], [])), [(t_end, 0., toUInt8(0), row_shard)]) AS p
+)
+GROUP BY fingerprint, shard
+)
+)
+WHERE NOT stale AND (sn = 0 OR from_step < to_step)
+)
+  )
+  GROUP BY g, gi
 )
 )
 GROUP BY g
@@ -3386,6 +3508,52 @@ GROUP BY g
 UNION ALL
 SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, hist_n), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
 WHERE hist_n > 0
+=== node c8d6d38e6ce07174
+WITH {A+0} AS grid_start, 60000 AS grid_step, 1 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  ifNull((SELECT count() FROM metric_hist_samples_dist WHERE org_id = 't2' AND ((fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > {A-310000} AND unix_milli <= {A-10000}))), 0) AS hist_n
+SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
+FROM (
+SELECT g, gi,
+  toFloat64(vs) AS own,
+  if(gi >= grid_n, built, own) AS agg
+FROM (
+  SELECT grouped[num] AS g, step AS gi, toFloat64(if(length(maxMapIf([shard], [ts], num = 0).1) < 2, toInt64({A-300000}), arrayMin(maxMapIf([shard], [ts], num = 0).2))) AS built, count() AS vs
+  FROM (
+SELECT sn AS num, 1. AS v, shard, ts,
+  arrayJoin(if(sn = 0, [toUInt32(grid_n)], range(from_step, to_step))) AS step,
+  toUInt64(sn) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, last.1 AS ts, last.2 AS y, last.3 AS stale, last.4 AS shard, ts + 300000 AS cover_end
+FROM (
+SELECT fingerprint, argMax((ts, y, stale, shard), bitShiftLeft(toUInt128(ts), 65) + toUInt128(reinterpretAsUInt64(y))) AS last
+FROM (
+SELECT fingerprint, p.1 AS ts, p.2 AS y, p.3 = 1 AS stale, p.4 AS shard
+FROM (
+  SELECT kind, fingerprint, t_end, t_last, last, flags, toUInt32(_shard_num) AS row_shard
+  FROM metric_samples_60s_dist
+  WHERE kind = 0 AND org_id = 't2' AND t_end > {A-300000} AND t_end <= {A-10000} AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0
+     OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > {A-300000} AND t_last < {A-10000} AND hist_n = 0
+)
+ARRAY JOIN if(kind = 0, arrayConcat(if(t_last > 0, [(t_last, last, toUInt8(reinterpretAsUInt64(last) = 9218868437227405314), toUInt32(0))], []), if(bitAnd(flags, 1) != 0, [(t_end, last, toUInt8(1), toUInt32(0))], [])), [(t_end, 0., toUInt8(0), row_shard)]) AS p
+)
+GROUP BY fingerprint, shard
+)
+)
+WHERE NOT stale AND (sn = 0 OR from_step < to_step)
+)
+  )
+  GROUP BY g, gi
+)
+)
+GROUP BY g
+UNION ALL
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, hist_n), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
 === node d038ad08c09300ea
 WITH {A-172800000} AS grid_start, 720000 AS grid_step, 241 AS grid_n,
   (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
@@ -3592,6 +3760,98 @@ WHERE NOT stale AND (sn = 0 OR from_step < to_step)
   )
   GROUP BY g, gi
   )
+)
+)
+GROUP BY g
+UNION ALL
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, hist_n), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
+=== node e7b3924036aab18a
+WITH {A+0} AS grid_start, 720000 AS grid_step, 1 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  ifNull((SELECT count() FROM metric_hist_samples_dist WHERE org_id = '' AND ((fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > {A-300000} AND unix_milli <= {A+0}))), 0) AS hist_n
+SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
+FROM (
+SELECT g, gi,
+  vs AS own,
+  if(gi >= grid_n, built, own) AS agg
+FROM (
+  SELECT grouped[num] AS g, step AS gi, toFloat64(if(length(maxMapIf([shard], [ts], num = 0).1) < 2, toInt64({A-300000}), arrayMin(maxMapIf([shard], [ts], num = 0).2))) AS built, if(countIf(NOT isNaN(v)) = 0, argMax(v, ord), maxIf(v, NOT isNaN(v))) AS vs
+  FROM (
+SELECT sn AS num, y AS v, shard, ts,
+  arrayJoin(if(sn = 0, [toUInt32(grid_n)], range(from_step, to_step))) AS step,
+  toUInt64(sn) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, last.1 AS ts, last.2 AS y, last.3 AS stale, last.4 AS shard, ts + 300000 AS cover_end
+FROM (
+SELECT fingerprint, argMax((ts, y, stale, shard), bitShiftLeft(toUInt128(ts), 65) + toUInt128(reinterpretAsUInt64(y))) AS last
+FROM (
+SELECT fingerprint, p.1 AS ts, p.2 AS y, p.3 = 1 AS stale, p.4 AS shard
+FROM (
+  SELECT kind, fingerprint, t_end, t_last, last, flags, toUInt32(_shard_num) AS row_shard
+  FROM metric_samples_720s_dist
+  WHERE kind = 0 AND org_id = '' AND t_end > {A-300000} AND t_end <= {A+0} AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0
+     OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > {A-300000} AND t_last < {A+0} AND hist_n = 0
+)
+ARRAY JOIN if(kind = 0, arrayConcat(if(t_last > 0, [(t_last, last, toUInt8(reinterpretAsUInt64(last) = 9218868437227405314), toUInt32(0))], []), if(bitAnd(flags, 1) != 0, [(t_end, last, toUInt8(1), toUInt32(0))], [])), [(t_end, 0., toUInt8(0), row_shard)]) AS p
+)
+GROUP BY fingerprint, shard
+)
+)
+WHERE NOT stale AND (sn = 0 OR from_step < to_step)
+)
+  )
+  GROUP BY g, gi
+)
+)
+GROUP BY g
+UNION ALL
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, hist_n), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
+=== node efd4fe096589e4ee
+WITH {A-5760000} AS grid_start, 720000 AS grid_step, 1 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  ifNull((SELECT count() FROM metric_hist_samples_dist WHERE org_id = '' AND ((fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > {A-6060000} AND unix_milli <= {A-5760000}))), 0) AS hist_n
+SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
+FROM (
+SELECT g, gi,
+  vs AS own,
+  if(gi >= grid_n, built, own) AS agg
+FROM (
+  SELECT grouped[num] AS g, step AS gi, toFloat64(if(length(maxMapIf([shard], [ts], num = 0).1) < 2, toInt64({A-6060000}), arrayMin(maxMapIf([shard], [ts], num = 0).2))) AS built, if(countIf(NOT isNaN(v)) = 0, argMax(v, ord), maxIf(v, NOT isNaN(v))) AS vs
+  FROM (
+SELECT sn AS num, y AS v, shard, ts,
+  arrayJoin(if(sn = 0, [toUInt32(grid_n)], range(from_step, to_step))) AS step,
+  toUInt64(sn) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, last.1 AS ts, last.2 AS y, last.3 AS stale, last.4 AS shard, ts + 300000 AS cover_end
+FROM (
+SELECT fingerprint, argMax((ts, y, stale, shard), bitShiftLeft(toUInt128(ts), 65) + toUInt128(reinterpretAsUInt64(y))) AS last
+FROM (
+SELECT fingerprint, p.1 AS ts, p.2 AS y, p.3 = 1 AS stale, p.4 AS shard
+FROM (
+  SELECT kind, fingerprint, t_end, t_last, last, flags, toUInt32(_shard_num) AS row_shard
+  FROM metric_samples_720s_dist
+  WHERE kind = 0 AND org_id = '' AND t_end > {A-6060000} AND t_end <= {A-5760000} AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0
+     OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > {A-6060000} AND t_last < {A-5760000} AND hist_n = 0
+)
+ARRAY JOIN if(kind = 0, arrayConcat(if(t_last > 0, [(t_last, last, toUInt8(reinterpretAsUInt64(last) = 9218868437227405314), toUInt32(0))], []), if(bitAnd(flags, 1) != 0, [(t_end, last, toUInt8(1), toUInt32(0))], [])), [(t_end, 0., toUInt8(0), row_shard)]) AS p
+)
+GROUP BY fingerprint, shard
+)
+)
+WHERE NOT stale AND (sn = 0 OR from_step < to_step)
+)
+  )
+  GROUP BY g, gi
 )
 )
 GROUP BY g

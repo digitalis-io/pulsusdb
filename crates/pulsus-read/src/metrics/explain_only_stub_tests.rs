@@ -6241,7 +6241,6 @@ mod split_lookup {
                     None,
                     vec![of("Aggregation")],
                 ),
-                ("sum(m)", instant(), true, 200, None, vec![of("LevelPoint")]),
                 // No series: the entry stands, though nothing is read.
                 (
                     "sum(abs(none))",
@@ -6256,6 +6255,7 @@ mod split_lookup {
                 ("sum(m)", grid(), false, 200, Some(1), vec![]),
                 ("sum(m)", early(), true, 200, None, vec![]),
                 ("sum(m)", instant(), false, 200, None, vec![]),
+                ("sum(m)", instant(), true, 200, None, vec![]),
                 ("sum(rate(m[12m]))", early(), true, 200, None, vec![]),
                 ("sum(none)", grid(), false, 200, None, vec![]),
                 // Explain only stops at a lookup, and shows it alone.
@@ -8475,7 +8475,7 @@ mod split_lookup {
                             missed,
                             true,
                             answers(vec![built(), looked(0)]),
-                            Ok((1, 0, vec![none])),
+                            Ok((2, 0, vec![none, "declined: NoSeriesListed"])),
                         ),
                         (
                             "the lookup fails",
@@ -8487,22 +8487,6 @@ mod split_lookup {
                             Err(1),
                         ),
                     ] {
-                        // A plain metric at one point of a level is read in,
-                        // whatever the lookup found: the read follows it.
-                        let read_in = name.ends_with("one point") && whole.contains("(m)");
-                        let want = if read_in {
-                            Ok((
-                                2,
-                                0,
-                                vec![
-                                    "OverCardinality { matched: 2, cap: 1 }; no series: read with the lookup inside",
-                                    "declined: LevelPoint",
-                                    "OverCardinality { matched: 2, cap: 1 }",
-                                ],
-                            ))
-                        } else {
-                            want
-                        };
                         let server = StubServer::start(mode);
                         let cache_server = StubServer::start(Mode::Code(60));
                         let case = Case {
@@ -9150,6 +9134,18 @@ mod split_lookup {
                         vec![empty()],
                         ("aggregate*", 0, Some("ids_lhs (0 rows)"), "aggregate"),
                     ),
+                    // Step P8d: so has one step alone.
+                    (
+                        "no right series, level, one step",
+                        no_right,
+                        Found::Listed,
+                        true,
+                        vec![(
+                            " AS grid_start",
+                            fold_rows(&[(0, &[(1, ROUTED_END as f64)])]),
+                        )],
+                        ("aggregate*", 0, Some("ids_lhs (0 rows)"), "aggregate"),
+                    ),
                     (
                         "no series, level",
                         none,
@@ -9262,6 +9258,10 @@ mod split_lookup {
                         let (statements, charge, tables, unsent) = want;
                         let asked = match found {
                             Found::Ahead => ahead(),
+                            Found::Listed if name.ends_with("one step") => MetricQueryParams {
+                                start_ms: ROUTED_END,
+                                ..grid()
+                            },
                             Found::Listed | Found::LookedUp => grid(),
                         };
                         let engine_at = async |max_samples: Option<u64>| {
@@ -14264,7 +14264,7 @@ mod shapes {
                 "count by (i) (m)",
                 Fixture::Level(fixture_d()),
                 at(ROUTED_END),
-                vec![Routed],
+                vec![LevelLeaf],
             ),
             (
                 20,
@@ -14382,11 +14382,10 @@ mod shapes {
     }
 
     /// **T-P4b-5**: `choose` for a grouped instant read's selector: a level
-    /// arm over the cache's list on a range grid is the level node; the raw
-    /// arm over a list is the raw push; a level arm over a lookup, and a
-    /// level arm on a one-point grid, keep the routed read.
+    /// arm, over the cache's list or a lookup, at many steps or one, is the
+    /// level node; the raw arm over a list is the raw push.
     #[tokio::test(flavor = "multi_thread")]
-    async fn t_p4b_5_a_level_list_on_a_range_grid_is_the_level_node() {
+    async fn t_p4b_5_a_level_arm_is_the_level_node() {
         use ShapeKind::*;
         let cases = [
             (
@@ -14411,7 +14410,7 @@ mod shapes {
                 "count by (i) (m)",
                 Fixture::Level(fixture_d()),
                 at(ROUTED_END),
-                Routed,
+                LevelLeaf,
             ),
         ];
         let mut failures = Vec::new();

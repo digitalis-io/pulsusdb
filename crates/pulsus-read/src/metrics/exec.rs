@@ -54,7 +54,7 @@ use super::grouped::{LeafValue, OnHistogram};
 use super::labels::MetricSeriesGroup;
 use super::matcher::{DataWindow, DiscoveryFilter};
 use super::pair_table::NumberedSide;
-use super::promql_recent::{Kind, Recent};
+use super::promql_recent::Recent;
 use super::render::names::LabelSource;
 use super::render::sample::{self, MultiSql, listed_statements, multi_statements};
 use super::render::{self, Continuation, Statement, Then};
@@ -1323,8 +1323,7 @@ impl MetricsEngine {
         // Read here, not before: held beside the compiled query, they would
         // make the request's future larger (step 9b-5).
         let plan_facts = facts.as_ref().map(|_| compiled.facts());
-        let (reads, route_res) = (compiled.route.reads, compiled.route.route_res);
-        let grid = compiled.grid;
+        let reads = compiled.route.reads;
         // D9: a statement counted a native-histogram sample of a routed
         // selector: every read returned, or was read again for, the raw
         // samples, and the query is evaluated as with routing off.
@@ -1337,19 +1336,16 @@ impl MetricsEngine {
             compiled.plan
         };
         // Issue #836: no step after the newest bucket every shard has built
-        // is answered; an instant query read at a level is evaluated as of
-        // that bucket, keeping the request's time. A pushed node's answer is
-        // at the request's time, so a query with one is evaluated there.
-        let built = built.filter(|_| !raw);
-        if let (Some(built_ms), Some(res)) = (built, route_res)
-            && kind == Kind::Instant
-            && reads == ReadMix::AllRouted
-            && built_ms < grid.end_ms
-            && !data.has_pushed()
-        {
-            let at = built_ms.div_euclid(res.max(1)) * res.max(1);
-            plan.params.start_ms = at;
-            plan.params.end_ms = at;
+        // is answered. Issue #989 step P8d: a selector read at a level for
+        // one window reads the window that ends there.
+        let Built { through, ends } = if raw { Built::default() } else { built };
+        for (id, built_ms) in ends {
+            let asked_at_ms = plan.params.end_ms;
+            let sel = &mut plan.selectors[id];
+            let end = super::grouped::WindowEnd {
+                asked_ms: sel.data_time(asked_at_ms) as i64,
+            };
+            sel.end_window_at(asked_at_ms, end.at(built_ms));
         }
 
         // Issue #93 (finding 2): `pulsus_promql::evaluate` is CPU-bound and
@@ -1413,9 +1409,9 @@ impl MetricsEngine {
             };
         }
         let result = value_to_query_result(value);
-        let result = match built {
-            Some(b) if kind == Kind::Range => answered_through(result, b),
-            _ => result,
+        let result = match through {
+            Some(built_ms) => answered_through(result, built_ms),
+            None => result,
         };
         Ok((result, annotations))
     }
@@ -1826,7 +1822,7 @@ impl MetricsEngine {
         let plan = &cq.plan;
         // Issue #836: the earliest built point of the reads served from a
         // level.
-        let mut built: Option<i64> = None;
+        let mut built = Built::default();
         // Addendum r6: the routed reads that returned level rows, read again
         // raw if the query turns out raw.
         let mut again: Vec<(SelectorId, Again)> = Vec::new();
@@ -1865,7 +1861,7 @@ impl MetricsEngine {
                     // P3-cut: a kept node's observed point, in step time;
                     // a node pinned by `@` cuts no step.
                     if let Some(built_ms) = at.and_then(|at| node.grid().step_time(at)) {
-                        lower_built(&mut built, built_ms);
+                        built.lower(built_ms);
                     }
                     if let Some(trace) = explain.as_mut() {
                         trace.kept(cq, &node, at, again.is_some());
@@ -4488,12 +4484,12 @@ fn answered_through(result: QueryResult, built_ms: i64) -> QueryResult {
 pub(super) const RUN_ROW_ID: Fingerprint = Fingerprint::from_raw(0);
 
 /// What [`MetricsEngine::read_selectors`] returns: the data, whether a
-/// statement counted a native histogram (D9), and (issue #836) the earliest
-/// built point of the reads served from a level.
+/// statement counted a native histogram (D9), and (issue #836) how far the
+/// levels it was served from are built.
 struct Read {
     data: SeriesData,
     raw: bool,
-    built: Option<i64>,
+    built: Built,
     /// Issue #989 step P8b: the database found a match wrong, so the
     /// evaluation must end in its error.
     wrong: bool,
@@ -4606,9 +4602,11 @@ pub(super) fn read_window(
 }
 
 /// A selector's fetch window `(lo, hi]` in a read routed by `route`:
-/// [`read_window`], and issue #836: an instant query read at a level starts
-/// its window the level's build delay earlier, so it can be evaluated as of
-/// the newest bucket built.
+/// [`read_window`], and issue #836: a level's read of one window starts the
+/// level's build delay earlier, so that the window can end at the newest
+/// bucket built. A range is read from a lookback before its start; a plain
+/// metric's window is the lookback, so its read starts one more before it
+/// (issue #989 step P8d).
 pub(super) fn routed_window(
     route: &super::route::Route,
     sel: &SelectorSpec,
@@ -4616,7 +4614,15 @@ pub(super) fn routed_window(
 ) -> (i64, i64) {
     let (lo, hi) = read_window(sel, params, route.read_until);
     match route.arms.get(&sel.id) {
-        Some(super::grouped::Arm::Level(_)) => (lo - route.instant_lead, hi),
+        Some(super::grouped::Arm::Level(level))
+            if super::grouped::one_window(sel, params.step_ms) =>
+        {
+            let before_ms = match sel.range_ms {
+                Some(_) => 0,
+                None => params.lookback_ms,
+            };
+            (lo - route.build_age_ms(level) - before_ms, hi)
+        }
         _ => (lo, hi),
     }
 }
@@ -4728,11 +4734,33 @@ struct StepTold {
     raw: bool,
 }
 
-/// The last step a request can answer, lowered to `point` in step time: the
-/// least point the levels it was answered from are built to, whichever kept
-/// node or routed read brings it (issue #836).
-fn lower_built(built: &mut Option<i64>, point: i64) {
-    *built = Some(built.map_or(point, |b| b.min(point)));
+/// How far the levels a request was answered from are built (issue #836).
+#[derive(Default)]
+struct Built {
+    /// The last step it can answer: the least of their points in step time,
+    /// whichever kept node or routed read brings it.
+    through: Option<i64>,
+    /// Issue #989 step P8d: the point of each selector read in for one window
+    /// ([`super::grouped::one_window`]), in data time: the window ends there,
+    /// if that is earlier than asked, and no step is cut.
+    ends: Vec<(SelectorId, i64)>,
+}
+
+impl Built {
+    fn lower(&mut self, point: i64) {
+        self.through = Some(self.through.map_or(point, |least| least.min(point)));
+    }
+
+    /// The read of `sel` in a request of `step_ms` was answered from a level
+    /// built to `built_ms`.
+    fn read(&mut self, sel: &SelectorSpec, step_ms: i64, built_ms: i64) {
+        match super::grouped::one_window(sel, step_ms) {
+            true => self.ends.push((sel.id, built_ms)),
+            // In step time: a selector read with an offset reads its data
+            // that much earlier.
+            false => self.lower(built_ms.saturating_add(sel.offset_ms)),
+        }
+    }
 }
 
 /// What a routed read's reply says beside its rows, for a read sent in the
@@ -4743,18 +4771,15 @@ fn take_reply(
     id: SelectorId,
     reply: RoutedReply,
     again: &mut Vec<(SelectorId, Again)>,
-    built: &mut Option<i64>,
+    built: &mut Built,
     explain: Option<&mut Trace>,
 ) {
     let sel = &cq.plan.selectors[id];
     if let Some(records) = reply.again {
         again.push((id, *records));
     }
-    // In step time: a selector read with an offset reads its data that much
-    // earlier; one pinned by `@` reads the same data at every step, and cuts
-    // none.
-    if let (Some(built_at), Some(later)) = (reply.built, super::grouped::later_ms(sel)) {
-        lower_built(built, built_at.saturating_add(later));
+    if let Some(built_ms) = reply.built {
+        built.read(sel, cq.plan.params.step_ms, built_ms);
     }
     if let Some(trace) = explain {
         trace.routed_reply(cq, id, reply.built);
@@ -4770,7 +4795,7 @@ fn take_fallbacks(
     fallbacks: Vec<(SelectorId, SelectorFetchPlan)>,
     reads: Vec<Result<Fetched, ReadError>>,
     again: &mut Vec<(SelectorId, Again)>,
-    built: &mut Option<i64>,
+    built: &mut Built,
     mut explain: Option<&mut Trace>,
     data: &mut SeriesData,
 ) -> Result<(), ReadError> {
@@ -5078,31 +5103,14 @@ impl LevelSide {
             table: &self.table,
             res_ms: self.res_ms,
             served: spec.grid.served(self.window),
-            // Issue #836: on a range grid, no step after the side's built
-            // point.
-            built: reads_built_point(spec.grid).then(|| super::render::grouped::BuiltCut {
+            built: super::render::grouped::BuiltCut {
                 shard: render::routed::shard_expr(distributed),
                 shards: self.shards,
-            }),
+            },
             markers_hi: self.window.1,
             use_: self.use_,
         }
     }
-}
-
-/// Issue #836, P3-cut: whether a node's level sides read and report their
-/// built point: a grid of more than one point. A one-point grid (an instant
-/// query's, a one-point range request's, or a side pinned by `@`, which cuts
-/// no step) keeps main's statement and reports none. The one owner of that
-/// decision.
-pub(super) fn reads_built_point(grid: super::grouped::Grid) -> bool {
-    !grid.one_step()
-}
-
-/// Issue #989 step P7b: whether a node answers the steps of a range query,
-/// from their own windows or from the one window of an `@`.
-pub(super) fn over_steps(grid: super::grouped::Grid) -> bool {
-    reads_built_point(grid) || grid.is_pinned()
 }
 
 /// What a node works out over one of its selectors.
@@ -5222,7 +5230,7 @@ struct Fold<'e, 'q, 'n> {
     at: At<'e, 'q>,
     node: FoldNode<'n>,
     specs: Vec<SideSpec>,
-    /// P3-cut: its levels on a grid that reads their built point.
+    /// P3-cut: its leaves that tell the point their level is built to.
     built: Option<super::grouped::BuiltLeaves>,
     conditions: Conditions,
 }
@@ -5236,7 +5244,7 @@ impl<'e, 'q, 'n> Fold<'e, 'q, 'n> {
             leaves.filter_map(|((name, leaf), spec)| Some((name, leaf, leaf.level.as_ref()?, spec)))
         };
         let starts = levels()
-            .filter(|(.., spec)| reads_built_point(spec.grid))
+            .filter(|(.., spec)| spec.grid.tells_built(true))
             .map(|(.., level, spec)| grid.told(spec.grid, level.window.0));
         let built = super::grouped::BuiltLeaves::of(starts);
         // Addendum r6: the histograms of its levels' own series.
@@ -9230,6 +9238,7 @@ mod tests {
                         step_ms: 1,
                         points: 1,
                         later_ms: Some(0),
+                        one_window: true,
                     },
                     left_out: None,
                     series: no_series().into(),
@@ -11301,7 +11310,7 @@ pub(super) mod verdict_tests {
             ("=> &HISTOGRAMS", &["record"]),
             ("=> &MATCHING", &["record"]),
             // What a level's answer says, beside its rows.
-            ("lower_built(&mut built, built_ms)", &["continue_reads"]),
+            ("built.lower(built_ms)", &["continue_reads"]),
             ("trace.kept(", &["continue_reads"]),
             (".answer(&token)", &["nodes_offloaded"]),
             // The raw round's fallbacks say nothing beside their series.
@@ -11411,12 +11420,8 @@ pub(super) mod verdict_tests {
             (product, "reply.built", vec!["take_reply"; 2]),
             // The last step a request can answer: a kept node's point and a
             // routed reply's.
-            (
-                product,
-                "lower_built(",
-                vec!["continue_reads", "take_reply"],
-            ),
-            (product, "built.map_or(", vec!["lower_built"]),
+            (product, ".lower(", vec!["continue_reads", "read"]),
+            (product, "through.map_or(", vec!["lower"]),
             (product, "trace.routed_reply(", vec!["take_reply"]),
             (
                 routed,
@@ -11739,7 +11744,8 @@ pub(crate) mod statement_tests {
 
     /// **U9b2-3** (issue #989 step 9b-2): a routed reply's built point is
     /// taken in step time, the least of them kept, whichever round read it:
-    /// an offset moves it, and a selector pinned by `@` gives none.
+    /// an offset moves it, and a selector pinned by `@`, whose one window
+    /// ends there (step P8d), gives none.
     #[test]
     fn u9b2_3_a_routed_replys_built_point_is_the_least_in_step_time() {
         let request = MetricQueryParams {
@@ -11757,7 +11763,7 @@ pub(crate) mod statement_tests {
             lookback_ms: pulsus_promql::DEFAULT_LOOKBACK_MS,
             experimental_functions: false,
         };
-        let mut built = None;
+        let mut built = super::Built::default();
         for (query, read, want) in [
             ("a @ 100", 1, None),
             ("b offset 5m", 100_000, Some(400_000)),
@@ -11771,8 +11777,81 @@ pub(crate) mod statement_tests {
                 built: Some(read),
             };
             super::take_reply(&cq, 0, reply, &mut Vec::new(), &mut built, None);
-            assert_eq!(built, want, "U9b2-3: after `{query}`");
+            assert_eq!(built.through, want, "U9b2-3: after `{query}`");
         }
+        assert_eq!(built.ends, [(0, 1)], "U9b2-3: the windows that end there");
+    }
+
+    /// **T-P8d-3** (issue #989 step P8d): a level read of one window starts
+    /// the level's build delay earlier, an instant query's or an `@`'s, and a
+    /// plain metric's a lookback more; one whose windows move with the steps,
+    /// or of samples, does not.
+    #[test]
+    fn t_p8d_3_a_level_read_of_one_window_starts_the_build_delay_earlier() {
+        use crate::metrics::grouped::Arm;
+        use crate::metrics::rollup::{Level, Levels, Route};
+        let tenant = Tenant::from_header(None, false).expect("a tenant");
+        let levels = Arc::new(Levels {
+            levels: vec![Level {
+                res_ms: 60_000,
+                table: "metric_samples_60s".to_string(),
+                from_ms: 10_800_000,
+            }],
+            shards: 1,
+            counter_buckets: 5,
+        });
+        let hour = 3_600_000;
+        let mut failures = Vec::new();
+        for (query, step_ms, at_level, want) in [
+            // Three hours and the lookback before noon, and the delay.
+            ("rate(a[3h])", 0, true, 9 * hour - 300_000 - 270_000),
+            ("rate(a[3h] offset 1h)", 0, true, 8 * hour - 570_000),
+            ("rate(a[3h] @ end())", 60_000, true, 9 * hour - 570_000),
+            ("rate(a[3h])", 60_000, true, 8 * hour - 300_000),
+            ("rate(a[3h])", 0, false, 9 * hour - 300_000),
+            ("rate(a[3h] @ end())", 60_000, false, 9 * hour - 300_000),
+            // A plain metric: its five minutes, five more and the delay.
+            ("a @ end()", 60_000, true, 12 * hour - 600_000 - 270_000),
+            ("a @ end()", 60_000, false, 12 * hour - 300_000),
+        ] {
+            // Noon, or the hour before it.
+            let start_ms = if step_ms == 0 { 12 * hour } else { 11 * hour };
+            let request = MetricQueryParams {
+                start_ms,
+                end_ms: 12 * hour,
+                step_ms,
+                peer_view: None,
+            };
+            let params = pulsus_promql::PlanParams {
+                start_ms,
+                end_ms: 12 * hour,
+                step_ms,
+                lookback_ms: pulsus_promql::DEFAULT_LOOKBACK_MS,
+                experimental_functions: false,
+            };
+            let mut cq = crate::metrics::compiled::tests::compiled_with(
+                &request,
+                &tenant,
+                Some(Arc::clone(&levels)),
+            );
+            let expr = pulsus_promql::parse(query).expect("a query");
+            let plan = pulsus_promql::plan(&expr, params).expect("a plan");
+            let level = Arm::Level(Route {
+                level: 0,
+                res_ms: 60_000,
+                table: "metric_samples_60s".to_string(),
+                use_: pulsus_promql::RollupUse::Counter,
+            });
+            let arm = if at_level { level } else { Arm::Raw };
+            cq.route.arms.insert(0, arm);
+            let (lo, _) = super::routed_window(&cq.route, &plan.selectors[0], &params);
+            if lo != want {
+                failures.push(format!(
+                    "{query}, step {step_ms}, level {at_level}: {lo}, want {want}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "T-P8d-3:\n{}", failures.join("\n"));
     }
 
     /// **T9b2-6** (issue #989 step 9b-2): a routed read never sent, whose

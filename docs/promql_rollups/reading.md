@@ -8,7 +8,7 @@ The user's account of the same rule is `docs/api.md` §3.6 (`Rollup levels`, `do
 
 ## 1. What a rollup answer is
 
-The read path hands the engine pseudo-samples built from the level's rows, in time order (§3). The engine evaluates the function unchanged. What a selector's consumer reads is recorded on it by a pass after planning (`assign_rollup_use`, `crates/pulsus-promql/src/plan.rs:1594`):
+The read path hands the engine pseudo-samples built from the level's rows, in time order (§3). The engine evaluates the function unchanged. What a selector's consumer reads is recorded on it by a pass after planning (`assign_rollup_use`, `crates/pulsus-promql/src/plan.rs:1602`):
 
 | `RollupUse` | consumer |
 |---|---|
@@ -145,7 +145,7 @@ ORDER BY arm, fingerprint, t, reinterpretAsUInt64(last)
 | budget | the level and raw rows are charged; the labels and `hist_n` rows are not |
 | history before a level's first run, and any bucket never built | no value from the level |
 
-A pushed range function over a level (`fold_statement`, `crates/pulsus-read/src/metrics/render/stages.rs`) reads the route's level alone: `rate` and `increase` the counter's columns, any other the one column its use names, a value a bucket (`LevelSample`, `crates/pulsus-read/src/metrics/rollup.rs`), as an unpushed one does. Its series are numbered in this process and sent as a table beside the statement; for a match of two range functions the table also gives each series the number of its matched pair and its side, and the statement joins the two results by that number (issue #989); its reply is one row a group, the group's number and its points in step order, which the reader joins into runs of equal steps and charges one unit each. The time the level is built to, and its own histogram count and `hist_n` when there are any, come as rows under number 0 and are not charged. A node with more than one evaluation point that lists no series sends no such statement: its selector is read as an unpushed one, and that statement tells how far the level is built.
+A pushed range function over a level (`fold_statement`, `crates/pulsus-read/src/metrics/render/stages.rs`) reads the route's level alone: `rate` and `increase` the counter's columns, any other the one column its use names, a value a bucket (`LevelSample`, `crates/pulsus-read/src/metrics/rollup.rs`), as an unpushed one does. Its series are numbered in this process and sent as a table beside the statement; for a match of two range functions the table also gives each series the number of its matched pair and its side, and the statement joins the two results by that number (issue #989); its reply is one row a group, the group's number and its points in step order, which the reader joins into runs of equal steps and charges one unit each. Its own histogram count and `hist_n`, when there are any, come as rows under number 0 and are not charged, and so does the time the level is built to where the windows move with the steps; a node with one window ends it there inside the statement (`level_start`, `crates/pulsus-read/src/metrics/render/grouped.rs`). A node whose windows move with the steps and that lists no series sends no such statement: its selector is read as an unpushed one, and that statement tells how far the level is built; one whose sides have series and no match does send it.
 
 ### 3.1 Rows read
 
@@ -192,7 +192,7 @@ With `X-Pulsus-Explain: 1`, a routed selector has:
 
 | gap | status |
 |---|---|
-| clustered reads (§3) | each shard's series answer from its own newest bucket; `a_pushed_level_node_is_one_statement_on_two_shards` |
+| clustered reads (§3) | each shard's series answer from its own newest bucket, but a node of one window, and a panel, end at the newest bucket every shard has built; `a_pushed_level_node_is_one_statement_on_two_shards` |
 | §1.1's distances come from one synthetic corpus at a 15 s scrape, and corpus E at 5 s for the 5 s level, phases off the bucket edges | the edge case is the measured `avg_over_time` figure above; other scrape intervals were measured only in the ports |
 | an ordinary NaN in a counter: raw `rate` reads NaN when the window's first or last value is NaN, the level reads a number | stated in `docs/api.md` §3.6; not measured |
 | the cost of a routed query at production size | §3.1 is corpus D only |

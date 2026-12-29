@@ -709,6 +709,37 @@ async fn l5_new_level_rows_are_read_by_the_tail() {
     assert_eq!(second.cache(), "hit", "L5 repeat");
 }
 
+/// L29 (issue #989 step P8d): a panel of an hour's step on the 60 s level,
+/// asked for twice: the second reads one step, past the level's built
+/// point, and gives the answer of a server that keeps none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn l29_a_tail_of_one_step_ends_where_the_level_does() {
+    skip_unless_live!();
+    let a_port: u16 = 31_493;
+    let b_port: u16 = 31_494;
+    let rig = rig(
+        live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_l29_it")).await,
+        a_port,
+        b_port,
+        &[],
+    )
+    .await;
+    let from = rig.times.t0.div_euclid(MINUTE) * MINUTE;
+    let end = now_ms().div_euclid(MINUTE) * MINUTE;
+    write_level(&rig.db, from, end - 10 * MINUTE).await;
+    Server::settle_poll();
+    for query in ["sum(rate(rc_total[1h]))", "rate(rc_total[1h])"] {
+        let panel = Range::new(query, end - 6 * HOUR, end, HOUR);
+        let kept = same(&rig.server_a, &rig.server_b, panel, "L29 first");
+        assert_eq!(kept.cache(), "miss", "{query}");
+        assert_eq!(kept.through(), Some(end - HOUR), "{query}");
+        let again = same(&rig.server_a, &rig.server_b, panel, "L29 again");
+        assert_eq!(again.cache(), "hit", "{query}");
+        let last = format!("[{},", end / 1_000);
+        assert!(!again.body.contains(&last), "{query}: {}", again.body);
+    }
+}
+
 /// L6: 6 h at 15 s, 7 s off the minute; four refreshes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn l6_a_tail_is_routed_as_its_whole_request() {
@@ -3112,7 +3143,7 @@ fn c3_load(port: u16, now0: i64) {
         } else {
             &["a", "b", "c", "d", "e", "f", "g"]
         };
-        for (nth, i) in pods.iter().enumerate() {
+        for (nth, pod) in pods.iter().enumerate() {
             let nth = nth as i64;
             let counter = |k: i64| {
                 let sample = if k < 400 { k } else { k - 400 };
@@ -3121,7 +3152,10 @@ fn c3_load(port: u16, now0: i64) {
             push_series(
                 port,
                 org,
-                labels("m_total", &[("i", i.to_string()), ("job", "x".to_string())]),
+                labels(
+                    "m_total",
+                    &[("i", pod.to_string()), ("job", "x".to_string())],
+                ),
                 (1..=samples).map(|k| (at(k), counter(k))).collect(),
             );
             if nth < 4 {
@@ -3129,7 +3163,7 @@ fn c3_load(port: u16, now0: i64) {
                 push_series(
                     port,
                     org,
-                    labels("g", &[("i", i.to_string()), ("job", "x".to_string())]),
+                    labels("g", &[("i", pod.to_string()), ("job", "x".to_string())]),
                     (1..=samples)
                         .map(|k| (at(k), ((mul * k + nth) % 50) as f64))
                         .collect(),

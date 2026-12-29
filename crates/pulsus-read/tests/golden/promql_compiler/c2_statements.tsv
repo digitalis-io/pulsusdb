@@ -3449,7 +3449,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "a18addd5b4ab\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            sql: "02f563d3ee0c\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
                 "sum; rate[3h]; the series are sent beside the statement as an external table: ids_lhs (6 rows)",
             ),
@@ -3470,7 +3470,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-a18addd5b4ab	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+02f563d3ee0c	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["''", "''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 27	tenant 't2': sum(rate(m_total{job="x"}[3h]))
 -- explain
 PlanExplain {
@@ -3490,7 +3490,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "0c9bff0ffe52\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            sql: "5af9c615543b\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
                 "sum; rate[3h]; the series are sent beside the statement as an external table: ids_lhs (7 rows)",
             ),
@@ -3511,7 +3511,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-0c9bff0ffe52	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["'t2'", "'t2'"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+5af9c615543b	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["'t2'", "''", "'t2'"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 28	tenant '': sum(rate({job="w"}[5m]))
 -- explain
 PlanExplain {

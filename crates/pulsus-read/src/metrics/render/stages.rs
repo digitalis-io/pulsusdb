@@ -74,7 +74,7 @@ impl BuiltLeaves {
     /// Those of a statement's `leaves` on `grid`, as its node gives them.
     pub(super) fn of_sides(grid: Grid, leaves: &[Option<SideSql<'_>>]) -> Option<Self> {
         let starts = leaves.iter().flatten().filter_map(|side| {
-            let level = side.level.filter(|level| level.built.is_some())?;
+            let level = side.level.filter(|_| side.tells_built())?;
             Some(grid.told(side.grid, level.served.0))
         });
         BuiltLeaves::of(starts)
@@ -268,7 +268,7 @@ fn leaves(fold: &FoldSql<'_>) -> String {
             }
             None => raw_leaf(side, func, &number(ids), unmet),
         };
-        on_grid(steps, side.grid, fold.grid)
+        on_grid(steps, side, fold.grid)
     };
     let first = leaf(&fold.side, SERIES_IDS);
     let Some(second) = fold.pair.and_then(|pair| pair.second) else {
@@ -286,11 +286,14 @@ SELECT if(sn = 0, 0, sn + length({SERIES_IDS})) AS sn, gi, v FROM (
     )
 }
 
-/// A leaf's `steps` written on its `own` grid, as rows of the node's `grid`:
-/// `gi` counts the same steps on both, and a leaf pinned by `@` in a node that
-/// is not answers at each of them.
-fn on_grid(steps: String, own: Grid, grid: Grid) -> String {
-    if own == grid {
+/// The `steps` of the leaf `side`, written on its own grid, as rows of the
+/// node's `grid`: `gi` counts the same steps on both, and a leaf pinned by `@`
+/// in a node that is not answers at each of them. The one place a leaf's own
+/// `grid_start` is written ([`grouped::level_start`]).
+pub(super) fn on_grid(steps: String, side: &SideSql<'_>, grid: Grid) -> String {
+    let own = side.grid;
+    let start = grouped::level_start(side);
+    if own == grid && start.is_none() {
         return steps;
     }
     let Grid {
@@ -299,9 +302,9 @@ fn on_grid(steps: String, own: Grid, grid: Grid) -> String {
         points,
         ..
     } = own;
-    let steps = format!(
-        "WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n\n{steps}"
-    );
+    let start = start.unwrap_or_else(|| start_ms.to_string());
+    let steps =
+        format!("WITH {start} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n\n{steps}");
     if !own.is_pinned() || grid.is_pinned() {
         return steps;
     }

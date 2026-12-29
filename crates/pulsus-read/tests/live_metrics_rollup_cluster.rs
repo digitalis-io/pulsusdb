@@ -1816,9 +1816,9 @@ async fn a_pushed_level_node_is_one_statement_on_two_shards() {
 }
 
 /// E2's data on `fixture`: a counter rising 1 every 15 s on forty series, half
-/// on each shard; both shards' first level built to 20 minutes before the
+/// on each shard; both shards' first level built to `lag` before the
 /// end, then shard 1's to the end. Returns shard 2's built point.
-async fn e2_data(fixture: &Fixture) -> i64 {
+async fn e2_data(fixture: &Fixture, lag: i64) -> i64 {
     let fp = fp_of(0);
     exec(
         &fixture.shard1,
@@ -1826,7 +1826,8 @@ async fn e2_data(fixture: &Fixture) -> i64 {
             "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
              SETTINGS insert_distributed_sync = 1 SELECT '', toInt64(toUnixTimestamp64Milli(now64(3))), 2, 'm', {fp}, \
                     toInt64({lo}) + toInt64(h) * {HOUR} + 1000, concat('{{\"s\":\"', toString(s), '\"}}'), 0 \
-             FROM (SELECT toUInt32(number) AS s FROM numbers(40)) ARRAY JOIN [0, 1, 2] AS h",
+             FROM (SELECT toUInt32(number) AS s FROM numbers(40)) ARRAY JOIN range({}) AS h",
+            (fixture.hi - fixture.lo) / HOUR + 1,
             lo = fixture.lo
         ),
     )
@@ -1843,7 +1844,7 @@ async fn e2_data(fixture: &Fixture) -> i64 {
         ),
     )
     .await;
-    let behind = fixture.hi - 20 * MIN;
+    let behind = fixture.hi - lag;
     build_level_to(fixture, behind).await;
     exec(
         &fixture.shard1,
@@ -1856,6 +1857,106 @@ async fn e2_data(fixture: &Fixture) -> i64 {
     )
     .await;
     behind
+}
+
+/// **T-P8d-2** (issue #989 step P8d): one window at a level ends at the
+/// newest bucket every shard has built: E2's data, shard 2 three minutes
+/// behind shard 1. The steady sum, pushed and in process, one statement each.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p8d_2_one_window_ends_at_the_newest_bucket_every_shard_has_built() {
+    if skipping() {
+        return;
+    }
+    let mut fixture = fixture(
+        pulsus_testkit::test_db("pulsus_read_it_rollup_cluster_p8d_2"),
+        &[],
+        true,
+    )
+    .await;
+    fixture.lo -= 2 * HOUR;
+    e2_data(&fixture, 3 * MIN).await;
+    let (cache, slot) = warm(&fixture).await;
+    let tenant = Tenant::from_header(None, false).expect("the empty tenant");
+    let instant = MetricQueryParams {
+        start_ms: fixture.hi,
+        end_ms: fixture.hi,
+        step_ms: 0,
+        peer_view: None,
+    };
+    // A plain metric: under `@` over a range, and at one step alone, at the
+    // end, which one shard has not built, and an hour before it.
+    let pinned = format!("sum(m @ {}.000)", fixture.hi / 1_000);
+    let ranges = |start_ms, end_ms, step_ms| MetricQueryParams {
+        start_ms,
+        end_ms,
+        step_ms,
+        peer_view: None,
+    };
+    let panel = ranges(fixture.hi - 4 * HOUR, fixture.hi, 4 * HOUR);
+    let at_end = ranges(fixture.hi, fixture.hi + 4 * HOUR, 5 * HOUR);
+    let before = ranges(fixture.hi - HOUR, fixture.hi + 3 * HOUR, 5 * HOUR);
+    // Sample `i` is `i`, 2 s after a multiple of 15 s: the last in the window.
+    let last = ((fixture.hi - 3 * MIN - fixture.lo) / 15_000 - 1) as f64;
+    let mut failures = Vec::new();
+    for push in [true, false] {
+        for (number, (query, params, want)) in [
+            ("sum(rate(m[3h]))", &instant, vec![40.0 / 15.0]),
+            ("sum(increase(m[3h]))", &instant, vec![40.0 * 720.0]),
+            ("sum(last_over_time(m[3h]))", &instant, vec![40.0 * last]),
+            ("sum(rate(m[3h] offset 1m))", &instant, vec![40.0 / 15.0]),
+            (pinned.as_str(), &panel, vec![40.0 * last; 2]),
+            ("sum(m)", &at_end, vec![]),
+            ("sum(m)", &before, vec![40.0 * (last - 57.0 * 4.0)]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let comment = format!(
+                "{}_p8d2_{}_{number}_{}",
+                fixture.db,
+                u8::from(push),
+                chrono::Utc::now().timestamp_millis()
+            );
+            let engine = level_engine(&fixture, &cache, &slot, push, Some(&comment)).await;
+            let expr = parse(query).expect("parse");
+            let (result, _, facts) = engine
+                .query_with_facts(&tenant, &expr, params)
+                .await
+                .expect(query);
+            // Pushed, one group at one point, also where that point is then
+            // cut (`sum(m)` at the end).
+            if push && facts.charged_samples != 1 {
+                failures.push(format!("{query}: charged {}", facts.charged_samples));
+            }
+            let values: Vec<f64> = match &result {
+                QueryResult::Vector(samples) => samples.iter().map(|one| one.value).collect(),
+                QueryResult::Matrix(series) => series
+                    .iter()
+                    .flat_map(|one| one.points.iter().map(|(_, value)| *value))
+                    .collect(),
+                other => panic!("{query}: {other:?}"),
+            };
+            let alike = values.len() == want.len()
+                && std::iter::zip(&values, &want)
+                    .all(|(value, want)| (value - want).abs() <= 1e-9 * want);
+            if !alike {
+                failures.push(format!("push {push}, {query}: {values:?}, want {want:?}"));
+            }
+            let sent = statements(&fixture.shard1, &comment).await;
+            if sent.len() != 1 {
+                failures.push(format!("push {push}, {query}: {} statements", sent.len()));
+            }
+        }
+    }
+    exec(
+        &fixture.bootstrap,
+        &format!(
+            "DROP DATABASE IF EXISTS {} ON CLUSTER '{CLUSTER_NAME}' SYNC",
+            fixture.db
+        ),
+    )
+    .await;
+    assert!(failures.is_empty(), "T-P8d-2:\n{}", failures.join("\n"));
 }
 
 /// **E2 (issue #836): a panel ends at the newest bucket every shard has
@@ -1874,7 +1975,7 @@ async fn a_panel_ends_at_the_newest_bucket_every_shard_has_built() {
         true,
     )
     .await;
-    let behind = e2_data(&fixture).await;
+    let behind = e2_data(&fixture, 20 * MIN).await;
     let (cache, slot) = warm(&fixture).await;
     let tenant = Tenant::from_header(None, false).expect("the empty tenant");
     let params = MetricQueryParams {
@@ -1949,7 +2050,7 @@ async fn a_shard_with_no_run_row_answers_no_step() {
         true,
     )
     .await;
-    e2_data(&fixture).await;
+    e2_data(&fixture, 20 * MIN).await;
     exec(
         &fixture.shard2,
         &format!(
@@ -2024,7 +2125,7 @@ async fn t_pcut_2_a_pushed_node_folds_the_point_its_scan_saw() {
             true,
         )
         .await;
-        let behind = e2_data(&fixture).await;
+        let behind = e2_data(&fixture, 20 * MIN).await;
         let (query, params) = if part == "a" {
             exec(
                 &fixture.shard2,
@@ -4899,9 +5000,8 @@ enum PcMode {
 }
 
 /// The three sections' records: `(cut, band, instant)`. In `Reference`
-/// mode each line's series count and digest are main's reference
-/// answer's (in process on a range grid, pushed on an instant), the rest
-/// the pushed run's.
+/// mode each line's series count and digest are the reference answer's,
+/// worked out in process, the rest the pushed run's.
 async fn pc_record(mode: PcMode) -> (String, String, String) {
     let dbs = pc_databases().await;
     let end = dbs.end;
@@ -4921,9 +5021,9 @@ async fn pc_record(mode: PcMode) -> (String, String, String) {
                 out,
             };
             let mut out = run(case, org, true, None, None, false).await;
-            // r6: a one-point tail is main's statement, so its reference
-            // is main pushed; a range grid's is main in process.
-            if mode == PcMode::Reference && !case.tail {
+            // The reference is the answer worked out in process, a tail's of
+            // one step too: it ends where the level does (step P8d).
+            if mode == PcMode::Reference {
                 let reference = run(case, org, false, None, None, false).await;
                 (out.series, out.digest) = (reference.series, reference.digest);
             }
@@ -4969,7 +5069,8 @@ async fn pc_record(mode: PcMode) -> (String, String, String) {
             all
         })
         .await;
-        // T-Pcut-11: main pushed is the reference, so one run each.
+        // T-Pcut-11: an instant's reference is the one worked out in process
+        // too, which is answered as of the built time (step P8d).
         let instant_cases = PC_INSTANTS.map(|(id, query)| PcCase {
             id,
             query,
@@ -4977,11 +5078,16 @@ async fn pc_record(mode: PcMode) -> (String, String, String) {
             tail: false,
         });
         let instant_ran = cc_side_by_side(&cc_requests(&instant_cases), async |(case, org)| {
+            let mut out = run(case, org, true, None, None, true).await;
+            if mode == PcMode::Reference {
+                let reference = run(case, org, false, None, None, false).await;
+                (out.series, out.digest) = (reference.series, reference.digest);
+            }
             vec![PcRan {
                 id: case.id,
                 org,
                 cap: None,
-                out: run(case, org, true, None, None, true).await,
+                out,
             }]
         })
         .await;
@@ -5075,12 +5181,12 @@ cut\tcee\t''\tok\t0\t2\t1\tb7baa855e73839e5\n\
 cut\tcee\t't2'\tok\t0\t2\t1\tb7baa855e73839e5\n\
 cut\tcdead\t''\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
 cut\tcdead\t't2'\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
-cut\tc12tail\t''\tok\t0\t1\t1\t82d43e36d0b240f5\n\
-cut\tc12tail\t't2'\tok\t0\t1\t1\t82d43e36d0b240f5\n\
+cut\tc12tail\t''\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
+cut\tc12tail\t't2'\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
 cut\tc12ctail\t''\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
 cut\tc12ctail\t't2'\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
-cut\tc1hctail\t''\tok\t6\t1\t6\te1001f78073c061d\n\
-cut\tc1hctail\t't2'\tok\t7\t1\t7\ta7f95a04877d0c42\n\
+cut\tc1hctail\t''\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
+cut\tc1hctail\t't2'\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
 cut\tcjtail\t''\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
 cut\tcjtail\t't2'\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
 cut\tc12p5tail\t''\tok\t0\t1\t0\tee7c9cf4e69ae386\n\
@@ -5146,13 +5252,13 @@ full\tc27j\t''\tok\t1\t1\t1\td9c3702489b671de\tseries_resolution,rollup_route,se
 full\tc27j\t't2'\tok\t1\t1\t1\t74da62ce6c2a69ce\tseries_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate\n\
 full\tc27ee\t''\tok\t0\t0\t1\t0d1e9f7facc939cd\tseries_resolution,rollup_route\n\
 full\tc27ee\t't2'\tok\t0\t0\t1\t0d1e9f7facc939cd\tseries_resolution,rollup_route\n\
-cut\tc27\t''\tok\t1\t1\t1\t2a5affd699f06fab\tseries_resolution,rollup_route,pushed_aggregate\n\
-cut\tc27\t't2'\tok\t1\t1\t1\t60dbb52803e6d4fa\tseries_resolution,rollup_route,pushed_aggregate\n\
-cut\tc27or\t''\tok\t1\t1\t1\t2a5affd699f06fab\tseries_resolution,rollup_route,pushed_aggregate\n\
-cut\tc27or\t't2'\tok\t1\t1\t1\t60dbb52803e6d4fa\tseries_resolution,rollup_route,pushed_aggregate\n\
-cut\tc27miss\t''\tok\t1\t1\t1\t2a5affd699f06fab\tseries_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route\n\
-cut\tc27miss\t't2'\tok\t1\t1\t1\t60dbb52803e6d4fa\tseries_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route\n\
-cut\tc27j\t''\tok\t1\t1\t1\td9c3702489b671de\tseries_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate\n\
+cut\tc27\t''\tok\t1\t1\t1\t038f73a80a28223b\tseries_resolution,rollup_route,pushed_aggregate\n\
+cut\tc27\t't2'\tok\t1\t1\t1\tea630b6f3a748c97\tseries_resolution,rollup_route,pushed_aggregate\n\
+cut\tc27or\t''\tok\t1\t1\t1\t038f73a80a28223b\tseries_resolution,rollup_route,pushed_aggregate\n\
+cut\tc27or\t't2'\tok\t1\t1\t1\tea630b6f3a748c97\tseries_resolution,rollup_route,pushed_aggregate\n\
+cut\tc27miss\t''\tok\t1\t1\t1\t038f73a80a28223b\tseries_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route\n\
+cut\tc27miss\t't2'\tok\t1\t1\t1\tea630b6f3a748c97\tseries_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route\n\
+cut\tc27j\t''\tok\t1\t1\t1\t9814b9017ed2122a\tseries_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate\n\
 cut\tc27j\t't2'\tok\t1\t1\t1\t74da62ce6c2a69ce\tseries_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate\n\
 cut\tc27ee\t''\tok\t0\t0\t1\t0d1e9f7facc939cd\tseries_resolution,rollup_route\n\
 cut\tc27ee\t't2'\tok\t0\t0\t1\t0d1e9f7facc939cd\tseries_resolution,rollup_route\n\
@@ -5183,11 +5289,11 @@ async fn t_pcut_6_the_text_band_takes_mains_next_route() {
     cc_compare(band, PC_BAND_WANT, "T-Pcut-6");
 }
 
-/// **T-Pcut-11**: an instant on a lagging level keeps main pushed's answer,
-/// charge, statements and stages; no node is declined for listing no
-/// series.
+/// **T-Pcut-11**: an instant on a lagging level is answered as of the built
+/// time, as main in process answers it (step P8d), at main pushed's charge,
+/// statements and stages; no node is declined for listing no series.
 #[tokio::test(flavor = "multi_thread")]
-async fn t_pcut_11_an_instant_keeps_mains_answer() {
+async fn t_pcut_11_an_instant_is_answered_as_of_the_built_time() {
     if skipping() {
         return;
     }
@@ -7660,11 +7766,11 @@ async fn t_p4c_11_a_histogram_beside_a_pair() {
 }
 
 /// **T-P4c-12** (beside T-Pcut-11): an instant pair on the lagging level, its
-/// 6 h side looked up first, is pushed, so it is answered for the time asked
-/// and each side misses the 48 minutes not built, as one selector does at a
-/// level. Issue #989 step P8d has both answer for the newest built time.
+/// 6 h side looked up first, is pushed and answered for the newest built time,
+/// 48 minutes before the time asked, each side by its own window (issue #989
+/// step P8d): main's answer.
 #[tokio::test(flavor = "multi_thread")]
-async fn t_p4c_12_an_instant_pair_is_answered_for_the_time_asked() {
+async fn t_p4c_12_an_instant_pair_is_answered_as_of_the_built_time() {
     if skipping() {
         return;
     }
@@ -7687,7 +7793,7 @@ async fn t_p4c_12_an_instant_pair_is_answered_for_the_time_asked() {
             outcome.series,
             outcome.digest.as_str(),
         );
-        if answer != ("ok", 1, "de6f5fe87bce9199") {
+        if answer != ("ok", 1, "d1fcf75f6fc30ac4") {
             failures.push(format!("{key}: {answer:?}"));
         }
     }
@@ -10424,9 +10530,11 @@ fn p4b_declared(db: &str, id: &str, org: &str) -> Option<(u64, usize)> {
         "b7" => (5, 2),
         "b8" => (if cut { 1_575 } else { 1_868 }, 2),
         "b14" => (if cut { 4_683 } else { 4_824 }, 2),
-        "b2tail" => (if cut { 0 } else { 16 }, 1),
-        "b13tail" | "b5tail" => (if cut { 0 } else { 4 }, 1),
-        "b4gaptail" => (4, 1),
+        // Issue #989 step P8d: a plain metric at one step is charged a point a
+        // group, as over several steps.
+        "b2tail" | "b13tail" => (if cut { 0 } else { 1 }, 1),
+        "b5tail" => (if cut { 0 } else { 4 }, 1),
+        "b4gaptail" => (3, 1),
         "b2one" | "b11" => (1, 1),
         "b11i" => (4, 1),
         // Issue #989 step P8a: its aggregate over `rate` is charged its runs.

@@ -543,6 +543,7 @@ fn numbered(grouping: Option<Grouping>) -> LeafShape {
             step_ms: 1,
             points: 1,
             later_ms: Some(0),
+            one_window: true,
         },
         range_ms: 0,
         scale: None,
@@ -584,6 +585,7 @@ fn staged(fx: &Fixture, case: &Case) -> (String, SeriesTable) {
         step_ms: case.step,
         points: case.points,
         later_ms: Some(0),
+        one_window: case.points == 1,
     };
     let text = stages::fold_statement(&stages::FoldSql {
         grid,
@@ -601,10 +603,10 @@ fn staged(fx: &Fixture, case: &Case) -> (String, SeriesTable) {
                 table: &level,
                 res_ms: case.res,
                 served: window,
-                built: (case.points > 1).then_some(BuiltCut {
+                built: BuiltCut {
                     shard: if case.dist { "_shard_num" } else { "1" },
                     shards: 1,
-                }),
+                },
                 markers_hi: window.1,
             }),
         },
@@ -942,6 +944,7 @@ async fn l4_every_statement_folds_its_members_in_id_order() {
         step_ms: step,
         points: 51,
         later_ms: Some(0),
+        one_window: false,
     };
     let fold =
         "  arraySum(arrayMap((x, j) -> round(x) * pow(10, j - 1), vs, arrayEnumerate(vs))) AS agg";
@@ -973,10 +976,10 @@ async fn l4_every_statement_folds_its_members_in_id_order() {
                 table: "metric_samples_720s",
                 res_ms: 720_000,
                 served: window,
-                built: Some(BuiltCut {
+                built: BuiltCut {
                     shard: "1",
                     shards: 1,
-                }),
+                },
                 markers_hi: window.1,
             }),
         },
