@@ -3805,18 +3805,26 @@ fn reads_a_level(sql: &str) -> bool {
 }
 
 /// Issue #967: an answer as returned: its series in order, each with its
-/// labels in order and every value by its bits.
+/// labels in order and every value by its bits. One that is not a number is
+/// told as that alone: the sign of `0 / 0` is the processor's, and no client
+/// is sent it.
 fn as_returned(result: &QueryResult) -> Vec<String> {
+    fn bits(value: f64) -> String {
+        match value.is_nan() {
+            true => "NaN".to_string(),
+            false => format!("{:016x}", value.to_bits()),
+        }
+    }
     fn hof(value: &HistOrFloat) -> String {
         match value {
-            HistOrFloat::Float(f) => format!("{:016x}", f.to_bits()),
+            HistOrFloat::Float(float) => bits(*float),
             HistOrFloat::Hist(h) => format!("{h:?}"),
         }
     }
     match result {
         QueryResult::Vector(v) => v
             .iter()
-            .map(|s| format!("{:?} {:016x}", s.labels, s.value.to_bits()))
+            .map(|sample| format!("{:?} {}", sample.labels, bits(sample.value)))
             .collect(),
         QueryResult::Matrix(series_list) => series_list
             .iter()
@@ -3824,7 +3832,7 @@ fn as_returned(result: &QueryResult) -> Vec<String> {
                 let pts: Vec<String> = series
                     .points
                     .iter()
-                    .map(|(t, v)| format!("{t}:{:016x}", v.to_bits()))
+                    .map(|(time, value)| format!("{time}:{}", bits(*value)))
                     .collect();
                 format!("{:?} {}", series.labels, pts.join(","))
             })
@@ -3844,7 +3852,7 @@ fn as_returned(result: &QueryResult) -> Vec<String> {
                 format!("{:?} {}", series.labels, pts.join(","))
             })
             .collect(),
-        QueryResult::Scalar(f) => vec![format!("scalar {:016x}", f.to_bits())],
+        QueryResult::Scalar(value) => vec![format!("scalar {}", bits(*value))],
         other => panic!("unexpected result shape: {other:?}"),
     }
 }
@@ -7046,21 +7054,24 @@ async fn t_p7a_l9_a_join_compares_numbers() {
         );
         let sent = pushed.pushed().join("\n");
         let lines: Vec<&str> = sent.lines().collect();
-        // Each read's metric, by the series the line after its table lists.
+        // Each read's table of series, named in the line after its source.
         let mut reads: Vec<(&str, bool)> = lines
             .windows(2)
             .filter(|pair| pair[0].contains("FROM metric_samples"))
             .map(|pair| {
-                let metric = match (pair[1].contains("098100"), pair[1].contains("098200")) {
-                    (true, false) => "a",
-                    (false, true) => "b",
-                    _ => pair[1],
-                };
-                (metric, reads_a_level(pair[0]))
+                let table = ["ids_lhs", "ids_rhs"]
+                    .into_iter()
+                    .find(|table| pair[1].contains(table));
+                (table.unwrap_or(pair[1]), reads_a_level(pair[0]))
             })
             .collect();
         reads.sort_unstable();
-        if reads != [("a", read[0]), ("b", read[1])] {
+        // Two sides of one function and source are one read.
+        let mut wanted = vec![("ids_lhs", read[0])];
+        if read[0] != read[1] {
+            wanted.push(("ids_rhs", read[1]));
+        }
+        if reads != wanted {
             failures.push(format!("{query} at {window:?}: read {reads:?}"));
         }
         let times = if window.step_ms == 0 {
