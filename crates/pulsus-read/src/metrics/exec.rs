@@ -15776,7 +15776,7 @@ pub(crate) mod statement_tests {
     #[tokio::test]
     async fn t_p4c_8_lists_at_the_cap_render_no_table_less_form() {
         let join = r#"sum(rate(m_total{job="x"}[12m]) / rate(n_total{job="x"}[12m]))"#;
-        let sibling = format!("{join} + count(last_over_time(m_total{{job=\"x\"}}[12m]))");
+        let sibling = format!("{join} + scalar(last_over_time(m_total{{job=\"x\"}}[12m]))");
         // The two figures the rows' caps are taken from, asserted first.
         assert_eq!(p4c_lists_len(), 150, "the two lists' total length");
         let uncapped = p4c_explain_only(join, None, None).await;

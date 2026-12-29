@@ -409,11 +409,27 @@ impl Phi {
 }
 
 /// Issue #579: the range functions shape A computes in the database.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PushedRangeFn {
     Rate,
     Irate,
     Increase,
+    /// Issue #989 step P7a: a function ClickHouse computes itself. A stub.
+    Grid(GridCall),
+}
+
+/// Issue #989 step P7a: a range function ClickHouse has a function for. A
+/// stub.
+#[derive(Debug, PartialEq)]
+pub struct GridFn {
+    pub name: &'static str,
+}
+
+/// A [`GridFn`] and the number it is given.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GridCall {
+    pub func: &'static GridFn,
+    pub parameter: Option<f64>,
 }
 
 /// Issue #579 part 4: where a selector's rows come from, decided once in
@@ -1308,6 +1324,11 @@ impl PushedRangeFn {
             pulsus_promql::RangeFn::Delta => None,
         }
     }
+
+    /// Whether the evaluator drops the series' name for it. A stub.
+    pub fn drops_name(self) -> bool {
+        true
+    }
 }
 
 /// Issue #989 step P7b: how much later than its window's end an answer over
@@ -1817,7 +1838,10 @@ mod tests {
                 &["quantile(2, m * 2)", "topk(3, m * 2)"],
                 NodeDecline::Aggregation,
             ),
-            (&["sum(delta(m[5m]) * 2)"], NodeDecline::RangeFunction),
+            (
+                &["sum(mad_over_time(m[5m]) * 2)"],
+                NodeDecline::RangeFunction,
+            ),
             (
                 &["sum by (__name__) (rate(m[5m]) * 8)"],
                 NodeDecline::NameGrouping,
@@ -1937,8 +1961,8 @@ mod tests {
         );
         assert_declines(
             &[
-                "stdvar(delta(m[5m]))",
-                "quantile(0.9, max_over_time(m[5m]))",
+                "stdvar(mad_over_time(m[5m]))",
+                "quantile(0.9, mad_over_time(m[5m]))",
             ],
             NodeDecline::RangeFunction,
         );
@@ -3305,15 +3329,228 @@ mod tests {
     fn f2_other_range_functions_decline_and_name_it() {
         assert_declines(
             &[
-                "sum by (mode) (delta(m[5m]))",
-                "sum by (mode) (max_over_time(m[5m]))",
-                "group by (mode) (max_over_time(m[5m]))",
-                "sum by (mode) (deriv(m[5m]))",
-                "sum by (mode) (resets(m[5m]))",
-                "sum by (mode) (quantile_over_time(0.5, m[5m]))",
+                "sum by (mode) (mad_over_time(m[5m]))",
+                "group by (mode) (first_over_time(m[5m]))",
+                "sum by (mode) (ts_of_max_over_time(m[5m]))",
+                "sum by (mode) (double_exponential_smoothing(m[5m], 0.5, 0.5))",
+                "sum by (mode) (quantile_over_time(scalar(n), m[5m]))",
+                "sum by (mode) (quantile_over_time(time(), m[5m]))",
+                "sum by (mode) (quantile_over_time(-0.1, m[5m]))",
+                "sum by (mode) (quantile_over_time(1.1, m[5m]))",
+                "sum by (mode) (quantile_over_time(NaN, m[5m]))",
+                "sum by (mode) (predict_linear(m[5m], scalar(n)))",
+                "sum by (mode) (predict_linear(m[5m], Inf))",
+                "sum by (mode) (predict_linear(m[5m], NaN))",
             ],
             NodeDecline::RangeFunction,
         );
+    }
+
+    /// **T-P7a-1** (issue #989 step P7a): the sixteen range functions
+    /// ClickHouse computes, each with its function and the number it is
+    /// given, alone and on either side of a join, over a range and at an
+    /// instant. The list is written here, not taken from the table.
+    #[test]
+    fn t_p7a_1_each_range_function_has_its_own() {
+        for (inside, name, number) in [
+            ("max_over_time(X)", "Max", None),
+            ("min_over_time(X)", "Min", None),
+            ("sum_over_time(X)", "Sum", None),
+            ("count_over_time(X)", "Count", None),
+            ("last_over_time(X)", "Last", None),
+            ("present_over_time(X)", "Present", None),
+            ("quantile_over_time(0.9, X)", "Quantile", Some(0.9)),
+            ("quantile_over_time(0, X)", "Quantile", Some(0.)),
+            ("quantile_over_time(95 / 100, X)", "Quantile", Some(0.95)),
+            ("changes(X)", "Changes", None),
+            ("resets(X)", "Resets", None),
+            ("idelta(X)", "InstantDelta", None),
+            ("avg_over_time(X)", "Avg", None),
+            ("stddev_over_time(X)", "Stddev", None),
+            ("stdvar_over_time(X)", "Stdvar", None),
+            ("delta(X)", "Delta", None),
+            ("deriv(X)", "Deriv", None),
+            (
+                "predict_linear(X, 4 * 3600)",
+                "PredictLinear",
+                Some(14_400.),
+            ),
+            ("predict_linear(X, -60)", "PredictLinear", Some(-60.)),
+        ] {
+            let grid = |func: PushedRangeFn| match func {
+                PushedRangeFn::Grid(call) => (call.func.name, call.parameter),
+                other => panic!("{inside}: {other:?}"),
+            };
+            let of = |range: &str| inside.replace('X', range);
+            for query_params in [range_params(), params(1_000_000, 1_000_000, 0)] {
+                for op in [
+                    "sum", "avg", "count", "min", "max", "group", "stddev", "stdvar", "quantile",
+                ] {
+                    let first = if op == "quantile" { "0.5, " } else { "" };
+                    let query = format!("{op} by (mode) ({first}{})", of("m[5m]"));
+                    let got = nodes(&query, query_params);
+                    let [
+                        PushShape {
+                            kind: Stage::Range(range),
+                            ..
+                        },
+                    ] = &got[..]
+                    else {
+                        panic!("{query}: {got:?}");
+                    };
+                    assert_eq!(grid(range.func), (name, number), "{query}");
+                    assert_eq!(range.range_ms, 300_000, "{query}");
+                    let drops = range.func.drops_name();
+                    assert_eq!(drops, inside != "last_over_time(X)", "{query}");
+                }
+                for (query, side) in [
+                    (format!("sum({} / rate(n[5m]))", of("m[5m]")), 0),
+                    (format!("sum(rate(n[5m]) - {})", of("m[5m]")), 1),
+                ] {
+                    let got = nodes(&query, query_params);
+                    let [
+                        PushShape {
+                            kind: Stage::Join(join),
+                            ..
+                        },
+                    ] = &got[..]
+                    else {
+                        panic!("{query}: {got:?}");
+                    };
+                    assert_eq!(grid(join.sides()[side].func), (name, number), "{query}");
+                }
+            }
+        }
+    }
+
+    /// **T-P7a-2**: what does not change with the function: an aggregation no
+    /// statement computes, a grouping by the name, and a range over a
+    /// subquery, each declined for its own reason.
+    #[test]
+    fn t_p7a_2_the_other_conditions_hold_for_each_range_function() {
+        assert_declines(
+            &[
+                "topk(3, max_over_time(m[5m]))",
+                "quantile(2, delta(m[5m]))",
+                "topk(3, first_over_time(m[5m]) - rate(n[5m]))",
+            ],
+            NodeDecline::Aggregation,
+        );
+        // Two range functions are a candidate, whichever they are.
+        assert_declines(
+            &[
+                "sum(first_over_time(m[5m]) - rate(n[5m]))",
+                "sum(max_over_time(m[5m]) / mad_over_time(n[5m]))",
+            ],
+            NodeDecline::RangeFunction,
+        );
+        assert_declines(
+            &["max by (__name__) (last_over_time(m[5m]))"],
+            NodeDecline::NameGrouping,
+        );
+        assert_declines(
+            &[
+                "max(max_over_time(m[1h:1m]))",
+                "sum(max_over_time(m[5m:1m]) / rate(m[5m]))",
+            ],
+            NodeDecline::Selector,
+        );
+        // An operator beside it that no statement computes.
+        assert_declines(&["sum(max_over_time(m[5m]) % 2)"], NodeDecline::Operator);
+    }
+
+    /// **T-P7a-7**: `predict_linear`'s seconds run from the step asked, so
+    /// they are the longer by an `offset`, alone and in a join; `@` puts each
+    /// step at another distance, but for an instant, which has the one.
+    /// `delta` and a quantile are given the same under any.
+    #[test]
+    fn t_p7a_7_an_offset_is_added_to_the_seconds_ahead() {
+        let instant = params(1_000_000, 1_000_000, 0);
+        for (inside, query_params, want) in [
+            (
+                "predict_linear(m[5m] offset 1h, 60)",
+                range_params(),
+                Some(Some(3_660.)),
+            ),
+            (
+                "predict_linear(m[5m] offset -90s, 60)",
+                range_params(),
+                Some(Some(-30.)),
+            ),
+            ("predict_linear(m[5m] @ 900, 60)", range_params(), None),
+            ("predict_linear(m[5m] @ 900, 60)", instant, Some(Some(160.))),
+            (
+                "predict_linear(m[5m] @ 900 offset 1m, 60)",
+                instant,
+                Some(Some(220.)),
+            ),
+            ("delta(m[5m] offset 1h)", range_params(), Some(None)),
+            ("delta(m[5m] @ 900)", range_params(), Some(None)),
+            (
+                "quantile_over_time(0.9, m[5m] @ 900)",
+                range_params(),
+                Some(Some(0.9)),
+            ),
+        ] {
+            for query in [
+                format!("sum({inside})"),
+                format!("sum(rate(n[5m]) - {inside})"),
+            ] {
+                let given = match &nodes(&query, query_params)[..] {
+                    [] => None,
+                    [shape] => match &shape.kind {
+                        Stage::Range(range) => Some(range.func),
+                        Stage::Join(join) => Some(join.rhs.func),
+                        other => panic!("{query}: {other:?}"),
+                    },
+                    other => panic!("{query}: {other:?}"),
+                };
+                let given = given.map(|func| match func {
+                    PushedRangeFn::Grid(call) => call.parameter,
+                    other => panic!("{query}: {other:?}"),
+                });
+                assert_eq!(given, want, "{query}");
+                if want.is_none() {
+                    let told = verdicts(&query, query_params);
+                    let declined = |verdict: &super::super::stage::Verdict| {
+                        matches!(verdict,
+                        Err(refused) if refused.why == NodeDecline::RangeFunction)
+                    };
+                    assert!(told.iter().any(declined), "{told:?}");
+                }
+            }
+        }
+    }
+
+    /// **T-P7a-3**: the range functions whose value grows with their range
+    /// are scaled back to the one asked, as the evaluator scales them, and
+    /// no other.
+    #[test]
+    fn t_p7a_3_a_rounded_range_is_scaled_for_the_functions_that_grow_with_it() {
+        for (inside, scaled) in [
+            ("increase(m[2m15s])", true),
+            ("sum_over_time(m[2m15s])", true),
+            ("rate(m[2m15s])", false),
+            ("avg_over_time(m[2m15s])", false),
+            ("max_over_time(m[2m15s])", false),
+            ("last_over_time(m[2m15s])", false),
+            ("delta(m[2m15s])", false),
+        ] {
+            let mut plan = plan_of(&format!("sum({inside} + rate(n[2m15s]))"), range_params());
+            for sel in &mut plan.selectors {
+                sel.range_ms = Some(300_000);
+            }
+            let told = verdicts_at(&plan, &[]);
+            let Some(Ok(PushShape {
+                kind: Stage::Join(join),
+                ..
+            })) = told.first()
+            else {
+                panic!("{inside}: {told:?}");
+            };
+            let want = scaled.then_some(135_000f64 / 300_000f64);
+            assert_eq!(join.lhs.scale, want, "{inside}");
+        }
     }
 
     /// T5, F3: a selector that is not plain.
@@ -3892,7 +4129,7 @@ mod tests {
         );
         // D2.
         assert_part4_declines(
-            &["sum(rate(rx[5m]) + delta(tx[5m]))"],
+            &["sum(rate(rx[5m]) + mad_over_time(tx[5m]))"],
             &[],
             NodeDecline::RangeFunction,
         );

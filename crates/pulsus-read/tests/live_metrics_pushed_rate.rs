@@ -31,12 +31,12 @@ use futures::StreamExt;
 use pulsus_clickhouse::ChClient;
 use pulsus_read::{LabelCache, MetricQueryParams, MetricsEngine};
 use pushed_rate_corpus::{
-    CPU_METRIC, EDGE_METRIC, EQUAL_TIME_METRIC, HIST_ONLY_METRIC, Harness, ISSUE_QUERY,
-    MIXED_METRIC, Routed, SAMPLE_EDGE_METRIC, SeedSeries, WINDOW_EDGE_METRIC, anchor, cache_config,
-    canonical_ordered, cpu_corpus, edge_corpus, engine_config, equal_time_corpus, execute_all,
-    fixed_anchor, harness, harness_sql, histogram_corpora, pushed_declines, pushed_statements,
-    sample_edge_corpus, scale_corpus_sql, seed_samples, test_config, window_edge_corpus,
-    window_edge_hours,
+    CPU_METRIC, EDGE_METRIC, EQUAL_TIME_METRIC, GAUGE_METRIC, HIST_ONLY_METRIC, Harness,
+    ISSUE_QUERY, MIXED_METRIC, Routed, SAMPLE_EDGE_METRIC, SeedSeries, WINDOW_EDGE_METRIC, anchor,
+    cache_config, canonical_ordered, cpu_corpus, edge_corpus, engine_config, equal_time_corpus,
+    execute_all, fixed_anchor, gauge_corpus, harness, harness_sql, histogram_corpora,
+    pushed_declines, pushed_statements, sample_edge_corpus, scale_corpus_sql, seed_samples,
+    test_config, window_edge_corpus, window_edge_hours,
 };
 
 fn should_run() -> bool {
@@ -228,7 +228,7 @@ async fn uncovered_queries_take_todays_route() {
         ),
         (
             "F2",
-            "sum by (mode) (delta(node_cpu_seconds_total[5m]))",
+            "sum by (mode) (mad_over_time(node_cpu_seconds_total[5m]))",
             day.clone(),
         ),
         (
@@ -1269,6 +1269,608 @@ async fn the_window_edges_answer_identically() {
         routed.answer
     );
     harness.finish().await;
+}
+
+/// Issue #989 step P7a: each range function ClickHouse computes, over `X`,
+/// and how far the pushed answer may be from the evaluator's: `None`, equal
+/// to the bit; else, for the six that may differ, a part of a size, which is
+/// made of the largest reading and the window's seconds.
+type Size = fn(f64, f64) -> f64;
+const RANGE_FUNCTIONS: [(&str, Option<(f64, Size)>); 18] = [
+    ("max_over_time(X)", None),
+    ("min_over_time(X)", None),
+    ("sum_over_time(X)", None),
+    ("count_over_time(X)", None),
+    ("last_over_time(X)", None),
+    ("present_over_time(X)", None),
+    ("quantile_over_time(0.9, X)", None),
+    ("quantile_over_time(0, X)", None),
+    ("changes(X)", None),
+    ("resets(X)", None),
+    ("idelta(X)", None),
+    ("avg_over_time(X)", Some((1e-14, |largest, _| largest))),
+    ("stddev_over_time(X)", Some((1e-14, |largest, _| largest))),
+    (
+        "stdvar_over_time(X)",
+        Some((1e-14, |largest, _| largest * largest)),
+    ),
+    ("delta(X)", Some((1e-14, |largest, _| largest))),
+    (
+        "deriv(X)",
+        Some((1e-12, |largest, seconds| largest / seconds)),
+    ),
+    (
+        "predict_linear(X, 600)",
+        Some((1e-11, |largest, seconds| largest * (1. + 600. / seconds))),
+    ),
+    (
+        "predict_linear(X, -0.5)",
+        Some((1e-11, |largest, _| largest)),
+    ),
+];
+
+/// The labels of [`canonical_ordered`]'s line, and each value by its time.
+fn points_of(line: &str) -> (&str, Vec<(&str, f64)>) {
+    let (labels, points) = line.rsplit_once(' ').expect("labels and points");
+    let value = |bits: &str| f64::from_bits(u64::from_str_radix(bits, 16).expect("bits"));
+    let points = points
+        .split(',')
+        .filter(|point| !point.is_empty())
+        .map(|point| match point.split_once(':') {
+            Some((at, bits)) => (at, value(bits)),
+            None => ("", value(point)),
+        })
+        .collect();
+    (labels, points)
+}
+
+/// Where `got` is not `want`, line by line in order: the same labels and
+/// times, NaN for NaN, an infinity for the same one, and any other value
+/// within `allowed` of its own; to the bit where that is `None`. Gives the
+/// farthest one as a part of `allowed`.
+fn apart(got: &[String], want: &[String], allowed: Option<f64>) -> Result<f64, String> {
+    let Some(allowed) = allowed else {
+        let differ = got.iter().zip(want).find(|(got, want)| got != want);
+        return match (got.len() == want.len(), differ) {
+            (true, None) => Ok(0.0),
+            (_, differ) => Err(format!(
+                "{} and {} series: {differ:?}",
+                got.len(),
+                want.len()
+            )),
+        };
+    };
+    if got.len() != want.len() {
+        return Err(format!("{} and {} series", got.len(), want.len()));
+    }
+    let mut farthest = 0f64;
+    for (got, want) in got.iter().zip(want) {
+        let ((labels, got), (want_labels, want)) = (points_of(got), points_of(want));
+        if labels != want_labels || got.len() != want.len() {
+            return Err(format!(
+                "{labels} {}, {want_labels} {}",
+                got.len(),
+                want.len()
+            ));
+        }
+        for ((at, got), (want_at, want)) in got.into_iter().zip(want) {
+            let alike = got == want || got.is_nan() && want.is_nan();
+            let far = if alike {
+                0.0
+            } else {
+                (got - want).abs() / allowed
+            };
+            if at != want_at || far.is_nan() || far > 1.0 {
+                return Err(format!(
+                    "{labels} at {at}: {got:?}, not {want:?} at {want_at}"
+                ));
+            }
+            farthest = farthest.max(far);
+        }
+    }
+    Ok(farthest)
+}
+
+/// The largest finite reading of `metric` in `corpus`.
+fn largest_of(corpus: &[SeedSeries], metric: &str, series: Option<&str>) -> f64 {
+    corpus
+        .iter()
+        .filter(|one| one.metric == metric)
+        .filter(|one| {
+            series.is_none_or(|series| one.labels.iter().any(|(_, label)| label == series))
+        })
+        .flat_map(|one| &one.samples)
+        .map(|(_, reading)| reading.abs())
+        .filter(|reading| reading.is_finite())
+        .fold(0.0, f64::max)
+}
+
+/// **T-P7a-L1** (issue #989 step P7a): each function's steps, series by
+/// series, are the evaluator's: ten to the bit, six within their last digits.
+/// The window-edge corpus has samples on, and 1 ms beside, window starts and
+/// step ends, NaN, `+Inf`, `-0`, a stale marker, a lone sample and samples
+/// twice over; the gauges have ordinary fractions. Windows shorter than the
+/// step and longer; with no sample, one, and hundreds. The series that holds
+/// two values at one time is T-P7a-L3's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t_p7a_l1_each_range_function_answers_as_in_process() {
+    skip_unless_live!();
+    let anchor = fixed_anchor();
+    let db = pulsus_testkit::test_db("pulsus_read_it_pushed_rate_p7a_l1");
+    let (mut first, second) = window_edge_corpus(anchor);
+    first.extend(gauge_corpus(anchor));
+    let harness = harness(&db, anchor, &first).await;
+    seed_samples(&harness.admin, &second).await;
+    let edge = anchor - 60_000;
+    let mut cases = Vec::new();
+    for metric in [GAUGE_METRIC, WINDOW_EDGE_METRIC] {
+        for series in ["0", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11"] {
+            let largest = largest_of(&first, metric, Some(series));
+            if largest == 0.0 {
+                continue;
+            }
+            for (inside, unit) in RANGE_FUNCTIONS {
+                for (range_ms, span_ms, step_ms) in [
+                    (120_000, 3_600_000, 30_000),
+                    (30_000, 3_600_000, 60_000),
+                    (60_000, 3_600_000, 7_000),
+                    (300_000, 3_600_000, 15_000),
+                    (3_600_000, 3_600_000, 30_000),
+                    (60_000, 600_000, 1_000),
+                    (90_000, 3_600_000, 600_000),
+                    (300_000, 0, 0),
+                    // 64.1 and 1.001 are floats a little below them.
+                    (64_100, 600_000, 1_001),
+                ] {
+                    let params = MetricQueryParams {
+                        start_ms: edge - span_ms,
+                        end_ms: edge,
+                        step_ms,
+                        peer_view: None,
+                    };
+                    let range = format!("{metric}{{s=\"{series}\"}}[{range_ms}ms]");
+                    let query = format!("max by (s) ({})", inside.replace('X', &range));
+                    let allowed =
+                        unit.map(|(part, size)| part * size(largest, range_ms as f64 / 1_000.));
+                    cases.push((query, params, inside, allowed));
+                }
+            }
+        }
+    }
+    let harness_ref = &harness;
+    let answers: Vec<_> = futures::stream::iter(&cases)
+        .map(|(query, params, inside, allowed)| async move {
+            let (pushed, evaluated) = harness_ref.both(query, params).await;
+            let one = !pushed_statements(&pushed).is_empty();
+            let far = apart(&pushed.answer, &evaluated.answer, *allowed);
+            let far = match (one, pushed.annotations == evaluated.annotations) {
+                (true, true) => far,
+                told => Err(format!("pushed, notes alike: {told:?}")),
+            };
+            let far = far.map_err(|why| format!("{query} step {}: {why}", params.step_ms));
+            let far = far.map(|far| (far, format!("{query} step {}", params.step_ms)));
+            (*inside, far, evaluated.answer.is_empty())
+        })
+        .buffer_unordered(PAIRS)
+        .collect()
+        .await;
+    harness.finish().await;
+    let empty = answers.iter().filter(|(_, _, empty)| *empty).count();
+    let failed: Vec<&String> = answers
+        .iter()
+        .filter_map(|(_, far, _)| far.as_ref().err())
+        .collect();
+    for (inside, unit) in RANGE_FUNCTIONS {
+        let of = answers.iter().filter(|(one, _, _)| *one == inside);
+        let far = of.filter_map(|(_, far, _)| far.as_ref().ok()).fold(
+            (0f64, ""),
+            |most, (far, query)| {
+                if *far > most.0 {
+                    (*far, query.as_str())
+                } else {
+                    most
+                }
+            },
+        );
+        if let Some((part, _)) = unit {
+            println!(
+                "T-P7a-L1: {inside}: {:.1e} of its size, {}",
+                far.0 * part,
+                far.1
+            );
+        }
+    }
+    println!("T-P7a-L1: {} requests, {empty} with no series", cases.len());
+    assert!(
+        empty * 5 < cases.len(),
+        "{empty} of {} have no series",
+        cases.len()
+    );
+    assert!(
+        failed.is_empty(),
+        "{} failed: {:#?}",
+        failed.len(),
+        &failed[..failed.len().min(20)]
+    );
+}
+
+/// **T-P7a-L2**: each function under each aggregation and grouping, and
+/// beside another in one node, answers as in process: labels listed by the
+/// label cache and looked up, a selector with no metric name, `offset` and
+/// `@`, two tenants of
+/// which the second holds each value three times over. A node over histogram
+/// samples is read in, the evaluator's annotations with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t_p7a_l2_each_form_answers_as_in_process() {
+    skip_unless_live!();
+    let anchor = fixed_anchor();
+    let db = pulsus_testkit::test_db("pulsus_read_it_pushed_rate_p7a_l2");
+    let (mut first, _) = window_edge_corpus(anchor);
+    first.extend(gauge_corpus(anchor));
+    first.extend(histogram_corpora(anchor));
+    let harness = harness(&db, anchor, &first).await;
+    let copy = |table: &str, value: &str| {
+        format!("INSERT INTO {table} SELECT * REPLACE ('t2' AS org_id{value}) FROM {table}")
+    };
+    execute_all(
+        &harness.admin,
+        &[
+            copy("metric_samples", ", value * 3 AS value"),
+            copy("metric_hist_samples", ""),
+            copy("metric_series", ""),
+            copy("metric_labels", ""),
+            copy("metric_label_index", ""),
+            copy("metric_label_values", ""),
+        ],
+    )
+    .await;
+    let client = || async { ChClient::new(test_config(&db)).await.expect("connect") };
+    let [held, cold] =
+        [client().await, client().await].map(|to| Arc::new(LabelCache::new(to, cache_config(&db))));
+    let tenants = [None, Some(http::HeaderValue::from_static("t2"))]
+        .map(|org| pulsus_model::Tenant::from_header(org.as_ref(), false).expect("a tenant"));
+    for tenant in &tenants {
+        held.refresh_tenant(tenant).await.expect("refresh");
+    }
+    let listed = MetricsEngine::new(client().await, Arc::clone(&held), engine_config(&db));
+    let looked_up = MetricsEngine::new(client().await, cold, engine_config(&db));
+    let in_process = MetricsEngine::new(client().await, held, engine_config(&db)).without_push();
+    let edge = anchor - 60_000;
+    let mut cases = Vec::new();
+    for (inside, unit) in RANGE_FUNCTIONS {
+        let of = |selector: &str| inside.replace('X', selector);
+        for (metric, seconds) in [(WINDOW_EDGE_METRIC, 120), (GAUGE_METRIC, 300)] {
+            let range = format!("{metric}[{seconds}s]");
+            let pinned = format!("{range} @ {}", (edge - 500_000) as f64 / 1_000.);
+            let one = of(&range);
+            // Twelve series at most, the second tenant's readings three
+            // times the first's; `rate` beside one adds its own nothing.
+            let sum = 36. * largest_of(&first, metric, None);
+            let sum = unit.map(|(part, size)| part * size(sum, seconds.into()));
+            let whole = unit.map(|_| 0.0);
+            for (query, allowed) in [
+                (format!("sum({one})"), sum),
+                (format!("avg by (grp) ({one})"), sum),
+                (format!("min without (s) ({one})"), sum),
+                (format!("max by (s) ({one})"), sum),
+                (format!("count({one})"), whole),
+                (format!("group by (s) ({one})"), whole),
+                // A name written over the answer.
+                (
+                    format!(
+                        "label_replace(max by (s) ({one}), \"__name__\", \"n\", \"s\", \".*\")"
+                    ),
+                    sum,
+                ),
+                (format!("sum by (s) ({one} - rate({range}))"), sum),
+                (format!("sum(irate({range}) + {one})"), sum),
+                (format!("sum by (s) ({one} * -0.5 + 1)"), sum),
+                (format!("count({one} > 0.5)"), whole),
+                (format!("sum by (s) ({one} + on (s) rate({range}))"), sum),
+                (
+                    format!("sum by (s) ({one} - on (s) group_left irate({range}))"),
+                    sum,
+                ),
+                // Beside whole numbers: next to 0 a last digit would show.
+                (
+                    format!("max by (s) ({one} >= bool count_over_time({range}))"),
+                    whole,
+                ),
+                (
+                    format!(
+                        "sum({})",
+                        of(&format!("{{__name__=~\"{metric}|gone\"}}[{seconds}s]"))
+                    ),
+                    sum,
+                ),
+                (format!("max by (s) ({one} - {one})"), sum),
+                (
+                    format!("sum({})", of(&format!("{{s=\"6\"}}[{seconds}s]"))),
+                    sum,
+                ),
+                (format!("quantile by (grp) (0.9, {one})"), sum),
+                // Read at an earlier time; both sides, at two times.
+                (
+                    format!("max by (s) ({})", of(&format!("{range} offset 50s"))),
+                    sum,
+                ),
+                (
+                    format!(
+                        "sum by (s) ({} - rate({range} offset -20s))",
+                        of(&format!("{range} offset 50s"))
+                    ),
+                    sum,
+                ),
+                (format!("max by (s) ({})", of(&pinned)), sum),
+                (format!("sum by (s) ({} - rate({range}))", of(&pinned)), sum),
+            ] {
+                for (span_ms, step_ms) in [(3_600_000, 45_000), (0, 0)] {
+                    cases.push((query.clone(), span_ms, step_ms, allowed));
+                }
+            }
+        }
+        for query in [
+            format!("sum({})", of(&format!("{MIXED_METRIC}[5m]"))),
+            format!(
+                "sum by (series) ({})",
+                of(&format!("{HIST_ONLY_METRIC}[5m]"))
+            ),
+            format!(
+                "sum({} - rate({MIXED_METRIC}[5m]))",
+                of(&format!("{MIXED_METRIC}[5m]"))
+            ),
+        ] {
+            cases.push((query, 3_600_000, 45_000, None));
+        }
+    }
+    let engines = [&listed, &looked_up, &in_process];
+    let tenants = &tenants;
+    let answers: Vec<_> = futures::stream::iter(&cases)
+        .map(|(query, span_ms, step_ms, allowed)| async move {
+            let expr = pulsus_promql::parse(query).expect("parse");
+            let params = MetricQueryParams {
+                start_ms: edge - span_ms,
+                end_ms: edge,
+                step_ms: *step_ms,
+                peer_view: None,
+            };
+            let histograms = query.contains(HIST_ONLY_METRIC) || query.contains(MIXED_METRIC);
+            // Each step is another distance from the time `@` names.
+            let ahead = query.contains("predict_linear") && query.contains(" @ ") && *step_ms > 0;
+            let read_in = histograms || ahead;
+            // A cache that holds nothing refuses a regex over names, for
+            // `rate` as for any function.
+            let engines = if query.contains("__name__=~") {
+                [engines[0], engines[0], engines[2]]
+            } else {
+                engines
+            };
+            let mut failed = Vec::new();
+            let mut told = Vec::new();
+            for tenant in tenants {
+                let answers = futures::future::join_all(engines.map(|engine| {
+                    let (expr, params) = (&expr, &params);
+                    async move {
+                        let (result, annotations, explain) = engine
+                            .query_explained(tenant, expr, params)
+                            .await
+                            .unwrap_or_else(|error| panic!("{query}: {error:?}"));
+                        let nodes = explain.stages.iter().filter(|stage| {
+                            stage.name == "pushed_aggregate"
+                        });
+                        let declined = nodes.clone().any(|stage| stage.sql.starts_with("declined"));
+                        (
+                            canonical_ordered(&result),
+                            annotations.base_messages(),
+                            nodes.count() > 0 && !declined,
+                        )
+                    }
+                }))
+                .await;
+                let (want, notes, _) = &answers[2];
+                for (state, (got, got_notes, pushed)) in ["listed", "looked up"].iter().zip(&answers) {
+                    let far = apart(got, want, *allowed);
+                    if far.is_err() || got_notes != notes || *pushed == read_in {
+                        failed.push(format!(
+                            "{query} step {step_ms}, {state}: {far:?}, pushed {pushed}, notes {got_notes:?} and {notes:?}"
+                        ));
+                    }
+                }
+                told.push((want.clone(), notes.clone()));
+            }
+            (failed, told[0] != told[1], histograms && told[0].1 != (vec![], vec![]))
+        })
+        .buffer_unordered(PAIRS)
+        .collect()
+        .await;
+    harness.finish().await;
+    let apart = answers.iter().filter(|(_, apart, _)| *apart).count();
+    let noted = answers.iter().filter(|(_, _, noted)| *noted).count();
+    let failed: Vec<&String> = answers.iter().flat_map(|(failed, _, _)| failed).collect();
+    println!(
+        "T-P7a-L2: {} requests, {apart} not alike for the tenants, {noted} with notes",
+        cases.len()
+    );
+    assert!(
+        failed.is_empty(),
+        "{} failed: {:#?}",
+        failed.len(),
+        &failed[..failed.len().min(20)]
+    );
+    assert!(apart * 2 > cases.len(), "{apart} apart");
+    assert!(noted > 10, "{noted} noted");
+}
+
+/// **T-P7a-L3**: the inputs on which a function that is otherwise the
+/// evaluator's to the bit is not, one row each: the evaluator's answer, then
+/// the pushed one. A row whose two answers became alike is one to strike off
+/// the declared list. Beside them, inputs near those that do agree.
+#[tokio::test]
+async fn t_p7a_l3_the_declared_inputs() {
+    skip_unless_live!();
+    let anchor = fixed_anchor();
+    let db = pulsus_testkit::test_db("pulsus_read_it_pushed_rate_p7a_l3");
+    let huge = f64::MAX;
+    // Seconds before the last of two steps 20 s apart, and the reading.
+    let rows: [(&str, &[(i64, f64)]); 10] = [
+        ("still", &[(37, 0.7), (22, 0.7), (7, 0.7)]),
+        ("peak", &[(37, 0.1), (22, 0.3), (7, 0.1)]),
+        ("whole", &[(37, 7.0), (22, 7.0), (7, 7.0)]),
+        ("tenths", &[(30, 0.1), (15, 0.1), (10, 0.1)]),
+        ("zeros", &[(30, 0.0), (15, -0.0), (10, 0.0)]),
+        ("signs", &[(30, -0.0), (10, 0.0)]),
+        ("returns", &[(30, huge), (15, huge), (10, -huge)]),
+        ("beside", &[(30, 1.0), (15, 2.0), (10, f64::INFINITY)]),
+        ("twice", &[(30, 1.0), (15, 5.0), (15, 9.0), (10, 6.0)]),
+        ("same", &[(30, 1.0), (15, 5.0), (15, 5.0), (10, 6.0)]),
+    ];
+    let corpus: Vec<SeedSeries> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, (name, samples))| SeedSeries {
+            fp: 0x5798_0000_0000_0000_0000_0000_0000_0000 | i as u128,
+            metric: "declared".to_string(),
+            labels: vec![("s".to_string(), name.to_string())],
+            samples: samples
+                .iter()
+                .map(|(before, value)| (anchor - before * 1_000, *value))
+                .collect(),
+            hist: Vec::new(),
+        })
+        .collect();
+    let harness = harness(&db, anchor, &corpus).await;
+    let params = MetricQueryParams {
+        start_ms: anchor - 20_000,
+        end_ms: anchor,
+        step_ms: 20_000,
+        peer_view: None,
+    };
+    let mut told = Vec::new();
+    for (series, inside) in [
+        ("tenths", "avg_over_time(X)"),
+        ("tenths", "1 / (avg_over_time(X) - 0.1)"),
+        // The last digit decides whether there is a series at all.
+        ("tenths", "avg_over_time(X) == 0.1"),
+        ("tenths", "avg_over_time(X) > 0.1"),
+        ("still", "deriv(X) != 0"),
+        ("peak", "deriv(X) != 0"),
+        ("still", "avg_over_time(X) != 0.7"),
+        ("still", "predict_linear(X, 3600) != 0.7"),
+        ("still", "stddev_over_time(X) != 0"),
+        ("still", "delta(X) != 0"),
+        ("whole", "avg_over_time(X) != 7"),
+        ("whole", "deriv(X) != 0"),
+        ("whole", "predict_linear(X, 3600) != 7"),
+        ("whole", "stddev_over_time(X) != 0"),
+        ("signs", "max_over_time(X)"),
+        ("signs", "min_over_time(X)"),
+        ("returns", "sum_over_time(X)"),
+        ("beside", "quantile_over_time(0.5, X)"),
+        ("beside", "quantile_over_time(1, X)"),
+        ("twice", "count_over_time(X)"),
+        ("twice", "sum_over_time(X)"),
+        ("twice", "changes(X)"),
+        ("twice", "resets(X)"),
+        ("zeros", "changes(X)"),
+        ("beside", "quantile_over_time(0.9, X)"),
+        ("beside", "avg_over_time(X)"),
+        ("twice", "max_over_time(X)"),
+        ("same", "count_over_time(X)"),
+        ("same", "sum_over_time(X)"),
+    ] {
+        let of = inside.replace('X', &format!("declared{{s=\"{series}\"}}[1m]"));
+        let (pushed, evaluated) = harness.both(&format!("max by (s) ({of})"), &params).await;
+        assert!(
+            !pushed_statements(&pushed).is_empty(),
+            "{of}: {:?}",
+            pushed.stages
+        );
+        let last = |routed: &Routed| {
+            let points = routed.answer.first().map(|line| points_of(line).1);
+            let last = points.and_then(|points| points.last().copied());
+            let value = last
+                .filter(|(at, _)| *at == anchor.to_string())
+                .map(|(_, value)| value);
+            value.map_or("no series".to_string(), |value| format!("{value:?}"))
+        };
+        let (want, got) = (last(&evaluated), last(&pushed));
+        told.push(format!("{series} {inside}: {want} {got}"));
+    }
+    harness.finish().await;
+    let want = [
+        "tenths avg_over_time(X): 0.1 0.10000000000000002",
+        "tenths 1 / (avg_over_time(X) - 0.1): inf 7.205759403792794e16",
+        "tenths avg_over_time(X) == 0.1: 0.1 no series",
+        "tenths avg_over_time(X) > 0.1: no series 0.10000000000000002",
+        "still deriv(X) != 0: no series no series",
+        "peak deriv(X) != 0: no series -5.052748343182934e-19",
+        "still avg_over_time(X) != 0.7: no series 0.6999999999999998",
+        "still predict_linear(X, 3600) != 0.7: no series no series",
+        "still stddev_over_time(X) != 0: no series no series",
+        "still delta(X) != 0: no series no series",
+        // Whole readings agree.
+        "whole avg_over_time(X) != 7: no series no series",
+        "whole deriv(X) != 0: no series no series",
+        "whole predict_linear(X, 3600) != 7: no series no series",
+        "whole stddev_over_time(X) != 0: no series no series",
+        "signs max_over_time(X): -0.0 0.0",
+        "signs min_over_time(X): -0.0 0.0",
+        "returns sum_over_time(X): inf 1.7976931348623157e308",
+        "beside quantile_over_time(0.5, X): NaN 2.0",
+        "beside quantile_over_time(1, X): NaN inf",
+        "twice count_over_time(X): 4.0 3.0",
+        "twice sum_over_time(X): 21.0 16.0",
+        "twice changes(X): 3.0 2.0",
+        // These agree.
+        "twice resets(X): 1.0 1.0",
+        "zeros changes(X): 0.0 0.0",
+        "beside quantile_over_time(0.9, X): inf inf",
+        "beside avg_over_time(X): inf inf",
+        "twice max_over_time(X): 9.0 9.0",
+        "same count_over_time(X): 3.0 3.0",
+        "same sum_over_time(X): 12.0 12.0",
+    ];
+    assert_eq!(told, want);
+}
+
+/// **T-P7a-L8**: a function that gives a reading as it stands keeps the
+/// labels that go with the metric's name, and any other, or a number applied
+/// to it, drops them.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p7a_l8_a_reading_keeps_the_labels_of_the_name() {
+    skip_unless_live!();
+    let anchor = fixed_anchor();
+    let db = pulsus_testkit::test_db("pulsus_read_it_pushed_rate_p7a_l8");
+    let labelled = SeedSeries {
+        fp: 0x5798_0000_0000_0000_0000_0000_0000_0001,
+        metric: "named".to_string(),
+        labels: vec![("__unit__".to_string(), "bytes".to_string())],
+        samples: vec![(anchor - 30_000, 1.0), (anchor - 10_000, 2.0)],
+        hist: Vec::new(),
+    };
+    let harness = harness(&db, anchor, &[labelled]).await;
+    let params = MetricQueryParams {
+        start_ms: anchor,
+        end_ms: anchor,
+        step_ms: 0,
+        peer_view: None,
+    };
+    let mut told = Vec::new();
+    for inside in [
+        "last_over_time(named[1m])",
+        "last_over_time(named[1m]) * 1",
+        "max_over_time(named[1m])",
+    ] {
+        let query = format!("max by (__unit__) ({inside})");
+        let (pushed, evaluated) = harness.both(&query, &params).await;
+        assert!(!pushed_statements(&pushed).is_empty(), "{query}");
+        assert_eq!(pushed.answer, evaluated.answer, "{query}");
+        let line = pushed.answer.first().expect("a series");
+        told.push((inside, line.contains("bytes")));
+    }
+    harness.finish().await;
+    let kept: Vec<bool> = told.iter().map(|(_, kept)| *kept).collect();
+    assert_eq!(kept, [true, false, false], "{told:?}");
 }
 
 /// **T-restarts-1**: a series' falls count in the steps whose window holds

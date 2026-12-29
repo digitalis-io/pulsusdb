@@ -549,10 +549,17 @@ mod tests {
                 &["Aggregation", "Function", "plain"],
             ),
             // A range function.
-            ("sum(delta(m[5m]))", &["RangeFunction"]),
-            ("sum(max_over_time(m[5m]))", &["RangeFunction"]),
-            ("sum(quantile_over_time(0.9, m[5m]))", &["RangeFunction"]),
-            ("sum(rate(m[5m]) / delta(n[5m]))", &["RangeFunction"]),
+            ("sum(delta(m[5m]))", &["range"]),
+            ("sum(max_over_time(m[5m]))", &["range"]),
+            ("sum(quantile_over_time(0.9, m[5m]))", &["range"]),
+            ("sum(rate(m[5m]) / delta(n[5m]))", &["join"]),
+            ("sum(mad_over_time(m[5m]))", &["RangeFunction"]),
+            ("sum(quantile_over_time(2, m[5m]))", &["RangeFunction"]),
+            (
+                "sum(rate(m[5m]) / first_over_time(n[5m]))",
+                &["RangeFunction"],
+            ),
+            ("sum(max_over_time(m[5m]) / n)", &["Operator"]),
             // A function.
             ("sum(abs(m))", &["Function"]),
             ("sum(abs(m) * 8)", &["Function"]),
@@ -608,7 +615,7 @@ mod tests {
             ("absent_over_time(sum(m / n)[10m:1m])", &["Operator"]),
             (
                 "sum(max_over_time(topk(1, sum(m))[10m:1m]))",
-                &["RangeFunction", "Aggregation", "Selector"],
+                &["Selector", "Aggregation", "Selector"],
             ),
             // Beside each other, and none.
             ("sum(m) / sum(abs(n))", &["plain", "Function"]),

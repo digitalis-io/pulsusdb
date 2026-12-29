@@ -513,6 +513,43 @@ pub fn window_edge_corpus(t_end: i64) -> (Vec<SeedSeries>, Vec<SeedSeries>) {
     (first, second)
 }
 
+pub const GAUGE_METRIC: &str = "gauge_level";
+
+/// Issue #989 step P7a: eight gauges (`s`) of ordinary readings over the two
+/// hours to `t_end`: fractions, fractions around zero, fractions on a large
+/// level, a constant, a slow ramp, whole numbers, irregular times, and runs of
+/// one value.
+pub fn gauge_corpus(t_end: i64) -> Vec<SeedSeries> {
+    let mut rng = Rng::new(9_897);
+    let lo = t_end - 7_200_000;
+    let mut readings: Vec<Vec<(i64, f64)>> = vec![Vec::new(); 8];
+    for k in 0..=7_200_000 / SCRAPE_MS {
+        let at = lo + k * SCRAPE_MS;
+        readings[0].push((at, rng.uniform(0.0, 1.0)));
+        readings[1].push((at, rng.uniform(-1_000.0, 1_000.0)));
+        readings[2].push((at, 6.4e9 + rng.uniform(0.0, 1.0e8)));
+        readings[3].push((at, 0.1));
+        readings[4].push((at, 100.0 + 0.1 * k as f64));
+        readings[5].push((at, rng.upto(10) as f64));
+        readings[6].push((at - rng.upto(14_000), rng.uniform(0.0, 50.0)));
+        readings[7].push((at, (k / 9) as f64 * 0.3));
+    }
+    readings
+        .into_iter()
+        .enumerate()
+        .map(|(i, samples)| SeedSeries {
+            fp: 0x5797_0000_0000_0000_0000_0000_0000_0000 | i as u128,
+            metric: GAUGE_METRIC.to_string(),
+            labels: vec![
+                ("grp".to_string(), (i % 3).to_string()),
+                ("s".to_string(), i.to_string()),
+            ],
+            samples,
+            hist: Vec::new(),
+        })
+        .collect()
+}
+
 /// Inserts `fx`'s float samples alone, as one more part.
 pub async fn seed_samples(client: &ChClient, fx: &[SeedSeries]) {
     let samples: Vec<SeedSampleRow> = fx

@@ -423,6 +423,12 @@ pub fn level_when(w: super::super::rollup::LevelWhen) -> String {
     }
 }
 
+/// Issue #989 step P7a: the text of what a level row's point is worth. A
+/// stub.
+pub fn level_value(_value: super::super::rollup::LevelValue) -> &'static str {
+    ""
+}
+
 /// Issue #836: the expression naming a level row's shard: `_shard_num`
 /// over the distributed tables, else `1`.
 pub(in crate::metrics) fn shard_expr(distributed: bool) -> &'static str {

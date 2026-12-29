@@ -1443,6 +1443,7 @@ pub(super) fn value_text(func: PushedRangeFn, range: &str, scale: Option<f64>) -
         PushedRangeFn::Irate => "        st.2.4 AS t_p, st.2.5 AS y_p,\n\
              \x20       if(y_l < y_p, y_l, y_l - y_p) / (toFloat64(t_l - t_p) / 1000.) AS v"
             .to_string(),
+        PushedRangeFn::Grid(_) => String::new(),
     }
 }
 
@@ -1465,6 +1466,7 @@ fn value_parts(func: PushedRangeFn, range: &str, scale: Option<f64>) -> [Vec<Str
                 ],
             ];
         }
+        PushedRangeFn::Grid(_) => return [Vec::new(), Vec::new()],
     };
     let scaled = match scale {
         Some(scale) => format!("result * factor * {} AS v", number_text(scale)),

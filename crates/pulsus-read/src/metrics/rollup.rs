@@ -1062,6 +1062,34 @@ impl LastEvent {
     }
 }
 
+/// Issue #989 step P7a: what a level row's point is worth. A stub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LevelValue {
+    Last,
+}
+
+/// Issue #989 step P7a: the one sample a level row gives a range function.
+/// A stub, of none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LevelSample {
+    pub time: LevelTime,
+    pub values: &'static [(LevelWhen, LevelValue)],
+}
+
+impl LevelSample {
+    pub fn of(use_: RollupUse) -> Option<Self> {
+        (use_ != RollupUse::Counter).then_some(LevelSample {
+            time: LevelTime::End,
+            values: &[],
+        })
+    }
+
+    #[cfg(test)]
+    fn read(self, _row: &LevelRow) -> Option<Sample> {
+        None
+    }
+}
+
 /// Plan r9 section 3 and r10 section 1: the points one level row gives
 /// for a use other than the counter, so a stale marker and a NaN read as
 /// they do raw.
@@ -1356,6 +1384,97 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "T-P4b-3:\n{}", failures.join("\n"));
+    }
+
+    /// **T-P7a-4** (issue #989 step P7a): the one sample a level row gives a
+    /// range function, for each use and each kind of bucket: the decoder's
+    /// points, and the text the pushed statement reads the row by.
+    #[test]
+    fn t_p7a_4_a_level_row_gives_each_range_function_one_sample() {
+        let payload = f64::from_bits(0x7ff8_0000_0000_0007);
+        let row = |t_last, last, count, flags| LevelRow {
+            fingerprint: Fingerprint::from_raw(7),
+            t_end: 60_000,
+            t_last,
+            last,
+            min: 1.5,
+            max: 9.5,
+            sum: 21.0,
+            count,
+            inc: 0.0,
+            flags,
+        };
+        // Numbers alone; numbers and a NaN; NaN alone; numbers, then a stale
+        // marker; stale markers alone.
+        let rows = [
+            row(45_000, 4.5, 4, 0),
+            row(45_000, 4.5, 4, FLAG_NAN),
+            row(45_000, payload, 0, FLAG_NAN),
+            row(45_000, 4.5, 4, FLAG_STALE_END),
+            row(0, 0.0, 0, FLAG_STALE_END),
+        ];
+        let nan = f64::NAN;
+        for (use_, time, wants, text) in [
+            (
+                RollupUse::Last,
+                45_000,
+                [Some(4.5), Some(4.5), Some(payload), Some(4.5), None],
+                "t_last: t_last > 0, last",
+            ),
+            (
+                RollupUse::Max,
+                60_000,
+                [Some(9.5), Some(9.5), Some(payload), Some(9.5), None],
+                "t_end: count > 0, max; bitAnd(flags, 2) != 0, last",
+            ),
+            (
+                RollupUse::Min,
+                60_000,
+                [Some(1.5), Some(1.5), Some(payload), Some(1.5), None],
+                "t_end: count > 0, min; bitAnd(flags, 2) != 0, last",
+            ),
+            (
+                RollupUse::Sum,
+                60_000,
+                [Some(21.0), Some(nan), Some(nan), Some(21.0), None],
+                "t_end: bitAnd(flags, 2) != 0, nan; count > 0, sum",
+            ),
+            (
+                RollupUse::Avg,
+                60_000,
+                [Some(5.25), Some(nan), Some(nan), Some(5.25), None],
+                "t_end: bitAnd(flags, 2) != 0, nan; count > 0, sum / count",
+            ),
+        ] {
+            let sample = LevelSample::of(use_).expect("a sample");
+            for (row, want) in rows.iter().zip(wants) {
+                let bits = |of: Option<(i64, f64)>| of.map(|(at, value)| (at, value.to_bits()));
+                let read = sample.read(row).map(|one| (one.t_ms, one.v));
+                let want = bits(want.map(|value| (time, value)));
+                assert_eq!(bits(read), want, "{use_:?}: {row:?}");
+                // The routed read's decoder gives the same, a stale marker
+                // apart, which no window holds.
+                let mut points = Vec::new();
+                level_points(use_, row, &mut points);
+                points.retain(|one| one.v.to_bits() != STALE_NAN_BITS);
+                let decoded = points.first().map(|one| (one.t_ms, one.v));
+                assert_eq!(
+                    (points.len(), bits(decoded)),
+                    (usize::from(want.is_some()), want)
+                );
+            }
+            use crate::metrics::render::routed::{level_time, level_value, level_when};
+            let values: Vec<String> = sample
+                .values
+                .iter()
+                .map(|(when, value)| format!("{}, {}", level_when(*when), level_value(*value)))
+                .collect();
+            assert_eq!(
+                format!("{}: {}", level_time(sample.time), values.join("; ")),
+                text
+            );
+        }
+        assert_eq!(LevelSample::of(RollupUse::Counter), None);
     }
 
     /// **T-P4b-3**: the statement's text of `Last`'s events, one element an

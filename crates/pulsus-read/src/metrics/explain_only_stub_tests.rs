@@ -3085,11 +3085,14 @@ mod split_lookup {
         // statement is not written: 2,154 allocations, peak 116,528, 75,945
         // held after the loop on 2a3333f1. Step P8a: its lookup first, its
         // series numbered: 1,646 allocations, peak 91,861, 58,117 held before.
+        // Step P7a: a pushed function holds its number, so each of the four
+        // places of the list of verdicts is 24 bytes larger: peak 98,201,
+        // 63,732 held on a1f99e27.
         Phased {
             count: 1_597,
-            peak: 98_257,
-            phases: [2_906, 3_022, 98_257],
-            after_loop: 63_776,
+            peak: 98_281,
+            phases: [2_970, 3_086, 98_281],
+            after_loop: 63_796,
         },
         // (f), added for code review r1's note 1: recorded on 5395d7e3,
         // whose S3-10 values (a) to (e) are the base's, 20 runs agreeing.
@@ -5336,43 +5339,47 @@ mod split_lookup {
     /// Issue #989 step P8a, second part: a verdict holds its place once: A and
     /// AS bytes, the first two phases and live after the loop −32, A's peak
     /// too, in both tenants; count unchanged.
+    /// Step P7a: a pushed function holds its number: the list of verdicts +96,
+    /// the first two phases with it; three allocations more, of a statement's
+    /// parts; A's peak +80, live after the loop +64, in both tenants. AS's
+    /// peak is where it was.
     const WHOLE_A: [WholeWant; 2] = [
         want(
             None,
-            15_830,
-            25_840_196,
-            3_864_285,
-            [320_390, 312_506, 3_864_285],
-            366_387,
+            15_833,
+            25_841_129,
+            3_864_365,
+            [320_486, 312_602, 3_864_365],
+            366_451,
             "series=200 points=72200 digest=c650259d1e065f02",
         ),
         want(
             Some("t2"),
-            15_830,
-            25_840_226,
-            3_864_285,
-            [320_390, 312_506, 3_864_285],
-            366_391,
+            15_833,
+            25_841_159,
+            3_864_365,
+            [320_486, 312_602, 3_864_365],
+            366_455,
             "series=200 points=72200 digest=7bdb0f8dbbab9988",
         ),
     ];
     const WHOLE_AS: [WholeWant; 2] = [
         want(
             None,
-            26_560,
-            12_356_996,
+            26_563,
+            12_357_929,
             2_289_990,
-            [217_490, 209_606, 2_289_990],
-            334_687,
+            [217_586, 209_702, 2_289_990],
+            334_751,
             "series=1999 points=28443 digest=b1e99c826a630e31",
         ),
         want(
             Some("t2"),
-            26_560,
-            12_357_026,
+            26_563,
+            12_357_959,
             2_289_990,
-            [217_490, 209_606, 2_289_990],
-            334_691,
+            [217_586, 209_702, 2_289_990],
+            334_755,
             "series=1999 points=28443 digest=88bef2e16714bddd",
         ),
     ];
@@ -9673,7 +9680,8 @@ mod split_lookup {
                 /// **T9b3-6**: each form over 200 series, staged and declined,
                 /// holds no more than recorded ([`held`]), to the byte. A raw
                 /// range's statement has one form (step P8a): 74,423 before,
-                /// and its lookup's, past the text limit, 66,211.
+                /// and its lookup's, past the text limit, 66,211. Step P7a: 72,471
+                /// on a1f99e27; the list of verdicts, as in S3-10 (e).
                 #[test]
                 fn t9b3_6_no_form_holds_more() {
                     let mut failures = Vec::new();
@@ -9684,8 +9692,8 @@ mod split_lookup {
                         ("groups instant too large", 2, 144537),
                         ("no-name instant", 1, 33053),
                         ("looked-up instant", 2, 32975),
-                        ("raw range", 1, 72527),
-                        ("raw range, a small text limit", 1, 72527),
+                        ("raw range", 1, 72551),
+                        ("raw range, a small text limit", 1, 72551),
                         ("raw join", 1, 119120),
                         ("level join kept", 1, 200549),
                         ("a join before an instant", 2, 203987),
@@ -11397,6 +11405,234 @@ mod split_lookup {
                     let op = RangeAggOp::Quantile(Phi::of(0.9).expect("a quantile"));
                     let of_one = "if(is_hist, 0., v * 1. + v * 0.)";
                     is_a_sum_with_its_value_changed(("quantile", "0.9, "), op, of_one).await;
+                }
+
+                /// **T-P7a-5** (issue #989 step P7a): a function ClickHouse
+                /// computes is `rate`'s request but for the stage that works
+                /// out a series' steps: as many statements, each naming the
+                /// same tables with the same conditions; the charge; the
+                /// explain's stages; and the settings, with one more on the
+                /// node's statement and on no other. `idelta` stands for
+                /// `irate`, which reads raw at any range as it does. Each form
+                /// a range node is sent in, as T-P5b-2 has them.
+                #[tokio::test]
+                async fn t_p7a_5_a_function_of_clickhouse_is_sent_as_a_rate_is() {
+                    const ASKED: &str = "allow_experimental_ts_to_grid_aggregate_function=1&";
+                    let reads = |text: &str| -> Vec<String> {
+                        let read = |line: &&str| {
+                            line.contains("FROM metric_") || line.contains("org_id = ")
+                        };
+                        text.lines()
+                            .filter(read)
+                            .map(|line| line.trim().to_string())
+                            .collect()
+                    };
+                    let stages = |rest: &str| -> Vec<String> {
+                        let names = rest.split("name: \"").skip(1);
+                        names
+                            .map(|tail| tail.split('"').next().unwrap_or("").to_string())
+                            .collect()
+                    };
+                    let mut failures = Vec::new();
+                    let mut asked = 0;
+                    for (org, clustered) in ENGINES {
+                        // Each function's text is shorter than `rate`'s, so at
+                        // its own length theirs is a statement less often
+                        // sent as tables.
+                        let all = super::cases()
+                            .into_iter()
+                            .chain(super::s9b3::cases())
+                            .chain(super::s9b7::cases())
+                            .chain(more());
+                        for case in all.filter(|case| {
+                            case.cap.is_none()
+                                && case.query.contains("rate(")
+                                && !case.query.contains("sum(m")
+                        }) {
+                            let query = case
+                                .query
+                                .replace("irate(", "idelta(")
+                                .replace("rate(", "max_over_time(");
+                            let (rates, rate) = whole(&case, case.query, org, clustered).await;
+                            let (sent, rest) = whole(&case, &query, org, clustered).await;
+                            let told = |sent: &[String]| {
+                                let mut told: Vec<(Vec<String>, String)> = sent
+                                    .iter()
+                                    .map(|one| {
+                                        let (text, settings) =
+                                            one.rsplit_once('\n').expect("text and settings");
+                                        (reads(text), settings.replace(ASKED, ""))
+                                    })
+                                    .collect();
+                                told.sort();
+                                told
+                            };
+                            let charge = |rest: &str| rest.lines().next().map(str::to_string);
+                            if (told(&sent), charge(&rest), stages(&rest))
+                                != (told(&rates), charge(&rate), stages(&rate))
+                            {
+                                failures.push(format!(
+                                    "{} {org:?} {query}: {:?} {:?} {:?}\n{:?} {:?} {:?}",
+                                    case.name,
+                                    told(&sent),
+                                    charge(&rest),
+                                    stages(&rest),
+                                    told(&rates),
+                                    charge(&rate),
+                                    stages(&rate)
+                                ));
+                            }
+                            for one in &sent {
+                                let calls = one.contains("ToGrid");
+                                asked += usize::from(calls);
+                                if calls != one.contains(ASKED) {
+                                    failures.push(format!("{} {org:?}: {one}", case.name));
+                                }
+                            }
+                            if rates.iter().any(|one| one.contains(ASKED)) {
+                                failures.push(format!("{}: `rate` asks for it", case.name));
+                            }
+                        }
+                    }
+                    eprintln!("T-P7a-5 {asked}");
+                    assert!(asked > 40, "{asked} statements call one");
+                    assert!(failures.is_empty(), "T-P7a-5:\n{}", failures.join("\n"));
+                }
+
+                /// **T-P7a-6**: the statements themselves, whole, with their
+                /// settings: raw and at a level; alone, by a grouping and
+                /// joined; the labels listed and looked up; each parameter; a
+                /// rounded range; an instant.
+                #[tokio::test]
+                async fn t_p7a_6_the_statements() {
+                    let at = |name, query, levels, series| Case {
+                        levels,
+                        series,
+                        cap: None,
+                        rounds: &[],
+                        ..case(name, query, vec![])
+                    };
+                    let mut got = String::new();
+                    for (case, (org, clustered)) in [
+                        (
+                            at(
+                                "raw, listed",
+                                "max by (job) (max_over_time(m[5m]))",
+                                false,
+                                2,
+                            ),
+                            ENGINES[0],
+                        ),
+                        (
+                            at(
+                                "raw, looked up",
+                                r#"sum(count_over_time(m{i=~"1.*"}[5m]))"#,
+                                false,
+                                600,
+                            ),
+                            ENGINES[1],
+                        ),
+                        (
+                            at(
+                                "raw, no name",
+                                r#"avg(quantile_over_time(0.9, {i="1"}[5m]))"#,
+                                false,
+                                2,
+                            ),
+                            ENGINES[0],
+                        ),
+                        (
+                            at("raw, a join", "sum(delta(m[5m]) / rate(n[5m]))", false, 2),
+                            ENGINES[1],
+                        ),
+                        (
+                            at(
+                                "raw, a parameter",
+                                "min(predict_linear(m[5m], -600))",
+                                false,
+                                2,
+                            ),
+                            ENGINES[0],
+                        ),
+                        (
+                            at("raw, the bits compared", "sum(changes(m[5m]))", false, 2),
+                            ENGINES[0],
+                        ),
+                        (
+                            at(
+                                "raw, a number",
+                                "sum((max_over_time(m[5m]) > 0.5) * 8)",
+                                false,
+                                2,
+                            ),
+                            ENGINES[0],
+                        ),
+                        (
+                            at(
+                                "level, a number",
+                                "sum(avg_over_time(m[12m]) / 1024)",
+                                true,
+                                2,
+                            ),
+                            ENGINES[0],
+                        ),
+                        (
+                            at("level", "sum by (job) (sum_over_time(m[15m]))", true, 2),
+                            ENGINES[1],
+                        ),
+                        (
+                            at(
+                                "level, at each reading's time",
+                                "count(last_over_time(m[12m]))",
+                                true,
+                                2,
+                            ),
+                            ENGINES[0],
+                        ),
+                        (
+                            at(
+                                "level, keyed",
+                                "max without (i) (min_over_time(m[12m]))",
+                                true,
+                                600,
+                            ),
+                            ENGINES[0],
+                        ),
+                        (
+                            at(
+                                "level, a join",
+                                "sum(avg_over_time(m[12m]) - max_over_time(n[12m]))",
+                                true,
+                                2,
+                            ),
+                            ENGINES[0],
+                        ),
+                    ] {
+                        let (sent, _) = whole(&case, case.query, org, clustered).await;
+                        let sent = sent.iter().filter(|text| text.contains("ToGrid"));
+                        // Its lists are bytes in a part of their own.
+                        let texts: Vec<String> = sent
+                            .map(|sent| match sent.split_once("name=\"query\"\r\n\r\n") {
+                                Some((_, parts)) => {
+                                    let (text, _) = parts.split_once("\r\n--").expect("a text");
+                                    let (_, settings) = sent.rsplit_once('\n').expect("settings");
+                                    format!("{text}\n{settings}")
+                                }
+                                None => sent.clone(),
+                            })
+                            .collect();
+                        got += &format!(
+                            "=== {} | {org:?} | {}\n{}\n",
+                            case.name,
+                            case.query,
+                            texts.join("\n--\n")
+                        );
+                    }
+                    compare(
+                        "p7a_statements.txt",
+                        &got,
+                        include_str!("../../tests/golden/promql_compiler/p7a_statements.txt"),
+                    );
                 }
 
                 /// One case: what plain sends, whether explained sends the
