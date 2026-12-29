@@ -1887,64 +1887,6 @@ eo_stage	pushed_aggregate	other:11702	d568a1deba27d5a2
 eo_stage	rollup_piece	routed list:3328	ba58ee4b5894c8ac
 eo_statement	other:11702	d568a1deba27d5a2	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 eo_statement	routed list:3328	ba58ee4b5894c8ac	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-=== base	wide	k6	''	text 11896	ok	18462	1	bd81de631ff3e7e4
-phase	0	other:11702:d568a1deba27d5a2:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3328:ba58ee4b5894c8ac:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	re-read list:2055:ef9290dbb07ed0d4:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; re-read lookup:3917:f0ab1bd9519173ae:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-explain_phase	0	other:11702:d568a1deba27d5a2:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3328:ba58ee4b5894c8ac:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	re-read list:2055:ef9290dbb07ed0d4:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; re-read lookup:3917:f0ab1bd9519173ae:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-explain_status	ok
-lag	-,5,5,5
-explain	bd81de631ff3e7e4	rollup false	plans [{"parts":[{"kind":"sql","name":"metric_samples","issue":"once","cut":null,"seed":null,"yields":"candidates"},{"kind":"sql","name":"metric_hist_samples","issue":"once","cut":{"why":"disjoint_sources","sources":["metric_samples","metric_hist_samples"]},"seed":null,"yields":"candidates"},{"kind":"engine","links":[1]}],"links":[{"i":0,"part":0,"stage":"Select(1)","how":"lowered","fidelity":"wider"},{"i":1,"part":2,"stage":"RangeFn(irate)","how":"residual","why":"not_yet_lowered"}]}]
-stage	pushed_aggregate	declined: RangeFunction	issue #579: this node is evaluated over the sample fetch
-stage	series_resolution	label cache: 6 matching series	
-stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
-stage	series_resolution	label cache: 6 matching series	
-stage	series_resolution	label cache: 1 matching series	
-stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
-stage	pushed_aggregate	other:11702	d568a1deba27d5a2	
-stage	rollup_piece	routed list:3328	ba58ee4b5894c8ac	native histograms: read raw ({A-21300000}, {A+0}]
-stage	rollup_piece	re-read lookup:3917	f0ab1bd9519173ae	native histograms: read again raw ({A-21300000}, {A+0}]
-stage	rollup_piece	re-read list:2055	ef9290dbb07ed0d4	native histograms: read again raw ({A-21300000}, {A+0}]
-explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
-eo_stage	pushed_aggregate	declined: RangeFunction
-eo_stage	series_resolution	label cache: 6 matching series
-eo_stage	rollup_route	-
-eo_stage	series_resolution	label cache: 6 matching series
-eo_stage	series_resolution	label cache: 1 matching series
-eo_stage	rollup_route	-
-eo_stage	pushed_aggregate	other:11702	d568a1deba27d5a2
-eo_stage	rollup_piece	routed list:3328	ba58ee4b5894c8ac
-eo_statement	other:11702	d568a1deba27d5a2	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-eo_statement	routed list:3328	ba58ee4b5894c8ac	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-=== base	wide	k6	''	text 11897	ok	18462	1	bd81de631ff3e7e4
-phase	0	other:11702:d568a1deba27d5a2:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3328:ba58ee4b5894c8ac:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	re-read list:2055:ef9290dbb07ed0d4:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; re-read lookup:3917:f0ab1bd9519173ae:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-explain_phase	0	other:11702:d568a1deba27d5a2:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3328:ba58ee4b5894c8ac:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	re-read list:2055:ef9290dbb07ed0d4:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; re-read lookup:3917:f0ab1bd9519173ae:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-explain_status	ok
-lag	-,5,5,5
-explain	bd81de631ff3e7e4	rollup false	plans [{"parts":[{"kind":"sql","name":"metric_samples","issue":"once","cut":null,"seed":null,"yields":"candidates"},{"kind":"sql","name":"metric_hist_samples","issue":"once","cut":{"why":"disjoint_sources","sources":["metric_samples","metric_hist_samples"]},"seed":null,"yields":"candidates"},{"kind":"engine","links":[1]}],"links":[{"i":0,"part":0,"stage":"Select(1)","how":"lowered","fidelity":"wider"},{"i":1,"part":2,"stage":"RangeFn(irate)","how":"residual","why":"not_yet_lowered"}]}]
-stage	pushed_aggregate	declined: RangeFunction	issue #579: this node is evaluated over the sample fetch
-stage	series_resolution	label cache: 6 matching series	
-stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
-stage	series_resolution	label cache: 6 matching series	
-stage	series_resolution	label cache: 1 matching series	
-stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
-stage	pushed_aggregate	other:11702	d568a1deba27d5a2	
-stage	rollup_piece	routed list:3328	ba58ee4b5894c8ac	native histograms: read raw ({A-21300000}, {A+0}]
-stage	rollup_piece	re-read lookup:3917	f0ab1bd9519173ae	native histograms: read again raw ({A-21300000}, {A+0}]
-stage	rollup_piece	re-read list:2055	ef9290dbb07ed0d4	native histograms: read again raw ({A-21300000}, {A+0}]
-explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
-eo_stage	pushed_aggregate	declined: RangeFunction
-eo_stage	series_resolution	label cache: 6 matching series
-eo_stage	rollup_route	-
-eo_stage	series_resolution	label cache: 6 matching series
-eo_stage	series_resolution	label cache: 1 matching series
-eo_stage	rollup_route	-
-eo_stage	pushed_aggregate	other:11702	d568a1deba27d5a2
-eo_stage	rollup_piece	routed list:3328	ba58ee4b5894c8ac
-eo_statement	other:11702	d568a1deba27d5a2	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-eo_statement	routed list:3328	ba58ee4b5894c8ac	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === base	wide	k6	't2'	-	ok	21302	1	50cccd93d49ccd14
 phase	0	other:12036:73f23ca1cfb9f655:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3379:45dd3158b9e28417:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 phase	1	re-read list:2145:80d96f88390e2247:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; re-read lookup:3935:78d15dbc60bc5a47:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
@@ -2010,64 +1952,6 @@ explain_phase	0	other:12036:73f23ca1cfb9f655:distributed_product_mode=local,join
 explain_phase	1	re-read list:2145:80d96f88390e2247:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; re-read lookup:3935:78d15dbc60bc5a47:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 explain_status	MetricSamples { cap: 21301 }
 lag	-,5,5,5
-explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
-eo_stage	pushed_aggregate	declined: RangeFunction
-eo_stage	series_resolution	label cache: 7 matching series
-eo_stage	rollup_route	-
-eo_stage	series_resolution	label cache: 7 matching series
-eo_stage	series_resolution	label cache: 1 matching series
-eo_stage	rollup_route	-
-eo_stage	pushed_aggregate	other:12036	73f23ca1cfb9f655
-eo_stage	rollup_piece	routed list:3379	45dd3158b9e28417
-eo_statement	other:12036	73f23ca1cfb9f655	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-eo_statement	routed list:3379	45dd3158b9e28417	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-=== base	wide	k6	't2'	text 12047	ok	21302	1	50cccd93d49ccd14
-phase	0	other:12036:73f23ca1cfb9f655:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3379:45dd3158b9e28417:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	re-read list:2145:80d96f88390e2247:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; re-read lookup:3935:78d15dbc60bc5a47:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-explain_phase	0	other:12036:73f23ca1cfb9f655:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3379:45dd3158b9e28417:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	re-read list:2145:80d96f88390e2247:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; re-read lookup:3935:78d15dbc60bc5a47:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-explain_status	ok
-lag	-,5,5,5
-explain	50cccd93d49ccd14	rollup false	plans [{"parts":[{"kind":"sql","name":"metric_samples","issue":"once","cut":null,"seed":null,"yields":"candidates"},{"kind":"sql","name":"metric_hist_samples","issue":"once","cut":{"why":"disjoint_sources","sources":["metric_samples","metric_hist_samples"]},"seed":null,"yields":"candidates"},{"kind":"engine","links":[1]}],"links":[{"i":0,"part":0,"stage":"Select(1)","how":"lowered","fidelity":"wider"},{"i":1,"part":2,"stage":"RangeFn(irate)","how":"residual","why":"not_yet_lowered"}]}]
-stage	pushed_aggregate	declined: RangeFunction	issue #579: this node is evaluated over the sample fetch
-stage	series_resolution	label cache: 7 matching series	
-stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
-stage	series_resolution	label cache: 7 matching series	
-stage	series_resolution	label cache: 1 matching series	
-stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
-stage	pushed_aggregate	other:12036	73f23ca1cfb9f655	
-stage	rollup_piece	routed list:3379	45dd3158b9e28417	native histograms: read raw ({A-21300000}, {A+0}]
-stage	rollup_piece	re-read lookup:3935	78d15dbc60bc5a47	native histograms: read again raw ({A-21300000}, {A+0}]
-stage	rollup_piece	re-read list:2145	80d96f88390e2247	native histograms: read again raw ({A-21300000}, {A+0}]
-explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
-eo_stage	pushed_aggregate	declined: RangeFunction
-eo_stage	series_resolution	label cache: 7 matching series
-eo_stage	rollup_route	-
-eo_stage	series_resolution	label cache: 7 matching series
-eo_stage	series_resolution	label cache: 1 matching series
-eo_stage	rollup_route	-
-eo_stage	pushed_aggregate	other:12036	73f23ca1cfb9f655
-eo_stage	rollup_piece	routed list:3379	45dd3158b9e28417
-eo_statement	other:12036	73f23ca1cfb9f655	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-eo_statement	routed list:3379	45dd3158b9e28417	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-=== base	wide	k6	't2'	text 12048	ok	21302	1	50cccd93d49ccd14
-phase	0	other:12036:73f23ca1cfb9f655:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3379:45dd3158b9e28417:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	re-read list:2145:80d96f88390e2247:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; re-read lookup:3935:78d15dbc60bc5a47:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-explain_phase	0	other:12036:73f23ca1cfb9f655:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3379:45dd3158b9e28417:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	re-read list:2145:80d96f88390e2247:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; re-read lookup:3935:78d15dbc60bc5a47:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-explain_status	ok
-lag	-,5,5,5
-explain	50cccd93d49ccd14	rollup false	plans [{"parts":[{"kind":"sql","name":"metric_samples","issue":"once","cut":null,"seed":null,"yields":"candidates"},{"kind":"sql","name":"metric_hist_samples","issue":"once","cut":{"why":"disjoint_sources","sources":["metric_samples","metric_hist_samples"]},"seed":null,"yields":"candidates"},{"kind":"engine","links":[1]}],"links":[{"i":0,"part":0,"stage":"Select(1)","how":"lowered","fidelity":"wider"},{"i":1,"part":2,"stage":"RangeFn(irate)","how":"residual","why":"not_yet_lowered"}]}]
-stage	pushed_aggregate	declined: RangeFunction	issue #579: this node is evaluated over the sample fetch
-stage	series_resolution	label cache: 7 matching series	
-stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
-stage	series_resolution	label cache: 7 matching series	
-stage	series_resolution	label cache: 1 matching series	
-stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
-stage	pushed_aggregate	other:12036	73f23ca1cfb9f655	
-stage	rollup_piece	routed list:3379	45dd3158b9e28417	native histograms: read raw ({A-21300000}, {A+0}]
-stage	rollup_piece	re-read lookup:3935	78d15dbc60bc5a47	native histograms: read again raw ({A-21300000}, {A+0}]
-stage	rollup_piece	re-read list:2145	80d96f88390e2247	native histograms: read again raw ({A-21300000}, {A+0}]
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	pushed_aggregate	declined: RangeFunction
 eo_stage	series_resolution	label cache: 7 matching series
@@ -2873,11 +2757,11 @@ eo_stage	rollup_route	-
 eo_stage	rollup_piece	routed list:174851	5ef79cb28c4e714f
 eo_statement	level range push:5335	3880fdb9edd2e238	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 eo_statement	routed list:174851	5ef79cb28c4e714f	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-=== p9	wide	k11	''	-	ok	1769	1	c28ec3173802aff9
-phase	0	other:13150:b4203c653b517f32:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3669:0114695ed3625142:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	other:12363:cb9cc6d970bc6865:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	0	other:13150:b4203c653b517f32:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3669:0114695ed3625142:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	other:12363:cb9cc6d970bc6865:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+=== p9	wide	k11	''	-	ok	1423	1	c28ec3173802aff9
+phase	0	level range push:5385:29b27a379e4ee192:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3669:0114695ed3625142:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+phase	1	raw range push:5136:8eae3ff8de8e28d9:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	0	level range push:5385:29b27a379e4ee192:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3669:0114695ed3625142:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	1	raw range push:5136:8eae3ff8de8e28d9:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_status	ok
 lag	5,5,5
 explain	c28ec3173802aff9	rollup false	plans []
@@ -2889,9 +2773,9 @@ stage	series_resolution	label cache: 6 matching series
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
-stage	pushed_aggregate	other:13150	b4203c653b517f32	
+stage	pushed_aggregate	level range push:5385	29b27a379e4ee192	the series are sent beside the statement as an external table: ids_lhs (12 rows)
 stage	rollup_piece	routed list:3669	0114695ed3625142	native histograms: read raw ({A-21300000}, {A+0}]
-stage	pushed_aggregate	other:12363	cb9cc6d970bc6865	native histograms in the query: pushed again raw
+stage	pushed_aggregate	raw range push:5136	8eae3ff8de8e28d9	native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	pushed_aggregate	declined: Operator
@@ -2901,15 +2785,15 @@ eo_stage	series_resolution	label cache: 6 matching series
 eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 1 matching series
 eo_stage	rollup_route	-
-eo_stage	pushed_aggregate	other:13150	b4203c653b517f32
+eo_stage	pushed_aggregate	level range push:5385	29b27a379e4ee192
 eo_stage	rollup_piece	routed list:3669	0114695ed3625142
-eo_statement	other:13150	b4203c653b517f32	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+eo_statement	level range push:5385	29b27a379e4ee192	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 eo_statement	routed list:3669	0114695ed3625142	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-=== p9	wide	k11	''	at charge	ok	1769	1	c28ec3173802aff9
-phase	0	other:13150:b4203c653b517f32:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3669:0114695ed3625142:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	other:12363:cb9cc6d970bc6865:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	0	other:13150:b4203c653b517f32:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3669:0114695ed3625142:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	other:12363:cb9cc6d970bc6865:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+=== p9	wide	k11	''	at charge	ok	1423	1	c28ec3173802aff9
+phase	0	level range push:5385:29b27a379e4ee192:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3669:0114695ed3625142:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+phase	1	raw range push:5136:8eae3ff8de8e28d9:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	0	level range push:5385:29b27a379e4ee192:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3669:0114695ed3625142:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	1	raw range push:5136:8eae3ff8de8e28d9:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_status	ok
 lag	5,5,5
 explain	c28ec3173802aff9	rollup false	plans []
@@ -2921,9 +2805,9 @@ stage	series_resolution	label cache: 6 matching series
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
-stage	pushed_aggregate	other:13150	b4203c653b517f32	
+stage	pushed_aggregate	level range push:5385	29b27a379e4ee192	the series are sent beside the statement as an external table: ids_lhs (12 rows)
 stage	rollup_piece	routed list:3669	0114695ed3625142	native histograms: read raw ({A-21300000}, {A+0}]
-stage	pushed_aggregate	other:12363	cb9cc6d970bc6865	native histograms in the query: pushed again raw
+stage	pushed_aggregate	raw range push:5136	8eae3ff8de8e28d9	native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	pushed_aggregate	declined: Operator
@@ -2933,16 +2817,16 @@ eo_stage	series_resolution	label cache: 6 matching series
 eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 1 matching series
 eo_stage	rollup_route	-
-eo_stage	pushed_aggregate	other:13150	b4203c653b517f32
+eo_stage	pushed_aggregate	level range push:5385	29b27a379e4ee192
 eo_stage	rollup_piece	routed list:3669	0114695ed3625142
-eo_statement	other:13150	b4203c653b517f32	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+eo_statement	level range push:5385	29b27a379e4ee192	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 eo_statement	routed list:3669	0114695ed3625142	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-=== p9	wide	k11	''	below charge	MetricSamples { cap: 1768 }	0	0	e3b0c44298fc1c14
-phase	0	other:13150:b4203c653b517f32:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3669:0114695ed3625142:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	other:12363:cb9cc6d970bc6865:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	0	other:13150:b4203c653b517f32:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3669:0114695ed3625142:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	other:12363:cb9cc6d970bc6865:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_status	MetricSamples { cap: 1768 }
+=== p9	wide	k11	''	below charge	MetricSamples { cap: 1422 }	0	0	e3b0c44298fc1c14
+phase	0	level range push:5385:29b27a379e4ee192:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3669:0114695ed3625142:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+phase	1	raw range push:5136:8eae3ff8de8e28d9:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	0	level range push:5385:29b27a379e4ee192:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3669:0114695ed3625142:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	1	raw range push:5136:8eae3ff8de8e28d9:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_status	MetricSamples { cap: 1422 }
 lag	5,5,5
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
@@ -2953,15 +2837,15 @@ eo_stage	series_resolution	label cache: 6 matching series
 eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 1 matching series
 eo_stage	rollup_route	-
-eo_stage	pushed_aggregate	other:13150	b4203c653b517f32
+eo_stage	pushed_aggregate	level range push:5385	29b27a379e4ee192
 eo_stage	rollup_piece	routed list:3669	0114695ed3625142
-eo_statement	other:13150	b4203c653b517f32	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+eo_statement	level range push:5385	29b27a379e4ee192	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 eo_statement	routed list:3669	0114695ed3625142	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-=== p9	wide	k11	't2'	-	ok	1769	1	30c43306f5dc2c19
-phase	0	other:13548:1b5f6a62e32deeee:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3763:148ffb0b5088943e:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	other:12631:ade027fb811a017b:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	0	other:13548:1b5f6a62e32deeee:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3763:148ffb0b5088943e:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	other:12631:ade027fb811a017b:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+=== p9	wide	k11	't2'	-	ok	1423	1	30c43306f5dc2c19
+phase	0	level range push:5391:2314daa495d283e9:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3763:148ffb0b5088943e:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+phase	1	raw range push:5140:5268406cedec7526:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	0	level range push:5391:2314daa495d283e9:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3763:148ffb0b5088943e:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	1	raw range push:5140:5268406cedec7526:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_status	ok
 lag	5,5,5
 explain	30c43306f5dc2c19	rollup false	plans []
@@ -2973,9 +2857,9 @@ stage	series_resolution	label cache: 7 matching series
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
-stage	pushed_aggregate	other:13548	1b5f6a62e32deeee	
+stage	pushed_aggregate	level range push:5391	2314daa495d283e9	the series are sent beside the statement as an external table: ids_lhs (14 rows)
 stage	rollup_piece	routed list:3763	148ffb0b5088943e	native histograms: read raw ({A-21300000}, {A+0}]
-stage	pushed_aggregate	other:12631	ade027fb811a017b	native histograms in the query: pushed again raw
+stage	pushed_aggregate	raw range push:5140	5268406cedec7526	native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	pushed_aggregate	declined: Operator
@@ -2985,15 +2869,15 @@ eo_stage	series_resolution	label cache: 7 matching series
 eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 1 matching series
 eo_stage	rollup_route	-
-eo_stage	pushed_aggregate	other:13548	1b5f6a62e32deeee
+eo_stage	pushed_aggregate	level range push:5391	2314daa495d283e9
 eo_stage	rollup_piece	routed list:3763	148ffb0b5088943e
-eo_statement	other:13548	1b5f6a62e32deeee	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+eo_statement	level range push:5391	2314daa495d283e9	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 eo_statement	routed list:3763	148ffb0b5088943e	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-=== p9	wide	k11	't2'	at charge	ok	1769	1	30c43306f5dc2c19
-phase	0	other:13548:1b5f6a62e32deeee:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3763:148ffb0b5088943e:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	other:12631:ade027fb811a017b:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	0	other:13548:1b5f6a62e32deeee:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3763:148ffb0b5088943e:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	other:12631:ade027fb811a017b:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+=== p9	wide	k11	't2'	at charge	ok	1423	1	30c43306f5dc2c19
+phase	0	level range push:5391:2314daa495d283e9:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3763:148ffb0b5088943e:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+phase	1	raw range push:5140:5268406cedec7526:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	0	level range push:5391:2314daa495d283e9:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3763:148ffb0b5088943e:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	1	raw range push:5140:5268406cedec7526:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_status	ok
 lag	5,5,5
 explain	30c43306f5dc2c19	rollup false	plans []
@@ -3005,9 +2889,9 @@ stage	series_resolution	label cache: 7 matching series
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
-stage	pushed_aggregate	other:13548	1b5f6a62e32deeee	
+stage	pushed_aggregate	level range push:5391	2314daa495d283e9	the series are sent beside the statement as an external table: ids_lhs (14 rows)
 stage	rollup_piece	routed list:3763	148ffb0b5088943e	native histograms: read raw ({A-21300000}, {A+0}]
-stage	pushed_aggregate	other:12631	ade027fb811a017b	native histograms in the query: pushed again raw
+stage	pushed_aggregate	raw range push:5140	5268406cedec7526	native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	pushed_aggregate	declined: Operator
@@ -3017,16 +2901,16 @@ eo_stage	series_resolution	label cache: 7 matching series
 eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 1 matching series
 eo_stage	rollup_route	-
-eo_stage	pushed_aggregate	other:13548	1b5f6a62e32deeee
+eo_stage	pushed_aggregate	level range push:5391	2314daa495d283e9
 eo_stage	rollup_piece	routed list:3763	148ffb0b5088943e
-eo_statement	other:13548	1b5f6a62e32deeee	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+eo_statement	level range push:5391	2314daa495d283e9	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 eo_statement	routed list:3763	148ffb0b5088943e	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-=== p9	wide	k11	't2'	below charge	MetricSamples { cap: 1768 }	0	0	e3b0c44298fc1c14
-phase	0	other:13548:1b5f6a62e32deeee:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3763:148ffb0b5088943e:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	other:12631:ade027fb811a017b:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	0	other:13548:1b5f6a62e32deeee:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3763:148ffb0b5088943e:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	other:12631:ade027fb811a017b:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_status	MetricSamples { cap: 1768 }
+=== p9	wide	k11	't2'	below charge	MetricSamples { cap: 1422 }	0	0	e3b0c44298fc1c14
+phase	0	level range push:5391:2314daa495d283e9:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3763:148ffb0b5088943e:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+phase	1	raw range push:5140:5268406cedec7526:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	0	level range push:5391:2314daa495d283e9:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3763:148ffb0b5088943e:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	1	raw range push:5140:5268406cedec7526:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_status	MetricSamples { cap: 1422 }
 lag	5,5,5
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
@@ -3037,9 +2921,9 @@ eo_stage	series_resolution	label cache: 7 matching series
 eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 1 matching series
 eo_stage	rollup_route	-
-eo_stage	pushed_aggregate	other:13548	1b5f6a62e32deeee
+eo_stage	pushed_aggregate	level range push:5391	2314daa495d283e9
 eo_stage	rollup_piece	routed list:3763	148ffb0b5088943e
-eo_statement	other:13548	1b5f6a62e32deeee	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+eo_statement	level range push:5391	2314daa495d283e9	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 eo_statement	routed list:3763	148ffb0b5088943e	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === p9	wide	k13b	''	-	ok	1439	6	e7d0584a6acd5e39
 phase	0	level range push:5413:eece1ea5967fccab:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; level range push:5415:b355de78026e7483:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3669:0114695ed3625142:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
@@ -4065,13 +3949,13 @@ eo_stage	rollup_route	-
 eo_stage	rollup_piece	routed list:173831	f11e601d33b1a555
 eo_statement	level range push:5080	20fc170acb55e2f8	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 eo_statement	routed list:173831	f11e601d33b1a555	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-=== p9	wide	k5	''	-	ok	1769	1	33130957a336afae
-phase	0	other:2315776:518161e5c8af7250:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:344657:472291415149ef49:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	other:12925:e09fc8c7cc95d609:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-explain_phase	0	other:2315776:518161e5c8af7250:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:344657:472291415149ef49:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	other:12925:e09fc8c7cc95d609:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+=== p9	wide	k5	''	-	ok	1421	1	33130957a336afae
+phase	0	level range push:5385:f7ba03ff95f555af:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:344657:472291415149ef49:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+phase	1	raw range push:5136:3a632ff93b06f989:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	0	level range push:5385:f7ba03ff95f555af:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:344657:472291415149ef49:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	1	raw range push:5136:3a632ff93b06f989:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_status	ok
-lag	-,5,5
+lag	5,5,5
 explain	33130957a336afae	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
 stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
@@ -4081,9 +3965,9 @@ stage	series_resolution	label cache: 4000 matching series
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
-stage	pushed_aggregate	other:2315776	518161e5c8af7250	
+stage	pushed_aggregate	level range push:5385	f7ba03ff95f555af	the series are sent beside the statement as an external table: ids_lhs (4000 rows)
 stage	rollup_piece	routed list:344657	472291415149ef49	native histograms: read raw ({A-21300000}, {A+0}]
-stage	pushed_aggregate	other:12925	e09fc8c7cc95d609	native histograms in the query: pushed again raw
+stage	pushed_aggregate	raw range push:5136	3a632ff93b06f989	native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	pushed_aggregate	declined: Operator
@@ -4093,17 +3977,17 @@ eo_stage	series_resolution	label cache: 4000 matching series
 eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 1 matching series
 eo_stage	rollup_route	-
-eo_stage	pushed_aggregate	other:2315776	518161e5c8af7250
+eo_stage	pushed_aggregate	level range push:5385	f7ba03ff95f555af
 eo_stage	rollup_piece	routed list:344657	472291415149ef49
-eo_statement	other:2315776	518161e5c8af7250	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+eo_statement	level range push:5385	f7ba03ff95f555af	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 eo_statement	routed list:344657	472291415149ef49	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-=== p9	wide	k5	''	at charge	ok	1769	1	33130957a336afae
-phase	0	other:2315776:518161e5c8af7250:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:344657:472291415149ef49:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	other:12925:e09fc8c7cc95d609:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-explain_phase	0	other:2315776:518161e5c8af7250:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:344657:472291415149ef49:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	other:12925:e09fc8c7cc95d609:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+=== p9	wide	k5	''	at charge	ok	1421	1	33130957a336afae
+phase	0	level range push:5385:f7ba03ff95f555af:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:344657:472291415149ef49:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+phase	1	raw range push:5136:3a632ff93b06f989:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	0	level range push:5385:f7ba03ff95f555af:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:344657:472291415149ef49:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	1	raw range push:5136:3a632ff93b06f989:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_status	ok
-lag	-,5,5
+lag	5,5,5
 explain	33130957a336afae	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
 stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
@@ -4113,9 +3997,9 @@ stage	series_resolution	label cache: 4000 matching series
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
-stage	pushed_aggregate	other:2315776	518161e5c8af7250	
+stage	pushed_aggregate	level range push:5385	f7ba03ff95f555af	the series are sent beside the statement as an external table: ids_lhs (4000 rows)
 stage	rollup_piece	routed list:344657	472291415149ef49	native histograms: read raw ({A-21300000}, {A+0}]
-stage	pushed_aggregate	other:12925	e09fc8c7cc95d609	native histograms in the query: pushed again raw
+stage	pushed_aggregate	raw range push:5136	3a632ff93b06f989	native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	pushed_aggregate	declined: Operator
@@ -4125,17 +4009,17 @@ eo_stage	series_resolution	label cache: 4000 matching series
 eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 1 matching series
 eo_stage	rollup_route	-
-eo_stage	pushed_aggregate	other:2315776	518161e5c8af7250
+eo_stage	pushed_aggregate	level range push:5385	f7ba03ff95f555af
 eo_stage	rollup_piece	routed list:344657	472291415149ef49
-eo_statement	other:2315776	518161e5c8af7250	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+eo_statement	level range push:5385	f7ba03ff95f555af	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 eo_statement	routed list:344657	472291415149ef49	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-=== p9	wide	k5	''	below charge	MetricSamples { cap: 1768 }	0	0	e3b0c44298fc1c14
-phase	0	other:2315776:518161e5c8af7250:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:344657:472291415149ef49:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	other:12925:e09fc8c7cc95d609:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-explain_phase	0	other:2315776:518161e5c8af7250:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:344657:472291415149ef49:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	other:12925:e09fc8c7cc95d609:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-explain_status	MetricSamples { cap: 1768 }
-lag	-,5,5
+=== p9	wide	k5	''	below charge	MetricSamples { cap: 1420 }	0	0	e3b0c44298fc1c14
+phase	0	level range push:5385:f7ba03ff95f555af:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:344657:472291415149ef49:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+phase	1	raw range push:5136:3a632ff93b06f989:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	0	level range push:5385:f7ba03ff95f555af:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:344657:472291415149ef49:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	1	raw range push:5136:3a632ff93b06f989:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_status	MetricSamples { cap: 1420 }
+lag	5,5,5
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	pushed_aggregate	declined: Operator
@@ -4145,17 +4029,17 @@ eo_stage	series_resolution	label cache: 4000 matching series
 eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 1 matching series
 eo_stage	rollup_route	-
-eo_stage	pushed_aggregate	other:2315776	518161e5c8af7250
+eo_stage	pushed_aggregate	level range push:5385	f7ba03ff95f555af
 eo_stage	rollup_piece	routed list:344657	472291415149ef49
-eo_statement	other:2315776	518161e5c8af7250	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+eo_statement	level range push:5385	f7ba03ff95f555af	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 eo_statement	routed list:344657	472291415149ef49	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-=== p9	wide	k5	't2'	-	ok	1769	1	33130957a336afae
-phase	0	other:2315784:d00548939f5e98f6:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:344665:fe0ae322759bdeda:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	other:12959:a337033cb8435176:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-explain_phase	0	other:2315784:d00548939f5e98f6:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:344665:fe0ae322759bdeda:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	other:12959:a337033cb8435176:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+=== p9	wide	k5	't2'	-	ok	1421	1	33130957a336afae
+phase	0	level range push:5391:2caab6c1f8cb7323:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:344665:fe0ae322759bdeda:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+phase	1	raw range push:5140:84e3210b6094fcf2:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	0	level range push:5391:2caab6c1f8cb7323:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:344665:fe0ae322759bdeda:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	1	raw range push:5140:84e3210b6094fcf2:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_status	ok
-lag	-,5,5
+lag	5,5,5
 explain	33130957a336afae	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
 stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
@@ -4165,9 +4049,9 @@ stage	series_resolution	label cache: 4000 matching series
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
-stage	pushed_aggregate	other:2315784	d00548939f5e98f6	
+stage	pushed_aggregate	level range push:5391	2caab6c1f8cb7323	the series are sent beside the statement as an external table: ids_lhs (4000 rows)
 stage	rollup_piece	routed list:344665	fe0ae322759bdeda	native histograms: read raw ({A-21300000}, {A+0}]
-stage	pushed_aggregate	other:12959	a337033cb8435176	native histograms in the query: pushed again raw
+stage	pushed_aggregate	raw range push:5140	84e3210b6094fcf2	native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	pushed_aggregate	declined: Operator
@@ -4177,17 +4061,17 @@ eo_stage	series_resolution	label cache: 4000 matching series
 eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 1 matching series
 eo_stage	rollup_route	-
-eo_stage	pushed_aggregate	other:2315784	d00548939f5e98f6
+eo_stage	pushed_aggregate	level range push:5391	2caab6c1f8cb7323
 eo_stage	rollup_piece	routed list:344665	fe0ae322759bdeda
-eo_statement	other:2315784	d00548939f5e98f6	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+eo_statement	level range push:5391	2caab6c1f8cb7323	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 eo_statement	routed list:344665	fe0ae322759bdeda	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-=== p9	wide	k5	't2'	at charge	ok	1769	1	33130957a336afae
-phase	0	other:2315784:d00548939f5e98f6:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:344665:fe0ae322759bdeda:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	other:12959:a337033cb8435176:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-explain_phase	0	other:2315784:d00548939f5e98f6:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:344665:fe0ae322759bdeda:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	other:12959:a337033cb8435176:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+=== p9	wide	k5	't2'	at charge	ok	1421	1	33130957a336afae
+phase	0	level range push:5391:2caab6c1f8cb7323:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:344665:fe0ae322759bdeda:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+phase	1	raw range push:5140:84e3210b6094fcf2:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	0	level range push:5391:2caab6c1f8cb7323:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:344665:fe0ae322759bdeda:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	1	raw range push:5140:84e3210b6094fcf2:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_status	ok
-lag	-,5,5
+lag	5,5,5
 explain	33130957a336afae	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
 stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
@@ -4197,9 +4081,9 @@ stage	series_resolution	label cache: 4000 matching series
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
-stage	pushed_aggregate	other:2315784	d00548939f5e98f6	
+stage	pushed_aggregate	level range push:5391	2caab6c1f8cb7323	the series are sent beside the statement as an external table: ids_lhs (4000 rows)
 stage	rollup_piece	routed list:344665	fe0ae322759bdeda	native histograms: read raw ({A-21300000}, {A+0}]
-stage	pushed_aggregate	other:12959	a337033cb8435176	native histograms in the query: pushed again raw
+stage	pushed_aggregate	raw range push:5140	84e3210b6094fcf2	native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	pushed_aggregate	declined: Operator
@@ -4209,17 +4093,17 @@ eo_stage	series_resolution	label cache: 4000 matching series
 eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 1 matching series
 eo_stage	rollup_route	-
-eo_stage	pushed_aggregate	other:2315784	d00548939f5e98f6
+eo_stage	pushed_aggregate	level range push:5391	2caab6c1f8cb7323
 eo_stage	rollup_piece	routed list:344665	fe0ae322759bdeda
-eo_statement	other:2315784	d00548939f5e98f6	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+eo_statement	level range push:5391	2caab6c1f8cb7323	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 eo_statement	routed list:344665	fe0ae322759bdeda	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-=== p9	wide	k5	't2'	below charge	MetricSamples { cap: 1768 }	0	0	e3b0c44298fc1c14
-phase	0	other:2315784:d00548939f5e98f6:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:344665:fe0ae322759bdeda:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	other:12959:a337033cb8435176:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-explain_phase	0	other:2315784:d00548939f5e98f6:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:344665:fe0ae322759bdeda:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	other:12959:a337033cb8435176:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-explain_status	MetricSamples { cap: 1768 }
-lag	-,5,5
+=== p9	wide	k5	't2'	below charge	MetricSamples { cap: 1420 }	0	0	e3b0c44298fc1c14
+phase	0	level range push:5391:2caab6c1f8cb7323:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:344665:fe0ae322759bdeda:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+phase	1	raw range push:5140:84e3210b6094fcf2:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	0	level range push:5391:2caab6c1f8cb7323:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:344665:fe0ae322759bdeda:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	1	raw range push:5140:84e3210b6094fcf2:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_status	MetricSamples { cap: 1420 }
+lag	5,5,5
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
 eo_stage	pushed_aggregate	declined: Operator
@@ -4229,17 +4113,17 @@ eo_stage	series_resolution	label cache: 4000 matching series
 eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 1 matching series
 eo_stage	rollup_route	-
-eo_stage	pushed_aggregate	other:2315784	d00548939f5e98f6
+eo_stage	pushed_aggregate	level range push:5391	2caab6c1f8cb7323
 eo_stage	rollup_piece	routed list:344665	fe0ae322759bdeda
-eo_statement	other:2315784	d00548939f5e98f6	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+eo_statement	level range push:5391	2caab6c1f8cb7323	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 eo_statement	routed list:344665	fe0ae322759bdeda	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-=== p9	wide	k6	''	-	ok	1769	1	bd81de631ff3e7e4
-phase	0	other:11702:d568a1deba27d5a2:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3328:ba58ee4b5894c8ac:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	other:11896:94722fcd98060972:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-explain_phase	0	other:11702:d568a1deba27d5a2:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3328:ba58ee4b5894c8ac:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	other:11896:94722fcd98060972:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+=== p9	wide	k6	''	-	ok	1423	1	bd81de631ff3e7e4
+phase	0	level range push:9190:b55d39082a99a0a3:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3328:ba58ee4b5894c8ac:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+phase	1	raw range push:8894:c6e7c0497f02353d:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	0	level range push:9190:b55d39082a99a0a3:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3328:ba58ee4b5894c8ac:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	1	raw range push:8894:c6e7c0497f02353d:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_status	ok
-lag	-,5,5
+lag	5,5,5
 explain	bd81de631ff3e7e4	rollup false	plans [{"parts":[{"kind":"sql","name":"metric_samples","issue":"once","cut":null,"seed":null,"yields":"candidates"},{"kind":"sql","name":"metric_hist_samples","issue":"once","cut":{"why":"disjoint_sources","sources":["metric_samples","metric_hist_samples"]},"seed":null,"yields":"candidates"},{"kind":"engine","links":[1]}],"links":[{"i":0,"part":0,"stage":"Select(1)","how":"lowered","fidelity":"wider"},{"i":1,"part":2,"stage":"RangeFn(irate)","how":"residual","why":"not_yet_lowered"}]}]
 stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 6 matching series	
@@ -4247,9 +4131,9 @@ stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 6 matching series	
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
-stage	pushed_aggregate	other:11702	d568a1deba27d5a2	
+stage	pushed_aggregate	level range push:9190	b55d39082a99a0a3	the series are sent beside the statement as external tables: ids_lhs (6 rows), ids_rhs (6 rows)
 stage	rollup_piece	routed list:3328	ba58ee4b5894c8ac	native histograms: read raw ({A-21300000}, {A+0}]
-stage	pushed_aggregate	other:11896	94722fcd98060972	native histograms in the query: pushed again raw
+stage	pushed_aggregate	raw range push:8894	c6e7c0497f02353d	native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	pushed_aggregate	declined: Operator
 eo_stage	series_resolution	label cache: 6 matching series
@@ -4257,17 +4141,17 @@ eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 6 matching series
 eo_stage	series_resolution	label cache: 1 matching series
 eo_stage	rollup_route	-
-eo_stage	pushed_aggregate	other:11702	d568a1deba27d5a2
+eo_stage	pushed_aggregate	level range push:9190	b55d39082a99a0a3
 eo_stage	rollup_piece	routed list:3328	ba58ee4b5894c8ac
-eo_statement	other:11702	d568a1deba27d5a2	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+eo_statement	level range push:9190	b55d39082a99a0a3	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 eo_statement	routed list:3328	ba58ee4b5894c8ac	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-=== p9	wide	k6	''	at charge	ok	1769	1	bd81de631ff3e7e4
-phase	0	other:11702:d568a1deba27d5a2:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3328:ba58ee4b5894c8ac:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	other:11896:94722fcd98060972:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-explain_phase	0	other:11702:d568a1deba27d5a2:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3328:ba58ee4b5894c8ac:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	other:11896:94722fcd98060972:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+=== p9	wide	k6	''	at charge	ok	1423	1	bd81de631ff3e7e4
+phase	0	level range push:9190:b55d39082a99a0a3:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3328:ba58ee4b5894c8ac:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+phase	1	raw range push:8894:c6e7c0497f02353d:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	0	level range push:9190:b55d39082a99a0a3:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3328:ba58ee4b5894c8ac:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	1	raw range push:8894:c6e7c0497f02353d:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_status	ok
-lag	-,5,5
+lag	5,5,5
 explain	bd81de631ff3e7e4	rollup false	plans [{"parts":[{"kind":"sql","name":"metric_samples","issue":"once","cut":null,"seed":null,"yields":"candidates"},{"kind":"sql","name":"metric_hist_samples","issue":"once","cut":{"why":"disjoint_sources","sources":["metric_samples","metric_hist_samples"]},"seed":null,"yields":"candidates"},{"kind":"engine","links":[1]}],"links":[{"i":0,"part":0,"stage":"Select(1)","how":"lowered","fidelity":"wider"},{"i":1,"part":2,"stage":"RangeFn(irate)","how":"residual","why":"not_yet_lowered"}]}]
 stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 6 matching series	
@@ -4275,9 +4159,9 @@ stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 6 matching series	
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
-stage	pushed_aggregate	other:11702	d568a1deba27d5a2	
+stage	pushed_aggregate	level range push:9190	b55d39082a99a0a3	the series are sent beside the statement as external tables: ids_lhs (6 rows), ids_rhs (6 rows)
 stage	rollup_piece	routed list:3328	ba58ee4b5894c8ac	native histograms: read raw ({A-21300000}, {A+0}]
-stage	pushed_aggregate	other:11896	94722fcd98060972	native histograms in the query: pushed again raw
+stage	pushed_aggregate	raw range push:8894	c6e7c0497f02353d	native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	pushed_aggregate	declined: Operator
 eo_stage	series_resolution	label cache: 6 matching series
@@ -4285,17 +4169,17 @@ eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 6 matching series
 eo_stage	series_resolution	label cache: 1 matching series
 eo_stage	rollup_route	-
-eo_stage	pushed_aggregate	other:11702	d568a1deba27d5a2
+eo_stage	pushed_aggregate	level range push:9190	b55d39082a99a0a3
 eo_stage	rollup_piece	routed list:3328	ba58ee4b5894c8ac
-eo_statement	other:11702	d568a1deba27d5a2	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+eo_statement	level range push:9190	b55d39082a99a0a3	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 eo_statement	routed list:3328	ba58ee4b5894c8ac	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-=== p9	wide	k6	''	below charge	MetricSamples { cap: 1768 }	0	0	e3b0c44298fc1c14
-phase	0	other:11702:d568a1deba27d5a2:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3328:ba58ee4b5894c8ac:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	other:11896:94722fcd98060972:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-explain_phase	0	other:11702:d568a1deba27d5a2:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3328:ba58ee4b5894c8ac:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	other:11896:94722fcd98060972:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-explain_status	MetricSamples { cap: 1768 }
-lag	-,5,5
+=== p9	wide	k6	''	below charge	MetricSamples { cap: 1422 }	0	0	e3b0c44298fc1c14
+phase	0	level range push:9190:b55d39082a99a0a3:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3328:ba58ee4b5894c8ac:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+phase	1	raw range push:8894:c6e7c0497f02353d:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	0	level range push:9190:b55d39082a99a0a3:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3328:ba58ee4b5894c8ac:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	1	raw range push:8894:c6e7c0497f02353d:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_status	MetricSamples { cap: 1422 }
+lag	5,5,5
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	pushed_aggregate	declined: Operator
 eo_stage	series_resolution	label cache: 6 matching series
@@ -4303,75 +4187,17 @@ eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 6 matching series
 eo_stage	series_resolution	label cache: 1 matching series
 eo_stage	rollup_route	-
-eo_stage	pushed_aggregate	other:11702	d568a1deba27d5a2
+eo_stage	pushed_aggregate	level range push:9190	b55d39082a99a0a3
 eo_stage	rollup_piece	routed list:3328	ba58ee4b5894c8ac
-eo_statement	other:11702	d568a1deba27d5a2	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+eo_statement	level range push:9190	b55d39082a99a0a3	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 eo_statement	routed list:3328	ba58ee4b5894c8ac	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-=== p9	wide	k6	''	text 11896	ok	18462	1	bd81de631ff3e7e4
-phase	0	other:11702:d568a1deba27d5a2:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3328:ba58ee4b5894c8ac:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	paired:1622:0a2c3dbe14ec0a89:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; paired:3386:9c29083446397703:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-explain_phase	0	other:11702:d568a1deba27d5a2:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3328:ba58ee4b5894c8ac:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	paired:1622:0a2c3dbe14ec0a89:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; paired:3386:9c29083446397703:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+=== p9	wide	k6	't2'	-	ok	1423	1	50cccd93d49ccd14
+phase	0	level range push:9198:ffdaf53f11ecd2e0:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3379:45dd3158b9e28417:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+phase	1	raw range push:8900:0e58893e1461986c:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	0	level range push:9198:ffdaf53f11ecd2e0:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3379:45dd3158b9e28417:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	1	raw range push:8900:0e58893e1461986c:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_status	ok
-lag	-,5,5,5
-explain	bd81de631ff3e7e4	rollup false	plans [{"parts":[{"kind":"sql","name":"metric_samples","issue":"once","cut":null,"seed":null,"yields":"candidates"},{"kind":"sql","name":"metric_hist_samples","issue":"once","cut":{"why":"disjoint_sources","sources":["metric_samples","metric_hist_samples"]},"seed":null,"yields":"candidates"},{"kind":"engine","links":[1]}],"links":[{"i":0,"part":0,"stage":"Select(1)","how":"lowered","fidelity":"wider"},{"i":1,"part":2,"stage":"RangeFn(irate)","how":"residual","why":"not_yet_lowered"}]}]
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
-stage	series_resolution	label cache: 6 matching series	
-stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
-stage	series_resolution	label cache: 6 matching series	
-stage	series_resolution	label cache: 1 matching series	
-stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
-stage	pushed_aggregate	other:11702	d568a1deba27d5a2	
-stage	rollup_piece	routed list:3328	ba58ee4b5894c8ac	native histograms: read raw ({A-21300000}, {A+0}]
-stage	pushed_aggregate	declined: StatementTooLarge	issue #18: a statement of this node would pass the query text cap; the node takes today's route
-stage	sample_fetch	paired:1622	0a2c3dbe14ec0a89	
-stage	sample_fetch	paired:3386	9c29083446397703	
-explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
-eo_stage	pushed_aggregate	declined: Operator
-eo_stage	series_resolution	label cache: 6 matching series
-eo_stage	rollup_route	-
-eo_stage	series_resolution	label cache: 6 matching series
-eo_stage	series_resolution	label cache: 1 matching series
-eo_stage	rollup_route	-
-eo_stage	pushed_aggregate	other:11702	d568a1deba27d5a2
-eo_stage	rollup_piece	routed list:3328	ba58ee4b5894c8ac
-eo_statement	other:11702	d568a1deba27d5a2	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-eo_statement	routed list:3328	ba58ee4b5894c8ac	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-=== p9	wide	k6	''	text 11897	ok	1769	1	bd81de631ff3e7e4
-phase	0	other:11702:d568a1deba27d5a2:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3328:ba58ee4b5894c8ac:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	other:11896:94722fcd98060972:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-explain_phase	0	other:11702:d568a1deba27d5a2:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3328:ba58ee4b5894c8ac:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	other:11896:94722fcd98060972:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-explain_status	ok
-lag	-,5,5
-explain	bd81de631ff3e7e4	rollup false	plans [{"parts":[{"kind":"sql","name":"metric_samples","issue":"once","cut":null,"seed":null,"yields":"candidates"},{"kind":"sql","name":"metric_hist_samples","issue":"once","cut":{"why":"disjoint_sources","sources":["metric_samples","metric_hist_samples"]},"seed":null,"yields":"candidates"},{"kind":"engine","links":[1]}],"links":[{"i":0,"part":0,"stage":"Select(1)","how":"lowered","fidelity":"wider"},{"i":1,"part":2,"stage":"RangeFn(irate)","how":"residual","why":"not_yet_lowered"}]}]
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
-stage	series_resolution	label cache: 6 matching series	
-stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
-stage	series_resolution	label cache: 6 matching series	
-stage	series_resolution	label cache: 1 matching series	
-stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
-stage	pushed_aggregate	other:11702	d568a1deba27d5a2	
-stage	rollup_piece	routed list:3328	ba58ee4b5894c8ac	native histograms: read raw ({A-21300000}, {A+0}]
-stage	pushed_aggregate	other:11896	94722fcd98060972	native histograms in the query: pushed again raw
-explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
-eo_stage	pushed_aggregate	declined: Operator
-eo_stage	series_resolution	label cache: 6 matching series
-eo_stage	rollup_route	-
-eo_stage	series_resolution	label cache: 6 matching series
-eo_stage	series_resolution	label cache: 1 matching series
-eo_stage	rollup_route	-
-eo_stage	pushed_aggregate	other:11702	d568a1deba27d5a2
-eo_stage	rollup_piece	routed list:3328	ba58ee4b5894c8ac
-eo_statement	other:11702	d568a1deba27d5a2	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-eo_statement	routed list:3328	ba58ee4b5894c8ac	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-=== p9	wide	k6	't2'	-	ok	1769	1	50cccd93d49ccd14
-phase	0	other:12036:73f23ca1cfb9f655:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3379:45dd3158b9e28417:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	other:12047:83496d1e9425397a:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-explain_phase	0	other:12036:73f23ca1cfb9f655:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3379:45dd3158b9e28417:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	other:12047:83496d1e9425397a:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-explain_status	ok
-lag	-,5,5
+lag	5,5,5
 explain	50cccd93d49ccd14	rollup false	plans [{"parts":[{"kind":"sql","name":"metric_samples","issue":"once","cut":null,"seed":null,"yields":"candidates"},{"kind":"sql","name":"metric_hist_samples","issue":"once","cut":{"why":"disjoint_sources","sources":["metric_samples","metric_hist_samples"]},"seed":null,"yields":"candidates"},{"kind":"engine","links":[1]}],"links":[{"i":0,"part":0,"stage":"Select(1)","how":"lowered","fidelity":"wider"},{"i":1,"part":2,"stage":"RangeFn(irate)","how":"residual","why":"not_yet_lowered"}]}]
 stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 7 matching series	
@@ -4379,9 +4205,9 @@ stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 7 matching series	
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
-stage	pushed_aggregate	other:12036	73f23ca1cfb9f655	
+stage	pushed_aggregate	level range push:9198	ffdaf53f11ecd2e0	the series are sent beside the statement as external tables: ids_lhs (7 rows), ids_rhs (7 rows)
 stage	rollup_piece	routed list:3379	45dd3158b9e28417	native histograms: read raw ({A-21300000}, {A+0}]
-stage	pushed_aggregate	other:12047	83496d1e9425397a	native histograms in the query: pushed again raw
+stage	pushed_aggregate	raw range push:8900	0e58893e1461986c	native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	pushed_aggregate	declined: Operator
 eo_stage	series_resolution	label cache: 7 matching series
@@ -4389,17 +4215,17 @@ eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 7 matching series
 eo_stage	series_resolution	label cache: 1 matching series
 eo_stage	rollup_route	-
-eo_stage	pushed_aggregate	other:12036	73f23ca1cfb9f655
+eo_stage	pushed_aggregate	level range push:9198	ffdaf53f11ecd2e0
 eo_stage	rollup_piece	routed list:3379	45dd3158b9e28417
-eo_statement	other:12036	73f23ca1cfb9f655	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+eo_statement	level range push:9198	ffdaf53f11ecd2e0	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 eo_statement	routed list:3379	45dd3158b9e28417	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-=== p9	wide	k6	't2'	at charge	ok	1769	1	50cccd93d49ccd14
-phase	0	other:12036:73f23ca1cfb9f655:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3379:45dd3158b9e28417:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	other:12047:83496d1e9425397a:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-explain_phase	0	other:12036:73f23ca1cfb9f655:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3379:45dd3158b9e28417:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	other:12047:83496d1e9425397a:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+=== p9	wide	k6	't2'	at charge	ok	1423	1	50cccd93d49ccd14
+phase	0	level range push:9198:ffdaf53f11ecd2e0:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3379:45dd3158b9e28417:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+phase	1	raw range push:8900:0e58893e1461986c:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	0	level range push:9198:ffdaf53f11ecd2e0:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3379:45dd3158b9e28417:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	1	raw range push:8900:0e58893e1461986c:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain_status	ok
-lag	-,5,5
+lag	5,5,5
 explain	50cccd93d49ccd14	rollup false	plans [{"parts":[{"kind":"sql","name":"metric_samples","issue":"once","cut":null,"seed":null,"yields":"candidates"},{"kind":"sql","name":"metric_hist_samples","issue":"once","cut":{"why":"disjoint_sources","sources":["metric_samples","metric_hist_samples"]},"seed":null,"yields":"candidates"},{"kind":"engine","links":[1]}],"links":[{"i":0,"part":0,"stage":"Select(1)","how":"lowered","fidelity":"wider"},{"i":1,"part":2,"stage":"RangeFn(irate)","how":"residual","why":"not_yet_lowered"}]}]
 stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 7 matching series	
@@ -4407,9 +4233,9 @@ stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 7 matching series	
 stage	series_resolution	label cache: 1 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
-stage	pushed_aggregate	other:12036	73f23ca1cfb9f655	
+stage	pushed_aggregate	level range push:9198	ffdaf53f11ecd2e0	the series are sent beside the statement as external tables: ids_lhs (7 rows), ids_rhs (7 rows)
 stage	rollup_piece	routed list:3379	45dd3158b9e28417	native histograms: read raw ({A-21300000}, {A+0}]
-stage	pushed_aggregate	other:12047	83496d1e9425397a	native histograms in the query: pushed again raw
+stage	pushed_aggregate	raw range push:8900	0e58893e1461986c	native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	pushed_aggregate	declined: Operator
 eo_stage	series_resolution	label cache: 7 matching series
@@ -4417,17 +4243,17 @@ eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 7 matching series
 eo_stage	series_resolution	label cache: 1 matching series
 eo_stage	rollup_route	-
-eo_stage	pushed_aggregate	other:12036	73f23ca1cfb9f655
+eo_stage	pushed_aggregate	level range push:9198	ffdaf53f11ecd2e0
 eo_stage	rollup_piece	routed list:3379	45dd3158b9e28417
-eo_statement	other:12036	73f23ca1cfb9f655	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+eo_statement	level range push:9198	ffdaf53f11ecd2e0	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 eo_statement	routed list:3379	45dd3158b9e28417	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-=== p9	wide	k6	't2'	below charge	MetricSamples { cap: 1768 }	0	0	e3b0c44298fc1c14
-phase	0	other:12036:73f23ca1cfb9f655:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3379:45dd3158b9e28417:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	other:12047:83496d1e9425397a:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-explain_phase	0	other:12036:73f23ca1cfb9f655:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3379:45dd3158b9e28417:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	other:12047:83496d1e9425397a:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-explain_status	MetricSamples { cap: 1768 }
-lag	-,5,5
+=== p9	wide	k6	't2'	below charge	MetricSamples { cap: 1422 }	0	0	e3b0c44298fc1c14
+phase	0	level range push:9198:ffdaf53f11ecd2e0:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3379:45dd3158b9e28417:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+phase	1	raw range push:8900:0e58893e1461986c:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	0	level range push:9198:ffdaf53f11ecd2e0:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3379:45dd3158b9e28417:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_phase	1	raw range push:8900:0e58893e1461986c:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+explain_status	MetricSamples { cap: 1422 }
+lag	5,5,5
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	pushed_aggregate	declined: Operator
 eo_stage	series_resolution	label cache: 7 matching series
@@ -4435,67 +4261,9 @@ eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 7 matching series
 eo_stage	series_resolution	label cache: 1 matching series
 eo_stage	rollup_route	-
-eo_stage	pushed_aggregate	other:12036	73f23ca1cfb9f655
+eo_stage	pushed_aggregate	level range push:9198	ffdaf53f11ecd2e0
 eo_stage	rollup_piece	routed list:3379	45dd3158b9e28417
-eo_statement	other:12036	73f23ca1cfb9f655	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-eo_statement	routed list:3379	45dd3158b9e28417	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-=== p9	wide	k6	't2'	text 12047	ok	21302	1	50cccd93d49ccd14
-phase	0	other:12036:73f23ca1cfb9f655:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3379:45dd3158b9e28417:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	paired:1712:56a3fd389794f1cc:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; paired:3404:32934113d0734a48:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-explain_phase	0	other:12036:73f23ca1cfb9f655:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3379:45dd3158b9e28417:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	paired:1712:56a3fd389794f1cc:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; paired:3404:32934113d0734a48:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-explain_status	ok
-lag	-,5,5,5
-explain	50cccd93d49ccd14	rollup false	plans [{"parts":[{"kind":"sql","name":"metric_samples","issue":"once","cut":null,"seed":null,"yields":"candidates"},{"kind":"sql","name":"metric_hist_samples","issue":"once","cut":{"why":"disjoint_sources","sources":["metric_samples","metric_hist_samples"]},"seed":null,"yields":"candidates"},{"kind":"engine","links":[1]}],"links":[{"i":0,"part":0,"stage":"Select(1)","how":"lowered","fidelity":"wider"},{"i":1,"part":2,"stage":"RangeFn(irate)","how":"residual","why":"not_yet_lowered"}]}]
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
-stage	series_resolution	label cache: 7 matching series	
-stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
-stage	series_resolution	label cache: 7 matching series	
-stage	series_resolution	label cache: 1 matching series	
-stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
-stage	pushed_aggregate	other:12036	73f23ca1cfb9f655	
-stage	rollup_piece	routed list:3379	45dd3158b9e28417	native histograms: read raw ({A-21300000}, {A+0}]
-stage	pushed_aggregate	declined: StatementTooLarge	issue #18: a statement of this node would pass the query text cap; the node takes today's route
-stage	sample_fetch	paired:1712	56a3fd389794f1cc	
-stage	sample_fetch	paired:3404	32934113d0734a48	
-explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
-eo_stage	pushed_aggregate	declined: Operator
-eo_stage	series_resolution	label cache: 7 matching series
-eo_stage	rollup_route	-
-eo_stage	series_resolution	label cache: 7 matching series
-eo_stage	series_resolution	label cache: 1 matching series
-eo_stage	rollup_route	-
-eo_stage	pushed_aggregate	other:12036	73f23ca1cfb9f655
-eo_stage	rollup_piece	routed list:3379	45dd3158b9e28417
-eo_statement	other:12036	73f23ca1cfb9f655	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-eo_statement	routed list:3379	45dd3158b9e28417	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-=== p9	wide	k6	't2'	text 12048	ok	1769	1	50cccd93d49ccd14
-phase	0	other:12036:73f23ca1cfb9f655:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3379:45dd3158b9e28417:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-phase	1	other:12047:83496d1e9425397a:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-explain_phase	0	other:12036:73f23ca1cfb9f655:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5; routed list:3379:45dd3158b9e28417:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-explain_phase	1	other:12047:83496d1e9425397a:distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-explain_status	ok
-lag	-,5,5
-explain	50cccd93d49ccd14	rollup false	plans [{"parts":[{"kind":"sql","name":"metric_samples","issue":"once","cut":null,"seed":null,"yields":"candidates"},{"kind":"sql","name":"metric_hist_samples","issue":"once","cut":{"why":"disjoint_sources","sources":["metric_samples","metric_hist_samples"]},"seed":null,"yields":"candidates"},{"kind":"engine","links":[1]}],"links":[{"i":0,"part":0,"stage":"Select(1)","how":"lowered","fidelity":"wider"},{"i":1,"part":2,"stage":"RangeFn(irate)","how":"residual","why":"not_yet_lowered"}]}]
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
-stage	series_resolution	label cache: 7 matching series	
-stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
-stage	series_resolution	label cache: 7 matching series	
-stage	series_resolution	label cache: 1 matching series	
-stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
-stage	pushed_aggregate	other:12036	73f23ca1cfb9f655	
-stage	rollup_piece	routed list:3379	45dd3158b9e28417	native histograms: read raw ({A-21300000}, {A+0}]
-stage	pushed_aggregate	other:12047	83496d1e9425397a	native histograms in the query: pushed again raw
-explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
-eo_stage	pushed_aggregate	declined: Operator
-eo_stage	series_resolution	label cache: 7 matching series
-eo_stage	rollup_route	-
-eo_stage	series_resolution	label cache: 7 matching series
-eo_stage	series_resolution	label cache: 1 matching series
-eo_stage	rollup_route	-
-eo_stage	pushed_aggregate	other:12036	73f23ca1cfb9f655
-eo_stage	rollup_piece	routed list:3379	45dd3158b9e28417
-eo_statement	other:12036	73f23ca1cfb9f655	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+eo_statement	level range push:9198	ffdaf53f11ecd2e0	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 eo_statement	routed list:3379	45dd3158b9e28417	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === p9	wide	k7	''	-	ok	1420	1	615d9889efe88d33
 phase	0	level range push:4769:4772545a192d58f7:max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5

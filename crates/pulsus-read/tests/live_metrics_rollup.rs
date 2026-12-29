@@ -5118,7 +5118,10 @@ async fn a_pushed_node_reads_no_more_than_in_process() {
             .cloned()
             .collect();
         for read in &mut data {
-            read.query = with_its_table(&built.admin, db, &read.query, "p_rx_total").await;
+            let metrics = ["p_rx_total", "p_tx_total"];
+            let metrics = metrics.into_iter().filter(|metric| query.contains(metric));
+            let metrics: Vec<&str> = metrics.collect();
+            read.query = with_its_table(&built.admin, db, &read.query, &metrics).await;
         }
         let data: Vec<&LoggedRead> = data.iter().collect();
         let with = data.len() as u64;
@@ -6591,21 +6594,28 @@ struct ListText {
 }
 
 /// `sql`, a range node's, able to run on its own: the table sent beside it
-/// written in its place, the series of `metric` numbered by ID, in one group.
-async fn with_its_table(admin: &ChClient, db: &str, sql: &str, metric: &str) -> String {
-    let ids = format!(
-        "SELECT toString(arraySort(groupUniqArray(toString(fingerprint)))) AS text \
-         FROM {db}.metric_labels WHERE metric_name = '{metric}'"
-    );
-    let mut found = admin
-        .query_stream::<ListText>(&ids, &QuerySettings::new())
-        .await
-        .expect("the series");
-    let list = found.next().await.expect("a row").expect("decode").text;
-    let table = format!(
-        "(SELECT row.1 AS fp, row.2 AS rank, '1' AS labels FROM (SELECT arrayJoin(arrayZip(\
-         CAST({list}, 'Array(UInt128)'), arrayEnumerate({list}))) AS row))"
-    );
+/// written in its place. The series of its one metric are numbered by ID, in
+/// one group; those of a pair's two are matched by their places.
+async fn with_its_table(admin: &ChClient, db: &str, sql: &str, metrics: &[&str]) -> String {
+    let mut rows = Vec::new();
+    for (metric, side) in metrics.iter().zip([1, 2]) {
+        let ids = format!(
+            "SELECT toString(arraySort(groupUniqArray(toString(fingerprint)))) AS text \
+             FROM {db}.metric_labels WHERE metric_name = '{metric}'"
+        );
+        let mut found = admin
+            .query_stream::<ListText>(&ids, &QuerySettings::new())
+            .await
+            .expect("the series");
+        let list = found.next().await.expect("a row").expect("decode").text;
+        rows.push(format!(
+            "SELECT row.1 AS fp, row.2 * 2 + {side} AS rank, '1' AS labels, \
+             toUInt32(row.2) AS matched, toUInt8({side}) AS side, toUInt32(1) AS grouped \
+             FROM (SELECT arrayJoin(arrayZip(\
+             CAST({list}, 'Array(UInt128)'), arrayEnumerate({list}))) AS row)"
+        ));
+    }
+    let table = format!("({})", rows.join(" UNION ALL "));
     sql.replace("FROM ids_lhs", &format!("FROM {table}"))
 }
 
@@ -7303,7 +7313,7 @@ async fn an_instant_query_reads_the_level_as_of_its_built_bucket() {
         ("sum(rate(g[5m]))", 1),
         ("sum(rate(g[5m] offset 1m))", 1),
         ("sum(rate(g[5m] @ end()))", 1),
-        ("sum(rate(g[5m]) / rate(g[5m] @ end()))", 61 + 1),
+        ("sum(rate(g[5m]) / rate(g[5m] @ end()))", 1),
     ] {
         let expr = parse(query).expect("parse");
         let compiled = pushed.compile_whole(&expr, &hour);
@@ -7767,7 +7777,7 @@ async fn a_pushed_node_over_histograms_reads_raw() {
         let (_, _, found) = gate_check(
             &built.admin,
             &db,
-            &with_its_table(&built.admin, &db, &sent[0].query, "c").await,
+            &with_its_table(&built.admin, &db, &sent[0].query, &["c"]).await,
             "metric_samples_60s",
             level_reads,
         )

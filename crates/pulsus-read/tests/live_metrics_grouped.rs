@@ -1368,8 +1368,8 @@ async fn t_p5c_7_a_number_inside_is_charged_what_came_back() {
 /// is charged a unit for each run of equal answers a group has, answers at
 /// that charge and refuses one below. The readings rise by a half each step:
 /// a largest changes at each of 241 steps, a count at the first 20 (a window
-/// holds 20 samples), the number of series with one at none. A join is
-/// charged a unit a group and step and one for its count of histograms.
+/// holds 20 samples), the number of series with one at none. A pair is
+/// charged its runs alike, and nothing for what it is told beside them.
 #[tokio::test(flavor = "multi_thread")]
 async fn t_p7a_l7_a_range_function_is_charged_what_came_back() {
     skip_unless_live!();
@@ -1384,7 +1384,7 @@ async fn t_p7a_l7_a_range_function_is_charged_what_came_back() {
         // The first step's window holds one sample a series: `rate` needs two.
         (
             "sum by (status) (max_over_time(charge_a[5m]) - rate(charge_a[5m]))",
-            4 * 240 + 1,
+            4 * 240,
         ),
     ] {
         let case = ChargeCase {
@@ -2050,7 +2050,11 @@ fn corpus_a(end_ms: i64, metric: &'static str, fps: std::ops::Range<u64>) -> Vec
     fps.map(|i| Series {
         fp: i,
         metric: metric.to_string(),
-        labels: lbl(&[("status", ["200", "404", "500", "503"][(i % 4) as usize])]),
+        // No two stored series have the same labels.
+        labels: lbl(&[
+            ("replica", &format!("r{i}")),
+            ("status", ["200", "404", "500", "503"][(i % 4) as usize]),
+        ]),
         samples: (0..=240i64)
             .map(|k| (start + k * 15_000, (i as f64 + k as f64 * 0.5).to_bits()))
             .collect(),
