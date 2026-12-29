@@ -764,9 +764,9 @@ async fn label_reads_are_shard_local_and_answer_each_series_once() {
     let want: Vec<(u128, String)> = (21..=45u128)
         .map(|fp| (fp, r#"{"job":"api"}"#.to_string()))
         .collect();
-    let sorted = |mut v: Vec<(u128, String)>| {
-        v.sort();
-        v
+    let sorted = |mut rows: Vec<(u128, String)>| {
+        rows.sort();
+        rows
     };
     let local = QuerySettings::new().set("distributed_product_mode", "local");
     let mut got = c1_rows(&shard1, &subquery, false, &local)
@@ -1847,8 +1847,14 @@ async fn c913_fixture(db: &str) -> i64 {
             fingerprint,
             labels,
         };
-        for &b in &buckets {
-            rows.push(MetricLandingRow::series(&org, received_ms, &series, b, 0));
+        for &bucket in &buckets {
+            rows.push(MetricLandingRow::series(
+                &org,
+                received_ms,
+                &series,
+                bucket,
+                0,
+            ));
         }
         for (nth, &at) in times.iter().enumerate() {
             rows.push(MetricLandingRow::float_sample(
@@ -1966,10 +1972,10 @@ async fn the_label_matchers_run_once_per_shard() {
         QueryResult::Matrix(series) => {
             assert_eq!(series.len(), 1, "one series: {series:?}");
             assert_eq!(series[0].points.len(), 61, "every step: {series:?}");
-            for (at, v) in &series[0].points {
+            for (at, value) in &series[0].points {
                 assert!(
-                    (v - want).abs() <= 1e-12 * want,
-                    "at {at}: {v} where {want}"
+                    (value - want).abs() <= 1e-12 * want,
+                    "at {at}: {value} where {want}"
                 );
             }
         }
@@ -2029,8 +2035,11 @@ async fn the_label_matchers_run_once_per_shard() {
             .or_insert(0u32) += 1;
     }
     assert!(!per_statement_shard.is_empty(), "{shard_queries:#?}");
-    for (k, n) in &per_statement_shard {
-        assert!(*n <= 1, "{k:?}: the labels matched {n} times on one shard");
+    for (key, times) in &per_statement_shard {
+        assert!(
+            *times <= 1,
+            "{key:?}: the labels matched {times} times on one shard"
+        );
     }
 
     drop_database(&shard1_bootstrap, db).await;

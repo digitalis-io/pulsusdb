@@ -186,7 +186,7 @@ struct Gather {
     /// `agg`, from `vs`, the members at a step.
     agg: String,
     /// `v`, where it is not the reading's.
-    v: Option<&'static str>,
+    given: Option<&'static str>,
 }
 
 impl Gather {
@@ -199,14 +199,14 @@ impl Gather {
             whole: Some("whole"),
             one: "toUInt64(1)",
             agg: format!("  {} AS agg", number_of_members(op, "vs")),
-            v: Some("1."),
+            given: Some("1."),
         };
         let extremum = || Gather {
             members: Cow::Owned(number_before_nan(op, Members::Rows)),
             whole: Some("whole"),
             one: "whole[r[1]]",
             agg: "  vs AS agg".to_string(),
-            v: None,
+            given: None,
         };
         match op {
             RangeAggOp::Count | RangeAggOp::Group => counted(),
@@ -220,7 +220,7 @@ impl Gather {
                 whole: None,
                 one: "[members[r[1]]]",
                 agg: range_agg_expression(op),
-                v: None,
+                given: None,
             },
         }
     }
@@ -273,7 +273,7 @@ pub(super) struct Leaf {
 }
 
 /// The leaf of one selector, `side`, of `fold`, its series numbered by the
-/// text `number`: its values with the numbers applied, or `v` for each. A
+/// text `number`: its values with the numbers applied, or `given` for each. A
 /// series that `alone` tells is given as a row a stretch: `step`
 /// is [`WHOLE`], and `ord`, elsewhere the series' number, its first step and
 /// the step after its last.
@@ -281,13 +281,13 @@ pub(super) fn leaf(
     fold: &FoldSql<'_>,
     side: &SideSql<'_>,
     number: &str,
-    v: Option<&str>,
+    given: Option<&str>,
     alone: Option<Alone<'_>>,
 ) -> Leaf {
     let readings = readings(side, fold.hist_samples_table);
     let fact = Fact::of(&readings, fold.on_histogram);
     let Stepped { value, kept } = stepped(fold.steps, "y");
-    let value = v.unwrap_or(&value);
+    let value = given.unwrap_or(&value);
     // A reading that no step has is left out, a run row kept.
     let mut kept = match (kept, &fact) {
         (None, _) => "NOT stale".to_string(),
@@ -358,7 +358,7 @@ pub(super) fn rows(fold: &FoldSql<'_>, number: &str) -> (String, Option<&'static
         test: "sizes[grouped[sn]] = 1",
     });
     let stretches = alone.is_some();
-    let Leaf { rows, fact, built } = leaf(fold, &fold.side, number, gather.v, alone);
+    let Leaf { rows, fact, built } = leaf(fold, &fold.side, number, gather.given, alone);
     let (built, carried) = match &built {
         Some(built) => (format!("toFloat64({built}) AS built, "), " built,"),
         None => (String::new(), ""),

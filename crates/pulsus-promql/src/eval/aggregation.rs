@@ -1161,10 +1161,10 @@ fn format_count_values_value(value: f64) -> String {
 /// require of ANY fixed offset.
 fn series_offset(sample: &InstantSample) -> f64 {
     let mut buf = Vec::new();
-    for (k, v) in full_labels(sample) {
-        buf.extend_from_slice(k.as_bytes());
+    for (label, value) in full_labels(sample) {
+        buf.extend_from_slice(label.as_bytes());
         buf.push(0xFF);
-        buf.extend_from_slice(v.as_bytes());
+        buf.extend_from_slice(value.as_bytes());
         buf.push(0xFF);
     }
     offset_from_hash(xxh64(&buf, 0))
@@ -2843,9 +2843,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out.len(), 3);
-        for s in &out {
-            assert!(vector.contains(s), "not a verbatim input member: {s:?}");
-            assert_eq!(s.metric_name.as_deref(), Some("test_metric"));
+        for sample in &out {
+            assert!(
+                vector.contains(sample),
+                "not a verbatim input member: {sample:?}"
+            );
+            assert_eq!(sample.metric_name.as_deref(), Some("test_metric"));
         }
     }
 
@@ -3095,10 +3098,10 @@ mod tests {
                 vector.len(),
                 "r={ratio}: union must be everything"
             );
-            for s in &selected {
+            for sample in &selected {
                 assert!(
-                    !complement.contains(s),
-                    "r={ratio}: {s:?} in both sides — not disjoint"
+                    !complement.contains(sample),
+                    "r={ratio}: {sample:?} in both sides — not disjoint"
                 );
             }
             // Union == input (both sides preserve input order, so a merge

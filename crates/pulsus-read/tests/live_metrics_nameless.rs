@@ -625,8 +625,8 @@ async fn p1_p2_name_less_selectors_answer_through_the_label_index() {
         ),
     ];
     for (query, matchers) in &cases {
-        for p in [fx.range(), fx.instant()] {
-            assert_answers(&fx, &fx.pushed, query, matchers, &p).await;
+        for params in [fx.range(), fx.instant()] {
+            assert_answers(&fx, &fx.pushed, query, matchers, &params).await;
         }
     }
 
@@ -682,11 +682,11 @@ async fn p3_a_cold_cache_does_not_stop_a_name_less_selector() {
     ));
     assert!(!cold.is_warm());
     let fresh = engine(&fx.db, &cold, engine_config(&fx.db)).await;
-    for p in [fx.range(), fx.instant()] {
-        assert_answers(&fx, &fresh, EXAMPLE, &example(), &p).await;
+    for params in [fx.range(), fx.instant()] {
+        assert_answers(&fx, &fresh, EXAMPLE, &example(), &params).await;
         let query = r#"sum by (job) (rate({__name__=~"http_.*"}[5m]))"#;
         let marker = fx.marker().await;
-        match run(&fresh, query, &p).await {
+        match run(&fresh, query, &params).await {
             Err(ReadError::NamelessSelectorUnresolvable { .. }) => {}
             Err(other) => panic!("{query}: {other:?}"),
             Ok(_) => panic!("{query}: answered from an empty cache"),
@@ -941,10 +941,10 @@ fn p6_expected(query: &str, tenant: &str, ks: &[(i64, i64)]) -> Floats {
             "group" => vec![(Vec::new(), 1.0)],
             "rate_by_grp" => [0u64, 1]
                 .iter()
-                .map(|&g| {
-                    let per_s: f64 = p6_grp(g).map(|s| (s + 1) as f64 / 60.0).sum();
+                .map(|&grp| {
+                    let per_s: f64 = p6_grp(grp).map(|s| (s + 1) as f64 / 60.0).sum();
                     let scale = if tenant.is_empty() { 1.0 } else { 2.0 };
-                    (labels_of(&[("grp", &g.to_string())]), per_s * scale)
+                    (labels_of(&[("grp", &grp.to_string())]), per_s * scale)
                 })
                 .collect(),
             other => panic!("{other}"),
@@ -960,9 +960,9 @@ fn p6_expected(query: &str, tenant: &str, ks: &[(i64, i64)]) -> Floats {
                 "count_by_grp" => values.push((labels_of(&[("grp", "2")]), 1.0)),
                 "max_by_grp" | "min_by_grp" => values.push((labels_of(&[("grp", "2")]), own)),
                 "count_by_name" => {
-                    for (labels, v) in &mut values {
+                    for (labels, value) in &mut values {
                         if labels == &labels_of(&[("__name__", "p6_m")]) {
-                            *v += 1.0;
+                            *value += 1.0;
                         }
                     }
                 }
@@ -970,8 +970,8 @@ fn p6_expected(query: &str, tenant: &str, ks: &[(i64, i64)]) -> Floats {
                 _ => {}
             }
         }
-        for (labels, v) in values {
-            out.entry(labels).or_default().push((at, v));
+        for (labels, value) in values {
+            out.entry(labels).or_default().push((at, value));
         }
     }
     out
@@ -1491,8 +1491,8 @@ async fn p8_p9_p10_histograms_the_lookback_and_the_fallback() {
 
     // P8: the histogram-only series, at every step.
     let hist = [("job", MatchOp::Eq, "hist")];
-    for p in [fx.range(), fx.instant()] {
-        assert_answers(&fx, &fx.pushed, r#"{job="hist"}"#, &hist, &p).await;
+    for params in [fx.range(), fx.instant()] {
+        assert_answers(&fx, &fx.pushed, r#"{job="hist"}"#, &hist, &params).await;
     }
     assert_eq!(
         fx.expected(&hist, &fx.range())

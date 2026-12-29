@@ -492,9 +492,9 @@ fn serve_connection(mut sock: TcpStream, shared: &Shared) {
             }
             Reply::Strings(column, values) => {
                 let mut body = header(&[(column, "String")]);
-                for v in &values {
-                    body.extend_from_slice(&varint(v.len()));
-                    body.extend_from_slice(v.as_bytes());
+                for value in &values {
+                    body.extend_from_slice(&varint(value.len()));
+                    body.extend_from_slice(value.as_bytes());
                 }
                 write_result(&mut sock, shared, &body)
             }
