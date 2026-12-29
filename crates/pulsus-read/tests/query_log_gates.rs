@@ -8471,7 +8471,7 @@ async fn the_cpu_query_sends_groups_not_samples() {
         .collect();
     let runs: Vec<_> = sent
         .iter()
-        .filter(|s| s.query.contains("AS lookback") && s.query.contains("gi_start"))
+        .filter(|s| s.query.contains("from_step < to_step"))
         .collect();
     assert_eq!((shape_a.len(), runs.len()), (1, 1), "{summary:?}");
     assert!(
@@ -8525,8 +8525,7 @@ async fn the_series_panel_sends_runs_not_samples() {
         "a statement selects the raw samples: {summary:?}"
     );
     assert!(
-        sent.iter()
-            .all(|s| s.query.contains("AS lookback") && s.query.contains("gi_start")),
+        sent.iter().all(|s| s.query.contains("from_step < to_step")),
         "every statement is the run template: {summary:?}"
     );
     let rows: u64 = sent.iter().map(|s| s.result_rows).sum();

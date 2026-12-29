@@ -9,14 +9,13 @@ use pulsus_promql::{PlanParams, QueryPlan, SelectorId, SelectorSpec};
 use super::compile::{self, PqlShape, SelectorRead, SelectorReads};
 use super::compiled::CompiledQuery;
 use super::exec::{
-    Decline, Fallback, HistScope, Limits, NODE_STAGE, NodeRows, Part, ReadMix, Rows,
-    SelectorFetchPlan,
+    Decline, Fallback, HistScope, Limits, NODE_STAGE, NodeRows, Part, ReadMix, SelectorFetchPlan,
 };
 use super::render::Statement;
 use super::rollup::Route;
 use super::route::Route as Routing;
 use super::series::{Found, Note, Taken};
-use super::shape::{Shape, StagedKind, StagedNode, StagedNodes};
+use super::shape::{Reading, Shape, StagedNode, StagedNodes};
 use super::stage::NodeDecline;
 use crate::ReadError;
 use crate::logql::explain::{ExplainStage, PlanExplain};
@@ -42,8 +41,6 @@ const SERIES: &str = "series_resolution";
 const READ: &str = "sample_fetch";
 /// The stage of a routed selector's read.
 const PIECE: &str = "rollup_piece";
-/// The stage of a grouped instant's statement (step 9b-3).
-const INSTANT_STAGE: &str = "grouped_fetch";
 /// Issue #989 step P9: the note of a node pushed again raw.
 const P9_NOTE: &str = "native histograms in the query: pushed again raw";
 
@@ -56,10 +53,8 @@ pub(super) struct Trace {
     lookups: Vec<(SelectorId, usize)>,
     /// Each routed read's stage, the window it is sent with and its raw one.
     pieces: Vec<(SelectorId, usize, [Window; 2])>,
-    /// Each level instant's stage, by its node's place, and the window it is
-    /// sent with. Both places are held in half a word: a query has one of
-    /// these a node, held while its rows are read.
-    levels: Vec<(u32, u32, Window)>,
+    /// Each node's stage that reads one selector, at a level.
+    levels: Vec<LevelStage>,
 }
 
 /// A read's `(lo, hi]`, in milliseconds.
@@ -89,6 +84,21 @@ impl Round<'_> {
             Round::First(_) => cq.route.filled(),
             Round::Raw => false,
         }
+    }
+}
+
+/// The stage of a node over one selector read at a level.
+struct LevelStage {
+    self_pos: usize,
+    stage: usize,
+    selector: SelectorId,
+    /// What the level was read over.
+    window: Window,
+}
+
+impl LevelStage {
+    fn is_of(&self, node: &NodeRows) -> bool {
+        self.self_pos == node.self_pos
     }
 }
 
@@ -205,7 +215,7 @@ impl Trace {
     /// nothing, the cache's fan-out, or a concrete name's note (issue #980
     /// part 2: a looked-up selector's stage is the lookup's). A selector
     /// read by the label index is told by its shape.
-    pub(super) fn series(&mut self, plan: &QueryPlan, taken: &Taken<'_, '_>, limits: &Limits<'_>) {
+    pub(super) fn series(&mut self, plan: &QueryPlan, taken: &Taken<'_>, limits: &Limits<'_>) {
         let (text, note) = match taken {
             Taken::Excluded => (
                 "name matchers exclude the selector's concrete metric name (empty result)"
@@ -252,24 +262,20 @@ impl Trace {
     /// What stage P reads the selector as: the statement that names the
     /// label index's series, or the level it is routed to.
     pub(super) fn shape(&mut self, cq: &CompiledQuery<'_>, shape: &Shape<'_, '_>) {
-        let (by_index, inside) = match shape {
-            Shape::IndexRead(by_index) => (by_index, "sample"),
-            Shape::IndexPush { by_index, .. } => (by_index, "pushed"),
-            _ => {
-                if let Some((id, route)) = shape.route() {
-                    self.stage(
-                        "rollup_route",
-                        String::new(),
-                        Some(route_note(&cq.plan.selectors[id], route, &cq.plan.params)),
-                    );
-                }
-                return;
+        let Shape::IndexRead(by_index) = shape else {
+            if let Some((id, route)) = shape.route() {
+                self.stage(
+                    "rollup_route",
+                    String::new(),
+                    Some(route_note(&cq.plan.selectors[id], route, &cq.plan.params)),
+                );
             }
+            return;
         };
         self.stage(
             SERIES,
             format!(
-                "label index: read in the {inside} statement (name-less selector, cap {})",
+                "label index: read in the sample statement (name-less selector, cap {})",
                 by_index.cap
             ),
             None,
@@ -288,29 +294,28 @@ impl Trace {
         self.stage(why.stage, why.reason, Some(why.note.to_string()));
     }
 
-    /// A staged node: its statement, if it has one.
-    pub(super) fn node(&mut self, round: Round<'_>, node: &StagedNode) {
+    /// A staged node: its statement, if it has one, after its stages.
+    pub(super) fn node(&mut self, round: Round<'_>, stages: Option<String>, node: &StagedNode) {
         let Some(stmt) = node.statement() else {
             return;
         };
-        let name = match &node.kind {
-            StagedKind::Instant { .. } | StagedKind::Mem { .. } => INSTANT_STAGE,
-            StagedKind::Range { .. } => NODE_STAGE,
-        };
-        let note = match round {
-            Round::First(_) => tables_note(stmt, &node.kind),
+        let reading = &node.reading;
+        let sent = match round {
+            Round::First(_) => tables_note(stmt, reading),
             Round::Raw => Some(P9_NOTE.to_string()),
         };
-        let stage = self.stage(name, stmt.sql(), note);
-        if let StagedKind::Instant {
-            level: Some(level), ..
-        } = &node.kind
+        let stage = self.stage(NODE_STAGE, stmt.sql(), joined(stages, sent));
+        if let (Some(_), [(selector, Fallback::Routed(read))]) =
+            (reading.built, &reading.fallbacks[..])
         {
             // One at a time, and none kept empty: no more than is owed.
             self.levels.reserve_exact(1);
-            let window = level.place.window;
-            self.levels
-                .push((node.self_pos as u32, stage as u32, window));
+            self.levels.push(LevelStage {
+                self_pos: node.self_pos,
+                stage,
+                selector: *selector,
+                window: reading.push.grid.served(read.place.window),
+            });
         }
     }
 
@@ -357,21 +362,16 @@ impl Trace {
             }
         }
         for node in nodes.iter().filter(|node| node.statement().is_some()) {
-            let runs = PqlShape::GroupedRuns {
-                node: Some(node.self_pos),
-            };
-            match &node.kind {
-                StagedKind::Instant { level: Some(_), .. } => {}
-                StagedKind::Instant {
-                    push, level: None, ..
-                } => read(push.selector, runs),
-                StagedKind::Mem { shape, .. } => read(shape.selector, runs),
-                StagedKind::Range { fallbacks, .. } => {
-                    for (id, side) in fallbacks {
-                        if !matches!(side, Fallback::Routed(_)) {
-                            read(*id, PqlShape::Samples);
-                        }
-                    }
+            // The runs of a node over one selector are its answer; a pair's
+            // two reads are each told as samples (step P8b).
+            let node_of_one = (node.reading.fallbacks.len() == 1).then_some(node.self_pos);
+            for (id, side) in &node.reading.fallbacks {
+                if !matches!(side, Fallback::Routed(_)) {
+                    let shape = match node_of_one {
+                        Some(at) => PqlShape::GroupedRuns { node: Some(at) },
+                        None => PqlShape::Samples,
+                    };
+                    read(*id, shape);
                 }
             }
         }
@@ -425,17 +425,6 @@ impl Trace {
         );
     }
 
-    /// P4a2: the listed reads sent after their nodes' first statements.
-    pub(super) fn follow_ups<'s>(&mut self, stmts: impl Iterator<Item = &'s Statement>) {
-        for stmt in stmts {
-            self.stage(
-                INSTANT_STAGE,
-                stmt.sql(),
-                Some("sent: every group has one member".to_string()),
-            );
-        }
-    }
-
     /// A node that keeps its answer: what its level served up to `built`, of
     /// an instant's one selector. Issue #810 (D6): a node with a side read at
     /// a level (`at_level`) marks the answer `rollup` whatever rows it
@@ -447,11 +436,13 @@ impl Trace {
         built: Option<i64>,
         at_level: bool,
     ) {
-        if let (Rows::Instant { push, .. }, Some(built)) = (&node.rows, built) {
-            let (_, stage, window) =
-                settle(&mut self.levels, |(at, ..)| *at as usize == node.self_pos);
-            self.out.stages[stage as usize].note =
-                Some(served_note(cq, push.selector, window, built));
+        if let Some(built) = built
+            && self.levels.iter().any(|level| level.is_of(node))
+        {
+            let level = settle(&mut self.levels, |level| level.is_of(node));
+            let served = served_note(cq, level.selector, level.window, built);
+            let note = &mut self.out.stages[level.stage].note;
+            *note = joined(note.take(), Some(served));
         }
         self.out.rollup |= at_level;
     }
@@ -531,15 +522,21 @@ fn read_stages(read: &SelectorFetchPlan) -> Vec<ExplainStage> {
     stages
 }
 
+/// Two parts of a stage's note, the one after the other.
+fn joined(first: Option<String>, second: Option<String>) -> Option<String> {
+    match (first, second) {
+        (Some(first), Some(second)) => Some(format!("{first}; {second}")),
+        (first, second) => first.or(second),
+    }
+}
+
 /// The tables sent beside a node's statement, as the statement names them,
 /// each with the rows sent in it; `None` with no table.
-fn tables_note(stmt: &Statement, kind: &StagedKind) -> Option<String> {
-    let StagedKind::Range { push, .. } = kind else {
-        return None;
-    };
+fn tables_note(stmt: &Statement, reading: &Reading) -> Option<String> {
+    let series = &reading.push.series;
     let tables: Vec<String> = stmt
         .table_sides()
-        .map(|(leaf, name)| format!("{} ({} rows)", name.as_str(), push.series.rows(leaf)))
+        .map(|(leaf, name)| format!("{} ({} rows)", name.as_str(), series.rows(leaf)))
         .collect();
     let as_what = match tables.len() {
         1 => "as an external table",
@@ -664,7 +661,7 @@ mod tests {
                 ".set_routing(",
                 ".undetermined.",
                 ".fetch_started",
-                ".stages",
+                "explain.stages",
                 "SelectorRead {",
                 "SelectorReads::",
             ] {
@@ -688,8 +685,6 @@ mod tests {
             "stage_round",
             "stage_raw_again",
             "decline_node",
-            "follow_if_any",
-            "follow_listed",
             "take_reply",
             "take_fallbacks",
         ];
@@ -719,11 +714,7 @@ mod tests {
                 &["read_selectors", "stage_round", "decline_node"],
             ),
             (exec, "trace.node(", &["stage_round"]),
-            (
-                exec,
-                "trace.declined(",
-                &["read_selectors", "stage_round", "decline_node"],
-            ),
+            (exec, "trace.declined(", &["stage_round", "decline_node"]),
             (exec, "trace.first_reads(", &["read_selectors"]),
             (exec, "continuation_entry(", &[]),
             (explain, "continuation_entry(", &["first_reads"]),
@@ -740,7 +731,6 @@ mod tests {
             (explain, "Arm::Level(", &["served_note"]),
             (explain, "level_routes(", &["routing_decision"]),
             (explain, "route.routed", &["routing_decision"]),
-            (explain, "Rows::Instant {", &["kept"]),
             // The window told is the one sent.
             (explain, "routed_window(", &[]),
             (explain, "place.window", &["node"]),
@@ -761,7 +751,6 @@ mod tests {
             (exec, "trace.routed_reads(", &["continue_reads"]),
             (exec, "trace.routed_reply(", &["take_reply"]),
             (exec, "trace.combined(", &["read_selectors"]),
-            (exec, "trace.follow_ups(", &["follow_listed"]),
             (exec, "trace.kept(", &["continue_reads"]),
             (exec, "trace.read_again(", &["continue_reads"]),
         ] {
@@ -777,7 +766,6 @@ mod tests {
             "series_resolution",
             "sample_fetch",
             "hist_sample_fetch",
-            "grouped_fetch",
             "combined_read",
         ] {
             let quoted = format!("\"{name}\"");

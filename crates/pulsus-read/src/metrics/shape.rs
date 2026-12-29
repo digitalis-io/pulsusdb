@@ -6,12 +6,10 @@ use std::sync::Arc;
 
 use pulsus_promql::SelectorId;
 
-use super::exec::{
-    Decline, Fallback, MemMembers, NodeLeaf, OwnRead, PushSide, RoutedRead, SideSpec,
-};
+use super::exec::{Fallback, NodeLeaf, PushSide, SideSpec};
 use super::grouped::{
-    Arm, BuiltLeaves, Grid, GroupedPush, GroupedShape, JoinShape, JoinSide, RangeAggOp, RangePush,
-    RangeShape, ScalarSteps, members_of, members_of_groups,
+    Arm, BuiltLeaves, Grid, JoinShape, JoinSide, LeafShape, LeafValue, OnHistogram, RangeAggOp,
+    RangePush, ScalarSteps,
 };
 use super::labels::MetricGroups;
 use super::pair_table::{PairTable, SideRule};
@@ -19,7 +17,7 @@ use super::render::grouped::SideSql;
 use super::render::names::TableName;
 use super::render::stages::PairSql;
 use super::render::{Statement, Then};
-use super::series::{ByIndex, Naming, NamingRef, SelectorSeries, Taken};
+use super::series::{ByIndex, SelectorSeries, Taken};
 use super::series_table::{NodeSeries, SeriesTable, Wanted};
 use super::stage::{NodeDecline, PushShape, Refused, Stage, Verdict};
 
@@ -42,17 +40,15 @@ impl Candidates {
             .find(|node| node.selector_ids().any(|s| s == id))
     }
 
-    /// What the series of `id` are numbered for, where its node is one of
-    /// stages.
+    /// What the series of `id` are numbered for, where a node reads it.
     pub(super) fn wanted(&self, id: SelectorId) -> Option<Wanted<'_>> {
         match &self.owner(id)?.kind {
-            Stage::Range(shape) => Some(Wanted::Group(shape.grouping.as_ref())),
+            Stage::Fold(shape) => Some(Wanted::Group(shape)),
             Stage::Join(join) => {
                 let [left, right] = SideRule::of(join);
                 let is_left = join.lhs.selector == id;
                 Some(Wanted::Side(if is_left { left } else { right }))
             }
-            Stage::Instant(_) => None,
         }
     }
 
@@ -110,75 +106,45 @@ pub(super) fn node_at<'c>(
 }
 
 /// One node to stage (design part 1 §4: `nodes: Vec<NodePlan>`): its place
-/// in the plan, and the form `choose` gave it with what that form reads.
-/// Each form is made by one of its constructors, for stage P and for P9's
-/// raw push alike (issue #989 step 9b-3).
+/// in the plan, and what it reads, for stage P and for P9's raw push alike
+/// (issue #989 step 9b-3).
 pub(super) struct NodePlan<'n> {
     pub self_pos: usize,
-    pub form: NodeForm<'n>,
+    pub node: FoldNode<'n>,
 }
 
-/// What a staged node reads, chosen once and never tested again.
-#[allow(clippy::large_enum_variant)]
-pub(super) enum NodeForm<'n> {
-    /// A grouped instant over a list, read raw over `window`; `own` is its
-    /// selector's read when it is declined.
-    Listed {
-        push: GroupedPush,
-        own: OwnRead,
-        window: (i64, i64),
-    },
-    /// P4b: a grouped instant over a list, read at a level; `read` is its
-    /// selector's routed read.
-    LevelInstant {
-        push: GroupedPush,
-        read: Box<RoutedRead>,
-    },
-    /// Issue #904 part 6 and P4a2: a grouped instant that reads statement R.
-    MemInstant {
-        shape: &'n GroupedShape,
-        members: MemMembers,
-        window: (i64, i64),
-    },
-    /// Issue #989 steps P8a and P8b: a range node or a pair, written from
-    /// stages.
-    Fold(FoldNode<'n>),
-}
-
-/// What a node of stages works out.
+/// What a node works out.
 #[derive(Clone, Copy)]
 pub(super) enum FoldShape<'n> {
-    Range(&'n RangeShape),
+    One(&'n LeafShape),
     Pair(&'n JoinShape),
 }
 
 impl<'n> FoldShape<'n> {
-    /// `node`'s, or `None` for a node over a plain selector.
-    pub(super) fn of(node: &'n PushShape) -> Option<Self> {
+    pub(super) fn of(node: &'n PushShape) -> Self {
         match &node.kind {
-            Stage::Range(shape) => Some(FoldShape::Range(shape)),
-            Stage::Join(join) => Some(FoldShape::Pair(join)),
-            Stage::Instant(_) => None,
+            Stage::Fold(shape) => FoldShape::One(shape),
+            Stage::Join(join) => FoldShape::Pair(join),
         }
     }
 
     pub(super) fn grid(self) -> Grid {
         match self {
-            FoldShape::Range(shape) => shape.grid,
+            FoldShape::One(shape) => shape.grid,
             FoldShape::Pair(join) => join.grid(),
         }
     }
 
     pub(super) fn op(self) -> RangeAggOp {
         match self {
-            FoldShape::Range(shape) => shape.op,
+            FoldShape::One(shape) => shape.op,
             FoldShape::Pair(join) => join.op,
         }
     }
 
     pub(super) fn steps(self) -> &'n ScalarSteps {
         match self {
-            FoldShape::Range(shape) => &shape.steps,
+            FoldShape::One(shape) => &shape.steps,
             FoldShape::Pair(_) => &ScalarSteps::NONE,
         }
     }
@@ -187,7 +153,7 @@ impl<'n> FoldShape<'n> {
     /// pair's `bool` (part 4, plan section 5.3).
     pub(super) fn drops_name(self) -> bool {
         match self {
-            FoldShape::Range(shape) => shape.func.drops_name() || shape.steps.drops_name(),
+            FoldShape::One(shape) => shape.drops_name(),
             FoldShape::Pair(join) => join.bool_modifier,
         }
     }
@@ -195,8 +161,8 @@ impl<'n> FoldShape<'n> {
     /// What each of its selectors works out, in written order.
     pub(super) fn specs(self) -> Vec<SideSpec> {
         match self {
-            FoldShape::Range(shape) => vec![SideSpec {
-                func: shape.func,
+            FoldShape::One(shape) => vec![SideSpec {
+                value: shape.value,
                 range_ms: shape.range_ms,
                 scale: shape.scale,
                 grid: shape.grid,
@@ -205,7 +171,32 @@ impl<'n> FoldShape<'n> {
         }
     }
 
-    /// How its statement combines two results, `None` for a range node;
+    /// What a native histogram does to it.
+    pub(super) fn on_histogram(self) -> OnHistogram {
+        match self {
+            FoldShape::One(shape) => shape.on_histogram(),
+            FoldShape::Pair(_) => OnHistogram::ReadIn,
+        }
+    }
+
+    /// The note a native histogram its rows tell of raises, and where.
+    pub(super) fn left_out(self) -> Option<(&'static str, usize)> {
+        match self {
+            FoldShape::One(shape) => shape.on_histogram().left_out(shape.expr_pos),
+            FoldShape::Pair(_) => None,
+        }
+    }
+
+    /// The stages its explain entry begins with; a pair's entry has none.
+    pub(super) fn stages(self) -> Option<String> {
+        match self {
+            FoldShape::One(shape) => Some(shape.stages()),
+            FoldShape::Pair(_) => None,
+        }
+    }
+
+    /// How its statement combines two results, `None` for an aggregate over
+    /// one selector;
     /// `second` is the right side's read, where it has its own.
     pub(super) fn pair<'a>(
         self,
@@ -231,14 +222,14 @@ impl<'n> FoldShape<'n> {
 
 fn side_spec(side: &JoinSide) -> SideSpec {
     SideSpec {
-        func: side.func,
+        value: LeafValue::Window(side.func),
         range_ms: side.range_ms,
         scale: side.scale,
         grid: side.grid,
     }
 }
 
-/// A node of stages: its series, wherever they were found, and where each of
+/// A node: its series, wherever they were found, and where each of
 /// its selectors is read.
 pub(super) struct FoldNode<'n> {
     pub shape: FoldShape<'n>,
@@ -257,48 +248,24 @@ impl FoldNode<'_> {
         read.enumerate()
             .map(|(at, (_, leaf))| (TableName::of_side(at), leaf))
     }
+
+    /// The window the native histograms of `leaf`'s series are counted over,
+    /// for the statement's own condition and the request's alike: the one its
+    /// selector is read raw over, which can begin before a level's.
+    pub(super) fn window(leaf: &NodeLeaf) -> (i64, i64) {
+        leaf.raw_window()
+    }
 }
 
 impl<'n> NodePlan<'n> {
-    pub(super) fn listed(
-        node: &PushShape,
-        push: GroupedPush,
-        own: OwnRead,
-        window: (i64, i64),
-    ) -> Self {
-        Self::at(node, NodeForm::Listed { push, own, window })
-    }
-
-    pub(super) fn level_instant(
-        node: &PushShape,
-        push: GroupedPush,
-        read: Box<RoutedRead>,
-    ) -> Self {
-        Self::at(node, NodeForm::LevelInstant { push, read })
-    }
-
-    pub(super) fn mem_instant(
-        node: &PushShape,
-        shape: &'n GroupedShape,
-        members: MemMembers,
-        window: (i64, i64),
-    ) -> Self {
-        let form = NodeForm::MemInstant {
-            shape,
-            members,
-            window,
-        };
-        Self::at(node, form)
-    }
-
     /// An aggregate over `selector` alone, read as `leaf`.
-    pub(super) fn range(
+    pub(super) fn one(
         node: &'n PushShape,
         selector: SelectorId,
         table: SeriesTable,
         leaf: NodeLeaf,
     ) -> Self {
-        let shape = FoldShape::of(node).expect("a node of stages");
+        let shape = FoldShape::of(node);
         let found = table.len();
         let series = Arc::new(NodeSeries::One(table));
         Self::fold(node, shape, series, found, vec![(selector, leaf)])
@@ -339,19 +306,14 @@ impl<'n> NodePlan<'n> {
         found: usize,
         sides: Vec<(SelectorId, NodeLeaf)>,
     ) -> Self {
-        let form = NodeForm::Fold(FoldNode {
-            shape,
-            series,
-            found,
-            sides,
-        });
-        Self::at(node, form)
-    }
-
-    fn at(node: &PushShape, form: NodeForm<'n>) -> Self {
         NodePlan {
             self_pos: node.self_pos,
-            form,
+            node: FoldNode {
+                shape,
+                series,
+                found,
+                sides,
+            },
         }
     }
 }
@@ -364,7 +326,7 @@ pub(super) struct StagedNode {
     /// Its place in the plan, its candidate's.
     pub self_pos: usize,
     pub sql: NodeStatement,
-    pub kind: StagedKind,
+    pub reading: Reading,
 }
 
 /// Issue #989 step 9b-6: a staged node's one statement, which holds what its
@@ -437,37 +399,13 @@ impl StagedNodes {
     }
 }
 
-/// What a staged node's rows are read by, by the rows' kind.
-pub(super) enum StagedKind {
-    /// Shape B, its runs. P4b: over a level-routed selector, its routed
-    /// read, which its level answer is kept or read again by.
-    Instant {
-        push: GroupedPush,
-        level: Option<Box<RoutedRead>>,
-        /// P5a: read raw, its selector's unsent read, sent only when its
-        /// rows decline it (`exec::folded`); `None` when they never do.
-        own: Option<Box<Fallback>>,
-    },
-    /// Issue #904 part 6: a shape-B node whose statement reads statement R,
-    /// so always has one: its members' count row, then its runs.
-    Mem {
-        shape: GroupedShape,
-        cap: Option<u64>,
-        /// P4a2: the statement's window, which the listed per-series read
-        /// covers when the push follows (`then`'s Follow) and the sentinel
-        /// shows one member a group.
-        window: (i64, i64),
-        /// P5a: as `Instant`'s.
-        own: Option<Box<Fallback>>,
-    },
-    /// Shapes A and C, each group's runs, and today's fetch for each selector
-    /// of the node, sent only on F6 or F12.
-    Range {
-        push: RangePush,
-        fallbacks: Vec<(SelectorId, Fallback)>,
-        /// P3-cut: its levels that tell their built point.
-        built: Option<BuiltLeaves>,
-    },
+/// What a staged node's rows are read by: each group's points, and today's
+/// fetch for each selector of the node, sent only on F6 or F12.
+pub(super) struct Reading {
+    pub push: RangePush,
+    pub fallbacks: Vec<(SelectorId, Fallback)>,
+    /// P3-cut: its levels that tell their built point.
+    pub built: Option<BuiltLeaves>,
 }
 
 /// What one selector is read as (design part 1 §4.3's table).
@@ -476,28 +414,15 @@ pub(super) enum Shape<'s, 'n> {
     Empty,
     /// No name and no `__name__` matcher, not pushed: one labelled read.
     IndexRead(ByIndex),
-    /// No name and no `__name__` matcher under a pushed grouped instant read:
-    /// statement R inside the node's statement.
-    IndexPush {
-        node: &'n PushShape,
-        shape: &'n GroupedShape,
-        by_index: ByIndex,
-    },
-    /// The same under a pushed range node.
-    IndexRange {
+    /// The same under a pushed node.
+    IndexFold {
         node: &'n PushShape,
         by_index: ByIndex,
     },
     /// The label cache's groups, read in one statement.
     FanOut(MetricGroups),
-    /// The label cache's groups under a pushed grouped instant read.
-    GroupsInstant {
-        node: &'n PushShape,
-        push: GroupedPush,
-        groups: MetricGroups,
-    },
-    /// The label cache's groups under a pushed range node.
-    GroupsRange {
+    /// The label cache's groups under a pushed node.
+    GroupsFold {
         node: &'n PushShape,
         wanted: Wanted<'n>,
         groups: MetricGroups,
@@ -509,30 +434,13 @@ pub(super) enum Shape<'s, 'n> {
         route: &'n super::rollup::Route,
         series: SelectorSeries<'s>,
     },
-    /// P4b: a concrete name read at a rollup level under a pushed grouped
-    /// instant read, its members the cache's list, on a grid that reads its
-    /// built point.
-    LevelInstant {
-        node: &'n PushShape,
-        push: GroupedPush,
-        route: &'n super::rollup::Route,
-        series: SelectorSeries<'s>,
-    },
-    /// A concrete name under a pushed range node or a pair, read at the level
-    /// of `route`, or raw.
+    /// A concrete name under a pushed node, read at the level of `route`, or
+    /// raw.
     Leaf {
         node: &'n PushShape,
         wanted: Wanted<'n>,
         route: Option<&'n super::rollup::Route>,
         series: SelectorSeries<'s>,
-    },
-    /// A concrete name under a pushed grouped instant read, over its list or,
-    /// P4a2, its lookup.
-    RawInstant {
-        node: &'n PushShape,
-        shape: &'n GroupedShape,
-        name: &'n str,
-        instant: RawInstant,
     },
 }
 
@@ -542,7 +450,6 @@ impl<'n> Shape<'_, 'n> {
     pub(super) fn route(&self) -> Option<(SelectorId, &'n super::rollup::Route)> {
         match self {
             Shape::Routed { series, route, .. }
-            | Shape::LevelInstant { series, route, .. }
             | Shape::Leaf {
                 series,
                 route: Some(route),
@@ -553,149 +460,54 @@ impl<'n> Shape<'_, 'n> {
     }
 }
 
-/// A selector's shape, and why its node is declined, where the selector's
-/// own read is all that is left of it. Issue #989 step 9b-1: a staging
-/// decline is recorded by the one fit (`fit_node`), not here.
-pub(super) struct Choice<'s, 'n> {
-    pub shape: Shape<'s, 'n>,
-    pub declined: Option<&'static Decline>,
-}
-
 /// The only place a selector's shape is decided, from its source, its push
 /// candidate and its arm, in the order the read always tested them. Pure:
 /// no I/O and no explain. It looks up only what the source needs: an
 /// excluded name nothing, a name-less source its owner, a concrete name its
 /// owner and then its arm.
 pub(super) fn choose<'s, 'n>(
-    taken: Taken<'s, 'n>,
+    taken: Taken<'s>,
     id: SelectorId,
     candidates: &'n Candidates,
     arms: &'n HashMap<SelectorId, Arm>,
-) -> Choice<'s, 'n> {
-    let chosen = |shape| Choice {
-        shape,
-        declined: None,
-    };
+) -> Shape<'s, 'n> {
+    let owned = || Some((candidates.owner(id)?, candidates.wanted(id)?));
+    // A side of a pair names its metric.
+    let owned_alone = || owned().filter(|(_, wanted)| matches!(wanted, Wanted::Group(_)));
     match taken {
-        Taken::Excluded => chosen(Shape::Empty),
-        Taken::ByIndex(by_index) => {
-            let node = candidates.owner(id).map(|node| (node, &node.kind));
-            chosen(match node {
-                Some((node, Stage::Instant(shape))) => Shape::IndexPush {
-                    node,
-                    shape,
-                    by_index,
-                },
-                Some((node, Stage::Range(_))) => Shape::IndexRange { node, by_index },
-                Some((_, Stage::Join(_))) | None => Shape::IndexRead(by_index),
-            })
-        }
-        Taken::Groups(groups) if groups.names_len() == 0 => chosen(Shape::Empty),
-        Taken::Groups(groups) => match candidates.owner(id).map(|node| (node, &node.kind)) {
-            Some((node, Stage::Instant(shape))) => {
-                let push = instant_push(shape, members_of_groups(groups.groups()));
-                chosen(Shape::GroupsInstant { node, push, groups })
-            }
-            Some((node, Stage::Range(shape))) => chosen(Shape::GroupsRange {
-                node,
-                wanted: Wanted::Group(shape.grouping.as_ref()),
-                groups,
-            }),
-            Some((_, Stage::Join(_))) | None => chosen(Shape::FanOut(groups)),
+        Taken::Excluded => Shape::Empty,
+        Taken::ByIndex(by_index) => match owned_alone() {
+            Some((node, _)) => Shape::IndexFold { node, by_index },
+            None => Shape::IndexRead(by_index),
         },
-        Taken::Concrete { series, name } => {
-            let node = candidates.owner(id).map(|node| (node, &node.kind));
-            let level = match arms.get(&id) {
+        Taken::Groups(groups) if groups.names_len() == 0 => Shape::Empty,
+        Taken::Groups(groups) => match owned_alone() {
+            Some((node, wanted)) => Shape::GroupsFold {
+                node,
+                wanted,
+                groups,
+            },
+            None => Shape::FanOut(groups),
+        },
+        Taken::Concrete { series } => {
+            let route = match arms.get(&id) {
                 Some(Arm::Level(route)) => Some(route),
                 _ => None,
             };
-            // P4b: the naming, read once; a grouped instant read's push over
-            // the cache's list, at a level, made once.
-            let listed_push = match (node, series.naming_ref()) {
-                (Some((_, Stage::Instant(shape))), NamingRef::Listed(list)) if level.is_some() => {
-                    Some(listed_push(shape, list, name))
-                }
-                _ => None,
-            };
-            // Issue #579 part 4: whatever its arm, it is read inside the
-            // node's statement.
-            if let (Some((node, _)), Some(wanted)) = (node, candidates.wanted(id)) {
-                return chosen(Shape::Leaf {
+            match (owned(), route) {
+                // Issue #579 part 4: whatever its arm, it is read inside the
+                // node's statement.
+                (Some((node, wanted)), route) => Shape::Leaf {
                     node,
                     wanted,
-                    route: level,
+                    route,
                     series,
-                });
-            }
-            match (node, level) {
-                // P4b: a listed selector routed to a level, under a grouped
-                // instant read.
-                (Some((node, Stage::Instant(_))), Some(route)) if listed_push.is_some() => {
-                    let push = listed_push.expect("a listed push");
-                    chosen(Shape::LevelInstant {
-                        node,
-                        push,
-                        route,
-                        series,
-                    })
-                }
-                // Issue #18 part B: any other routed selector is read by its
-                // routed read; a grouped instant read over it, whose series
-                // are a lookup inside that read, is declined.
-                (node, Some(route)) => Choice {
-                    shape: Shape::Routed { route, series },
-                    declined: node.map(|_| &super::exec::NODE_NOT_LISTED),
                 },
-                // Issue #989 step P4a: the members are the naming's list, a
-                // split lookup's list included.
-                // P4a2: a lookup reads its members inside the statement.
-                (Some((node, Stage::Instant(shape))), None) => chosen(Shape::RawInstant {
-                    node,
-                    shape,
-                    name,
-                    instant: raw_instant(shape, series.into_naming(), name),
-                }),
-                // A node of stages is a leaf, above.
-                (_, None) => chosen(Shape::Plain { series }),
+                (None, Some(route)) => Shape::Routed { route, series },
+                (None, None) => Shape::Plain { series },
             }
         }
     }
-}
-
-/// A raw grouped instant push's form (issue #989 steps P4a, P4a2 and P9):
-/// a listed naming the listed push over its members, a lookup statement R
-/// by that lookup inside the statement. The one choice and preparation;
-/// stage P's raw arm and P9's raw push call it, and
-/// `MetricsEngine::raw_instant_node` makes either's plan.
-pub(super) enum RawInstant {
-    /// The push, and the naming its selector's own read takes.
-    Listed(GroupedPush, Naming),
-    Lookup(String),
-}
-
-pub(super) fn raw_instant(shape: &GroupedShape, naming: Naming, name: &str) -> RawInstant {
-    match naming {
-        Naming::Lookup(ids) => RawInstant::Lookup(ids),
-        Naming::Listed(list) => {
-            RawInstant::Listed(listed_push(shape, &list, name), Naming::Listed(list))
-        }
-    }
-}
-
-/// Issues #989 P4a and P9: a listed grouped instant push from its list's
-/// members, the one preparation stage P and P9's raw push both read.
-pub(super) fn listed_push(
-    shape: &GroupedShape,
-    list: &[(pulsus_model::Fingerprint, pulsus_model::LabelSet)],
-    name: &str,
-) -> GroupedPush {
-    instant_push(shape, members_of(list, name))
-}
-
-/// Issues #549 and #579: a grouped instant read over `members`, or why it
-/// is declined.
-fn instant_push(shape: &GroupedShape, members: Vec<super::grouped::Member>) -> GroupedPush {
-    super::grouped::decide(shape, &members, shape.grid)
 }
 
 /// Tests only: a [`Shape`]'s variant, without its fields.
@@ -704,17 +516,12 @@ fn instant_push(shape: &GroupedShape, members: Vec<super::grouped::Member>) -> G
 pub(super) enum ShapeKind {
     Empty,
     IndexRead,
-    IndexPush,
-    IndexRange,
-    LookupPush,
+    IndexFold,
     FanOut,
-    GroupsInstant,
-    GroupsRange,
+    GroupsFold,
     Plain,
     Routed,
-    LevelInstant,
     LevelLeaf,
-    Instant,
     RawLeaf,
 }
 
@@ -724,19 +531,12 @@ impl Shape<'_, '_> {
         match self {
             Shape::Empty => ShapeKind::Empty,
             Shape::IndexRead(_) => ShapeKind::IndexRead,
-            Shape::IndexPush { .. } => ShapeKind::IndexPush,
-            Shape::IndexRange { .. } => ShapeKind::IndexRange,
+            Shape::IndexFold { .. } => ShapeKind::IndexFold,
             Shape::FanOut(_) => ShapeKind::FanOut,
-            Shape::GroupsInstant { .. } => ShapeKind::GroupsInstant,
-            Shape::GroupsRange { .. } => ShapeKind::GroupsRange,
+            Shape::GroupsFold { .. } => ShapeKind::GroupsFold,
             Shape::Plain { .. } => ShapeKind::Plain,
             Shape::Routed { .. } => ShapeKind::Routed,
-            Shape::LevelInstant { .. } => ShapeKind::LevelInstant,
             Shape::Leaf { route: Some(_), .. } => ShapeKind::LevelLeaf,
-            Shape::RawInstant { instant, .. } => match instant {
-                RawInstant::Listed(..) => ShapeKind::Instant,
-                RawInstant::Lookup(_) => ShapeKind::LookupPush,
-            },
             Shape::Leaf { route: None, .. } => ShapeKind::RawLeaf,
         }
     }
@@ -814,10 +614,10 @@ impl super::exec::MetricsEngine {
             let taken = self.take_series(&compiled, &mut series, id, sel, window_of(sel))?;
             let lookup = matches!(
                 &taken,
-                Taken::Concrete { series, .. } if matches!(series.naming_ref(), NamingRef::Lookup)
+                Taken::Concrete { series, .. } if matches!(series.naming_ref(), super::series::NamingRef::Lookup)
             );
             alloc_meter::watch();
-            let Choice { shape, .. } = choose(taken, id, &candidates, &route.arms);
+            let shape = choose(taken, id, &candidates, &route.arms);
             let allocations = alloc_meter::count();
             alloc_meter::stop();
             out.push(ChoiceCount {
@@ -1008,7 +808,8 @@ mod tests {
             assert!(matches!(candidates.wanted(id), Some(Wanted::Group(_))));
         }
         let candidates = candidates_of("sum(m)");
-        assert!(candidates.owner(0).is_some() && candidates.wanted(0).is_none());
+        assert!(candidates.owner(0).is_some());
+        assert!(matches!(candidates.wanted(0), Some(Wanted::Group(_))));
     }
 
     /// **T4-2**: the read loop decides no selector's shape itself: it calls
@@ -1049,7 +850,7 @@ mod tests {
                 ));
             }
         }
-        for owner in ["fn stage_node(", "fn stage_form<", "fn level_leaf("] {
+        for owner in ["fn stage_node(", "fn level_leaf("] {
             let lines = find(exec, 0, |l| l.contains(owner)).map_or(&[][..], |at| block(exec, at));
             if lines.is_empty() {
                 failures.push(format!("exec.rs: no `{owner}`"));
@@ -1061,18 +862,11 @@ mod tests {
             }
         }
         let shape = file("shape.rs");
-        for (token, want) in [
-            ("fn choose", 1),
-            ("grouped::decide(", 1),
-            ("members_of(", 1),
-            ("members_of_groups(", 1),
-        ] {
-            if count(shape, token) != want {
-                failures.push(format!(
-                    "shape.rs: `{token}` {}, want {want}",
-                    count(shape, token)
-                ));
-            }
+        if count(shape, "fn choose") != 1 {
+            failures.push(format!(
+                "shape.rs: {} `fn choose`",
+                count(shape, "fn choose")
+            ));
         }
         assert!(failures.is_empty(), "T4-2:\n{}", failures.join("\n"));
     }

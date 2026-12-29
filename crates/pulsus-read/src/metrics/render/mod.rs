@@ -26,7 +26,7 @@ use super::charge::ChargeRule;
 use super::compiled::CompiledQuery;
 use super::exec::SideSpec;
 use super::exec::{ReadSettings, ReadShape};
-use super::grouped::{Grid, GroupedOp, PushedRangeFn, ScalarSteps};
+use super::grouped::PushedRangeFn;
 
 /// A PromQL statement and the facts sent with it. Built only by this
 /// module's constructors.
@@ -80,16 +80,13 @@ impl Facts {
             Some(ChargeRule::SampleArms) => 2,
             Some(ChargeRule::Routed) => 3,
             Some(ChargeRule::RoutedRaw) => 4,
-            Some(ChargeRule::MemRuns) => 5,
-            Some(ChargeRule::PerCopy) => 6,
-            Some(ChargeRule::LevelRuns) => 7,
-            Some(ChargeRule::Runs) => 8,
+            Some(ChargeRule::PerCopy) => 5,
+            Some(ChargeRule::Runs) => 6,
         };
         let form = |one_form: Form| match one_form {
             Form::Inline => 0,
             Form::Lookup => 1,
             Form::Array => 2,
-            Form::Tuple => 3,
             Form::Table { name } => 4 | u64::from(name == names::TableName::Rhs),
         };
         let forms = match forms {
@@ -144,9 +141,7 @@ impl Facts {
             2 => ChargeRule::SampleArms,
             3 => ChargeRule::Routed,
             4 => ChargeRule::RoutedRaw,
-            5 => ChargeRule::MemRuns,
-            6 => ChargeRule::PerCopy,
-            7 => ChargeRule::LevelRuns,
+            5 => ChargeRule::PerCopy,
             _ => ChargeRule::Runs,
         })
     }
@@ -156,7 +151,6 @@ impl Facts {
             0 => Form::Inline,
             1 => Form::Lookup,
             2 => Form::Array,
-            3 => Form::Tuple,
             table => Form::Table {
                 name: names::TableName::of_side(usize::from(table & 1 != 0)),
             },
@@ -516,79 +510,6 @@ pub(in crate::metrics) fn labelled(
     )
 }
 
-/// A grouped instant push over the cache's list.
-#[allow(clippy::too_many_arguments)]
-pub(in crate::metrics) fn grouped(
-    cq: &CompiledQuery<'_>,
-    samples_table: &str,
-    hist_samples_table: &str,
-    fps: &[FpLiteral],
-    gids: &[u32],
-    grid: Grid,
-    lower_excl_ms: i64,
-    upper_incl_ms: i64,
-    op: GroupedOp,
-    steps: &ScalarSteps,
-    shape: grouped::RunShape,
-) -> Statement {
-    let sql = grouped::grouped_fetch(
-        cq.tenant(),
-        samples_table,
-        hist_samples_table,
-        fps,
-        gids,
-        grid,
-        lower_excl_ms,
-        upper_incl_ms,
-        op,
-        steps,
-        shape,
-    );
-    built(
-        cq,
-        Statement::new(sql, one(ChargeRule::Every, Form::Array, LabelSource::List)),
-    )
-}
-
-/// P4b: a grouped instant push over a level-routed selector's list.
-#[allow(clippy::too_many_arguments)]
-pub(in crate::metrics) fn level_grouped(
-    cq: &CompiledQuery<'_>,
-    tables: &routed::RoutedTables<'_>,
-    shards: u32,
-    hist_parts: &str,
-    fps: &[FpLiteral],
-    gids: &[u32],
-    grid: Grid,
-    window: (i64, i64),
-    op: GroupedOp,
-    steps: &ScalarSteps,
-    form: super::grouped::RunForm,
-) -> Statement {
-    let sql = grouped::level_runs_fetch(
-        cq.tenant(),
-        tables.level,
-        tables.hist,
-        tables.shard,
-        shards,
-        hist_parts,
-        fps,
-        gids,
-        grid,
-        window,
-        op,
-        steps,
-        form,
-    );
-    built(
-        cq,
-        Statement::new(
-            sql,
-            one(ChargeRule::LevelRuns, Form::Array, LabelSource::List),
-        ),
-    )
-}
-
 /// Issue #989 step 9a (design part 1 §4.3): what a staged statement's rows
 /// may decide is sent next. F12, a wrong match, is not recorded: the rows say
 /// it, and it needs nothing else.
@@ -600,9 +521,6 @@ pub(in crate::metrics) enum Continuation {
     /// D9: its level answer is read again raw when any statement of the
     /// request counts a native histogram.
     Reread,
-    /// P4a2: a listed per-series read follows when its rows show one series
-    /// a group.
-    Follow,
 }
 
 /// Issue #989 step 9a: a staged statement's continuations, one bit each.
@@ -611,14 +529,8 @@ pub(in crate::metrics) struct Then(u8);
 
 impl Then {
     pub(in crate::metrics) const NONE: Then = Then(0);
-    /// A grouped instant over a level (P4b): read again raw (pushed again
-    /// raw, issue #989 step P9). Its count's histograms never decline it:
-    /// shape B reads raw histograms itself, as a raw instant push does.
-    pub(in crate::metrics) const LEVEL_INSTANT: Then = Then::of(&[Continuation::Reread]);
     /// A routed read: read again raw.
     pub(in crate::metrics) const ROUTED: Then = Then::of(&[Continuation::Reread]);
-    /// A statement-R-fed instant whose listed read may follow (P4a2).
-    pub(in crate::metrics) const FOLLOW: Then = Then::of(&[Continuation::Follow]);
 
     pub(in crate::metrics) const fn of(cs: &[Continuation]) -> Then {
         let mut bits = 0;
@@ -645,12 +557,16 @@ impl Then {
         self != Then::NONE
     }
 
-    /// The one table of a pushed node's continuations: every node counts its
-    /// own histograms; a node with a level side is read again raw.
-    pub(in crate::metrics) fn for_node(level: bool) -> Then {
-        let mut then = Then::of(&[Continuation::Histograms]);
+    /// The one table of a pushed node's continuations: a node the database
+    /// has no answer for over a native histogram, `reads_in`, is declined by
+    /// its own; one with a level side is read again raw.
+    pub(in crate::metrics) fn for_node(reads_in: bool, level: bool) -> Then {
+        let mut then = Then::NONE;
+        if reads_in {
+            then = then.and(Continuation::Histograms);
+        }
         if level {
-            then.0 |= Then::of(&[Continuation::Reread]).0;
+            then = then.and(Continuation::Reread);
         }
         then
     }
@@ -660,65 +576,9 @@ impl Then {
 /// `position`'s statement, from its continuations; `None` when its rows decide
 /// nothing.
 pub(in crate::metrics) fn continuation_entry(position: usize, then: Then) -> Option<String> {
-    if then.has(Continuation::Follow) {
-        let read_in = if then.has(Continuation::Histograms) {
-            "; its selector is read again if their rows decline it"
-        } else {
-            ""
-        };
-        Some(format!(
-            "node {position}: a second statement follows if this statement's rows show one series a group{read_in}"
-        ))
-    } else if !then.decides() {
-        None
-    } else {
-        Some(format!(
-            "node {position}: its selectors are read again if this statement's rows decline it"
-        ))
-    }
-}
-
-/// A grouped instant push reading statement R.
-#[allow(clippy::too_many_arguments)]
-pub(in crate::metrics) fn grouped_by_mem(
-    cq: &CompiledQuery<'_>,
-    samples_table: &str,
-    hist_samples_table: &str,
-    ids_sql: &str,
-    r_sql: &str,
-    grouping: Option<&Grouping>,
-    name_in_key: bool,
-    grid: Grid,
-    lower_excl_ms: i64,
-    upper_incl_ms: i64,
-    op: GroupedOp,
-    steps: &ScalarSteps,
-    cap: Option<u64>,
-    instant: bool,
-) -> Statement {
-    let sql = grouped::grouped_fetch_by_mem(
-        cq.tenant(),
-        samples_table,
-        hist_samples_table,
-        ids_sql,
-        r_sql,
-        grouping,
-        name_in_key,
-        grid,
-        lower_excl_ms,
-        upper_incl_ms,
-        op,
-        steps,
-        cap,
-        instant,
-    );
-    built(
-        cq,
-        Statement::new(
-            sql,
-            one(ChargeRule::MemRuns, Form::Tuple, LabelSource::Rows),
-        ),
-    )
+    then.decides().then(|| {
+        format!("node {position}: its selectors are read again if this statement's rows decline it")
+    })
 }
 
 /// An aggregate's statement, written from its stages (issue #989 step P8a).
@@ -736,7 +596,7 @@ pub(in crate::metrics) fn fold(cq: &CompiledQuery<'_>, sql: &stages::FoldSql<'_>
         Statement::new(
             stages::fold_statement(sql),
             Facts::given(Some(ChargeRule::Runs), forms, LabelSource::List)
-                .computing(sql.leaves().map(|side| side.func)),
+                .computing(sql.leaves().filter_map(|side| side.value.windowed())),
         ),
     )
 }
@@ -754,7 +614,7 @@ pub(in crate::metrics) fn leaf_sql<'a>(
         tenant: cq.tenant(),
         samples_table: &cq.config().samples_table,
         table: name,
-        func: spec.func,
+        value: spec.value,
         range_ms: spec.range_ms,
         scale: spec.scale,
         grid: spec.grid,
@@ -895,7 +755,9 @@ fn built(cq: &CompiledQuery<'_>, mut stmt: Statement) -> Statement {
 mod tests {
     use pulsus_model::Fingerprint;
 
-    use super::super::grouped::{BuiltLeaves, PushedRangeFn, RangeAggOp};
+    use super::super::grouped::{
+        BuiltLeaves, Grid, LeafValue, OnHistogram, PushedRangeFn, RangeAggOp, ScalarSteps,
+    };
     use super::*;
 
     fn t2() -> Tenant {
@@ -913,7 +775,6 @@ mod tests {
             start_ms: 1_800_000,
             step_ms: 60_000,
             points: 5,
-            lookback_ms: 300_000,
             later_ms: Some(0),
         }
     }
@@ -926,7 +787,7 @@ mod tests {
     async fn t63a_2_each_constructor_binds_its_facts() {
         use crate::metrics::compiled::{Front, MemoryMode};
         use crate::metrics::compiler_baseline_tests::{case_engine, cases};
-        use Form::{Array, Inline, Lookup, Tuple};
+        use Form::{Array, Inline, Lookup};
         use LabelSource::{Groups, List, PerRead, Rows};
         use ReadShape::{Samples, Series};
         let case_tenant = t2();
@@ -1029,72 +890,6 @@ mod tests {
                 2,
             ),
         );
-        row(
-            "grouped",
-            grouped(
-                &cq,
-                "s",
-                "h",
-                &lits,
-                &[1, 2],
-                grid(),
-                1,
-                2,
-                GroupedOp::Max,
-                &ScalarSteps::NONE,
-                grouped::RunShape::of(grid(), 1, 2, crate::metrics::grouped::RunForm::PerPoint),
-            ),
-            (Samples, Some(ChargeRule::Every), one(Array), List),
-            grouped::grouped_fetch(
-                &case_tenant,
-                "s",
-                "h",
-                &lits,
-                &[1, 2],
-                grid(),
-                1,
-                2,
-                GroupedOp::Max,
-                &ScalarSteps::NONE,
-                grouped::RunShape::of(grid(), 1, 2, crate::metrics::grouped::RunForm::PerPoint),
-            ),
-        );
-        row(
-            "grouped_by_mem",
-            grouped_by_mem(
-                &cq,
-                "s",
-                "h",
-                "IDS",
-                "R",
-                None,
-                false,
-                grid(),
-                1,
-                2,
-                GroupedOp::Max,
-                &ScalarSteps::NONE,
-                Some(9),
-                grouped::is_instant(grid(), 1, 2),
-            ),
-            (Series, Some(ChargeRule::MemRuns), one(Tuple), Rows),
-            grouped::grouped_fetch_by_mem(
-                &case_tenant,
-                "s",
-                "h",
-                "IDS",
-                "R",
-                None,
-                false,
-                grid(),
-                1,
-                2,
-                GroupedOp::Max,
-                &ScalarSteps::NONE,
-                Some(9),
-                grouped::is_instant(grid(), 1, 2),
-            ),
-        );
         // Issue #989 step P8a: an aggregate's statement, its series read from
         // the table sent beside it.
         let folded = stages::FoldSql {
@@ -1103,7 +898,7 @@ mod tests {
                 tenant: &case_tenant,
                 samples_table: "s",
                 table: names::TableName::Lhs,
-                func: PushedRangeFn::Rate,
+                value: LeafValue::Window(PushedRangeFn::Rate),
                 range_ms: 300_000,
                 scale: None,
                 grid: grid(),
@@ -1113,6 +908,7 @@ mod tests {
             pair: None,
             op: RangeAggOp::Sum,
             steps: &ScalarSteps::NONE,
+            on_histogram: OnHistogram::ReadIn,
             hist_samples_table: "h",
             hist_parts: None,
             built: None,
@@ -1241,39 +1037,6 @@ mod tests {
             routed_again(&cq, &tables, "m", (900, 2_000), &named),
             (Series, Some(ChargeRule::RoutedRaw), one(Inline), List),
             routed::routed_again(&case_tenant, &tables, "m", (900, 2_000), &named),
-        );
-        let per_point = crate::metrics::grouped::RunForm::PerPoint;
-        row(
-            "level_grouped",
-            level_grouped(
-                &cq,
-                &tables,
-                1,
-                "",
-                &lits,
-                &[1, 2],
-                grid(),
-                (1, 2),
-                GroupedOp::Max,
-                &ScalarSteps::NONE,
-                per_point,
-            ),
-            (Samples, Some(ChargeRule::LevelRuns), one(Array), List),
-            grouped::level_runs_fetch(
-                &case_tenant,
-                tables.level,
-                tables.hist,
-                tables.shard,
-                1,
-                "",
-                &lits,
-                &[1, 2],
-                grid(),
-                (1, 2),
-                GroupedOp::Max,
-                &ScalarSteps::NONE,
-                per_point,
-            ),
         );
         let data_window = crate::metrics::matcher::DataWindow {
             start_ms: 0,
@@ -1527,12 +1290,6 @@ mod tests {
                 value: value.into(),
             }
         }
-        fn grouping(without: bool) -> Grouping {
-            Grouping {
-                without,
-                labels: vec!["i".to_string()],
-            }
-        }
         let window = DataWindow {
             start_ms: NOW_MS - 30 * 3_600_000,
             end_ms: NOW_MS,
@@ -1623,11 +1380,6 @@ mod tests {
             (lo - 7_200_000, hi - 3_600_000),
         );
         let empty_other = routed::hist_part(Set::List(""), (lo - 7_200_000, hi - 3_600_000));
-        let groupings = [
-            ("none", None),
-            ("by", Some(grouping(false))),
-            ("without", Some(grouping(true))),
-        ];
         let mut count = 0usize;
         let mut failures: Vec<String> = Vec::new();
         let tenants = [
@@ -1643,7 +1395,6 @@ mod tests {
                     start_ms: NOW_MS,
                     step_ms: 60_000,
                     points: 1,
-                    lookback_ms: 300_000,
                     later_ms: Some(0),
                 }
             } else {
@@ -1651,7 +1402,6 @@ mod tests {
                     start_ms: NOW_MS - 3_600_000,
                     step_ms: 60_000,
                     points,
-                    lookback_ms: 300_000,
                     later_ms: Some(0),
                 }
             };
@@ -1736,12 +1486,12 @@ mod tests {
                     window,
                     &matcher_sets[1].1,
                 );
-                let fold_sql = |op, func, level| {
+                let fold_sql = |op, value, level| {
                     let side = grouped::SideSql {
                         tenant,
                         samples_table: samples,
                         table: names::TableName::Lhs,
-                        func,
+                        value,
                         range_ms: 300_000,
                         scale: None,
                         grid,
@@ -1754,6 +1504,7 @@ mod tests {
                         pair: None,
                         op,
                         steps: &ScalarSteps::NONE,
+                        on_histogram: OnHistogram::ReadIn,
                         hist_samples_table: hists,
                         hist_parts: None,
                         built: BuiltLeaves::of_sides(grid, &[Some(side)]),
@@ -1761,13 +1512,6 @@ mod tests {
                 };
                 let nameless_ids =
                     series::nameless_ids_query(tenant, indexed, &matcher_sets[1].1, window);
-                let r_sql = series::nameless_resolution_query(
-                    tenant,
-                    indexed,
-                    &matcher_sets[1].1,
-                    window,
-                    300,
-                );
                 // sample::paired_fetch: list; lookup.
                 put(
                     "paired List".into(),
@@ -1838,60 +1582,6 @@ mod tests {
                     multi_hists(&cq, hists, &fitted, lo, hi),
                 );
                 for op in [
-                    GroupedOp::Min,
-                    GroupedOp::Max,
-                    GroupedOp::Count,
-                    GroupedOp::Group,
-                    GroupedOp::Fold(RangeAggOp::Sum),
-                    GroupedOp::Fold(RangeAggOp::Stddev),
-                    GroupedOp::Fold(RangeAggOp::Quantile(quantile)),
-                ] {
-                    put(
-                        format!("grouped {op:?}"),
-                        grouped(
-                            &cq,
-                            samples,
-                            hists,
-                            &three,
-                            &[0, 0, 1],
-                            grid,
-                            lo,
-                            hi,
-                            op,
-                            &ScalarSteps::NONE,
-                            grouped::RunShape::of(
-                                grid,
-                                lo,
-                                hi,
-                                crate::metrics::grouped::RunForm::PerPoint,
-                            ),
-                        ),
-                    );
-                    for (gn, gr) in &groupings {
-                        for name_in_key in [false, true] {
-                            put(
-                                format!("grouped_by_mem {op:?} {gn} name_in_key={name_in_key}"),
-                                grouped_by_mem(
-                                    &cq,
-                                    samples,
-                                    hists,
-                                    &nameless_ids,
-                                    &r_sql,
-                                    gr.as_ref(),
-                                    name_in_key,
-                                    grid,
-                                    lo,
-                                    hi,
-                                    op,
-                                    &ScalarSteps::NONE,
-                                    Some(50_000),
-                                    grouped::is_instant(grid, lo, hi),
-                                ),
-                            );
-                        }
-                    }
-                }
-                for op in [
                     RangeAggOp::Sum,
                     RangeAggOp::Avg,
                     RangeAggOp::Count,
@@ -1902,21 +1592,22 @@ mod tests {
                     RangeAggOp::Stdvar,
                     RangeAggOp::Quantile(quantile),
                 ] {
-                    for func in [
-                        PushedRangeFn::Rate,
-                        PushedRangeFn::Irate,
-                        PushedRangeFn::Increase,
+                    for value in [
+                        LeafValue::LastReading,
+                        LeafValue::Window(PushedRangeFn::Rate),
+                        LeafValue::Window(PushedRangeFn::Irate),
+                        LeafValue::Window(PushedRangeFn::Increase),
                     ] {
                         // An aggregate read raw: alone, and with the other
                         // selectors' histogram conditions.
                         for parts in [None, Some(other.as_str())] {
                             put(
-                                format!("fold raw {op:?} {func:?} parts={}", parts.is_some()),
+                                format!("fold raw {op:?} {value:?} parts={}", parts.is_some()),
                                 fold(
                                     &cq,
                                     &stages::FoldSql {
                                         hist_parts: parts,
-                                        ..fold_sql(op, func, None)
+                                        ..fold_sql(op, value, None)
                                     },
                                 ),
                             );
@@ -1956,18 +1647,20 @@ mod tests {
                     for (bn, built) in [("built", true), ("not built", false)] {
                         let own = [routed::hist_part(Set::Table(names::TableName::Lhs), rw)];
                         for (cn, wo, wt) in level_counts {
-                            let parts = counts_of(&own, wo, wt);
-                            let at = Some(level(built));
-                            put(
-                                format!("fold level {bn} {fname} {cn}"),
-                                fold(
-                                    &cq,
-                                    &stages::FoldSql {
-                                        hist_parts: parts.as_deref(),
-                                        ..fold_sql(RangeAggOp::Sum, func, at)
-                                    },
-                                ),
-                            );
+                            for value in [LeafValue::LastReading, LeafValue::Window(func)] {
+                                let parts = counts_of(&own, wo, wt);
+                                let at = Some(level(built));
+                                put(
+                                    format!("fold level {bn} {fname} {value:?} {cn}"),
+                                    fold(
+                                        &cq,
+                                        &stages::FoldSql {
+                                            hist_parts: parts.as_deref(),
+                                            ..fold_sql(RangeAggOp::Sum, value, at)
+                                        },
+                                    ),
+                                );
+                            }
                         }
                     }
                     // Pairs: each kind of match and of judging it, over one
@@ -1987,7 +1680,7 @@ mod tests {
                             ("raw", Some(None)),
                             ("level", Some(at_level())),
                         ] {
-                            let one = fold_sql(RangeAggOp::Sum, func, first);
+                            let one = fold_sql(RangeAggOp::Sum, LeafValue::Window(func), first);
                             let second = second.map(|level| grouped::SideSql {
                                 table: names::TableName::Rhs,
                                 level,
@@ -2104,7 +1797,7 @@ mod tests {
         );
         // The matrix's size (P8b: 2,880 pairs), so a dimension dropped later
         // is seen.
-        assert_eq!(count, 3_660, "T64-9: the matrix's size");
+        assert_eq!(count, 3_568, "T64-9: the matrix's size");
     }
 
     /// Each table's form, the left's first.
@@ -2192,7 +1885,7 @@ mod tests {
     /// comes back as it went in.
     #[test]
     fn t63a_4_the_facts_round_trip() {
-        use Form::{Array, Inline, Lookup, Tuple};
+        use Form::{Array, Inline, Lookup};
         // P3b (T-P3b-5): the table forms, each name's, in every pair.
         let [lhs, rhs] = tables_sent();
         let rules = [
@@ -2201,12 +1894,10 @@ mod tests {
             Some(ChargeRule::SampleArms),
             Some(ChargeRule::Routed),
             Some(ChargeRule::RoutedRaw),
-            Some(ChargeRule::LevelRuns),
             Some(ChargeRule::Runs),
-            Some(ChargeRule::MemRuns),
             Some(ChargeRule::PerCopy),
         ];
-        let forms_of = [Inline, Lookup, Array, Tuple, lhs, rhs];
+        let forms_of = [Inline, Lookup, Array, lhs, rhs];
         let mut forms = Vec::new();
         for first in forms_of {
             forms.push(Forms::One(first));
@@ -2259,14 +1950,15 @@ mod tests {
     /// they were.
     #[test]
     fn u9b6_2_a_statement_holds_its_continuations_beside_its_facts() {
-        use Continuation::{Follow, Histograms, Reread};
+        use Continuation::{Histograms, Reread};
         let sets = [
             Then::NONE,
             Then::ROUTED,
-            Then::FOLLOW,
-            Then::for_node(false),
-            Then::for_node(true),
-            Then::of(&[Histograms, Reread, Follow]),
+            Then::for_node(false, false),
+            Then::for_node(true, false),
+            Then::for_node(false, true),
+            Then::for_node(true, true),
+            Then::of(&[Histograms, Reread]),
         ];
         let facts = |stmt: &Statement| {
             (
@@ -2288,7 +1980,7 @@ mod tests {
             ),
             (
                 ReadShape::Series,
-                Some(ChargeRule::LevelRuns),
+                Some(ChargeRule::Runs),
                 Forms::Two(lhs, rhs),
                 LabelSource::PerRead,
             ),
@@ -2338,7 +2030,7 @@ mod tests {
             (NO_NAME, Forms::Two(inline, inline), false),
         ] {
             for shape in [ReadShape::Samples, ReadShape::Series] {
-                for charge in [None, Some(ChargeRule::Every), Some(ChargeRule::LevelRuns)] {
+                for charge in [None, Some(ChargeRule::Every), Some(ChargeRule::Runs)] {
                     for labels in [LabelSource::List, LabelSource::PerRead] {
                         let case = format!("U9c-2: {sql} {forms:?} {shape:?} {charge:?}");
                         let mut stmt =
@@ -2356,11 +2048,7 @@ mod tests {
                             "{case}"
                         );
                         assert_eq!((stmt.checked(), stmt.then()), (true, Then::NONE), "{case}");
-                        let all = Then::of(&[
-                            Continuation::Histograms,
-                            Continuation::Reread,
-                            Continuation::Follow,
-                        ]);
+                        let all = Then::of(&[Continuation::Histograms, Continuation::Reread]);
                         let copy = stmt.clone().deciding(all);
                         assert_eq!((copy.settings(), copy.then()), (want, all), "{case}");
                     }
@@ -2373,44 +2061,31 @@ mod tests {
     /// writes, by text.
     #[test]
     fn u9a_1_the_continuations_table() {
-        use Continuation::{Follow, Histograms, Reread};
+        use Continuation::{Histograms, Reread};
         let set = |then: Then| -> Vec<Continuation> {
-            [Histograms, Reread, Follow]
+            [Histograms, Reread]
                 .into_iter()
                 .filter(|c| then.has(*c))
                 .collect()
         };
-        assert_eq!(set(Then::for_node(false)), [Histograms]);
-        assert_eq!(set(Then::for_node(true)), [Histograms, Reread]);
-        assert_eq!(set(Then::LEVEL_INSTANT), [Reread]);
+        assert_eq!(set(Then::for_node(false, false)), []);
+        assert_eq!(set(Then::for_node(true, false)), [Histograms]);
+        assert_eq!(set(Then::for_node(false, true)), [Reread]);
+        assert_eq!(set(Then::for_node(true, true)), [Histograms, Reread]);
         assert_eq!(set(Then::ROUTED), [Reread]);
-        assert_eq!(set(Then::FOLLOW), [Follow]);
         assert_eq!(set(Then::NONE), []);
-        assert_eq!(
-            continuation_entry(2, Then::for_node(false)).as_deref(),
-            Some("node 2: its selectors are read again if this statement's rows decline it")
-        );
-        assert_eq!(
-            continuation_entry(0, Then::LEVEL_INSTANT).as_deref(),
-            Some("node 0: its selectors are read again if this statement's rows decline it")
-        );
-        assert_eq!(
-            continuation_entry(3, Then::FOLLOW).as_deref(),
-            Some(
-                "node 3: a second statement follows if this statement's rows show one series a group"
-            )
-        );
+        for (position, then) in [
+            (2, Then::for_node(true, false)),
+            (0, Then::for_node(false, true)),
+        ] {
+            let want = format!(
+                "node {position}: its selectors are read again if this statement's rows decline it"
+            );
+            assert_eq!(continuation_entry(position, then), Some(want));
+        }
         assert_eq!(continuation_entry(1, Then::NONE), None);
-        // Step P5a: a set with one more, and both of a looked-up fold's.
+        // Step P5a: a set with one more.
         assert_eq!(set(Then::NONE.and(Histograms)), [Histograms]);
-        assert_eq!(set(Then::FOLLOW.and(Histograms)), [Histograms, Follow]);
-        assert_eq!(
-            continuation_entry(3, Then::FOLLOW.and(Histograms)).as_deref(),
-            Some(
-                "node 3: a second statement follows if this statement's rows show one series a \
-                 group; its selector is read again if their rows decline it"
-            )
-        );
     }
 
     /// **Review r2, finding 1**, since step P8b: what is read for a leaf of a
@@ -2498,11 +2173,6 @@ mod tests {
             "render/grouped.rs",
             &[
                 "STALE_NAN_DECIMAL",
-                "grouped_fetch",
-                "is_instant",
-                "run_samples",
-                "run_body",
-                "grouped_fetch_by_mem",
                 "series_windows",
                 "value_text",
                 "value_parts",
@@ -2511,10 +2181,7 @@ mod tests {
                 "kahan_inc",
                 "range_agg_expression",
                 "mean_fold",
-                "member_rank",
                 "values_in_order",
-                "write_folded_points",
-                "rank_columns",
                 "LevelRead",
                 "BuiltCut",
                 "SideSql",
@@ -2798,8 +2465,6 @@ mod tests {
                     "multi_hists",
                     "paired_merged",
                     "labelled",
-                    "grouped",
-                    "grouped_by_mem",
                     "fold",
                     "leaf_sql",
                     "routed_as",
@@ -2880,7 +2545,6 @@ mod tests {
                     // Step 9b-3: the one stager and its declined nodes'
                     // reads.
                     "stage_node",
-                    "stage_form",
                     "write_fallbacks",
                     "read_listed_together",
                     "merged_listed_read",
@@ -2888,13 +2552,9 @@ mod tests {
                     "choose_routed",
                     "routed_plan",
                     "fetch_raw_again",
-                    "grouped_statement",
-                    "read_declined",
                     // Issue #989 step P9: the raw push's staging.
                     "stage_raw_again",
                     "raw_again",
-                    "mem_of_lookup",
-                    "follow_if_any",
                 ][..],
             ),
             ("series.rs", &["take_series", "split"][..]),
@@ -3073,6 +2733,7 @@ mod tests {
             // `sql_fallback_sql`.
             ("exec.rs", "id_statement"),
             // Step 10: what explain says beside a statement.
+            ("explain.rs", "joined"),
             ("explain.rs", "selector_entry"),
             ("explain.rs", "served_note"),
             ("explain.rs", "tables_note"),
@@ -3086,6 +2747,10 @@ mod tests {
             ("exemplars.rs", "hydration_chunks"),
             ("exemplars.rs", "hex"),
             ("grouped.rs", "ignored_in_aggregation_name"),
+            // Step P8a2: PromQL's names, for the stages an entry begins with.
+            ("grouped.rs", "name"),
+            ("grouped.rs", "stages"),
+            ("shape.rs", "stages"),
             // A pushed join's operator token, as `compile.rs`' `bin_op_name`.
             ("grouped.rs", "sql"),
             ("labels.rs", "sql_fallback_sql"),
@@ -3130,10 +2795,6 @@ mod tests {
         const YES: &[&str] = &[
             "split_lookup_query",
             "shard_expr",
-            "grouped_fetch",
-            "run_samples",
-            "run_body",
-            "grouped_fetch_by_mem",
             "series_windows",
             "value_text",
             "value_parts",
@@ -3141,8 +2802,6 @@ mod tests {
             "kahan_inc",
             "range_agg_expression",
             "mean_fold",
-            "write_folded_points",
-            "rank_columns",
             "level_scan",
             "level_steps",
             "group_key_over",

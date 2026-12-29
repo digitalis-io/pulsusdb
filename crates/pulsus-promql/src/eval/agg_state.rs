@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Weak;
 
-use super::aggregation::{FloatAcc, group_key_of};
+use super::aggregation::{FloatAcc, group_key_of, group_order};
 use crate::plan::{AggOp, Grouping, SelectorSpec};
 use crate::value::{FetchedSeries, InstantSample, Labels};
 
@@ -64,8 +64,8 @@ impl Groups {
         }
         let mut order: Vec<u32> = (0..self.keys.len() as u32).collect();
         order.sort_unstable_by(|&a, &b| {
-            let (x, y) = (&self.keys[a as usize], &self.keys[b as usize]);
-            (&x.0, &x.1).cmp(&(&y.0, &y.1))
+            let (one, other) = (&self.keys[a as usize], &self.keys[b as usize]);
+            group_order(one.0.cmp(&other.0), || one.1.cmp(&other.1))
         });
         self.rank.resize(self.keys.len(), 0);
         for (r, &o) in order.iter().enumerate() {

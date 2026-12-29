@@ -2974,13 +2974,11 @@ async fn prom_api_query_parameters_issue_499() {
     );
 
     // L2: the pushed and the fetched route both read the requested
-    // lookback.
-    for (query, needle) in [
-        ("count(p499)", "%900000 AS lookback%".to_string()),
-        (
-            "count(abs(p499))",
-            format!("%unix_milli > {}%", anchor - 900_000),
-        ),
+    // lookback. Only the pushed statement has a grid.
+    let window = format!("query LIKE '%unix_milli > {}%'", anchor - 900_000);
+    for (query, grid) in [
+        ("count(p499)", "query LIKE '%AS grid_start%'"),
+        ("count(abs(p499))", "query NOT LIKE '%AS grid_start%'"),
     ] {
         let (status, json) = ask(&format!(
             "/api/v1/query?query={query}&{at}&lookback_delta=15m"
@@ -2991,8 +2989,11 @@ async fn prom_api_query_parameters_issue_499() {
             "L2 {query}: {json}"
         );
         flush_logs(&client).await;
-        let sent = statements_matching(&client, &db, &format!("query LIKE '{needle}'")).await;
-        assert!(sent >= 1, "L2 {query}: no statement read `{needle}`");
+        let sent = statements_matching(&client, &db, &format!("{window} AND {grid}")).await;
+        assert!(
+            sent >= 1,
+            "L2 {query}: no statement with {window} AND {grid}"
+        );
     }
 
     // L3: and on a range query.

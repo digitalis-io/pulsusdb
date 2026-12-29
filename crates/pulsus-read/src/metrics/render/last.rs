@@ -1,13 +1,430 @@
-//! Issue #989 step P8a2: the leaf of a plain metric.
+//! Issue #989 step P8a2: the leaf of a plain metric. A series' value at a
+//! step is its last reading no older than the lookback, and none after a
+//! stale marker. A reading holds from the step after it to the next reading's
+//! or its expiry, so the leaf gives stretches of steps, and the fold is over
+//! what is gathered at each.
+//!
+//! Three choices are made here, once each, and by nothing about the data
+//! that is read: where the readings come from ([`readings`]) by the
+//! selector's arm; by the grid ([`Grid::one_step`]) whether there are
+//! stretches at all, for one step needs no neighbour of a reading
+//! ([`covered`]) and has nothing to keep whole ([`rows`]); and what is
+//! gathered ([`Gather`]) by the aggregation. Where there are stretches, the
+//! server gathers a group's only series as one array of them, not step by
+//! step.
+
+use std::borrow::Cow;
+
+use super::super::grouped::{OnHistogram, RangeAggOp};
+use super::grouped::{
+    BuiltCut, Members, STALE_NAN_DECIMAL, SideSql, Stepped, built_point_sql, number_before_nan,
+    number_of_members, range_agg_expression, range_window, stepped, values_in_order,
+};
+use super::names::{Col, Set, member};
+use super::routed::last_events;
+use super::sample;
+use super::stages::{FoldSql, NODE_HISTOGRAMS, Points, by_step, sent};
+use super::tenancy::{TenantLit, level_markers, level_rows, sql_text, table_read};
+
+/// The step of what is gathered of a group's only series: past every grid's.
+const WHOLE: u32 = u32::MAX;
+
+/// How many series each group has, by its number, beside the numbers.
+const SIZES: &str = "arrayReduce('sumMap', arrayMap(g -> [g], grouped), arrayMap(g -> [toUInt32(1)], grouped)).2 AS sizes";
+
+/// A selector's readings, `y` at `ts`.
+struct Readings {
+    rows: String,
+    /// Its columns beside `fingerprint`.
+    columns: &'static str,
+    /// Native histograms are among them, told by `is_hist`; a level has none.
+    histograms: bool,
+    /// At a level with a built point: the point its run rows, which number no
+    /// series, observe.
+    built: Option<String>,
+}
+
+fn readings(side: &SideSql<'_>, hist_samples_table: &str) -> Readings {
+    let lit = TenantLit::of(side.tenant);
+    if let Some(level) = &side.level {
+        let (lo, hi) = level.served;
+        let table = table_read(level.table, None, &lit);
+        let set = member(Col::Fp, Set::Table(side.table)).global();
+        let events = last_events();
+        // The run rows are read by the same scan, so the replica that answers
+        // a shard's rows answers its point.
+        let (shard, markers, points) = match level.built {
+            Some(BuiltCut { shard, .. }) => (
+                shard,
+                format!("\n     OR {}", level_markers(lo, level.markers_hi)),
+                format!("if(kind = 0, {events}, [(t_end, 0., toUInt8(0), row_shard)])"),
+            ),
+            None => ("0", String::new(), events),
+        };
+        return Readings {
+            rows: sql_text(format_args!(
+                "SELECT fingerprint, p.1 AS ts, p.2 AS y, p.3 = 1 AS stale, p.4 AS shard
+FROM (
+  SELECT kind, fingerprint, t_end, t_last, last, flags, toUInt32({shard}) AS row_shard
+  FROM {from}
+  WHERE {rows}{markers}
+)
+ARRAY JOIN {points} AS p",
+                from = table.from(),
+                rows = level_rows(table.org(), (lo, hi), set),
+            )),
+            columns: "ts, y, stale, shard",
+            histograms: false,
+            built: level
+                .built
+                .map(|cut| built_point_sql("shard", "ts", "num = 0", cut.shards, lo)),
+        };
+    }
+    let (lo, hi) = range_window(side.grid, side.range_ms);
+    let window = sample::window_predicate(lo, hi);
+    let samples = table_read(side.samples_table, None, &lit);
+    let hist = table_read(hist_samples_table, None, &lit);
+    Readings {
+        rows: sql_text(format_args!(
+            "SELECT fingerprint, unix_milli AS ts, value AS y, toUInt8(0) AS is_hist, reinterpretAsUInt64(value) = {STALE_NAN_DECIMAL} AS stale
+FROM {samples_from}
+WHERE {samples_org} AND {window} AND {set}
+UNION ALL
+SELECT fingerprint, unix_milli AS ts, 0. AS y, toUInt8(1) AS is_hist, reinterpretAsUInt64(sum) = {STALE_NAN_DECIMAL} AS stale
+FROM {hist_from}
+WHERE {hist_org} AND {window} AND {set}",
+            set = member(Col::Fp, Set::Table(side.table)),
+            samples_from = samples.from(),
+            samples_org = samples.org(),
+            hist_from = hist.from(),
+            hist_org = hist.org(),
+        )),
+        columns: "ts, y, stale, is_hist",
+        histograms: true,
+        built: None,
+    }
+}
+
+/// What a series' readings are taken by, first to last, and the bit each
+/// stands at where they are one number.
+const ORDER: [(&str, u32); 3] = [("ts", 65), (IS_HIST, 64), ("reinterpretAsUInt64(y)", 0)];
+const IS_HIST: &str = "is_hist";
+
+impl Readings {
+    /// [`ORDER`] over the columns it has, each written by `field`.
+    fn order(&self, field: impl Fn(&(&str, u32)) -> String, between: &str) -> String {
+        let fields: Vec<String> = ORDER
+            .iter()
+            .filter(|(column, _)| self.histograms || *column != IS_HIST)
+            .map(field)
+            .collect();
+        fields.join(between)
+    }
+}
+
+/// Each reading with its series' number and the time it holds to,
+/// `cover_end`: its series' next reading or its expiry; past the window's
+/// end, no sooner than its expiry. A series' readings are taken by time, a
+/// histogram after a number, then by the value's bits. A grid of one step has
+/// one window, whose last reading is the answer: only that one is kept.
+fn covered(readings: &Readings, side: &SideSql<'_>, number: &str) -> String {
+    let Readings { rows, columns, .. } = readings;
+    let lookback = side.range_ms;
+    if side.grid.one_step() {
+        let columns_made: String = columns
+            .split(", ")
+            .enumerate()
+            .map(|(at, column)| format!("last.{} AS {column}, ", at + 1))
+            .collect();
+        let latest = readings.order(
+            |(field, bit)| match bit {
+                0 => format!("toUInt128({field})"),
+                _ => format!("bitShiftLeft(toUInt128({field}), {bit})"),
+            },
+            " + ",
+        );
+        return format!(
+            "SELECT {number}, {columns_made}ts + {lookback} AS cover_end
+FROM (
+SELECT fingerprint, argMax(({columns}), {latest}) AS last
+FROM (
+{rows}
+)
+GROUP BY fingerprint
+)"
+        );
+    }
+    let end = range_window(side.grid, lookback).1;
+    let order = readings.order(|(field, _)| field.to_string(), ", ");
+    format!(
+        "SELECT {number}, {columns},
+  least(leadInFrame(ts, 1, toInt64({end}) + {lookback} + 1) OVER (PARTITION BY fingerprint ORDER BY {order}
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), ts + {lookback}) AS cover_end
+FROM (
+{rows}
+)"
+    )
+}
+
+/// The first step at or after `time`; `grid_n` past the grid.
+fn first_step(time: &str) -> String {
+    format!(
+        "toUInt32(least(grid_n, intDiv(greatest({time}, grid_start) - grid_start + grid_step - 1, grid_step)))"
+    )
+}
+
+/// What is gathered of the values `v` at a step, each at its place `ord`, and
+/// the aggregation read from it.
+struct Gather {
+    /// `members`: what is gathered.
+    members: Cow<'static, str>,
+    /// The values of a group's only series in time order, where `members` is
+    /// not that array already.
+    whole: Option<&'static str>,
+    /// `members` of the stretch `r` of a group's only series.
+    one: &'static str,
+    /// `agg`, from `vs`, the members at a step.
+    agg: String,
+    /// `v`, where it is not the reading's.
+    v: Option<&'static str>,
+}
+
+impl Gather {
+    /// `count` and `group` need no value, and `min` and `max` one: the
+    /// extremum of the numbers, or the last member's where there is none.
+    /// Every other aggregation is a fold over the members in their order.
+    fn of(op: RangeAggOp) -> Self {
+        let counted = || Gather {
+            members: Cow::Borrowed("count()"),
+            whole: Some("whole"),
+            one: "toUInt64(1)",
+            agg: format!("  {} AS agg", number_of_members(op, "vs")),
+            v: Some("1."),
+        };
+        let extremum = || Gather {
+            members: Cow::Owned(number_before_nan(op, Members::Rows)),
+            whole: Some("whole"),
+            one: "whole[r[1]]",
+            agg: "  vs AS agg".to_string(),
+            v: None,
+        };
+        match op {
+            RangeAggOp::Count | RangeAggOp::Group => counted(),
+            RangeAggOp::Min | RangeAggOp::Max => extremum(),
+            RangeAggOp::Sum
+            | RangeAggOp::Avg
+            | RangeAggOp::Stddev
+            | RangeAggOp::Stdvar
+            | RangeAggOp::Quantile(_) => Gather {
+                members: Cow::Owned(values_in_order("v", "ord").to_string()),
+                whole: None,
+                one: "[members[r[1]]]",
+                agg: range_agg_expression(op),
+                v: None,
+            },
+        }
+    }
+}
+
+/// A fact the readings tell: the rows that tell it, the step they are at, and
+/// its value.
+struct Fact {
+    row: &'static str,
+    steps: String,
+    value: &'static str,
+}
+
+impl Fact {
+    /// A level's built point, by its run rows; read raw, that the reading at
+    /// a step is a native histogram, but where one counts as a reading.
+    fn of(readings: &Readings, on_histogram: OnHistogram) -> Option<Self> {
+        if readings.built.is_some() {
+            Some(Fact {
+                row: "sn = 0",
+                steps: "[toUInt32(grid_n)]".to_string(),
+                value: "built",
+            })
+        } else if readings.histograms && on_histogram != OnHistogram::Counted {
+            Some(Fact {
+                row: "is_hist",
+                steps: format!("[toUInt32(grid_n + {NODE_HISTOGRAMS})]"),
+                value: "1.",
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// Which series the leaf gives by their stretches: a test of `sn`.
+pub(super) struct Alone<'t> {
+    pub test: &'t str,
+}
+
+/// The leaf: a row a series and step, `(num, step, v)`, `num` the series'
+/// number, and under number 0 the facts its readings tell.
+pub(super) struct Leaf {
+    pub rows: String,
+    /// The value of the facts, at the steps from `grid_n` on, over the rows
+    /// under number 0. A level's built point is an aggregate of them, and
+    /// they have `shard` and `ts` for it.
+    fact: Option<Fact>,
+    pub built: Option<String>,
+}
+
+/// The leaf of one selector, `side`, of `fold`, its series numbered by the
+/// text `number`: its values with the numbers applied, or `v` for each. A
+/// series that `alone` tells is given as a row a stretch: `step`
+/// is [`WHOLE`], and `ord`, elsewhere the series' number, its first step and
+/// the step after its last.
+pub(super) fn leaf(
+    fold: &FoldSql<'_>,
+    side: &SideSql<'_>,
+    number: &str,
+    v: Option<&str>,
+    alone: Option<Alone<'_>>,
+) -> Leaf {
+    let readings = readings(side, fold.hist_samples_table);
+    let fact = Fact::of(&readings, fold.on_histogram);
+    let Stepped { value, kept } = stepped(fold.steps, "y");
+    let value = v.unwrap_or(&value);
+    // A reading that no step has is left out, a run row kept.
+    let mut kept = match (kept, &fact) {
+        (None, _) => "NOT stale".to_string(),
+        (Some(kept), None) => format!("NOT stale AND {kept}"),
+        (Some(kept), Some(fact)) => format!("NOT stale AND ({} OR {kept})", fact.row),
+    };
+    kept.push_str(match readings.built {
+        Some(_) => " AND (sn = 0 OR from_step < to_step)",
+        None => " AND from_step < to_step",
+    });
+    let mut steps: Vec<String> = Vec::new();
+    if let Some(fact) = &fact {
+        steps.push(format!("{}, {}", fact.row, fact.steps));
+    }
+    let ord = match alone {
+        Some(Alone { test }) => {
+            steps.push(format!("{test}, [toUInt32({WHOLE})]"));
+            format!(
+                "if(step < {WHOLE}, toUInt64(sn), bitShiftLeft(toUInt64(from_step), 32) + to_step)"
+            )
+        }
+        None => "toUInt64(sn)".to_string(),
+    };
+    let every = "range(from_step, to_step)";
+    let steps = match steps.len() {
+        0 => every.to_string(),
+        1 => format!("if({}, {every})", steps[0]),
+        _ => format!("multiIf({}, {every})", steps.join(", ")),
+    };
+    // Both facts are told under number 0; a run row has it already.
+    let num = match &fact {
+        Some(_) if readings.histograms => "if(is_hist, 0, sn)",
+        _ => "sn",
+    };
+    let scan = match &readings.built {
+        Some(_) => " shard, ts,",
+        None => "",
+    };
+    Leaf {
+        rows: format!(
+            "SELECT {num} AS num, {value} AS v,{scan}
+  arrayJoin({steps}) AS step,
+  {ord} AS ord
+FROM (
+SELECT *, {from} AS from_step, {to} AS to_step
+FROM (
+{covered}
+)
+WHERE {kept}
+)",
+            from = first_step("ts"),
+            to = first_step("cover_end"),
+            covered = covered(&readings, side, number),
+        ),
+        fact,
+        built: readings.built,
+    }
+}
+
+/// The rows of an aggregation over a plain metric, its series numbered by the
+/// text `number`: a group's points, and
+/// under number 0 the facts its readings tell; and what the statement's head
+/// has for them. Over several steps a group's only series is gathered whole,
+/// its stretches as they are, and sent so ([`Points::Stretches`]).
+pub(super) fn rows(fold: &FoldSql<'_>, number: &str) -> (String, Option<&'static str>) {
+    let gather = Gather::of(fold.op);
+    let alone = (!fold.side.grid.one_step()).then_some(Alone {
+        test: "sizes[grouped[sn]] = 1",
+    });
+    let stretches = alone.is_some();
+    let Leaf { rows, fact, built } = leaf(fold, &fold.side, number, gather.v, alone);
+    let (built, carried) = match &built {
+        Some(built) => (format!("toFloat64({built}) AS built, "), " built,"),
+        None => (String::new(), ""),
+    };
+    let agg = match &fact {
+        Some(fact) => {
+            let own = gather.agg.strip_suffix(" AS agg").expect("it names agg");
+            format!(
+                "{own} AS own,\n  if(gi >= grid_n, {}, own) AS agg",
+                fact.value
+            )
+        }
+        None => gather.agg,
+    };
+    let members = &gather.members;
+    let step = "step AS gi";
+    if !stretches {
+        let groups = by_step(
+            "grouped[num]",
+            step,
+            &format!("{built}{members} AS vs"),
+            &rows,
+            "",
+        );
+        return (sent(Points::Each, &agg, &groups, ""), None);
+    }
+    let (whole, whole_column) = match gather.whole {
+        Some(name) => (
+            name,
+            format!(
+                ",\n    arraySort((x, r) -> r, groupArrayIf(v, step = {WHOLE}), groupArrayIf(ord, step = {WHOLE})) AS {name}"
+            ),
+        ),
+        None => ("members", String::new()),
+    };
+    let gathered = format!(
+        "{built}{members} AS members,
+    arraySort(groupArrayIf(ord, step = {WHOLE})) AS places{whole_column}"
+    );
+    let groups = format!(
+        "  SELECT g,{carried} arrayJoin(if(gi < {WHOLE}, [(gi, toUInt32(gi + 1), members)],
+    arrayMap(r -> (toUInt32(bitShiftRight(places[r[1]], 32)), toUInt32(bitAnd(places[r[-1]], 4294967295)), {one}),
+      arraySplit((i, o, p, x, y) -> bitShiftRight(o, 32) != bitAnd(p, 4294967295) OR reinterpretAsUInt64(x) != reinterpretAsUInt64(y),
+        arrayEnumerate(places), places, arrayShiftRight(places, 1), {whole}, arrayShiftRight({whole}, 1))))) AS piece
+  FROM (
+{by_step}
+  )",
+        one = gather.one,
+        by_step = by_step("grouped[num]", step, &gathered, &rows, ""),
+    );
+    (sent(Points::Stretches, &agg, &groups, ""), Some(SIZES))
+}
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::grouped::{JoinOp, Phi, RangeAggOp, ScalarStep, ScalarSteps};
-    use super::super::grouped::range_agg_expression;
-    use super::super::stages::NODE_HISTOGRAMS;
+    use pulsus_model::Tenant;
 
-    /// The step of a stretch of a group's only series.
-    const WHOLE: u32 = u32::MAX;
+    use super::super::super::grouped::{
+        BuiltLeaves, Grid, JoinOp, LeafValue, Phi, ScalarStep, ScalarSteps,
+    };
+    use super::super::grouped::LevelRead;
+    use super::super::names::TableName;
+    use super::super::stages::fold_statement;
+    use super::*;
+
+    const START: i64 = 1_765_000_000_000;
 
     /// What a statement reads, and at how many steps.
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -17,23 +434,89 @@ mod tests {
         Level(u32, bool),
     }
 
+    /// The aggregate `op` over the series of `list`, read as `at` says.
+    fn fold<'a>(
+        tenant: &'a Tenant,
+        at: At,
+        list: TableName,
+        op: RangeAggOp,
+        steps: &'a ScalarSteps,
+    ) -> FoldSql<'a> {
+        let (points, level) = match at {
+            At::Raw(points) => (points, None),
+            At::Level(points, built) => (points, Some(built)),
+        };
+        let grid = Grid {
+            start_ms: START,
+            step_ms: 60_000,
+            points,
+            later_ms: Some(0),
+        };
+        let window = range_window(grid, 300_000);
+        let side = SideSql {
+            tenant,
+            samples_table: "metric_samples",
+            table: list,
+            value: LeafValue::LastReading,
+            range_ms: 300_000,
+            scale: None,
+            grid,
+            window,
+            level: level.map(|built| LevelRead {
+                use_: pulsus_promql::RollupUse::Last,
+                table: "metric_samples_60s",
+                res_ms: 60_000,
+                served: window,
+                built: built.then_some(BuiltCut {
+                    shard: "_shard_num",
+                    shards: 2,
+                }),
+                markers_hi: window.1,
+            }),
+        };
+        FoldSql {
+            grid,
+            side,
+            pair: None,
+            op,
+            steps,
+            hist_samples_table: "metric_hist_samples",
+            on_histogram: OnHistogram::of(LeafValue::LastReading, op, steps),
+            hist_parts: level.map(|_| "PARTS"),
+            built: BuiltLeaves::of_sides(grid, &[Some(side)]),
+        }
+    }
+
+    fn tenant(name: &'static str) -> Tenant {
+        let header = http::HeaderValue::from_static(name);
+        Tenant::from_header((!name.is_empty()).then_some(&header), false).expect("a tenant")
+    }
+
     /// The statement of `op` over a plain metric of the tenant `org`.
-    fn sql(_org: &'static str, _at: At, _op: RangeAggOp, _steps: &ScalarSteps) -> String {
-        String::new()
+    fn sql(org: &'static str, at: At, op: RangeAggOp, steps: &ScalarSteps) -> String {
+        fold_statement(&fold(&tenant(org), at, TableName::Lhs, op, steps))
     }
 
     /// One selector's part of a statement: the series of the table `list`,
     /// each numbered by the text `number`, those that `alone` tells given by
     /// their stretches.
     struct LeafCase<'t> {
-        list: super::super::names::TableName,
+        list: TableName,
         number: &'t str,
         alone: Option<&'t str>,
     }
 
-    /// The rows of that part alone, read as `at` says.
-    fn leaf_rows(_at: At, case: LeafCase<'_>) -> String {
-        format!("{} {} {:?}", case.list.as_str(), case.number, case.alone)
+    /// The rows of that part alone, read as `at` says, of a fold over
+    /// `ids_lhs`.
+    fn leaf_rows(at: At, case: LeafCase<'_>) -> String {
+        let (tenant, steps) = (tenant(""), ScalarSteps::NONE);
+        let fold = fold(&tenant, at, TableName::Lhs, RangeAggOp::Sum, &steps);
+        let side = SideSql {
+            table: case.list,
+            ..fold.side
+        };
+        let alone = case.alone.map(|test| Alone { test });
+        leaf(&fold, &side, case.number, None, alone).rows
     }
 
     /// `(m > 0.01) * 8`.
@@ -140,7 +623,7 @@ mod tests {
     /// the series of the side it is of.
     #[test]
     fn t_p8a2_4_the_leaf_alone_is_the_folds() {
-        use super::super::names::TableName::{Lhs, Rhs};
+        use TableName::{Lhs, Rhs};
         for at in FORMS {
             let of = |list, number, alone| {
                 let case = LeafCase {

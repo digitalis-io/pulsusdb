@@ -218,13 +218,13 @@ async fn l1_a_future_end_is_answered_as_today() {
                     // P4a-2); in process, exactly the sample read.
                     if ["5", "6"].contains(&qn) {
                         assert_eq!(sent.len(), 1, "{tag}: {sent:#?}");
-                        let listed_grouped = sent[0].contains("'Array(UInt128)') AS fps")
-                            && sent[0].contains("AS gids")
+                        let listed_grouped = sent[0].contains("FROM ids_lhs")
+                            && sent[0].contains("AS grouped")
                             && !sent[0].contains("toUInt8(3) AS arm");
                         let sample_read = sent[0].contains("toUInt8(3) AS arm")
                             && sent[0].contains("fingerprint IN ('")
                             && !sent[0].contains("FROM metric_labels")
-                            && !sent[0].contains("AS gids");
+                            && !sent[0].contains("AS grouped");
                         assert!(
                             if pushed { listed_grouped } else { sample_read },
                             "{tag}: {sent:#?}"

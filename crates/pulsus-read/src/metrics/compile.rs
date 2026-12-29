@@ -1307,32 +1307,21 @@ mod tests {
     /// ```text
     ///   mutation                               query it turns eligible     case
     ///   answer a `quantile` of any number      quantile by (status) (2, m) 1
-    ///   accept ANY child, taking the plan's    max by (status) (abs(m))    3
+    ///   accept ANY child, taking the plan's    max by (status) (abs(m))    2
     ///     single selector
     /// ```
     ///
-    /// **`max by (status) (rate(m[5m]))` is case 2 and no mutation of the
-    /// direct-child check reaches it.** Lifting that check alone leaves it
-    /// declined, because a range selector is refused independently a few
-    /// lines further down — measured in review round 1, where the named
-    /// break stayed green. Two protections decline it and removing one
-    /// changes nothing, so case 2 is kept for the shape it pins and case
-    /// 3 is what the child check is tested by: `abs(…)` is a non-selector
-    /// child whose selector is still a plain INSTANT one, so the child
-    /// check is the only thing declining it.
+    /// `abs(…)` is a non-selector child whose selector is still a plain
+    /// INSTANT one, so the child check is the only thing declining it.
     ///
     /// The flag is ON in the configuration this test builds, so a decline
     /// here is a decline on the query's shape and not on the flag.
     #[test]
     fn every_unpushed_query_keeps_todays_plan_byte_for_byte() {
-        let cases: [(&str, &str); 3] = [
+        let cases: [(&str, &str); 2] = [
             (
                 "quantile by (status) (2, http_requests_total{status=\"500\"})",
                 r#"{"parts":[{"kind":"sql","name":"metric_samples","issue":"once","cut":null,"seed":null,"yields":"candidates"},{"kind":"sql","name":"metric_hist_samples","issue":"once","cut":{"why":"disjoint_sources","sources":["metric_samples","metric_hist_samples"]},"seed":null,"yields":"candidates"},{"kind":"engine","links":[1]}],"links":[{"i":0,"part":0,"stage":"Select(0)","how":"lowered","fidelity":"wider"},{"i":1,"part":2,"stage":"Aggregate(quantile)","how":"residual","why":"not_yet_lowered"}]}"#,
-            ),
-            (
-                "max by (status) (rate(http_requests_total{status=\"500\"}[5m]))",
-                r#"{"parts":[{"kind":"sql","name":"metric_samples","issue":"once","cut":null,"seed":null,"yields":"candidates"},{"kind":"sql","name":"metric_hist_samples","issue":"once","cut":{"why":"disjoint_sources","sources":["metric_samples","metric_hist_samples"]},"seed":null,"yields":"candidates"},{"kind":"engine","links":[1,2]}],"links":[{"i":0,"part":0,"stage":"Select(0)","how":"lowered","fidelity":"wider"},{"i":1,"part":2,"stage":"RangeFn(rate)","how":"residual","why":"not_yet_lowered"},{"i":2,"part":2,"stage":"Aggregate(max)","how":"residual","why":"not_yet_lowered"}]}"#,
             ),
             (
                 "max by (status) (abs(http_requests_total{status=\"500\"}))",
@@ -1359,6 +1348,14 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&shapes[0]).expect("serialize"),
             r#"{"parts":[{"kind":"sql","name":"metric_samples","also_reads":["metric_hist_samples"],"issue":"once","cut":null,"seed":null,"yields":"candidates"}],"links":[{"i":0,"part":0,"stage":"Select(0)","how":"lowered","fidelity":"wider"},{"i":1,"part":0,"stage":"Aggregate(max)","how":"lowered","fidelity":"wider"}]}"#
+        );
+        // One over a range function, too.
+        let shapes =
+            rendered_plan("max by (status) (rate(http_requests_total{status=\"500\"}[5m]))");
+        assert_eq!(shapes.len(), 1);
+        assert_eq!(
+            serde_json::to_string(&shapes[0]).expect("serialize"),
+            r#"{"parts":[{"kind":"sql","name":"metric_samples","also_reads":["metric_hist_samples"],"issue":"once","cut":null,"seed":null,"yields":"candidates"}],"links":[{"i":0,"part":0,"stage":"Select(0)","how":"lowered","fidelity":"wider"},{"i":1,"part":0,"stage":"RangeFn(rate)","how":"lowered","fidelity":"wider"},{"i":2,"part":0,"stage":"Aggregate(max)","how":"lowered","fidelity":"wider"}]}"#
         );
     }
 
@@ -1434,14 +1431,13 @@ mod tests {
     /// change to the eligibility rule reaches these literals.
     fn rendered_plan(query: &str) -> Vec<PlanShape> {
         let plan = planned(query);
-        // Shape B is what reads as runs; a shape-A node (issue #579)
-        // records the sample read, as `exec` does.
+        // An aggregate over one selector is what reads as runs.
         let no_arms = std::collections::HashMap::new();
         let runs: Vec<(SelectorId, usize)> =
             crate::metrics::stage::node_verdicts(&plan, &plan_params(), true, &no_arms)
                 .into_iter()
                 .filter_map(Result::ok)
-                .filter(|node| matches!(node.kind, crate::metrics::stage::Stage::Instant(_)))
+                .filter(|node| matches!(node.kind, crate::metrics::stage::Stage::Fold(_)))
                 .map(|node| (node.selector(), node.self_pos))
                 .collect();
         let mut reads = SelectorReads::empty();

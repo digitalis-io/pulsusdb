@@ -89,7 +89,7 @@ async fn the_cpu_query_answers_identically() {
             routed
                 .stages
                 .iter()
-                .any(|(name, _)| name == "grouped_fetch"),
+                .any(|(name, _)| name == "pushed_aggregate"),
             "the inner count by (cpu) is pushed: {:?}",
             routed.stages
         );
@@ -298,7 +298,7 @@ async fn uncovered_queries_take_todays_route() {
             pushed
                 .stages
                 .iter()
-                .any(|(name, _)| name == "grouped_fetch")
+                .any(|(name, _)| name == "pushed_aggregate")
                 && !pushed
                     .stages
                     .iter()
@@ -447,10 +447,7 @@ fn assert_pushed_any(query: &str, step_ms: i64, routed: &Routed) {
         routed
             .stages
             .iter()
-            .any(
-                |(name, sql)| (name == "grouped_fetch" || name == "pushed_aggregate")
-                    && sql.starts_with("WITH ")
-            ),
+            .any(|(name, sql)| name == "pushed_aggregate" && sql.starts_with("WITH ")),
         "{query} at step {step_ms}: nothing was pushed: {:?}",
         routed.stages
     );
@@ -642,7 +639,7 @@ async fn multi_name_declines_keep_todays_route() {
         pushed
             .stages
             .iter()
-            .any(|(name, _)| name == "grouped_fetch")
+            .any(|(name, _)| name == "pushed_aggregate")
             && !pushed
                 .stages
                 .iter()
@@ -899,9 +896,9 @@ async fn what_a_fold_sees_of_new_series_and_histograms() {
             .stages
             .iter()
             .map(|(name, _)| name.as_str())
-            .filter(|name| name.ends_with("_fetch"))
+            .filter(|name| name.ends_with("_fetch") || *name == "pushed_aggregate")
             .collect();
-        assert_eq!(sent, ["grouped_fetch"], "{query}: {:?}", routed.stages);
+        assert_eq!(sent, ["pushed_aggregate"], "{query}: {:?}", routed.stages);
     }
     harness.finish().await;
 }
@@ -1103,7 +1100,7 @@ async fn equal_time_instant_min_max_agree() {
                 pushed
                     .stages
                     .iter()
-                    .any(|(name, _)| name == "grouped_fetch"),
+                    .any(|(name, _)| name == "pushed_aggregate"),
                 "{query}: the grouped instant read is taken: {:?}",
                 pushed.stages
             );

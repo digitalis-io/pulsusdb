@@ -593,16 +593,6 @@ async fn assert_answers(
     assert_eq!(got, want, "{query} at step {}", params.step_ms);
 }
 
-/// The text after a statement's last `LIMIT`, up to any `FORMAT` clause.
-fn ends_with_limit(sql: &str, limit: u64) -> bool {
-    let body = sql.trim_end();
-    let body = body
-        .rsplit_once("FORMAT ")
-        .map_or(body, |(head, _)| head)
-        .trim_end();
-    body.ends_with(&format!("\nLIMIT {limit}"))
-}
-
 fn reads_label_index(statement: &LoggedStatement) -> bool {
     statement.query.contains("metric_label_index")
 }
@@ -1004,19 +994,8 @@ fn tenant_named(name: &str) -> pulsus_model::Tenant {
     pulsus_model::Tenant::from_header(Some(&header), false).expect("a valid tenant")
 }
 
-/// P4a2: the statements a pushed name-less node sends: one, and on a range
-/// grid where every group holds one series a second, the listed read of the
-/// IDs the first returned.
-fn statements_sent(one_series_a_group: bool, params: &MetricQueryParams) -> usize {
-    if one_series_a_group && params.step_ms > 0 {
-        2
-    } else {
-        1
-    }
-}
-
 /// **P5 (issue #904 part 6): the pushed aggregates over a name-less
-/// selector are one statement each, statement R inside it**, in each
+/// selector are two statements each, its lookup and the fold**, in each
 /// tenant, and answer as the evaluator does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn p5_pushed_aggregates_over_a_name_less_selector() {
@@ -1050,33 +1029,11 @@ async fn p5_pushed_aggregates_over_a_name_less_selector() {
                     .await
                     .unwrap_or_else(|e| panic!("{what}: {e:?}"));
                 let queries: Vec<&str> = statements.iter().map(|s| s.query.as_str()).collect();
-                // A range node's series are looked up first, then folded.
-                let looked_up = case == "rate_by_grp";
-                let want = if looked_up {
-                    2
-                } else {
-                    statements_sent(matches!(case, "count_by_s" | "max_by_s"), &params)
-                };
-                assert_eq!(statements.len(), want, "{what}: {queries:#?}");
-                if looked_up {
-                    assert!(
-                        statements[0].query.contains("\nLIMIT 50001\n")
-                            && statements[1].query.contains(" AS grouped"),
-                        "{what}: {queries:#?}"
-                    );
-                }
+                // The series are looked up first, then folded.
+                assert_eq!(statements.len(), 2, "{what}: {queries:#?}");
                 assert!(
-                    looked_up
-                        || !ends_with_limit(&statements[0].query, 50_001)
-                            && statements[0].query.contains("series_n"),
-                    "{what}: {queries:#?}"
-                );
-                assert!(
-                    looked_up
-                        || statements[1..]
-                            .iter()
-                            .all(|s| s.query.contains("arraySort(groupArray((lo")
-                                && !s.query.contains("series_n")),
+                    statements[0].query.contains("\nLIMIT 50001\n")
+                        && statements[1].query.contains(" AS grouped"),
                     "{what}: {queries:#?}"
                 );
                 assert_eq!(
@@ -1203,22 +1160,11 @@ async fn p6b_pushed_aggregates_over_the_cap() {
         },
     )
     .await;
-    for (query, params, aggregate) in [
-        (
-            r#"count by (grp) ({job="p6"})"#,
-            fx.range(),
-            "GROUP BY gid, run",
-        ),
-        (
-            r#"count by (s) ({job="p6"})"#,
-            fx.instant(),
-            "GROUP BY gid, run",
-        ),
-        (
-            r#"sum(rate({job="p6", s=~"[0-9]"}[5m]))"#,
-            fx.instant(),
-            "AS key",
-        ),
+    // The lookup refuses, so no aggregate is sent.
+    for (query, params) in [
+        (r#"count by (grp) ({job="p6"})"#, fx.range()),
+        (r#"count by (s) ({job="p6"})"#, fx.instant()),
+        (r#"sum(rate({job="p6", s=~"[0-9]"}[5m]))"#, fx.instant()),
     ] {
         let marker = fx.marker().await;
         match run(&capped, query, &params).await {
@@ -1232,9 +1178,7 @@ async fn p6b_pushed_aggregates_over_the_cap() {
         let statements = started_since(&fx, &marker).await;
         assert_eq!(statements.len(), 1, "{query}: {statements:#?}");
         assert!(
-            (aggregate == "AS key" && statements[0].contains("\nLIMIT 6\n")
-                || statements[0].contains("series_n <= 5"))
-                && statements[0].contains(aggregate),
+            statements[0].contains("\nLIMIT 6\n") && statements[0].contains("AS key"),
             "{query}: {statements:#?}"
         );
     }
@@ -1244,8 +1188,8 @@ async fn p6b_pushed_aggregates_over_the_cap() {
 /// **P5c (issue #904 part 6): the rows charged are today's**: a pushed
 /// node is charged its runs, one unit a run, whatever its series per
 /// group (issue #989 step P4a-2: no node is declined for few series a
-/// group). Each answers at its count and refuses one below, in one
-/// statement; a declined node's charge equals the unpushed read's.
+/// group). Each answers at its count and refuses one below, in two
+/// statements; a declined node's charge equals the unpushed read's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn p6c_charges_are_todays() {
     skip_unless_live!();
@@ -1323,12 +1267,7 @@ async fn p6c_charges_are_todays() {
                 }
                 if push {
                     let statements = started_since(&fx, &marker).await;
-                    let want = if query.starts_with("sum by (grp) (rate(") {
-                        2
-                    } else {
-                        statements_sent(query == r#"count by (s) ({job="p6"})"#, &params)
-                    };
-                    assert_eq!(statements.len(), want, "{what}: {statements:#?}");
+                    assert_eq!(statements.len(), 2, "{what}: {statements:#?}");
                 }
             }
         }
@@ -1376,7 +1315,8 @@ async fn p6c_charges_are_todays() {
             }
         }
         let statements = started_since(&fx, &marker).await;
-        assert_eq!(statements.len(), 1, "{query} at {cap}: {statements:#?}");
+        // The lookup, then the fold.
+        assert_eq!(statements.len(), 2, "{query} at {cap}: {statements:#?}");
     }
 
     // Review r2, note 1: over a range, a pushed node of multi-series groups
@@ -1417,7 +1357,8 @@ async fn p6c_charges_are_todays() {
             }
         }
         let statements = started_since(&fx, &marker).await;
-        assert_eq!(statements.len(), 1, "{query} at {cap}: {statements:#?}");
+        // The lookup, then the fold.
+        assert_eq!(statements.len(), 2, "{query} at {cap}: {statements:#?}");
     }
     fx.finish().await;
 }
@@ -1460,7 +1401,7 @@ async fn p11_an_instant_run_ends_at_a_stale_marker() {
         let off = run(&fx.unpushed, query, &params)
             .await
             .unwrap_or_else(|e| panic!("{query}: {e:?}"));
-        assert_eq!(statements.len(), 1, "{query}");
+        assert_eq!(statements.len(), 2, "{query}");
         assert_eq!(
             canonical_ordered(&on.result),
             canonical_ordered(&off.result),

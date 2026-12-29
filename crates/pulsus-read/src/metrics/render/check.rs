@@ -950,12 +950,10 @@ mod tests {
             "))), 0)",
         );
         // A pair at a level: its own histograms' count, and its leaf.
-        let own = "unix_milli > 1764991860000 AND unix_milli <= 1765000000000";
-        let own_at = s11.find(own).expect("case 11's own count");
-        let own_from = s11[..own_at]
-            .rfind("FROM metric_hist_samples")
-            .expect("its FROM");
-        let own_lost = first(&s11, &format!(" AND {own}"), "");
+        let own_from = at(&s11, "FROM metric_hist_samples");
+        let own_at = own_from + at(&s11[own_from..], " AND unix_milli > ");
+        let own_end = own_at + at(&s11[own_at..], ")");
+        let own_lost = format!("{}{}", &s11[..own_at], &s11[own_end..]);
         let leaf_from = s11
             .find("FROM metric_samples_720s")
             .expect("case 11's leaf");

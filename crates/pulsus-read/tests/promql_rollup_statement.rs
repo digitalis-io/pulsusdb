@@ -21,7 +21,9 @@ use futures::StreamExt;
 use pulsus_clickhouse::{ChClient, Idempotency, QuerySettings, Row};
 use pulsus_model::{Fingerprint, Tenant};
 use pulsus_promql::Grouping;
-use pulsus_read::metrics::grouped::{BuiltLeaves, Grid, PushedRangeFn, RangeAggOp};
+use pulsus_read::metrics::grouped::{
+    BuiltLeaves, Grid, LeafShape, LeafValue, OnHistogram, PushedRangeFn, RangeAggOp,
+};
 use pulsus_read::metrics::render::grouped::{BuiltCut, LevelRead, SideSql, range_agg_expression};
 use pulsus_read::metrics::render::names::{self, Set};
 use pulsus_read::metrics::render::routed::hist_part;
@@ -527,10 +529,33 @@ fn cases() -> Vec<(Case, usize)> {
     out
 }
 
+/// What numbers the series of an aggregate of `grouping`.
+fn numbered(grouping: Option<Grouping>) -> LeafShape {
+    LeafShape {
+        op: RangeAggOp::Sum,
+        steps: pulsus_read::metrics::grouped::ScalarSteps::NONE,
+        value: LeafValue::Window(PushedRangeFn::Rate),
+        selector: 0,
+        metric_name: None,
+        grouping,
+        grid: Grid {
+            start_ms: 0,
+            step_ms: 1,
+            points: 1,
+            later_ms: Some(0),
+        },
+        range_ms: 0,
+        scale: None,
+        expr_pos: 0,
+        arm: pulsus_read::metrics::grouped::Arm::Raw,
+    }
+}
+
 /// One case as stages (issue #989 step P8a), and its series.
 fn staged(fx: &Fixture, case: &Case) -> (String, SeriesTable) {
     let tenant = Tenant::from_header(None, false).expect("the empty tenant");
-    let mut table = Numbering::new(case.grouping.as_ref(), 0);
+    let shape = numbered(case.grouping.clone());
+    let mut table = Numbering::new(&shape, 0);
     for &number in &case.series {
         let values = [
             ((number / 8) % 16).to_string(),
@@ -558,7 +583,6 @@ fn staged(fx: &Fixture, case: &Case) -> (String, SeriesTable) {
         start_ms: start,
         step_ms: case.step,
         points: case.points,
-        lookback_ms: 300_000,
         later_ms: Some(0),
     };
     let text = stages::fold_statement(&stages::FoldSql {
@@ -567,7 +591,7 @@ fn staged(fx: &Fixture, case: &Case) -> (String, SeriesTable) {
             tenant: &tenant,
             samples_table: "metric_samples",
             table: names::TableName::Lhs,
-            func: case.func,
+            value: LeafValue::Window(case.func),
             range_ms: case.range,
             scale: case.scale,
             grid,
@@ -587,6 +611,7 @@ fn staged(fx: &Fixture, case: &Case) -> (String, SeriesTable) {
         pair: None,
         op: case.op,
         steps: &pulsus_read::metrics::grouped::ScalarSteps::NONE,
+        on_histogram: OnHistogram::ReadIn,
         hist_samples_table: &format!("metric_hist_samples{suffix}"),
         hist_parts: Some(&hist_parts),
         built: BuiltLeaves::of([window.0].into_iter().filter(|_| case.points > 1)),
@@ -676,7 +701,7 @@ async fn t_p8a_3_the_fold_answers_as_the_level_statement() {
                     failures.push(format!("{tag}: points out of order"));
                 }
                 if row.sn > 0 {
-                    let group = group_text(&table.group(row.sn).0);
+                    let group = group_text(&table.group(row.sn).0.0);
                     group_rows += row.points.len();
                     told.extend(
                         row.points
@@ -916,13 +941,13 @@ async fn l4_every_statement_folds_its_members_in_id_order() {
         start_ms: start,
         step_ms: step,
         points: 51,
-        lookback_ms: 300_000,
         later_ms: Some(0),
     };
     let fold =
         "  arraySum(arrayMap((x, j) -> round(x) * pow(10, j - 1), vs, arrayEnumerate(vs))) AS agg";
     let sum = range_agg_expression(RangeAggOp::Sum);
-    let mut table = Numbering::new(None, ids.len());
+    let shape = numbered(None);
+    let mut table = Numbering::new(&shape, ids.len());
     for (fp, i) in ids.iter().rev() {
         table.meet(
             "",
@@ -938,7 +963,7 @@ async fn l4_every_statement_folds_its_members_in_id_order() {
             tenant: &tenant,
             samples_table: "metric_samples",
             table: names::TableName::Lhs,
-            func: PushedRangeFn::Rate,
+            value: LeafValue::Window(PushedRangeFn::Rate),
             range_ms: step,
             scale: None,
             grid,
@@ -958,6 +983,7 @@ async fn l4_every_statement_folds_its_members_in_id_order() {
         pair: None,
         op: RangeAggOp::Sum,
         steps: &pulsus_read::metrics::grouped::ScalarSteps::NONE,
+        on_histogram: OnHistogram::ReadIn,
         hist_samples_table: "metric_hist_samples",
         hist_parts: Some(&hist_parts),
         built: BuiltLeaves::of([window.0].into_iter()),

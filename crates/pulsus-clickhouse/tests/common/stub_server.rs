@@ -654,7 +654,8 @@ fn fold_reply(query: &str, reply: Reply) -> Reply {
         _ => return reply,
     };
     let names: Vec<&str> = columns.iter().map(|(name, _)| *name).collect();
-    if names != ["gid", "gi", "agg"] || !query.contains(" AS grouped") {
+    let told = names == ["gid", "gi", "agg"] || names.contains(&"gi_start");
+    if !told || !query.contains(" AS grouped") {
         return reply;
     }
     let points: u32 = query
@@ -681,6 +682,55 @@ fn fold_reply(query: &str, reply: Reply) -> Reply {
     let mut groups: std::collections::BTreeMap<Key, Points> = Default::default();
     let mut facts = Vec::new();
     let mut rest = rows.as_slice();
+    if names.contains(&"gi_start") {
+        // Rows of runs, `arm` first at a level: 5 a run, 0 the built time, 4
+        // the histograms any selector met. A run whose steps are several is
+        // its first and "holds to its last" (issue #989 step P8a2).
+        let mut numbers: std::collections::BTreeMap<u32, Points> = Default::default();
+        let mut own_histograms = 0u32;
+        while !rest.is_empty() {
+            let arm = match names[0] {
+                "arm" => take(&mut rest, 1)[0],
+                _ => 5,
+            };
+            let mut four = || u32::from_le_bytes(take(&mut rest, 4).try_into().expect("4"));
+            let (gid, start, end) = (four(), four(), four());
+            let agg = match columns.iter().find(|(name, _)| *name == "agg") {
+                Some((_, "UInt32")) => f64::from(four()),
+                _ => f64::from_le_bytes(take(&mut rest, 8).try_into().expect("8")),
+            };
+            let flags = match names.contains(&"flags") {
+                true => take(&mut rest, 1)[0],
+                false => 1,
+            };
+            let histograms = match names.contains(&"t") {
+                true => i64::from_le_bytes(take(&mut rest, 8).try_into().expect("8")),
+                false => 0,
+            };
+            match arm {
+                0 => facts.push((points, agg)),
+                4 if histograms > 0 => facts.push((points + 2, histograms as f64)),
+                5 => {
+                    own_histograms += u32::from(flags & 2 != 0);
+                    if flags & 1 != 0 {
+                        let of = numbers.entry(gid + 1).or_default();
+                        of.push((start, agg));
+                        if end > start {
+                            of.push(((1 << 31) | end, agg));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if own_histograms > 0 {
+            facts.push((points + 1, f64::from(own_histograms)));
+        }
+        if !facts.is_empty() {
+            numbers.insert(0, facts);
+        }
+        return runs_reply(numbers);
+    }
     while !rest.is_empty() {
         let pairs = len(&mut rest);
         let mut text = || {
@@ -705,24 +755,29 @@ fn fold_reply(query: &str, reply: Reply) -> Reply {
             _ => groups.entry(gid).or_default().push((gi, agg)),
         }
     }
+    let mut numbers: std::collections::BTreeMap<u32, Points> = Default::default();
+    if !facts.is_empty() {
+        numbers.insert(0, facts);
+    }
+    for (at, mut points) in groups.into_values().enumerate() {
+        if !points.is_empty() {
+            points.sort_by_key(|(gi, _)| *gi);
+            numbers.insert(at as u32 + 1, points);
+        }
+    }
+    runs_reply(numbers)
+}
+
+/// The rows of an aggregate's statement: a number and its points.
+fn runs_reply(numbers: std::collections::BTreeMap<u32, Points>) -> Reply {
     let mut out = Vec::new();
-    let mut row = |number: u32, at: &[(u32, f64)]| {
+    for (number, points) in &numbers {
         out.extend_from_slice(&number.to_le_bytes());
-        out.extend_from_slice(&varint(at.len()));
-        for (gi, agg) in at {
+        out.extend_from_slice(&varint(points.len()));
+        for (gi, agg) in points {
             out.extend_from_slice(&gi.to_le_bytes());
             out.extend_from_slice(&agg.to_le_bytes());
         }
-    };
-    if !facts.is_empty() {
-        row(0, &facts);
-    }
-    for (at, points) in groups.values_mut().enumerate() {
-        if points.is_empty() {
-            continue;
-        }
-        points.sort_by_key(|(gi, _)| *gi);
-        row(at as u32 + 1, points);
     }
     Reply::Rows(
         vec![

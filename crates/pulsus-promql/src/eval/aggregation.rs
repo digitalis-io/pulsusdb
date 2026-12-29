@@ -45,12 +45,27 @@ struct GroupKey {
 }
 
 impl GroupKey {
-    /// Deterministic iteration/output order: non-name labels first, the
-    /// name channel as tie-break — the same `(labels, metric_name)`
-    /// convention as the range accumulator's sort (`eval/mod.rs`).
+    /// Its place among the groups of an answer ([`group_order`]).
     fn output_cmp(&self, other: &Self) -> Ordering {
-        (&self.labels, &self.name).cmp(&(&other.labels, &other.name))
+        group_order(self.labels.cmp(&other.labels), || {
+            self.name.cmp(&other.name)
+        })
     }
+}
+
+/// The order an aggregate's groups are answered in: by their labels, then by
+/// the metric's name, which a group has under `by (__name__)` alone. The one
+/// place that says so, for the evaluator and for the numbers a statement's
+/// groups are given; `labels` and `names` compare two groups' own.
+pub fn group_order(labels: Ordering, names: impl FnOnce() -> Ordering) -> Ordering {
+    labels.then_with(names)
+}
+
+/// [`group_order`] of two groups' samples.
+fn sample_order(one: &InstantSample, other: &InstantSample) -> Ordering {
+    group_order(one.labels.cmp(&other.labels), || {
+        one.metric_name.cmp(&other.metric_name)
+    })
 }
 
 /// Computes the sample's [`GroupKey`] under `grouping`:
@@ -782,7 +797,7 @@ fn aggregate_reduce(
     // Deterministic output order (HashMap iteration order is not stable) —
     // not a correctness requirement, but keeps callers/tests from having
     // to sort themselves.
-    out.sort_by(|a, b| (&a.labels, &a.metric_name).cmp(&(&b.labels, &b.metric_name)));
+    out.sort_by(sample_order);
     out
 }
 
@@ -1077,7 +1092,7 @@ pub fn count_values(
             h: None,
         })
         .collect();
-    out.sort_by(|a, b| (&a.labels, &a.metric_name).cmp(&(&b.labels, &b.metric_name)));
+    out.sort_by(sample_order);
     out
 }
 

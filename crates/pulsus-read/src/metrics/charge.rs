@@ -9,7 +9,6 @@
 //! [`Metered::take`] for its class, which charges where the base charged.
 
 use super::exec::{SampleBudget, StatementGuard, StatementProbe};
-use super::grouped_rows::{GroupedCountRow, GroupedRunRow};
 use super::render::check::{Breach, Rule, UNCHECKED};
 use super::rollup::RoutedRow;
 use super::sample_rows::{LabelledPairedRow, MultiHistSampleRow, MultiSampleRow, PairedSampleRow};
@@ -33,13 +32,8 @@ pub(super) enum ChargeRule {
     Routed,
     /// A routed statement read again raw: its raw samples.
     RoutedRaw,
-    /// Statement R's runs: one unit a run (issue #989 step P4a).
-    MemRuns,
     /// The merged listed read: each delivered copy, by its `CopyCharger`.
     PerCopy,
-    /// P4b: a level node's runs, one unit a run; never its built point or
-    /// `hist_n` row.
-    LevelRuns,
     /// An aggregate's statement written from its stages: one unit a run,
     /// none for a fact (issue #989 step P8a).
     Runs,
@@ -171,7 +165,7 @@ fn not_taken(rule: ChargeRule, row: &str) -> ReadError {
     }
 }
 
-/// A labelled read's or statement R's row, by what it is.
+/// A labelled read's row, by what it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LabelledClass {
     /// Arm 4: the count of series IDs, in `t`.
@@ -180,12 +174,6 @@ pub(super) enum LabelledClass {
     Label,
     /// A sample row.
     Sample,
-    /// Arm 6: statement R's sentinel.
-    Sentinel,
-    /// Arm 5: a run.
-    Run,
-    /// Any other row on statement R's route.
-    Unexpected,
 }
 
 /// A labelled read's row: arm 4 counts the series IDs, arm 2 is a label
@@ -198,40 +186,6 @@ pub(super) fn labelled_read_class(row: &LabelledPairedRow) -> LabelledClass {
     }
 }
 
-/// P4b: a level node's row, by what it is.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) enum LevelClass {
-    /// Arm 5: a run.
-    Run,
-    /// Arm 0: the built point the scan observed.
-    Built(i64),
-    /// Arm 4: `hist_n`.
-    HistN(i64),
-    /// Any other row.
-    Unexpected,
-}
-
-/// P4b: a level node's row: arm 5 a run, arm 0 the built point (in `agg`),
-/// arm 4 `hist_n`.
-pub(super) fn level_class(row: &super::grouped_rows::LevelRunRow) -> LevelClass {
-    match row.arm {
-        5 => LevelClass::Run,
-        0 => LevelClass::Built(row.agg as i64),
-        4 => LevelClass::HistN(row.hist_n),
-        _ => LevelClass::Unexpected,
-    }
-}
-
-/// Statement R's row: arm 6 is the sentinel, arm 5 a run; anything else
-/// does not belong on the route.
-pub(super) fn mem_runs_class(row: &LabelledPairedRow) -> LabelledClass {
-    match row.arm {
-        6 => LabelledClass::Sentinel,
-        5 => LabelledClass::Run,
-        _ => LabelledClass::Unexpected,
-    }
-}
-
 impl Metered for LabelledPairedRow {
     type Class = LabelledClass;
     fn take(&self, meter: &mut Meter<'_>) -> Result<LabelledClass, ReadError> {
@@ -239,16 +193,6 @@ impl Metered for LabelledPairedRow {
             ChargeRule::SampleArms => {
                 let class = labelled_read_class(self);
                 if class == LabelledClass::Sample {
-                    meter
-                        .budget
-                        .charge_one()
-                        .map_err(ReadError::QueryTooBroad)?;
-                }
-                Ok(class)
-            }
-            ChargeRule::MemRuns => {
-                let class = mem_runs_class(self);
-                if class == LabelledClass::Run {
                     meter
                         .budget
                         .charge_one()
@@ -278,25 +222,6 @@ impl Metered for super::grouped_rows::RunsRow {
                 Ok(class)
             }
             rule => Err(not_taken(rule, "a row of runs")),
-        }
-    }
-}
-
-impl Metered for super::grouped_rows::LevelRunRow {
-    type Class = LevelClass;
-    fn take(&self, meter: &mut Meter<'_>) -> Result<LevelClass, ReadError> {
-        match meter.rule {
-            ChargeRule::LevelRuns => {
-                let class = level_class(self);
-                if class == LevelClass::Run {
-                    meter
-                        .budget
-                        .charge_one()
-                        .map_err(ReadError::QueryTooBroad)?;
-                }
-                Ok(class)
-            }
-            rule => Err(not_taken(rule, "a level run row")),
         }
     }
 }
@@ -350,12 +275,7 @@ macro_rules! every_row {
         }
     )*};
 }
-every_row!(
-    MultiSampleRow,
-    MultiHistSampleRow,
-    GroupedRunRow,
-    GroupedCountRow
-);
+every_row!(MultiSampleRow, MultiHistSampleRow);
 
 /// Issue #989 step 5.1, tests only: the rows each charged drain takes,
 /// counted for the statement probe its statement entered.
@@ -941,18 +861,6 @@ mod tests {
                 (Sample, 1),
                 (IdCount(9), 0)
             ]
-        );
-        // Statement R's runs (T-P4a-6): one unit a run, whatever its
-        // index or marker.
-        let rows = vec![
-            labelled(6, 3, 2.0, Some("[]")),
-            labelled(5, 10 << 32, 7.0, Some("")),
-            labelled(5, 1 << 32, 1.0, Some("raw")),
-            labelled(5, 1 << 32, 1.0, Some("")),
-        ];
-        assert_eq!(
-            takes(ChargeRule::MemRuns, &rows),
-            vec![(Sentinel, 0), (Run, 1), (Run, 1), (Run, 1)]
         );
         // The routed read, and the read again raw by `Again::charge()`.
         let rows = vec![

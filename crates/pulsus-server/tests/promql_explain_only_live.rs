@@ -612,24 +612,18 @@ async fn explain_only_lists_what_the_plain_run_sends_and_sends_nothing() {
     assert_eq!(undetermined(&e6), Vec::<String>::new());
     assert!(e6["routing"].is_object(), "{e6}");
 
-    // L10, issue #904 part 6: a pushed aggregate over a name-less
-    // selector is one statement, statement R inside it.
+    // L10: an aggregate over a name-less selector sends its lookup, then the
+    // node; the listing is the lookup, whose rows decide the node.
     let e10 = explain_of(l10.status, &l10.body);
     let p10 = s.query("ta914", r#"count({job="api"})"#, t, &[]);
     assert_eq!(p10.status, 200, "{}", p10.body);
     let plain10 = plain_statements(&db, &p10.id()).await;
-    assert_eq!(plain10.len(), 1, "L10's plain run: {plain10:?}");
+    assert_eq!(plain10.len(), 2, "L10's plain run: {plain10:?}");
     check_s("L10", &listed(&e10), &l10.id(), &plain10, &p10.id(), 1);
-    let resolution = e10["stages"]
-        .as_array()
-        .expect("stages")
-        .iter()
-        .find(|st| st["name"] == "series_resolution")
-        .unwrap_or_else(|| panic!("a series_resolution stage: {e10}"))
-        .clone();
+    assert!(listed(&e10)[0].sql.contains("\nLIMIT 50001"), "{e10}");
     assert_eq!(
-        resolution["sql"].as_str(),
-        Some("label index: read in the pushed statement (name-less selector, cap 50000)"),
+        undetermined(&e10),
+        ["statements after these depend on their rows"],
         "{e10}"
     );
 

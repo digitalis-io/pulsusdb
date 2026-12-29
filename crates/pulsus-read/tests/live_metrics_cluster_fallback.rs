@@ -1582,13 +1582,9 @@ async fn a_pushed_name_less_aggregate_over_two_shards() {
                 ),
             )
             .await;
-            // P8a: a range node's series are looked up first; one over the
-            // cap sends the lookup alone.
-            let want = if query.starts_with("sum(") && got.is_ok() {
-                2
-            } else {
-                1
-            };
+            // A node's series are looked up first; one over the cap sends the
+            // lookup alone.
+            let want = if got.is_ok() { 2 } else { 1 };
             assert_eq!(sent, want, "{query}: the request's statements");
             got.map(|(result, _)| result)
         }

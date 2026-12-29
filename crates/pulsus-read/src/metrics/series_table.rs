@@ -5,8 +5,9 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use pulsus_model::Fingerprint;
-use pulsus_promql::{Grouping, KeptLabels, Labels};
+use pulsus_promql::{Grouping, KeptLabels, Labels, group_order};
 
+use super::grouped::{LeafShape, by_name};
 use super::pair_table::{NumberedSide, PairTable, SideNumbering, SideRule};
 
 /// A leaf's series numbered from 1 in the order the evaluator adds them
@@ -63,7 +64,8 @@ impl GroupKey {
         GroupKey(both.into())
     }
 
-    /// Names and values in turn.
+    /// Names and values in turn, then, for a group that keeps its series'
+    /// metric name, `""` and that name: no label is named `""`.
     fn texts(&self) -> impl Iterator<Item = &str> {
         let mut rest = &self.0[..];
         std::iter::from_fn(move || {
@@ -74,31 +76,43 @@ impl GroupKey {
         })
     }
 
+    /// The two of a pair, the metric's name the last, its label `""`.
     fn pairs(&self) -> impl Iterator<Item = (&str, &str)> {
         let mut texts = self.texts();
         std::iter::from_fn(move || Some((texts.next()?, texts.next()?)))
     }
 
-    /// [`Labels`]' own order.
+    /// The labels alone, each with its value.
+    fn label_pairs(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.pairs().take_while(|(label, _)| !label.is_empty())
+    }
+
+    /// The metric's name, where the group keeps it.
+    fn name(&self) -> Option<&str> {
+        let mut pairs = self.pairs();
+        pairs.find_map(|(label, value)| label.is_empty().then_some(value))
+    }
+
+    /// The evaluator's order of the groups.
     pub(super) fn order(&self, other: &Self) -> Ordering {
-        self.texts().cmp(other.texts())
+        group_order(self.label_pairs().cmp(other.label_pairs()), || {
+            self.name().cmp(&other.name())
+        })
     }
 
     pub(super) fn labels(&self) -> Labels {
-        let pairs = self.pairs();
-        Labels::from_vec(
-            pairs
-                .map(|(name, value)| (name.to_string(), value.to_string()))
-                .collect(),
-        )
+        let labels = self
+            .label_pairs()
+            .map(|(label, value)| (label.to_string(), value.to_string()));
+        Labels::from_vec(labels.collect())
     }
 }
 
-/// What a selector's series are numbered for: an aggregate over it alone, by
-/// its clause, or one side of a pair (issue #989 step P8b).
+/// What a selector's series are numbered for: an aggregate over it alone, or
+/// one side of a pair (issue #989 step P8b).
 #[derive(Debug, Clone, Copy)]
 pub enum Wanted<'g> {
-    Group(Option<&'g Grouping>),
+    Group(&'g LeafShape),
     Side(SideRule<'g>),
 }
 
@@ -106,7 +120,7 @@ impl<'g> Wanted<'g> {
     /// The labels a lookup of the series has to return; `None` for none.
     pub fn looked_up(&self) -> Option<Cow<'g, Grouping>> {
         match self {
-            Wanted::Group(clause) => clause.map(Cow::Borrowed),
+            Wanted::Group(shape) => shape.grouping.as_ref().map(Cow::Borrowed),
             Wanted::Side(rule) => Some(Cow::Owned(rule.looked_up())),
         }
     }
@@ -114,7 +128,7 @@ impl<'g> Wanted<'g> {
     /// The numbering of about `series` series.
     pub fn numbering(self, series: usize) -> Meeting<'g> {
         match self {
-            Wanted::Group(clause) => Meeting::Group(Numbering::new(clause, series)),
+            Wanted::Group(shape) => Meeting::Group(Numbering::new(shape, series)),
             Wanted::Side(rule) => Meeting::Side(SideNumbering::new(rule, series)),
         }
     }
@@ -210,11 +224,12 @@ impl NodeSeries {
         }
     }
 
-    /// The labels of the group numbered `number`.
-    pub fn group(&self, number: u32) -> Labels {
+    /// The labels of the group numbered `number`, and its series' metric name
+    /// where the group keeps it, as no pair's does.
+    pub fn group(&self, number: u32) -> (Labels, Option<String>) {
         match self {
             NodeSeries::One(table) => table.group(number),
-            NodeSeries::Pair(pair) => pair.group(number),
+            NodeSeries::Pair(pair) => (pair.group(number), None),
         }
     }
 
@@ -233,6 +248,11 @@ impl NodeSeries {
 /// and only their groups' labels are kept.
 pub struct Numbering<'g> {
     kept: KeptLabels<'g>,
+    /// Whether a group has its series' metric name.
+    keeps_name: bool,
+    /// The one metric every series is of, where the selector names it: a list
+    /// or a lookup by name hands none on.
+    one_name: Option<&'g str>,
     seen: HashMap<GroupKey, u32>,
     /// The key of the series being met.
     key: Vec<u8>,
@@ -242,9 +262,13 @@ pub struct Numbering<'g> {
 }
 
 impl<'g> Numbering<'g> {
-    pub fn new(grouping: Option<&'g Grouping>, series: usize) -> Self {
+    /// Room for `series` of the aggregate `shape`.
+    pub fn new(shape: &'g LeafShape, series: usize) -> Self {
+        let grouping = shape.grouping.as_ref();
         Numbering {
             kept: KeptLabels::of(grouping),
+            keeps_name: by_name(grouping),
+            one_name: shape.metric_name.as_deref(),
             seen: HashMap::new(),
             key: Vec::new(),
             rows: Vec::with_capacity(series),
@@ -252,17 +276,23 @@ impl<'g> Numbering<'g> {
         }
     }
 
-    /// One series, its labels sorted by name, as a series' stored labels are.
+    /// One series, its labels sorted by name, as a series' stored labels are;
+    /// `name` is its metric's, or anything where the selector names one.
     pub fn meet<'l>(
         &mut self,
         name: &str,
         id: Fingerprint,
         labels: impl Iterator<Item = (&'l str, &'l str)>,
     ) {
+        let name = self.one_name.unwrap_or(name);
         self.key.clear();
         for (label, value) in labels.filter(|(label, _)| self.kept.keeps(label)) {
             GroupKey::put(&mut self.key, label);
             GroupKey::put(&mut self.key, value);
+        }
+        if self.keeps_name {
+            GroupKey::put(&mut self.key, "");
+            GroupKey::put(&mut self.key, name);
         }
         let group = GroupKey::number(&mut self.seen, &self.key);
         // A metric's series arrive together.
@@ -313,9 +343,11 @@ impl SeriesTable {
         .into_table(name.to_string())
     }
 
-    /// The labels of the group numbered `number`.
-    pub fn group(&self, number: u32) -> Labels {
-        self.groups[number as usize - 1].labels()
+    /// The labels of the group numbered `number`, and its series' metric name
+    /// where the group keeps it.
+    pub fn group(&self, number: u32) -> (Labels, Option<String>) {
+        let group = &self.groups[number as usize - 1];
+        (group.labels(), group.name().map(str::to_string))
     }
 
     pub fn len(&self) -> usize {
@@ -341,17 +373,18 @@ mod tests {
     #[allow(clippy::type_complexity)]
     fn numbered(
         grouping: &Grouping,
-        _own: Option<&str>,
+        own: Option<&str>,
         met: &[(&str, u128, &str)],
     ) -> (Vec<Fingerprint>, Vec<u32>, Vec<(Labels, Option<String>)>) {
-        let mut numbering = Numbering::new(Some(grouping), 0);
+        let shape = LeafShape::for_test(Some(grouping), own);
+        let mut numbering = Numbering::new(&shape, 0);
         for (name, id, value) in met {
             let pairs = [("i", *value)];
             numbering.meet(name, Fingerprint::from_raw(*id), pairs.into_iter());
         }
         let table = numbering.finish();
-        let groups = (1..=table.groups.len() as u32).map(|number| (table.group(number), None));
-        let groups = groups.collect();
+        let numbers = 1..=table.groups.len() as u32;
+        let groups = numbers.map(|number| table.group(number)).collect();
         (table.ids, table.grouped, groups)
     }
 
@@ -425,7 +458,8 @@ mod tests {
                 ["x", "y"].map(|value| labels(&[("job", value)])).to_vec(),
             ),
         ] {
-            let mut numbering = Numbering::new(grouping, 0);
+            let shape = LeafShape::for_test(grouping, None);
+            let mut numbering = Numbering::new(&shape, 0);
             for (name, id, pairs) in &met {
                 numbering.meet(name, Fingerprint::from_raw(*id), pairs.iter().copied());
             }
@@ -468,7 +502,8 @@ mod tests {
             ),
             (Some(clause(true, &[])), format!("{written} NOT IN (), kv)")),
         ] {
-            let mut numbering = Numbering::new(grouping.as_ref(), 0);
+            let shape = LeafShape::for_test(grouping.as_ref(), None);
+            let mut numbering = Numbering::new(&shape, 0);
             let mut want = Vec::new();
             for (at, pairs) in series.iter().enumerate() {
                 numbering.meet(
@@ -481,7 +516,7 @@ mod tests {
                 );
             }
             let table = numbering.finish();
-            let got: Vec<Labels> = table.grouped.iter().map(|at| table.group(*at)).collect();
+            let got: Vec<Labels> = table.grouped.iter().map(|at| table.group(*at).0).collect();
             assert_eq!(got, want, "{grouping:?}");
             want.sort();
             want.dedup();

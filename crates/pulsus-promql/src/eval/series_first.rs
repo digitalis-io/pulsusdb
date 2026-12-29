@@ -29,7 +29,7 @@ use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
 
 use super::aggregation::{
-    AvgFold, CountFold, Fold, GroupFold, MaxFold, MinFold, SumFold, group_key_of,
+    AvgFold, CountFold, Fold, GroupFold, MaxFold, MinFold, SumFold, group_key_of, group_order,
 };
 use super::hist_range_fns::{self, OverTimeValue, RangeValue, RangeWindow};
 use super::{
@@ -490,7 +490,9 @@ fn aggregate_with<A: Fold>(
     drop(index);
     // Group keys are distinct, so one sort puts every step's vector in
     // `aggregate_reduce`'s `(labels, metric_name)` order.
-    groups.sort_unstable_by(|a, b| (&a.labels, &a.name).cmp(&(&b.labels, &b.name)));
+    groups.sort_unstable_by(|one, other| {
+        group_order(one.labels.cmp(&other.labels), || one.name.cmp(&other.name))
+    });
     let drop_name = func.drops_name();
     let mut outer: Vec<Vec<InstantSample>> = Vec::with_capacity(steps);
     let mut outer_charged = 0usize;

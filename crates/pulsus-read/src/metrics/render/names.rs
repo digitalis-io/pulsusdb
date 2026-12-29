@@ -235,8 +235,6 @@ pub enum Form {
     /// Issue #989 step 6.3a: an array declared once and read by name:
     /// the merged read's `ids<w>`, the grouped read's `fps`.
     Array,
-    /// Issue #989 step 6.3a: statement R inside a scalar tuple.
-    Tuple,
     /// P3b: the external table `name`, sent beside the statement.
     Table {
         name: TableName,
