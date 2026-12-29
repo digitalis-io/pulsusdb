@@ -246,6 +246,36 @@ impl Stage {
         let params = asked.params;
         let instant = params.step_ms == 0;
         let Operand { leaf, steps } = Operand::of(expr);
+        if let Some(call) = RangeCall::of(leaf) {
+            let (func, source) = call.parts();
+            let func = func.ok_or(NodeDecline::RangeFunction)?;
+            let Ranged {
+                selector,
+                metric_name,
+                range_ms,
+            } = asked.ranged(source)?;
+            // The output's name channel is the group key's, which the
+            // group's number does not carry.
+            if by_name(grouping) {
+                return Err(NodeDecline::NameGrouping);
+            }
+            let steps = steps?;
+            let grid =
+                range_grid_of(selector, params, range_ms).ok_or(NodeDecline::GridOverflow)?;
+            let func = func.on(grid).ok_or(NodeDecline::RangeFunction)?;
+            return Ok(Stage::Range(RangeShape {
+                op,
+                steps,
+                func,
+                selector: selector.id,
+                metric_name,
+                grouping: grouping.cloned(),
+                grid,
+                range_ms,
+                instant,
+                arm: asked.arm(selector.id),
+            }));
+        }
         match leaf {
             PlanExpr::Selector(id) => {
                 let selector = &asked.plan.selectors[*id];
@@ -267,39 +297,6 @@ impl Stage {
                     grid,
                     expr_pos,
                     instant,
-                }))
-            }
-            PlanExpr::RangeFn { .. }
-            | PlanExpr::OverTime { .. }
-            | PlanExpr::OverTimeParam { .. } => {
-                let call = RangeCall::of(leaf).ok_or(NodeDecline::RangeFunction)?;
-                let (func, source) = call.parts();
-                let func = func.ok_or(NodeDecline::RangeFunction)?;
-                let Ranged {
-                    selector,
-                    metric_name,
-                    range_ms,
-                } = asked.ranged(source)?;
-                // The output's name channel is the group key's, which the
-                // group's number does not carry.
-                if by_name(grouping) {
-                    return Err(NodeDecline::NameGrouping);
-                }
-                let steps = steps?;
-                let grid =
-                    range_grid_of(selector, params, range_ms).ok_or(NodeDecline::GridOverflow)?;
-                let func = func.on(grid).ok_or(NodeDecline::RangeFunction)?;
-                Ok(Stage::Range(RangeShape {
-                    op,
-                    steps,
-                    func,
-                    selector: selector.id,
-                    metric_name,
-                    grouping: grouping.cloned(),
-                    grid,
-                    range_ms,
-                    instant,
-                    arm: asked.arm(selector.id),
                 }))
             }
             PlanExpr::Binary {
@@ -394,6 +391,10 @@ impl Stage {
             | PlanExpr::HistogramQuantiles { .. }
             | PlanExpr::HistogramAccessor { .. }
             | PlanExpr::HistogramFraction { .. } => Err(NodeDecline::Function),
+            // Calls, which `RangeCall::of` has taken above.
+            PlanExpr::RangeFn { .. }
+            | PlanExpr::OverTime { .. }
+            | PlanExpr::OverTimeParam { .. } => Err(NodeDecline::RangeFunction),
             // Numbers, a string and a bare range: the parser puts none of
             // them under an aggregate.
             PlanExpr::Scalar(_)
