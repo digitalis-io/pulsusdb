@@ -8465,14 +8465,15 @@ async fn the_cpu_query_sends_groups_not_samples() {
         .map(|s| (s.result_rows, s.query.chars().take(160).collect()))
         .collect();
     assert_eq!(sent.len(), 2, "exactly two statements: {summary:?}");
-    let shape_a: Vec<_> = sent
+    // Both read the series sent beside them; the plain metric's has a stretch
+    // of steps a reading.
+    assert!(
+        sent.iter().all(|s| reads_sent_series(&s.query)),
+        "{summary:?}"
+    );
+    let (runs, shape_a): (Vec<_>, Vec<_>) = sent
         .iter()
-        .filter(|s| reads_sent_series(&s.query))
-        .collect();
-    let runs: Vec<_> = sent
-        .iter()
-        .filter(|s| s.query.contains("from_step < to_step"))
-        .collect();
+        .partition(|s| s.query.contains("from_step < to_step"));
     assert_eq!((shape_a.len(), runs.len()), (1, 1), "{summary:?}");
     assert!(
         shape_a[0].result_rows <= 8 * 1_441 + 1,

@@ -7,7 +7,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [22dab7f5a4d3efd7] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    stage pushed_aggregate [22dab7f5a4d3efd7] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [035360a0231218cc] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
@@ -29,7 +29,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [22dab7f5a4d3efd7] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    stage pushed_aggregate [22dab7f5a4d3efd7] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [035360a0231218cc] None
@@ -45,7 +45,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [22dab7f5a4d3efd7] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    stage pushed_aggregate [22dab7f5a4d3efd7] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [69d06962a17fedc0] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
@@ -67,7 +67,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [22dab7f5a4d3efd7] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    stage pushed_aggregate [22dab7f5a4d3efd7] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [69d06962a17fedc0] None
@@ -83,7 +83,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [22dab7f5a4d3efd7] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    stage pushed_aggregate [22dab7f5a4d3efd7] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [263e18ab41cfa8cf] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
@@ -105,7 +105,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [22dab7f5a4d3efd7] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    stage pushed_aggregate [22dab7f5a4d3efd7] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [263e18ab41cfa8cf] None
@@ -121,7 +121,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [d1f8ad804f40186c] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    stage pushed_aggregate [d1f8ad804f40186c] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [e1aa2ef87d8dbdc9] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
@@ -143,7 +143,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [d1f8ad804f40186c] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    stage pushed_aggregate [d1f8ad804f40186c] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [e1aa2ef87d8dbdc9] None
@@ -159,7 +159,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [d1f8ad804f40186c] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    stage pushed_aggregate [d1f8ad804f40186c] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [90cd4e43010465f8] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
@@ -181,7 +181,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [d1f8ad804f40186c] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    stage pushed_aggregate [d1f8ad804f40186c] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [90cd4e43010465f8] None
@@ -197,7 +197,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [d1f8ad804f40186c] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    stage pushed_aggregate [d1f8ad804f40186c] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [8b93cade5b389d3c] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
@@ -219,7 +219,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [d1f8ad804f40186c] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    stage pushed_aggregate [d1f8ad804f40186c] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [8b93cade5b389d3c] None
@@ -235,7 +235,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 100 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [21e28aca14f26906] Some("the series are sent beside the statement as an external table: ids_lhs (100 rows)")
+    stage pushed_aggregate [21e28aca14f26906] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (100 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [3a4c050f56f42264] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
@@ -257,7 +257,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 100 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [21e28aca14f26906] Some("the series are sent beside the statement as an external table: ids_lhs (100 rows)")
+    stage pushed_aggregate [21e28aca14f26906] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (100 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [3a4c050f56f42264] None
@@ -273,7 +273,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 100 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [21e28aca14f26906] Some("the series are sent beside the statement as an external table: ids_lhs (100 rows)")
+    stage pushed_aggregate [21e28aca14f26906] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (100 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [f533007e80e548d5] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
@@ -295,7 +295,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 100 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [21e28aca14f26906] Some("the series are sent beside the statement as an external table: ids_lhs (100 rows)")
+    stage pushed_aggregate [21e28aca14f26906] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (100 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [f533007e80e548d5] None
@@ -311,7 +311,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 100 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [21e28aca14f26906] Some("the series are sent beside the statement as an external table: ids_lhs (100 rows)")
+    stage pushed_aggregate [21e28aca14f26906] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (100 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [54a233566e5ba412] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
@@ -333,7 +333,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 100 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [21e28aca14f26906] Some("the series are sent beside the statement as an external table: ids_lhs (100 rows)")
+    stage pushed_aggregate [21e28aca14f26906] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (100 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [54a233566e5ba412] None
@@ -349,7 +349,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 100 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [21e28aca14f26906] Some("the series are sent beside the statement as an external table: ids_lhs (100 rows)")
+    stage pushed_aggregate [21e28aca14f26906] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (100 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [54a233566e5ba412] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
@@ -371,7 +371,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 100 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [21e28aca14f26906] Some("the series are sent beside the statement as an external table: ids_lhs (100 rows)")
+    stage pushed_aggregate [21e28aca14f26906] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (100 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [54a233566e5ba412] None
@@ -387,7 +387,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 100 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [21e28aca14f26906] Some("the series are sent beside the statement as an external table: ids_lhs (100 rows)")
+    stage pushed_aggregate [21e28aca14f26906] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (100 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [54a233566e5ba412] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
@@ -409,7 +409,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 100 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [21e28aca14f26906] Some("the series are sent beside the statement as an external table: ids_lhs (100 rows)")
+    stage pushed_aggregate [21e28aca14f26906] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (100 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [54a233566e5ba412] None
@@ -425,7 +425,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 100 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [21e28aca14f26906] Some("the series are sent beside the statement as an external table: ids_lhs (100 rows)")
+    stage pushed_aggregate [21e28aca14f26906] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (100 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [54a233566e5ba412] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
@@ -447,7 +447,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 100 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [21e28aca14f26906] Some("the series are sent beside the statement as an external table: ids_lhs (100 rows)")
+    stage pushed_aggregate [21e28aca14f26906] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (100 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [54a233566e5ba412] None
@@ -463,7 +463,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 100 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [b8bf4a7cdf23d284] Some("the series are sent beside the statement as an external table: ids_lhs (100 rows)")
+    stage pushed_aggregate [b8bf4a7cdf23d284] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (100 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [51ad87212a2d8c70] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
@@ -485,7 +485,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 100 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [b8bf4a7cdf23d284] Some("the series are sent beside the statement as an external table: ids_lhs (100 rows)")
+    stage pushed_aggregate [b8bf4a7cdf23d284] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (100 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [51ad87212a2d8c70] None
@@ -501,7 +501,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 100 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [b8bf4a7cdf23d284] Some("the series are sent beside the statement as an external table: ids_lhs (100 rows)")
+    stage pushed_aggregate [b8bf4a7cdf23d284] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (100 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [b597a97129038399] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
@@ -523,7 +523,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 100 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [b8bf4a7cdf23d284] Some("the series are sent beside the statement as an external table: ids_lhs (100 rows)")
+    stage pushed_aggregate [b8bf4a7cdf23d284] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (100 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [b597a97129038399] None
@@ -539,7 +539,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 100 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [b8bf4a7cdf23d284] Some("the series are sent beside the statement as an external table: ids_lhs (100 rows)")
+    stage pushed_aggregate [b8bf4a7cdf23d284] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (100 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [7841100eae6329f5] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
@@ -561,7 +561,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 100 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [b8bf4a7cdf23d284] Some("the series are sent beside the statement as an external table: ids_lhs (100 rows)")
+    stage pushed_aggregate [b8bf4a7cdf23d284] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (100 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [7841100eae6329f5] None
@@ -577,7 +577,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 100 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [b8bf4a7cdf23d284] Some("the series are sent beside the statement as an external table: ids_lhs (100 rows)")
+    stage pushed_aggregate [b8bf4a7cdf23d284] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (100 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [7841100eae6329f5] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
@@ -599,7 +599,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 100 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [b8bf4a7cdf23d284] Some("the series are sent beside the statement as an external table: ids_lhs (100 rows)")
+    stage pushed_aggregate [b8bf4a7cdf23d284] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (100 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [7841100eae6329f5] None
@@ -615,7 +615,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 100 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [b8bf4a7cdf23d284] Some("the series are sent beside the statement as an external table: ids_lhs (100 rows)")
+    stage pushed_aggregate [b8bf4a7cdf23d284] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (100 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [7841100eae6329f5] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
@@ -637,7 +637,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 100 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [b8bf4a7cdf23d284] Some("the series are sent beside the statement as an external table: ids_lhs (100 rows)")
+    stage pushed_aggregate [b8bf4a7cdf23d284] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (100 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [7841100eae6329f5] None
@@ -653,7 +653,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 100 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [b8bf4a7cdf23d284] Some("the series are sent beside the statement as an external table: ids_lhs (100 rows)")
+    stage pushed_aggregate [b8bf4a7cdf23d284] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (100 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [7841100eae6329f5] Some("metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000")
@@ -675,7 +675,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 100 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [b8bf4a7cdf23d284] Some("the series are sent beside the statement as an external table: ids_lhs (100 rows)")
+    stage pushed_aggregate [b8bf4a7cdf23d284] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (100 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [7841100eae6329f5] None
@@ -690,7 +690,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [e7d9d9aed4c67911] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    stage pushed_aggregate [e7d9d9aed4c67911] Some("sum by (i); rate[12m]; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
     stage rollup_piece [d3c9483a9db04c1a] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup true started true plans 5319210a0fc63fb6
@@ -707,7 +707,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [e7d9d9aed4c67911] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    stage pushed_aggregate [e7d9d9aed4c67911] Some("sum by (i); rate[12m]; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
     undetermined node 0: its selectors are read again if this statement's rows decline it
   to 3669: the modes as at its first: true
@@ -718,7 +718,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [e7d9d9aed4c67911] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    stage pushed_aggregate [e7d9d9aed4c67911] Some("sum by (i); rate[12m]; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
     stage rollup_piece [09b062d46b374c69] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup true started true plans 5319210a0fc63fb6
@@ -735,7 +735,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [e7d9d9aed4c67911] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    stage pushed_aggregate [e7d9d9aed4c67911] Some("sum by (i); rate[12m]; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
     undetermined node 0: its selectors are read again if this statement's rows decline it
 === range F6 | Some("t2") | sum by (i) (rate(m[12m]))
@@ -746,7 +746,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [04d9ea8621756e36] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    stage pushed_aggregate [04d9ea8621756e36] Some("sum by (i); rate[12m]; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
     stage rollup_piece [24c5f3e80d5429a3] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup true started true plans 5319210a0fc63fb6
@@ -763,7 +763,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [04d9ea8621756e36] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    stage pushed_aggregate [04d9ea8621756e36] Some("sum by (i); rate[12m]; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
     undetermined node 0: its selectors are read again if this statement's rows decline it
   to 3677: the modes as at its first: true
@@ -774,7 +774,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [04d9ea8621756e36] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    stage pushed_aggregate [04d9ea8621756e36] Some("sum by (i); rate[12m]; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
     stage rollup_piece [7a3f2e821c06799b] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup true started true plans 5319210a0fc63fb6
@@ -791,7 +791,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [04d9ea8621756e36] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    stage pushed_aggregate [04d9ea8621756e36] Some("sum by (i); rate[12m]; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
     undetermined node 0: its selectors are read again if this statement's rows decline it
 === mixed join F6 | None | sum(rate(m[12m]) / on(job) irate(n[12m]))
@@ -1565,11 +1565,11 @@
     824 d416e1c52182e58f "SELECT fingerprint, unix_mil"
   explained ["[] [(19af21df180, 3fa999999999999a), (19af228ee00, 3fa999999999999a)]"] Annotations { index: {}, items: [] }
     stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-    stage pushed_aggregate [fc0a4f3515194a8e] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
+    stage pushed_aggregate [fc0a4f3515194a8e] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (40 rows)")
     stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
     stage sample_fetch [abada80e633c92a7] None
     stage hist_sample_fetch [54d4afd26d1762d9] None
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans a567a3c5f03c2f8e
     undetermined node 0: its selectors are read again if this statement's rows decline it
     requests, plain and explained: (3, 0) (3, 0)
     plain answers the same: true
@@ -1581,8 +1581,8 @@
   explain-only requests (0, 0)
     listed 4859 320d06b2c5016b69 "WITH 1764984960000 AS grid_s"
     stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-    stage pushed_aggregate [fc0a4f3515194a8e] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
+    stage pushed_aggregate [fc0a4f3515194a8e] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (40 rows)")
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans a567a3c5f03c2f8e
     undetermined node 0: its selectors are read again if this statement's rows decline it
   to 1982: the modes as at its first: true
   from 1983: answers, charge 40
@@ -1590,10 +1590,10 @@
     6338 1eefedb1aa283579 "--pulsusdb-external-tables-7"
   explained ["[] [(19af21df180, 3fa999999999999a), (19af228ee00, 3fa999999999999a)]"] Annotations { index: {}, items: [] }
     stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-    stage pushed_aggregate [fc0a4f3515194a8e] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
+    stage pushed_aggregate [fc0a4f3515194a8e] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (40 rows)")
     stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
     stage sample_fetch [3e3ea0b628c60d84] None
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans a567a3c5f03c2f8e
     undetermined node 0: its selectors are read again if this statement's rows decline it
     requests, plain and explained: (2, 0) (2, 0)
     plain answers the same: true
@@ -1605,8 +1605,8 @@
   explain-only requests (0, 0)
     listed 4859 320d06b2c5016b69 "WITH 1764984960000 AS grid_s"
     stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-    stage pushed_aggregate [fc0a4f3515194a8e] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
+    stage pushed_aggregate [fc0a4f3515194a8e] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (40 rows)")
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans a567a3c5f03c2f8e
     undetermined node 0: its selectors are read again if this statement's rows decline it
 === names by regex F6 | Some("t2") | sum(rate({__name__=~"m|n"}[5m]))
   from 1: answers, charge 40
@@ -1615,11 +1615,11 @@
     826 e005263df873d574 "SELECT fingerprint, unix_mil"
   explained ["[] [(19af21df180, 3fa999999999999a), (19af228ee00, 3fa999999999999a)]"] Annotations { index: {}, items: [] }
     stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-    stage pushed_aggregate [70046c1da60dd939] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
+    stage pushed_aggregate [70046c1da60dd939] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (40 rows)")
     stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
     stage sample_fetch [443afa52d1a50319] None
     stage hist_sample_fetch [99bdc263a8202d17] None
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans a567a3c5f03c2f8e
     undetermined node 0: its selectors are read again if this statement's rows decline it
     requests, plain and explained: (3, 0) (3, 0)
     plain answers the same: true
@@ -1631,8 +1631,8 @@
   explain-only requests (0, 0)
     listed 4863 c5f49fa54643528f "WITH 1764984960000 AS grid_s"
     stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-    stage pushed_aggregate [70046c1da60dd939] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
+    stage pushed_aggregate [70046c1da60dd939] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (40 rows)")
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans a567a3c5f03c2f8e
     undetermined node 0: its selectors are read again if this statement's rows decline it
   to 1986: the modes as at its first: true
   from 1987: answers, charge 40
@@ -1640,10 +1640,10 @@
     6342 dfbd465c3bc72a48 "--pulsusdb-external-tables-7"
   explained ["[] [(19af21df180, 3fa999999999999a), (19af228ee00, 3fa999999999999a)]"] Annotations { index: {}, items: [] }
     stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-    stage pushed_aggregate [70046c1da60dd939] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
+    stage pushed_aggregate [70046c1da60dd939] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (40 rows)")
     stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
     stage sample_fetch [5664b60f3a7ff1d8] None
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans a567a3c5f03c2f8e
     undetermined node 0: its selectors are read again if this statement's rows decline it
     requests, plain and explained: (2, 0) (2, 0)
     plain answers the same: true
@@ -1655,8 +1655,8 @@
   explain-only requests (0, 0)
     listed 4863 c5f49fa54643528f "WITH 1764984960000 AS grid_s"
     stage series_resolution [label cache: 40 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-    stage pushed_aggregate [70046c1da60dd939] Some("the series are sent beside the statement as an external table: ids_lhs (40 rows)")
-    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 21ed4bc82e205dc3
+    stage pushed_aggregate [70046c1da60dd939] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (40 rows)")
+    metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans a567a3c5f03c2f8e
     undetermined node 0: its selectors are read again if this statement's rows decline it
 === kept, the query raw | None | sum(rate(m[12m])) or max_over_time(h[12m])
   from 1: answers, charge 2
@@ -1667,11 +1667,11 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [21e28aca14f26906] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    stage pushed_aggregate [21e28aca14f26906] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (20 rows); metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [3a4c050f56f42264] Some("native histograms: read raw (1764983940000, 1764999360000]")
-    stage pushed_aggregate [670dd68f117e12e0] Some("native histograms in the query: pushed again raw")
+    stage pushed_aggregate [670dd68f117e12e0] Some("sum; rate[12m]; native histograms in the query: pushed again raw")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
     undetermined selector 1: what it sends after this statement depends on its rows
     undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -1688,7 +1688,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [21e28aca14f26906] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    stage pushed_aggregate [21e28aca14f26906] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [3a4c050f56f42264] None
@@ -1704,11 +1704,11 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [21e28aca14f26906] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    stage pushed_aggregate [21e28aca14f26906] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (20 rows); metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [f533007e80e548d5] Some("native histograms: read raw (1764983940000, 1764999360000]")
-    stage pushed_aggregate [670dd68f117e12e0] Some("native histograms in the query: pushed again raw")
+    stage pushed_aggregate [670dd68f117e12e0] Some("sum; rate[12m]; native histograms in the query: pushed again raw")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
     undetermined selector 1: what it sends after this statement depends on its rows
     undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -1725,7 +1725,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [21e28aca14f26906] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    stage pushed_aggregate [21e28aca14f26906] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [f533007e80e548d5] None
@@ -1741,11 +1741,11 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [21e28aca14f26906] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    stage pushed_aggregate [21e28aca14f26906] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (20 rows); metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [9dd4ec558c456d58] Some("native histograms: read raw (1764983940000, 1764999360000]")
-    stage pushed_aggregate [670dd68f117e12e0] Some("native histograms in the query: pushed again raw")
+    stage pushed_aggregate [670dd68f117e12e0] Some("sum; rate[12m]; native histograms in the query: pushed again raw")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
     undetermined selector 1: what it sends after this statement depends on its rows
     undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -1762,7 +1762,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [21e28aca14f26906] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    stage pushed_aggregate [21e28aca14f26906] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [9dd4ec558c456d58] None
@@ -1778,11 +1778,11 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [b8bf4a7cdf23d284] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    stage pushed_aggregate [b8bf4a7cdf23d284] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (20 rows); metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [51ad87212a2d8c70] Some("native histograms: read raw (1764983940000, 1764999360000]")
-    stage pushed_aggregate [46220375f19fdda6] Some("native histograms in the query: pushed again raw")
+    stage pushed_aggregate [46220375f19fdda6] Some("sum; rate[12m]; native histograms in the query: pushed again raw")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
     undetermined selector 1: what it sends after this statement depends on its rows
     undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -1799,7 +1799,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [b8bf4a7cdf23d284] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    stage pushed_aggregate [b8bf4a7cdf23d284] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [51ad87212a2d8c70] None
@@ -1815,11 +1815,11 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [b8bf4a7cdf23d284] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    stage pushed_aggregate [b8bf4a7cdf23d284] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (20 rows); metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [b597a97129038399] Some("native histograms: read raw (1764983940000, 1764999360000]")
-    stage pushed_aggregate [46220375f19fdda6] Some("native histograms in the query: pushed again raw")
+    stage pushed_aggregate [46220375f19fdda6] Some("sum; rate[12m]; native histograms in the query: pushed again raw")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
     undetermined selector 1: what it sends after this statement depends on its rows
     undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -1836,7 +1836,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [b8bf4a7cdf23d284] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    stage pushed_aggregate [b8bf4a7cdf23d284] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [b597a97129038399] None
@@ -1852,11 +1852,11 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [b8bf4a7cdf23d284] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    stage pushed_aggregate [b8bf4a7cdf23d284] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (20 rows); metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [d0599e8681151e99] Some("native histograms: read raw (1764983940000, 1764999360000]")
-    stage pushed_aggregate [46220375f19fdda6] Some("native histograms in the query: pushed again raw")
+    stage pushed_aggregate [46220375f19fdda6] Some("sum; rate[12m]; native histograms in the query: pushed again raw")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
     undetermined selector 1: what it sends after this statement depends on its rows
     undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -1873,7 +1873,7 @@
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-    stage pushed_aggregate [b8bf4a7cdf23d284] Some("the series are sent beside the statement as an external table: ids_lhs (20 rows)")
+    stage pushed_aggregate [b8bf4a7cdf23d284] Some("sum; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [d0599e8681151e99] None
@@ -1881,258 +1881,110 @@
     undetermined selector 1: what it sends after this statement depends on its rows
     undetermined node 0: its selectors are read again if this statement's rows decline it
 === level instant kept, the query raw | None | max by (job) (m) or max_over_time(h[12m])
-  from 1: answers, charge 0
+  from 1: answers, charge 2
+    3780 070679068ca29e9b "--pulsusdb-external-tables-7"
+    4688 00d3cf9ead387873 "--pulsusdb-external-tables-7"
     5866 341eeadb4ec00cc1 "WITH ifNull((SELECT count() "
-    5866 a70b26c8e6f33633 "WITH ifNull((SELECT count() "
-  explained [] Annotations { index: {}, items: [] }
+  explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    stage pushed_aggregate [cfdb02fe01f5cb0d] Some("max by (job); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (20 rows); metric_samples_720s.last served (1764984660000, 1764999360000], built to 1764999360000")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage rollup_piece [a19cb12a7dedcf0f] Some("native histograms: read raw (1764984660000, 1764999360000]")
     stage rollup_piece [3a4c050f56f42264] Some("native histograms: read raw (1764983940000, 1764999360000]")
+    stage pushed_aggregate [3000263473967e71] Some("max by (job); the last reading within 5m; native histograms in the query: pushed again raw")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
     undetermined selector 1: what it sends after this statement depends on its rows
-    requests, plain and explained: (2, 0) (2, 0)
+    undetermined node 0: its selectors are read again if this statement's rows decline it
+    requests, plain and explained: (3, 0) (3, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 341eeadb4ec00cc1 a70b26c8e6f33633 | 
-    plain's first round is the listing: true
-    budget 0: Ok(()); Ok(())
-    budget 0: Ok(()); Ok(())
+    plain's rounds: 00d3cf9ead387873 341eeadb4ec00cc1 | 070679068ca29e9b
+    plain's first round is the listing: false
+    budget 2: Ok(()); Ok(())
+    budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))
   explain-only requests (0, 0)
+    listed 3789 4b890fc45bd33d60 "WITH 1764984960000 AS grid_s"
     listed 5866 341eeadb4ec00cc1 "WITH ifNull((SELECT count() "
-    listed 5866 a70b26c8e6f33633 "WITH ifNull((SELECT count() "
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    stage pushed_aggregate [cfdb02fe01f5cb0d] Some("max by (job); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage rollup_piece [a19cb12a7dedcf0f] None
     stage rollup_piece [3a4c050f56f42264] None
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
     undetermined selector 1: what it sends after this statement depends on its rows
+    undetermined node 0: its selectors are read again if this statement's rows decline it
   to 2833: the modes as at its first: true
-  from 2834: answers, charge 0
+  from 2834: answers, charge 2
     2833 904b1fe2127d1be8 "WITH ifNull((SELECT count() "
-    5866 a70b26c8e6f33633 "WITH ifNull((SELECT count() "
-  explained [] Annotations { index: {}, items: [] }
+    3780 070679068ca29e9b "--pulsusdb-external-tables-7"
+    4688 00d3cf9ead387873 "--pulsusdb-external-tables-7"
+  explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    stage pushed_aggregate [cfdb02fe01f5cb0d] Some("max by (job); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (20 rows); metric_samples_720s.last served (1764984660000, 1764999360000], built to 1764999360000")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage rollup_piece [a19cb12a7dedcf0f] Some("native histograms: read raw (1764984660000, 1764999360000]")
     stage rollup_piece [f533007e80e548d5] Some("native histograms: read raw (1764983940000, 1764999360000]")
+    stage pushed_aggregate [3000263473967e71] Some("max by (job); the last reading within 5m; native histograms in the query: pushed again raw")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
     undetermined selector 1: what it sends after this statement depends on its rows
-    requests, plain and explained: (2, 0) (2, 0)
+    undetermined node 0: its selectors are read again if this statement's rows decline it
+    requests, plain and explained: (3, 0) (3, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 904b1fe2127d1be8 a70b26c8e6f33633 | 
-    plain's first round is the listing: true
-    budget 0: Ok(()); Ok(())
-    budget 0: Ok(()); Ok(())
+    plain's rounds: 904b1fe2127d1be8 00d3cf9ead387873 | 070679068ca29e9b
+    plain's first round is the listing: false
+    budget 2: Ok(()); Ok(())
+    budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))
   explain-only requests (0, 0)
-    listed 5866 a70b26c8e6f33633 "WITH ifNull((SELECT count() "
+    listed 3789 4b890fc45bd33d60 "WITH 1764984960000 AS grid_s"
     listed 2833 904b1fe2127d1be8 "WITH ifNull((SELECT count() "
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    stage pushed_aggregate [cfdb02fe01f5cb0d] Some("max by (job); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage rollup_piece [a19cb12a7dedcf0f] None
     stage rollup_piece [f533007e80e548d5] None
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
     undetermined selector 1: what it sends after this statement depends on its rows
+    undetermined node 0: its selectors are read again if this statement's rows decline it
   to 3137: the modes as at its first: true
-  from 3138: answers, charge 0
+  from 3138: answers, charge 2
     3137 353d7872b2789321 "WITH ifNull((SELECT count() "
-    5866 a70b26c8e6f33633 "WITH ifNull((SELECT count() "
-  explained [] Annotations { index: {}, items: [] }
-    stage rollup_lattice [] Some("lattice 12m on the request's steps")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    stage series_resolution [label cache: 1 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage rollup_piece [a19cb12a7dedcf0f] Some("native histograms: read raw (1764984660000, 1764999360000]")
-    stage rollup_piece [d3567d6074103c29] Some("native histograms: read raw (1764983940000, 1764999360000]")
-    metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
-    requests, plain and explained: (2, 0) (2, 0)
-    plain answers the same: true
-    sent as plain: true
-    plain's rounds: 353d7872b2789321 a70b26c8e6f33633 | 
-    plain's first round is the listing: true
-    budget 0: Ok(()); Ok(())
-    budget 0: Ok(()); Ok(())
-  explain-only requests (0, 0)
-    listed 5866 a70b26c8e6f33633 "WITH ifNull((SELECT count() "
-    listed 3137 353d7872b2789321 "WITH ifNull((SELECT count() "
-    stage rollup_lattice [] Some("lattice 12m on the request's steps")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    stage series_resolution [label cache: 1 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage rollup_piece [a19cb12a7dedcf0f] None
-    stage rollup_piece [d3567d6074103c29] None
-    metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
-  to 3669: the modes as at its first: true
-  from 3670: answers, charge 0
-    3137 353d7872b2789321 "WITH ifNull((SELECT count() "
-    3669 d83bc06c2fda4cf8 "WITH ifNull((SELECT count() "
-  explained [] Annotations { index: {}, items: [] }
-    stage rollup_lattice [] Some("lattice 12m on the request's steps")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    stage series_resolution [label cache: 1 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage rollup_piece [ec89dc3b25176796] Some("native histograms: read raw (1764984660000, 1764999360000]")
-    stage rollup_piece [d3567d6074103c29] Some("native histograms: read raw (1764983940000, 1764999360000]")
-    metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
-    requests, plain and explained: (2, 0) (2, 0)
-    plain answers the same: true
-    sent as plain: true
-    plain's rounds: 353d7872b2789321 d83bc06c2fda4cf8 | 
-    plain's first round is the listing: true
-    budget 0: Ok(()); Ok(())
-    budget 0: Ok(()); Ok(())
-  explain-only requests (0, 0)
-    listed 3669 d83bc06c2fda4cf8 "WITH ifNull((SELECT count() "
-    listed 3137 353d7872b2789321 "WITH ifNull((SELECT count() "
-    stage rollup_lattice [] Some("lattice 12m on the request's steps")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    stage series_resolution [label cache: 1 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage rollup_piece [ec89dc3b25176796] None
-    stage rollup_piece [d3567d6074103c29] None
-    metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
-  to 3764: the modes as at its first: true
-  from 3765: answers, charge 0
-    3137 353d7872b2789321 "WITH ifNull((SELECT count() "
-    3764 84854f04cae06f3b "WITH ifNull((SELECT count() "
-  explained [] Annotations { index: {}, items: [] }
-    stage rollup_lattice [] Some("lattice 12m on the request's steps")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    stage series_resolution [label cache: 1 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage rollup_piece [5f096e7923308e4c] Some("native histograms: read raw (1764984660000, 1764999360000]")
-    stage rollup_piece [d3567d6074103c29] Some("native histograms: read raw (1764983940000, 1764999360000]")
-    metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
-    requests, plain and explained: (2, 0) (2, 0)
-    plain answers the same: true
-    sent as plain: true
-    plain's rounds: 353d7872b2789321 84854f04cae06f3b | 
-    plain's first round is the listing: true
-    budget 0: Ok(()); Ok(())
-    budget 0: Ok(()); Ok(())
-  explain-only requests (0, 0)
-    listed 3764 84854f04cae06f3b "WITH ifNull((SELECT count() "
-    listed 3137 353d7872b2789321 "WITH ifNull((SELECT count() "
-    stage rollup_lattice [] Some("lattice 12m on the request's steps")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    stage series_resolution [label cache: 1 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage rollup_piece [5f096e7923308e4c] None
-    stage rollup_piece [d3567d6074103c29] None
-    metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
-  to 4003: the modes as at its first: true
-  from 4004: answers, charge 2
-    2983 f719d834b75425d7 "WITH 1764984960000 AS grid_s"
-    3137 353d7872b2789321 "WITH ifNull((SELECT count() "
-    4003 74503681c9afce44 "WITH 1764984960000 AS grid_s"
+    3780 070679068ca29e9b "--pulsusdb-external-tables-7"
+    4688 00d3cf9ead387873 "--pulsusdb-external-tables-7"
   explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")
-    stage grouped_fetch [daa34b647ec7bfa2] Some("metric_samples_720s.last served (1764984660000, 1764999360000], built to 1764999360000")
+    stage pushed_aggregate [cfdb02fe01f5cb0d] Some("max by (job); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (20 rows); metric_samples_720s.last served (1764984660000, 1764999360000], built to 1764999360000")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [d3567d6074103c29] Some("native histograms: read raw (1764983940000, 1764999360000]")
-    stage grouped_fetch [ada01e09171d3249] Some("native histograms in the query: pushed again raw")
+    stage pushed_aggregate [3000263473967e71] Some("max by (job); the last reading within 5m; native histograms in the query: pushed again raw")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
     undetermined selector 1: what it sends after this statement depends on its rows
     undetermined node 0: its selectors are read again if this statement's rows decline it
     requests, plain and explained: (3, 0) (3, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 353d7872b2789321 74503681c9afce44 | f719d834b75425d7
-    plain's first round is the listing: true
+    plain's rounds: 353d7872b2789321 00d3cf9ead387873 | 070679068ca29e9b
+    plain's first round is the listing: false
     budget 2: Ok(()); Ok(())
     budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))
   explain-only requests (0, 0)
-    listed 4003 74503681c9afce44 "WITH 1764984960000 AS grid_s"
+    listed 3789 4b890fc45bd33d60 "WITH 1764984960000 AS grid_s"
     listed 3137 353d7872b2789321 "WITH ifNull((SELECT count() "
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")
-    stage grouped_fetch [daa34b647ec7bfa2] None
-    stage series_resolution [label cache: 1 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage rollup_piece [d3567d6074103c29] None
-    metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 1: what it sends after this statement depends on its rows
-    undetermined node 0: its selectors are read again if this statement's rows decline it
-  to 4098: the modes as at its first: true
-  from 4099: answers, charge 2
-    2983 f719d834b75425d7 "WITH 1764984960000 AS grid_s"
-    3137 353d7872b2789321 "WITH ifNull((SELECT count() "
-    4098 fef9153ea91cf2e5 "WITH 1764984960000 AS grid_s"
-  explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
-    stage rollup_lattice [] Some("lattice 12m on the request's steps")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")
-    stage grouped_fetch [9a5e6dc36434fd4c] Some("metric_samples_720s.last served (1764984660000, 1764999360000], built to 1764999360000")
-    stage series_resolution [label cache: 1 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage rollup_piece [d3567d6074103c29] Some("native histograms: read raw (1764983940000, 1764999360000]")
-    stage grouped_fetch [ada01e09171d3249] Some("native histograms in the query: pushed again raw")
-    metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 1: what it sends after this statement depends on its rows
-    undetermined node 0: its selectors are read again if this statement's rows decline it
-    requests, plain and explained: (3, 0) (3, 0)
-    plain answers the same: true
-    sent as plain: true
-    plain's rounds: 353d7872b2789321 fef9153ea91cf2e5 | f719d834b75425d7
-    plain's first round is the listing: true
-    budget 2: Ok(()); Ok(())
-    budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))
-  explain-only requests (0, 0)
-    listed 4098 fef9153ea91cf2e5 "WITH 1764984960000 AS grid_s"
-    listed 3137 353d7872b2789321 "WITH ifNull((SELECT count() "
-    stage rollup_lattice [] Some("lattice 12m on the request's steps")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")
-    stage grouped_fetch [9a5e6dc36434fd4c] None
+    stage pushed_aggregate [cfdb02fe01f5cb0d] Some("max by (job); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [d3567d6074103c29] None
@@ -2140,258 +1992,110 @@
     undetermined selector 1: what it sends after this statement depends on its rows
     undetermined node 0: its selectors are read again if this statement's rows decline it
 === level instant kept, the query raw | Some("t2") | max by (job) (m) or max_over_time(h[12m])
-  from 1: answers, charge 0
+  from 1: answers, charge 2
+    3784 b385b41fddc05745 "--pulsusdb-external-tables-7"
+    4694 a572ec8abec20f6e "--pulsusdb-external-tables-7"
     5896 2522d0486b79f127 "WITH ifNull((SELECT count() "
-    5896 908eb6684e55ea36 "WITH ifNull((SELECT count() "
-  explained [] Annotations { index: {}, items: [] }
+  explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    stage pushed_aggregate [15142ab1fa1b8247] Some("max by (job); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (20 rows); metric_samples_720s.last served (1764984660000, 1764999360000], built to 1764999360000")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage rollup_piece [bcb02f08cf02edbc] Some("native histograms: read raw (1764984660000, 1764999360000]")
     stage rollup_piece [51ad87212a2d8c70] Some("native histograms: read raw (1764983940000, 1764999360000]")
+    stage pushed_aggregate [fe924e11e2d41c8b] Some("max by (job); the last reading within 5m; native histograms in the query: pushed again raw")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
     undetermined selector 1: what it sends after this statement depends on its rows
-    requests, plain and explained: (2, 0) (2, 0)
+    undetermined node 0: its selectors are read again if this statement's rows decline it
+    requests, plain and explained: (3, 0) (3, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 2522d0486b79f127 908eb6684e55ea36 | 
-    plain's first round is the listing: true
-    budget 0: Ok(()); Ok(())
-    budget 0: Ok(()); Ok(())
+    plain's rounds: a572ec8abec20f6e 2522d0486b79f127 | b385b41fddc05745
+    plain's first round is the listing: false
+    budget 2: Ok(()); Ok(())
+    budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))
   explain-only requests (0, 0)
+    listed 3795 d9d689977263f67b "WITH 1764984960000 AS grid_s"
     listed 5896 2522d0486b79f127 "WITH ifNull((SELECT count() "
-    listed 5896 908eb6684e55ea36 "WITH ifNull((SELECT count() "
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    stage pushed_aggregate [15142ab1fa1b8247] Some("max by (job); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage rollup_piece [bcb02f08cf02edbc] None
     stage rollup_piece [51ad87212a2d8c70] None
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
     undetermined selector 1: what it sends after this statement depends on its rows
+    undetermined node 0: its selectors are read again if this statement's rows decline it
   to 2841: the modes as at its first: true
-  from 2842: answers, charge 0
+  from 2842: answers, charge 2
     2841 22a7b491865bee74 "WITH ifNull((SELECT count() "
-    5896 908eb6684e55ea36 "WITH ifNull((SELECT count() "
-  explained [] Annotations { index: {}, items: [] }
+    3784 b385b41fddc05745 "--pulsusdb-external-tables-7"
+    4694 a572ec8abec20f6e "--pulsusdb-external-tables-7"
+  explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    stage pushed_aggregate [15142ab1fa1b8247] Some("max by (job); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (20 rows); metric_samples_720s.last served (1764984660000, 1764999360000], built to 1764999360000")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage rollup_piece [bcb02f08cf02edbc] Some("native histograms: read raw (1764984660000, 1764999360000]")
     stage rollup_piece [b597a97129038399] Some("native histograms: read raw (1764983940000, 1764999360000]")
+    stage pushed_aggregate [fe924e11e2d41c8b] Some("max by (job); the last reading within 5m; native histograms in the query: pushed again raw")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
     undetermined selector 1: what it sends after this statement depends on its rows
-    requests, plain and explained: (2, 0) (2, 0)
+    undetermined node 0: its selectors are read again if this statement's rows decline it
+    requests, plain and explained: (3, 0) (3, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: 22a7b491865bee74 908eb6684e55ea36 | 
-    plain's first round is the listing: true
-    budget 0: Ok(()); Ok(())
-    budget 0: Ok(()); Ok(())
+    plain's rounds: 22a7b491865bee74 a572ec8abec20f6e | b385b41fddc05745
+    plain's first round is the listing: false
+    budget 2: Ok(()); Ok(())
+    budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))
   explain-only requests (0, 0)
-    listed 5896 908eb6684e55ea36 "WITH ifNull((SELECT count() "
+    listed 3795 d9d689977263f67b "WITH 1764984960000 AS grid_s"
     listed 2841 22a7b491865bee74 "WITH ifNull((SELECT count() "
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
+    stage pushed_aggregate [15142ab1fa1b8247] Some("max by (job); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage rollup_piece [bcb02f08cf02edbc] None
     stage rollup_piece [b597a97129038399] None
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
     undetermined selector 1: what it sends after this statement depends on its rows
+    undetermined node 0: its selectors are read again if this statement's rows decline it
   to 3145: the modes as at its first: true
-  from 3146: answers, charge 0
+  from 3146: answers, charge 2
     3145 f1eb7d263667b557 "WITH ifNull((SELECT count() "
-    5896 908eb6684e55ea36 "WITH ifNull((SELECT count() "
-  explained [] Annotations { index: {}, items: [] }
-    stage rollup_lattice [] Some("lattice 12m on the request's steps")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    stage series_resolution [label cache: 1 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage rollup_piece [bcb02f08cf02edbc] Some("native histograms: read raw (1764984660000, 1764999360000]")
-    stage rollup_piece [d6d30ca5bcd2a9a4] Some("native histograms: read raw (1764983940000, 1764999360000]")
-    metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
-    requests, plain and explained: (2, 0) (2, 0)
-    plain answers the same: true
-    sent as plain: true
-    plain's rounds: f1eb7d263667b557 908eb6684e55ea36 | 
-    plain's first round is the listing: true
-    budget 0: Ok(()); Ok(())
-    budget 0: Ok(()); Ok(())
-  explain-only requests (0, 0)
-    listed 5896 908eb6684e55ea36 "WITH ifNull((SELECT count() "
-    listed 3145 f1eb7d263667b557 "WITH ifNull((SELECT count() "
-    stage rollup_lattice [] Some("lattice 12m on the request's steps")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    stage series_resolution [label cache: 1 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage rollup_piece [bcb02f08cf02edbc] None
-    stage rollup_piece [d6d30ca5bcd2a9a4] None
-    metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
-  to 3677: the modes as at its first: true
-  from 3678: answers, charge 0
-    3145 f1eb7d263667b557 "WITH ifNull((SELECT count() "
-    3677 75d32fa3cafa5e10 "WITH ifNull((SELECT count() "
-  explained [] Annotations { index: {}, items: [] }
-    stage rollup_lattice [] Some("lattice 12m on the request's steps")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    stage series_resolution [label cache: 1 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage rollup_piece [e408bb30d75df22f] Some("native histograms: read raw (1764984660000, 1764999360000]")
-    stage rollup_piece [d6d30ca5bcd2a9a4] Some("native histograms: read raw (1764983940000, 1764999360000]")
-    metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
-    requests, plain and explained: (2, 0) (2, 0)
-    plain answers the same: true
-    sent as plain: true
-    plain's rounds: f1eb7d263667b557 75d32fa3cafa5e10 | 
-    plain's first round is the listing: true
-    budget 0: Ok(()); Ok(())
-    budget 0: Ok(()); Ok(())
-  explain-only requests (0, 0)
-    listed 3677 75d32fa3cafa5e10 "WITH ifNull((SELECT count() "
-    listed 3145 f1eb7d263667b557 "WITH ifNull((SELECT count() "
-    stage rollup_lattice [] Some("lattice 12m on the request's steps")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    stage series_resolution [label cache: 1 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage rollup_piece [e408bb30d75df22f] None
-    stage rollup_piece [d6d30ca5bcd2a9a4] None
-    metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
-  to 3772: the modes as at its first: true
-  from 3773: answers, charge 0
-    3145 f1eb7d263667b557 "WITH ifNull((SELECT count() "
-    3772 25705df41d86d5b3 "WITH ifNull((SELECT count() "
-  explained [] Annotations { index: {}, items: [] }
-    stage rollup_lattice [] Some("lattice 12m on the request's steps")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    stage series_resolution [label cache: 1 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage rollup_piece [f9dd1e8a92e4176e] Some("native histograms: read raw (1764984660000, 1764999360000]")
-    stage rollup_piece [d6d30ca5bcd2a9a4] Some("native histograms: read raw (1764983940000, 1764999360000]")
-    metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
-    requests, plain and explained: (2, 0) (2, 0)
-    plain answers the same: true
-    sent as plain: true
-    plain's rounds: f1eb7d263667b557 25705df41d86d5b3 | 
-    plain's first round is the listing: true
-    budget 0: Ok(()); Ok(())
-    budget 0: Ok(()); Ok(())
-  explain-only requests (0, 0)
-    listed 3772 25705df41d86d5b3 "WITH ifNull((SELECT count() "
-    listed 3145 f1eb7d263667b557 "WITH ifNull((SELECT count() "
-    stage rollup_lattice [] Some("lattice 12m on the request's steps")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")
-    stage pushed_aggregate [declined: StatementTooLarge] Some("issue #18: a statement of this node would pass the query text cap; the node takes today's route")
-    stage series_resolution [label cache: 1 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage rollup_piece [f9dd1e8a92e4176e] None
-    stage rollup_piece [d6d30ca5bcd2a9a4] None
-    metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 0: what it sends after this statement depends on its rows
-    undetermined selector 1: what it sends after this statement depends on its rows
-  to 4007: the modes as at its first: true
-  from 4008: answers, charge 2
-    2987 5151eba84d09487b "WITH 1764984960000 AS grid_s"
-    3145 f1eb7d263667b557 "WITH ifNull((SELECT count() "
-    4007 bba58af0e9d5f556 "WITH 1764984960000 AS grid_s"
+    3784 b385b41fddc05745 "--pulsusdb-external-tables-7"
+    4694 a572ec8abec20f6e "--pulsusdb-external-tables-7"
   explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")
-    stage grouped_fetch [d01d20bde4fb68a7] Some("metric_samples_720s.last served (1764984660000, 1764999360000], built to 1764999360000")
+    stage pushed_aggregate [15142ab1fa1b8247] Some("max by (job); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (20 rows); metric_samples_720s.last served (1764984660000, 1764999360000], built to 1764999360000")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [d6d30ca5bcd2a9a4] Some("native histograms: read raw (1764983940000, 1764999360000]")
-    stage grouped_fetch [b020e503804dcab5] Some("native histograms in the query: pushed again raw")
+    stage pushed_aggregate [fe924e11e2d41c8b] Some("max by (job); the last reading within 5m; native histograms in the query: pushed again raw")
     metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
     undetermined selector 1: what it sends after this statement depends on its rows
     undetermined node 0: its selectors are read again if this statement's rows decline it
     requests, plain and explained: (3, 0) (3, 0)
     plain answers the same: true
     sent as plain: true
-    plain's rounds: f1eb7d263667b557 bba58af0e9d5f556 | 5151eba84d09487b
-    plain's first round is the listing: true
+    plain's rounds: f1eb7d263667b557 a572ec8abec20f6e | b385b41fddc05745
+    plain's first round is the listing: false
     budget 2: Ok(()); Ok(())
     budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))
   explain-only requests (0, 0)
-    listed 4007 bba58af0e9d5f556 "WITH 1764984960000 AS grid_s"
+    listed 3795 d9d689977263f67b "WITH 1764984960000 AS grid_s"
     listed 3145 f1eb7d263667b557 "WITH ifNull((SELECT count() "
     stage rollup_lattice [] Some("lattice 12m on the request's steps")
     stage series_resolution [label cache: 20 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")
-    stage grouped_fetch [d01d20bde4fb68a7] None
-    stage series_resolution [label cache: 1 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage rollup_piece [d6d30ca5bcd2a9a4] None
-    metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 1: what it sends after this statement depends on its rows
-    undetermined node 0: its selectors are read again if this statement's rows decline it
-  to 4102: the modes as at its first: true
-  from 4103: answers, charge 2
-    2987 5151eba84d09487b "WITH 1764984960000 AS grid_s"
-    3145 f1eb7d263667b557 "WITH ifNull((SELECT count() "
-    4102 17edc9ef9107992a "WITH 1764984960000 AS grid_s"
-  explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
-    stage rollup_lattice [] Some("lattice 12m on the request's steps")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")
-    stage grouped_fetch [807090c6664abf53] Some("metric_samples_720s.last served (1764984660000, 1764999360000], built to 1764999360000")
-    stage series_resolution [label cache: 1 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-    stage rollup_piece [d6d30ca5bcd2a9a4] Some("native histograms: read raw (1764983940000, 1764999360000]")
-    stage grouped_fetch [b020e503804dcab5] Some("native histograms in the query: pushed again raw")
-    metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
-    undetermined selector 1: what it sends after this statement depends on its rows
-    undetermined node 0: its selectors are read again if this statement's rows decline it
-    requests, plain and explained: (3, 0) (3, 0)
-    plain answers the same: true
-    sent as plain: true
-    plain's rounds: f1eb7d263667b557 17edc9ef9107992a | 5151eba84d09487b
-    plain's first round is the listing: true
-    budget 2: Ok(()); Ok(())
-    budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))
-  explain-only requests (0, 0)
-    listed 4102 17edc9ef9107992a "WITH 1764984960000 AS grid_s"
-    listed 3145 f1eb7d263667b557 "WITH ifNull((SELECT count() "
-    stage rollup_lattice [] Some("lattice 12m on the request's steps")
-    stage series_resolution [label cache: 20 matching series] None
-    stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")
-    stage grouped_fetch [807090c6664abf53] None
+    stage pushed_aggregate [15142ab1fa1b8247] Some("max by (job); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (20 rows)")
     stage series_resolution [label cache: 1 matching series] None
     stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
     stage rollup_piece [d6d30ca5bcd2a9a4] None

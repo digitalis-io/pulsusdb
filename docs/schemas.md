@@ -342,75 +342,71 @@ WHERE day BETWEEN {first day} AND {last day}
   )
 ```
 
-— statement 1 of §2.1; the samples that return are hydrated with statement 4, over their own IDs. An aggregate over a range function that ClickHouse computes ([api.md §3.6](api.md)) does not nest that read (issue #989): statement 1 is sent first, with the labels its groups are told by, and the IDs it returns go to the aggregate's statement as a table beside it, as the cache's list does.
+— statement 1 of §2.1; the samples that return are hydrated with statement 4, over their own IDs. An aggregate that ClickHouse computes ([api.md §3.6](api.md)), over a plain metric or a range function of it, does not nest that read (issue #989): statement 1 is sent first, with the labels its groups are told by, and the IDs it returns go to the aggregate's statement as a table beside it, as the cache's list does.
 
 **Two details in that regex predicate.** ClickHouse's `match()` compiles with RE2's `dot_nl` option set, so `.` matches a newline there and does not in RE2 — and therefore not in the reference, which compiles matchers with Go's `regexp`. Every pattern this path renders is prefixed with RE2's own `(?-s)` flag group to restore the reference reading; a `(?s)` the user wrote still overrides it. And because ClickHouse compiles a pattern only when it evaluates `match()` on a row, a selector naming a metric with **no rows in the window** would never reach RE2 at all and an invalid pattern would answer an empty `200` instead of the reference's `400`. The activity read therefore carries one `0 * match('', <pattern>) = 0` line per regex matcher: ClickHouse folds the constant during query analysis and rejects an uncompilable pattern before reading a part (issue #315). The patterns themselves run on the lookup rows, inside the activity read's `IN` set, so no activity row evaluates one. A matcher set with no regex renders no probe at all.
 
 **Clustered honesty:** on a clustered deployment this fallback fetch reads `_dist` names throughout — `metric_samples_dist`, and the nested subqueries' `metric_series_dist` and `metric_labels_dist` — and additionally injects `distributed_product_mode = 'local'`, rewriting those nested subqueries to each shard's **local** tables — except the lookup inside statement 1, which runs once from the receiving server over `metric_labels_dist` (or the label index) and is sent to each shard as a set (issue #913) — (the same rewrite already applied to the traces metrics semi-join). It is exact because one kind-2 landing row writes a series' activity row and its lookup row on the node that received the push, beside that push's samples. Every series read that filters on labels or returns them carries the same setting, the label-cache sweep included. Without it, ClickHouse's default `distributed_product_mode = 'deny'` rejects the nested `_dist`-inside-`_dist` shape as a double-distributed `IN` (`DISTRIBUTED_IN_JOIN_SUBQUERY_DENIED`).
 
-**`max by (status) (http_requests_total)`, one hour, 15 s step — the grouped instant read (issue #549).** `sum`, `avg`, `min`, `max`, `count`, `group`, `stddev`, `stdvar` and `quantile` with a constant parameter from 0 to 1 over a **plain** instant selector — no range, no subquery context, with or without `offset` and `@`, one concrete metric name with no other `__name__` matcher or none at all (issue #579) — do not take the fetch above. They compile into one statement, which returns the answer already reduced (a node that reads its members inside its statement sends a second where every group has one series: [architecture.md §5.1](architecture.md) step 4):
+**`max by (status) (http_requests_total)`, one hour, 15 s step — the grouped instant read (issue #549).** `sum`, `avg`, `min`, `max`, `count`, `group`, `stddev`, `stdvar` and `quantile` with a constant parameter from 0 to 1 over a **plain** instant selector — no range, no subquery context, with or without `offset` and `@`, one concrete metric name with no other `__name__` matcher or none at all (issue #579) — do not take the fetch above. They compile into one statement, which returns the answer already reduced. Its series are sent beside it as a table, `ids_lhs`, of ID, number and group number:
 
 ```sql
-WITH 1782907200000 AS grid_start, 15000 AS grid_step, 241 AS grid_n, 300000 AS lookback,
-     CAST(['101', '205', '990'], 'Array(UInt128)') AS fps,
-     CAST([0, 1, 0], 'Array(UInt32)') AS gids
-SELECT gid, min(gi) AS gi_start, max(gi) AS gi_end, any(agg) AS agg, any(flags) AS flags
+WITH 1782907200000 AS grid_start, 15000 AS grid_step, 241 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  arrayReduce('sumMap', arrayMap(g -> [g], grouped), arrayMap(g -> [toUInt32(1)], grouped)).2 AS sizes
+SELECT g AS sn, arrayFlatten(arrayMap(p -> if(p.2 = p.1 + 1, [(p.1, p.3)], [(p.1, p.3), (toUInt32(p.2 - 1 + 2147483648), p.3)]), arraySort(groupArray((gi, till, agg))))) AS points
 FROM (
-  SELECT gid, gi, agg, flags,
-    sum(is_new) OVER (PARTITION BY gid ORDER BY gi ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run
+SELECT g, piece.1 AS gi, piece.2 AS till, piece.3 AS vs,
+  vs AS own,
+  if(gi >= grid_n, 1., own) AS agg
+FROM (
+  SELECT g, arrayJoin(if(gi < 4294967295, [(gi, toUInt32(gi + 1), members)],
+    arrayMap(r -> (toUInt32(bitShiftRight(places[r[1]], 32)), toUInt32(bitAnd(places[r[-1]], 4294967295)), whole[r[1]]),
+      arraySplit((i, o, p, x, y) -> bitShiftRight(o, 32) != bitAnd(p, 4294967295) OR reinterpretAsUInt64(x) != reinterpretAsUInt64(y),
+        arrayEnumerate(places), places, arrayShiftRight(places, 1), whole, arrayShiftRight(whole, 1))))) AS piece
   FROM (
-    SELECT gid, gi, agg, flags,
-      toUInt8(gi != lagInFrame(gi) OVER w + 1
-              OR reinterpretAsUInt64(agg) != reinterpretAsUInt64(lagInFrame(agg) OVER w)
-              OR flags != lagInFrame(flags) OVER w) AS is_new
-    FROM (
-      SELECT gid, gi,
-        if(countIf(NOT is_hist AND NOT isNaN(v)) = 0, argMaxIf(v, transform(fingerprint, fps, arrayEnumerate(fps), toUInt32(0)), NOT is_hist),
-           maxIf(v, NOT is_hist AND NOT isNaN(v))) AS agg,
-        toUInt8(if(countIf(NOT is_hist) > 0, 1, 0) + if(countIf(is_hist) > 0, 2, 0)) AS flags
-      FROM (
-        SELECT gid, fingerprint, v, is_hist,
-          arrayJoin(range(
-            toUInt32(least(toInt64(grid_n),
-              if(ts <= grid_start, 0, intDiv(ts - grid_start + grid_step - 1, grid_step)))),
-            toUInt32(least(toInt64(grid_n),
-              if(cover_end <= grid_start, 0, intDiv(cover_end - grid_start + grid_step - 1, grid_step))))
-          )) AS gi
-        FROM (
-          SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, fingerprint,
-            ts, v, is_hist, stale,
-            least(leadInFrame(ts, 1, toInt64(1782910800000) + lookback + 1) OVER (
-                    PARTITION BY fingerprint ORDER BY ts, is_hist, reinterpretAsUInt64(v)
-                    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),
-                  ts + lookback) AS cover_end
-          FROM (
-            SELECT fingerprint, unix_milli AS ts, value AS v, CAST(0, 'UInt8') AS is_hist,
-                   reinterpretAsUInt64(value) = 9218868437227405314 AS stale
-            FROM metric_samples
-            WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782910800000 AND fingerprint IN (fps)
-            UNION ALL
-            SELECT fingerprint, unix_milli AS ts, CAST(0, 'Float64') AS v, CAST(1, 'UInt8') AS is_hist,
-                   reinterpretAsUInt64(sum) = 9218868437227405314 AS stale
-            FROM metric_hist_samples
-            WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782910800000 AND fingerprint IN (fps)
-          )
-        )
-        WHERE NOT stale
-      )
-      GROUP BY gi, gid
-    )
-    WINDOW w AS (PARTITION BY gid ORDER BY gi ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+  SELECT grouped[num] AS g, step AS gi, if(countIf(NOT isNaN(v)) = 0, argMax(v, ord), maxIf(v, NOT isNaN(v))) AS members,
+    arraySort(groupArrayIf(ord, step = 4294967295)) AS places,
+    arraySort((x, r) -> r, groupArrayIf(v, step = 4294967295), groupArrayIf(ord, step = 4294967295)) AS whole
+  FROM (
+SELECT if(is_hist, 0, sn) AS num, y AS v,
+  arrayJoin(multiIf(is_hist, [toUInt32(grid_n + 1)], sizes[grouped[sn]] = 1, [toUInt32(4294967295)], range(from_step, to_step))) AS step,
+  if(step < 4294967295, toUInt64(sn), bitShiftLeft(toUInt64(from_step), 32) + to_step) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, ts, y, stale, is_hist,
+  least(leadInFrame(ts, 1, toInt64(1782910800000) + 300000 + 1) OVER (PARTITION BY fingerprint ORDER BY ts, is_hist, reinterpretAsUInt64(y)
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), ts + 300000) AS cover_end
+FROM (
+SELECT fingerprint, unix_milli AS ts, value AS y, toUInt8(0) AS is_hist, reinterpretAsUInt64(value) = 9218868437227405314 AS stale
+FROM metric_samples
+WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782910800000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+UNION ALL
+SELECT fingerprint, unix_milli AS ts, 0. AS y, toUInt8(1) AS is_hist, reinterpretAsUInt64(sum) = 9218868437227405314 AS stale
+FROM metric_hist_samples
+WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782910800000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+)
+)
+WHERE NOT stale AND from_step < to_step
+)
+  )
+  GROUP BY g, gi
   )
 )
-GROUP BY gid, run
-ORDER BY gid, gi_start
+)
+GROUP BY g
 ```
 
-**How to read it, bottom up.** The union gives one row per stored sample from both channels with a stale flag; `leadInFrame` gives each sample a `cover_end`, the first millisecond it stops being its series' most recent one — the next sample's timestamp, or `ts + lookback`; `arrayJoin(range(...))` turns that interval into the grid indices the sample covers; `GROUP BY gi, gid` reduces; and the two window functions collapse consecutive grid points carrying the same answer into one **run** row. A stale sample still occupies its interval — it blocks the earlier sample — and is then dropped by `WHERE NOT stale`, which is the reference's rule: a stale marker makes the series absent rather than falling back to an older sample. **`sum` and `avg` (issue #989).** Neither is associative in floating point, so where `max` reduces a point with an aggregate function they gather it: `arraySort((x, r) -> r, groupArray(v), groupArray(rank)) AS vs`, `rank` the member's place in `fps`, which is the order the evaluator adds in, and then the same compensated stage a pushed `sum(rate(...))` or `avg(rate(...))` runs over `vs`. `stddev`, `stdvar` and `quantile` are written the same way: the first two are the evaluator's running mean and squared differences over `vs` in an `arrayFold`, `quantile` the members sorted, NaN first, and the two beside the place its parameter names, each by its weight. All five carry `flags`, and a run whose bit 1 says a histogram member was in its group discards the statement's answer: the selector is read in and the evaluator adds the histograms. **A number inside the aggregate (issue #989).** `sum by (status) (http_requests_total * 8)` differs in one column: where a reading's steps are listed, `v` is written `(v * 8.0) AS v`. A comparison without `bool` changes the coverage's `stale` instead, `(stale OR NOT (is_hist OR (v > 0.01))) AS stale`: a reading it drops still ends the one before it. Whatever the aggregation, the node then takes the gathered form above, since a number may drop, scale or annotate a histogram. Over `rate`, `irate` and `increase` the number is in the group stage: `groupArray((v * 8.0))`, and `WHERE (v > 0.01)`.
+**How to read it, bottom up.** The union gives one row per stored sample from both channels with a stale flag; `leadInFrame` gives each sample a `cover_end`, the first millisecond it stops being its series' most recent one: the next sample's timestamp, or its own plus the lookback. `from_step` and `to_step` are the grid steps that interval covers. A stale sample still occupies its interval, so it blocks the earlier sample, and is then dropped by `WHERE NOT stale`, which is the reference's rule: a stale marker makes the series absent rather than falling back to an older sample. `arrayJoin` writes a sample once for each step it covers, and `GROUP BY g, step` gathers a group's samples there. A group of one series (`sizes` is 1) has nothing to combine, so its samples are not written to steps: they are gathered as one array, and `arraySplit` joins neighbours of one value. The last stage applies the aggregation to what was gathered. The reply is one row per group, its points in step order; a point whose step carries the top bit (2147483648) says that the value before it holds up to that step. A grid of one step, as an instant query has, needs no neighbour of a sample: `argMax` takes each series' last one.
 
-**Three things that are not obvious.** For a listed selector the group key never enters the SQL (a read whose members statement R reads — the label index or a lookup — computes its keys and group IDs inside the statement): `gid` is assigned in our process from the label sets the resolver already returned, by the same function the evaluator's aggregation uses, and reaches the statement as the `fps`/`gids` arrays — so `by`, `without` and bare render byte-identical text outside the `gids` array whenever they select the same statement form (one series a group on a range selects the per-series form). The extremum is written out rather than delegated to ClickHouse's own `max`, which answers `nan` over `[NaN, 1, 3]` and `3` over `[1, NaN, 3]`; the guarded expression answers `3` on every ordering and a NaN only when no member is a number, and the NaN it answers is the payload a member carried. And `flags` bit 0 says the group had a float member — a `min`/`max` group with none is dropped, which is the reference's not-seen rule — while `count` and `group` carry no `flags` at all, because they count a histogram member rather than ignoring it.
+**Each aggregation.** `max` and `min` are written out rather than delegated to ClickHouse's own, which answers `nan` over `[NaN, 1, 3]` and `3` over `[1, NaN, 3]`; the guarded expression answers `3` on every ordering and a NaN only when no member is a number, and that NaN is the one the last member carried. `count` and `group` count a histogram as a member. `sum`, `avg`, `stddev`, `stdvar` and `quantile` depend on the order they are taken in, so they gather the members in the order of the series' numbers, which is the evaluator's, and run the same expression a pushed `sum(rate(...))` runs (issue #989). Native histograms are told of by a row under number 0: `max` and `min` leave them out and say so, and for the last five, or any of the nine with a number inside, the statement's answer is discarded, the selector is read in and the evaluator adds the histograms. **A number inside the aggregate.** `sum by (status) (http_requests_total * 8)` differs in one column, `(y * 8.0) AS v`; a comparison without `bool` is a condition on the reading, which still ends the one before it.
 
-**What it costs and what it buys.** The database does more work and this process does much less. On 400 series in 4 groups over an hour at a 15 s step, the statement returns 964 rows where the fetch above returns 96,400, and the bytes the coordinator sent this client went from 691,011 to 9,389 — measured, `ProfileEvents['NetworkSendBytes']` plus the statement text, median of three. Every such node is pushed whatever its series per group: any range read whose groups each hold one series is answered from its readings, any other from its answer at each chart point; a read whose members statement R reads learns that from its first statement's sentinel and sends the listed read second. Bytes are not bounded in general — the run row is wider than a sample row — and on a 100-series expiry corpus the pushed read moved 5,433 bytes against the raw read's 2,754. Rows ARE bounded: each sample opens its coverage at one grid index and closes it at another, so `pushed_rows <= 2 * raw_rows`.
+**Two things that are not obvious.** The group key never enters the SQL: a series' group number is assigned in our process from its labels, by the same function the evaluator's aggregation uses, so `by`, `without` and bare render one text. And one text serves every number of series, for the list is not in it.
+
+**What it costs and what it buys.** The database does more work and this process does much less. On 400 series in 4 groups over an hour at a 15 s step, the statement returns 964 points where the fetch above returns 96,400 rows. The reply has at most one point for each group and step, so two samples can make more points than two. The runs of equal values, which the sample limit counts, are at most twice the raw rows: each sample opens its coverage at one grid step and closes it at another.
 
 **Same query over 30 days, step 1h.** 721 points per series, at `start + k × 1 h`. `[5m]` is five 60 s buckets, so the 60 s level is read when `start` is on a minute, and raw otherwise ([api.md](api.md) §3.6).
 

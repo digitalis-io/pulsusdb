@@ -1077,434 +1077,16 @@ PlanExplain {
     stages: [
         ExplainStage {
             name: "series_resolution",
-            sql: "0d4723843efc\tlabel index: read in the pushed statement (name-less selector, cap 0)",
-            note: None,
-        },
-        ExplainStage {
-            name: "grouped_fetch",
-            sql: "2591dcfccff6\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS lookback,   (SELECT tupl",
-            note: None,
-        },
-    ],
-    routing: Some(
-        RoutingDecision {
-            chosen: Raw,
-            reason: "no rollup level serves the request",
-        },
-    ),
-    plan: None,
-    plans: [
-        PlanShape {
-            parts: [
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_samples",
-                        also_reads: [
-                            "metric_hist_samples",
-                        ],
-                        issue: "once",
-                        cut: None,
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-            ],
-            links: [
-                LinkShape {
-                    i: 0,
-                    part: 0,
-                    stage: "Select(0)",
-                    how: "lowered",
-                    fidelity: Some(
-                        "wider",
-                    ),
-                    why: None,
-                },
-                LinkShape {
-                    i: 1,
-                    part: 0,
-                    stage: "Aggregate(count)",
-                    how: "lowered",
-                    fidelity: Some(
-                        "wider",
-                    ),
-                    why: None,
-                },
-            ],
-        },
-    ],
-    rollup: false,
-    undetermined: [],
-    fetch_started: true,
-}
--- statements 1
-2591dcfccff6	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS lookback,   (SELECT tupl	["''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-=== case 6	tenant 't2': count({job="x"})
--- explain
-PlanExplain {
-    result_type: "metrics",
-    stages: [
-        ExplainStage {
-            name: "series_resolution",
-            sql: "0d4723843efc\tlabel index: read in the pushed statement (name-less selector, cap 0)",
-            note: None,
-        },
-        ExplainStage {
-            name: "grouped_fetch",
-            sql: "fe6c1e4d7791\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS lookback,   (SELECT tupl",
-            note: None,
-        },
-    ],
-    routing: Some(
-        RoutingDecision {
-            chosen: Raw,
-            reason: "no rollup level serves the request",
-        },
-    ),
-    plan: None,
-    plans: [
-        PlanShape {
-            parts: [
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_samples",
-                        also_reads: [
-                            "metric_hist_samples",
-                        ],
-                        issue: "once",
-                        cut: None,
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-            ],
-            links: [
-                LinkShape {
-                    i: 0,
-                    part: 0,
-                    stage: "Select(0)",
-                    how: "lowered",
-                    fidelity: Some(
-                        "wider",
-                    ),
-                    why: None,
-                },
-                LinkShape {
-                    i: 1,
-                    part: 0,
-                    stage: "Aggregate(count)",
-                    how: "lowered",
-                    fidelity: Some(
-                        "wider",
-                    ),
-                    why: None,
-                },
-            ],
-        },
-    ],
-    rollup: false,
-    undetermined: [],
-    fetch_started: true,
-}
--- statements 1
-fe6c1e4d7791	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS lookback,   (SELECT tupl	["'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
-=== case 7	tenant '': max by (i) (g{job="x"})
--- explain
-PlanExplain {
-    result_type: "metrics",
-    stages: [
-        ExplainStage {
-            name: "series_resolution",
-            sql: "77cb8e069019\tlabel cache: 0 matching series",
-            note: None,
-        },
-        ExplainStage {
-            name: "grouped_fetch",
-            sql: "a1f73df9f6cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS lookback,      CAST(['?'",
-            note: None,
-        },
-    ],
-    routing: Some(
-        RoutingDecision {
-            chosen: Raw,
-            reason: "no rollup level serves the request",
-        },
-    ),
-    plan: None,
-    plans: [
-        PlanShape {
-            parts: [
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_samples",
-                        also_reads: [
-                            "metric_hist_samples",
-                        ],
-                        issue: "once",
-                        cut: None,
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-            ],
-            links: [
-                LinkShape {
-                    i: 0,
-                    part: 0,
-                    stage: "Select(0)",
-                    how: "lowered",
-                    fidelity: Some(
-                        "wider",
-                    ),
-                    why: None,
-                },
-                LinkShape {
-                    i: 1,
-                    part: 0,
-                    stage: "Aggregate(max)",
-                    how: "lowered",
-                    fidelity: Some(
-                        "wider",
-                    ),
-                    why: None,
-                },
-            ],
-        },
-    ],
-    rollup: false,
-    undetermined: [],
-    fetch_started: true,
-}
--- statements 1
-a1f73df9f6cb	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS lookback,      CAST(['?'	["''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-=== case 7	tenant 't2': max by (i) (g{job="x"})
--- explain
-PlanExplain {
-    result_type: "metrics",
-    stages: [
-        ExplainStage {
-            name: "series_resolution",
-            sql: "77cb8e069019\tlabel cache: 0 matching series",
-            note: None,
-        },
-        ExplainStage {
-            name: "grouped_fetch",
-            sql: "edcb0daafc3c\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS lookback,      CAST(['?'",
-            note: None,
-        },
-    ],
-    routing: Some(
-        RoutingDecision {
-            chosen: Raw,
-            reason: "no rollup level serves the request",
-        },
-    ),
-    plan: None,
-    plans: [
-        PlanShape {
-            parts: [
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_samples",
-                        also_reads: [
-                            "metric_hist_samples",
-                        ],
-                        issue: "once",
-                        cut: None,
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-            ],
-            links: [
-                LinkShape {
-                    i: 0,
-                    part: 0,
-                    stage: "Select(0)",
-                    how: "lowered",
-                    fidelity: Some(
-                        "wider",
-                    ),
-                    why: None,
-                },
-                LinkShape {
-                    i: 1,
-                    part: 0,
-                    stage: "Aggregate(max)",
-                    how: "lowered",
-                    fidelity: Some(
-                        "wider",
-                    ),
-                    why: None,
-                },
-            ],
-        },
-    ],
-    rollup: false,
-    undetermined: [],
-    fetch_started: true,
-}
--- statements 1
-edcb0daafc3c	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS lookback,      CAST(['?'	["'t2'", "'t2'"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-=== case 7b	tenant '': max by (job) (g{job="x"})
--- explain
-PlanExplain {
-    result_type: "metrics",
-    stages: [
-        ExplainStage {
-            name: "series_resolution",
-            sql: "77cb8e069019\tlabel cache: 0 matching series",
-            note: None,
-        },
-        ExplainStage {
-            name: "grouped_fetch",
-            sql: "a1f73df9f6cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS lookback,      CAST(['?'",
-            note: None,
-        },
-    ],
-    routing: Some(
-        RoutingDecision {
-            chosen: Raw,
-            reason: "no rollup level serves the request",
-        },
-    ),
-    plan: None,
-    plans: [
-        PlanShape {
-            parts: [
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_samples",
-                        also_reads: [
-                            "metric_hist_samples",
-                        ],
-                        issue: "once",
-                        cut: None,
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-            ],
-            links: [
-                LinkShape {
-                    i: 0,
-                    part: 0,
-                    stage: "Select(0)",
-                    how: "lowered",
-                    fidelity: Some(
-                        "wider",
-                    ),
-                    why: None,
-                },
-                LinkShape {
-                    i: 1,
-                    part: 0,
-                    stage: "Aggregate(max)",
-                    how: "lowered",
-                    fidelity: Some(
-                        "wider",
-                    ),
-                    why: None,
-                },
-            ],
-        },
-    ],
-    rollup: false,
-    undetermined: [],
-    fetch_started: true,
-}
--- statements 1
-a1f73df9f6cb	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS lookback,      CAST(['?'	["''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-=== case 7b	tenant 't2': max by (job) (g{job="x"})
--- explain
-PlanExplain {
-    result_type: "metrics",
-    stages: [
-        ExplainStage {
-            name: "series_resolution",
-            sql: "77cb8e069019\tlabel cache: 0 matching series",
-            note: None,
-        },
-        ExplainStage {
-            name: "grouped_fetch",
-            sql: "edcb0daafc3c\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS lookback,      CAST(['?'",
-            note: None,
-        },
-    ],
-    routing: Some(
-        RoutingDecision {
-            chosen: Raw,
-            reason: "no rollup level serves the request",
-        },
-    ),
-    plan: None,
-    plans: [
-        PlanShape {
-            parts: [
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_samples",
-                        also_reads: [
-                            "metric_hist_samples",
-                        ],
-                        issue: "once",
-                        cut: None,
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-            ],
-            links: [
-                LinkShape {
-                    i: 0,
-                    part: 0,
-                    stage: "Select(0)",
-                    how: "lowered",
-                    fidelity: Some(
-                        "wider",
-                    ),
-                    why: None,
-                },
-                LinkShape {
-                    i: 1,
-                    part: 0,
-                    stage: "Aggregate(max)",
-                    how: "lowered",
-                    fidelity: Some(
-                        "wider",
-                    ),
-                    why: None,
-                },
-            ],
-        },
-    ],
-    rollup: false,
-    undetermined: [],
-    fetch_started: true,
-}
--- statements 1
-edcb0daafc3c	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS lookback,      CAST(['?'	["'t2'", "'t2'"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-=== case 8	tenant '': sum by (i) (rate(m_total{job="x"}[5m]))
--- explain
-PlanExplain {
-    result_type: "metrics",
-    stages: [
-        ExplainStage {
-            name: "series_resolution",
-            sql: "77cb8e069019\tlabel cache: 0 matching series",
-            note: None,
+            sql: "7f860633926f\tSELECT fingerprint, metric_name, CAST([], '?') AS key FROM ( SELECT fingerprint,",
+            note: Some(
+                "label lookup: {found} series",
+            ),
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "0f09aae2d8cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            sql: "f78863a7f7c9\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (6 rows)",
+                "count; the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs ({found} rows)",
             ),
         },
     ],
@@ -1522,42 +1104,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                            2,
-                        ],
                     },
                 ),
             ],
@@ -1574,23 +1127,459 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
-                    stage: "RangeFn(rate)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    part: 0,
+                    stage: "Aggregate(count)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
+                },
+            ],
+        },
+    ],
+    rollup: false,
+    undetermined: [],
+    fetch_started: true,
+}
+-- statements 2
+7f860633926f	SELECT fingerprint, metric_name, CAST([], '?') AS key FROM ( SELECT fingerprint,	["''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+f78863a7f7c9	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+=== case 6	tenant 't2': count({job="x"})
+-- explain
+PlanExplain {
+    result_type: "metrics",
+    stages: [
+        ExplainStage {
+            name: "series_resolution",
+            sql: "85c4a5a03c7c\tSELECT fingerprint, metric_name, CAST([], '?') AS key FROM ( SELECT fingerprint,",
+            note: Some(
+                "label lookup: {found} series",
+            ),
+        },
+        ExplainStage {
+            name: "pushed_aggregate",
+            sql: "7fa2ebc74586\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "count; the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs ({found} rows)",
+            ),
+        },
+    ],
+    routing: Some(
+        RoutingDecision {
+            chosen: Raw,
+            reason: "no rollup level serves the request",
+        },
+    ),
+    plan: None,
+    plans: [
+        PlanShape {
+            parts: [
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_samples",
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
+                        issue: "once",
+                        cut: None,
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+            ],
+            links: [
+                LinkShape {
+                    i: 0,
+                    part: 0,
+                    stage: "Select(0)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
+                },
+                LinkShape {
+                    i: 1,
+                    part: 0,
+                    stage: "Aggregate(count)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
+                },
+            ],
+        },
+    ],
+    rollup: false,
+    undetermined: [],
+    fetch_started: true,
+}
+-- statements 2
+7fa2ebc74586	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["'t2'", "'t2'"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+85c4a5a03c7c	SELECT fingerprint, metric_name, CAST([], '?') AS key FROM ( SELECT fingerprint,	["'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+=== case 7	tenant '': max by (i) (g{job="x"})
+-- explain
+PlanExplain {
+    result_type: "metrics",
+    stages: [
+        ExplainStage {
+            name: "series_resolution",
+            sql: "77cb8e069019\tlabel cache: 0 matching series",
+            note: None,
+        },
+        ExplainStage {
+            name: "pushed_aggregate",
+            sql: "c63d9d4fab4e\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "max by (i); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (4 rows)",
+            ),
+        },
+    ],
+    routing: Some(
+        RoutingDecision {
+            chosen: Raw,
+            reason: "no rollup level serves the request",
+        },
+    ),
+    plan: None,
+    plans: [
+        PlanShape {
+            parts: [
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_samples",
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
+                        issue: "once",
+                        cut: None,
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+            ],
+            links: [
+                LinkShape {
+                    i: 0,
+                    part: 0,
+                    stage: "Select(0)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
+                },
+                LinkShape {
+                    i: 1,
+                    part: 0,
+                    stage: "Aggregate(max)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
+                },
+            ],
+        },
+    ],
+    rollup: false,
+    undetermined: [],
+    fetch_started: true,
+}
+-- statements 1
+c63d9d4fab4e	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+=== case 7	tenant 't2': max by (i) (g{job="x"})
+-- explain
+PlanExplain {
+    result_type: "metrics",
+    stages: [
+        ExplainStage {
+            name: "series_resolution",
+            sql: "77cb8e069019\tlabel cache: 0 matching series",
+            note: None,
+        },
+        ExplainStage {
+            name: "pushed_aggregate",
+            sql: "803a5adeb22d\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "max by (i); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (4 rows)",
+            ),
+        },
+    ],
+    routing: Some(
+        RoutingDecision {
+            chosen: Raw,
+            reason: "no rollup level serves the request",
+        },
+    ),
+    plan: None,
+    plans: [
+        PlanShape {
+            parts: [
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_samples",
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
+                        issue: "once",
+                        cut: None,
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+            ],
+            links: [
+                LinkShape {
+                    i: 0,
+                    part: 0,
+                    stage: "Select(0)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
+                },
+                LinkShape {
+                    i: 1,
+                    part: 0,
+                    stage: "Aggregate(max)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
+                },
+            ],
+        },
+    ],
+    rollup: false,
+    undetermined: [],
+    fetch_started: true,
+}
+-- statements 1
+803a5adeb22d	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["'t2'", "'t2'"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+=== case 7b	tenant '': max by (job) (g{job="x"})
+-- explain
+PlanExplain {
+    result_type: "metrics",
+    stages: [
+        ExplainStage {
+            name: "series_resolution",
+            sql: "77cb8e069019\tlabel cache: 0 matching series",
+            note: None,
+        },
+        ExplainStage {
+            name: "pushed_aggregate",
+            sql: "c63d9d4fab4e\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "max by (job); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (4 rows)",
+            ),
+        },
+    ],
+    routing: Some(
+        RoutingDecision {
+            chosen: Raw,
+            reason: "no rollup level serves the request",
+        },
+    ),
+    plan: None,
+    plans: [
+        PlanShape {
+            parts: [
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_samples",
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
+                        issue: "once",
+                        cut: None,
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+            ],
+            links: [
+                LinkShape {
+                    i: 0,
+                    part: 0,
+                    stage: "Select(0)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
+                },
+                LinkShape {
+                    i: 1,
+                    part: 0,
+                    stage: "Aggregate(max)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
+                },
+            ],
+        },
+    ],
+    rollup: false,
+    undetermined: [],
+    fetch_started: true,
+}
+-- statements 1
+c63d9d4fab4e	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+=== case 7b	tenant 't2': max by (job) (g{job="x"})
+-- explain
+PlanExplain {
+    result_type: "metrics",
+    stages: [
+        ExplainStage {
+            name: "series_resolution",
+            sql: "77cb8e069019\tlabel cache: 0 matching series",
+            note: None,
+        },
+        ExplainStage {
+            name: "pushed_aggregate",
+            sql: "803a5adeb22d\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "max by (job); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (4 rows)",
+            ),
+        },
+    ],
+    routing: Some(
+        RoutingDecision {
+            chosen: Raw,
+            reason: "no rollup level serves the request",
+        },
+    ),
+    plan: None,
+    plans: [
+        PlanShape {
+            parts: [
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_samples",
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
+                        issue: "once",
+                        cut: None,
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+            ],
+            links: [
+                LinkShape {
+                    i: 0,
+                    part: 0,
+                    stage: "Select(0)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
+                },
+                LinkShape {
+                    i: 1,
+                    part: 0,
+                    stage: "Aggregate(max)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
+                },
+            ],
+        },
+    ],
+    rollup: false,
+    undetermined: [],
+    fetch_started: true,
+}
+-- statements 1
+803a5adeb22d	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["'t2'", "'t2'"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+=== case 8	tenant '': sum by (i) (rate(m_total{job="x"}[5m]))
+-- explain
+PlanExplain {
+    result_type: "metrics",
+    stages: [
+        ExplainStage {
+            name: "series_resolution",
+            sql: "77cb8e069019\tlabel cache: 0 matching series",
+            note: None,
+        },
+        ExplainStage {
+            name: "pushed_aggregate",
+            sql: "0f09aae2d8cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            note: Some(
+                "sum by (i); rate[5m]; the series are sent beside the statement as an external table: ids_lhs (6 rows)",
+            ),
+        },
+    ],
+    routing: Some(
+        RoutingDecision {
+            chosen: Raw,
+            reason: "no rollup level serves the request",
+        },
+    ),
+    plan: None,
+    plans: [
+        PlanShape {
+            parts: [
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_samples",
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
+                        issue: "once",
+                        cut: None,
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+            ],
+            links: [
+                LinkShape {
+                    i: 0,
+                    part: 0,
+                    stage: "Select(0)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
+                },
+                LinkShape {
+                    i: 1,
+                    part: 0,
+                    stage: "RangeFn(rate)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
                 },
                 LinkShape {
                     i: 2,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(sum)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -1617,7 +1606,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "8ac319d122d4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (7 rows)",
+                "sum by (i); rate[5m]; the series are sent beside the statement as an external table: ids_lhs (7 rows)",
             ),
         },
     ],
@@ -1635,42 +1624,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                            2,
-                        ],
                     },
                 ),
             ],
@@ -1687,23 +1647,23 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "RangeFn(rate)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
                 LinkShape {
                     i: 2,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(sum)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -1732,7 +1692,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "0f09aae2d8cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (6 rows)",
+                "sum by (i); rate[5m]; the series are sent beside the statement as an external table: ids_lhs (6 rows)",
             ),
         },
     ],
@@ -1750,42 +1710,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                            2,
-                        ],
                     },
                 ),
             ],
@@ -1802,23 +1733,23 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "RangeFn(rate)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
                 LinkShape {
                     i: 2,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(sum)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -1848,7 +1779,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "8ac319d122d4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (7 rows)",
+                "sum by (i); rate[5m]; the series are sent beside the statement as an external table: ids_lhs (7 rows)",
             ),
         },
     ],
@@ -1866,42 +1797,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                            2,
-                        ],
                     },
                 ),
             ],
@@ -1918,23 +1820,23 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "RangeFn(rate)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
                 LinkShape {
                     i: 2,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(sum)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -1962,7 +1864,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "0f09aae2d8cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+                "sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (300 rows)",
             ),
         },
     ],
@@ -1980,42 +1882,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                            2,
-                        ],
                     },
                 ),
             ],
@@ -2032,23 +1905,23 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "RangeFn(rate)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
                 LinkShape {
                     i: 2,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(sum)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -2075,7 +1948,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "8ac319d122d4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+                "sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (300 rows)",
             ),
         },
     ],
@@ -2093,42 +1966,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                            2,
-                        ],
                     },
                 ),
             ],
@@ -2145,23 +1989,23 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "RangeFn(rate)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
                 LinkShape {
                     i: 2,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(sum)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -2550,7 +2394,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "2813229a3eb0\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (6 rows)",
+                "sum by (i); rate[12m]; the series are sent beside the statement as an external table: ids_lhs (6 rows); metric_samples_720s_dist.last, inc served (E-173820000, E+0], built to E+0",
             ),
         },
     ],
@@ -2598,7 +2442,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "76f5521e8a6b\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (7 rows)",
+                "sum by (i); rate[12m]; the series are sent beside the statement as an external table: ids_lhs (7 rows); metric_samples_720s_dist.last, inc served (E-173820000, E+0], built to E+0",
             ),
         },
     ],
@@ -2646,7 +2490,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "2813229a3eb0\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+                "sum; rate[24m]; the series are sent beside the statement as an external table: ids_lhs (300 rows); metric_samples_720s_dist.last, inc served (E-260940000, E+0], built to E+0",
             ),
         },
     ],
@@ -2694,7 +2538,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "76f5521e8a6b\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+                "sum; rate[24m]; the series are sent beside the statement as an external table: ids_lhs (300 rows); metric_samples_720s_dist.last, inc served (E-260940000, E+0], built to E+0",
             ),
         },
     ],
@@ -2744,7 +2588,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "2813229a3eb0\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (6 rows)",
+                "sum by (i); rate[12m]; the series are sent beside the statement as an external table: ids_lhs (6 rows); metric_samples_720s_dist.last, inc served (E-173820000, E+0], built to E+0",
             ),
         },
     ],
@@ -2795,7 +2639,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "76f5521e8a6b\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (7 rows)",
+                "sum by (i); rate[12m]; the series are sent beside the statement as an external table: ids_lhs (7 rows); metric_samples_720s_dist.last, inc served (E-173820000, E+0], built to E+0",
             ),
         },
     ],
@@ -2846,7 +2690,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "2813229a3eb0\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+                "sum; rate[24m]; the series are sent beside the statement as an external table: ids_lhs (300 rows); metric_samples_720s_dist.last, inc served (E-260940000, E+0], built to E+0",
             ),
         },
     ],
@@ -2897,7 +2741,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "76f5521e8a6b\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+                "sum; rate[24m]; the series are sent beside the statement as an external table: ids_lhs (300 rows); metric_samples_720s_dist.last, inc served (E-260940000, E+0], built to E+0",
             ),
         },
     ],
@@ -3124,7 +2968,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "0f09aae2d8cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (1 rows)",
+                "sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (1 rows)",
             ),
         },
         ExplainStage {
@@ -3154,42 +2998,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                            2,
-                        ],
                     },
                 ),
             ],
@@ -3206,23 +3021,23 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "RangeFn(rate)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
                 LinkShape {
                     i: 2,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(sum)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -3250,7 +3065,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "8ac319d122d4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (1 rows)",
+                "sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (1 rows)",
             ),
         },
         ExplainStage {
@@ -3280,42 +3095,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                            2,
-                        ],
                     },
                 ),
             ],
@@ -3332,23 +3118,23 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "RangeFn(rate)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
                 LinkShape {
                     i: 2,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(sum)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -3416,7 +3202,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "33e8641ab676\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (4000 rows)",
+                "sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4000 rows); metric_samples_60s_dist.last, inc served (E-21300000, E+0], built to E+0",
             ),
         },
     ],
@@ -3464,7 +3250,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "dfda7dfbcdab\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (4000 rows)",
+                "sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4000 rows); metric_samples_60s_dist.last, inc served (E-21300000, E+0], built to E+0",
             ),
         },
     ],
@@ -3663,9 +3449,9 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "46416c9e1237\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            sql: "a18addd5b4ab\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (6 rows)",
+                "sum; rate[3h]; the series are sent beside the statement as an external table: ids_lhs (6 rows)",
             ),
         },
     ],
@@ -3684,7 +3470,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-46416c9e1237	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["''", "''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+a18addd5b4ab	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 27	tenant 't2': sum(rate(m_total{job="x"}[3h]))
 -- explain
 PlanExplain {
@@ -3704,9 +3490,9 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "373eb2b1556b\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
+            sql: "0c9bff0ffe52\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (7 rows)",
+                "sum; rate[3h]; the series are sent beside the statement as an external table: ids_lhs (7 rows)",
             ),
         },
     ],
@@ -3725,7 +3511,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-373eb2b1556b	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["'t2'", "'t2'", "'t2'"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+0c9bff0ffe52	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra	["'t2'", "'t2'"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 28	tenant '': sum(rate({job="w"}[5m]))
 -- explain
 PlanExplain {
@@ -3742,7 +3528,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "0f09aae2d8cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+                "sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (300 rows)",
             ),
         },
     ],
@@ -3760,42 +3546,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                            2,
-                        ],
                     },
                 ),
             ],
@@ -3812,23 +3569,23 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "RangeFn(rate)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
                 LinkShape {
                     i: 2,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(sum)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -3858,7 +3615,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "8ac319d122d4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+                "sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (300 rows)",
             ),
         },
     ],
@@ -3876,42 +3633,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                            2,
-                        ],
                     },
                 ),
             ],
@@ -3928,23 +3656,23 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "RangeFn(rate)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
                 LinkShape {
                     i: 2,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(sum)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -3980,7 +3708,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "0f09aae2d8cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (6 rows)",
+                "sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (6 rows)",
             ),
         },
     ],
@@ -3998,42 +3726,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                            2,
-                        ],
                     },
                 ),
             ],
@@ -4050,23 +3749,23 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "RangeFn(rate)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
                 LinkShape {
                     i: 2,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(sum)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -4096,7 +3795,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "8ac319d122d4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (7 rows)",
+                "sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (7 rows)",
             ),
         },
     ],
@@ -4114,42 +3813,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                            2,
-                        ],
                     },
                 ),
             ],
@@ -4166,23 +3836,23 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "RangeFn(rate)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
                 LinkShape {
                     i: 2,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(sum)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -4210,7 +3880,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "0f09aae2d8cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+                "sum by (i); rate[5m]; the series are sent beside the statement as an external table: ids_lhs (300 rows)",
             ),
         },
     ],
@@ -4228,42 +3898,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                            2,
-                        ],
                     },
                 ),
             ],
@@ -4280,23 +3921,23 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "RangeFn(rate)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
                 LinkShape {
                     i: 2,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(sum)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -4323,7 +3964,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "8ac319d122d4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+                "sum by (i); rate[5m]; the series are sent beside the statement as an external table: ids_lhs (300 rows)",
             ),
         },
     ],
@@ -4341,42 +3982,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                            2,
-                        ],
                     },
                 ),
             ],
@@ -4393,23 +4005,23 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "RangeFn(rate)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
                 LinkShape {
                     i: 2,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(sum)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -4436,7 +4048,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "0f09aae2d8cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (6 rows)",
+                "sum without (i); rate[5m]; the series are sent beside the statement as an external table: ids_lhs (6 rows)",
             ),
         },
     ],
@@ -4454,42 +4066,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                            2,
-                        ],
                     },
                 ),
             ],
@@ -4506,23 +4089,23 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "RangeFn(rate)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
                 LinkShape {
                     i: 2,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(sum)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -4549,7 +4132,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "8ac319d122d4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (7 rows)",
+                "sum without (i); rate[5m]; the series are sent beside the statement as an external table: ids_lhs (7 rows)",
             ),
         },
     ],
@@ -4567,42 +4150,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                            2,
-                        ],
                     },
                 ),
             ],
@@ -4619,23 +4173,23 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "RangeFn(rate)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
                 LinkShape {
                     i: 2,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(sum)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -4662,7 +4216,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "0f09aae2d8cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+                "sum without (i); rate[5m]; the series are sent beside the statement as an external table: ids_lhs (300 rows)",
             ),
         },
     ],
@@ -4680,42 +4234,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                            2,
-                        ],
                     },
                 ),
             ],
@@ -4732,23 +4257,23 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "RangeFn(rate)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
                 LinkShape {
                     i: 2,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(sum)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -4775,7 +4300,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "8ac319d122d4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+                "sum without (i); rate[5m]; the series are sent beside the statement as an external table: ids_lhs (300 rows)",
             ),
         },
     ],
@@ -4793,42 +4318,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                            2,
-                        ],
                     },
                 ),
             ],
@@ -4845,23 +4341,23 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "RangeFn(rate)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
                 LinkShape {
                     i: 2,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(sum)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -4888,7 +4384,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "0f09aae2d8cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+                "sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (300 rows)",
             ),
         },
     ],
@@ -4906,42 +4402,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                            2,
-                        ],
                     },
                 ),
             ],
@@ -4958,23 +4425,23 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "RangeFn(rate)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
                 LinkShape {
                     i: 2,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(sum)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -5001,7 +4468,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "8ac319d122d4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+                "sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (300 rows)",
             ),
         },
     ],
@@ -5019,42 +4486,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                            2,
-                        ],
                     },
                 ),
             ],
@@ -5071,23 +4509,23 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "RangeFn(rate)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
                 LinkShape {
                     i: 2,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(sum)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -5114,7 +4552,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "0f09aae2d8cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (12 rows)",
+                "sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (12 rows)",
             ),
         },
     ],
@@ -5132,42 +4570,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                            2,
-                        ],
                     },
                 ),
             ],
@@ -5184,23 +4593,23 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "RangeFn(rate)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
                 LinkShape {
                     i: 2,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(sum)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -5227,7 +4636,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "8ac319d122d4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (14 rows)",
+                "sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (14 rows)",
             ),
         },
     ],
@@ -5245,42 +4654,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                            2,
-                        ],
                     },
                 ),
             ],
@@ -5297,23 +4677,23 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "RangeFn(rate)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
                 LinkShape {
                     i: 2,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(sum)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -5340,7 +4720,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "0f09aae2d8cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (6 rows)",
+                "sum by (i); rate[5m]; the series are sent beside the statement as an external table: ids_lhs (6 rows)",
             ),
         },
     ],
@@ -5358,42 +4738,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                            2,
-                        ],
                     },
                 ),
             ],
@@ -5410,23 +4761,23 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "RangeFn(rate)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
                 LinkShape {
                     i: 2,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(sum)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -5453,7 +4804,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "8ac319d122d4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (7 rows)",
+                "sum by (i); rate[5m]; the series are sent beside the statement as an external table: ids_lhs (7 rows)",
             ),
         },
     ],
@@ -5471,42 +4822,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                            2,
-                        ],
                     },
                 ),
             ],
@@ -5523,23 +4845,23 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "RangeFn(rate)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
                 LinkShape {
                     i: 2,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(sum)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -5568,7 +4890,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "0f09aae2d8cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+                "sum by (i); rate[5m]; the series are sent beside the statement as an external table: ids_lhs (300 rows)",
             ),
         },
     ],
@@ -5586,42 +4908,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                            2,
-                        ],
                     },
                 ),
             ],
@@ -5638,23 +4931,23 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "RangeFn(rate)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
                 LinkShape {
                     i: 2,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(sum)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -5684,7 +4977,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "8ac319d122d4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+                "sum by (i); rate[5m]; the series are sent beside the statement as an external table: ids_lhs (300 rows)",
             ),
         },
     ],
@@ -5702,42 +4995,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                            2,
-                        ],
                     },
                 ),
             ],
@@ -5754,23 +5018,23 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "RangeFn(rate)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
                 LinkShape {
                     i: 2,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(sum)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -5800,7 +5064,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "0f09aae2d8cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (6 rows)",
+                "sum without (i); rate[5m]; the series are sent beside the statement as an external table: ids_lhs (6 rows)",
             ),
         },
     ],
@@ -5818,42 +5082,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                            2,
-                        ],
                     },
                 ),
             ],
@@ -5870,23 +5105,23 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "RangeFn(rate)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
                 LinkShape {
                     i: 2,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(sum)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -5916,7 +5151,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "8ac319d122d4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (7 rows)",
+                "sum without (i); rate[5m]; the series are sent beside the statement as an external table: ids_lhs (7 rows)",
             ),
         },
     ],
@@ -5934,42 +5169,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                            2,
-                        ],
                     },
                 ),
             ],
@@ -5986,23 +5192,23 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "RangeFn(rate)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
                 LinkShape {
                     i: 2,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(sum)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -6030,7 +5236,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "0f09aae2d8cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (10 rows)",
+                "sum by (i); rate[5m]; the series are sent beside the statement as an external table: ids_lhs (10 rows)",
             ),
         },
     ],
@@ -6048,42 +5254,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                            2,
-                        ],
                     },
                 ),
             ],
@@ -6100,23 +5277,23 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "RangeFn(rate)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
                 LinkShape {
                     i: 2,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(sum)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -6143,7 +5320,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "8ac319d122d4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (10 rows)",
+                "sum by (i); rate[5m]; the series are sent beside the statement as an external table: ids_lhs (10 rows)",
             ),
         },
     ],
@@ -6161,42 +5338,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                            2,
-                        ],
                     },
                 ),
             ],
@@ -6213,23 +5361,23 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "RangeFn(rate)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
                 LinkShape {
                     i: 2,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(sum)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -6256,7 +5404,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "0f09aae2d8cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (10 rows)",
+                "sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (10 rows)",
             ),
         },
     ],
@@ -6274,42 +5422,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                            2,
-                        ],
                     },
                 ),
             ],
@@ -6326,23 +5445,23 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "RangeFn(rate)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
                 LinkShape {
                     i: 2,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(sum)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -6369,7 +5488,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "8ac319d122d4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (10 rows)",
+                "sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (10 rows)",
             ),
         },
     ],
@@ -6387,42 +5506,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                            2,
-                        ],
                     },
                 ),
             ],
@@ -6439,23 +5529,23 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "RangeFn(rate)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
                 LinkShape {
                     i: 2,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(sum)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -6482,7 +5572,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "0f09aae2d8cb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (2 rows)",
+                "sum by (i); rate[5m]; the series are sent beside the statement as an external table: ids_lhs (2 rows)",
             ),
         },
     ],
@@ -6500,42 +5590,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                            2,
-                        ],
                     },
                 ),
             ],
@@ -6552,23 +5613,23 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "RangeFn(rate)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
                 LinkShape {
                     i: 2,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(sum)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -6595,7 +5656,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "8ac319d122d4\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (2 rows)",
+                "sum by (i); rate[5m]; the series are sent beside the statement as an external table: ids_lhs (2 rows)",
             ),
         },
     ],
@@ -6613,42 +5674,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                            2,
-                        ],
                     },
                 ),
             ],
@@ -6665,23 +5697,23 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "RangeFn(rate)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
                 LinkShape {
                     i: 2,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(sum)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },

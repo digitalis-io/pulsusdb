@@ -4200,10 +4200,21 @@ async fn cc_baseline() -> (String, String) {
     let wide_log = cc_log(&wide, &cc_prefix(&wide)).await;
     let mut answers = String::new();
     let mut statements = String::new();
-    for ((case, _), (ran, capped)) in cc_requests(&cases).iter().zip(&ran) {
+    for ((case, org), (ran, capped)) in cc_requests(&cases).iter().zip(&ran) {
         let log = if case.wide { &wide_log } else { &log };
         answers.push_str(&ran.answers);
-        statements.push_str(&cc_statements(ran, log));
+        let mut told = cc_statements(ran, log);
+        if case.id == "6" {
+            // Its lookup, without a name, finds each series of the hours its
+            // window touches: 21, in `t2` 23, and `edge`, 30 minutes before the
+            // end, where that is in one of them.
+            let edge = (end - 30 * MIN).div_euclid(HOUR) >= (end - 5 * MIN).div_euclid(HOUR);
+            let found = if *org == "t2" { 23 } else { 21 } + usize::from(edge);
+            told = told
+                .replace(&format!("lookup: {found} series"), "lookup: {found} series")
+                .replace(&format!("ids_lhs ({found} rows)"), "ids_lhs ({found} rows)");
+        }
+        statements.push_str(&told);
         for (id, org, at_cap) in capped {
             cc_statements(at_cap, log);
             let mut fields = at_cap.answers.lines().next().unwrap_or("").split('\t');
@@ -5209,7 +5220,8 @@ async fn regenerate_p3cut_lines() {
 // names, both tenants. The expected lines are the base's (b3a34008), in
 // `golden/promql_compiler/p3b_answers.tsv`, written by
 // `regenerate_p3b_lines` on that build and never from the run under test,
-// but for 7b's text and settings, which step P5a's parentheses change, and
+// but for 7b and 27, whose text step P8a2 writes from the stages of a rate and
+// sends with their series beside it, and
 // for the cases whose aggregate over `rate` stands by itself, which step
 // P8a sends with its series beside it at every cap: their charges,
 // statements and stages were recorded again there, with every answer the
@@ -6463,12 +6475,11 @@ async fn t_p3b_1_a_listed_node_over_the_cap_is_pushed_with_tables() {
     assert!(failures.is_empty(), "T-P3b-1:\n{}", failures.join("\n"));
 }
 
-/// **T-P3b-2**: at `len` an instant node over no function keeps the base's
-/// decline, charges and answers; an aggregate over `rate`, or over two results
-/// combined, is sent with its series beside it, at cap 1 as well, whatever
+/// **T-P3b-2**: an aggregate over a plain metric, over `rate`, or over two
+/// results combined, answers as the base and is sent with its series beside it, at cap 1 as well, whatever
 /// finds them and whatever its grouping.
 #[tokio::test(flavor = "multi_thread")]
-async fn t_p3b_2_a_node_over_no_function_keeps_its_decline() {
+async fn t_p3b_2_a_node_is_sent_beside_its_series() {
     if skipping() {
         return;
     }
@@ -6491,19 +6502,19 @@ async fn t_p3b_2_a_node_over_no_function_keeps_its_decline() {
         "T-P3b-2",
     );
     let mut failures = Vec::new();
-    for (id, cap, declined) in [
-        ("12", "one", false),
-        ("12j", "one", false),
-        ("14", "one", false),
-        ("13p", "one", false),
-        ("13b", "len", false),
-        ("13w", "len", false),
-        ("13q", "len", false),
-        ("15", "len", false),
-        ("27", "len", false),
-        ("11", "len", false),
-        ("7b", "len", true),
-        ("12h", "noothers", false),
+    for (id, cap) in [
+        ("12", "one"),
+        ("12j", "one"),
+        ("14", "one"),
+        ("13p", "one"),
+        ("13b", "len"),
+        ("13w", "len"),
+        ("13q", "len"),
+        ("15", "len"),
+        ("27", "len"),
+        ("11", "len"),
+        ("7b", "len"),
+        ("12h", "noothers"),
     ] {
         if p3_left_out(id) {
             continue;
@@ -6511,7 +6522,7 @@ async fn t_p3b_2_a_node_over_no_function_keeps_its_decline() {
         for org in CC_TENANTS {
             let outcome = p3_line(lines, id, cap, org);
             let tabled = outcome.sent.iter().any(|sent| sent.starts_with('T'));
-            if p3_too_large(outcome) != declined || tabled == declined {
+            if p3_too_large(outcome) || !tabled {
                 failures.push(format!("{id} {cap} '{org}': {}", outcome.stages));
             }
         }
@@ -8549,7 +8560,9 @@ async fn t_p4a2_1_a_lookup_node_is_pushed() {
             ));
         }
         let stages = p4a2_stage_names(&outcome.explain);
-        let fetches = stages.iter().filter(|s| *s == "pushed_aggregate").count();
+        // An aggregate over the pushed one has a line of its own, a decline.
+        let fetches = stages.iter().filter(|s| *s == "pushed_aggregate").count()
+            - outcome.explain.matches("\"declined: Aggregation\"").count();
         if stages.iter().any(|s| s == "sample_fetch") || fetches != 1 {
             failures.push(format!("{key}: stages {stages:?}"));
         }
@@ -9681,59 +9694,24 @@ fn p4b_cases(anchor: i64) -> Vec<P4bCase> {
 }
 
 /// plan-P4b §6's pinned statement caps on `full`, a request and tenant
-/// (T-P4b-8, T-P4b-9, T-P4b-12).
+/// (T-P4b-8, T-P4b-9). A node's text names no series (step P8a2), so a cap
+/// moves only what is read beside it: at least one far below a list of the
+/// series, and those on both sides of each read's change.
 fn p4b_pins(id: &str, org: &str) -> &'static [u64] {
     let t2 = org == "t2";
     match (id, t2) {
-        ("b1", false) => &[3_000, 3_505, 3_506, 3_600, 3_698, 3_699],
-        ("b1", true) => &[3_000, 3_513, 3_514, 3_600, 3_702, 3_703],
-        ("b13", false) => &[3_000, 3_700, 3_879, 3_880],
-        ("b13", true) => &[3_000, 3_700, 3_883, 3_884],
-        ("wbi", false) => &[30_000, 30_300, 30_301, 40_000],
-        ("wbi", true) => &[30_000, 30_304, 30_305, 40_000],
-        ("wb", _) => &[29_500, 40_000],
-        ("wbg", false) => &[
-            3_000, 3_516, 3_517, 6_100, 10_000, 16_000, 16_383, 16_384, 29_500, 29_989, 29_990,
-            30_100, 30_245, 30_246, 54_000,
-        ],
-        ("wbg", true) => &[
-            3_000, 3_520, 3_521, 6_100, 10_000, 16_000, 16_387, 16_388, 29_500, 29_993, 29_994,
-            30_100, 30_249, 30_250, 54_000,
-        ],
-        ("wbig", false) => &[
-            2_500, 3_000, 3_379, 3_380, 6_000, 10_000, 16_000, 16_246, 16_247, 30_000, 30_350,
-            30_427, 30_428, 54_000,
-        ],
-        ("wbig", true) => &[
-            2_500, 3_000, 3_383, 3_384, 6_000, 10_000, 16_000, 16_250, 16_251, 30_000, 30_350,
-            30_431, 30_432, 54_000,
-        ],
-        ("b9", false) => &[2_500, 2_989, 2_990, 3_377, 3_378],
-        ("b9", true) => &[2_500, 2_997, 2_998, 3_381, 3_382],
-        ("b8", false) => &[
-            3_000, 3_500, 3_600, 3_698, 3_699, 3_754, 3_760, 3_952, 3_953,
-        ],
-        ("b8", true) => &[
-            3_000, 3_508, 3_600, 3_702, 3_703, 3_762, 3_768, 3_956, 3_957,
-        ],
-        ("b14", false) => &[1_402, 1_452, 1_453, 3_506, 3_698, 3_699],
-        ("b14", true) => &[1_406, 1_456, 1_457, 3_514, 3_702, 3_703],
-        ("b10s" | "b10s2", false) => &[
-            744, 794, 795, 796, 797, 1_889, 1_890, 2_439, 2_989, 2_990, 3_183, 3_377, 3_378, 3_441,
-            3_505, 3_506, 3_691, 3_877, 3_878,
-        ],
-        ("b10s" | "b10s2", true) => &[
-            750, 800, 801, 802, 803, 1_893, 1_894, 2_445, 2_997, 2_998, 3_189, 3_381, 3_382, 3_447,
-            3_513, 3_514, 3_697, 3_881, 3_882,
-        ],
-        ("b29", false) => &[
-            744, 794, 795, 796, 797, 1_889, 1_890, 2_439, 2_989, 2_990, 3_183, 3_377, 3_378, 3_441,
-            3_505, 3_506,
-        ],
-        ("b29", true) => &[
-            750, 800, 801, 802, 803, 1_893, 1_894, 2_445, 2_997, 2_998, 3_189, 3_381, 3_382, 3_447,
-            3_513, 3_514,
-        ],
+        ("b1" | "b13" | "wbg", _) => &[3_000],
+        ("wbi", _) => &[30_000],
+        ("wb", _) => &[29_500],
+        ("wbig", _) => &[2_500, 30_350, 54_000],
+        ("b9", _) => &[2_500],
+        ("b10s" | "b10s2", _) => &[744],
+        ("b8", false) => &[3_000, 3_500, 3_754],
+        ("b8", true) => &[3_000, 3_508, 3_762],
+        ("b14", false) => &[1_452, 1_453],
+        ("b14", true) => &[1_456, 1_457],
+        ("b29", false) => &[3_505, 3_506],
+        ("b29", true) => &[3_513, 3_514],
         _ => &[],
     }
 }
@@ -10552,14 +10530,16 @@ async fn t_p4b_1_a_level_node_answers_as_main() {
             .filter(|(n, sql, _)| n == "pushed_aggregate" && p4b_is_node(sql))
             .collect();
         if p4b_kept(db, id) {
-            // Main's routed note on the kept node's stage, its built point
-            // the level's: full, the end; cut, the level's last bucket end
+            // The kept node's note ends with main's routed one, its built
+            // point the level's: full, the end; cut, the level's last bucket end
             // at or before 40 minutes before it (the 60 s level is built to
             // there, the 720 s level from it).
             let note_ok = nodes.iter().any(|(_, _, note)| {
                 note.as_deref().is_some_and(|text| {
                     let res = text
-                        .strip_prefix("metric_samples_")
+                        .rsplit("; ")
+                        .next()
+                        .and_then(|last| last.strip_prefix("metric_samples_"))
                         .and_then(|r| r.split_once("s_dist.last served ("))
                         .and_then(|(r, _)| r.parse::<i64>().ok());
                     let built = match (db, res) {
@@ -10935,8 +10915,7 @@ async fn t_p5a_9_a_level_beside_a_histogram_is_charged_the_samples() {
         return;
     }
     let anchor = cc_text_anchor().await;
-    let landed = p4b_database(&pulsus_testkit::test_db("pulsus_read_it_p5a9"), anchor, 0).await;
-    let fixture = &landed.fixture;
+    let fixture = &cc_database(&pulsus_testkit::test_db("pulsus_read_it_p5a9"), anchor).await;
     let hi = fixture.hi;
     let few = |metric: &'static str, index: usize, first: i64| CcSeries {
         metric,
@@ -10964,6 +10943,9 @@ async fn t_p5a_9_a_level_beside_a_histogram_is_charged_the_samples() {
         )
         .await;
     }
+    p4b_levels_to(fixture, hi).await;
+    let slot = cc_slot(fixture).await;
+    let warm = cc_cache_at(fixture, 16 * 24 * HOUR, anchor + MIN).await;
     let params = cc_range(anchor, 4 * HOUR, MIN);
     let folds = ["sum", "avg", "stddev", "stdvar", "quantile"].map(|op| {
         let number = if op == "quantile" { "0.9, " } else { "" };
@@ -10980,10 +10962,10 @@ async fn t_p5a_9_a_level_beside_a_histogram_is_charged_the_samples() {
                 ChClient::new(shard1_config(&fixture.db))
                     .await
                     .expect("connect"),
-                Arc::clone(&landed.warm),
+                Arc::clone(&warm),
                 config,
             )
-            .with_rollup_levels(Arc::clone(&landed.slot))
+            .with_rollup_levels(Arc::clone(&slot))
             .with_now_ms(anchor + MIN);
             let got = engine.query(&cc_tenant(""), &expr, &params).await;
             let ok = match &got {
@@ -12167,1119 +12149,131 @@ async fn t_p4b_8_a_late_histogram_drops_the_kept_node() {
 /// request, tenant, cap, charge and each statement sent as `kind:length`,
 /// sorted (T-P4b-9).
 const P4B_BANDS: &[(&str, &str, u64, u64, &str)] = &[
-    ("b1", "", 3000, 950, "routed lookup:5955"),
-    ("b1", "", 3505, 950, "routed lookup:5955"),
-    ("b1", "", 3506, 950, "routed list:3505"),
-    ("b1", "", 3600, 950, "routed list:3505"),
-    ("b1", "", 3698, 950, "routed list:3505"),
-    ("b1", "", 3699, 904, "node:3698"),
-    ("b1", "t2", 3000, 950, "routed lookup:5985"),
-    ("b1", "t2", 3513, 950, "routed lookup:5985"),
-    ("b1", "t2", 3514, 950, "routed list:3513"),
-    ("b1", "t2", 3600, 950, "routed list:3513"),
-    ("b1", "t2", 3702, 950, "routed list:3513"),
-    ("b1", "t2", 3703, 904, "node:3702"),
+    ("b1", "", 3_000, 904, "node:3539"),
+    ("b1", "t2", 3_000, 904, "node:3543"),
     (
         "b10s",
         "",
-        1889,
-        5719,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
-    ),
-    (
-        "b10s",
-        "",
-        1890,
-        5719,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
-    ),
-    (
-        "b10s",
-        "",
-        2439,
-        5719,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
-    ),
-    (
-        "b10s",
-        "",
-        2989,
-        5719,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
-    ),
-    (
-        "b10s",
-        "",
-        2990,
-        5719,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed list:2989 routed lookup:5955",
-    ),
-    (
-        "b10s",
-        "",
-        3183,
-        5719,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed list:2989 routed lookup:5955",
-    ),
-    (
-        "b10s",
-        "",
-        3377,
-        5719,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed list:2989 routed lookup:5955",
-    ),
-    (
-        "b10s",
-        "",
-        3378,
-        4740,
-        "label lookup:792 label lookup:794 node:3377 raw grouped push:2496 re-read lookup:3714 routed lookup:5955",
-    ),
-    (
-        "b10s",
-        "",
-        3441,
-        4740,
-        "label lookup:792 label lookup:794 node:3377 raw grouped push:2496 re-read lookup:3714 routed lookup:5955",
-    ),
-    (
-        "b10s",
-        "",
-        3505,
-        4740,
-        "label lookup:792 label lookup:794 node:3377 raw grouped push:2496 re-read lookup:3714 routed lookup:5955",
-    ),
-    (
-        "b10s",
-        "",
-        3506,
-        4740,
-        "label lookup:792 label lookup:794 node:3377 raw grouped push:2496 re-read list:1889 routed list:3505",
-    ),
-    (
-        "b10s",
-        "",
-        3691,
-        4740,
-        "label lookup:792 label lookup:794 node:3377 raw grouped push:2496 re-read list:1889 routed list:3505",
-    ),
-    (
-        "b10s",
-        "",
-        3877,
-        4740,
-        "label lookup:792 label lookup:794 node:3377 raw grouped push:2496 re-read list:1889 routed list:3505",
-    ),
-    (
-        "b10s",
-        "",
-        3878,
+        744,
         467,
-        "label lookup:792 label lookup:794 node:3377 node:3877 raw grouped push:2496 raw grouped push:2897",
+        "label lookup:846 label lookup:886 node:3489 node:3539 raw grouped push:2751 raw grouped push:2891",
     ),
     (
         "b10s",
-        "",
+        "t2",
         744,
-        5719,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
-    ),
-    (
-        "b10s",
-        "",
-        794,
-        5719,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
-    ),
-    (
-        "b10s",
-        "",
-        795,
-        5719,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
-    ),
-    (
-        "b10s",
-        "",
-        796,
-        5719,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
-    ),
-    (
-        "b10s",
-        "",
-        797,
-        5719,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
-    ),
-    (
-        "b10s",
-        "t2",
-        1893,
-        5719,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
-    ),
-    (
-        "b10s",
-        "t2",
-        1894,
-        5719,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
-    ),
-    (
-        "b10s",
-        "t2",
-        2445,
-        5719,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
-    ),
-    (
-        "b10s",
-        "t2",
-        2997,
-        5719,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
-    ),
-    (
-        "b10s",
-        "t2",
-        2998,
-        5719,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed list:2997 routed lookup:5985",
-    ),
-    (
-        "b10s",
-        "t2",
-        3189,
-        5719,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed list:2997 routed lookup:5985",
-    ),
-    (
-        "b10s",
-        "t2",
-        3381,
-        5719,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed list:2997 routed lookup:5985",
-    ),
-    (
-        "b10s",
-        "t2",
-        3382,
-        4740,
-        "label lookup:798 label lookup:800 node:3381 raw grouped push:2500 re-read lookup:3732 routed lookup:5985",
-    ),
-    (
-        "b10s",
-        "t2",
-        3447,
-        4740,
-        "label lookup:798 label lookup:800 node:3381 raw grouped push:2500 re-read lookup:3732 routed lookup:5985",
-    ),
-    (
-        "b10s",
-        "t2",
-        3513,
-        4740,
-        "label lookup:798 label lookup:800 node:3381 raw grouped push:2500 re-read lookup:3732 routed lookup:5985",
-    ),
-    (
-        "b10s",
-        "t2",
-        3514,
-        4740,
-        "label lookup:798 label lookup:800 node:3381 raw grouped push:2500 re-read list:1893 routed list:3513",
-    ),
-    (
-        "b10s",
-        "t2",
-        3697,
-        4740,
-        "label lookup:798 label lookup:800 node:3381 raw grouped push:2500 re-read list:1893 routed list:3513",
-    ),
-    (
-        "b10s",
-        "t2",
-        3881,
-        4740,
-        "label lookup:798 label lookup:800 node:3381 raw grouped push:2500 re-read list:1893 routed list:3513",
-    ),
-    (
-        "b10s",
-        "t2",
-        3882,
         479,
-        "label lookup:798 label lookup:800 node:3381 node:3881 raw grouped push:2500 raw grouped push:2901",
-    ),
-    (
-        "b10s",
-        "t2",
-        750,
-        5719,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
-    ),
-    (
-        "b10s",
-        "t2",
-        800,
-        5719,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
-    ),
-    (
-        "b10s",
-        "t2",
-        801,
-        5719,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
-    ),
-    (
-        "b10s",
-        "t2",
-        802,
-        5719,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
-    ),
-    (
-        "b10s",
-        "t2",
-        803,
-        5719,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
+        "label lookup:852 label lookup:892 node:3493 node:3543 raw grouped push:2755 raw grouped push:2895",
     ),
     (
         "b10s2",
         "",
-        1889,
-        5706,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
-    ),
-    (
-        "b10s2",
-        "",
-        1890,
-        5706,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
-    ),
-    (
-        "b10s2",
-        "",
-        2439,
-        5706,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
-    ),
-    (
-        "b10s2",
-        "",
-        2989,
-        5706,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
-    ),
-    (
-        "b10s2",
-        "",
-        2990,
-        5706,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed list:2989 routed lookup:5955",
-    ),
-    (
-        "b10s2",
-        "",
-        3183,
-        5706,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed list:2989 routed lookup:5955",
-    ),
-    (
-        "b10s2",
-        "",
-        3377,
-        5706,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed list:2989 routed lookup:5955",
-    ),
-    (
-        "b10s2",
-        "",
-        3378,
-        4728,
-        "label lookup:792 label lookup:794 node:3377 raw grouped push:2496 re-read lookup:3714 routed lookup:5955",
-    ),
-    (
-        "b10s2",
-        "",
-        3441,
-        4728,
-        "label lookup:792 label lookup:794 node:3377 raw grouped push:2496 re-read lookup:3714 routed lookup:5955",
-    ),
-    (
-        "b10s2",
-        "",
-        3505,
-        4728,
-        "label lookup:792 label lookup:794 node:3377 raw grouped push:2496 re-read lookup:3714 routed lookup:5955",
-    ),
-    (
-        "b10s2",
-        "",
-        3506,
-        4728,
-        "label lookup:792 label lookup:794 node:3377 raw grouped push:2496 re-read list:1889 routed list:3505",
-    ),
-    (
-        "b10s2",
-        "",
-        3691,
-        4728,
-        "label lookup:792 label lookup:794 node:3377 raw grouped push:2496 re-read list:1889 routed list:3505",
-    ),
-    (
-        "b10s2",
-        "",
-        3877,
-        4728,
-        "label lookup:792 label lookup:794 node:3377 raw grouped push:2496 re-read list:1889 routed list:3505",
-    ),
-    (
-        "b10s2",
-        "",
-        3878,
+        744,
         712,
-        "label lookup:792 label lookup:794 node:3377 node:3877 raw grouped push:2496 raw grouped push:2897",
+        "label lookup:846 label lookup:886 node:3489 node:3539 raw grouped push:2751 raw grouped push:2891",
     ),
     (
         "b10s2",
-        "",
+        "t2",
         744,
-        5706,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
-    ),
-    (
-        "b10s2",
-        "",
-        794,
-        5706,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
-    ),
-    (
-        "b10s2",
-        "",
-        795,
-        5706,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
-    ),
-    (
-        "b10s2",
-        "",
-        796,
-        5706,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
-    ),
-    (
-        "b10s2",
-        "",
-        797,
-        5706,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
-    ),
-    (
-        "b10s2",
-        "t2",
-        1893,
-        5706,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
-    ),
-    (
-        "b10s2",
-        "t2",
-        1894,
-        5706,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
-    ),
-    (
-        "b10s2",
-        "t2",
-        2445,
-        5706,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
-    ),
-    (
-        "b10s2",
-        "t2",
-        2997,
-        5706,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
-    ),
-    (
-        "b10s2",
-        "t2",
-        2998,
-        5706,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed list:2997 routed lookup:5985",
-    ),
-    (
-        "b10s2",
-        "t2",
-        3189,
-        5706,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed list:2997 routed lookup:5985",
-    ),
-    (
-        "b10s2",
-        "t2",
-        3381,
-        5706,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed list:2997 routed lookup:5985",
-    ),
-    (
-        "b10s2",
-        "t2",
-        3382,
-        4728,
-        "label lookup:798 label lookup:800 node:3381 raw grouped push:2500 re-read lookup:3732 routed lookup:5985",
-    ),
-    (
-        "b10s2",
-        "t2",
-        3447,
-        4728,
-        "label lookup:798 label lookup:800 node:3381 raw grouped push:2500 re-read lookup:3732 routed lookup:5985",
-    ),
-    (
-        "b10s2",
-        "t2",
-        3513,
-        4728,
-        "label lookup:798 label lookup:800 node:3381 raw grouped push:2500 re-read lookup:3732 routed lookup:5985",
-    ),
-    (
-        "b10s2",
-        "t2",
-        3514,
-        4728,
-        "label lookup:798 label lookup:800 node:3381 raw grouped push:2500 re-read list:1893 routed list:3513",
-    ),
-    (
-        "b10s2",
-        "t2",
-        3697,
-        4728,
-        "label lookup:798 label lookup:800 node:3381 raw grouped push:2500 re-read list:1893 routed list:3513",
-    ),
-    (
-        "b10s2",
-        "t2",
-        3881,
-        4728,
-        "label lookup:798 label lookup:800 node:3381 raw grouped push:2500 re-read list:1893 routed list:3513",
-    ),
-    (
-        "b10s2",
-        "t2",
-        3882,
         715,
-        "label lookup:798 label lookup:800 node:3381 node:3881 raw grouped push:2500 raw grouped push:2901",
+        "label lookup:852 label lookup:892 node:3493 node:3543 raw grouped push:2755 raw grouped push:2895",
     ),
-    (
-        "b10s2",
-        "t2",
-        750,
-        5706,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
-    ),
-    (
-        "b10s2",
-        "t2",
-        800,
-        5706,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
-    ),
-    (
-        "b10s2",
-        "t2",
-        801,
-        5706,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
-    ),
-    (
-        "b10s2",
-        "t2",
-        802,
-        5706,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
-    ),
-    (
-        "b10s2",
-        "t2",
-        803,
-        5706,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
-    ),
-    ("b13", "", 3000, 120, "routed lookup:5951"),
-    ("b13", "", 3700, 120, "routed list:3506"),
-    ("b13", "", 3879, 120, "routed list:3506"),
-    ("b13", "", 3880, 30, "node:3879"),
-    ("b13", "t2", 3000, 120, "routed lookup:5981"),
-    ("b13", "t2", 3700, 120, "routed list:3514"),
-    ("b13", "t2", 3883, 120, "routed list:3514"),
-    ("b13", "t2", 3884, 30, "node:3883"),
-    (
-        "b14",
-        "",
-        1402,
-        4870,
-        "float:396 histogram:559 routed lookup:5955",
-    ),
-    (
-        "b14",
-        "",
-        1452,
-        4870,
-        "float:396 histogram:559 routed lookup:5955",
-    ),
-    ("b14", "", 1453, 4870, "paired:1452 routed lookup:5955"),
-    ("b14", "", 3506, 4870, "paired:1452 routed list:3505"),
-    ("b14", "", 3698, 4870, "paired:1452 routed list:3505"),
-    ("b14", "", 3699, 4824, "node:3698 paired:1452"),
+    ("b13", "", 3_000, 30, "node:3541"),
+    ("b13", "t2", 3_000, 30, "node:3545"),
+    ("b14", "", 1_452, 4_824, "float:396 histogram:559 node:3539"),
+    ("b14", "", 1_453, 4_824, "node:3539 paired:1452"),
     (
         "b14",
         "t2",
-        1406,
-        4870,
-        "float:398 histogram:561 routed lookup:5985",
+        1_456,
+        4_824,
+        "float:398 histogram:561 node:3543",
     ),
-    (
-        "b14",
-        "t2",
-        1456,
-        4870,
-        "float:398 histogram:561 routed lookup:5985",
-    ),
-    ("b14", "t2", 1457, 4870, "paired:1456 routed lookup:5985"),
-    ("b14", "t2", 3514, 4870, "paired:1456 routed list:3513"),
-    ("b14", "t2", 3702, 4870, "paired:1456 routed list:3513"),
-    ("b14", "t2", 3703, 4824, "node:3702 paired:1456"),
+    ("b14", "t2", 1_457, 4_824, "node:3543 paired:1456"),
     (
         "b29",
         "",
-        1889,
-        5719,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
+        3_505,
+        4_740,
+        "label lookup:794 label lookup:846 node:3489 raw grouped push:2751 re-read lookup:3714 routed lookup:5955",
     ),
     (
         "b29",
         "",
-        1890,
-        5719,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
-    ),
-    (
-        "b29",
-        "",
-        2439,
-        5719,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
-    ),
-    (
-        "b29",
-        "",
-        2989,
-        5719,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
-    ),
-    (
-        "b29",
-        "",
-        2990,
-        5719,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed list:2989 routed lookup:5955",
-    ),
-    (
-        "b29",
-        "",
-        3183,
-        5719,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed list:2989 routed lookup:5955",
-    ),
-    (
-        "b29",
-        "",
-        3377,
-        5719,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed list:2989 routed lookup:5955",
-    ),
-    (
-        "b29",
-        "",
-        3378,
-        4740,
-        "label lookup:792 label lookup:794 node:3377 raw grouped push:2496 re-read lookup:3714 routed lookup:5955",
-    ),
-    (
-        "b29",
-        "",
-        3441,
-        4740,
-        "label lookup:792 label lookup:794 node:3377 raw grouped push:2496 re-read lookup:3714 routed lookup:5955",
-    ),
-    (
-        "b29",
-        "",
-        3505,
-        4740,
-        "label lookup:792 label lookup:794 node:3377 raw grouped push:2496 re-read lookup:3714 routed lookup:5955",
-    ),
-    (
-        "b29",
-        "",
-        3506,
-        4740,
-        "label lookup:792 label lookup:794 node:3377 raw grouped push:2496 re-read list:1889 routed list:3505",
-    ),
-    (
-        "b29",
-        "",
-        744,
-        5719,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
-    ),
-    (
-        "b29",
-        "",
-        794,
-        5719,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
-    ),
-    (
-        "b29",
-        "",
-        795,
-        5719,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
-    ),
-    (
-        "b29",
-        "",
-        796,
-        5719,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
-    ),
-    (
-        "b29",
-        "",
-        797,
-        5719,
-        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
+        3_506,
+        4_740,
+        "label lookup:794 label lookup:846 node:3489 raw grouped push:2751 re-read list:1889 routed list:3505",
     ),
     (
         "b29",
         "t2",
-        1893,
-        5719,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
+        3_513,
+        4_740,
+        "label lookup:800 label lookup:852 node:3493 raw grouped push:2755 re-read lookup:3732 routed lookup:5985",
     ),
     (
         "b29",
         "t2",
-        1894,
-        5719,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
+        3_514,
+        4_740,
+        "label lookup:800 label lookup:852 node:3493 raw grouped push:2755 re-read list:1893 routed list:3513",
     ),
-    (
-        "b29",
-        "t2",
-        2445,
-        5719,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
-    ),
-    (
-        "b29",
-        "t2",
-        2997,
-        5719,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
-    ),
-    (
-        "b29",
-        "t2",
-        2998,
-        5719,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed list:2997 routed lookup:5985",
-    ),
-    (
-        "b29",
-        "t2",
-        3189,
-        5719,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed list:2997 routed lookup:5985",
-    ),
-    (
-        "b29",
-        "t2",
-        3381,
-        5719,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed list:2997 routed lookup:5985",
-    ),
-    (
-        "b29",
-        "t2",
-        3382,
-        4740,
-        "label lookup:798 label lookup:800 node:3381 raw grouped push:2500 re-read lookup:3732 routed lookup:5985",
-    ),
-    (
-        "b29",
-        "t2",
-        3447,
-        4740,
-        "label lookup:798 label lookup:800 node:3381 raw grouped push:2500 re-read lookup:3732 routed lookup:5985",
-    ),
-    (
-        "b29",
-        "t2",
-        3513,
-        4740,
-        "label lookup:798 label lookup:800 node:3381 raw grouped push:2500 re-read lookup:3732 routed lookup:5985",
-    ),
-    (
-        "b29",
-        "t2",
-        3514,
-        4740,
-        "label lookup:798 label lookup:800 node:3381 raw grouped push:2500 re-read list:1893 routed list:3513",
-    ),
-    (
-        "b29",
-        "t2",
-        750,
-        5719,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
-    ),
-    (
-        "b29",
-        "t2",
-        800,
-        5719,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
-    ),
-    (
-        "b29",
-        "t2",
-        801,
-        5719,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
-    ),
-    (
-        "b29",
-        "t2",
-        802,
-        5719,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
-    ),
-    (
-        "b29",
-        "t2",
-        803,
-        5719,
-        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
-    ),
-    (
-        "b8",
-        "",
-        3000,
-        1914,
-        "routed lookup:5949 routed lookup:5955",
-    ),
-    ("b8", "", 3500, 1914, "routed list:3497 routed lookup:5955"),
-    ("b8", "", 3600, 1914, "routed list:3497 routed list:3505"),
-    ("b8", "", 3698, 1914, "routed list:3497 routed list:3505"),
-    ("b8", "", 3699, 1868, "node:3698 routed list:3497"),
-    ("b8", "", 3754, 1868, "node:3698 routed list:3753"),
-    ("b8", "", 3760, 1868, "node:3698 routed list:3753"),
-    ("b8", "", 3952, 1868, "node:3698 routed list:3753"),
-    ("b8", "", 3953, 1868, "node:3952 routed list:3753"),
-    (
-        "b8",
-        "t2",
-        3000,
-        1914,
-        "routed lookup:5979 routed lookup:5985",
-    ),
-    (
-        "b8",
-        "t2",
-        3508,
-        1914,
-        "routed list:3505 routed lookup:5985",
-    ),
-    ("b8", "t2", 3600, 1914, "routed list:3505 routed list:3513"),
-    ("b8", "t2", 3702, 1914, "routed list:3505 routed list:3513"),
-    ("b8", "t2", 3703, 1868, "node:3702 routed list:3505"),
-    ("b8", "t2", 3762, 1868, "node:3702 routed list:3761"),
-    ("b8", "t2", 3768, 1868, "node:3702 routed list:3761"),
-    ("b8", "t2", 3956, 1868, "node:3702 routed list:3761"),
-    ("b8", "t2", 3957, 1868, "node:3956 routed list:3761"),
-    ("b9", "", 2500, 980, "routed lookup:5949"),
-    ("b9", "", 2989, 980, "routed lookup:5949"),
-    ("b9", "", 2990, 980, "routed list:2989"),
-    ("b9", "", 3377, 980, "routed list:2989"),
-    ("b9", "", 3378, 1, "node:3377 raw grouped push:2496"),
-    ("b9", "t2", 2500, 980, "routed lookup:5979"),
-    ("b9", "t2", 2997, 980, "routed lookup:5979"),
-    ("b9", "t2", 2998, 980, "routed list:2997"),
-    ("b9", "t2", 3381, 980, "routed list:2997"),
-    ("b9", "t2", 3382, 1, "node:3381 raw grouped push:2500"),
-    ("wb", "", 29500, 9000, "routed lookup:5981"),
-    ("wb", "", 40000, 30, "node:29989"),
-    ("wb", "t2", 29500, 9000, "routed lookup:6011"),
-    ("wb", "t2", 40000, 30, "node:29993"),
-    ("wbg", "", 10000, 9003, "node:3516 routed lookup:6237"),
-    ("wbg", "", 16000, 9003, "node:3516 routed lookup:6237"),
-    ("wbg", "", 16383, 9003, "node:3516 routed lookup:6237"),
-    ("wbg", "", 16384, 9003, "node:16383 routed lookup:6237"),
-    ("wbg", "", 29500, 9003, "node:16383 routed lookup:6237"),
-    ("wbg", "", 29989, 9003, "node:16383 routed lookup:6237"),
-    ("wbg", "", 29990, 33, "node:16383 node:29989"),
-    (
-        "wbg",
-        "",
-        3000,
-        9120,
-        "routed lookup:5951 routed lookup:5981",
-    ),
-    ("wbg", "", 30100, 33, "node:16383 node:29989"),
-    ("wbg", "", 30245, 33, "node:16383 node:29989"),
-    ("wbg", "", 30246, 33, "node:16383 node:30245"),
-    ("wbg", "", 3516, 9120, "routed list:3506 routed lookup:5981"),
-    ("wbg", "", 3517, 9003, "node:3516 routed lookup:5981"),
-    ("wbg", "", 54000, 33, "node:16383 node:30245"),
-    ("wbg", "", 6100, 9003, "node:3516 routed lookup:5981"),
-    ("wbg", "t2", 10000, 9003, "node:3520 routed lookup:6267"),
-    ("wbg", "t2", 16000, 9003, "node:3520 routed lookup:6267"),
-    ("wbg", "t2", 16387, 9003, "node:3520 routed lookup:6267"),
-    ("wbg", "t2", 16388, 9003, "node:16387 routed lookup:6267"),
-    ("wbg", "t2", 29500, 9003, "node:16387 routed lookup:6267"),
-    ("wbg", "t2", 29993, 9003, "node:16387 routed lookup:6267"),
-    ("wbg", "t2", 29994, 33, "node:16387 node:29993"),
-    (
-        "wbg",
-        "t2",
-        3000,
-        9120,
-        "routed lookup:5981 routed lookup:6011",
-    ),
-    ("wbg", "t2", 30100, 33, "node:16387 node:29993"),
-    ("wbg", "t2", 30249, 33, "node:16387 node:29993"),
-    ("wbg", "t2", 30250, 33, "node:16387 node:30249"),
-    (
-        "wbg",
-        "t2",
-        3520,
-        9120,
-        "routed list:3514 routed lookup:6011",
-    ),
-    ("wbg", "t2", 3521, 9003, "node:3520 routed lookup:6011"),
-    ("wbg", "t2", 54000, 33, "node:16387 node:30249"),
-    ("wbg", "t2", 6100, 9003, "node:3520 routed lookup:6011"),
-    ("wbi", "", 30000, 9000, "routed lookup:5981"),
-    ("wbi", "", 30300, 9000, "routed lookup:5981"),
-    ("wbi", "", 30301, 9000, "node:30300"),
-    ("wbi", "", 40000, 9000, "node:30300"),
-    ("wbi", "t2", 30000, 9000, "routed lookup:6011"),
-    ("wbi", "t2", 30304, 9000, "routed lookup:6011"),
-    ("wbi", "t2", 30305, 9000, "node:30304"),
-    ("wbi", "t2", 40000, 9000, "node:30304"),
+    ("b8", "", 3_000, 1_868, "node:3971 routed lookup:5949"),
+    ("b8", "", 3_500, 1_868, "node:3971 routed list:3497"),
+    ("b8", "", 3_754, 1_868, "node:3971 routed list:3753"),
+    ("b8", "t2", 3_000, 1_868, "node:3977 routed lookup:5979"),
+    ("b8", "t2", 3_508, 1_868, "node:3977 routed list:3505"),
+    ("b8", "t2", 3_762, 1_868, "node:3977 routed list:3761"),
+    ("b9", "", 2_500, 1, "node:3489 raw grouped push:2751"),
+    ("b9", "t2", 2_500, 1, "node:3493 raw grouped push:2755"),
+    ("wb", "", 29_500, 30, "node:3541"),
+    ("wb", "t2", 29_500, 30, "node:3545"),
+    ("wbg", "", 3_000, 33, "node:16536 node:3975"),
+    ("wbg", "t2", 3_000, 33, "node:16542 node:3981"),
+    ("wbi", "", 30_000, 9_000, "node:3541"),
+    ("wbi", "t2", 30_000, 9_000, "node:3545"),
     (
         "wbig",
         "",
-        10000,
-        432001,
-        "node:3379 raw grouped push:2497 routed lookup:6108",
+        2_500,
+        21_601,
+        "node:16536 node:3846 raw grouped push:2752 raw grouped push:2892",
     ),
     (
         "wbig",
         "",
-        16000,
-        432001,
-        "node:3379 raw grouped push:2497 routed lookup:6108",
+        30_350,
+        21_601,
+        "node:16536 node:3846 raw grouped push:2752 raw grouped push:2892",
     ),
     (
         "wbig",
         "",
-        16246,
-        432001,
-        "node:3379 raw grouped push:2497 routed lookup:6108",
-    ),
-    (
-        "wbig",
-        "",
-        16247,
-        432001,
-        "node:16246 raw grouped push:2497 routed lookup:6108",
-    ),
-    (
-        "wbig",
-        "",
-        2500,
-        442440,
-        "re-read lookup:3731 routed lookup:5945 routed lookup:5981",
-    ),
-    (
-        "wbig",
-        "",
-        3000,
-        442440,
-        "re-read lookup:3731 routed list:2990 routed lookup:5981",
-    ),
-    (
-        "wbig",
-        "",
-        30000,
-        432001,
-        "node:16246 raw grouped push:2497 routed lookup:6108",
-    ),
-    (
-        "wbig",
-        "",
-        30350,
-        30601,
-        "node:16246 node:30300 raw grouped push:16699 raw grouped push:2497 raw grouped push:5187",
-    ),
-    (
-        "wbig",
-        "",
-        30427,
-        30601,
-        "node:16246 node:30300 raw grouped push:16699 raw grouped push:2497 raw grouped push:5187",
-    ),
-    (
-        "wbig",
-        "",
-        30428,
-        21601,
-        "node:16246 node:30427 raw grouped push:16699 raw grouped push:2497 raw grouped push:5187",
-    ),
-    (
-        "wbig",
-        "",
-        3379,
-        442440,
-        "re-read lookup:3731 routed list:2990 routed lookup:5981",
-    ),
-    (
-        "wbig",
-        "",
-        3380,
-        441001,
-        "node:3379 raw grouped push:2497 re-read lookup:3731 routed lookup:5981",
-    ),
-    (
-        "wbig",
-        "",
-        54000,
-        21601,
-        "node:16246 node:30427 raw grouped push:16699 raw grouped push:2497",
-    ),
-    (
-        "wbig",
-        "",
-        6000,
-        441001,
-        "node:3379 raw grouped push:2497 re-read lookup:3731 routed lookup:5981",
+        54_000,
+        21_601,
+        "node:16536 node:3846 raw grouped push:2752 raw grouped push:2892",
     ),
     (
         "wbig",
         "t2",
-        10000,
-        432001,
-        "node:3383 raw grouped push:2501 routed lookup:6138",
+        2_500,
+        21_601,
+        "node:16542 node:3852 raw grouped push:2756 raw grouped push:2896",
     ),
     (
         "wbig",
         "t2",
-        16000,
-        432001,
-        "node:3383 raw grouped push:2501 routed lookup:6138",
+        30_350,
+        21_601,
+        "node:16542 node:3852 raw grouped push:2756 raw grouped push:2896",
     ),
     (
         "wbig",
         "t2",
-        16250,
-        432001,
-        "node:3383 raw grouped push:2501 routed lookup:6138",
-    ),
-    (
-        "wbig",
-        "t2",
-        16251,
-        432001,
-        "node:16250 raw grouped push:2501 routed lookup:6138",
-    ),
-    (
-        "wbig",
-        "t2",
-        2500,
-        442440,
-        "re-read lookup:3749 routed lookup:5975 routed lookup:6011",
-    ),
-    (
-        "wbig",
-        "t2",
-        3000,
-        442440,
-        "re-read lookup:3749 routed list:2998 routed lookup:6011",
-    ),
-    (
-        "wbig",
-        "t2",
-        30000,
-        432001,
-        "node:16250 raw grouped push:2501 routed lookup:6138",
-    ),
-    (
-        "wbig",
-        "t2",
-        30350,
-        30601,
-        "node:16250 node:30304 raw grouped push:16703 raw grouped push:2501 raw grouped push:5197",
-    ),
-    (
-        "wbig",
-        "t2",
-        30431,
-        30601,
-        "node:16250 node:30304 raw grouped push:16703 raw grouped push:2501 raw grouped push:5197",
-    ),
-    (
-        "wbig",
-        "t2",
-        30432,
-        21601,
-        "node:16250 node:30431 raw grouped push:16703 raw grouped push:2501 raw grouped push:5197",
-    ),
-    (
-        "wbig",
-        "t2",
-        3383,
-        442440,
-        "re-read lookup:3749 routed list:2998 routed lookup:6011",
-    ),
-    (
-        "wbig",
-        "t2",
-        3384,
-        441001,
-        "node:3383 raw grouped push:2501 re-read lookup:3749 routed lookup:6011",
-    ),
-    (
-        "wbig",
-        "t2",
-        54000,
-        21601,
-        "node:16250 node:30431 raw grouped push:16703 raw grouped push:2501",
-    ),
-    (
-        "wbig",
-        "t2",
-        6000,
-        441001,
-        "node:3383 raw grouped push:2501 re-read lookup:3749 routed lookup:6011",
+        54_000,
+        21_601,
+        "node:16542 node:3852 raw grouped push:2756 raw grouped push:2896",
     ),
 ];
 
@@ -13292,49 +12286,22 @@ const P4B_BANDS: &[(&str, &str, u64, u64, &str)] = &[
 const P4B_SWITCH: &[(&str, &str, Option<u64>, u64, u64)] = &[
     ("b10", "", None, 4769, 234),
     ("b10", "t2", None, 4769, 240),
-    ("b10s", "", Some(3378), 5719, 4740),
-    ("b10s", "", Some(3506), 5719, 4740),
-    ("b10s", "", Some(3878), 5002, 467),
-    ("b10s", "t2", Some(3382), 5719, 4740),
-    ("b10s", "t2", Some(3514), 5719, 4740),
-    ("b10s", "t2", Some(3882), 5008, 479),
-    ("b10s2", "", Some(3378), 5706, 4728),
-    ("b10s2", "", Some(3506), 5706, 4728),
-    ("b10s2", "", Some(3878), 4995, 712),
-    ("b10s2", "t2", Some(3382), 5706, 4728),
-    ("b10s2", "t2", Some(3514), 5706, 4728),
-    ("b10s2", "t2", Some(3882), 5001, 715),
     ("b15", "", None, 7069, 73),
     ("b15", "t2", None, 7069, 73),
-    ("b29", "", Some(3378), 5719, 4740),
     ("b29", "", Some(3506), 5719, 4740),
-    ("b29", "t2", Some(3382), 5719, 4740),
     ("b29", "t2", Some(3514), 5719, 4740),
-    ("b9", "", Some(3378), 980, 1),
-    ("b9", "t2", Some(3382), 980, 1),
-    ("wbig", "", Some(3380), 442_440, 441_001),
-    ("wbig", "", Some(10_000), 433_440, 432_001),
-    ("wbig", "", Some(16_000), 433_440, 432_001),
-    ("wbig", "", Some(16_247), 433_440, 432_001),
-    ("wbig", "", Some(30_350), 442_440, 30_601),
-    ("wbig", "", Some(30_428), 433_440, 21_601),
+    ("wbig", "", Some(30_350), 442_440, 21_601),
     ("wbig", "", Some(54_000), 442_440, 21_601),
     ("wbig", "", None, 433_440, 21_601),
-    ("wbig", "t2", Some(3384), 442_440, 441_001),
-    ("wbig", "t2", Some(10_000), 433_440, 432_001),
-    ("wbig", "t2", Some(16_000), 433_440, 432_001),
-    ("wbig", "t2", Some(16_251), 433_440, 432_001),
-    ("wbig", "t2", Some(30_350), 442_440, 30_601),
-    ("wbig", "t2", Some(30_432), 433_440, 21_601),
+    ("wbig", "t2", Some(30_350), 442_440, 21_601),
     ("wbig", "t2", Some(54_000), 442_440, 21_601),
     ("wbig", "t2", None, 433_440, 21_601),
 ];
 
 /// **T-P4b-9**: every pinned cap of §6, each tenant at its own caps: the
 /// statements sent (kind and length; T-P4b-4 holds their settings), the
-/// charge, and the explain: below the node's length its
-/// `declined: StatementTooLarge` stage then the fallback's stages; above it
-/// the node's `grouped_fetch`. Issue #989 step P9: each band P9 moves, at
+/// charge, and the explain: a `pushed_aggregate` stage for each node sent.
+/// Issue #989 step P9: each band P9 moves, at
 /// the change's charge (answered; the base's charge above it, so the base
 /// refuses there) and one below (refused), [`P4B_SWITCH`].
 #[tokio::test(flavor = "multi_thread")]
@@ -13417,51 +12384,6 @@ async fn t_p4b_9_each_cap_band_takes_its_form() {
         }
     }
     assert!(failures.is_empty(), "T-P4b-9:\n{}", failures.join("\n"));
-}
-
-/// **T-P4b-12**: b13 at cap 3,700 (inside the routed list's band, below
-/// the node): one `declined: StatementTooLarge` stage from the one fit
-/// order, then the fallback's routed read; P3b's committed lines hold the
-/// range nodes' fit order (T-P3b-1, T-P3b-12).
-#[tokio::test(flavor = "multi_thread")]
-async fn t_p4b_12_a_level_node_over_the_cap_declines_once() {
-    if skipping() {
-        return;
-    }
-    let (_, rec) = p4b_subject().await;
-    let mut failures = Vec::new();
-    for org in CC_TENANTS {
-        let key = p4b_key("full", "b13", org, Some(3_700), None);
-        let Some(outcome) = rec.get(&key) else {
-            if p4b_only().is_none() {
-                failures.push(format!("{key}: not recorded"));
-            }
-            continue;
-        };
-        let stages = outcome.stages.as_deref().unwrap_or_default();
-        let declines: Vec<usize> = stages
-            .iter()
-            .enumerate()
-            .filter(|(_, (n, sql, _))| n == "pushed_aggregate" && sql.starts_with("declined:"))
-            .map(|(i, _)| i)
-            .collect();
-        let ok = declines.len() == 1
-            && stages[declines[0]].1 == "declined: StatementTooLarge"
-            && stages[declines[0] + 1..]
-                .iter()
-                .any(|(n, sql, _)| n == "rollup_piece" && p4b_kind(sql) == "routed list")
-            && !stages.iter().any(|(_, sql, _)| p4b_is_node(sql));
-        if !ok {
-            failures.push(format!(
-                "{key}: {:?}",
-                stages
-                    .iter()
-                    .map(|(n, sql, _)| format!("{n} {}", &sql[..sql.len().min(40)]))
-                    .collect::<Vec<_>>()
-            ));
-        }
-    }
-    assert!(failures.is_empty(), "T-P4b-12:\n{}", failures.join("\n"));
 }
 
 // ---------------------------------------- issue #989 step P9, T-P9-9
@@ -13959,9 +12881,9 @@ fn p9_parts<'b>(block: &'b str, prefix: &str) -> Vec<&'b str> {
         .collect()
 }
 
-/// Whether `change` is `base` but for the aggregates over `rate`, which steps
-/// P8a and P8b write: each is one part for one, called `other` or a raw push in the
-/// base's lines; but for the explain's line for an aggregate over an
+/// Whether `change` is `base` but for the aggregates over `rate` and over a
+/// plain metric, which steps P8a, P8b and P8a2 write: each is one part for one,
+/// called `other`, a raw push or a node in the base's lines; but for the explain's line for an aggregate over an
 /// aggregate, which the base read in without a word; and, where step P7a asks
 /// the read in as an operation (`rewritten`), but for its reason.
 fn p9_alike_beside_ranges(base: &[&str], change: &[&str], rewritten: bool) -> bool {
@@ -13978,15 +12900,17 @@ fn p9_alike_beside_ranges(base: &[&str], change: &[&str], rewritten: bool) -> bo
             .position(|before| *before == *part || **before == asked_of_base);
         match found {
             Some(at) => drop(left.remove(at)),
-            None if part.contains(" range push:") => ranges += 1,
+            None if part.contains(" range push:") || part.contains("node:") => ranges += 1,
             None if part.ends_with("pushed_aggregate\tdeclined: Aggregation") => {}
             None => return false,
         }
     }
     left.len() == ranges
-        && left
-            .iter()
-            .all(|before| before.contains("other:") || before.contains("raw range push:"))
+        && left.iter().all(|before| {
+            ["other:", "raw range push:", "node:"]
+                .iter()
+                .any(|kind| before.contains(kind))
+        })
 }
 
 /// Writes the record's lines, tagged `P9_TAG` (`base` or `p9`), to
@@ -14017,8 +12941,8 @@ async fn regenerate_p9_lines() {
 /// every run the explained request's status and statements are the plain
 /// request's. Against the base's committed lines (recorded on step 9a):
 /// the answers, the explain-only listing and both requests' first phase
-/// are the base's in every run, but for the aggregates over `rate`, whose
-/// statement and charge are steps P8a's and P8b's, and the line the explain has gained
+/// are the base's in every run, but for the aggregates over `rate` or a
+/// plain metric, whose statement and charge are steps P8a's, P8b's and P8a2's, and the line the explain has gained
 /// for `k8`'s outer aggregate; the charge, statement count and lag record
 /// move as §A declares, both builds pinned.
 #[tokio::test(flavor = "multi_thread")]
