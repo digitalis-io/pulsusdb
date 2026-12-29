@@ -13922,7 +13922,6 @@ mod listed_push {
 // -- issue #989 step 4.1: each selector's shape, chosen once ----------------
 
 mod shapes {
-    use std::collections::HashMap;
     use std::sync::Arc;
 
     use pulsus_model::{Fingerprint, LabelSet, Tenant};
@@ -14763,73 +14762,6 @@ mod shapes {
             2,
             "{query}: the lookup, then its statement"
         );
-    }
-
-    /// **T4-4**: a join owner over a name-less source, which the query path
-    /// cannot produce: an index source reads alone, and the cache's groups
-    /// fan out, neither declined.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn t4_4_a_join_owner_over_a_name_less_source_is_read_alone() {
-        use super::super::series::{ByIndex, Taken};
-        use super::super::shape::choose;
-        let query = "sum(rate(m[5m]) / on(job) rate(n[5m]))";
-        let plan = pulsus_promql::plan(
-            &pulsus_promql::parse(query).expect("parses"),
-            hour().plan_params(true, 300_000),
-        )
-        .expect("plans");
-        let arms = HashMap::new();
-        let owners = super::super::shape::Candidates::new(super::super::stage::node_verdicts(
-            &plan,
-            &plan.params,
-            true,
-            &arms,
-        ));
-        assert!(
-            owners
-                .owner(0)
-                .is_some_and(|node| matches!(node.kind, super::super::stage::Stage::Join(_))),
-            "a join candidate owns selector 0"
-        );
-        let index = choose(
-            Taken::ByIndex(ByIndex {
-                ids_sql: "s".into(),
-                cap: 1,
-                window: (0, 1),
-                numbered: None,
-            }),
-            0,
-            &owners,
-            &arms,
-        );
-        assert_eq!(index.kind(), ShapeKind::IndexRead);
-        let server = StubServer::start(Mode::Code(60));
-        let cache_server = StubServer::start(Mode::Code(60));
-        let engine = engine(&server, &cache_server, &Fixture::Cached(fixture_d())).await;
-        let expr = pulsus_promql::parse(r#"{__name__=~"m|n"}"#).expect("parses");
-        let (plan, mut series) = engine
-            .series_for_plan(&tenant(), &expr, &hour())
-            .await
-            .expect("stage S");
-        let window = super::super::matcher::DataWindow {
-            start_ms: NOW_MS - HOUR,
-            end_ms: NOW_MS,
-        };
-        let taken = engine
-            .take_series(
-                &crate::metrics::compiled::tests::compiled_for(
-                    &crate::metrics::compiled::tests::TEST_GRID,
-                    &tenant(),
-                ),
-                &mut series,
-                0,
-                &plan.selectors[0],
-                window,
-            )
-            .expect("taken");
-        assert!(matches!(taken, Taken::Groups(_)), "the cache's groups");
-        let groups = choose(taken, 0, &owners, &arms);
-        assert_eq!(groups.kind(), ShapeKind::FanOut);
     }
 
     /// Step 9b-1: the two tenants every witness runs in.

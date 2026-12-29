@@ -5719,8 +5719,8 @@ a word on a public surface that no code can produce.
 **The condition is the SHAPE of the rows, not the operator.** `Aggregate` lowers only when the
 relation it is asked against carries `PqlShape::GroupedRuns` — which `seed_relation` sets only for a
 selector whose push was taken. Reading the operator alone would claim a lowering for
-`max by (status) (m)` on every route, including one where the push declined (its rows showed native
-histograms, say) and the engine still does the reduction. The shape also names the node it was sent for
+`max by (status) (m)` on every route, including one where the push declined, or where a `sum`
+met a native histogram in its rows, and the engine still does the reduction. The shape also names the node it was sent for
 (`GroupedRuns { node }`), so an outer aggregate over the pushed one stays residual. The links before that node, a number inside the aggregate, are in its statement and lower with it. So the explain surface changes when the statement
 changes or the pushed node does, and a query that is eligible but declines has an unchanged plan.
 

@@ -363,17 +363,6 @@ fn value_parts(func: PushedRangeFn, range: &str, scale: Option<f64>) -> [Vec<Str
     ]
 }
 
-/// Issue #579 part 3: the group key of one series, computed in the
-/// statement from its stored label JSON `l` — [`pulsus_promql::group_key_of`]'s
-/// rule over the stored label set: no grouping is the one empty key,
-/// `by` keeps the named labels a series has, `without` drops them. The
-/// stored JSON's keys are sorted, so the key's pairs are in label order.
-/// `by (__name__)` over a range function is never pushed (F4), so the
-/// metric name never enters the key.
-pub fn group_key_expression(grouping: Option<&Grouping>) -> String {
-    group_key_over(grouping, "JSONExtractKeysAndValues(l, 'String')")
-}
-
 /// Issue #579: a shape-A statement's window, `(grid start - range, grid
 /// end]` — the oldest sample any of its windows holds, and the last grid
 /// point.
@@ -1092,7 +1081,7 @@ mod tests {
             pair: None,
             op,
             steps,
-            on_histogram: OnHistogram::of(value, op, steps),
+            on_histogram: OnHistogram::of(value, op, steps, 0),
             hist_samples_table: "metric_hist_samples",
             hist_parts: level.map(|_| "P"),
         })
@@ -1322,24 +1311,33 @@ mod tests {
         }
     }
 
-    /// T7: the three grouping forms of the group key, as text.
+    /// T7: the three grouping forms of the labels a group keeps, as text.
     #[test]
-    fn the_group_key_expression_renders_each_grouping_form() {
+    fn the_kept_labels_render_each_grouping_form() {
         assert_eq!(
-            group_key_expression(None),
+            group_key_over(None, "JSONExtractKeysAndValues(l, 'String')"),
             "CAST([], 'Array(Tuple(String, String))')"
         );
         assert_eq!(
-            group_key_expression(grouping_of("by (a, b)").as_ref()),
+            group_key_over(
+                grouping_of("by (a, b)").as_ref(),
+                "JSONExtractKeysAndValues(l, 'String')"
+            ),
             "arrayFilter(kv -> kv.1 IN ('a', 'b'), JSONExtractKeysAndValues(l, 'String'))"
         );
         assert_eq!(
-            group_key_expression(grouping_of("without (a)").as_ref()),
+            group_key_over(
+                grouping_of("without (a)").as_ref(),
+                "JSONExtractKeysAndValues(l, 'String')"
+            ),
             "arrayFilter(kv -> kv.1 NOT IN ('a'), JSONExtractKeysAndValues(l, 'String'))"
         );
         // A label name reaches the statement through the string escaper.
         assert_eq!(
-            group_key_expression(grouping_of("by (it's)").as_ref()),
+            group_key_over(
+                grouping_of("by (it's)").as_ref(),
+                "JSONExtractKeysAndValues(l, 'String')"
+            ),
             "arrayFilter(kv -> kv.1 IN ('it\\'s'), JSONExtractKeysAndValues(l, 'String'))"
         );
     }

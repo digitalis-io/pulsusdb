@@ -2312,7 +2312,7 @@ async fn the_group_key_rule_matches_the_evaluator() {
         for grouping in &groupings {
             let sql = format!(
                 "SELECT {} AS gkey FROM (SELECT '{json}' AS l)",
-                grouped::group_key_expression(grouping.as_ref())
+                grouped::group_key_over(grouping.as_ref(), "JSONExtractKeysAndValues(l, 'String')")
             );
             let mut stream = client
                 .query_stream::<KeyRow>(&sql, &QuerySettings::new())
