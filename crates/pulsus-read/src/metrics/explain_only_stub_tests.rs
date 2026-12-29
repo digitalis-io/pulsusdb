@@ -3811,6 +3811,8 @@ mod split_lookup {
     // Step P8a2 records them again. (c), (d): the series of a plain metric are
     // numbered: 4,349 and 7,975 allocations, peaks 123,196 and 144,048 before;
     // (d) holds its numbers after the loop, 21,934 before.
+    // Step P8b2: a pair's node has three empty lists of numbers more, 24
+    // bytes: (b), (e), (g) and (h).
     const T4_3: [Phased; 8] = [
         Phased {
             count: 1_409,
@@ -3820,9 +3822,9 @@ mod split_lookup {
         },
         Phased {
             count: 2_470,
-            peak: 127_289,
-            phases: [65_541, 64_857, 127_289],
-            after_loop: 91_289,
+            peak: 127_313,
+            phases: [65_565, 64_881, 127_313],
+            after_loop: 91_313,
         },
         Phased {
             count: 1_712,
@@ -3840,9 +3842,9 @@ mod split_lookup {
         // 20 runs agreeing.
         Phased {
             count: 2_631,
-            peak: 134_347,
-            phases: [65_611, 75_933, 134_347],
-            after_loop: 96_379,
+            peak: 134_371,
+            phases: [65_635, 75_957, 134_371],
+            after_loop: 96_403,
         },
         // (f), step 4.2 review r1: recorded on 96a4aea1, 20 runs agreeing.
         Phased {
@@ -3860,15 +3862,15 @@ mod split_lookup {
         // 13,309 (each side's list held until the node is staged).
         Phased {
             count: 530,
-            peak: 36_972,
-            phases: [5_877, 5_969, 36_972],
-            after_loop: 7_569,
+            peak: 36_996,
+            phases: [5_901, 5_993, 36_996],
+            after_loop: 7_593,
         },
         Phased {
             count: 630,
-            peak: 41_612,
-            phases: [8_937, 8_989, 41_612],
-            after_loop: 11_869,
+            peak: 41_636,
+            phases: [8_961, 9_013, 41_636],
+            after_loop: 11_893,
         },
     ];
     /// T4-3 (c): the level node's statement.
@@ -4920,11 +4922,13 @@ mod split_lookup {
     /// stages: A and AS count +10, bytes +10,562 (+10,568 in `t2`); a node is
     /// smaller: the first two phases −32, live after the loop −352, A's peak
     /// −1,896.
+    /// Issue #989 step P8b2: A and AS bytes +72 over the whole request, in both
+    /// tenants; count, phases, peak and live after the loop unchanged.
     const WHOLE_A: [WholeWant; 2] = [
         want(
             None,
             15_854,
-            25_851_895,
+            25_851_967,
             3_862_097,
             [320_518, 312_634, 3_862_097],
             366_119,
@@ -4933,7 +4937,7 @@ mod split_lookup {
         want(
             Some("t2"),
             15_854,
-            25_851_931,
+            25_852_003,
             3_862_097,
             [320_518, 312_634, 3_862_097],
             366_123,
@@ -4944,7 +4948,7 @@ mod split_lookup {
         want(
             None,
             26_584,
-            12_368_695,
+            12_368_767,
             2_289_990,
             [217_618, 209_734, 2_289_990],
             334_419,
@@ -4953,7 +4957,7 @@ mod split_lookup {
         want(
             Some("t2"),
             26_584,
-            12_368_731,
+            12_368_803,
             2_289_990,
             [217_618, 209_734, 2_289_990],
             334_423,
@@ -10237,7 +10241,8 @@ mod split_lookup {
                 /// on a1f99e27; the list of verdicts, as in S3-10 (e). Step
                 /// P8b: a join raw is 8 to 18 % more, its series matched and
                 /// numbered, and a level's 33 % less. Step P8a2: every form less;
-                /// an instant without a name is looked up first.
+                /// an instant without a name is looked up first. Step P8b2: 24
+                /// bytes more a join, three empty lists of numbers.
                 #[test]
                 fn t9b3_6_no_form_holds_more() {
                     let mut failures = Vec::new();
@@ -10250,15 +10255,15 @@ mod split_lookup {
                         ("looked-up instant", 2, 27652),
                         ("raw range", 1, 70310),
                         ("raw range, a small text limit", 1, 70310),
-                        ("raw join", 1, 127307),
-                        ("level join kept", 1, 132961),
-                        ("a join before an instant", 2, 170204),
-                        ("a join before an instant, a small text limit", 2, 170204),
-                        ("two joins and a range", 3, 273822),
-                        ("four joins", 4, 437752),
-                        ("five joins", 5, 552337),
-                        ("nine joins", 9, 995106),
-                        ("a join, two ranges, four joins", 7, 653584),
+                        ("raw join", 1, 127331),
+                        ("level join kept", 1, 132985),
+                        ("a join before an instant", 2, 170228),
+                        ("a join before an instant, a small text limit", 2, 170228),
+                        ("two joins and a range", 3, 273870),
+                        ("four joins", 4, 437848),
+                        ("five joins", 5, 552457),
+                        ("nine joins", 9, 995322),
+                        ("a join, two ranges, four joins", 7, 653704),
                     ] {
                         let mut case = cases()
                             .into_iter()
@@ -10558,7 +10563,7 @@ mod split_lookup {
                 /// more than recorded ([`held`]), to the byte. Past 30 the
                 /// nodes are awaited by another future. Step P8a2: an instant's
                 /// series are sent beside it: 193,376 bytes for twelve, 671,048
-                /// for forty, before.
+                /// for forty, before. Step P8b2: 24 more for each join.
                 #[test]
                 fn t9b4_2_many_nodes_hold_no_more() {
                     let instant = |k: usize| format!("max by (job) (m) * {}", k + 1);
@@ -10581,9 +10586,9 @@ mod split_lookup {
                         ("twelve looked up", of(12, &looked), 24, 181190),
                         ("twelve ranges", of(12, &range), 12, 229424),
                         ("forty ranges", of(40, &range), 40, 788108),
-                        ("twelve joins", of(12, &join), 12, 399856),
-                        ("forty joins", of(40, &join), 40, 1366860),
-                        ("thirty of three kinds", of(30, &any), 30, 714202),
+                        ("twelve joins", of(12, &join), 12, 400144),
+                        ("forty joins", of(40, &join), 40, 1367820),
+                        ("thirty of three kinds", of(30, &any), 30, 714442),
                     ] {
                         let case = Case {
                             series: 20,
