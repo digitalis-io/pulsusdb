@@ -59,11 +59,6 @@ impl PushShape {
         };
         std::iter::once(first).chain(rhs)
     }
-
-    /// Every selector under this node, in written order.
-    pub fn selectors(&self) -> Vec<SelectorId> {
-        self.selector_ids().collect()
-    }
 }
 
 /// Why an aggregate is read in and worked out in this process, by its name

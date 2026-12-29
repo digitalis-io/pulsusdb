@@ -4224,7 +4224,6 @@ mod tests {
             }
         }
         let shape = verdict_of_query("sum(rate(rx[5m]) + rate(tx[5m]))", &[]).expect("pushed");
-        assert_eq!(shape.selectors(), vec![0, 1]);
         // Issue #989 step 4.2: the one membership rule, and the candidates'
         // owner of each selector it names.
         assert_eq!(shape.selector_ids().collect::<Vec<_>>(), vec![0, 1]);
