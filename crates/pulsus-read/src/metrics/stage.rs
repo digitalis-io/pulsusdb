@@ -22,9 +22,9 @@ use super::grouped::{
 pub enum Stage {
     /// An aggregate over one selector.
     Fold(LeafShape),
-    /// An aggregate over a pair of range functions: part 4. Boxed: each side
-    /// has its own grid (step P7b), and a node of another kind does not hold
-    /// it.
+    /// An aggregate over a pair, each side a range function or a plain
+    /// metric. Boxed: each side has its own grid (step P7b), and a node of
+    /// another kind does not hold it.
     Join(Box<JoinShape>),
 }
 
