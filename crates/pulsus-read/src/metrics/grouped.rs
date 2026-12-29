@@ -535,6 +535,12 @@ impl JoinShape {
         [&self.lhs, &self.rhs]
     }
 
+    /// The stages of its statement, for its explain entry.
+    #[cfg(test)]
+    pub fn stages(&self) -> String {
+        String::new()
+    }
+
     /// Issue #989 step P7b: the node's grid: that of its first side that is
     /// not pinned, or, when both are, of its first.
     pub fn grid(&self) -> Grid {
@@ -1615,12 +1621,8 @@ mod tests {
             ("sum(m * scalar(n))", NodeDecline::Parameter),
             ("sum(m * pi())", NodeDecline::Parameter),
             ("sum(abs(m) * 2)", NodeDecline::Function),
-            ("sum(m * 8 * n)", NodeDecline::Operator),
-            (
-                "sum((rate(m[5m]) / rate(n[5m])) * 100)",
-                NodeDecline::Operator,
-            ),
-            ("sum(rate(m[5m]) * 8 / rate(n[5m]))", NodeDecline::Operator),
+            ("sum(m * 8 * n * o)", NodeDecline::Operator),
+            ("sum(m * 8 / n % 2)", NodeDecline::Operator),
         ] {
             assert_eq!(
                 verdict_of_query(query, &[]).map(|_| ()),

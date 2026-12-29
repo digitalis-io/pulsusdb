@@ -206,6 +206,8 @@ impl<'n> FoldShape<'n> {
         let matching = join.matching.as_ref();
         Some(PairSql {
             second,
+            sides: [&ScalarSteps::NONE; 2],
+            steps: &ScalarSteps::NONE,
             op: join.bin,
             bool_modifier: join.bool_modifier,
             one_is_left: matching
@@ -725,11 +727,8 @@ mod tests {
     #[test]
     fn t_p8s_5_a_refused_aggregate_takes_no_room_in_the_read() {
         for (query, kept) in [
-            (
-                "sum(m) + sum(m / n) + sum(m or n) + sum(abs(m)) + sum(m * time())",
-                1,
-            ),
-            ("sum(m / n)", 0),
+            ("sum(m) + sum(m or n) + sum(abs(m)) + sum(m * time())", 1),
+            ("sum(m or n)", 0),
         ] {
             let params = pulsus_promql::PlanParams {
                 start_ms: 0,
@@ -754,8 +753,7 @@ mod tests {
 
     /// **T4-6**: the candidates answer ownership: a join's two sides are
     /// owned by its one node, and their series matched; two range nodes each
-    /// own their selector, its series grouped; a plain metric's are not
-    /// numbered.
+    /// own their selector, its series grouped, and so does a plain metric.
     #[test]
     fn the_candidates_answer_ownership() {
         use super::super::exec::MetricQueryParams;
@@ -805,6 +803,11 @@ mod tests {
         let candidates = candidates_of("sum(m)");
         assert!(candidates.owner(0).is_some());
         assert!(matches!(candidates.wanted(0), Some(Wanted::Group(_))));
+        // A plain metric beside a range function is a side as any other.
+        let candidates = candidates_of("sum(m / on(job) (2 * rate(n[5m])))");
+        for id in [0, 1] {
+            assert!(matches!(candidates.wanted(id), Some(Wanted::Side(_))));
+        }
     }
 
     /// **T4-2**: the read loop decides no selector's shape itself: it calls

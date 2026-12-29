@@ -670,6 +670,13 @@ async fn s1_an_instant_query_is_served_from_memory() {
     let rig = rig(db, a_port, z_port, &[], &[], WAIT_MS);
     let at = load_f50(&rig, &[]);
     assert_pair(&rig, S1_QUERY, at, "", "served", Some(0), Some(1)).await;
+    // Two plain readings paired: worked out in the database without the
+    // memory, and by the evaluator over the memory's samples with it.
+    let pair = "sum by (job) (100 * m / m offset 10s > 0)";
+    assert_pair(&rig, pair, at, "", "served", Some(0), Some(1)).await;
+    let paired = rig.plain.query(pair, at, "");
+    let sent = statements_of(&rig.db, &query_id(&paired)).await;
+    assert!(sent[0].contains("AS matched"), "{pair}: {sent:?}");
 }
 
 /// **S1b**: a cutting `limit` cuts the memory route's answer where it cuts

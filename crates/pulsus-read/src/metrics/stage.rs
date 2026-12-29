@@ -495,6 +495,45 @@ mod tests {
             .collect()
     }
 
+    /// **T-P8b2-3**: an explain entry says every part of a pair: the fold and
+    /// its clause, the numbers, the operator, `bool`, the match, each side.
+    #[test]
+    fn t_p8b2_3_an_explain_entry_says_every_part_of_a_pair() {
+        const LAST: &str = "the last reading within 5m";
+        for (query, want) in [
+            ("sum(m / n)", format!("sum; /; {LAST}; {LAST}")),
+            (
+                "max without (i) (m > bool ignoring (a, b) group_right (c) n)",
+                format!("max without (i); > bool ignoring (a, b) group_right (c); {LAST}; {LAST}"),
+            ),
+            (
+                "count(m == bool n)",
+                format!("count; == bool; {LAST}; {LAST}"),
+            ),
+            (
+                "count(rate(m[10m]) != on (i) n)",
+                format!("count; != on (i); rate[10m]; {LAST}"),
+            ),
+            (
+                "sum by (i) (m - on () group_left () (2 * n / 3) > 1)",
+                format!(
+                    "sum by (i); numbers applied: 1; - on () group_left (); {LAST}; numbers applied: 2; {LAST}"
+                ),
+            ),
+        ] {
+            let expr = pulsus_promql::parse(query).expect("parses");
+            let plan = pulsus_promql::plan(&expr, asked_at(END - HOUR, 60_000)).expect("plans");
+            let told: Vec<String> = node_verdicts(&plan, &plan.params, true, &HashMap::new())
+                .into_iter()
+                .map(|verdict| match verdict.map(|node| node.kind) {
+                    Ok(Stage::Join(pair)) => pair.stages(),
+                    _ => panic!("{query}: no pair"),
+                })
+                .collect();
+            assert_eq!(told, [want], "{query}");
+        }
+    }
+
     /// The kind of each aggregate's operand under `parent`.
     fn note_operands(parent: &PlanExpr, seen: &mut std::collections::BTreeSet<String>) {
         if let PlanExpr::Aggregate { expr, .. } | PlanExpr::CountValues { expr, .. } = parent {
@@ -549,7 +588,8 @@ mod tests {
                 "sum(rate(m[5m]) / first_over_time(n[5m]))",
                 &["RangeFunction"],
             ),
-            ("sum(max_over_time(m[5m]) / n)", &["Operator"]),
+            ("sum(max_over_time(m[5m]) / n)", &["join"]),
+            ("sum(n - mad_over_time(m[5m]))", &["RangeFunction"]),
             // A function.
             ("sum(abs(m))", &["Function"]),
             ("sum(abs(m) * 8)", &["Function"]),
@@ -575,12 +615,40 @@ mod tests {
             // An operator, or what it stands between.
             ("sum(m % 2)", &["Operator"]),
             ("sum(rate(m[5m]) ^ rate(n[5m]))", &["Operator"]),
-            ("sum(m / n)", &["Operator"]),
-            ("sum(rate(m[5m]) / n)", &["Operator"]),
-            ("sum((rate(m[5m]) / rate(n[5m])) * 100)", &["Operator"]),
+            // Two results, of either kind, and numbers on a side and on both.
+            ("sum(m / n)", &["join"]),
+            ("sum(rate(m[5m]) / n)", &["join"]),
+            ("sum((rate(m[5m]) / rate(n[5m])) * 100)", &["join"]),
+            ("count(100 * m / (n > 0) > bool 90)", &["join"]),
+            ("sum(-m / n)", &["join"]),
+            ("sum(m + n + o)", &["Operator"]),
+            ("sum(m + (n + o))", &["Operator"]),
+            ("sum(m / n % 2)", &["Operator"]),
+            ("sum(m % 2 / n)", &["Operator"]),
+            ("sum(m ^ n)", &["Operator"]),
+            ("sum(m / scalar(n))", &["Parameter"]),
+            ("sum(m / (n * scalar(o)))", &["Parameter"]),
+            ("sum(time() - m / n)", &["Parameter"]),
+            ("sum(abs(m) / n)", &["Function"]),
+            ("sum(m / abs(n))", &["Function"]),
+            ("sum(abs(m / n))", &["Function"]),
+            (r#"sum({job="x"} / n)"#, &["Selector"]),
+            (r#"sum(m / {__name__=~"n|o"})"#, &["Selector"]),
+            ("sum(m / (n offset 5m))", &["join"]),
+            ("sum by (__name__) (m / n)", &["NameGrouping"]),
+            // Two reasons: the leaf's first.
+            ("sum by (__name__) (rate(m[5m]) % 2)", &["Operator"]),
+            ("sum(m / fill(0) n)", &["Matching"]),
+            ("sum(m / fill_left(0) n)", &["Matching"]),
+            ("sum(m / fill_right(0) n)", &["Matching"]),
+            ("sum(m atan2 n)", &["Operator"]),
+            ("sum(clamp_max(m / n, 1))", &["Function"]),
+            ("sum(sum by (i) (m) / n)", &["Aggregation", "plain"]),
+            ("topk(5, m / n)", &["Aggregation"]),
+            ("sum(rate(m[5m] smoothed) / n)", &["Selector"]),
             ("sum(m or n)", &["Operator"]),
             ("sum(m unless n)", &["Operator"]),
-            ("sum(m / on() group_left sum(n))", &["Operator", "plain"]),
+            ("sum(m / on() group_left sum(n))", &["Aggregation", "plain"]),
             ("sum(rate(m[5m]) + fill(0) rate(n[5m]))", &["Matching"]),
             // A number not worked out beforehand.
             ("sum(m * time())", &["Parameter"]),
@@ -602,7 +670,7 @@ mod tests {
             ("max_over_time(sum(m)[10m:1m])", &["Selector"]),
             ("rate(sum(rate(m[5m]))[10m:1m])", &["Selector"]),
             ("quantile_over_time(0.9, sum(m)[10m:1m])", &["Selector"]),
-            ("absent_over_time(sum(m / n)[10m:1m])", &["Operator"]),
+            ("absent_over_time(sum(m / n)[10m:1m])", &["Selector"]),
             (
                 "sum(max_over_time(topk(1, sum(m))[10m:1m]))",
                 &["Selector", "Aggregation", "Selector"],

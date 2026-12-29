@@ -981,6 +981,8 @@ mod tests {
             let paired = stages::FoldSql {
                 pair: Some(stages::PairSql {
                     second: leaf,
+                    sides: [&ScalarSteps::NONE; 2],
+                    steps: &ScalarSteps::NONE,
                     op: crate::metrics::grouped::JoinOp::of(pulsus_promql::BinOp::Add)
                         .expect("a pushed operator"),
                     bool_modifier: false,
@@ -1728,6 +1730,8 @@ mod tests {
                                                     &stages::FoldSql {
                                                         pair: Some(stages::PairSql {
                                                             second,
+                                                            sides: [&ScalarSteps::NONE; 2],
+                                                            steps: &ScalarSteps::NONE,
                                                             op:
                                                                 crate::metrics::grouped::JoinOp::of(
                                                                     bin,

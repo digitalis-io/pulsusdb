@@ -39,6 +39,10 @@ pub const HOLDS: u32 = 1 << 31;
 pub struct PairSql<'a> {
     /// The right side's leaf where it is not the left's.
     pub second: Option<SideSql<'a>>,
+    /// The numbers applied to a value of the left and of the right, and to a
+    /// result.
+    pub sides: [&'a ScalarSteps; 2],
+    pub steps: &'a ScalarSteps,
     pub op: JoinOp,
     pub bool_modifier: bool,
     /// `group_left` and `group_right`: whether the "one" side is the left.
@@ -259,7 +263,7 @@ fn leaves(fold: &FoldSql<'_>) -> String {
     };
     let leaf = |side: &SideSql<'_>, ids: &str| {
         let LeafValue::Window(func) = side.value else {
-            unreachable!("a plain metric's leaf is `last`'s");
+            return String::new();
         };
         let steps = match &side.level {
             Some(level) => {

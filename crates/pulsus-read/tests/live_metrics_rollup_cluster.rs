@@ -1512,6 +1512,33 @@ async fn t_p8b_8_a_pair_answers_on_two_shards() {
             coarse,
             40,
         ),
+        // Step P8b2: a plain metric on both sides and on one, whose shards'
+        // built points come with its own rows; and numbers.
+        ("sum by (s) (m / n)", &fine, (1, 0), behind, 40),
+        ("sum by (s) (100 * m / (n > 0))", &fine, (1, 0), behind, 40),
+        (
+            "sum(m * on (s) group_left n offset 5m)",
+            &fine,
+            (2, 0),
+            behind,
+            1,
+        ),
+        // The right side ends first: its built point as the left one counts time.
+        (
+            "sum(m offset 10m * on (s) group_left n offset 5m)",
+            &fine,
+            (2, 0),
+            behind + 5 * MIN,
+            1,
+        ),
+        (
+            "sum by (s) (rate(m[5m]) / n * 100)",
+            &fine,
+            (2, 0),
+            behind,
+            40,
+        ),
+        ("sum by (s) (m - rate(n[10m]))", &fine, (2, 0), behind, 40),
     ] {
         let expr = parse(query).expect("parse");
         for org in CC_TENANTS {

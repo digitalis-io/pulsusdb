@@ -1007,6 +1007,7 @@ mod tests {
 
     const FOLDS: &str = include_str!("../../../tests/golden/promql_compiler/p8a_folds.txt");
     const PAIRS: &str = include_str!("../../../tests/golden/promql_compiler/p8b_pairs.txt");
+    const PLAIN_PAIRS: &str = include_str!("../../../tests/golden/promql_compiler/p8b2_pairs.txt");
 
     /// The design's example grid: 52 steps of 60 s from 03:48 UTC.
     fn plan_grid() -> Grid {
@@ -1182,14 +1183,16 @@ mod tests {
 
     /// The two sides of a recorded pair: `rate` over five minutes on the
     /// left, and on the right the same, or over another range (`two`), read
-    /// raw beside a level or not (`mixed`).
-    fn pair_sql(key: &str) -> String {
+    /// raw beside a level or not (`mixed`). Step P8b2: a plain metric in
+    /// place of `rate` on both sides (`plain`) or one (`plain_left`,
+    /// `plain_right`), the right one pinned by `@` (`pinned`), and numbers
+    /// (`numbers`, and on the right a comparison, `filter`).
+    fn pair_sql<'a>(tenant: &'a Tenant, key: &str) -> String {
         let has = |word: &str| key.split(' ').any(|part| part == word);
         let grid = plan_grid();
         let level = || has("level").then(|| fold_level(grid));
-        let tenant = no_tenant();
         let side = |table, range_ms| SideSql {
-            tenant: &tenant,
+            tenant,
             samples_table: "metric_samples",
             table,
             value: LeafValue::Window(PushedRangeFn::Rate),
@@ -1199,14 +1202,44 @@ mod tests {
             window: range_window(grid, range_ms),
             level: level(),
         };
+        let plain = |side: SideSql<'a>, word: &str| match has("plain") || has(word) {
+            true => SideSql {
+                value: LeafValue::LastReading,
+                range_ms: 300_000,
+                window: range_window(grid, 300_000),
+                ..side
+            },
+            false => side,
+        };
         let second = SideSql {
             level: if has("mixed") { None } else { level() },
             ..side(TableName::Rhs, 600_000)
         };
-        let first = side(TableName::Lhs, 300_000);
+        let mut second = plain(second, "plain_right");
+        if has("pinned") {
+            second.grid = Grid {
+                points: 1,
+                later_ms: None,
+                one_window: true,
+                ..grid
+            };
+        }
+        let numbered = |op, number, on_left| match has("numbers") {
+            true => ScalarSteps::of(vec![step(op, number, on_left, false)]),
+            false => ScalarSteps::NONE,
+        };
+        let left = numbered(JoinOp::Mul, 100., true);
+        let right = match has("filter") {
+            true => numbered(JoinOp::Gt, 0., false),
+            false => numbered(JoinOp::Div, 8., false),
+        };
+        let result = numbered(JoinOp::Gt, 90., false);
+        let first = plain(side(TableName::Lhs, 300_000), "plain_left");
         let second = has("two").then_some(second);
         let pair = PairSql {
             second,
+            sides: [&left, &right],
+            steps: &result,
             op: if has("above") {
                 JoinOp::Gt
             } else {
@@ -1259,12 +1292,67 @@ mod tests {
     fn t_p8b_7_every_pair_section_renders_its_golden() {
         let mut got = String::new();
         for key in PAIR_SECTIONS {
-            got.push_str(&format!("-- golden[{key}]\n{}\n", pair_sql(key)));
+            got.push_str(&format!(
+                "-- golden[{key}]\n{}\n",
+                pair_sql(&no_tenant(), key)
+            ));
         }
         if let Ok(path) = std::env::var("P8B_WRITE") {
             std::fs::write(path, &got).expect("write the statements");
         }
         assert_eq!(got, PAIRS);
+    }
+
+    /// What step P8b2 adds to them: a plain metric on both sides and on one,
+    /// one read and two, raw, at a level and one of each, a side pinned, and
+    /// numbers.
+    const PLAIN_PAIR_SECTIONS: [&str; 17] = [
+        "one raw plain",
+        "one raw plain above",
+        "one raw plain checked",
+        "one raw plain group_left checked added",
+        "two raw plain",
+        "two raw plain pinned",
+        "two raw plain_left",
+        "two raw plain_right",
+        "one level plain",
+        "two level plain_left",
+        "two level plain_right",
+        "two level mixed plain",
+        "two level mixed plain_right",
+        "two level mixed plain_left",
+        "one raw plain numbers",
+        "one raw plain numbers filter",
+        "one raw group_left checked added numbers filter",
+    ];
+
+    /// **T-P8b2-2** (issue #989 step P8b2): the statement of a pair with a
+    /// plain metric, or with numbers, is the recorded one, byte for byte, and
+    /// another tenant's differs in the tenant alone. A side pinned by `@` has
+    /// its histogram told past the node's own steps.
+    #[test]
+    fn t_p8b2_2_every_pair_with_a_plain_side_renders_its_golden() {
+        let mut got = String::new();
+        for key in PLAIN_PAIR_SECTIONS {
+            let text = pair_sql(&no_tenant(), key);
+            let other = pair_sql(&tenant_named("t2"), key);
+            assert!(text.contains("org_id = ''"), "{key}");
+            // A level's run rows are every tenant's.
+            let shared = "kind = 1 AND org_id = ''";
+            let same = text
+                .replace(shared, "RUNS")
+                .replace("org_id = ''", "org_id = 't2'")
+                .replace("RUNS", shared);
+            assert_eq!(other, same, "{key}");
+            got.push_str(&format!("-- golden[{key}]\n{text}\n"));
+        }
+        let pinned = pair_sql(&no_tenant(), "two raw plain pinned");
+        let moved = format!("if(sn = 0, [toUInt32(gi + {})], ", plan_grid().points - 1);
+        assert_eq!(pinned.matches(&moved).count(), 1, "{pinned}");
+        if let Ok(path) = std::env::var("P8B2_WRITE") {
+            std::fs::write(path, &got).expect("write the statements");
+        }
+        assert_eq!(got, PLAIN_PAIRS);
     }
 
     /// The window is `(grid start - range, grid end]` on both tables, and
@@ -1462,6 +1550,8 @@ mod tests {
             side: side(TableName::Lhs, 300_000),
             pair: Some(PairSql {
                 second,
+                sides: [&ScalarSteps::NONE; 2],
+                steps: &ScalarSteps::NONE,
                 op: JoinOp::of(BinOp::Add).expect("a pushed operator"),
                 bool_modifier: false,
                 one_is_left: None,
@@ -1543,6 +1633,8 @@ mod tests {
                         None,
                         Some(PairSql {
                             second: Some(side(TableName::Rhs, Some(t11_level()))),
+                            sides: [&ScalarSteps::NONE; 2],
+                            steps: &ScalarSteps::NONE,
                             op: JoinOp::of(BinOp::Add).expect("a pushed operator"),
                             bool_modifier: false,
                             one_is_left: None,
