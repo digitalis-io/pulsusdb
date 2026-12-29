@@ -414,15 +414,79 @@ pub enum PushedRangeFn {
     Rate,
     Irate,
     Increase,
-    /// Issue #989 step P7a: a function ClickHouse computes itself. A stub.
+    /// Issue #989 step P7a: a function ClickHouse computes itself.
     Grid(GridCall),
 }
 
-/// Issue #989 step P7a: a range function ClickHouse has a function for. A
-/// stub.
+/// Issue #989 step P7a: a range function ClickHouse has an aggregate
+/// function for, `timeSeries…ToGrid`: one series' samples in, its value at
+/// every step out.
 #[derive(Debug, PartialEq)]
 pub struct GridFn {
+    /// The PromQL function.
+    of: Windowed,
+    /// ClickHouse's, between `timeSeries` and `ToGrid`.
     pub name: &'static str,
+    /// The number it is given beside the range.
+    pub parameter: Parameter,
+    /// Whether it compares its samples' bits, so that `-0` is given to it as
+    /// the `0` it is equal to.
+    pub compares_bits: bool,
+}
+
+/// A range function as the plan names it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Windowed {
+    Range(pulsus_promql::RangeFn),
+    Over(pulsus_promql::plan::OverTimeFn),
+    With(pulsus_promql::plan::OverTimeParamFn),
+}
+
+/// The evaluator's own properties of each.
+impl Windowed {
+    fn keeps_name(self) -> bool {
+        matches!(self, Windowed::Over(func) if func.keeps_name())
+    }
+
+    fn grows_with_range(self) -> bool {
+        match self {
+            Windowed::Range(func) => func.grows_with_range(),
+            Windowed::Over(func) => func.grows_with_range(),
+            Windowed::With(_) => false,
+        }
+    }
+}
+
+/// The number a [`GridFn`] is given.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Parameter {
+    None,
+    /// A quantile, from 0 to 1: ClickHouse takes it after the value.
+    Quantile,
+    /// Seconds: ClickHouse takes them after the range.
+    Seconds,
+}
+
+impl Parameter {
+    /// The one test of a function's parameters: `args` as the number the
+    /// database is given, or `None` where the evaluator must answer: one
+    /// that is not the same at every step, a quantile it warns of, or no
+    /// time at all.
+    fn read(self, args: &[Box<PlanExpr>]) -> Option<Option<f64>> {
+        let number = match args {
+            [] => None,
+            [arg] => Some(constant_of(arg)?),
+            _ => return None,
+        };
+        match (self, number) {
+            (Parameter::None, None) => Some(None),
+            (Parameter::Quantile, Some(phi)) => {
+                pulsus_promql::eval::functions::valid_quantile(phi).then_some(number)
+            }
+            (Parameter::Seconds, Some(seconds)) => seconds.is_finite().then_some(number),
+            _ => None,
+        }
+    }
 }
 
 /// A [`GridFn`] and the number it is given.
@@ -431,6 +495,52 @@ pub struct GridCall {
     pub func: &'static GridFn,
     pub parameter: Option<f64>,
 }
+
+/// Every range function ClickHouse computes: the one place that says which,
+/// and what each needs. `docs/api.md` §3.6 says how far the last six are
+/// from the evaluator.
+static GRID_FNS: [GridFn; 16] = {
+    use pulsus_promql::RangeFn;
+    use pulsus_promql::plan::{OverTimeFn, OverTimeParamFn};
+    const fn entry(of: Windowed, name: &'static str) -> GridFn {
+        GridFn {
+            of,
+            name,
+            parameter: Parameter::None,
+            compares_bits: false,
+        }
+    }
+    [
+        entry(Windowed::Over(OverTimeFn::Max), "Max"),
+        entry(Windowed::Over(OverTimeFn::Min), "Min"),
+        entry(Windowed::Over(OverTimeFn::Sum), "Sum"),
+        entry(Windowed::Over(OverTimeFn::Count), "Count"),
+        entry(Windowed::Over(OverTimeFn::Last), "Last"),
+        entry(Windowed::Over(OverTimeFn::Present), "Present"),
+        GridFn {
+            parameter: Parameter::Quantile,
+            ..entry(Windowed::With(OverTimeParamFn::Quantile), "Quantile")
+        },
+        GridFn {
+            compares_bits: true,
+            ..entry(Windowed::Over(OverTimeFn::Changes), "Changes")
+        },
+        entry(Windowed::Over(OverTimeFn::Resets), "Resets"),
+        entry(Windowed::Over(OverTimeFn::Idelta), "InstantDelta"),
+        entry(Windowed::Over(OverTimeFn::Avg), "Avg"),
+        entry(Windowed::Over(OverTimeFn::Stddev), "Stddev"),
+        entry(Windowed::Over(OverTimeFn::Stdvar), "Stdvar"),
+        entry(Windowed::Range(RangeFn::Delta), "Delta"),
+        entry(Windowed::Over(OverTimeFn::Deriv), "Deriv"),
+        GridFn {
+            parameter: Parameter::Seconds,
+            ..entry(
+                Windowed::With(OverTimeParamFn::PredictLinear),
+                "PredictLinear",
+            )
+        },
+    ]
+};
 
 /// Issue #579 part 4: where a selector's rows come from, decided once in
 /// `query_inner` after the range is rounded: `Level` when today's code
@@ -442,7 +552,7 @@ pub enum Arm {
 }
 
 /// Issue #579: what [`super::stage::Stage::of`] establishes for a shape-A node — an
-/// aggregation over `rate`/`irate`/`increase` of a plain range selector.
+/// aggregation over a pushed function of a plain range selector.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RangeShape {
     pub op: RangeAggOp,
@@ -461,15 +571,16 @@ pub struct RangeShape {
     pub arm: Arm,
 }
 
-/// Issue #579 part 4: one side of a shape-C node, `rate`/`increase`/`irate`
-/// of a plain concrete-name selector.
+/// Issue #579 part 4: one side of a shape-C node, a pushed function of a
+/// plain concrete-name selector.
 #[derive(Debug, Clone, PartialEq)]
 pub struct JoinSide {
     pub func: PushedRangeFn,
     pub selector: SelectorId,
     pub metric_name: String,
     pub range_ms: i64,
-    /// A rounded `increase`'s `asked / read`, the evaluator's own factor.
+    /// A rounded range's `asked / read`, the evaluator's own factor
+    /// ([`range_scale`]).
     pub scale: Option<f64>,
     pub arm: Arm,
     /// The side's own grid (issue #989 step P7b).
@@ -673,7 +784,6 @@ pub(super) fn constant_of(expr: &PlanExpr) -> Option<f64> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RangePush {
     pub op: RangeAggOp,
-    pub func: PushedRangeFn,
     pub selector: SelectorId,
     /// The selector's one metric name, when it has one: the members'
     /// label rows are read in that name's key range.
@@ -704,14 +814,54 @@ pub(super) fn by_name(grouping: Option<&Grouping>) -> bool {
     grouping.is_some_and(Grouping::keeps_name)
 }
 
-/// A rounded `increase`'s factor, `asked / read`: the evaluator's own
-/// ([`pulsus_promql::SelectorSpec::written_scale`]). `None` for every other
-/// function and an unrounded range.
-pub fn increase_scale(func: PushedRangeFn, sel: &pulsus_promql::SelectorSpec) -> Option<f64> {
-    match func {
-        PushedRangeFn::Increase => sel.range_ms.and_then(|read_ms| sel.written_scale(read_ms)),
-        _ => None,
+/// Issue #989 step P7a: a range function's call in the plan.
+pub(super) struct RangeCall<'e> {
+    of: Windowed,
+    args: &'e [Box<PlanExpr>],
+    source: &'e pulsus_promql::plan::RangeSource,
+}
+
+impl<'e> RangeCall<'e> {
+    /// The one reader of a range function, or `None` for any other
+    /// expression.
+    pub(super) fn of(expr: &'e PlanExpr) -> Option<Self> {
+        let (of, args, source): (_, &[Box<PlanExpr>], _) = match expr {
+            PlanExpr::RangeFn { func, source, .. } => (Windowed::Range(*func), &[], source),
+            PlanExpr::OverTime { func, source, .. } => (Windowed::Over(*func), &[], source),
+            PlanExpr::OverTimeParam {
+                func, source, args, ..
+            } => (Windowed::With(*func), args, source),
+            _ => return None,
+        };
+        Some(RangeCall { of, args, source })
     }
+
+    /// The function as the database computes it, `None` when it does not,
+    /// and what it is over.
+    pub(super) fn parts(self) -> (Option<PushedRangeFn>, &'e pulsus_promql::plan::RangeSource) {
+        let counter = [
+            PushedRangeFn::Rate,
+            PushedRangeFn::Irate,
+            PushedRangeFn::Increase,
+        ]
+        .into_iter()
+        .find(|func| func.windowed() == self.of);
+        let grid = || {
+            let func = GRID_FNS.iter().find(|func| func.of == self.of)?;
+            let parameter = func.parameter.read(self.args)?;
+            Some(PushedRangeFn::Grid(GridCall { func, parameter }))
+        };
+        (counter.or_else(grid), self.source)
+    }
+}
+/// A rounded range's factor, `asked / read`: the evaluator's own
+/// ([`pulsus_promql::SelectorSpec::written_scale`]), for a function whose
+/// value grows with its range. `None` for every other function and an
+/// unrounded range.
+pub fn range_scale(func: PushedRangeFn, sel: &pulsus_promql::SelectorSpec) -> Option<f64> {
+    sel.range_ms
+        .filter(|_| func.windowed().grows_with_range())
+        .and_then(|read_ms| sel.written_scale(read_ms))
 }
 
 /// Issue #579 part 2: one series a pushed node aggregates — its ID, its
@@ -759,7 +909,6 @@ pub fn decide_range(
 ) -> RangePush {
     RangePush {
         op: shape.op,
-        func: shape.func,
         selector: shape.selector,
         metric_name: shape.metric_name.clone(),
         grouping: shape.grouping.clone(),
@@ -1316,18 +1465,44 @@ impl RangeAggOp {
 }
 
 impl PushedRangeFn {
-    pub(super) fn of(func: pulsus_promql::RangeFn) -> Option<Self> {
-        match func {
-            pulsus_promql::RangeFn::Rate => Some(PushedRangeFn::Rate),
-            pulsus_promql::RangeFn::Irate => Some(PushedRangeFn::Irate),
-            pulsus_promql::RangeFn::Increase => Some(PushedRangeFn::Increase),
-            pulsus_promql::RangeFn::Delta => None,
+    /// The PromQL function it is: the one place that pairs the two.
+    fn windowed(self) -> Windowed {
+        use pulsus_promql::RangeFn;
+        match self {
+            PushedRangeFn::Rate => Windowed::Range(RangeFn::Rate),
+            PushedRangeFn::Irate => Windowed::Range(RangeFn::Irate),
+            PushedRangeFn::Increase => Windowed::Range(RangeFn::Increase),
+            PushedRangeFn::Grid(call) => call.func.of,
         }
     }
 
-    /// Whether the evaluator drops the series' name for it. A stub.
+    /// Whether ClickHouse computes it with a function of its own, which its
+    /// statement must ask leave for.
+    pub fn is_grid(self) -> bool {
+        matches!(self, PushedRangeFn::Grid(_))
+    }
+
+    /// The function as it answers over `grid`. `predict_linear`'s seconds
+    /// run from the step asked, and ClickHouse's from its window's end, so an
+    /// `offset` is added to them. `None` where that is no one number: a
+    /// window pinned by `@` is another distance from each step.
+    pub(super) fn on(self, grid: Grid) -> Option<Self> {
+        let PushedRangeFn::Grid(call) = self else {
+            return Some(self);
+        };
+        let (Parameter::Seconds, Some(seconds)) = (call.func.parameter, call.parameter) else {
+            return Some(self);
+        };
+        let later_ms = grid.later_ms?;
+        Some(PushedRangeFn::Grid(GridCall {
+            parameter: Some(seconds + later_ms as f64 / 1000.),
+            ..call
+        }))
+    }
+
+    /// Whether the evaluator drops the series' name for it.
     pub fn drops_name(self) -> bool {
-        true
+        !self.windowed().keeps_name()
     }
 }
 
@@ -3194,7 +3369,6 @@ mod tests {
         let of_rows = |grid: Grid| {
             let push = RangePush {
                 op: RangeAggOp::Sum,
-                func: PushedRangeFn::Rate,
                 selector: 0,
                 metric_name: None,
                 grouping: None,
@@ -3640,7 +3814,7 @@ mod tests {
                 labels: vec!["mode".to_string()],
             })
         );
-        assert_eq!((push.op, push.func), (RangeAggOp::Sum, PushedRangeFn::Rate));
+        assert_eq!(push.op, RangeAggOp::Sum);
         assert_eq!(push.range_ms, 300_000);
         assert_eq!(push.grid, pushed.grid);
     }
@@ -3648,7 +3822,6 @@ mod tests {
     fn range_push(points: u32) -> RangePush {
         RangePush {
             op: RangeAggOp::Sum,
-            func: PushedRangeFn::Rate,
             selector: 0,
             metric_name: Some("m".to_string()),
             grouping: None,

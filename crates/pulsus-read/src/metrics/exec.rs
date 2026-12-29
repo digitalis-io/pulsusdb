@@ -2830,7 +2830,7 @@ impl MetricsEngine {
         );
         RangeNode {
             shape,
-            scale: super::grouped::increase_scale(shape.func, sel),
+            scale: super::grouped::range_scale(shape.func, sel),
             table,
             window: level.window,
             level: Some(level),
@@ -2857,6 +2857,7 @@ impl MetricsEngine {
         let fallback = self.record_routed(cq, sel, place, rollup_series(naming, ids_sql), scope);
         let at = &fallback.place;
         let level = LevelSide {
+            use_: at.route.use_,
             table: at.route.table.clone(),
             res_ms: at.route.res_ms,
             window: at.window,
@@ -4962,6 +4963,9 @@ pub(super) struct ReadSettings {
     pub(super) shape: ReadShape,
     /// Whether the lag guard's three are among them ([`lag_guard`]).
     pub(super) lag_guard: bool,
+    /// Issue #989 step P7a: whether the one that lets it call ClickHouse's
+    /// `timeSeries…ToGrid` functions is.
+    pub(super) grid_functions: bool,
 }
 
 impl ReadSettings {
@@ -4972,6 +4976,7 @@ impl ReadSettings {
         ReadSettings {
             shape,
             lag_guard: super::dispatch::one_table_per_access(sql, supplied),
+            grid_functions: false,
         }
     }
 }
@@ -5068,6 +5073,11 @@ impl MetricsEngine {
                 config.skip_unavailable_shards,
                 lag_guard_secs,
             ),
+        };
+        let settings = if of.grid_functions {
+            settings.set("allow_experimental_ts_to_grid_aggregate_function", 1)
+        } else {
+            settings
         };
         match self.dispatch.log_comment() {
             Some(comment) => settings.set("log_comment", comment),
@@ -5906,6 +5916,8 @@ pub(super) struct LevelSide {
     window: (i64, i64),
     /// Issue #836: the shard count its built point is taken over.
     shards: u32,
+    /// Issue #989 step P7a: what its selector reads of the level.
+    use_: pulsus_promql::RollupUse,
 }
 
 impl LevelSide {
@@ -5927,6 +5939,7 @@ impl LevelSide {
                 shards: self.shards,
             }),
             markers_hi: self.window.1,
+            use_: self.use_,
         }
     }
 }
@@ -6512,7 +6525,7 @@ impl StagedForm for Range<'_, '_, '_> {
         let kind = StagedKind::Range {
             push: super::grouped::decide_range(node.shape, node.table),
             fallbacks: vec![(node.shape.selector, node.fallback)],
-            drop_name: true,
+            drop_name: node.shape.func.drops_name() || node.shape.steps.drops_name(),
             again: Vec::new(),
             level_lo: self.level_lo,
         };
@@ -9312,7 +9325,7 @@ mod tests {
     #[test]
     fn u9b7_2_the_arms_no_request_reaches() {
         use super::super::grouped::{
-            Grid, GroupedOp, GroupedPush, PushedRangeFn, RangeAggOp, RangePush, RangeRows,
+            Grid, GroupedOp, GroupedPush, RangeAggOp, RangePush, RangeRows,
         };
         let grid = Grid {
             start_ms: 0,
@@ -9371,7 +9384,6 @@ mod tests {
             rows: Rows::Range {
                 push: RangePush {
                     op: RangeAggOp::Sum,
-                    func: PushedRangeFn::Rate,
                     selector: 0,
                     metric_name: Some("m".to_string()),
                     grouping: None,
@@ -9399,7 +9411,7 @@ mod tests {
     /// the name rule the node was staged with.
     #[test]
     fn u9b7_4_a_range_nodes_answer_is_its_own() {
-        use super::super::grouped::{Grid, PushedRangeFn, RangeAggOp, RangePush, RangeRows};
+        use super::super::grouped::{Grid, RangeAggOp, RangePush, RangeRows};
         for drop_name in [true, false] {
             let mut rows = RangeRows::default();
             rows.push_plain(super::super::grouped_rows::RangeAggRow {
@@ -9412,7 +9424,6 @@ mod tests {
                 rows: Rows::Range {
                     push: RangePush {
                         op: RangeAggOp::Sum,
-                        func: PushedRangeFn::Rate,
                         selector: 0,
                         metric_name: Some("m".to_string()),
                         grouping: None,
@@ -12749,6 +12760,7 @@ pub(in crate::metrics) mod read_settings_tests {
                 engine.sent_settings(ReadSettings {
                     shape,
                     lag_guard: true,
+                    grid_functions: false,
                 })
             };
             let mut check = |name: String,
@@ -12842,6 +12854,7 @@ pub(in crate::metrics) mod read_settings_tests {
                 let got = engine.sent_settings(ReadSettings {
                     shape,
                     lag_guard: false,
+                    grid_functions: false,
                 });
                 if got.entries().collect::<Vec<_>>() != want {
                     failures.push(format!("{shape:?} with no guard: {}", shown(&got)));
@@ -15510,7 +15523,7 @@ pub(crate) mod statement_tests {
     /// grouping; a side listing no series is a table of no rows.
     #[test]
     fn t_p3b_10_a_table_holds_its_sides_members() {
-        use super::super::grouped::{Grid, PushedRangeFn, RangeAggOp, RangePush};
+        use super::super::grouped::{Grid, RangeAggOp, RangePush};
         let labels = |label: &str| {
             LabelSet::from_verbatim([
                 ("__name__".to_string(), "m_total".to_string()),
@@ -15524,7 +15537,6 @@ pub(crate) mod statement_tests {
             .collect();
         let push = |grouping: Option<pulsus_promql::Grouping>| RangePush {
             op: RangeAggOp::Sum,
-            func: PushedRangeFn::Rate,
             selector: 0,
             metric_name: Some("m_total".to_string()),
             grouping,
@@ -15947,7 +15959,7 @@ pub(crate) mod statement_tests {
     /// taken while the second is held.
     #[tokio::test(flavor = "multi_thread")]
     async fn t_p3b_8_a_table_read_streams_its_rows() {
-        use super::super::grouped::{Grid, PushedRangeFn, RangeAggOp, RangePush};
+        use super::super::grouped::{Grid, RangeAggOp, RangePush};
         use super::render::check::UNCHECKED;
         let table = Form::Table {
             name: super::render::names::TableName::Lhs,
@@ -15955,7 +15967,6 @@ pub(crate) mod statement_tests {
         // The node's tables as the send builds them, from its fallback.
         let push = RangePush {
             op: RangeAggOp::Sum,
-            func: PushedRangeFn::Rate,
             selector: 0,
             metric_name: Some("m_total".to_string()),
             grouping: None,

@@ -9817,6 +9817,7 @@ fn t1_render(
             },
             window,
             level: Some(LevelRead {
+                use_: pulsus_promql::RollupUse::Counter,
                 table: "metric_samples_720s",
                 res_ms: 720_000,
                 served: (window.0, grid_end.min(window.1)),

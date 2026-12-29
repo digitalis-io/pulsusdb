@@ -327,8 +327,9 @@ pub(super) enum StagedKind {
     Range {
         push: RangePush,
         fallbacks: Vec<(SelectorId, Fallback)>,
-        /// The output's delayed name drop: `true` over a range function,
-        /// shape C's `bool` (part 4, plan section 5.3).
+        /// The output's delayed name drop: a range function's
+        /// (`PushedRangeFn::drops_name`), shape C's `bool` (part 4, plan
+        /// section 5.3).
         drop_name: bool,
         /// Addendum r6: with a `Level` side, how each `Raw` side is read
         /// again raw.
@@ -344,7 +345,6 @@ pub(super) fn join_push(join: &JoinShape) -> (RangePush, bool) {
     (
         RangePush {
             op: join.op,
-            func: join.lhs.func,
             selector: join.lhs.selector,
             metric_name: Some(join.lhs.metric_name.clone()),
             grouping: join.grouping.clone(),

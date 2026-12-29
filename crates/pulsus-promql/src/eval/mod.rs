@@ -3682,8 +3682,8 @@ fn eval_step<N: Nodes>(
             // to whole level buckets; a rounded `increase` is scaled back to
             // the range asked, so it stays `rate × range`. The range read is
             // the one of the read in use.
-            let scale = match (func, source) {
-                (crate::plan::RangeFn::Increase, RangeSource::Selector(id)) => {
+            let scale = match source {
+                RangeSource::Selector(id) if func.grows_with_range() => {
                     selectors[*id].written_scale(src.range_ms)
                 }
                 _ => None,
@@ -3781,11 +3781,11 @@ fn eval_step<N: Nodes>(
                 t_ms,
                 lookback_ms,
             )?;
-            let keeps_name = matches!(func, OverTimeFn::Last | OverTimeFn::First);
+            let keeps_name = func.keeps_name();
             // Issue #18: a `sum_over_time` read over whole level buckets
             // wider than written is scaled back to the range asked.
-            let sum_scale = match (func, source) {
-                (OverTimeFn::Sum, RangeSource::Selector(id)) => {
+            let sum_scale = match source {
+                RangeSource::Selector(id) if func.grows_with_range() => {
                     selectors[*id].written_scale(src.range_ms)
                 }
                 _ => None,

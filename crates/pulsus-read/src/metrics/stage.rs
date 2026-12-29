@@ -11,8 +11,8 @@ use pulsus_promql::{Grouping, PlanExpr, PlanParams, QueryPlan, SelectorId, Selec
 
 use super::grouped::{
     Arm, GroupedOp, GroupedShape, JoinOp, JoinShape, JoinSide, MatchSpec, PushedRangeFn,
-    RangeAggOp, RangeShape, ScalarStep, ScalarSteps, by_name, constant_of, grid_of, increase_scale,
-    range_grid_of,
+    RangeAggOp, RangeCall, RangeShape, ScalarStep, ScalarSteps, by_name, constant_of, grid_of,
+    range_grid_of, range_scale,
 };
 
 /// What the database works out for one aggregate. [`Stage::of`] is the one
@@ -74,7 +74,8 @@ pub enum NodeDecline {
     /// An aggregation no statement computes, `quantile` with a number that
     /// is not one from 0 to 1 at every step, or one over another aggregate.
     Aggregation,
-    /// A range function other than `rate`, `irate` or `increase`.
+    /// A range function the database does not compute, or not with the
+    /// number it is given.
     RangeFunction,
     /// A function no statement computes over its series.
     Function,
@@ -273,8 +274,12 @@ impl Stage {
                     instant,
                 }))
             }
-            PlanExpr::RangeFn { func, source, .. } => {
-                let func = PushedRangeFn::of(*func).ok_or(NodeDecline::RangeFunction)?;
+            PlanExpr::RangeFn { .. }
+            | PlanExpr::OverTime { .. }
+            | PlanExpr::OverTimeParam { .. } => {
+                let call = RangeCall::of(leaf).ok_or(NodeDecline::RangeFunction)?;
+                let (func, source) = call.parts();
+                let func = func.ok_or(NodeDecline::RangeFunction)?;
                 let Ranged {
                     selector,
                     metric_name,
@@ -288,6 +293,7 @@ impl Stage {
                 let steps = steps?;
                 let grid =
                     range_grid_of(selector, params, range_ms).ok_or(NodeDecline::GridOverflow)?;
+                let func = func.on(grid).ok_or(NodeDecline::RangeFunction)?;
                 Ok(Stage::Range(RangeShape {
                     op,
                     steps,
@@ -316,41 +322,33 @@ impl Stage {
                 ..
             } => {
                 // Two range functions, and no number applied to their result.
-                let (
-                    PlanExpr::RangeFn {
-                        func: lhs_func,
-                        source: lhs_source,
-                        ..
-                    },
-                    PlanExpr::RangeFn {
-                        func: rhs_func,
-                        source: rhs_source,
-                        ..
-                    },
-                    true,
-                ) = (lhs.as_ref(), rhs.as_ref(), steps?.is_empty())
+                let (Some(lhs), Some(rhs), true) =
+                    (RangeCall::of(lhs), RangeCall::of(rhs), steps?.is_empty())
                 else {
                     return Err(NodeDecline::Operator);
                 };
-                let (lhs_func, rhs_func) = PushedRangeFn::of(*lhs_func)
-                    .zip(PushedRangeFn::of(*rhs_func))
-                    .ok_or(NodeDecline::RangeFunction)?;
+                let ((lhs_func, lhs_source), (rhs_func, rhs_source)) = (lhs.parts(), rhs.parts());
+                let (lhs_func, rhs_func) =
+                    lhs_func.zip(rhs_func).ok_or(NodeDecline::RangeFunction)?;
                 // A side, or `None` where its grid would overflow: the last
                 // reason of all.
-                let side = |func, source| {
+                let side = |func: PushedRangeFn, source| {
                     let Ranged {
                         selector,
                         metric_name,
                         range_ms,
                     } = asked.ranged(source)?;
                     let metric_name = metric_name.ok_or(NodeDecline::Selector)?;
-                    let grid = range_grid_of(selector, params, range_ms);
-                    Ok(grid.map(|grid| JoinSide {
+                    let Some(grid) = range_grid_of(selector, params, range_ms) else {
+                        return Ok(None);
+                    };
+                    let func = func.on(grid).ok_or(NodeDecline::RangeFunction)?;
+                    Ok(Some(JoinSide {
                         func,
                         selector: selector.id,
                         metric_name,
                         range_ms,
-                        scale: increase_scale(func, selector),
+                        scale: range_scale(func, selector),
                         arm: asked.arm(selector.id),
                         grid,
                     }))
@@ -381,9 +379,6 @@ impl Stage {
                         group: group.clone(),
                     }),
                 })))
-            }
-            PlanExpr::OverTime { .. } | PlanExpr::OverTimeParam { .. } => {
-                Err(NodeDecline::RangeFunction)
             }
             PlanExpr::Aggregate { .. } | PlanExpr::CountValues { .. } => {
                 Err(NodeDecline::Aggregation)

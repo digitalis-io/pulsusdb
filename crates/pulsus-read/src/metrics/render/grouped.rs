@@ -94,7 +94,8 @@ use pulsus_promql::{Grouping, KeptLabels};
 use crate::logql::escape::ch_string;
 
 use super::super::grouped::{
-    FLOAT_FLAG, Grid, GroupedOp, HIST_FLAG, JoinOp, PushedRangeFn, RangeAggOp, RunForm, ScalarSteps,
+    FLOAT_FLAG, Grid, GridCall, GroupedOp, HIST_FLAG, JoinOp, Parameter, PushedRangeFn, RangeAggOp,
+    RunForm, ScalarSteps,
 };
 use super::names::{self, Col, Set, member, scope};
 use super::routed::hist_n;
@@ -1345,6 +1346,90 @@ pub fn sql_condition(form: RunForm) -> String {
     }
 }
 
+/// Issue #989 step P7a: how a range function is written over raw samples.
+pub(super) struct RangeWindows {
+    /// The stage that gives each series its steps, `sts`; numbered, each
+    /// step `st` a row.
+    pub(super) stage: String,
+    /// One step `st` read into its columns: `gi` first, the value `v` last.
+    pub(super) columns: String,
+    /// What a step is kept by beside being there.
+    pub(super) keep: Option<String>,
+}
+
+/// A series' samples as [`series_windows`] reads them.
+pub const RAW_POINTS: &str = "arraySort(arrayZip(groupArray(unix_milli), arrayMap(v -> reinterpretAsUInt64(v), groupArray(value)))) AS raw";
+
+/// Issue #989 step P7a: `func`'s [`RangeWindows`]: the one place a raw
+/// statement asks which kind of function it computes. `gather` writes the
+/// read of a series' samples around what is made of them; `carry`, `number`,
+/// `range` and `scale` are [`series_windows`]' and [`value_text`]'s.
+pub(super) fn range_windows(
+    func: PushedRangeFn,
+    gather: impl Fn(&str) -> String,
+    carry: &str,
+    number: Option<&str>,
+    range: &str,
+    scale: Option<f64>,
+) -> RangeWindows {
+    let value = value_text(func, range, scale);
+    match func {
+        PushedRangeFn::Rate | PushedRangeFn::Increase | PushedRangeFn::Irate => {
+            RangeWindows {
+                stage: series_windows(&gather(RAW_POINTS), carry, number, range, func),
+                columns: format!(
+                    "toUInt32(st.4) AS gi,
+  st.1.2 AS i_f, st.1.1 AS t_f, st.1.3 AS y_f, st.2.2 AS i_l, st.2.1 AS t_l, st.2.3 AS y_l, st.3 AS result,
+{value}"
+                ),
+                keep: matches!(func, PushedRangeFn::Irate).then(|| {
+                    format!("t_p > grid_start + gi * grid_step - {range} AND t_l != t_p")
+                }),
+            }
+        }
+        PushedRangeFn::Grid(call) => {
+            let steps = grid_steps(call, range, "unix_milli", "value", None);
+            let series = gather(&format!("{steps} AS sts"));
+            RangeWindows {
+                stage: match number {
+                    Some(number) => format!("SELECT {number},{carry} arrayJoin(sts) AS st FROM (\n{series}\n)"),
+                    None => series,
+                },
+                columns: format!("toUInt32(st.1) AS gi,\n{value}"),
+                keep: None,
+            }
+        }
+    }
+}
+
+/// Issue #989 step P7a: one series' steps under a function ClickHouse
+/// computes: `(step, value)` for each step it has a value at, from the
+/// samples `time` (milliseconds) and `value`, those that hold `when`.
+fn grid_steps(call: GridCall, range: &str, time: &str, value: &str, when: Option<&str>) -> String {
+    let GridCall { func, parameter } = call;
+    let number = std::fmt::from_fn(|f| match parameter {
+        Some(number) => write!(f, ", {}", number_text(number)),
+        None => Ok(()),
+    });
+    let (parameter, argument) = match func.parameter {
+        Parameter::Quantile => (String::new(), number.to_string()),
+        Parameter::Seconds | Parameter::None => (number.to_string(), String::new()),
+    };
+    // `-0. + 0.` is `0.`, and every other number is itself.
+    let plus_zero = if func.compares_bits { " + 0." } else { "" };
+    let (only, when) = match when {
+        Some(when) => ("If", format!(", {when}")),
+        None => ("", String::new()),
+    };
+    format!(
+        "arrayFilter(x -> isNotNull(x.2), arrayZip(range(toUInt32(grid_n)), timeSeries{name}ToGrid{only}(\
+         fromUnixTimestamp64Milli(toInt64(grid_start)), fromUnixTimestamp64Milli(toInt64(grid_start + (grid_n - 1) * grid_step)), \
+         toDecimal64(grid_step, 3) / 1000, toDecimal64({range}, 3) / 1000{parameter})(\
+         fromUnixTimestamp64Milli({time}), {value}{plus_zero}{argument}{when})))",
+        name = func.name,
+    )
+}
+
 /// Issue #579: the stage that turns each series' gathered points into its
 /// steps, `sts`: one `(first, last, result, step)` per grid index with two
 /// or more points in its window. `gather` returns `fingerprint[, arm], raw`;
@@ -1434,23 +1519,31 @@ pub(super) fn series_windows(
 /// a rounded `increase`'s factor (part 4).
 pub(super) fn value_text(func: PushedRangeFn, range: &str, scale: Option<f64>) -> String {
     match func {
-        PushedRangeFn::Rate | PushedRangeFn::Increase => value_parts(func, range, scale)
-            .concat()
-            .iter()
-            .map(|line| format!("        {line}"))
-            .collect::<Vec<_>>()
-            .join(",\n"),
+        PushedRangeFn::Rate | PushedRangeFn::Increase | PushedRangeFn::Grid(_) => {
+            value_parts(func, range, scale)
+                .concat()
+                .iter()
+                .map(|line| format!("        {line}"))
+                .collect::<Vec<_>>()
+                .join(",\n")
+        }
         PushedRangeFn::Irate => "        st.2.4 AS t_p, st.2.5 AS y_p,\n\
              \x20       if(y_l < y_p, y_l, y_l - y_p) / (toFloat64(t_l - t_p) / 1000.) AS v"
             .to_string(),
-        PushedRangeFn::Grid(_) => String::new(),
     }
 }
 
 /// Issue #967: [`value_text`]'s lines, unindented, cut after `avg_dur`: the
 /// rate or increase arithmetic's two parts, each caller indenting and
-/// joining them. `irate` has no first part; its second is its own lines.
+/// joining them. `irate` has no first part; its second is its own lines. A
+/// function ClickHouse computes has one line, a step `st`'s value.
 fn value_parts(func: PushedRangeFn, range: &str, scale: Option<f64>) -> [Vec<String>; 2] {
+    // Rust's shortest round-trip text of the factor, which the
+    // statement reads back as the same `Float64`.
+    let scaled = |value: &str| match scale {
+        Some(scale) => format!("{value} * {} AS v", number_text(scale)),
+        None => format!("{value} AS v"),
+    };
     let factor = match func {
         PushedRangeFn::Rate => format!(
             "((sampled + d_start + d_end) / sampled) / (toFloat64({range}) / 1000.) AS factor"
@@ -1466,11 +1559,10 @@ fn value_parts(func: PushedRangeFn, range: &str, scale: Option<f64>) -> [Vec<Str
                 ],
             ];
         }
-        PushedRangeFn::Grid(_) => return [Vec::new(), Vec::new()],
-    };
-    let scaled = match scale {
-        Some(scale) => format!("result * factor * {} AS v", number_text(scale)),
-        None => "result * factor AS v".to_string(),
+        PushedRangeFn::Grid(_) => {
+            let value = scaled("toFloat64(assumeNotNull(st.2))");
+            return [Vec::new(), vec![value]];
+        }
     };
     [
         vec![
@@ -1490,7 +1582,7 @@ fn value_parts(func: PushedRangeFn, range: &str, scale: Option<f64>) -> [Vec<Str
             "if(d_zero < d_start_1, d_zero, d_start_1) AS d_start".to_string(),
             "if(d_end_raw >= threshold, avg_dur / 2., d_end_raw) AS d_end".to_string(),
             factor,
-            scaled,
+            scaled("result * factor"),
         ],
     ]
 }
@@ -1648,6 +1740,8 @@ pub struct LevelRead<'a> {
     /// P3-cut: the end of the window the run rows are read over, the
     /// fetch window's, as the routed read's.
     pub markers_hi: i64,
+    /// Issue #989 step P7a: what the selector reads of the level.
+    pub use_: pulsus_promql::RollupUse,
 }
 
 /// P3-cut: the key of the carrier row, the built point a level side's own
@@ -1873,7 +1967,7 @@ pub struct SideSql<'a> {
     pub metric_name: &'a str,
     pub func: PushedRangeFn,
     pub range_ms: i64,
-    /// A rounded `increase`'s factor, `asked / read`.
+    /// A rounded range's factor, `asked / read`.
     pub scale: Option<f64>,
     /// The side's own grid: its selector's window ends.
     pub grid: Grid,
@@ -1884,29 +1978,72 @@ pub struct SideSql<'a> {
     pub level: Option<LevelRead<'a>>,
 }
 
-/// Issue #967: `LEVEL_SCAN` — one row per series of the level's data rows
-/// in `(lo, hi]`, sorted by `t_end`: `e`, each row `(t_end, t_last, last,
-/// inc, steps, starts)`, `steps` the grid's step ends before it and
-/// `starts` its window starts before it. A row with only stale markers
+/// Issue #989 step P7a: what [`level_scan`] makes of a series' level rows:
+/// the array `of_series`, over `columns` beside the row's end.
+struct LevelSeries {
+    columns: &'static str,
+    of_series: String,
+}
+
+/// The rows of the counter, sorted by `t_end`: each `(t_end, t_last, last,
+/// inc, steps, starts)`, `steps` the grid's step ends before it and `starts`
+/// its window starts before it. A row with only stale markers
 /// (`t_last = 0`) is left out by the aggregate: in `WHERE` it changed the
-/// scan's PREWHERE and read more bytes. A series with no row left is
-/// dropped. Issue #810: read only while the query has no native-histogram
-/// sample (`hist_n = 0`, D9).
+/// scan's PREWHERE and read more bytes.
+fn counter_rows(range: &str) -> LevelSeries {
+    LevelSeries {
+        columns: "t_last, last, inc",
+        of_series: format!(
+            "arraySort(groupArrayIf((t_end, t_last, last, inc,
+    toUInt32(if(t_end <= grid_start, 0, least(intDiv(t_end - grid_start + grid_step - 1, grid_step), grid_n))),
+    toUInt32(if(t_end <= grid_start - {range}, 0, least(intDiv(t_end - (grid_start - {range}) + grid_step - 1, grid_step), grid_n)))), t_last > 0))"
+        ),
+    }
+}
+
+/// Issue #989 step P7a: the steps of a function ClickHouse computes, each
+/// row's sample the one the routed read's decoder takes from it
+/// ([`super::super::rollup::LevelSample`]).
+fn grid_rows(
+    call: GridCall,
+    range: &str,
+    sample: super::super::rollup::LevelSample,
+) -> LevelSeries {
+    use super::routed::{level_time, level_value, level_when};
+    let mut value = String::new();
+    let mut when = Vec::new();
+    for (holds, worth) in sample.values {
+        let holds = level_when(*holds);
+        value += &format!("{holds}, {}, ", level_value(*worth));
+        when.push(holds);
+    }
+    LevelSeries {
+        columns: "t_last, last, min, max, sum, count, flags",
+        of_series: grid_steps(
+            call,
+            range,
+            level_time(sample.time),
+            &format!("multiIf({value}0.)"),
+            Some(&when.join(" OR ")),
+        ),
+    }
+}
+
+/// Issue #967: `LEVEL_SCAN` — one row per series of the level's data rows
+/// in `(lo, hi]`: `e`, what `of_series` makes of them. A series with no row
+/// left is dropped. Issue #810: read only while the query has no
+/// native-histogram sample (`hist_n = 0`, D9).
 fn level_scan(
     tenant: &Tenant,
     series: &SideSeries<'_>,
     level: &LevelRead<'_>,
-    range: &str,
+    rows: LevelSeries,
 ) -> String {
+    let LevelSeries { columns, of_series } = rows;
     let (lo, hi) = level.served;
     let lit = TenantLit::of(tenant);
     let reads = table_read(level.table, None, &lit);
     let filter = member(Col::Fp, series.set()).global();
-    let row_end = format!(
-        "arraySort(groupArrayIf((t_end, t_last, last, inc,
-    toUInt32(if(t_end <= grid_start, 0, least(intDiv(t_end - grid_start + grid_step - 1, grid_step), grid_n))),
-    toUInt32(if(t_end <= grid_start - {range}, 0, least(intDiv(t_end - (grid_start - {range}) + grid_step - 1, grid_step), grid_n)))), t_last > 0)) AS e"
-    );
     // Issue #836: the scan also returns the level's run rows overlapping the
     // fetch window, so the replica answering a shard's rows answers its
     // built point: each shard's newest run-row end, the minimum over the
@@ -1919,10 +2056,10 @@ fn level_scan(
             sql_text(format_args!(
                 "SELECT fingerprint, e, built FROM (
 SELECT fingerprint, e, ifNull(max(b0) OVER (), toInt64({lo})) AS built FROM (
-SELECT fingerprint, {row_end},
+SELECT fingerprint, {of_series} AS e,
   {point} AS b0
 FROM (
-  SELECT fingerprint, t_end, t_last, last, inc, toUInt32({shard}) AS shard
+  SELECT fingerprint, t_end, {columns}, toUInt32({shard}) AS shard
   FROM {from}
   WHERE {rows}
      OR {markers}
@@ -1937,7 +2074,7 @@ WHERE fingerprint = 0 OR notEmpty(e)",
             ))
         }
         None => sql_text(format_args!(
-            "SELECT fingerprint, {row_end}
+            "SELECT fingerprint, {of_series} AS e
 FROM {from}
 WHERE {rows}
 GROUP BY fingerprint
@@ -1958,9 +2095,8 @@ HAVING notEmpty(e)",
 /// by the rows' step indexes `e.5`/`e.6` (issue #913 part 5's scatter), its
 /// resets summed after the `arrayJoin`, and the rate or increase
 /// arithmetic split over two SELECTs. With a built point, no step after
-/// it. A level side is `rate` or `increase`. `ahead_ms` takes the point to
-/// the node's data time ([`Grid::ahead_of`]).
-pub(super) fn level_steps(
+/// it. `ahead_ms` and `number` are [`level_steps`]'.
+fn counter_steps(
     side: &SideSql<'_>,
     level: &LevelRead<'_>,
     ahead_ms: i64,
@@ -1968,18 +2104,9 @@ pub(super) fn level_steps(
 ) -> String {
     let range = side.range_ms.to_string();
     let res = level.res_ms;
-    let scan = level_scan(side.tenant, &side.series, level, &range);
-    // P3-cut: with a built point, the run rows' group gives one row at
-    // `gi = grid_n`, never a step, whose value is the point.
+    let scan = level_scan(side.tenant, &side.series, level, counter_rows(&range));
     let carry = level.built.is_some();
-    let (body, cut) = if carry {
-        (
-            " built,",
-            "\n  WHERE gi = grid_n OR grid_start + gi * grid_step <= built",
-        )
-    } else {
-        ("", "")
-    };
+    let (body, cut) = level_cut(carry);
     let (rows, points) = if res < super::super::rollup::START_POINT_FROM_MS {
         (
             "      arrayZip(arrayEnumerate(cv), e.2, cv) AS lt, lt AS ft,
@@ -2009,21 +2136,9 @@ pub(super) fn level_steps(
             .collect::<Vec<_>>()
             .join(",\n")
     };
-    let mut second = second;
-    if carry {
-        let last = second.pop().expect("a value line");
-        let value_text = last.strip_suffix(" AS v").expect("the value line names v");
-        let point = match ahead_ms {
-            0 => "toFloat64(built)".to_string(),
-            _ => format!("toFloat64(built + {ahead_ms})"),
-        };
-        second.push(format!("{} AS v", pick(value_text, point, CARRIER_GI)));
-    }
+    let second = with_built(second, carry.then_some(ahead_ms));
     let (first, second) = (indent(first), indent(second));
-    let (key, first_key) = match number {
-        Some(number) => ("sn", number),
-        None => ("fingerprint", "fingerprint"),
-    };
+    let (key, first_key) = step_key(number);
     let zip = "arrayFilter(x -> x.1.1 > 0 AND x.2.1 > x.1.1, arrayZip(
         arrayConcat(arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), ft, arrayPushFront(arrayPopBack(e.6), toUInt32(0)), e.6)),
                     arrayWithConstant(grid_n - e.6[-1], (toUInt32(0), toInt64(0), 0.))),
@@ -2070,20 +2185,116 @@ FROM (
     )
 }
 
+/// P3-cut: with a built point, a level side's steps carry it, ` built,`, and
+/// are cut at it. The run rows' group gives one row at `gi = grid_n`, never a
+/// step, whose value is the point ([`with_built`]).
+fn level_cut(carry: bool) -> (&'static str, &'static str) {
+    if carry {
+        (
+            " built,",
+            "\n  WHERE gi = grid_n OR grid_start + gi * grid_step <= built",
+        )
+    } else {
+        ("", "")
+    }
+}
+
+/// A level side's value lines, the last of which names `v`: on the row that
+/// carries the built point, the point, `ahead_ms` later.
+fn with_built(mut lines: Vec<String>, ahead_ms: Option<i64>) -> Vec<String> {
+    if let Some(ahead_ms) = ahead_ms {
+        let last = lines.pop().expect("a value line");
+        let value = last.strip_suffix(" AS v").expect("the value line names v");
+        let point = match ahead_ms {
+            0 => "toFloat64(built)".to_string(),
+            _ => format!("toFloat64(built + {ahead_ms})"),
+        };
+        lines.push(format!("{} AS v", pick(value, point, CARRIER_GI)));
+    }
+    lines
+}
+
+/// The column that names a level side's series, and what gives it:
+/// `number`, or its ID.
+fn step_key(number: Option<&str>) -> (&'static str, &str) {
+    match number {
+        Some(number) => ("sn", number),
+        None => ("fingerprint", "fingerprint"),
+    }
+}
+
+/// Issue #989 step P7a: a level side under a function ClickHouse computes,
+/// its value at each step over the rows' samples, cut at the built point as
+/// [`counter_steps`] is.
+fn sample_steps(
+    side: &SideSql<'_>,
+    level: &LevelRead<'_>,
+    ahead_ms: i64,
+    number: Option<&str>,
+    call: GridCall,
+    sample: super::super::rollup::LevelSample,
+) -> String {
+    let rows = grid_rows(call, &side.range_ms.to_string(), sample);
+    let scan = level_scan(side.tenant, &side.series, level, rows);
+    let carry = level.built.is_some();
+    let (body, cut) = level_cut(carry);
+    let value = value_parts(side.func, "", side.scale).concat();
+    let value = with_built(value, carry.then_some(ahead_ms)).join(",\n  ");
+    let (key, first_key) = step_key(number);
+    let steps = if carry {
+        "if(fingerprint = 0, [(toUInt32(grid_n), CAST(0, 'Nullable(Float64)'))], e)"
+    } else {
+        "e"
+    };
+    format!(
+        "SELECT {key}, gi,
+  {value}
+FROM (
+  SELECT {key},{body} st, toUInt32(st.1) AS gi
+  FROM (
+    SELECT {first_key},{body} arrayJoin({steps}) AS st
+    FROM (
+{scan}
+    )
+  ){cut}
+)"
+    )
+}
+
+/// A level side's `fingerprint, gi, v`, or `sn` for the ID where `number`
+/// gives one: the counter's from its running sum, any other use's from the
+/// sample each row gives it. `ahead_ms` takes the built point to the node's
+/// data time ([`Grid::ahead_of`]).
+pub(super) fn level_steps(
+    side: &SideSql<'_>,
+    level: &LevelRead<'_>,
+    ahead_ms: i64,
+    number: Option<&str>,
+) -> String {
+    match (side.func, super::super::rollup::LevelSample::of(level.use_)) {
+        (PushedRangeFn::Grid(call), Some(sample)) => {
+            sample_steps(side, level, ahead_ms, number, call, sample)
+        }
+        _ => counter_steps(side, level, ahead_ms, number),
+    }
+}
+
 /// Issue #579 part 4: a side's raw points over the intervals `within`, its
-/// `arm` 1: part 3's gather over a list of intervals.
+/// `arm` 1: part 3's gather over a list of intervals. `of_series` is what is
+/// made of a series' samples.
 pub fn raw_gather_within(
     tenant: &Tenant,
     samples_table: &str,
     series: &SideSeries<'_>,
     within: &[(i64, i64)],
+    of_series: &str,
 ) -> String {
     let filter = member(Col::Fp, series.set());
     let window = sample::intervals_predicate(within);
     let lit = TenantLit::of(tenant);
     let reads = table_read(samples_table, None, &lit);
     sql_text(format_args!(
-        "                      SELECT fingerprint, toUInt8(1) AS arm, arraySort(arrayZip(groupArray(unix_milli), arrayMap(v -> reinterpretAsUInt64(v), groupArray(value)))) AS raw
+        "                      SELECT fingerprint, toUInt8(1) AS arm, {of_series}
                       FROM {}
                       WHERE {} AND {window} AND {filter}
                         AND reinterpretAsUInt64(value) != {STALE_NAN_DECIMAL}
@@ -2142,30 +2353,36 @@ fn side_steps(side: &SideSql<'_>, grid: Grid, ahead_ms: i64) -> String {
     // Issue #810 (D1): a raw side reads its raw samples over the grid's
     // windows.
     let (lo, hi) = range_window(grid, side.range_ms);
-    let gather = raw_gather_within(side.tenant, side.samples_table, &side.series, &[(lo, hi)]);
+    let gather = |of_series: &str| {
+        raw_gather_within(
+            side.tenant,
+            side.samples_table,
+            &side.series,
+            &[(lo, hi)],
+            of_series,
+        )
+    };
+    let carry = " arm,";
+    let RangeWindows {
+        stage,
+        columns,
+        keep: kept,
+    } = range_windows(side.func, gather, carry, None, &range, side.scale);
     let mut keep = vec![format!(
         "arm = toUInt8(arrayExists(x -> gi >= x.1 AND gi < x.2, [(0, {})]))",
         grid.points
     )];
-    if matches!(side.func, PushedRangeFn::Irate) {
-        keep.push(format!(
-            "t_p > grid_start + gi * grid_step - {range} AND t_l != t_p"
-        ));
-    }
-    let keep = format!("\nWHERE {}", keep.join(" AND "));
-    let value = value_text(side.func, &range, side.scale);
-    let carry = " arm,";
-    let windows = series_windows(&gather, carry, None, &range, side.func);
+    keep.extend(kept);
+    let keep = keep.join(" AND ");
     format!(
-        "SELECT fingerprint, toUInt32(st.4) AS gi,
-  st.1.2 AS i_f, st.1.1 AS t_f, st.1.3 AS y_f, st.2.2 AS i_l, st.2.1 AS t_l, st.2.3 AS y_l, st.3 AS result,
-{value}
+        "SELECT fingerprint, {columns}
 FROM (
   SELECT fingerprint,{carry} arrayJoin(sts) AS st
   FROM (
-{windows}
+{stage}
   )
-){keep}"
+)
+WHERE {keep}"
     )
 }
 
@@ -3340,6 +3557,7 @@ mod tests {
     fn fold_level(grid: Grid, built: bool) -> LevelRead<'static> {
         let window = range_window(grid, 300_000);
         LevelRead {
+            use_: pulsus_promql::RollupUse::Counter,
             table: "metric_samples_60s",
             res_ms: 60_000,
             served: window,
@@ -3585,6 +3803,7 @@ mod tests {
     const T11_WINDOW: (i64, i64) = (T11_START - 600_000, T11_END);
     fn t11_level() -> LevelRead<'static> {
         LevelRead {
+            use_: pulsus_promql::RollupUse::Counter,
             table: "metric_samples_60s",
             res_ms: 60_000,
             served: T11_WINDOW,
@@ -3674,6 +3893,7 @@ mod tests {
         let level = |grid: Grid| {
             let window = (grid.start_ms - 600_000, grid.end_ms());
             LevelRead {
+                use_: pulsus_promql::RollupUse::Counter,
                 served: window,
                 built: Some(BuiltCut {
                     shard: "1",
@@ -3866,10 +4086,13 @@ mod tests {
                     ),
                 ),
                 ("S20", fold(None, None)),
-                ("S22", level_scan(&t2, &ids, &t11_level(), "RANGE")),
+                (
+                    "S22",
+                    level_scan(&t2, &ids, &t11_level(), counter_rows("RANGE")),
+                ),
                 (
                     "S23",
-                    raw_gather_within(&t2, "metric_samples", &ids, &[(1, 2)]),
+                    raw_gather_within(&t2, "metric_samples", &ids, &[(1, 2)], RAW_POINTS),
                 ),
                 ("S24", members(&raw)),
                 (
@@ -3959,6 +4182,7 @@ mod tests {
             &tenant,
             &ids,
             LevelRead {
+                use_: pulsus_promql::RollupUse::Counter,
                 table: "metric_samples_720s",
                 res_ms: 720_000,
                 ..t11_level()
@@ -3973,6 +4197,7 @@ mod tests {
             &tenant,
             &ids,
             LevelRead {
+                use_: pulsus_promql::RollupUse::Counter,
                 built: Some(BuiltCut {
                     shard: "_shard_num",
                     shards: 2,
@@ -4007,6 +4232,7 @@ mod tests {
         assert_eq!(members, join_section("members_known two series"), "members");
         let tenant = no_tenant();
         let level = LevelRead {
+            use_: pulsus_promql::RollupUse::Counter,
             table: "metric_samples_720s",
             res_ms: 720_000,
             ..t11_level()
@@ -5510,6 +5736,7 @@ UNION ALL
         let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
         let (m_ids, n_ids) = (leak(t11_ids("m_total")), leak(t11_ids("n_total")));
         let level = |built: bool| LevelRead {
+            use_: pulsus_promql::RollupUse::Counter,
             built: built.then_some(BuiltCut {
                 shard: "_shard_num",
                 shards: 2,
@@ -5568,6 +5795,7 @@ UNION ALL
                     "n_total",
                     SideSeries::Ids { ids: n_ids },
                     lv.then(|| LevelRead {
+                        use_: pulsus_promql::RollupUse::Counter,
                         served: (
                             if built { T_PCUT_3_N_LO } else { T11_WINDOW.0 },
                             T11_WINDOW.1,

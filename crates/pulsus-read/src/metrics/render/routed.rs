@@ -383,8 +383,8 @@ fn routed_statement<R>(
 
 /// P4b: a level data row's `Last` events as one array of `(time, value,
 /// stale, shard)`, one element an event of [`super::super::rollup::LAST_EVENTS`]
-/// that the row holds: its condition and time column are the event's own
-/// (`LastEvent::when`, `LastEvent::time`), as the routed decoder reads them.
+/// that the row holds: its condition, time column and value are the event's
+/// own (`LastEvent::when`, `time`, `value`), as the routed decoder reads them.
 pub fn last_events() -> String {
     use super::super::rollup::{LAST_EVENTS, LastEvent};
     let stale = pulsus_model::STALE_NAN_BITS;
@@ -393,13 +393,16 @@ pub fn last_events() -> String {
         .map(|e| {
             let when = level_when(e.when());
             let time = level_time(e.time());
-            let is_stale = match e {
-                LastEvent::Reading => {
-                    format!("toUInt8(reinterpretAsUInt64(last) = {stale})")
-                }
-                LastEvent::StaleEnd => "toUInt8(1)".to_string(),
+            // The marker's element is told by its flag; its value is not read.
+            let reading = level_value(LastEvent::Reading.value().expect("a reading's"));
+            let (value, is_stale) = match e.value().map(level_value) {
+                Some(value) => (
+                    value,
+                    format!("toUInt8(reinterpretAsUInt64({value}) = {stale})"),
+                ),
+                None => (reading, "toUInt8(1)".to_string()),
             };
-            format!("if({when}, [({time}, last, {is_stale}, toUInt32(0))], [])")
+            format!("if({when}, [({time}, {value}, {is_stale}, toUInt32(0))], [])")
         })
         .collect();
     format!("arrayConcat({})", parts.join(", "))
@@ -420,13 +423,21 @@ pub fn level_when(w: super::super::rollup::LevelWhen) -> String {
     match w {
         LevelWhen::Set(t) => format!("{} > 0", level_time(t)),
         LevelWhen::Flag(bit) => format!("bitAnd(flags, {bit}) != 0"),
+        LevelWhen::Counted => "count > 0".to_string(),
     }
 }
 
-/// Issue #989 step P7a: the text of what a level row's point is worth. A
-/// stub.
-pub fn level_value(_value: super::super::rollup::LevelValue) -> &'static str {
-    ""
+/// Issue #989 step P7a: the text of what a level row's point is worth.
+pub fn level_value(value: super::super::rollup::LevelValue) -> &'static str {
+    use super::super::rollup::LevelValue;
+    match value {
+        LevelValue::Last => "last",
+        LevelValue::Max => "max",
+        LevelValue::Min => "min",
+        LevelValue::Sum => "sum",
+        LevelValue::Mean => "sum / count",
+        LevelValue::Nan => "nan",
+    }
 }
 
 /// Issue #836: the expression naming a level row's shard: `_shard_num`

@@ -75,7 +75,7 @@ impl Func {
     fn drops_name(self) -> bool {
         match self {
             Func::Range(_) => true,
-            Func::OverTime(f) => !matches!(f, OverTimeFn::Last | OverTimeFn::First),
+            Func::OverTime(func) => !func.keeps_name(),
         }
     }
 }

@@ -986,8 +986,8 @@ pub const FLAG_NAN: u8 = 2;
 /// P4b: one event a level row gives its series under `Last`, in order: the
 /// one definition both the routed read's decoder (`level_points`) and the
 /// pushed level statement (`render::routed::last_events`) consume. Each
-/// event's presence condition ([`LastEvent::when`]) and time column
-/// ([`LastEvent::time`]) are defined here once, as data both paths read.
+/// event's presence condition ([`LastEvent::when`]), time column
+/// ([`LastEvent::time`]) and value ([`LastEvent::value`]) are defined here once, as data both paths read.
 #[derive(Debug, Clone, Copy)]
 pub enum LastEvent {
     /// The bucket's last reading, at `t_last`, when the bucket has one.
@@ -1018,14 +1018,17 @@ impl LevelTime {
     }
 }
 
-/// P4b: when a level row holds an event: a time column is set, or a flag
-/// bit is (its text: `render::routed::level_when`).
+/// P4b: when a level row holds an event: a time column is set, a flag bit
+/// is, or the bucket counts a number (its text:
+/// `render::routed::level_when`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LevelWhen {
     /// The column is above 0.
     Set(LevelTime),
     /// `flags` has this bit.
     Flag(u8),
+    /// `count` is above 0: the bucket has a sample that is a number.
+    Counted,
 }
 
 impl LevelWhen {
@@ -1033,6 +1036,7 @@ impl LevelWhen {
         match self {
             LevelWhen::Set(t) => t.of(row) > 0,
             LevelWhen::Flag(bit) => row.flags & bit != 0,
+            LevelWhen::Counted => row.count > 0,
         }
     }
 }
@@ -1054,22 +1058,46 @@ impl LastEvent {
         }
     }
 
-    fn value(self, row: &LevelRow) -> f64 {
+    /// What the event is worth: `None` for the stale marker, which no column
+    /// holds.
+    pub const fn value(self) -> Option<LevelValue> {
         match self {
-            LastEvent::Reading => row.last,
-            LastEvent::StaleEnd => f64::from_bits(STALE_NAN_BITS),
+            LastEvent::Reading => Some(LevelValue::Last),
+            LastEvent::StaleEnd => None,
         }
     }
 }
 
-/// Issue #989 step P7a: what a level row's point is worth. A stub.
+/// Issue #989 step P7a: what a level row's point is worth (its text:
+/// `render::routed::level_value`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LevelValue {
     Last,
+    Max,
+    Min,
+    Sum,
+    /// `sum` over `count`.
+    Mean,
+    Nan,
 }
 
-/// Issue #989 step P7a: the one sample a level row gives a range function.
-/// A stub, of none.
+impl LevelValue {
+    fn of(self, row: &LevelRow) -> f64 {
+        match self {
+            LevelValue::Last => row.last,
+            LevelValue::Max => row.max,
+            LevelValue::Min => row.min,
+            LevelValue::Sum => row.sum,
+            LevelValue::Mean => row.sum / f64::from(row.count),
+            LevelValue::Nan => f64::NAN,
+        }
+    }
+}
+
+/// Issue #989 step P7a: the one sample a level row gives a range function,
+/// at `time`: the first of `values` whose condition holds, or none. The one
+/// definition the routed read's decoder (`level_points`) and the pushed
+/// statement (`render::grouped`) consume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LevelSample {
     pub time: LevelTime,
@@ -1077,16 +1105,47 @@ pub struct LevelSample {
 }
 
 impl LevelSample {
+    /// `use_`'s. `None` for the counter, whose points are made of the rows
+    /// before it too. `Last` gives a range function its reading and not the
+    /// stale marker after it, which is in no window.
     pub fn of(use_: RollupUse) -> Option<Self> {
-        (use_ != RollupUse::Counter).then_some(LevelSample {
-            time: LevelTime::End,
-            values: &[],
-        })
+        const NAN: LevelWhen = LevelWhen::Flag(FLAG_NAN);
+        const LAST: LevelValue = LastEvent::Reading.value().expect("a reading's");
+        const READING: LevelWhen = LastEvent::Reading.when();
+        // Every sample that is not a stale marker is NaN: `last` is the last
+        // of them, its payload kept.
+        let (time, values): (_, &'static [_]) = match use_ {
+            RollupUse::Last => (LastEvent::Reading.time(), &[(READING, LAST)]),
+            RollupUse::Max => (
+                LevelTime::End,
+                &[(LevelWhen::Counted, LevelValue::Max), (NAN, LAST)],
+            ),
+            RollupUse::Min => (
+                LevelTime::End,
+                &[(LevelWhen::Counted, LevelValue::Min), (NAN, LAST)],
+            ),
+            RollupUse::Sum => (
+                LevelTime::End,
+                &[
+                    (NAN, LevelValue::Nan),
+                    (LevelWhen::Counted, LevelValue::Sum),
+                ],
+            ),
+            RollupUse::Avg => (
+                LevelTime::End,
+                &[
+                    (NAN, LevelValue::Nan),
+                    (LevelWhen::Counted, LevelValue::Mean),
+                ],
+            ),
+            RollupUse::Counter => return None,
+        };
+        Some(LevelSample { time, values })
     }
 
-    #[cfg(test)]
-    fn read(self, _row: &LevelRow) -> Option<Sample> {
-        None
+    fn read(self, row: &LevelRow) -> Option<Sample> {
+        let (_, value) = self.values.iter().find(|(when, _)| when.holds(row))?;
+        Some(Sample::float(self.time.of(row), value.of(row)))
     }
 }
 
@@ -1094,42 +1153,17 @@ impl LevelSample {
 /// for a use other than the counter, so a stale marker and a NaN read as
 /// they do raw.
 fn level_points(use_: RollupUse, row: &LevelRow, out: &mut Vec<Sample>) {
-    let nan = row.flags & FLAG_NAN != 0;
     match use_ {
         RollupUse::Last => {
             for event in LAST_EVENTS {
                 if event.when().holds(row) {
-                    out.push(Sample::float(event.time().of(row), event.value(row)));
+                    let stale = f64::from_bits(STALE_NAN_BITS);
+                    let value = event.value().map_or(stale, |value| value.of(row));
+                    out.push(Sample::float(event.time().of(row), value));
                 }
             }
         }
-        RollupUse::Max | RollupUse::Min => {
-            if row.count > 0 {
-                let value = if use_ == RollupUse::Max {
-                    row.max
-                } else {
-                    row.min
-                };
-                out.push(Sample::float(row.t_end, value));
-            } else if nan {
-                // Every sample that is not a stale marker is NaN: `last` is
-                // the last of them, its payload kept.
-                out.push(Sample::float(row.t_end, row.last));
-            }
-        }
-        RollupUse::Sum | RollupUse::Avg => {
-            if nan {
-                out.push(Sample::float(row.t_end, f64::NAN));
-            } else if row.count > 0 {
-                let value = if use_ == RollupUse::Sum {
-                    row.sum
-                } else {
-                    row.sum / f64::from(row.count)
-                };
-                out.push(Sample::float(row.t_end, value));
-            }
-        }
-        RollupUse::Counter => {}
+        _ => out.extend(LevelSample::of(use_).and_then(|sample| sample.read(row))),
     }
 }
 
@@ -1238,16 +1272,17 @@ pub fn promql_duration_text(ms: i64) -> String {
     out
 }
 
-/// The column a use reads, as explain names it.
+/// The column a use reads, as explain names it: the counter's two, or the
+/// one a bucket that counts a number gives.
 pub fn column_of(use_: RollupUse) -> &'static str {
-    match use_ {
-        RollupUse::Last => "last",
-        RollupUse::Max => "max",
-        RollupUse::Min => "min",
-        RollupUse::Sum => "sum",
-        RollupUse::Avg => "sum / count",
-        RollupUse::Counter => "last, inc",
-    }
+    let reading = |sample: LevelSample| {
+        let of = sample
+            .values
+            .iter()
+            .find(|(when, _)| *when != LevelWhen::Flag(FLAG_NAN));
+        super::render::routed::level_value(of.expect("a reading").1)
+    };
+    LevelSample::of(use_).map_or("last, inc", reading)
 }
 
 /// The settings of every statement the level discovery sends, its replica
