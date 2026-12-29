@@ -837,8 +837,8 @@ mod tests {
 
     /// **T4-5**: one candidate list and one plan per node. exec.rs builds no
     /// `RangeStage` or `NodeShape`, clones no node and sorts no sides; the
-    /// read loop tests no node kind and keeps no owner map; a side is built
-    /// in two places only, and a concrete raw side's ID statement in one.
+    /// read loop tests no node kind and keeps no owner map; a pair's side is
+    /// built in one place.
     /// `split` keeps no set of its own, and only `Candidates` reads the
     /// verdicts.
     #[test]
@@ -884,36 +884,18 @@ mod tests {
             find(exec, 0, |l| l.contains(name))
                 .is_some_and(|f| at > f && at < f + block(exec, f).len())
         };
-        if built.len() != 2
-            || !built.iter().any(|&i| inside("fn raw_side(", i))
-            || !built.iter().any(|&i| inside("fn level_side(", i))
-        {
-            failures.push(format!("exec.rs: `PushSide {{` built at lines {built:?}, want once in `raw_side` and once in `level_side`"));
-        }
-        let raw_ids = find(exec, 0, |l| l.contains("fn concrete_raw_side("))
-            .map_or(0, |at| count(block(exec, at), "id_statement("));
-        if raw_ids != 1 {
+        if built.len() != 1 || !inside("fn leaf(", built[0]) {
             failures.push(format!(
-                "`concrete_raw_side`: `id_statement(` {raw_ids}, want 1"
+                "exec.rs: `PushSide {{` built at lines {built:?}, want once, in `leaf`"
             ));
         }
-        for arm in ["Shape::RawRange {", "Shape::RawJoinSide {"] {
-            let times = find(exec, start, |l| l.starts_with(arm))
-                .map_or(0, |at| count(block(exec, at), "id_statement("));
-            if times != 0 {
-                failures.push(format!("`{arm}`: `id_statement(` {times}, want 0"));
-            }
-        }
-        // Review r1, finding 2: the name drop of a node with sides is its
-        // form's, read once where it is staged. A range node's, its function's
-        // or its numbers', is set once where it is staged (step P7a).
-        let staged = "let (push, drop_name) = super::shape::join_push(self.shape);";
-        let range = "drop_name: node.shape.func.drops_name() || node.shape.steps.drops_name(),";
-        if count(exec, staged) != 1 || count(exec, range) != 1 {
+        // Issue #989 step P8b: a node's drop of names is its shape's, read once
+        // where it is staged.
+        let staged = "drop_name: node.shape.drops_name(),";
+        if count(exec, staged) != 1 {
             failures.push(format!(
-                "exec.rs: `{staged}` {}, `{range}` {}, want 1 and 1",
-                count(exec, staged),
-                count(exec, range)
+                "exec.rs: `{staged}` {}, want 1",
+                count(exec, staged)
             ));
         }
         let series = file("series.rs");
@@ -1068,7 +1050,7 @@ mod tests {
                 ));
             }
         }
-        for owner in ["fn stage_node(", "fn stage_form<", "fn level_side("] {
+        for owner in ["fn stage_node(", "fn stage_form<", "fn level_leaf("] {
             let lines = find(exec, 0, |l| l.contains(owner)).map_or(&[][..], |at| block(exec, at));
             if lines.is_empty() {
                 failures.push(format!("exec.rs: no `{owner}`"));
@@ -1078,20 +1060,6 @@ mod tests {
                     failures.push(format!("`{owner}`: `{token}` {}", count(lines, token)));
                 }
             }
-        }
-        // Step 6.2a: the side's form is decided in `names::side_form`, from
-        // the role its builder already knows, never from the node's kind.
-        let names = file("render/names.rs");
-        let lines = find(names, 0, |l| l.contains("pub fn side_form("))
-            .map_or(&[][..], |at| block(names, at));
-        if lines.is_empty() {
-            failures.push("names.rs: no `pub fn side_form(`".to_string());
-        }
-        if count(lines, "Stage::") != 0 {
-            failures.push(format!(
-                "`fn side_form`: `Stage::` {}",
-                count(lines, "Stage::")
-            ));
         }
         let shape = file("shape.rs");
         for (token, want) in [

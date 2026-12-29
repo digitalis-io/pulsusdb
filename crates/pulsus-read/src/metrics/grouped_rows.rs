@@ -44,34 +44,6 @@ pub struct GroupedCountRow {
     pub agg: u32,
 }
 
-/// Issue #579: one row of a join's statement
-/// ([`super::render::grouped::join_aggregate_fetch`]): `SELECT gid, gi, agg`,
-/// where `gid` is the group's labels (part 3). The row whose `gid` is
-/// [`super::render::grouped::HISTOGRAM_SENTINEL_KEY`] carries the window's
-/// histogram sample count in `agg` and is never part of the answer.
-///
-/// `agg` decodes as `Nullable(Float64)`: the server types the union's
-/// column from the sentinel's scalar subquery, which is nullable. No row
-/// carries a NULL — a count is never NULL, and an aggregate is computed
-/// only over a non-empty group — and the reader refuses one if it does.
-#[derive(Debug, Clone, Row, Serialize, Deserialize)]
-pub struct RangeAggRow {
-    pub gid: Vec<(String, String)>,
-    pub gi: u32,
-    pub agg: Option<f64>,
-}
-
-/// Issue #989 step P2: the verdict statement's one row
-/// ([`super::grouped_sql::match_verdict_fetch`]): `e1` 1 for a duplicate
-/// signature on the "one" side, with the signature and the pair.
-#[derive(Debug, Clone, Row, Serialize, Deserialize)]
-pub struct MatchVerdictRow {
-    pub e1: u8,
-    pub sig: Vec<(String, String)>,
-    pub sample: Vec<(String, String)>,
-    pub duplicate: Vec<(String, String)>,
-}
-
 /// P4b: one row of a level node's statement: arm 5 a run, arm 0 the built
 /// point the scan observed (in `agg`), arm 4 `hist_n` (in the column `t`).
 #[derive(Debug, Clone, Copy, Row, Serialize, Deserialize)]

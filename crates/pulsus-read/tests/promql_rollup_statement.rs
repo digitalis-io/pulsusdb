@@ -22,9 +22,7 @@ use pulsus_clickhouse::{ChClient, Idempotency, QuerySettings, Row};
 use pulsus_model::{Fingerprint, Tenant};
 use pulsus_promql::Grouping;
 use pulsus_read::metrics::grouped::{Grid, PushedRangeFn, RangeAggOp};
-use pulsus_read::metrics::render::grouped::{
-    BuiltCut, LevelRead, SideSeries, SideSql, range_agg_expression,
-};
+use pulsus_read::metrics::render::grouped::{BuiltCut, LevelRead, SideSql, range_agg_expression};
 use pulsus_read::metrics::render::names::{self, Set};
 use pulsus_read::metrics::render::routed::hist_part;
 use pulsus_read::metrics::render::stages;
@@ -568,12 +566,7 @@ fn staged(fx: &Fixture, case: &Case) -> (String, SeriesTable) {
         side: SideSql {
             tenant: &tenant,
             samples_table: "metric_samples",
-            labels_table: "",
-            series: SideSeries::Table {
-                name: names::TableName::Lhs,
-                ids: "",
-            },
-            metric_name: "node_cpu_seconds_total",
+            table: names::TableName::Lhs,
             func: case.func,
             range_ms: case.range,
             scale: case.scale,
@@ -943,12 +936,7 @@ async fn l4_every_statement_folds_its_members_in_id_order() {
         side: SideSql {
             tenant: &tenant,
             samples_table: "metric_samples",
-            labels_table: "",
-            series: SideSeries::Table {
-                name: names::TableName::Lhs,
-                ids: "",
-            },
-            metric_name: "o983_total",
+            table: names::TableName::Lhs,
             func: PushedRangeFn::Rate,
             range_ms: step,
             scale: None,

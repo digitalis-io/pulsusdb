@@ -6247,7 +6247,7 @@ struct FollowUp {
 }
 
 /// The nodes a listed read is still to be sent for, in their order.
-fn follow_ups<'a>(sent: &'a [Result<Sent, ReadError>]) -> impl Iterator<Item = &'a FollowUp> {
+fn follow_ups(sent: &[Result<Sent, ReadError>]) -> impl Iterator<Item = &FollowUp> {
     sent.iter().filter_map(|r| match r {
         Ok(Sent::Follow(f)) => Some(f),
         _ => None,
@@ -12371,31 +12371,13 @@ pub(super) mod verdict_tests {
                 1,
             ),
             // Step 9b-7: where the rows are read.
-            ("rows.hist_n()", "    async fn run_push<", Some(1), 1),
-            ("hist_n > 0;", "    async fn run_push<", Some(1), 1),
-            ("rows.histograms()", "    async fn run_push<", Some(1), 1),
-            (".first_bad()", "    async fn run_push<", Some(1), 1),
+            ("rows.hist_n()", "    async fn run_push(", Some(1), 1),
+            ("hist_n > 0;", "    async fn run_push(", Some(1), 1),
+            ("rows.histograms()", "    async fn run_push(", Some(1), 1),
+            (".first_bad()", "    async fn run_push(", Some(1), 1),
             (
-                "MatchJoin { shape, spec }",
-                "\nimpl<'c> MatchJoin<'c> {",
-                Some(1),
-                1,
-            ),
-            (
-                "Fallback::Raw { .. }))",
-                "    async fn continue_reads(",
-                Some(1),
-                1,
-            ),
-            (
-                "fits_text(stmt.sql())",
-                "    async fn continue_reads(",
-                Some(1),
-                1,
-            ),
-            (
-                "rows?.into_iter().next()",
-                "    async fn continue_reads(",
+                "matches!(read, Fallback::Raw { .. })",
+                "    fn decline_node(",
                 Some(1),
                 1,
             ),
@@ -12424,13 +12406,6 @@ pub(super) mod verdict_tests {
             (
                 ".stage_raw_again(",
                 "    async fn continue_reads(",
-                Some(1),
-                1,
-            ),
-            // Step 9b-3: a side's recorded naming, taken once.
-            (
-                "read.into_naming()",
-                "    fn of(records: Vec<(SelectorId, KeptRead)>)",
                 Some(1),
                 1,
             ),
@@ -12496,8 +12471,8 @@ pub(super) mod verdict_tests {
             0,
             "U9a-2: the match read twice"
         );
-        // The driver names no node's rows but a verdict's, matched once, and
-        // the series a range node read again has numbered (step P8a).
+        // The driver names no node's rows, but for the series a node read
+        // again has numbered (step P8a).
         let code: String = fn_text("    async fn continue_reads(")
             .lines()
             .filter(|l| !l.trim_start().starts_with("//"))
@@ -12508,21 +12483,21 @@ pub(super) mod verdict_tests {
                 .expect("a pattern")
                 .find_iter(&code)
                 .count(),
-            3,
-            "U9a-2: the driver reads a verdict's rows, and a range node's series"
+            1,
+            "U9a-2: the driver reads a node's series alone"
         );
         assert_eq!(
             regex::Regex::new(r"\.matching\b")
                 .expect("a pattern")
                 .find_iter(product)
                 .count(),
-            1,
-            "U9a-2: the explicit-match join classified once"
+            0,
+            "U9a-2: an explicit match is the pair table's to read"
         );
         // Each staged kind's set is written once, by its stager, and read
         // back as a field: no reader maps a variant to a set.
         for (set, writers) in [
-            ("Then::for_node(", 2),
+            ("Then::for_node(", 1),
             ("Then::LEVEL_INSTANT", 1),
             ("Then::FOLLOW", 1),
             ("Then::ROUTED", 1),
@@ -12612,9 +12587,9 @@ pub(super) mod verdict_tests {
                 &["read_selectors", "read_selectors"],
             ),
             (product, ".stage_raw_again(", &["continue_reads"]),
-            (product, ".stage_form(", &["stage_node"; 5]),
+            (product, ".stage_form(", &["stage_node"; 4]),
             (product, ".fit_node(", &["stage_form"]),
-            (product, "NodeForm::", &["stage_node"; 5]),
+            (product, "NodeForm::", &["stage_node"; 4]),
             // A staged node, held and explained; or its selectors' reads.
             (product, "staged.push(", &["stage_round"]),
             (product, "trace.node(round, &node)", &["stage_round"]),
@@ -12642,37 +12617,18 @@ pub(super) mod verdict_tests {
                 "NodePlan::mem_instant(",
                 &["read_selectors", "raw_instant_node"],
             ),
-            // Step P8a: a range node, at a level and raw.
-            (
-                product,
-                "NodePlan::range(",
-                &["read_selectors", "raw_range_node"],
-            ),
-            // What a raw form is prepared as, staged first or again.
-            (product, ".concrete_raw_side(", &["raw_join_side"]),
-            // Its series known by index, by metric names and by one name; or
-            // again.
-            (
-                product,
-                ".raw_range_node(",
-                &[
-                    "read_selectors",
-                    "read_selectors",
-                    "read_selectors",
-                    "raw_again",
-                ],
-            ),
-            // The one leaf at a level, a range node's and a join side's; the
-            // numbers of a range node's series, staged first.
-            (product, ".level_range(", &["read_selectors"]),
-            (product, "self.level_read(", &["level_range", "level_side"]),
-            (
-                product,
-                "= numbered_series(",
-                &["read_selectors", "level_range"],
-            ),
+            // Steps P8a and P8b: a node of stages: a range node and a pair,
+            // at a level and raw; and either of them again.
+            (product, "NodePlan::range(", &["leaf"]),
+            (product, "NodePlan::pair(", &["read_selectors"]),
+            (product, "NodePlan::again(", &["raw_again"]),
+            // Its selector's read, its series known by index, by metric names
+            // and by one name.
+            (product, "Planned::leaf(", &["read_selectors"; 3]),
+            // The one leaf at a level, and the numbers of a selector's series.
+            (product, ".level_leaf(", &["read_selectors"]),
+            (product, "= numbered_series(", &["read_selectors"]),
             (product, "= numbered_groups(", &["read_selectors"]),
-            (product, ".raw_join_side(", &["read_selectors", "raw_again"]),
             (
                 product,
                 ".raw_instant_node(",
@@ -12680,21 +12636,12 @@ pub(super) mod verdict_tests {
             ),
             (shape, "raw_instant(", &["choose"]),
             (product, "raw_instant(", &["raw_again"]),
-            (
-                product,
-                ".listed_len()",
-                &["concrete_raw_side", "level_side"],
-            ),
-            (product, "NodePlan::join(", &["read_selectors", "raw_again"]),
             (shape, "NodeForm::Listed {", &["listed"]),
             (shape, "NodeForm::LevelInstant {", &["level_instant"]),
             (shape, "NodeForm::MemInstant {", &["mem_instant"]),
-            (shape, "NodeForm::Range(", &["range"]),
-            (shape, "NodeForm::Join {", &["join"]),
+            (shape, "NodeForm::Fold(", &["fold"]),
             // A concrete name's members, for stage P and for P9.
             (product, ".mem_of_lookup(", &["raw_instant_node"]),
-            (product, "KeptSides::of(", &["raw_again"]),
-            (product, "kept.take(", &["raw_again"; 3]),
             // The plan a kept node is staged again over: chosen once, by
             // its round, for its preparation, its staging, its declined
             // reads and what is sent. Not the window its series are listed
@@ -12712,9 +12659,9 @@ pub(super) mod verdict_tests {
                     "continue_reads",
                     "continue_reads",
                     "continue_reads",
-                    "continue_reads",
                     "stage_round",
                     "raw_again",
+                    "decline_node",
                 ],
             ),
             // A declined node's reads, written for a stager and a decline.
@@ -12725,18 +12672,15 @@ pub(super) mod verdict_tests {
             ),
             // The conditions a first form is offered; the series a routed
             // read's form names.
-            (product, "Conditions::of(", &["new", "new", "new"]),
+            (product, "Conditions::of(", &["new", "new"]),
             (product, "ChosenSeries::of(", &["choose_routed"]),
-            // A join's operands, in order: put in position for either
-            // caller, and rendered.
-            (product, ".sides()", &["new"]),
-            (shape, ".sides()", &["join"]),
+            // A pair's operands, in order: its selectors, its two reads and
+            // what is written of each.
+            (product, ".sides()", &["read_selectors"]),
+            (shape, ".sides()", &["specs", "pair"]),
             // A join's side, kept until its node is staged.
             (product, "join_sides.push(", &["read_selectors"]),
             (product, ".into_lookup()", &["of"]),
-            // How a range node's rows are read.
-            (product, "decide_range(", &["staged"]),
-            (shape, "decide_range(", &[]),
             // Gone: a join with one side, a side with no naming.
             (product, "JoinSides", &[]),
             (product, "RecordedNode", &[]),
@@ -12934,7 +12878,7 @@ pub(super) mod verdict_tests {
             // The record: made by the stager, each kind by its form.
             (product, "Staging::Held(StagedNode {", &["stage_form"][..]),
             (product, "form.staged(", &["stage_form"]),
-            (product, "let kind = StagedKind::", &["staged"; 5]),
+            (product, "let kind = StagedKind::", &["staged"; 4]),
             // Its statement, for a phase's check and the explain entry.
             (product, "StagedNode::statement", &["check_phase"]),
             (
@@ -12942,31 +12886,19 @@ pub(super) mod verdict_tests {
                 ".statement()",
                 &["node", "first_reads", "selector_reads"],
             ),
-            // Its dispatch: stage P's nodes over stage P's candidates, P9's
-            // over the routing-off ones they were staged from.
+            // Its dispatch, stage P's nodes and P9's.
             (product, ".run_push(", &["run_pushes"]),
             (
                 product,
                 ".run_pushes(",
                 &["read_selectors", "continue_reads"],
             ),
-            (
-                product,
-                ".run_pushes(&mut cq.nodes, candidates.nodes(), budget)",
-                &["read_selectors"],
-            ),
-            (
-                product,
-                ".run_pushes(&mut cq.nodes, raw_nodes.nodes(), budget)",
-                &["continue_reads"],
-            ),
-            // A candidate by its place, for the restage and the dispatch.
-            (product, "node_at(", &["continue_reads", "run_pushes"]),
+            // A candidate by its place, for the restage.
+            (product, "node_at(", &["continue_reads"]),
             (shape, ".self_pos == self_pos", &["node_at"]),
             (product, ".self_pos ==", &[]),
-            // The explicit match, read from the candidate alone.
-            (product, "MatchJoin::of(", &["run_pushes"]),
-            (product, "MatchJoin { shape, spec }", &["of"]),
+            // Gone: the explicit match a dispatch carried.
+            (product, "MatchJoin", &[]),
             (product, "PendingPush", &[]),
         ] {
             let got = homes(hay, needle);
@@ -13143,21 +13075,18 @@ pub(super) mod verdict_tests {
             ("Fired::of(", &["run_push", "of_instant"]),
             ("NodeReply::of_instant(", &["run_push", "instant"]),
             ("then.has(Continuation::Histograms)", &["of"]),
-            ("then.has(Continuation::Reread)", &["staged", "of"]),
+            ("then.has(Continuation::Reread)", &["of"]),
             (
                 "Fired::Declined {",
                 &["continue_reads", "continue_reads", "of"],
             ),
-            (
-                "Fired::Kept {",
-                &["continue_reads", "continue_reads", "of", "of"],
-            ),
+            ("Fired::Kept {", &["continue_reads", "continue_reads", "of"]),
             // The re-read's records, made where a node is kept.
             (".kept()", &["of"]),
             // Why a node is discarded, and its stage.
             ("Reason::Histograms", &["record", "of"]),
-            ("Reason::Matched(", &["continue_reads", "record", "of"]),
-            ("reason.record()", &["continue_reads", "decline_node"]),
+            ("Reason::Matched(", &["decline_node", "record"]),
+            ("reason.record()", &["decline_node"]),
             ("=> &HISTOGRAMS", &["record"]),
             ("=> &MATCHING", &["record"]),
             // What a level's answer says, beside its rows.
@@ -13239,8 +13168,6 @@ pub(super) mod verdict_tests {
     #[test]
     fn u9b2_1_each_fallback_decision_has_one_place() {
         let text = include_str!("exec.rs");
-        let explain = include_str!("explain.rs");
-        let explain = &explain[..explain.find("\nmod tests {").expect("the tests")];
         let product = &text[..text.find("\nmod tests {").expect("the tests")];
         let routed = include_str!("render/routed.rs");
         let sample = include_str!("render/sample.rs");
@@ -13258,12 +13185,12 @@ pub(super) mod verdict_tests {
             (
                 product,
                 "self.record_routed(",
-                vec!["read_selectors", "level_read"],
+                vec!["read_selectors", "level_leaf"],
             ),
             (
                 product,
                 "RoutedPlace::of(",
-                vec!["level_read", "routed_inputs"],
+                vec!["level_leaf", "routed_inputs"],
             ),
             (
                 product,
@@ -13297,20 +13224,11 @@ pub(super) mod verdict_tests {
             (
                 product,
                 "self.id_statement(",
-                vec![
-                    "concrete_raw_side",
-                    "level_range",
-                    "level_side",
-                    "routed_inputs",
-                ],
+                vec!["level_leaf", "routed_inputs"],
             ),
-            (grouped, "ascending(&mut", vec!["listed_side"]),
-            // The name both a side's ID statement and its routed read take;
-            // the labels a member is counted by and written with; the
+            // The name both a side's ID statement and its routed read take; the
             // column of a routed arm with no histogram; its raw window.
             (product, ".unwrap_or(\"\")", vec!["read_name"]),
-            (product, "member_labels(", vec!["level_side"]),
-            (grouped, "member_labels(", vec!["member_json"]),
             (routed, "'Array({HIST_TUPLE})'", vec!["routed_statement"]),
             (routed, "unix_milli <=", vec![]),
             // What a routed reply says beside its rows, read in the read
@@ -13383,11 +13301,7 @@ pub(super) mod verdict_tests {
             ),
             (product, concat!("escaped_len", "("), vec!["text_len"]),
             (product, "text_len(", vec!["fits_text"]),
-            (
-                product,
-                "self.fallback_plan(",
-                vec!["continue_reads", "write_fallbacks"],
-            ),
+            (product, "self.fallback_plan(", vec!["write_fallbacks"]),
             // The name-less read's statement has one builder.
             (product, "nameless_series_labels(", vec!["index_read"]),
             // The 8 MiB refusal is made with the set, at staging.
@@ -13396,10 +13310,6 @@ pub(super) mod verdict_tests {
             (sample, "ensure_fingerprint_set_fits(", vec!["of"]),
             // A kept node's re-reads are made only in the raw round.
             (product, ".into_again(", vec!["continue_reads"]),
-            // P3b: a table node reads the recorded form, twice nowhere.
-            (product, "routed.first_form", vec!["table_pairs"]),
-            (product, ".table_pairs(", vec!["table_form", "table_lists"]),
-            (explain, ".table_pairs(", vec![]),
             (product, "Then::ROUTED", vec!["of"]),
             // A read's series order, list text and raw window, and which
             // form keeps its pairs.
@@ -13416,9 +13326,9 @@ pub(super) mod verdict_tests {
                 vec!["choose_routed", "hist_scope", "named_series"],
             ),
             (product, ".copied().unwrap_or(window)", vec!["raw_window"]),
-            // Of a level read's node and its fallback, once; of a raw side
-            // beside a level side, its own.
-            (product, "scope.raw_window(", vec!["of", "staged"]),
+            // Of a raw selector's read, kept; of a level read's node and its
+            // fallback, once.
+            (product, "scope.raw_window(", vec!["read_selectors", "of"]),
             // One fan-out statement or two.
             (
                 sample,
@@ -13487,8 +13397,7 @@ pub(super) mod verdict_tests {
             "\nimpl StagedForm for ListedInstant<",
             "\nimpl StagedForm for LevelInstant<",
             "\nimpl StagedForm for MemInstant<",
-            "\nimpl StagedForm for Range<",
-            "\nimpl StagedForm for Join<",
+            "\nimpl StagedForm for Fold<",
         ];
         assert_eq!(
             occurrences(product, ".fit_node("),
@@ -13539,9 +13448,7 @@ pub(super) mod verdict_tests {
             ("OnEmpty::over_level(", forms[1], 1),
             ("&NODE_TOO_LARGE", forms[3], 1),
             ("OnEmpty::over_level(", forms[3], 1),
-            ("&NODE_TOO_LARGE", forms[4], 1),
-            ("OnEmpty::over_level(", forms[4], 1),
-            ("&NODE_SPLIT", forms[4], 1),
+            ("&TOO_MANY_GROUPS", forms[3], 1),
         ] {
             assert_eq!(
                 occurrences(fn_text(head), record),
@@ -13552,8 +13459,8 @@ pub(super) mod verdict_tests {
         for (record, want) in [
             ("&INSTANT_TOO_LARGE", 1),
             ("&NODE_NO_SERIES", 1),
-            ("&NODE_SPLIT", 1),
-            ("&NODE_TOO_LARGE", 3),
+            ("&TOO_MANY_GROUPS", 1),
+            ("&NODE_TOO_LARGE", 2),
         ] {
             assert_eq!(
                 occurrences(product, record),
@@ -13583,36 +13490,6 @@ pub(super) mod verdict_tests {
                 "U9b1-1: `{fact}` in exec.rs"
             );
         }
-    }
-
-    /// **U-P2-5**: `render_verdict` takes every side's form from
-    /// `names::side_form` through `SideForm::new`, and builds no variant
-    /// itself.
-    #[test]
-    fn u_p2_5_the_verdict_builds_no_side_form_itself() {
-        let text = include_str!("exec.rs");
-        let from = text
-            .find("    fn render_verdict(")
-            .expect("fn render_verdict");
-        let body = &text[from..];
-        let body = &body[..body.find("\n    }\n").expect("its end")];
-        let built: Vec<&str> = regex::Regex::new(r"SideForm::(\w+)")
-            .expect("a pattern")
-            .captures_iter(body)
-            .map(|c| c.get(1).expect("a name").as_str())
-            .filter(|v| *v != "new")
-            .collect();
-        assert!(built.is_empty(), "U-P2-5: render_verdict builds {built:?}");
-        assert_eq!(
-            body.matches("SideForm::new(").count(),
-            1,
-            "U-P2-5: one construction"
-        );
-        assert_eq!(
-            body.matches("side_form(").count(),
-            1,
-            "U-P2-5: one decision"
-        );
     }
 }
 

@@ -6,16 +6,9 @@ use std::fmt;
 
 use pulsus_model::FpLiteral;
 
-use super::grouped::SideSeries;
-
 /// The statement's array of its side's IDs (issue #983): it gives the numbers
 /// of the series, never their set.
 pub const SERIES_IDS: &str = "series_ids";
-/// Issue #989 step 8: above this many series a raw join side keeps its ID
-/// statement: the join writes each side's list three times, and the
-/// database's work on those literals then outweighs the lookups they save.
-pub const RAW_JOIN_LISTED_AT_MOST: usize = 500;
-
 /// The column a set is tested on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Col {
@@ -79,14 +72,6 @@ impl TableName {
             TableName::Rhs
         }
     }
-}
-
-/// P3b: a table side's members, read from its table.
-pub fn members_from(table: TableName) -> String {
-    format!(
-        "SELECT fp AS fingerprint, rank, JSONExtractKeysAndValues(labels, 'String') AS kv\nFROM {}",
-        table.as_str()
-    )
 }
 
 /// One membership test, `<col> [GLOBAL ]IN <set>`.
@@ -229,147 +214,6 @@ pub fn has(window: usize, col: Col) -> impl fmt::Display {
 /// `{array} AS ids{window}`, the merged read's declaration of that window.
 pub fn has_decl(window: usize, array: &str) -> impl fmt::Display + '_ {
     fmt::from_fn(move |f| write!(f, "{array} AS ids{window}"))
-}
-
-/// What a pushed side's builder already knows about it (step 4.1's shape,
-/// step 4.2's `raw_side`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SideRole {
-    /// A raw side of a join node (issue #989 step 8): `whole`, part W's
-    /// fact; `list_len`, the text length of its listed IDs (0 when not
-    /// listed); `ids_len`, its ID statement's.
-    RawJoin {
-        whole: bool,
-        list_len: usize,
-        ids_len: usize,
-    },
-    /// A level side of a join node.
-    LevelJoin,
-    /// Issue #989 step P2: a side of a matching node's verdict, named by
-    /// its fallback's series: its listed IDs where the ID statement was,
-    /// at most [`RAW_JOIN_LISTED_AT_MOST`] of them, or its lookup.
-    Verdict,
-}
-
-/// A side form's kind, before its builder writes the list and members.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FormKind {
-    Lookup,
-    Listed,
-    /// Issue #989 step 8: the cache's IDs written where the ID statement
-    /// was; the members still read from the label table.
-    ListedIds,
-}
-
-/// A pushed side's form, decided once where the side is built.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SideForm {
-    /// Named by its ID statement.
-    Lookup,
-    /// The cache's list and members, written out.
-    Listed { list: String, members: String },
-    /// Issue #989 step 8: a raw join side's listed IDs, written in each
-    /// place its ID statement was; its members read from the label table
-    /// over them.
-    ListedIds { list: String },
-    /// P3b: a listed side whose list and members are read from the
-    /// external table `name`.
-    Table { name: TableName },
-}
-
-/// The one comparison against [`RAW_JOIN_LISTED_AT_MOST`]: a level join side
-/// names its listed series in place; a raw join side by its IDs where its ID
-/// statement was when its list is whole, at most [`RAW_JOIN_LISTED_AT_MOST`]
-/// series and its text no longer than the statement's (issue #989 step 8),
-/// else by the ID statement. Step P2: a verdict's side names its fallback's
-/// list whatever its text, so the verdict reads the series the fallback reads.
-pub fn side_form(role: SideRole, listed: Option<usize>) -> FormKind {
-    let Some(count) = listed else {
-        return FormKind::Lookup;
-    };
-    let few = count <= RAW_JOIN_LISTED_AT_MOST;
-    match role {
-        SideRole::LevelJoin => FormKind::Listed,
-        // Issue #989 part W: a raw side names a list only when it is the
-        // metric's whole cached set; any other keeps its ID statement, which
-        // each shard evaluates over its own series.
-        SideRole::RawJoin {
-            whole,
-            list_len,
-            ids_len,
-        } if few && whole && list_len <= ids_len => FormKind::ListedIds,
-        SideRole::Verdict if few => FormKind::ListedIds,
-        SideRole::RawJoin { .. } | SideRole::Verdict => FormKind::Lookup,
-    }
-}
-
-impl FormKind {
-    /// Whether the form writes the cache's list.
-    pub fn is_listed(self) -> bool {
-        matches!(self, FormKind::Listed | FormKind::ListedIds)
-    }
-}
-
-/// What a side's builder wrote for a listed kind ([`FormKind::is_listed`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Written {
-    /// The list and the members (`Listed`).
-    Known { list: String, members: String },
-    /// Issue #989 step 8: the list alone (`ListedIds`).
-    Ids { list: String },
-}
-
-impl SideForm {
-    /// The form of `kind`, with what its builder wrote for a listed kind
-    /// (`written`, `Some` exactly when the naming is a list).
-    pub fn new(kind: FormKind, written: Option<Written>) -> Self {
-        match (kind, written) {
-            (FormKind::Listed, Some(Written::Known { list, members })) => {
-                SideForm::Listed { list, members }
-            }
-            (FormKind::ListedIds, Some(Written::Ids { list })) => SideForm::ListedIds { list },
-            (FormKind::Listed | FormKind::ListedIds | FormKind::Lookup, _) => SideForm::Lookup,
-        }
-    }
-
-    /// Issue #989 step 6.3a: the form a pushed statement names this side
-    /// in: the list written out, the table sent beside it, or the lookup.
-    pub fn form(&self) -> Form {
-        match self {
-            SideForm::Listed { .. } | SideForm::ListedIds { .. } => Form::Inline,
-            SideForm::Lookup => Form::Lookup,
-            SideForm::Table { name } => Form::Table { name: *name },
-        }
-    }
-
-    /// How the side's statements name its series.
-    pub fn series<'a>(&'a self, ids_sql: &'a str) -> SideSeries<'a> {
-        match self {
-            SideForm::Listed { list, members } => SideSeries::Known { list, members },
-            SideForm::ListedIds { list } => SideSeries::ListedIds { list, ids: ids_sql },
-            SideForm::Lookup => SideSeries::Ids { ids: ids_sql },
-            SideForm::Table { name } => SideSeries::Table {
-                name: *name,
-                ids: ids_sql,
-            },
-        }
-    }
-
-    /// The set the statement's histogram count reads: the one
-    /// [`SideSeries::set`] names, the one source mapping (step 8).
-    pub fn count_set<'a>(&'a self, ids_sql: &'a str) -> Set<'a> {
-        self.series(ids_sql).set()
-    }
-
-    /// P3b, the one eligibility check: this listed side read from table
-    /// `name`, when its routed fallback took its first form
-    /// (`fallback_first`); `None` otherwise, and for a lookup side.
-    pub fn to_table(&self, fallback_first: bool, name: TableName) -> Option<SideForm> {
-        match self {
-            SideForm::Listed { .. } if fallback_first => Some(SideForm::Table { name }),
-            _ => None,
-        }
-    }
 }
 
 /// The series set a statement named, as it named it (issue #989 step
@@ -659,152 +503,6 @@ mod tests {
         assert!(failures.is_empty(), "T62-1:\n{}", failures.join("\n"));
     }
 
-    /// **T-P3b-5** (plan-P3b §2.1–§2.2): a table side's texts, each table
-    /// member's exact length and capacity, a table side's methods and the
-    /// one eligibility check.
-    #[test]
-    fn t_p3b_5_a_table_side_is_read_from_its_table() {
-        let mut failures = Vec::new();
-        let texts = [
-            (
-                "member lhs",
-                member(Col::Fp, Set::Table(TableName::Lhs)).to_string(),
-                "fingerprint IN (SELECT fp FROM ids_lhs)",
-            ),
-            (
-                "member rhs, global",
-                member(Col::Fp, Set::Table(TableName::Rhs))
-                    .global()
-                    .to_string(),
-                "fingerprint IN (SELECT fp FROM ids_rhs)",
-            ),
-            (
-                "hs member lhs",
-                member(Col::Hs, Set::Table(TableName::Lhs)).to_string(),
-                "hs.fingerprint IN (SELECT fp FROM ids_lhs)",
-            ),
-            (
-                "members from a table",
-                members_from(TableName::Rhs),
-                "SELECT fp AS fingerprint, rank, JSONExtractKeysAndValues(labels, 'String') AS kv\nFROM ids_rhs",
-            ),
-        ];
-        for (what, got, want) in &texts {
-            if got != want {
-                failures.push(format!("{what}: {got:?}, want {want:?}"));
-            }
-        }
-        // Each table member's computed length, its text's length and its
-        // text's capacity.
-        for (member_text, want) in [
-            (member(Col::Fp, Set::Table(TableName::Lhs)), 39),
-            (member(Col::Fp, Set::Table(TableName::Rhs)).global(), 39),
-            (member(Col::Hs, Set::Table(TableName::Lhs)), 42),
-        ] {
-            let text = member_text.text();
-            if (member_text.len(), text.len(), text.capacity()) != (want, want, want) {
-                failures.push(format!(
-                    "{text:?}: len {}, text {}, capacity {}, want {want}",
-                    member_text.len(),
-                    text.len(),
-                    text.capacity()
-                ));
-            }
-        }
-        // A table side's methods.
-        for name in [TableName::Lhs, TableName::Rhs] {
-            let side = SideForm::Table { name };
-            let set = format!("{:?}", side.count_set("Q"));
-            let want = format!("{:?}", Set::Table(name));
-            if set != want {
-                failures.push(format!("{side:?}: count_set {set}, want {want}"));
-            }
-            if side.form() != (Form::Table { name }) {
-                failures.push(format!("{side:?}: form {:?}", side.form()));
-            }
-        }
-        // The one eligibility check.
-        let listed = SideForm::Listed {
-            list: "L".to_string(),
-            members: "M".to_string(),
-        };
-        for (what, side, first, want) in [
-            (
-                "Listed, first form",
-                &listed,
-                true,
-                Some(SideForm::Table {
-                    name: TableName::Rhs,
-                }),
-            ),
-            ("Listed, a later form", &listed, false, None),
-            ("Lookup", &SideForm::Lookup, true, None),
-        ] {
-            let got = side.to_table(first, TableName::Rhs);
-            if got != want {
-                failures.push(format!("to_table {what}: {got:?}, want {want:?}"));
-            }
-        }
-        if (TableName::of_side(0), TableName::of_side(1)) != (TableName::Lhs, TableName::Rhs) {
-            failures.push("of_side".to_string());
-        }
-        assert!(failures.is_empty(), "T-P3b-5:\n{}", failures.join("\n"));
-    }
-
-    /// **U8-5** (issue #989 step 8): every mapping of the `ListedIds` form
-    /// in this module, each asserted directly: what its builder wrote,
-    /// whether it writes a list, its recorded form, its table form and its
-    /// count set.
-    #[test]
-    fn u8_5_every_listed_ids_mapping() {
-        let ids = |list: &str| Written::Ids {
-            list: list.to_string(),
-        };
-        let known = || Written::Known {
-            list: "L".to_string(),
-            members: "M".to_string(),
-        };
-        let mut failures = Vec::new();
-        for (kind, written, want) in [
-            (
-                FormKind::ListedIds,
-                Some(ids("L")),
-                SideForm::ListedIds {
-                    list: "L".to_string(),
-                },
-            ),
-            (FormKind::ListedIds, None, SideForm::Lookup),
-            (FormKind::ListedIds, Some(known()), SideForm::Lookup),
-            (FormKind::Listed, Some(ids("L")), SideForm::Lookup),
-        ] {
-            let got = SideForm::new(kind, written.clone());
-            if got != want {
-                failures.push(format!(
-                    "new({kind:?}, {written:?}): {got:?}, want {want:?}"
-                ));
-            }
-        }
-        if !FormKind::ListedIds.is_listed() {
-            failures.push("ListedIds: is_listed false".to_string());
-        }
-        let form = SideForm::ListedIds {
-            list: "L".to_string(),
-        };
-        if form.form() != Form::Inline {
-            failures.push(format!("form {:?}", form.form()));
-        }
-        for first in [false, true] {
-            if let Some(t) = form.to_table(first, TableName::Lhs) {
-                failures.push(format!("to_table({first}): {t:?}"));
-            }
-        }
-        let set = member(Col::Fp, form.count_set("Q")).to_string();
-        if set != "fingerprint IN (L)" {
-            failures.push(format!("count set {set:?}"));
-        }
-        assert!(failures.is_empty(), "U8-5:\n{}", failures.join("\n"));
-    }
-
     /// **T62b-7**: a routed read's form and its labels' source agree: a
     /// lookup's labels come with its rows, a list's from the list.
     #[test]
@@ -833,6 +531,59 @@ mod tests {
             .into_iter()
             .map(|(name, lines)| (name, code(&lines)))
             .collect()
+    }
+
+    /// **T-P3b-5** (plan-P3b §2.1–§2.2): the texts that
+    /// name a table's series, each one's exact length and capacity, and the
+    /// table each side has.
+    #[test]
+    fn t_p3b_5_a_table_side_is_read_from_its_table() {
+        let mut failures = Vec::new();
+        let texts = [
+            (
+                "member lhs",
+                member(Col::Fp, Set::Table(TableName::Lhs)).to_string(),
+                "fingerprint IN (SELECT fp FROM ids_lhs)",
+            ),
+            (
+                "member rhs, global",
+                member(Col::Fp, Set::Table(TableName::Rhs))
+                    .global()
+                    .to_string(),
+                "fingerprint IN (SELECT fp FROM ids_rhs)",
+            ),
+            (
+                "hs member lhs",
+                member(Col::Hs, Set::Table(TableName::Lhs)).to_string(),
+                "hs.fingerprint IN (SELECT fp FROM ids_lhs)",
+            ),
+        ];
+        for (what, got, want) in &texts {
+            if got != want {
+                failures.push(format!("{what}: {got:?}, want {want:?}"));
+            }
+        }
+        // Each table member's computed length, its text's length and its
+        // text's capacity.
+        for (member_text, want) in [
+            (member(Col::Fp, Set::Table(TableName::Lhs)), 39),
+            (member(Col::Fp, Set::Table(TableName::Rhs)).global(), 39),
+            (member(Col::Hs, Set::Table(TableName::Lhs)), 42),
+        ] {
+            let text = member_text.text();
+            if (member_text.len(), text.len(), text.capacity()) != (want, want, want) {
+                failures.push(format!(
+                    "{text:?}: len {}, text {}, capacity {}, want {want}",
+                    member_text.len(),
+                    text.len(),
+                    text.capacity()
+                ));
+            }
+        }
+        if (TableName::of_side(0), TableName::of_side(1)) != (TableName::Lhs, TableName::Rhs) {
+            failures.push("of_side".to_string());
+        }
+        assert!(failures.is_empty(), "T-P3b-5:\n{}", failures.join("\n"));
     }
 
     /// **T62-2**: every series-set text a PromQL read writes is written in
@@ -881,78 +632,6 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "T62-2:\n{}", failures.join("\n"));
-    }
-
-    /// **T62-3**: the side form's decision table, its 500 boundary, and
-    /// what each form names.
-    #[test]
-    fn t62_3_the_side_form_is_decided_once() {
-        let join = |whole, list_len, ids_len| SideRole::RawJoin {
-            whole,
-            list_len,
-            ids_len,
-        };
-        let mut failures = Vec::new();
-        for (role, listed, want) in [
-            (SideRole::LevelJoin, Some(300), FormKind::Listed),
-            (SideRole::LevelJoin, None, FormKind::Lookup),
-            // Issue #989 step 8: a raw join side's IDs when whole, no
-            // longer than its ID statement and at most 500.
-            (join(true, 8, 9), Some(3), FormKind::ListedIds),
-            (join(true, 9, 9), Some(3), FormKind::ListedIds),
-            (join(true, 10, 9), Some(3), FormKind::Lookup),
-            (join(true, 0, 9), Some(0), FormKind::ListedIds),
-            (join(true, 0, 9), None, FormKind::Lookup),
-            (join(false, 9, 9), Some(3), FormKind::Lookup),
-            (join(true, 9, 9), Some(500), FormKind::ListedIds),
-            (join(true, 9, 9), Some(501), FormKind::Lookup),
-            // Issue #989 step P2 (U-P2-4): a verdict's side names its
-            // fallback's list, of at most 500 series, whatever its text.
-            (SideRole::Verdict, Some(0), FormKind::ListedIds),
-            (SideRole::Verdict, Some(500), FormKind::ListedIds),
-            (SideRole::Verdict, Some(501), FormKind::Lookup),
-            (SideRole::Verdict, None, FormKind::Lookup),
-        ] {
-            let got = side_form(role, listed);
-            if got != want {
-                failures.push(format!("{role:?} {listed:?}: {got:?}, want {want:?}"));
-            }
-        }
-        let strings = || ("'1'".to_string(), "M".to_string());
-        let forms = [
-            SideForm::Lookup,
-            {
-                let (list, members) = strings();
-                SideForm::Listed { list, members }
-            },
-            SideForm::ListedIds {
-                list: "'1'".to_string(),
-            },
-        ];
-        let wants = [
-            ("fingerprint IN (\nIDS\n)", "Ids"),
-            ("fingerprint IN ('1')", "Known"),
-            ("fingerprint IN ('1')", "ListedIds"),
-        ];
-        for (form, (count, series)) in forms.iter().zip(wants) {
-            let set = member(Col::Fp, form.count_set("IDS")).to_string();
-            if set != count {
-                failures.push(format!("{form:?}: count set {set:?}, want {count:?}"));
-            }
-            let got = match form.series("IDS") {
-                SideSeries::Ids { ids: "IDS" } => "Ids",
-                SideSeries::Known { list, members } if list == "'1'" && members == "M" => "Known",
-                SideSeries::ListedIds {
-                    list: "'1'",
-                    ids: "IDS",
-                } => "ListedIds",
-                _ => "other",
-            };
-            if got != series {
-                failures.push(format!("{form:?}: series {got}, want {series}"));
-            }
-        }
-        assert!(failures.is_empty(), "T62-3:\n{}", failures.join("\n"));
     }
 
     /// **T62-4**: the side's form is read, never re-derived: exec.rs holds

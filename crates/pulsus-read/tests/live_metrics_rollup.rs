@@ -9814,17 +9814,16 @@ fn t1_grid(sql: &str) -> ((i64, i64, u32), (i64, i64)) {
     ((start, step, points), (lo, hi))
 }
 
-/// The 720 s level statement for `sum(rate(<metric>[24m]))`, whose series
+/// The 720 s level statement for an aggregate of `rate` over 24 minutes, whose series
 /// are in the table sent beside it, with `others`' histogram parts.
 fn t1_render(
-    metric: &str,
     others: &[&[(u128, pulsus_model::LabelSet)]],
     grid: (i64, i64, u32),
     window: (i64, i64),
 ) -> String {
     use pulsus_model::{Fingerprint, FpLiteral};
     use pulsus_read::metrics::grouped::{Grid, PushedRangeFn, RangeAggOp};
-    use pulsus_read::metrics::render::grouped::{BuiltCut, LevelRead, SideSeries, SideSql};
+    use pulsus_read::metrics::render::grouped::{BuiltCut, LevelRead, SideSql};
     use pulsus_read::metrics::render::names::{Set, TableName};
     use pulsus_read::metrics::render::routed::hist_part;
     use pulsus_read::metrics::render::sample::render_fingerprint_list;
@@ -9859,12 +9858,7 @@ fn t1_render(
         side: SideSql {
             tenant: &no_tenant(),
             samples_table: "metric_samples",
-            labels_table: "metric_labels",
-            series: SideSeries::Table {
-                name: TableName::Lhs,
-                ids: "",
-            },
-            metric_name: metric,
+            table: TableName::Lhs,
             func: PushedRangeFn::Rate,
             range_ms: 24 * MIN,
             scale: None,
@@ -9949,7 +9943,7 @@ async fn t1a_the_cap_does_not_judge_the_series_sent_beside() {
             .expect("pushed with no cap")
             .to_string();
         let (grid, window) = t1_grid(&sent);
-        assert_eq!(sent, t1_render(metric, &[], grid, window), "{query}");
+        assert_eq!(sent, t1_render(&[], grid, window), "{query}");
         // Pushed at the cap, and the answer the in-process route gives.
         let (at_cap, _, found) = pushed_against_in_process(&capped, &off, &query, &params).await;
         failures.extend(found);
@@ -10022,7 +10016,7 @@ async fn t1b_the_drop_check_judges_the_statement_sent() {
         .unwrap_or_else(|| panic!("t983s's statement, with no cap: {:?}", sent.declines()))
         .to_string();
     let (grid, window) = t1_grid(&sent);
-    assert_eq!(sent, t1_render("t983s_total", &[&other], grid, window));
+    assert_eq!(sent, t1_render(&[&other], grid, window));
 
     // At the cap: u983's smallest ID inside hist_n's condition.
     let answer = ask(&capped, &no_tenant(), query, &params).await;

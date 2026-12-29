@@ -727,14 +727,15 @@ mod tests {
             (exec, "trace.first_reads(", &["read_selectors"]),
             (exec, "continuation_entry(", &[]),
             (explain, "continuation_entry(", &["first_reads"]),
-            // Decided elsewhere, and read here: whether a lattice is filled;
-            // which rows go with a node's statement.
+            // Decided elsewhere, and read here: whether a lattice is filled.
             (exec, "route.filled()", &["query_inner_facts"]),
-            (explain, "route.filled()", &["routed", "lattice_note"]),
+            (
+                explain,
+                "route.filled()",
+                &["by_bucket", "routed", "lattice_note"],
+            ),
             (exec, "accepted.until_ms", &[]),
             (explain, "accepted.until_ms", &[]),
-            (exec, "table_lists(", &["node_tables"]),
-            (explain, "table_lists(", &["tables_note"]),
             (explain, "sel.written_from(", &["route_note"]),
             (explain, "Arm::Level(", &["served_note"]),
             (explain, "level_routes(", &["routing_decision"]),
@@ -744,7 +745,7 @@ mod tests {
             (explain, "routed_window(", &[]),
             (explain, "place.window", &["node"]),
             // A raw read is told in one way, wherever it goes.
-            (explain, "read_stages(read)", &["raw_read", "after_verdict"]),
+            (explain, "read_stages(read)", &["raw_read"]),
             // Which tables a read's plan names, and as what.
             (compile, "PqlShape::Samples =>", &["tables"]),
             (compile, "shape.tables()", &["also_reads", "seed_relation"]),
@@ -762,8 +763,6 @@ mod tests {
             (exec, "trace.combined(", &["read_selectors"]),
             (exec, "trace.follow_ups(", &["follow_listed"]),
             (exec, "trace.kept(", &["continue_reads"]),
-            (exec, "trace.verdict(", &["continue_reads"]),
-            (exec, "trace.after_verdict(", &["continue_reads"]),
             (exec, "trace.read_again(", &["continue_reads"]),
         ] {
             let got = homes(text, call);
@@ -780,7 +779,6 @@ mod tests {
             "hist_sample_fetch",
             "grouped_fetch",
             "combined_read",
-            "match_verdict",
         ] {
             let quoted = format!("\"{name}\"");
             let times: Vec<usize> = others

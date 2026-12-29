@@ -752,9 +752,7 @@ pub(in crate::metrics) fn leaf_sql<'a>(
     grouped::SideSql {
         tenant: cq.tenant(),
         samples_table: &cq.config().samples_table,
-        labels_table: "",
-        series: grouped::SideSeries::Table { name, ids: "" },
-        metric_name: "",
+        table: name,
         func: spec.func,
         range_ms: spec.range_ms,
         scale: spec.scale,
@@ -1103,12 +1101,7 @@ mod tests {
             side: grouped::SideSql {
                 tenant: &case_tenant,
                 samples_table: "s",
-                labels_table: "l",
-                series: grouped::SideSeries::Table {
-                    name: names::TableName::Lhs,
-                    ids: "",
-                },
-                metric_name: "m",
+                table: names::TableName::Lhs,
                 func: PushedRangeFn::Rate,
                 range_ms: 300_000,
                 scale: None,
@@ -1142,7 +1135,7 @@ mod tests {
                 &cq,
                 &stages::FoldSql {
                     side: grouped::SideSql {
-                        series: grouped::SideSeries::Table { name, ids: "" },
+                        table: name,
                         ..folded.side
                     },
                     ..folded
@@ -1171,10 +1164,7 @@ mod tests {
         let sent = |name| Form::Table { name };
         let (first, second) = (names::TableName::Lhs, names::TableName::Rhs);
         let own_leaf = grouped::SideSql {
-            series: grouped::SideSeries::Table {
-                name: second,
-                ids: "",
-            },
+            table: second,
             level: Some(level),
             ..folded.side
         };
@@ -1749,12 +1739,7 @@ mod tests {
                     side: grouped::SideSql {
                         tenant,
                         samples_table: samples,
-                        labels_table,
-                        series: grouped::SideSeries::Table {
-                            name: names::TableName::Lhs,
-                            ids: "",
-                        },
-                        metric_name: "m_total",
+                        table: names::TableName::Lhs,
                         func,
                         range_ms: 300_000,
                         scale: None,
@@ -1998,10 +1983,7 @@ mod tests {
                         ] {
                             let one = fold_sql(RangeAggOp::Sum, func, first);
                             let second = second.map(|level| grouped::SideSql {
-                                series: grouped::SideSeries::Table {
-                                    name: names::TableName::Rhs,
-                                    ids: "",
-                                },
+                                table: names::TableName::Rhs,
                                 level,
                                 ..one.side
                             });
@@ -2009,7 +1991,7 @@ mod tests {
                                 .into_iter()
                                 .flatten()
                                 .filter(|side| side.level.is_some())
-                                .map(|side| routed::hist_part(side.series.set(), rw))
+                                .map(|side| routed::hist_part(Set::Table(side.table), rw))
                                 .collect();
                             let forms = if own.is_empty() {
                                 raw_counts
@@ -2423,12 +2405,9 @@ mod tests {
         );
     }
 
-    /// **Review r2, finding 1**: a pushed node's side is given once, so the
-    /// way its statement names the side's series and the form the statement
-    /// records cannot disagree. `node` takes neither a builder input nor a
-    /// form apart; a side's builder input is made in one place, `NodeSide`'s
-    /// own `impl`, its series from the side's form; and `NodeSide`'s fields
-    /// are private, so no caller sets one without the other.
+    /// **Review r2, finding 1**, since step P8b: what is read for a leaf of a
+    /// node is written in one place, from what the node says of its side and
+    /// the table that holds its series.
     #[test]
     fn a_node_side_is_given_once() {
         use crate::metrics::series::tests::metrics_product;
@@ -2437,40 +2416,10 @@ mod tests {
             .into_iter()
             .map(|(name, lines)| (name, code(&lines)))
             .collect();
-        let render = files
-            .iter()
-            .find(|(name, _)| name == "render/mod.rs")
-            .map(|(_, t)| t.as_str())
-            .expect("render/mod.rs");
         let mut failures = Vec::new();
-        let head = "pub(in crate::metrics) fn node(";
-        match render.find(head) {
-            None => failures.push(format!("render/mod.rs: no `{head}`")),
-            Some(at) => {
-                let sig = &render[at..at + render[at..].find('{').unwrap_or(0)];
-                for apart in ["SideSql", "SideForm"] {
-                    if sig.contains(apart) {
-                        failures.push(format!("`node` takes a `{apart}` apart: {sig}"));
-                    }
-                }
-                if !sig.contains("NodeSide") {
-                    failures.push(format!("`node` does not take `NodeSide`s: {sig}"));
-                }
-            }
-        }
-        match render.find("struct NodeSide") {
-            None => failures.push("render/mod.rs: no `struct NodeSide`".to_string()),
-            Some(at) => {
-                let body = &render[at..at + render[at..].find("\n}").unwrap_or(0)];
-                if body.lines().any(|l| l.trim_start().starts_with("pub")) {
-                    failures.push(format!("`NodeSide` has a public field:\n{body}"));
-                }
-            }
-        }
-        // Every place the product builds a side's builder input, but the
-        // builders' own module, which re-names a side it was given.
+        // Every place the product builds a leaf's input.
         let mut built = Vec::new();
-        for (name, text) in files.iter().filter(|(name, _)| name != "render/grouped.rs") {
+        for (name, text) in &files {
             for (at, _) in text.match_indices("SideSql {") {
                 let before = &text[text[..at].rfind('\n').map_or(0, |n| n + 1)..at];
                 if before.ends_with("struct ") {
@@ -2484,17 +2433,13 @@ mod tests {
                     .rev()
                     .find(|l| l.starts_with(|c: char| c.is_ascii_alphabetic()))
                     .unwrap_or("");
-                let fields = &text[at..at + text[at..].find('}').unwrap_or(0)];
-                let owned = name == "render/mod.rs"
-                    && item.starts_with("impl")
-                    && item.contains("NodeSide")
-                    && fields.contains("series: self.form.series(");
+                let owned = name == "render/mod.rs" && item.contains(" fn leaf_sql<");
                 built.push((format!("{name}:{line}"), owned));
             }
         }
         if built.len() != 1 || !built[0].1 {
             failures.push(format!(
-                "a side's builder input is built at {built:?}, want once, in `NodeSide`'s `impl`"
+                "a leaf's input is built at {built:?}, want once, in `leaf_sql`"
             ));
         }
         assert!(
@@ -2553,7 +2498,6 @@ mod tests {
                 "series_windows",
                 "value_text",
                 "value_parts",
-                "HISTOGRAM_SENTINEL_KEY",
                 "group_key_expression",
                 "range_window",
                 "kahan_inc",
@@ -2565,23 +2509,10 @@ mod tests {
                 "rank_columns",
                 "LevelRead",
                 "BuiltCut",
-                "SideSeries",
-                "Counts",
-                "members_known",
                 "SideSql",
                 "level_scan",
                 "level_steps",
-                "raw_gather_within",
-                "series_steps",
-                "members",
                 "group_key_over",
-                "HIST_N_SENTINEL_KEY",
-                "aggregate_over",
-                "hist_window",
-                "sides_histograms",
-                "MATCH_SENTINEL_KEY",
-                "match_aggregate_fetch",
-                "join_aggregate_fetch",
             ],
         ),
         (
@@ -2619,10 +2550,6 @@ mod tests {
                 "scope",
                 "has",
                 "has_decl",
-                "SideRole",
-                "FormKind",
-                "SideForm",
-                "side_form",
                 "Named",
                 "Form",
                 "LabelSource",
@@ -2851,7 +2778,7 @@ mod tests {
         if built == 0 {
             failures.push("(a) no `CompiledQuery` is built".to_string());
         }
-        // (b) 6.3a's constructors, the node's side, and the two statement
+        // (b) 6.3a's constructors, a node's leaf, and the two statement
         // choices the executor calls.
         for (name, ctors) in [
             (
@@ -2866,13 +2793,10 @@ mod tests {
                     "grouped",
                     "grouped_by_mem",
                     "fold",
-                    "node",
-                    "new",
+                    "leaf_sql",
                     "routed_as",
                     "routed_again",
                     "split_lookup",
-                    // Issue #989 step P2: the verdict.
-                    "match_verdict",
                 ][..],
             ),
             (
@@ -2942,15 +2866,13 @@ mod tests {
                 &[
                     "read_filled",
                     "read_selectors",
-                    "level_side",
-                    "concrete_raw_side",
+                    "level_leaf",
                     "concrete_fetch_plan",
                     "multi_fetch_plan",
-                    // Step 9b-3: the one stager, what its forms render,
-                    // and its declined nodes' reads.
+                    // Step 9b-3: the one stager and its declined nodes'
+                    // reads.
                     "stage_node",
                     "stage_form",
-                    "render_sides",
                     "write_fallbacks",
                     "read_listed_together",
                     "merged_listed_read",
@@ -2960,8 +2882,6 @@ mod tests {
                     "fetch_raw_again",
                     "grouped_statement",
                     "read_declined",
-                    // Issue #989 step P2: the verdict's sides.
-                    "render_verdict",
                     // Issue #989 step P9: the raw push's staging.
                     "stage_raw_again",
                     "raw_again",
@@ -3215,18 +3135,9 @@ mod tests {
             "mean_fold",
             "write_folded_points",
             "rank_columns",
-            "members_known",
             "level_scan",
             "level_steps",
-            "raw_gather_within",
-            "series_steps",
-            "members",
             "group_key_over",
-            "aggregate_over",
-            "hist_window",
-            "sides_histograms",
-            "match_aggregate_fetch",
-            "join_aggregate_fetch",
             "fold_statement",
             "sql_literal",
             "sql_text",
@@ -3287,13 +3198,12 @@ mod tests {
             "discovery_read",
             "name",
             "text",
-            "series",
             "from",
             "org",
         ];
         // Search X's signature pattern (plan §5), unchanged.
         let sig = regex::Regex::new(
-            r"->\s*(?:[a-z_]+::)*(String|&'static str|&'[a-z] str|&str|impl (?:std::fmt::)?Display[^{]*|Option<String>|Option<&'static str>|Vec<String>|Rendered|MultiSql|RoutedTables<[^>]*>|SideSeries<[^>]*>|\(String, bool\)|Result<String[^{]*|Result<Option<String>[^{]*|SeriesWhere|Option<\(Vec<SelectorId>, String\)>|Cow<[^>]*str>|Box<str>)\s*(\{|where)",
+            r"->\s*(?:[a-z_]+::)*(String|&'static str|&'[a-z] str|&str|impl (?:std::fmt::)?Display[^{]*|Option<String>|Option<&'static str>|Vec<String>|Rendered|MultiSql|RoutedTables<[^>]*>|\(String, bool\)|Result<String[^{]*|Result<Option<String>[^{]*|SeriesWhere|Option<\(Vec<SelectorId>, String\)>|Cow<[^>]*str>|Box<str>)\s*(\{|where)",
         )
         .expect("a pattern");
         let head = regex::Regex::new(r"^\s*(pub(\([^)]*\))? )?(const )?(async )?fn ([a-z_0-9]+)")

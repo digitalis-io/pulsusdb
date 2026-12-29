@@ -947,33 +947,26 @@ pub(crate) mod tests {
         "metrics/grouped.rs: step_ms,",
         "metrics/render/grouped.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, \\",
         // Issue #989 step P7b: a grid's end, the step its answer is read
-        // at, an `@`'s one point, and a join side's own grid.
+        // at, an `@`'s one point, and a side's own grid.
         "metrics/grouped.rs: Some(start_ms) => (start_ms, self.step_ms),",
         "metrics/grouped.rs: let (start_ms, step_ms) = push.grid.answered();",
         "metrics/grouped.rs: let (start_ms, step_ms) = push.grid.answered();",
         "metrics/grouped.rs: let later = match params.step_ms {",
-        "metrics/grouped.rs: let t_ms = start_ms + gi as i64 * step_ms;",
         "metrics/grouped.rs: self.start_ms + (i64::from(self.points) - 1) * self.step_ms",
         "metrics/grouped.rs: step_ms: sel.data_step(params.step_ms),",
         "metrics/grouped.rs: step_ms,",
         "metrics/grouped.rs: step_ms,",
         "metrics/render/grouped.rs: step_ms,",
-        "metrics/render/grouped.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n\"",
-        // Issue #989 step P2: the one-point grid at a step, and the
-        // verdict's header.
+        // Issue #989 step P2: the one-point grid at a step.
         "metrics/grouped.rs: start_ms: self.start_ms + i64::from(index) * self.step_ms,",
-        "metrics/render/grouped.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n",
         "metrics/render/grouped.rs: step_ms,",
         "metrics/render/grouped.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, {lookback_ms} AS lookback,\\n\\",
         "metrics/render/grouped.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, {lookback_ms} AS lookback,\\n\\",
-        // P8a: an aggregate's one statement, and the reading of its runs.
-        "metrics/render/stages.rs: step = grid.step_ms,",
-        "metrics/grouped.rs: let (start_ms, step_ms) = push.grid.answered();",
-        "metrics/grouped.rs: step_ms,",
-        "metrics/render/grouped.rs: let mut with = format!(\"{start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n\");",
-        "metrics/render/grouped.rs: step_ms,",
-        "metrics/render/grouped.rs: step_ms,",
-        "metrics/render/grouped.rs: step_ms,",
+        // P8a: an aggregate's one statement, and the reading of its runs. P8b:
+        // and a leaf's own grid.
+        "metrics/render/stages.rs: step = fold.grid.step_ms,",
+        "metrics/render/stages.rs: step_ms,",
+        "metrics/render/stages.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n\\n{steps}\"",
         "metrics/render/grouped.rs: step_ms,",
         "metrics/stage.rs: let instant = params.step_ms == 0;",
         "metrics/promql_cache_peer.rs: key.step_ms,",
@@ -1013,9 +1006,7 @@ pub(crate) mod tests {
     const POINT_LINES: &[&str] = &[
         // P3-cut: the one owner of a node's built-point decision.
         "metrics/exec.rs: grid.points > 1",
-        "metrics/exec.rs: n.max(1).saturating_mul(grid.points as usize)",
-        // P8a: where a node's facts stand, past its steps, for its two sends.
-        "metrics/exec.rs: Box::pin(self.range_rows(sql, push.grid.points, budget, tables)).await?",
-        "metrics/exec.rs: push.grid.points,",
+        // P8a: where a node's facts stand, past its steps.
+        "metrics/exec.rs: let read = self.range_rows(sql, grid.points, budget, tables);",
     ];
 }

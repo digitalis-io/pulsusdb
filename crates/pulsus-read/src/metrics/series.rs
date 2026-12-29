@@ -1054,12 +1054,11 @@ mod tests {
     }
 
     /// The accessors of a selector's series, as its consumers call them.
-    const ACCESSORS: [&str; 5] = [
+    const ACCESSORS: [&str; 4] = [
         "info_first_answer_len(",
         ".note(",
         "basis_listed(",
         "naming_ref(",
-        "naming_whole(",
     ];
 
     /// **S3-8 (U3-2)**: each consumer of a selector's series reads one
@@ -1109,14 +1108,12 @@ mod tests {
                 }
             }
         }
-        // exec.rs: no map read, the threshold compared once, one refusal.
+        // exec.rs: no map read, one refusal.
         let exec = file("exec.rs");
         for (token, want) in [
             (".replaced(", 0),
             (".inside(", 0),
             ("take_naming(", 0),
-            // Step 6.2a: the threshold is compared inside `names::side_form`.
-            ("RAW_JOIN_LISTED_AT_MOST", 0),
             ("TooBroadReason::InfoCardinality {", 1),
         ] {
             if count(exec, token) != want {
@@ -1126,21 +1123,9 @@ mod tests {
                 ));
             }
         }
-        let names = file("render/names.rs");
-        let side_form = find(names, 0, |l| l.starts_with("pub fn side_form("))
-            .map_or(&[][..], |at| block(names, at));
-        let threshold = "RAW_JOIN_LISTED_AT_MOST";
-        if count(side_form, threshold) != 1 {
-            failures.push(format!(
-                "names.rs: `{threshold}` {} in `fn side_form`, want 1",
-                count(side_form, threshold)
-            ));
-        }
         // Each consumer's block calls its own accessor once and no other
-        // (step 4.1: the consumers sit in `Trace::series`, `choose`,
-        // `level_side` and the read loop's `Shape` arms; step 4.2: the raw
-        // range and join arms read through `concrete_raw_side`, and call no
-        // accessor themselves).
+        // (step 4.1: the consumers sit in `Trace::series`, `choose` and the
+        // read loop's `Shape` arms).
         let shape = file("shape.rs");
         let explain = file("explain.rs");
         let start =
@@ -1149,7 +1134,7 @@ mod tests {
             |anchor: &str| find(exec, start, |l| l.starts_with(anchor)).map(|at| (exec, at));
         // A consumer's block: its file's lines and where it starts.
         type Block<'a> = Option<(&'a Vec<String>, usize)>;
-        let consumers: [(&str, Block<'_>, &[&str]); 7] = [
+        let consumers: [(&str, Block<'_>, &[&str]); 4] = [
             (
                 "info cap",
                 in_exec("if sel.info_family"),
@@ -1166,22 +1151,12 @@ mod tests {
                 find(shape, 0, |l| l.starts_with("pub(super) fn choose")).map(|at| (shape, at)),
                 &["naming_ref("],
             ),
+            // A node's leaf at a level reads no accessor.
             (
-                "level side",
-                find(exec, 0, |l| l.starts_with("fn level_side(")).map(|at| (exec, at)),
-                // Issue #989 step P9: part W's fact, for its raw push. Step
-                // 9b-3: the count is `Naming::listed_len`'s.
-                &["naming_whole("],
+                "level leaf",
+                find(exec, 0, |l| l.starts_with("fn level_leaf(")).map(|at| (exec, at)),
+                &[],
             ),
-            (
-                "raw side",
-                find(exec, 0, |l| l.starts_with("fn concrete_raw_side(")).map(|at| (exec, at)),
-                // Issue #989 step 7: part W's fact.
-                &["naming_whole("],
-            ),
-            // The arms themselves read no accessor.
-            ("range side", in_exec("Shape::RawRange {"), &[]),
-            ("join side", in_exec("Shape::RawJoinSide {"), &[]),
         ];
         for (consumer, at, own) in consumers {
             let Some((lines, at)) = at else {

@@ -6,10 +6,10 @@
 
 use super::super::grouped::{Grid, JoinOp, RangeAggOp, ScalarSteps};
 use super::grouped::{
-    self, RangeWindows, SideSeries, SideSql, agg_with_carrier, agg_with_fact, binary_value,
-    carries, grouped_value, level_steps, range_window, range_windows, values_in_order,
+    self, RangeWindows, SideSql, agg_with_carrier, agg_with_fact, binary_value, carries,
+    grouped_value, level_steps, range_window, range_windows, values_in_order,
 };
-use super::names::{Col, SERIES_IDS, TableName, member};
+use super::names::{Col, SERIES_IDS, Set, TableName, member};
 use super::routed::{hist_alternatives, hist_n, hist_part};
 use super::sample;
 use super::tenancy::{TenantLit, sql_text, table_read};
@@ -68,15 +68,8 @@ impl<'a> FoldSql<'a> {
 
     /// The tables sent beside the statement, one for each leaf: its series,
     /// each with what the statement knows it by.
-    ///
-    /// # Panics
-    ///
-    /// When a side's series are not a table's.
     pub fn lists(&self) -> impl Iterator<Item = TableName> {
-        self.leaves().map(|side| match side.series {
-            SideSeries::Table { name, .. } => name,
-            other => panic!("a fold's series are a table's, not {other:?}"),
-        })
+        self.leaves().map(|side| side.table)
     }
 
     /// Whether one leaf is read raw and the other at a level. The raw one is
@@ -90,13 +83,13 @@ impl<'a> FoldSql<'a> {
     /// The histograms of the node's own series, counted where its samples are
     /// read: written as its scope's are, so that a scope of no other selector
     /// is the same text and is counted once.
-    fn own_histograms(&self) -> String {
+    pub(super) fn own_histograms(&self) -> String {
         let parts = self.leaves().map(|side| {
             let window = match side.level {
                 Some(_) => side.window,
                 None => range_window(side.grid, side.range_ms),
             };
-            hist_part(side.series.set(), window)
+            hist_part(Set::Table(side.table), window)
         });
         let parts: Vec<String> = parts.collect();
         let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
@@ -223,7 +216,7 @@ fn leaves(fold: &FoldSql<'_>) -> String {
         let steps = match &side.level {
             Some(level) => {
                 let ahead_ms = fold.grid.ahead_of(side.grid);
-                level_steps(side, level, ahead_ms, Some(&number(ids)))
+                level_steps(side, level, ahead_ms, &number(ids))
             }
             None => raw_leaf(side, &number(ids), unmet),
         };
@@ -285,11 +278,11 @@ GROUP BY fingerprint",
             reads.from(),
             reads.org(),
             sample::window_predicate(window.0, window.1),
-            member(Col::Fp, side.series.set()),
+            member(Col::Fp, Set::Table(side.table)),
             grouped::STALE_NAN_DECIMAL,
         ))
     };
-    let steps = range_windows(side.func, gather, "", Some(number), &range, side.scale);
+    let steps = range_windows(side.func, gather, number, &range, side.scale);
     let RangeWindows { stage, columns, .. } = &steps;
     let keep = match &steps.keep {
         Some(keep) => format!("\nWHERE {keep}"),
