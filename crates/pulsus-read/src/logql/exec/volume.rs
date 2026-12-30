@@ -133,18 +133,20 @@ impl LogQlEngine {
         if let Some(e) = explain.as_mut() {
             e.push("stage1_stream_resolution", sp.stage1_sql.clone(), None);
         }
-        let fingerprints = self.resolve_fingerprints(&sp.stage1_sql).await?;
+        let fingerprints = self
+            .resolve_streams(&sp.stage1_sql, sp.read_window(), explain.as_deref_mut())
+            .await?
+            .fingerprints;
         if fingerprints.is_empty() {
             return Ok(Vec::new());
         }
         if let Some(e) = explain.as_mut() {
             e.push(
                 "stage2_hydration",
-                super::sql::stage2(
-                    &self.tenant,
-                    &sp.streams_table,
-                    &sql_literals(&fingerprints),
-                ),
+                over_streams(&fingerprints, |set| {
+                    super::sql::stage2(&self.tenant, &sp.streams_table, set)
+                })
+                .sql,
                 None,
             );
         }
@@ -154,12 +156,9 @@ impl LogQlEngine {
             start_ns: q.bounds.start_ns,
             end_ns: q.bounds.end_ns,
         };
-        let sql = super::sql::log_volume_rollup(
-            &self.tenant,
-            &self.config.rollup_table,
-            &sql_literals(&fingerprints),
-            window,
-        );
+        let stmt = over_streams(&fingerprints, |set| {
+            super::sql::log_volume_rollup(&self.tenant, &self.config.rollup_table, set, window)
+        });
         if let Some(e) = explain.as_mut() {
             let routing = super::plan::RoutingDecision {
                 chosen: super::plan::RouteChoice::Rollup,
@@ -168,7 +167,7 @@ impl LogQlEngine {
                     .to_string(),
             };
             e.set_routing(routing.clone());
-            e.push("volume_read", sql.clone(), Some(routing.reason));
+            e.push("volume_read", stmt.sql.clone(), Some(routing.reason));
         }
 
         let mut rows: Vec<VolumeRow> = Vec::new();
@@ -176,7 +175,7 @@ impl LogQlEngine {
             // Scoped so the stream's pooled-connection lease drops before
             // the (pure-CPU) accumulation below.
             let mut stream = self
-                .query_stream::<VolumeRow>(&sql, &self.budget_settings())
+                .query_statement::<VolumeRow>(&stmt, &self.budget_settings())
                 .await?;
             while let Some(row) = stream.next().await {
                 rows.push(row.map_err(|e| {

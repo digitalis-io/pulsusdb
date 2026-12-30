@@ -29,7 +29,7 @@ fn config() -> EngineConfig {
         rollup_res_ns: 5_000_000_000,
         scan_budget_bytes: 1 << 30,
         read_max_memory_bytes: 1 << 30,
-        max_streams: 100,
+        narrow_above_streams: 100,
         pipeline_scan_factor: 1,
         distributed: false,
         skip_unavailable_shards: false,

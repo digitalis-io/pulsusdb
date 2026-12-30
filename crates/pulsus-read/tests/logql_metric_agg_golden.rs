@@ -42,7 +42,6 @@ fn ctx() -> PlanCtx<'static> {
         rollup_table: "log_metrics_5s",
         rollup_res_ns: 5_000_000_000,
         scan_budget_bytes: 50 * 1024 * 1024 * 1024,
-        max_streams: 100_000,
         pipeline_scan_factor: 10,
     }
 }
@@ -2856,7 +2855,7 @@ fn rate_counter_excludes_a_sample_at_exactly_t_minus_range() {
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         &mp.table,
         &[pulsus_read::logql::predicate::literal("checkout")],
-        &[Fingerprint::from_raw(1).sql_literal()],
+        pulsus_read::logql::sql::StreamSet::Listed(&[Fingerprint::from_raw(1).sql_literal()]),
         pulsus_read::logql::sql::TimeWindow {
             start_ns: mp.start_ns,
             end_ns: mp.end_ns,

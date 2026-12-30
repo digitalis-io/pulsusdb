@@ -73,7 +73,7 @@ fn escaped_pieces(sql: &str) -> impl Iterator<Item = &str> {
 /// unchanged from before this issue) plus `max_query_size` — ClickHouse's
 /// own SQL-text parse-buffer setting, raised to
 /// [`crate::querytext::MAX_QUERY_TEXT_BYTES`] so the documented worst-case
-/// stage2/stage3 `IN` lists (at `DEFAULT_MAX_STREAMS`) never trip the
+/// stage2/stage3 `IN` lists (at `DEFAULT_NARROW_ABOVE_STREAMS`) never trip the
 /// 262,144-byte server default. Single source of truth — [`LogQlEngine::
 /// budget_settings`]/[`LogQlEngine::paging_settings`] both delegate to this
 /// rather than re-deriving the trio, and the `xtask` bench sources
@@ -126,6 +126,20 @@ pub fn read_query_settings(
 #[inline]
 pub(super) fn scan_budget_spent(spent: u64, budget: u64) -> bool {
     spent >= budget
+}
+
+/// The cap the next keyset page is sent (issue #999): what is left of the
+/// budget after the pages so far, or `None` once it is spent, when the
+/// caller returns its survivors as partial (`max_bytes_to_read = 0` would be
+/// ClickHouse's *unlimited* sentinel, so a zero cap is never issued). The
+/// one decision both paged reads (log lines, detected fields) take.
+#[inline]
+pub(super) fn next_page_cap(spent: u64, budget: u64) -> Option<u64> {
+    if scan_budget_spent(spent, budget) {
+        None
+    } else {
+        Some(budget - spent)
+    }
 }
 
 /// Maps a ClickHouse error to [`ReadError`], translating the byte-budget
@@ -183,24 +197,6 @@ pub(super) fn map_read_error(
         }
     }
     ReadError::Clickhouse(e)
-}
-
-/// The Rust-side structural stream cap (task-manager resolution #1 on
-/// issue #11): a `count` past `cap` is [`TooBroadReason::StreamCap`], a
-/// distinct "too broad" family from the ClickHouse byte budget — never a
-/// ClickHouse row limit, since `max_rows_to_read` is never set on LogQL
-/// read paths (the traces scan budget sets it deliberately on its
-/// generator queries — issue #57); on the LogQL path code 158 cannot
-/// masquerade as `StreamCap`.
-pub(super) fn check_stream_cap(count: usize, cap: usize) -> Result<(), ReadError> {
-    if count > cap {
-        Err(ReadError::QueryTooBroad(TooBroadReason::StreamCap {
-            count,
-            cap,
-        }))
-    } else {
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -458,8 +454,7 @@ mod tests {
         // pinned `max_rows_to_transfer` and `transfer_overflow_mode` on a
         // `GLOBAL IN`, and measured against the server version the clustered
         // fixture pins, that pair does not bind the statement this path
-        // generates. What bounds the set now is `check_stream_cap` and the
-        // rendered-SQL ceiling, both already in the tree.
+        // generates. What bounds the set now is the read's memory ceiling.
         // `transfer_overflow_mode` and `set_overflow_mode` are sent, as
         // `throw`: they are answer pins (#603 follow-up), and a mode with no
         // limit beside it bounds nothing.
@@ -613,7 +608,7 @@ mod tests {
             rollup_res_ns: 5_000_000_000,
             scan_budget_bytes: 1024,
             read_max_memory_bytes: TEST_READ_MEM,
-            max_streams: 100,
+            narrow_above_streams: 100,
             pipeline_scan_factor: 1,
             distributed: false,
             skip_unavailable_shards: false,
@@ -636,6 +631,17 @@ mod tests {
         }
     }
 
+    /// T8 (issue #999): a later page is sent the budget less the pages so
+    /// far; a spent budget sends nothing.
+    #[test]
+    fn the_next_page_is_sent_what_is_left_of_the_budget() {
+        assert_eq!(next_page_cap(0, 53_687_091_200), Some(53_687_091_200));
+        assert_eq!(next_page_cap(213_870, 53_687_091_200), Some(53_686_877_330));
+        assert_eq!(next_page_cap(199_999, 200_000), Some(1));
+        assert_eq!(next_page_cap(200_000, 200_000), None);
+        assert_eq!(next_page_cap(213_870, 200_000), None);
+    }
+
     /// Issue #133: the paging loop's termination guard still fires at the
     /// maximum config-accepted budget — `spent == budget` terminates
     /// (never issues a zero/unlimited remaining cap), one byte under
@@ -650,18 +656,22 @@ mod tests {
 
     /// Issue #35 acceptance criterion 2: the full-shape admission
     /// identity — `stage2`'s worst-case rendering (100,000 `u64::MAX`
-    /// fingerprint literals, the documented `DEFAULT_MAX_STREAMS` cap)
+    /// fingerprint literals, the documented `DEFAULT_NARROW_ABOVE_STREAMS`)
     /// fits comfortably under [`crate::querytext::MAX_QUERY_TEXT_BYTES`]
     /// while exceeding ClickHouse's 262,144-byte default — proving the
     /// raised setting is load-bearing, not vacuous.
     #[test]
-    fn stage2_at_default_max_streams_worst_case_fits_under_the_query_text_cap() {
+    fn stage2_at_default_narrow_above_streams_worst_case_fits_under_the_query_text_cap() {
         let fps: Vec<FpLiteral> = std::iter::repeat_n(
             Fingerprint::from_raw(u128::MAX).sql_literal(),
-            super::super::params::DEFAULT_MAX_STREAMS,
+            super::super::params::DEFAULT_NARROW_ABOVE_STREAMS,
         )
         .collect();
-        let sql = super::super::sql::stage2(&longest_tenant(), "log_streams", &fps);
+        let sql = super::super::sql::stage2(
+            &longest_tenant(),
+            "log_streams",
+            crate::logql::sql::StreamSet::Listed(&fps),
+        );
         let bytes = sql.len() as u64;
         assert!(
             bytes > 262_144,
@@ -698,7 +708,7 @@ mod tests {
     ) {
         let fps: Vec<FpLiteral> = std::iter::repeat_n(
             Fingerprint::from_raw(u128::MAX).sql_literal(),
-            super::super::params::DEFAULT_MAX_STREAMS,
+            super::super::params::DEFAULT_NARROW_ABOVE_STREAMS,
         )
         .collect();
         // 64-byte literals (`'` + 62 chars + `'`). Issue #286: minted, not
@@ -745,7 +755,7 @@ mod tests {
             &longest_tenant(),
             "log_samples",
             &services,
-            &fps,
+            crate::logql::sql::StreamSet::Listed(&fps),
             super::super::sql::TimeWindow {
                 start_ns: 0,
                 end_ns: i64::MAX,
@@ -770,7 +780,7 @@ mod tests {
             &longest_tenant(),
             "log_samples",
             &services,
-            &fps,
+            crate::logql::sql::StreamSet::Listed(&fps),
             super::super::sql::TimeWindow {
                 start_ns: 0,
                 end_ns: i64::MAX,
@@ -794,24 +804,6 @@ mod tests {
             "stage3_keyset envelope SQL is {bytes} B, expected < {}",
             crate::querytext::MAX_QUERY_TEXT_BYTES
         );
-    }
-
-    #[test]
-    fn exceeding_the_stream_cap_maps_to_stream_cap_not_scan_budget_bytes() {
-        let err = check_stream_cap(100_001, 100_000).unwrap_err();
-        match err {
-            ReadError::QueryTooBroad(TooBroadReason::StreamCap { count, cap }) => {
-                assert_eq!(count, 100_001);
-                assert_eq!(cap, 100_000);
-            }
-            other => panic!("expected QueryTooBroad(StreamCap), got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn a_count_at_or_below_the_cap_is_not_too_broad() {
-        assert!(check_stream_cap(100_000, 100_000).is_ok());
-        assert!(check_stream_cap(1, 100_000).is_ok());
     }
 
     #[test]

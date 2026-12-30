@@ -245,12 +245,6 @@ impl Limits<'_> {
     pub(super) fn text_cap(&self) -> u64 {
         self.text_cap
     }
-    /// P3b: whether `sql`, finished, fits a request with external tables
-    /// (P3a's limit). Not the planning cap: that models `max_query_size`,
-    /// and the form limit is below it.
-    pub(super) fn fits_with_tables(&self, sql: &str) -> bool {
-        sql.len() <= pulsus_clickhouse::TABLE_QUERY_TEXT_MAX
-    }
     /// The one `info()` refusal: so many `series` past the info cap.
     pub(super) fn info_bound(&self, series: u64) -> Option<TooBroadReason> {
         info_cardinality_bound(series, self.max_info_series())
@@ -2799,11 +2793,12 @@ impl MetricsEngine {
             droppable,
         } = &form.conditions;
         let tries = std::iter::once(with).chain(droppable.then_some(without));
-        let limits = self.limits();
-        // Each is dropped before the next is written.
+        // Each is dropped before the next is written. Its text is held to
+        // the limit of a request with external tables, which is below the
+        // planning cap.
         tries
             .map(|parts| form.render(parts.as_deref()))
-            .find(|statement| limits.fits_with_tables(statement.sql()))
+            .find(|statement| pulsus_clickhouse::fits_with_tables(statement.sql()))
             .map(Some)
             .ok_or(&NODE_TOO_LARGE)
     }

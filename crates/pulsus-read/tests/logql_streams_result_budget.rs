@@ -279,7 +279,6 @@ fn the_four_refusing_paths_are_the_whole_branch_set() {
         rollup_table: "log_metrics_5s",
         rollup_res_ns: 5_000_000_000,
         scan_budget_bytes: 50 * 1024 * 1024 * 1024,
-        max_streams: 100_000,
         pipeline_scan_factor: 10,
     };
     let mut seen: Vec<(bool, bool)> = Vec::new();

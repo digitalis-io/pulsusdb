@@ -1,0 +1,17 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule: { interval: weekly, day: monday }
+    groups: { cargo: { update-types: [minor, patch] } }
+    ignore:
+      # Held at =0.23.46 in Cargo.toml: rustls::crypto::ring::default_provider is deprecated since 0.23.48,
+      # called at 12 sites under crates/ (tests included); with 0.23.49 clippy -D warnings fails. Lift with that migration.
+      - dependency-name: rustls
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly, day: monday }
+    groups: { actions: { patterns: ["*"] } }
+  - package-ecosystem: docker
+    directories: ["/", "/deploy/e2e/profileql"]
+    schedule: { interval: weekly, day: monday }

@@ -845,8 +845,8 @@ measurement.
   `log_streams_idx` (`crates/pulsus-read/src/logql/sql.rs:709`), then reads `log_streams` and
   `log_samples` filtered on `fingerprint IN (…)` (`sql.rs:950`, `sql.rs:768`). Three statements; in
   the core's terms that is two source handoffs, but LogQL's compiler does not use `Cut`. Its seed is
-  the fingerprint list, bounded by `DEFAULT_MAX_STREAMS = 100_000`
-  (`crates/pulsus-read/src/logql/params.rs:124`).
+  stage 1's fingerprint list up to `DEFAULT_NARROW_ABOVE_STREAMS = 100_000`, past it the streams
+  with data in the window (`crates/pulsus-read/src/logql/params.rs:121`, issue #1025).
 - The TraceQL search response's root summary is read trace-wide with **no time bound**, and
   `TraceSearchResult.root` is not optional (`crates/pulsus-read/src/traces/exec.rs:276`,
   `crates/pulsus-read/src/traces/search_sql.rs:596`). The seed is the winners' trace ids, bounded
@@ -974,7 +974,7 @@ core builds carries either today.
 compiler, separate from the core (owner decision, #507). Its page loop is
 `StreamsPlan::fetch_until_limit` (`crates/pulsus-read/src/logql/plan.rs:83`, set at `:1663` from
 `has_unpushed_dropping_stage`, `:1693`); when it is set the read is one statement per page through
-`stage3_keyset` (`crates/pulsus-read/src/logql/sql.rs:1132`) with
+`stage3_keyset` (`crates/pulsus-read/src/logql/sql.rs:1141`) with
 `scan_limit = result_limit × reader.logql_pipeline_scan_factor`. Whether a compiled LogQL filter
 lets the request's limit into the statement is decided in `plan.rs`; §2.7.7's `Fidelity` does not
 reach it. §7.1's `Limit` row reads that decision in the model's terms, as analysis.
@@ -1012,8 +1012,8 @@ decision point.
 2. **A part may not be seeded by a value our own engine computed per row.** Under the cost model
    (§9.1) such a seed crosses the metered hop twice and its size grows with the rows read. **Every
    admissible seed is bounded by a plan-time constant** — the request `limit`,
-   `reader.traceql_max_candidates`, `BATCH_TRACES`; LogQL's own compiler bounds its fingerprint seed
-   by `DEFAULT_MAX_STREAMS` in the same way, outside the core — and `L::handoff_bound` returning `None` is what
+   `reader.traceql_max_candidates`, `BATCH_TRACES`; LogQL's own compiler, outside the core, seeds with stage 1's
+   set up to `DEFAULT_NARROW_ABOVE_STREAMS`, past it the streams with data in the window (issue #1025) — and `L::handoff_bound` returning `None` is what
    refuses the cut. This is what stops a plan from shipping rewritten lines back to the database
    after a stage that rewrites the line.
 3. **A predicate that engages no index does not cut and is not declined.** §2.7.5 measures why.
@@ -1664,7 +1664,7 @@ The rule §3.1 states for TraceQL is not a TraceQL rule: **for every payload the
 rejects, the rejection governs and the disposition below is unreachable.** `ReadError::PipelineInvalid`
 maps to **`400`** with `Content-Type: text/plain; charset=utf-8` and `X-Content-Type-Options: nosniff`
 (`crates/pulsus-server/src/logs_api/error.rs:212`, `:147-157`); the body is the bare reason
-(`crates/pulsus-read/src/logql/error.rs:772-773`).
+(`crates/pulsus-read/src/logql/error.rs:755-756`).
 
 **How this table is derived, because the previous one was transcribed and missed two rejections a
 user can reach today.** The enumeration is over a literal scope: **every `ReadError::` construction
@@ -5545,16 +5545,16 @@ The block below, tables and sentences alike, is rendered from the two citation d
 | of those, citing a bare basename | 470 |
 | of those, written as a continuation of a citation earlier in the paragraph | 65 |
 | of those continuations, on a later line than the citation they continue | 26 |
-| `(document, token)` pairs the rule resolves | 257 |
-| occurrences those resolved pairs cover | 352 |
-| `(document, token)` pairs it cannot resolve | 191 |
-| occurrences those frozen pairs cover | 298 |
-| resolved rows anchored on a token the citing prose prints | 140 |
+| `(document, token)` pairs the rule resolves | 258 |
+| occurrences those resolved pairs cover | 353 |
+| `(document, token)` pairs it cannot resolve | 190 |
+| occurrences those frozen pairs cover | 297 |
+| resolved rows anchored on a token the citing prose prints | 141 |
 | resolved rows anchored on a snapshot of the cited line | 117 |
 
 | reason it cannot be resolved | pairs | what it means |
 |---|---|---|
-| `ambiguous_basename` | 82 | the basename matches several tracked files and the citing line prints no identifier that separates them |
+| `ambiguous_basename` | 81 | the basename matches several tracked files and the citing line prints no identifier that separates them |
 | `not_a_tracked_file` | 109 | the citation names a file the tree does not hold: a throwaway probe that was never committed, which §10 records deliberately, a file of the previous search engine that #602 part 2c-2b deleted, or a file of the previous metrics and graph SQL that #602 part 3a deleted |
 
 | the reviewed verdict on a fallback disagreement | cases |
@@ -5568,7 +5568,7 @@ The block below, tables and sentences alike, is rendered from the two citation d
 | `prose` | a token the citing prose prints, so the claim and its evidence are reviewable side by side |
 | `line` | a snapshot of the cited line, taken because the citing prose prints no such token: it detects the line moving or changing and cannot show the citation means the right thing |
 
-Of the 650 citation occurrences the five artefacts make, 470 name a bare basename and 65 are written as a continuation of a citation earlier on the same line. The rule resolves 257 `(document, token)` pairs covering 352 occurrences, and cannot resolve 191 covering 298. Of the resolved rows, 140 are anchored on a token the citing prose prints and 117 on a snapshot of the cited line.
+Of the 650 citation occurrences the five artefacts make, 470 name a bare basename and 65 are written as a continuation of a citation earlier on the same line. The rule resolves 258 `(document, token)` pairs covering 353 occurrences, and cannot resolve 190 covering 297. Of the resolved rows, 141 are anchored on a token the citing prose prints and 117 on a snapshot of the cited line.
 
 The language fallback and the anchor rule disagree on 0 citations, all of them read one at a time. 0 are citations where the fallback answers a file the citing prose does not describe, which is why it is not applied.
 

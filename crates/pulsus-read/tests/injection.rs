@@ -25,7 +25,6 @@ fn ctx() -> PlanCtx<'static> {
         rollup_table: "log_metrics_5s",
         rollup_res_ns: 5_000_000_000,
         scan_budget_bytes: 50 * 1024 * 1024 * 1024,
-        max_streams: 100_000,
         pipeline_scan_factor: 10,
     }
 }
@@ -252,7 +251,7 @@ fn stage3_with_an_injection_payload_in_the_line_filter_keeps_the_statement_well_
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         "log_samples",
         &[literal("checkout")],
-        &[Fingerprint::from_raw(1).sql_literal()],
+        pulsus_read::logql::sql::StreamSet::Listed(&[Fingerprint::from_raw(1).sql_literal()]),
         TimeWindow {
             start_ns: START_NS,
             end_ns: END_NS,

@@ -55,7 +55,9 @@ metrics-exporter-prometheus = { version = "0.16", default-features = false }
 # via the `[patch.crates-io]` entry below; every `clickhouse::...` import path
 # and the feature set here are unchanged.
 clickhouse = { version = "0.15", features = ["futures03"] }
-rustls = { version = "0.23", features = ["ring"] }
+# Held: rustls::crypto::ring::default_provider is deprecated since 0.23.48 and called at 12
+# sites under crates/ (tests included); with 0.23.49 clippy -D warnings fails. Lift with that migration.
+rustls = { version = "=0.23.46", features = ["ring"] }
 rustls-pki-types = "1"
 hyper-rustls = { version = "0.27", features = ["ring", "http1", "http2"] }
 webpki-roots = "1"

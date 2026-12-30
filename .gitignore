@@ -45,3 +45,6 @@ deploy/charts/pulsusdb/tests/bdd/.kubeconfig-*
 codex.pid
 .cargo/config.toml
 AGENT.md
+
+# security scan results (ci/security/scan-source.sh)
+/out/

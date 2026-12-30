@@ -31,6 +31,9 @@ mod tls_tests;
 /// Issue #989 step P3a: the longest finished query a read with external
 /// tables carries.
 pub use clickhouse::EXTERNAL_TABLES_QUERY_MAX as TABLE_QUERY_TEXT_MAX;
+/// Whether a finished query fits a read with external tables: at most
+/// [`TABLE_QUERY_TEXT_MAX`] bytes. Every path that chooses tables asks it.
+pub use clickhouse::fits_with_external_tables as fits_with_tables;
 pub use client::{ChClient, ChRow, ChRowStream, Row, WithheldStatement};
 pub use config::{
     ChConnConfig, ChEndpoint, ChProto, ConsistencyConfig, ReadSpread, ResolvedEndpoint,
@@ -53,4 +56,13 @@ mod stub_server;
 mod tests {
     #[test]
     fn crate_compiles() {}
+
+    /// A finished query of 131,072 bytes fits a read with external tables;
+    /// one byte more does not.
+    #[test]
+    fn a_query_at_the_limit_fits_with_tables_and_one_byte_over_does_not() {
+        let query = "x".repeat(131_073);
+        assert!(super::fits_with_tables(&query[..131_072]));
+        assert!(!super::fits_with_tables(&query));
+    }
 }

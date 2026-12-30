@@ -100,6 +100,17 @@ expect_fail A8 "binary is not built for $OTHER" \
     env PKG_ARCH="$OTHER" ARCHIVE_NAME="pulsusdb-1.2.3-rc.1-linux-$OTHER" STUB_VERSION_LINE="$GOOD" "$ROOT/packaging/archive.sh" check
 cd "$ROOT"
 
+# --- release.yml: the packages job runs each script after what it reads ---
+# archive.sh check reads out/pulsusdb_<version>_<arch>.deb (A5 above), which the nfpm step writes, so it
+# must run after that step; archive.sh build reads only dist/pulsusdb, which the binary step writes.
+# The step order is read from the job itself (yq, on GitHub's Ubuntu runners).
+order() { yq '.jobs.packages.steps[] | (.run // "")' "$ROOT/.github/workflows/release.yml" |
+          awk -v want="$1" '!n && index($0, want) { n = NR } END { print n }'; }
+nfpm="$(order 'packaging/nfpm.yaml')"; check="$(order 'packaging/archive.sh check')"
+build="$(order 'packaging/archive.sh build')"; binary="$(order 'packaging/build-binary.sh')"
+expect_ok O1 test -n "$nfpm" -a -n "$check" -a "${check:-0}" -gt "${nfpm:-0}"
+expect_ok O2 test -n "$build" -a -n "$binary" -a "${build:-0}" -gt "${binary:-0}"
+
 # --- release-assets.sh ----------------------------------------------------
 assets() {
     A="$T/assets"; rm -rf "$A"; mkdir -p "$A"
@@ -117,5 +128,12 @@ assets; echo x > "$A/pulsusdb_0.0.0~smoketest_amd64.deb"
 expect_fail R3 "ending in _amd64.deb" "$ROOT/packaging/release-assets.sh" "$A"
 assets; echo x > "$A/notes.txt"
 expect_fail R4 "want 6 entries, found 7" "$ROOT/packaging/release-assets.sh" "$A"
+# the asset list and the architectures follow .github/release-targets.json: a copy declaring one target
+mkdir -p "$T/one/packaging" "$T/one/.github"; cp "$ROOT/packaging/release-assets.sh" "$ROOT/packaging/release-env.sh" "$T/one/packaging/"
+printf '[ { "arch": "riscv64", "rpm_arch": "riscv64", "runner": "x" } ]\n' > "$T/one/.github/release-targets.json"
+A="$T/one/a"; mkdir -p "$A"; for f in pulsusdb_1.2.3_riscv64.deb pulsusdb-1.2.3-1.riscv64.rpm pulsusdb-1.2.3-linux-riscv64.tar.gz; do echo "$f" > "$A/$f"; done
+expect_ok R5 "$T/one/packaging/release-assets.sh" "$A"
+expect_ok R6 test "$(GITHUB_REF_NAME=v1 "$T/one/packaging/release-env.sh" riscv64 | grep PKG_ARCH)" = PKG_ARCH=riscv64
+expect_fail R7 "unsupported arch" env GITHUB_REF_NAME=v1 "$T/one/packaging/release-env.sh" amd64
 
 echo "release packaging self-test: $pass cases passed"

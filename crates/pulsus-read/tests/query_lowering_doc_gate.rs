@@ -130,7 +130,7 @@ fn maximal_shape() -> PlanShape {
                     from: vec![0],
                     bound: BoundShape {
                         kind: "constant",
-                        name: Some("DEFAULT_MAX_STREAMS"),
+                        name: Some("DEFAULT_NARROW_ABOVE_STREAMS"),
                         value: 100_000,
                     },
                 }),

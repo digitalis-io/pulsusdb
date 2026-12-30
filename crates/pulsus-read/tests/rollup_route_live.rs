@@ -204,7 +204,7 @@ fn engine(client: ChClient, db: &str, rollup_res_ns: u64) -> LogQlEngine {
             patterns_table: "log_patterns".to_string(),
             rollup_res_ns,
             scan_budget_bytes: 50 * 1024 * 1024 * 1024,
-            max_streams: 100_000,
+            narrow_above_streams: 100_000,
             pipeline_scan_factor: 10,
             distributed: false,
         },

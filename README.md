@@ -1,5 +1,7 @@
 # PulsusDB
 
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/digitalis-io/pulsusdb/badge)](https://scorecard.dev/viewer/?uri=github.com/digitalis-io/pulsusdb)
+
 **PulsusDB** is a lightweight, all-in-one observability database for **logs, metrics, traces, and profiles**, written in **Rust** and backed by **ClickHouse**.
 
 Ship everything through the **OpenTelemetry Collector**, query with the languages you already know — no query languages to relearn, no lock-in.
