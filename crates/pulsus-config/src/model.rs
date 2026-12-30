@@ -637,6 +637,7 @@ pub struct ReaderConfig {
     /// ClickHouse's *unlimited* sentinel). Default 8 GiB — the value the
     /// sliding range read already shipped before this knob existed.
     pub logql_read_max_memory_bytes: u64,
+    pub logql_max_entries_limit: u32,
     /// Issue #398: the same per-query memory ceiling on every **PromQL**
     /// read (including the background label-cache refresh sweep, which
     /// keeps its warn-and-serve-the-last-good-snapshot behaviour). Breach
@@ -768,6 +769,7 @@ impl Default for ReaderConfig {
             // so the default is behaviourally unchanged there and merely
             // extended to every other read.
             logql_read_max_memory_bytes: 8 * 1024 * 1024 * 1024,
+            logql_max_entries_limit: 0,
             promql_read_max_memory_bytes: 8 * 1024 * 1024 * 1024,
             traceql_read_max_memory_bytes: 8 * 1024 * 1024 * 1024,
             query_eval_concurrency: 256,

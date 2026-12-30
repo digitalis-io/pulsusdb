@@ -4488,3 +4488,52 @@ SQL:
             });
     }
 }
+
+/// Issue #1025: `reader.logql_max_entries_limit` holds a log query's
+/// `limit`, and a metric query, which returns no log lines, is answered the
+/// same whatever its `limit`.
+#[tokio::test]
+async fn a_metric_query_ignores_limit_and_a_log_query_obeys_the_setting() {
+    if !should_run() {
+        eprintln!("skipping: set PULSUS_TEST_CLICKHOUSE=1 (see module docs)");
+        return;
+    }
+    let db = &pulsus_testkit::test_db("pulsus_logs_api_it_entries_limit");
+    let port = 31_214;
+    let (_guard, _client, base_ns) =
+        setup_env(db, port, &[("PULSUS_LOGQL_MAX_ENTRIES_LIMIT", "3")]).await;
+    let start = (base_ns - 600_000_000_000).to_string();
+    let end = (base_ns + 1_000_000_000).to_string();
+    let ask = |query: &str, limit: Option<&str>| {
+        let mut params = vec![
+            ("query", query),
+            ("start", start.as_str()),
+            ("end", end.as_str()),
+            ("step", "60"),
+        ];
+        params.extend(limit.map(|limit| ("limit", limit)));
+        http_get(port, &q("/api/logs/v1/query_range", &params)).expect("query_range reachable")
+    };
+
+    let graph = r#"sum(count_over_time({service_name="checkout"}[1h]))"#;
+    let limited = ask(graph, Some("10000"));
+    assert_eq!(limited.status, 200, "{}", limited.body);
+    let unlimited = ask(graph, None);
+    assert_eq!(unlimited.status, 200, "{}", unlimited.body);
+    let series = &json(&limited)["data"]["result"];
+    assert_eq!(series, &json(&unlimited)["data"]["result"]);
+    assert!(
+        series.as_array().is_some_and(|series| !series.is_empty()),
+        "{}",
+        limited.body
+    );
+
+    let logs = r#"{service_name="checkout"}"#;
+    for limit in [Some("3"), None] {
+        let res = ask(logs, limit);
+        assert_eq!(res.status, 200, "{limit:?}: {}", res.body);
+        assert_eq!(json(&res)["data"]["stats"]["entries"], 3, "{limit:?}");
+    }
+    let refused = ask(logs, Some("4"));
+    assert_eq!(refused.status, 400, "{}", refused.body);
+}

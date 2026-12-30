@@ -379,7 +379,11 @@ async fn query_range_impl(
         end_ns.saturating_sub(start_ns) / 1_000_000,
         i64::try_from(step_ns / 1_000_000).unwrap_or(i64::MAX),
     );
-    let limit = params::parse_limit(params::get(&pairs, "limit"))?;
+    let limit = params::query_limit(
+        params::get(&pairs, "limit"),
+        &expr,
+        state.config.reader.logql_max_entries_limit,
+    )?;
     let direction = params::parse_direction(params::get(&pairs, "direction"))?;
     let query_params = QueryParams {
         spec: QuerySpec::Range {
@@ -457,7 +461,11 @@ async fn query_impl(
         Some(v) => params::parse_ts(v)?,
         None => params::now_ns(),
     };
-    let limit = params::parse_limit(params::get(&pairs, "limit"))?;
+    let limit = params::query_limit(
+        params::get(&pairs, "limit"),
+        &expr,
+        state.config.reader.logql_max_entries_limit,
+    )?;
     let direction = params::parse_direction(params::get(&pairs, "direction"))?;
     let query_params = QueryParams {
         spec: QuerySpec::Instant { at_ns },
@@ -792,6 +800,7 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::RwLock;
 
+    use super::super::detected::{detected_field_values, detected_fields};
     use crate::app::BuildInfo;
     use crate::ingest::{MetricWriterSink, TraceWriterSink, WriterSink};
 
@@ -1268,14 +1277,71 @@ mod tests {
 
     #[tokio::test]
     async fn query_range_limit_above_the_cap_is_400() {
-        let res = query_range(
-            State(test_state()),
-            HeaderMap::new(),
-            RawQuery(Some(r#"query={app="x"}&limit=5001"#.to_string())),
-        )
-        .await;
-        let (status, _body) = status_and_body(res).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        for route in ["query_range", "query"] {
+            let (status, body) = ask(route, test_state(), r#"query={app="x"}&limit=5001"#).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{route}: {body}");
+            assert_eq!(
+                body,
+                "max entries limit per query exceeded, limit > max_entries_limit_per_query \
+                 (5001 > 5000)",
+                "{route}"
+            );
+        }
+    }
+
+    /// `raw` sent to one of the four routes that read the entries limit.
+    async fn ask(route: &str, state: AppState, raw: &str) -> (StatusCode, String) {
+        let raw = RawQuery(Some(raw.to_string()));
+        let headers = HeaderMap::new();
+        let res = match route {
+            "query_range" => query_range(State(state), headers, raw).await,
+            "query" => query(State(state), headers, raw).await,
+            "detected_fields" => detected_fields(State(state), headers, raw).await,
+            "detected_field_values" => {
+                detected_field_values(State(state), Path("level".to_string()), headers, raw).await
+            }
+            other => panic!("no route {other}"),
+        };
+        status_and_body(res).await
+    }
+
+    /// Issue #1025: a metric query returns no log lines, so no `limit` is
+    /// too large for it. With no database, `503` shows the parameters were
+    /// accepted; the live suite checks the answer.
+    #[tokio::test]
+    async fn a_metric_query_is_answered_at_any_limit() {
+        for route in ["query_range", "query"] {
+            let raw = r#"query=sum(rate({app="x"}[5m]))&limit=10000"#;
+            let (status, body) = ask(route, test_state(), raw).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{route}: {body}");
+        }
+    }
+
+    /// Issue #1025: each of the four routes admits what
+    /// `reader.logql_max_entries_limit` allows and refuses one more. This
+    /// covers admission only: `503` is the missing database.
+    #[tokio::test]
+    async fn the_logs_routes_read_the_configured_entries_limit() {
+        let mut config = Config::default();
+        config.reader.logql_max_entries_limit = 7000;
+        let state = AppState {
+            config: Arc::new(config),
+            ..test_state()
+        };
+        for (route, param) in [
+            ("query_range", "limit"),
+            ("query", "limit"),
+            ("detected_fields", "line_limit"),
+            ("detected_field_values", "line_limit"),
+        ] {
+            let raw = format!(r#"query={{app="x"}}&{param}=7000"#);
+            let (status, body) = ask(route, state.clone(), &raw).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{route}: {body}");
+            let raw = format!(r#"query={{app="x"}}&{param}=7001"#);
+            let (status, body) = ask(route, state.clone(), &raw).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{route}: {body}");
+            assert!(body.ends_with("(7001 > 7000)"), "{route}: {body}");
+        }
     }
 
     /// **Issue #406 inverted this test.** It used to assert that

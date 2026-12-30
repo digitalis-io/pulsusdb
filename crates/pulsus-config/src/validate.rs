@@ -482,6 +482,10 @@ pub const TRACEQL_MAX_DEPTH_CEILING: u64 = 10_000;
 /// 8 GiB default (512 GiB, the power-of-two byte analogue).
 pub const LOGQL_READ_MAX_MEMORY_BYTES_CEILING: u64 = 512 * 1024 * 1024 * 1024;
 
+/// `reader.logql_max_entries_limit` (issue #1025): the most log lines a
+/// request may ask for. The range of `reader.tail_max_fetch_limit`.
+pub const LOGQL_MAX_ENTRIES_LIMIT_CEILING: u32 = 5_000_000;
+
 /// `reader.promql_read_max_memory_bytes` (issue #398) — the PromQL
 /// surface's twin of [`LOGQL_READ_MAX_MEMORY_BYTES_CEILING`], same value
 /// and the same zero-is-unlimited rejection.
@@ -2123,6 +2127,29 @@ mod tests {
             |c, v| c.reader.logql_read_max_memory_bytes = v,
             u64::MAX,
             LOGQL_READ_MAX_MEMORY_BYTES_CEILING,
+        );
+    }
+
+    /// Issue #1025: 5000 by default; zero would leave no accepted `limit`
+    /// for a log query, so it is refused as the other reader settings are.
+    #[test]
+    fn logql_max_entries_limit_is_5000_rejects_zero_and_accepts_the_max() {
+        assert_eq!(Config::default().reader.logql_max_entries_limit, 5_000);
+        let mut cfg = Config::default();
+        cfg.reader.logql_max_entries_limit = 0;
+        match validate(&cfg) {
+            Err(ConfigError::Value { field, .. }) => {
+                assert_eq!(field, "reader.logql_max_entries_limit");
+            }
+            other => panic!("expected a Value error for zero, got {other:?}"),
+        }
+        assert_ceiling_boundary(
+            "reader.logql_max_entries_limit",
+            |cfg, value| {
+                cfg.reader.logql_max_entries_limit = u32::try_from(value).unwrap_or(u32::MAX)
+            },
+            u64::from(u32::MAX),
+            u64::from(LOGQL_MAX_ENTRIES_LIMIT_CEILING),
         );
     }
 

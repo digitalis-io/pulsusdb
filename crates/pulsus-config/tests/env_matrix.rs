@@ -528,6 +528,11 @@ const ROWS: &[Row] = &[
         check: |c| c.reader.logql_read_max_memory_bytes == 2_097_152,
     },
     Row {
+        var: "PULSUS_LOGQL_MAX_ENTRIES_LIMIT",
+        value: "777",
+        check: |cfg| cfg.reader.logql_max_entries_limit == 777,
+    },
+    Row {
         var: "PULSUS_PROMQL_READ_MAX_MEMORY_BYTES",
         value: "3145728",
         check: |c| c.reader.promql_read_max_memory_bytes == 3_145_728,

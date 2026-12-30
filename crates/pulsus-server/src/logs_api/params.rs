@@ -14,6 +14,7 @@
 
 use thiserror::Error;
 
+use pulsus_logql::Expr;
 use pulsus_read::{Direction, VolumeAggregateBy};
 
 /// Default `limit` when the param is absent (docs/api.md §2.1).
@@ -78,6 +79,10 @@ pub(crate) enum ParamError {
     InvalidLimit(String),
     #[error("'limit' {limit} exceeds the maximum of {max}")]
     LimitTooLarge { limit: u64, max: u32 },
+    /// Issue #1025: a log query asks for more lines than the setting allows.
+    #[allow(dead_code)]
+    #[error("'limit' {limit} exceeds the maximum of {max}")]
+    EntriesLimit { limit: u64, max: u32 },
     #[error("invalid 'direction' {0:?}: expected 'forward' or 'backward'")]
     InvalidDirection(String),
     #[error("invalid 'step' {raw:?}: {reason}")]
@@ -342,6 +347,11 @@ pub(crate) fn parse_limit(raw: Option<&str>) -> Result<u32, ParamError> {
     Ok(n as u32)
 }
 
+/// `limit` on `query_range` and `query`.
+pub(crate) fn query_limit(raw: Option<&str>, _expr: &Expr, _max: u32) -> Result<u32, ParamError> {
+    parse_limit(raw)
+}
+
 /// The volume `limit` (issue #169, docs/api.md §2.6): absent **or 0** →
 /// [`DEFAULT_LIMIT`] (the oracle's `volumeLimit` resets 0 to its default,
 /// unlike [`parse_limit`], where 0 is taken literally); above
@@ -444,7 +454,7 @@ pub(crate) const DEFAULT_FIELD_LIMIT: u32 = 1000;
 /// `detected-fields-limit-saturates-not-wraps` ledger row, which names
 /// both parameters and the different way each of ours avoids the wrap.
 /// Pinned by `parse_line_limit_matches_the_reference_atoi_surface`.
-pub(crate) fn parse_line_limit(raw: Option<&str>) -> Result<u32, ParamError> {
+pub(crate) fn parse_line_limit(raw: Option<&str>, _max: u32) -> Result<u32, ParamError> {
     let Some(text) = raw.filter(|s| !s.is_empty()) else {
         return Ok(DEFAULT_LINE_LIMIT);
     };
@@ -1767,26 +1777,100 @@ mod tests {
         assert!(matches!(err, ParamError::InvalidTimestamp(_)));
     }
 
-    #[test]
-    fn parse_limit_defaults_to_100() {
-        assert_eq!(parse_limit(None).unwrap(), DEFAULT_LIMIT);
+    /// `reader.logql_max_entries_limit`'s default.
+    const DEFAULT_MAX_ENTRIES: u32 = 5000;
+
+    fn parsed(query: &str) -> Expr {
+        pulsus_logql::parse(query).expect("parses")
     }
 
+    /// Issue #1025: a log query is held to the setting, whatever it is.
     #[test]
-    fn parse_limit_accepts_a_value_at_the_cap() {
-        assert_eq!(parse_limit(Some("5000")).unwrap(), 5000);
+    fn query_limit_holds_a_log_query_to_the_setting() {
+        let log = parsed(r#"{app="x"}"#);
+        for (raw, max, accepted) in [
+            ("4999", 5000, Some(4999)),
+            ("5000", 5000, Some(5000)),
+            ("5001", 5000, None),
+            ("7000", 7000, Some(7000)),
+            ("7001", 7000, None),
+        ] {
+            assert_entries(query_limit(Some(raw), &log, max), raw, max, accepted);
+        }
     }
 
+    /// The same values on the detected-fields routes' own parameter.
     #[test]
-    fn parse_limit_rejects_a_value_above_the_cap() {
-        let err = parse_limit(Some("5001")).unwrap_err();
+    fn line_limit_is_held_to_the_setting() {
+        for (raw, max, accepted) in [
+            ("4999", 5000, Some(4999)),
+            ("5000", 5000, Some(5000)),
+            ("5001", 5000, None),
+            ("7000", 7000, Some(7000)),
+            ("7001", 7000, None),
+        ] {
+            assert_entries(parse_line_limit(Some(raw), max), raw, max, accepted);
+        }
+    }
+
+    /// `accepted`, or [`ParamError::EntriesLimit`] naming `raw` and `max`.
+    fn assert_entries(got: Result<u32, ParamError>, raw: &str, max: u32, accepted: Option<u32>) {
+        match (got, accepted) {
+            (Ok(entries), Some(want)) => assert_eq!(entries, want, "{raw} at {max}"),
+            (Err(ParamError::EntriesLimit { limit, max: named }), None) => {
+                assert_eq!((limit.to_string().as_str(), named), (raw, max));
+            }
+            (got, _) => panic!("{raw} at {max}: expected {accepted:?}, got {got:?}"),
+        }
+    }
+
+    /// Issue #1025: a metric query returns no log lines, so its `limit` is
+    /// checked for being a number and not held to the setting.
+    #[test]
+    fn query_limit_does_not_hold_a_metric_query() {
+        let rate = parsed(r#"rate({app="x"}[5m])"#);
+        for raw in ["5001", "10000"] {
+            let got = query_limit(Some(raw), &rate, DEFAULT_MAX_ENTRIES);
+            assert!(got.is_ok(), "{raw}: {got:?}");
+        }
         assert!(matches!(
-            err,
-            ParamError::LimitTooLarge {
+            query_limit(Some("abc"), &rate, DEFAULT_MAX_ENTRIES),
+            Err(ParamError::InvalidLimit(_))
+        ));
+        let variants = parsed(r#"variants(count_over_time({app="x"}[5m])) of ({app="x"}[5m])"#);
+        let got = query_limit(Some("5001"), &variants, DEFAULT_MAX_ENTRIES);
+        assert!(got.is_ok(), "variants: {got:?}");
+    }
+
+    #[test]
+    fn an_absent_limit_is_100_or_the_setting_if_lower() {
+        let log = parsed(r#"{app="x"}"#);
+        for (max, want) in [(5000, 100), (50, 50)] {
+            assert_eq!(
+                query_limit(None, &log, max).unwrap(),
+                want,
+                "limit at {max}"
+            );
+            for raw in [None, Some("")] {
+                assert_eq!(
+                    parse_line_limit(raw, max).unwrap(),
+                    want,
+                    "line_limit {raw:?} at {max}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_entries_limit_message_is_the_references() {
+        assert_eq!(
+            ParamError::EntriesLimit {
                 limit: 5001,
                 max: 5000
             }
-        ));
+            .to_string(),
+            "max entries limit per query exceeded, limit > max_entries_limit_per_query (5001 > 5000)"
+        );
     }
 
     #[test]
@@ -1921,27 +2005,33 @@ mod tests {
 
     #[test]
     fn parse_line_limit_defaults_to_100_when_absent() {
-        assert_eq!(parse_line_limit(None).unwrap(), DEFAULT_LINE_LIMIT);
+        assert_eq!(
+            parse_line_limit(None, DEFAULT_MAX_ENTRIES).unwrap(),
+            DEFAULT_LINE_LIMIT
+        );
     }
 
     #[test]
     fn parse_line_limit_rejects_zero_and_non_numeric() {
         assert!(matches!(
-            parse_line_limit(Some("0")).unwrap_err(),
+            parse_line_limit(Some("0"), DEFAULT_MAX_ENTRIES).unwrap_err(),
             ParamError::InvalidLineLimit(_)
         ));
         assert!(matches!(
-            parse_line_limit(Some("abc")).unwrap_err(),
+            parse_line_limit(Some("abc"), DEFAULT_MAX_ENTRIES).unwrap_err(),
             ParamError::InvalidLineLimit(_)
         ));
     }
 
     #[test]
     fn parse_line_limit_accepts_the_cap_and_rejects_one_above_it() {
-        assert_eq!(parse_line_limit(Some("5000")).unwrap(), 5000);
+        assert_eq!(
+            parse_line_limit(Some("5000"), DEFAULT_MAX_ENTRIES).unwrap(),
+            5000
+        );
         assert!(matches!(
-            parse_line_limit(Some("5001")).unwrap_err(),
-            ParamError::LimitTooLarge {
+            parse_line_limit(Some("5001"), DEFAULT_MAX_ENTRIES).unwrap_err(),
+            ParamError::EntriesLimit {
                 limit: 5001,
                 max: 5000
             }
@@ -2013,7 +2103,10 @@ mod tests {
     /// 100 default on the reference.
     #[test]
     fn parse_line_limit_treats_an_empty_value_as_absent() {
-        assert_eq!(parse_line_limit(Some("")).unwrap(), DEFAULT_LINE_LIMIT);
+        assert_eq!(
+            parse_line_limit(Some(""), DEFAULT_MAX_ENTRIES).unwrap(),
+            DEFAULT_LINE_LIMIT
+        );
     }
 
     /// The accepted numeric-literal set is `strconv.Atoi`'s, established
@@ -2115,14 +2208,18 @@ mod tests {
         // ref: 200 (the response is identical for every accepted value —
         // `line_limit` is not echoed).
         for (raw, want) in [("1", 1_u32), ("+100", 100), ("007", 7), ("5000", 5000)] {
-            assert_eq!(parse_line_limit(Some(raw)).unwrap(), want, "{raw:?}");
+            assert_eq!(
+                parse_line_limit(Some(raw), DEFAULT_MAX_ENTRIES).unwrap(),
+                want,
+                "{raw:?}"
+            );
         }
 
         // ref: 400 `limit must be a positive value`.
         for raw in ["0", "-1", "00"] {
             assert!(
                 matches!(
-                    parse_line_limit(Some(raw)).unwrap_err(),
+                    parse_line_limit(Some(raw), DEFAULT_MAX_ENTRIES).unwrap_err(),
                     ParamError::InvalidLineLimit(_)
                 ),
                 "{raw:?}"
@@ -2133,7 +2230,7 @@ mod tests {
         for raw in [" 100", "1.5", "1_0", "abc", "9223372036854775808"] {
             assert!(
                 matches!(
-                    parse_line_limit(Some(raw)).unwrap_err(),
+                    parse_line_limit(Some(raw), DEFAULT_MAX_ENTRIES).unwrap_err(),
                     ParamError::InvalidLineLimit(_)
                 ),
                 "{raw:?}"
@@ -2145,8 +2242,8 @@ mod tests {
         for raw in ["5001", "50000", "4294967295"] {
             assert!(
                 matches!(
-                    parse_line_limit(Some(raw)).unwrap_err(),
-                    ParamError::LimitTooLarge { max: 5000, .. }
+                    parse_line_limit(Some(raw), DEFAULT_MAX_ENTRIES).unwrap_err(),
+                    ParamError::EntriesLimit { max: 5000, .. }
                 ),
                 "{raw:?}"
             );
@@ -2165,8 +2262,8 @@ mod tests {
         for raw in ["4294967296", "4294967396", "8589934692"] {
             assert!(
                 matches!(
-                    parse_line_limit(Some(raw)).unwrap_err(),
-                    ParamError::LimitTooLarge { max: 5000, .. }
+                    parse_line_limit(Some(raw), DEFAULT_MAX_ENTRIES).unwrap_err(),
+                    ParamError::EntriesLimit { max: 5000, .. }
                 ),
                 "{raw:?}"
             );
@@ -2192,20 +2289,20 @@ mod tests {
             ("4294967296", 4_294_967_296),
             ("9223372036854775807", 9_223_372_036_854_775_807),
         ] {
-            match parse_line_limit(Some(raw)).unwrap_err() {
-                ParamError::LimitTooLarge { limit, max } => {
+            match parse_line_limit(Some(raw), DEFAULT_MAX_ENTRIES).unwrap_err() {
+                ParamError::EntriesLimit { limit, max } => {
                     assert_eq!(limit, want, "{raw:?} must be reported as parsed");
-                    assert_eq!(max, MAX_LIMIT, "{raw:?}");
+                    assert_eq!(max, DEFAULT_MAX_ENTRIES, "{raw:?}");
                 }
-                other => panic!("{raw:?} must be LimitTooLarge, got {other:?}"),
+                other => panic!("{raw:?} must be EntriesLimit, got {other:?}"),
             }
         }
 
         for raw in [None, Some(""), Some("1"), Some("100"), Some("5000")] {
-            let got = parse_line_limit(raw).expect("accepted");
+            let got = parse_line_limit(raw, DEFAULT_MAX_ENTRIES).expect("accepted");
             assert!(
-                (1..=MAX_LIMIT).contains(&got),
-                "{raw:?} produced {got}, outside 1..={MAX_LIMIT}"
+                (1..=DEFAULT_MAX_ENTRIES).contains(&got),
+                "{raw:?} produced {got}, outside 1..={DEFAULT_MAX_ENTRIES}"
             );
         }
     }
@@ -2828,14 +2925,18 @@ mod tests {
     fn every_scalar_param_defaults_identically_whether_empty_or_absent() {
         let empty = parse_pairs("k=");
         let absent: Vec<(String, String)> = Vec::new();
+        let log = parsed(r#"{app="x"}"#);
 
         // ref: `?limit=` -> 200, 100 entries against a 150-entry stream
         // (`?limit=150` -> 150).
         assert_eq!(
-            parse_limit(get(&empty, "k")).unwrap(),
-            parse_limit(get(&absent, "k")).unwrap()
+            query_limit(get(&empty, "k"), &log, DEFAULT_MAX_ENTRIES).unwrap(),
+            query_limit(get(&absent, "k"), &log, DEFAULT_MAX_ENTRIES).unwrap()
         );
-        assert_eq!(parse_limit(get(&empty, "k")).unwrap(), DEFAULT_LIMIT);
+        assert_eq!(
+            query_limit(get(&empty, "k"), &log, DEFAULT_MAX_ENTRIES).unwrap(),
+            DEFAULT_LIMIT
+        );
 
         // ref: `/index/volume?limit=` -> 200, the `seriesvolume.DefaultLimit`
         // of 100 (`pkg/loghttp/query.go:723-739`, `volume.go:13`).
@@ -2878,11 +2979,11 @@ mod tests {
         // ref: `/detected_fields?line_limit=` -> 200, the 100 default
         // (issue #253's own measurement, re-pinned here through `get`).
         assert_eq!(
-            parse_line_limit(get(&empty, "k")).unwrap(),
-            parse_line_limit(get(&absent, "k")).unwrap()
+            parse_line_limit(get(&empty, "k"), DEFAULT_MAX_ENTRIES).unwrap(),
+            parse_line_limit(get(&absent, "k"), DEFAULT_MAX_ENTRIES).unwrap()
         );
         assert_eq!(
-            parse_line_limit(get(&empty, "k")).unwrap(),
+            parse_line_limit(get(&empty, "k"), DEFAULT_MAX_ENTRIES).unwrap(),
             DEFAULT_LINE_LIMIT
         );
 
