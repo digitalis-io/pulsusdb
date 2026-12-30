@@ -1068,24 +1068,33 @@ fn range_sql(plan: &TraceMetricsPlan, shape: &Shape, read: &Read, max_series: u6
             )
         }
         Some((dir, n)) => {
+            let held = if shape.dense {
+                "notEmpty(cells) AS held, "
+            } else {
+                ""
+            };
             let mut cells = format!(
-                "SELECT g, o, c.1 AS p, c.2 AS v, c.3 AS ex\nFROM ({ser})\nARRAY JOIN cells AS c{}",
+                "SELECT {held}g, o, c.1 AS p, c.2 AS v, c.3 AS ex\nFROM ({ser})\nARRAY JOIN cells AS c{}",
                 where_clause(&over)
             );
+            let mut kept: Vec<String> = Vec::new();
             if shape.dense {
+                // Issue #1095: over no rows, ClickHouse still fills `p`'s
+                // range, once, with every other column at its default. `held`
+                // sorts before `p`, so a filled row takes its series' `1`
+                // and those rows, of no series, are `0`.
                 cells = format!(
-                    "SELECT g, o, p, v, ex FROM ({cells})\nORDER BY g, o, p WITH FILL FROM 0 TO {}",
+                    "SELECT held, g, o, p, v, ex FROM ({cells})\nORDER BY held, g, o, p WITH FILL FROM 0 TO {}",
                     axis.points
                 );
+                kept.push("held = 1".to_string());
             }
-            let compared = shape
-                .compare("v")
-                .map(|c| format!("\nWHERE {c}"))
-                .unwrap_or_default();
+            kept.extend(shape.compare("v"));
+            let kept = where_clause(&kept);
             format!(
                 "SELECT 0 AS none, g, o, p, v, ex FROM (SELECT g, o, p, v, ex, \
                  row_number() OVER (PARTITION BY p ORDER BY v {dir}, g, o) AS r\n\
-                 FROM ({cells}){compared}) WHERE r <= {n}"
+                 FROM ({cells}){kept}) WHERE r <= {n}"
             )
         }
     };
