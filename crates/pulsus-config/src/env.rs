@@ -115,6 +115,7 @@ pub const ALL_ENV_VARS: &[&str] = &[
     "PULSUS_PROFILES_MAX_NODES_DEFAULT",
     "PULSUS_PROFILES_MAX_NODES_MAX",
     "PULSUS_LOGQL_READ_MAX_MEMORY_BYTES",
+    "PULSUS_LOGQL_MAX_ENTRIES_LIMIT",
     "PULSUS_PROMQL_READ_MAX_MEMORY_BYTES",
     "PULSUS_PROMQL_MAX_REPLICA_DELAY",
     "PULSUS_TRACEQL_READ_MAX_MEMORY_BYTES",
@@ -155,8 +156,8 @@ fn env_err(var: &str, msg: impl Into<String>) -> ConfigError {
     }
 }
 
-fn parse_bool(var: &str, v: &str) -> Result<bool, ConfigError> {
-    match v {
+fn parse_bool(var: &str, value: &str) -> Result<bool, ConfigError> {
+    match value {
         "true" | "1" => Ok(true),
         "false" | "0" => Ok(false),
         other => Err(env_err(
@@ -166,35 +167,40 @@ fn parse_bool(var: &str, v: &str) -> Result<bool, ConfigError> {
     }
 }
 
-fn parse_int<T>(var: &str, v: &str) -> Result<T, ConfigError>
+fn parse_int<T>(var: &str, value: &str) -> Result<T, ConfigError>
 where
     T: std::str::FromStr,
     T::Err: std::fmt::Display,
 {
-    v.parse()
-        .map_err(|e| env_err(var, format!("invalid integer {v:?}: {e}")))
+    value
+        .parse()
+        .map_err(|e| env_err(var, format!("invalid integer {value:?}: {e}")))
 }
 
 /// Parses one of the `Mode`/`LogLevel`/`ChProto`/`InsertMode`
 /// enums, whose `FromStr::Err` is just the valid-value list (e.g. `"one
 /// of: all, writer, reader"`) — this builds the single, complete
 /// error sentence.
-fn parse_enum<T>(var: &str, v: &str) -> Result<T, ConfigError>
+fn parse_enum<T>(var: &str, value: &str) -> Result<T, ConfigError>
 where
     T: std::str::FromStr<Err = String>,
 {
-    v.parse()
-        .map_err(|expected| env_err(var, format!("invalid value {v:?} (expected {expected})")))
+    value.parse().map_err(|expected| {
+        env_err(
+            var,
+            format!("invalid value {value:?} (expected {expected})"),
+        )
+    })
 }
 
-fn parse_dur(var: &str, v: &str) -> Result<HumanDuration, ConfigError> {
-    parse_duration(v)
+fn parse_dur(var: &str, value: &str) -> Result<HumanDuration, ConfigError> {
+    parse_duration(value)
         .map(HumanDuration)
         .map_err(|e| env_err(var, e.to_string()))
 }
 
-fn parse_size(var: &str, v: &str) -> Result<ByteSize, ConfigError> {
-    parse_bytes(v)
+fn parse_size(var: &str, value: &str) -> Result<ByteSize, ConfigError> {
+    parse_bytes(value)
         .map(ByteSize)
         .map_err(|e| env_err(var, e.to_string()))
 }
@@ -202,8 +208,9 @@ fn parse_size(var: &str, v: &str) -> Result<ByteSize, ConfigError> {
 /// Issue #311: an IANA zone name, resolved here so an unknown one fails
 /// startup naming the offending value — never a silent fallback to some
 /// other zone (which is the defect the setting exists to remove).
-fn parse_tz(var: &str, v: &str) -> Result<TemplateTimezone, ConfigError> {
-    v.parse()
+fn parse_tz(var: &str, value: &str) -> Result<TemplateTimezone, ConfigError> {
+    value
+        .parse()
         .map_err(|e: crate::timezone::UnknownTimezone| env_err(var, e.to_string()))
 }
 
@@ -565,6 +572,9 @@ pub fn apply_env(cfg: &mut Config) -> Result<(), ConfigError> {
     if let Some(v) = read("PULSUS_LOGQL_READ_MAX_MEMORY_BYTES") {
         cfg.reader.logql_read_max_memory_bytes =
             parse_int("PULSUS_LOGQL_READ_MAX_MEMORY_BYTES", &v)?;
+    }
+    if let Some(v) = read("PULSUS_LOGQL_MAX_ENTRIES_LIMIT") {
+        cfg.reader.logql_max_entries_limit = parse_int("PULSUS_LOGQL_MAX_ENTRIES_LIMIT", &v)?;
     }
     if let Some(v) = read("PULSUS_PROMQL_READ_MAX_MEMORY_BYTES") {
         cfg.reader.promql_read_max_memory_bytes =

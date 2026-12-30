@@ -379,7 +379,11 @@ async fn query_range_impl(
         end_ns.saturating_sub(start_ns) / 1_000_000,
         i64::try_from(step_ns / 1_000_000).unwrap_or(i64::MAX),
     );
-    let limit = params::parse_limit(params::get(&pairs, "limit"))?;
+    let limit = params::query_limit(
+        params::get(&pairs, "limit"),
+        &expr,
+        state.config.reader.logql_max_entries_limit,
+    )?;
     let direction = params::parse_direction(params::get(&pairs, "direction"))?;
     let query_params = QueryParams {
         spec: QuerySpec::Range {
@@ -457,7 +461,11 @@ async fn query_impl(
         Some(v) => params::parse_ts(v)?,
         None => params::now_ns(),
     };
-    let limit = params::parse_limit(params::get(&pairs, "limit"))?;
+    let limit = params::query_limit(
+        params::get(&pairs, "limit"),
+        &expr,
+        state.config.reader.logql_max_entries_limit,
+    )?;
     let direction = params::parse_direction(params::get(&pairs, "direction"))?;
     let query_params = QueryParams {
         spec: QuerySpec::Instant { at_ns },
@@ -792,6 +800,7 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::RwLock;
 
+    use super::super::detected::{detected_field_values, detected_fields};
     use crate::app::BuildInfo;
     use crate::ingest::{MetricWriterSink, TraceWriterSink, WriterSink};
 
@@ -833,7 +842,7 @@ mod tests {
     /// against the digest-pinned reference, 20/20 on both stores.
     #[test]
     fn preserve_vector_order_reads_the_whole_ast_and_only_at_instant() {
-        const X: &str = r#"sum by (svc) (count_over_time({app="x"}[5m]))"#;
+        const GROUPED_COUNT: &str = r#"sum by (svc) (count_over_time({app="x"}[5m]))"#;
         let instant = QuerySpec::Instant { at_ns: 1_000 };
         let range = QuerySpec::Range {
             start_ns: 0,
@@ -841,12 +850,12 @@ mod tests {
             step_ns: 100,
         };
         for query in [
-            format!(r#"label_replace(sort({X}), "tag", "$1", "svc", "(.*)")"#),
-            format!(r#"label_replace(sort_desc({X}), "tag", "$1", "svc", "(.*)")"#),
-            format!("sort({X}) * 1"),
-            format!("sort_desc({X}) * 1"),
-            format!("sort({X}) + on(svc) ({X} * 0)"),
-            format!("sort_desc({X}) + on(svc) ({X} * 0)"),
+            format!(r#"label_replace(sort({GROUPED_COUNT}), "tag", "$1", "svc", "(.*)")"#),
+            format!(r#"label_replace(sort_desc({GROUPED_COUNT}), "tag", "$1", "svc", "(.*)")"#),
+            format!("sort({GROUPED_COUNT}) * 1"),
+            format!("sort_desc({GROUPED_COUNT}) * 1"),
+            format!("sort({GROUPED_COUNT}) + on(svc) ({GROUPED_COUNT} * 0)"),
+            format!("sort_desc({GROUPED_COUNT}) + on(svc) ({GROUPED_COUNT} * 0)"),
         ] {
             let expr = pulsus_logql::parse(&query).expect("parses");
             assert!(preserve_vector_order(&instant, &expr), "instant: {query}");
@@ -857,7 +866,8 @@ mod tests {
         }
         // The negative the whole design turns on: a vector aggregation
         // over a sort would put our own `HashMap` walk on the wire.
-        let nested = pulsus_logql::parse(&format!("sum by (svc) (sort({X}))")).expect("parses");
+        let nested =
+            pulsus_logql::parse(&format!("sum by (svc) (sort({GROUPED_COUNT}))")).expect("parses");
         assert!(!preserve_vector_order(&instant, &nested));
         assert!(!preserve_vector_order(&range, &nested));
     }
@@ -1013,16 +1023,17 @@ mod tests {
     /// `query_range` would carry.
     #[tokio::test]
     async fn over_cap_leafless_vector_range_maps_to_422() {
-        const S: i64 = 1_000_000_000; // 1s
+        const SECOND_NS: i64 = 1_000_000_000; // 1s
         // 11_001 step INTERVALS over `[0, 11001s]` at a 1s step > the 11000
         // cap (issue #227 review round 7, finding 1: exactly 11_000
         // intervals — 11_001 grid points — is SERVED, matching the
         // reference's `(end-start)/step > 11000` rule).
         let window = pulsus_read::logql::GridWindow {
             start_ns: 0,
-            end_ns: 11_001 * S,
+            end_ns: 11_001 * SECOND_NS,
             step_ns: Some(
-                pulsus_read::logql::validate_duration_ns(S as u64, "step").expect("valid step"),
+                pulsus_read::logql::validate_duration_ns(SECOND_NS as u64, "step")
+                    .expect("valid step"),
             ),
         };
         let err = pulsus_read::logql::materialize_vector_lit(0.0, &window)
@@ -1073,12 +1084,12 @@ mod tests {
     #[tokio::test]
     async fn query_range_over_the_11000_resolution_is_400_with_lokis_message() {
         // (0, 11001s] at a 1s step = 11001 intervals > 11000.
-        let q = "query=count_over_time(%7Bapp%3D%22a%22%7D%5B5m%5D)\
+        let raw_query = "query=count_over_time(%7Bapp%3D%22a%22%7D%5B5m%5D)\
                  &start=0&end=11001000000000&step=1s";
         let res = query_range(
             State(test_state()),
             HeaderMap::new(),
-            RawQuery(Some(q.to_string())),
+            RawQuery(Some(raw_query.to_string())),
         )
         .await;
         let (status, body) = status_and_body(res).await;
@@ -1098,12 +1109,12 @@ mod tests {
     #[tokio::test]
     async fn query_range_at_exactly_the_11000_resolution_passes_the_request_guard() {
         // (end - start) / step == 11000 exactly (0 → 11000s at a 1s step).
-        let q = "query=count_over_time(%7Bapp%3D%22a%22%7D%5B5m%5D)\
+        let raw_query = "query=count_over_time(%7Bapp%3D%22a%22%7D%5B5m%5D)\
                  &start=0&end=11000000000000&step=1s";
         let res = query_range(
             State(test_state()),
             HeaderMap::new(),
-            RawQuery(Some(q.to_string())),
+            RawQuery(Some(raw_query.to_string())),
         )
         .await;
         let (status, body) = status_and_body(res).await;
@@ -1137,13 +1148,18 @@ mod tests {
     /// parameter parsing and the resolution guard.
     #[tokio::test]
     async fn query_range_across_the_widest_admissible_span_passes_the_request_guard() {
-        let q = format!(
+        let raw_query = format!(
             "query=count_over_time(%7Bapp%3D%22a%22%7D%5B5m%5D)\
              &start={}&end={}&step=1000000s",
             0,
             pulsus_logql::MAX_QUERY_SPAN_NS
         );
-        let res = query_range(State(test_state()), HeaderMap::new(), RawQuery(Some(q))).await;
+        let res = query_range(
+            State(test_state()),
+            HeaderMap::new(),
+            RawQuery(Some(raw_query)),
+        )
+        .await;
         let (status, body) = status_and_body(res).await;
         assert_eq!(
             status,
@@ -1163,11 +1179,11 @@ mod tests {
     /// the read-crate's `a_100_year_step_the_reference_serves_is_served`.
     #[tokio::test]
     async fn query_range_with_a_100_year_step_passes_the_request_guard() {
-        let q = "query=vector(1)&start=0&end=0&step=3153600000s";
+        let raw_query = "query=vector(1)&start=0&end=0&step=3153600000s";
         let res = query_range(
             State(test_state()),
             HeaderMap::new(),
-            RawQuery(Some(q.to_string())),
+            RawQuery(Some(raw_query.to_string())),
         )
         .await;
         let (status, body) = status_and_body(res).await;
@@ -1191,21 +1207,21 @@ mod tests {
     /// sides of the fence: aligned, unaligned, and saturated.
     #[tokio::test]
     async fn engine_grid_guard_agrees_with_the_request_guard_at_every_fence_case() {
-        const S: i64 = 1_000_000_000; // 1s step
+        const SECOND_NS: i64 = 1_000_000_000; // 1s step
         const BIG: u64 = 1_000_000_000_000_000; // 1_000_000s step
-        let step = S as u64;
+        let step = SECOND_NS as u64;
         // floor(i64::MAX/11_001): the largest step whose SATURATED
         // full-domain span counts 11_001 intervals (reject); +1ns admits.
         let sat_reject = (i64::MAX / 11_001) as u64;
         // (start, end, step, expect-admitted)
         let cases: &[(i64, i64, u64, bool)] = &[
-            (0, 10_999 * S, step, true),         // one interval under
-            (0, 11_000 * S, step, true),         // exactly at the fence
-            (0, 11_001 * S, step, false),        // one interval over
-            (0, 11_000 * S + S / 2, step, true), // step does not divide the span
-            (0, 11_001 * S - 1, step, true),     // 1ns under the rejecting interval
-            (7, 7 + 11_000 * S, step, true),     // unaligned start, at the fence
-            (7, 7 + 11_001 * S, step, false),    // unaligned start, over
+            (0, 10_999 * SECOND_NS, step, true),  // one interval under
+            (0, 11_000 * SECOND_NS, step, true),  // exactly at the fence
+            (0, 11_001 * SECOND_NS, step, false), // one interval over
+            (0, 11_000 * SECOND_NS + SECOND_NS / 2, step, true), // step does not divide the span
+            (0, 11_001 * SECOND_NS - 1, step, true), // 1ns under the rejecting interval
+            (7, 7 + 11_000 * SECOND_NS, step, true), // unaligned start, at the fence
+            (7, 7 + 11_001 * SECOND_NS, step, false), // unaligned start, over
             // Round 8: the saturated extreme — the true 2^64-1 ns span
             // counts 18_446 intervals, but the reference's saturated span
             // (i64::MAX ns) counts 9_223 → SERVED.
@@ -1268,14 +1284,71 @@ mod tests {
 
     #[tokio::test]
     async fn query_range_limit_above_the_cap_is_400() {
-        let res = query_range(
-            State(test_state()),
-            HeaderMap::new(),
-            RawQuery(Some(r#"query={app="x"}&limit=5001"#.to_string())),
-        )
-        .await;
-        let (status, _body) = status_and_body(res).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        for route in ["query_range", "query"] {
+            let (status, body) = ask(route, test_state(), r#"query={app="x"}&limit=5001"#).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{route}: {body}");
+            assert_eq!(
+                body,
+                "max entries limit per query exceeded, limit > max_entries_limit_per_query \
+                 (5001 > 5000)",
+                "{route}"
+            );
+        }
+    }
+
+    /// `raw` sent to one of the four routes that read the entries limit.
+    async fn ask(route: &str, state: AppState, raw: &str) -> (StatusCode, String) {
+        let raw = RawQuery(Some(raw.to_string()));
+        let headers = HeaderMap::new();
+        let res = match route {
+            "query_range" => query_range(State(state), headers, raw).await,
+            "query" => query(State(state), headers, raw).await,
+            "detected_fields" => detected_fields(State(state), headers, raw).await,
+            "detected_field_values" => {
+                detected_field_values(State(state), Path("level".to_string()), headers, raw).await
+            }
+            other => panic!("no route {other}"),
+        };
+        status_and_body(res).await
+    }
+
+    /// Issue #1025: a metric query returns no log lines, so no `limit` is
+    /// too large for it. With no database, `503` shows the parameters were
+    /// accepted; the live suite checks the answer.
+    #[tokio::test]
+    async fn a_metric_query_is_answered_at_any_limit() {
+        for route in ["query_range", "query"] {
+            let raw = r#"query=sum(rate({app="x"}[5m]))&limit=10000"#;
+            let (status, body) = ask(route, test_state(), raw).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{route}: {body}");
+        }
+    }
+
+    /// Issue #1025: each of the four routes admits what
+    /// `reader.logql_max_entries_limit` allows and refuses one more. This
+    /// covers admission only: `503` is the missing database.
+    #[tokio::test]
+    async fn the_logs_routes_read_the_configured_entries_limit() {
+        let mut config = Config::default();
+        config.reader.logql_max_entries_limit = 7000;
+        let state = AppState {
+            config: Arc::new(config),
+            ..test_state()
+        };
+        for (route, param) in [
+            ("query_range", "limit"),
+            ("query", "limit"),
+            ("detected_fields", "line_limit"),
+            ("detected_field_values", "line_limit"),
+        ] {
+            let raw = format!(r#"query={{app="x"}}&{param}=7000"#);
+            let (status, body) = ask(route, state.clone(), &raw).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{route}: {body}");
+            let raw = format!(r#"query={{app="x"}}&{param}=7001"#);
+            let (status, body) = ask(route, state.clone(), &raw).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{route}: {body}");
+            assert!(body.ends_with("(7001 > 7000)"), "{route}: {body}");
+        }
     }
 
     /// **Issue #406 inverted this test.** It used to assert that

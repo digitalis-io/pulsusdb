@@ -1,11 +1,12 @@
 //! Issue #312 — the streams retention ledger, driven through the SHIPPED
 //! retention paths rather than through transcriptions of them.
 //!
-//! `MAX_LIMIT` (5,000) bounds a streams response's ENTRIES and nothing
-//! bounded its BYTES: the enforceable figures were `5,000 × 64 MiB` =
-//! 320 GiB staged on the non-dropping path and `50,000 × 64 MiB` =
-//! 3.1 TiB for one page of the dropping path, because bytes per row are
-//! bounded only by the 64 MiB decompressed ingest cap. Every test here
+//! `reader.logql_max_entries_limit` (5,000 by default) bounds a streams
+//! response's ENTRIES and nothing bounded its BYTES: at that default the
+//! enforceable figures were `5,000 × 64 MiB` = 320 GiB staged on the
+//! non-dropping path and `50,000 × 64 MiB` = 3.1 TiB for one page of the
+//! dropping path, because bytes per row are bounded only by the 64 MiB
+//! decompressed ingest cap. Every test here
 //! goes through `StreamsFastPathProbe` / `StreamAccumulator` /
 //! `StreamsPagedProbe`, each of which is the production body behind a
 //! `#[doc(hidden)]` seam.
@@ -71,12 +72,12 @@ const STREAM_GROUP_SLOT_PRE_463: u64 = 88;
 /// `size_of::<SampleRow>()`.
 const STAGED_ROW_SLOT: u64 = 64;
 
-fn alloc_block_bytes(n: u64) -> u64 {
-    (n * 2).max(MIN_ALLOC_BYTES)
+fn alloc_block_bytes(bytes: u64) -> u64 {
+    (bytes * 2).max(MIN_ALLOC_BYTES)
 }
 
-fn grown_alloc_bytes(n: u64) -> u64 {
-    alloc_block_bytes(n) * 3
+fn grown_alloc_bytes(bytes: u64) -> u64 {
+    alloc_block_bytes(bytes) * 3
 }
 
 fn map_entry_bytes(slot: u64) -> u64 {
@@ -110,9 +111,10 @@ fn staged_row_bytes(body_len: u64, sm_len: u64) -> u64 {
 fn result_footprint(streams: &[StreamResult]) -> u64 {
     streams
         .iter()
-        .map(|s| {
-            group_bytes(s.labels_json.len() as u64, s.service.len() as u64)
-                + s.entries
+        .map(|stream| {
+            group_bytes(stream.labels_json.len() as u64, stream.service.len() as u64)
+                + stream
+                    .entries
                     .iter()
                     .map(|(_, line)| entry_bytes(line.len() as u64))
                     .sum::<u64>()
@@ -295,8 +297,8 @@ fn the_four_refusing_paths_are_the_whole_branch_set() {
         else {
             panic!("expected a Streams plan for {query}");
         };
-        let c = CompiledPipeline::compile(&sp.pipeline).expect("compile");
-        seen.push((c.is_line_filter_only(), sp.fetch_until_limit));
+        let compiled = CompiledPipeline::compile(&sp.pipeline).expect("compile");
+        seen.push((compiled.is_line_filter_only(), sp.fetch_until_limit));
     }
     assert_eq!(
         seen,
@@ -477,23 +479,24 @@ fn a_breach_is_never_a_partial_or_a_truncation() {
     // The cap is EXACTLY the footprint of N entries in one group, so the
     // N+1-th is the first refusal. The fast path stages nothing, so the
     // cap carries no staging term.
-    const N: u64 = 8;
-    let cap = group_bytes(LABELS.len() as u64, SVC.len() as u64) + N * entry_bytes(BODY as u64);
+    const ADMITTED: u64 = 8;
+    let cap =
+        group_bytes(LABELS.len() as u64, SVC.len() as u64) + ADMITTED * entry_bytes(BODY as u64);
 
     let mut probe = StreamsFastPathProbe::with_cap(cap);
-    for i in 0..N as usize {
+    for i in 0..ADMITTED as usize {
         probe
             .push_row(row(i, BODY, ""), &meta)
-            .unwrap_or_else(|e| panic!("entry {i} of {N} must be admitted: {e}"));
+            .unwrap_or_else(|e| panic!("entry {i} of {ADMITTED} must be admitted: {e}"));
     }
     let err = probe
-        .push_row(row(N as usize, BODY, ""), &meta)
+        .push_row(row(ADMITTED as usize, BODY, ""), &meta)
         .expect_err("the N+1-th entry must be refused");
     assert_streams_result_bytes(&err, cap);
     let streams = probe.into_streams();
     let entries: usize = streams.iter().map(|s| s.entries.len()).sum();
     assert_eq!(
-        entries as u64, N,
+        entries as u64, ADMITTED,
         "the refused entry must not appear in the result"
     );
 
@@ -526,10 +529,10 @@ fn a_mid_page_scan_budget_breach_keeps_the_prefix_and_the_first_page_422() {
         })
     };
     let page = || -> Vec<Result<TailSampleRow, ReadError>> {
-        let mut v: Vec<Result<TailSampleRow, ReadError>> =
+        let mut rows: Vec<Result<TailSampleRow, ReadError>> =
             (0..10).map(|i| Ok(tail_row(i, 64))).collect();
-        v.push(Err(budget_err()));
-        v
+        rows.push(Err(budget_err()));
+        rows
     };
 
     // Later page (`spent > 0`): terminate-PARTIAL, prefix retained.
@@ -655,13 +658,13 @@ fn the_cap_documents_its_3x_conservatism() {
     );
     let effective = MAX_STREAMS_RESULT_BYTES / 3;
     let spelled = {
-        let mut n = effective;
+        let mut remaining = effective;
         let mut parts = Vec::new();
-        while n >= 1_000 {
-            parts.push(format!("{:03}", n % 1_000));
-            n /= 1_000;
+        while remaining >= 1_000 {
+            parts.push(format!("{:03}", remaining % 1_000));
+            remaining /= 1_000;
         }
-        parts.push(n.to_string());
+        parts.push(remaining.to_string());
         parts.reverse();
         parts.join(",")
     };
@@ -735,15 +738,15 @@ fn the_categorised_shape_charges_its_third_element() {
     let mut plain = StreamsFastPathProbe::with_cap(MAX_STREAMS_RESULT_BYTES);
     let mut categorised = StreamsFastPathProbe::with_cap_categorized(MAX_STREAMS_RESULT_BYTES);
     for i in 0..200 {
-        let r = |body_len: usize| SampleRow {
+        let sample = |body_len: usize| SampleRow {
             fingerprint: Fingerprint::from_raw(1),
             timestamp_ns: 1_700_000_000_000_000_000i64 + i as i64,
             body: "b".repeat(body_len),
             structured_metadata: sm.clone(),
             rx: Vec::new(),
         };
-        plain.push_row(r(40), &meta).expect("admitted");
-        categorised.push_row(r(40), &meta).expect("admitted");
+        plain.push_row(sample(40), &meta).expect("admitted");
+        categorised.push_row(sample(40), &meta).expect("admitted");
     }
 
     let metadata_bytes =

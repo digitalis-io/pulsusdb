@@ -14,24 +14,21 @@
 
 use thiserror::Error;
 
+use pulsus_logql::Expr;
 use pulsus_read::{Direction, VolumeAggregateBy};
 
 /// Default `limit` when the param is absent (docs/api.md §2.1).
 pub(crate) const DEFAULT_LIMIT: u32 = 100;
-/// Hard cap on `limit`; values above this are rejected with `400`, never
-/// silently clamped (task-manager resolution #6 on issue #13).
-///
-/// This governs the **entry** axis only — how many log lines a request may
-/// return or sample. It explicitly does **not** apply to
-/// `/detected_fields`' field-name `limit`, which has no ceiling at all
-/// ([`parse_field_limit`], issue #253).
-pub(crate) const MAX_LIMIT: u32 = 5000;
+/// The most groups `/volume` returns: a `limit` above it is a `400`, never
+/// clamped. It counts groups, so `reader.logql_max_entries_limit`, which
+/// counts log lines, does not apply to it.
+pub(crate) const MAX_VOLUME_LIMIT: u32 = 5000;
 /// Cap on the POST-DEDUPE `targetLabels` count (issue #169 plan v2,
 /// docs/api.md §2.6): each target injects at most one `.+` matcher before
 /// planning, so this bounds the injected matchers/stage-1 OR-branches at
 /// 32 on top of the parsed selector — far beyond any real aggregation-key
 /// dimensionality, and trivial against the 8 MiB rendered-SQL admission
-/// envelope. Rejected `400`, never clamped (the `MAX_LIMIT` discipline);
+/// envelope. Rejected `400`, never clamped (as [`MAX_VOLUME_LIMIT`]);
 /// a deliberate deviation from the cap-less oracle (grafana/loki:3.4.2).
 pub(crate) const MAX_TARGET_LABELS: usize = 32;
 /// Per-entry byte-length cap on a `targetLabels` label name
@@ -76,8 +73,16 @@ pub(crate) enum ParamError {
     InvalidSince(String),
     #[error("invalid 'limit' {0:?}: expected a non-negative integer")]
     InvalidLimit(String),
+    /// `/volume`'s `limit` above [`MAX_VOLUME_LIMIT`].
     #[error("'limit' {limit} exceeds the maximum of {max}")]
     LimitTooLarge { limit: u64, max: u32 },
+    /// Issue #1025: a request asks for more log lines than
+    /// `reader.logql_max_entries_limit` allows, in the reference's words.
+    #[error(
+        "max entries limit per query exceeded, limit > max_entries_limit_per_query \
+         ({limit} > {max})"
+    )]
+    EntriesLimit { limit: u64, max: u32 },
     #[error("invalid 'direction' {0:?}: expected 'forward' or 'backward'")]
     InvalidDirection(String),
     #[error("invalid 'step' {raw:?}: {reason}")]
@@ -139,8 +144,8 @@ pub(crate) enum ParamError {
     TargetLabelTooLong { len: usize, max: usize },
     /// Issue #170: `/detected_fields`' `line_limit` (sampled entries) —
     /// default 100 (the reference's `defaultQueryLimit`); zero or
-    /// non-numeric input is a 400 (the house no-clamp rule; the cap
-    /// breach reuses [`ParamError::LimitTooLarge`]).
+    /// non-numeric input is a 400 (never clamped; one above the setting is
+    /// [`ParamError::EntriesLimit`]).
     #[error("invalid 'line_limit' {0:?}: expected a positive integer")]
     InvalidLineLimit(String),
     /// Issue #170: `/detected_fields`' field-count cap — `limit` with the
@@ -260,14 +265,14 @@ pub(crate) fn now_ns() -> i64 {
 pub(crate) fn parse_ts(raw: &str) -> Result<i64, ParamError> {
     // 1. A fractional value is ALWAYS seconds, at any length.
     if raw.contains('.')
-        && let Ok(t) = raw.parse::<f64>()
+        && let Ok(seconds) = raw.parse::<f64>()
     {
         // `math.Modf`: integer and fractional parts, both carrying the
         // sign. The fraction is rounded to milliseconds BEFORE it becomes
         // nanoseconds — `…706.123456` is `…706.123` at the reference, a
         // real truncation and not a float artifact.
-        let secs = t.trunc();
-        let frac = (t.fract() * 1000.0).round() / 1000.0;
+        let secs = seconds.trunc();
+        let frac = (seconds.fract() * 1000.0).round() / 1000.0;
         // `f64 as i64` saturates in Rust, so a non-finite or astronomical
         // `secs` lands on `i64::MIN`/`i64::MAX` and the `checked_mul`
         // below refuses it — no wrap, no UB.
@@ -322,34 +327,56 @@ pub(crate) fn parse_since(raw: Option<&str>) -> Result<i64, ParamError> {
     i64::try_from(ns).map_err(|_| ParamError::InvalidSince(raw.to_string()))
 }
 
-/// `limit`: default 100, hard cap 5000 — values above the cap are a `400`,
-/// never silently clamped (task-manager resolution #6).
-pub(crate) fn parse_limit(raw: Option<&str>) -> Result<u32, ParamError> {
-    let Some(raw) = raw else {
-        return Ok(DEFAULT_LIMIT);
+/// `limit` as a number, `None` when it was not sent. Which maximum applies
+/// is the caller's: [`query_limit`] or [`parse_volume_limit`].
+fn parse_limit(raw: Option<&str>) -> Result<Option<u64>, ParamError> {
+    raw.map(|text| {
+        text.parse()
+            .map_err(|_| ParamError::InvalidLimit(text.to_string()))
+    })
+    .transpose()
+}
+
+/// The log lines a request may ask for: the requested count, or the default
+/// when none was sent. `max` is `reader.logql_max_entries_limit`.
+fn entries_within(requested: Option<u64>, default: u32, max: u32) -> Result<u32, ParamError> {
+    let Some(requested) = requested else {
+        return Ok(default.min(max));
     };
-    let n: u64 = raw
-        .parse()
-        .map_err(|_| ParamError::InvalidLimit(raw.to_string()))?;
-    if n > u64::from(MAX_LIMIT) {
-        return Err(ParamError::LimitTooLarge {
-            limit: n,
-            max: MAX_LIMIT,
-        });
+    match u32::try_from(requested) {
+        Ok(entries) if entries <= max => Ok(entries),
+        _ => Err(ParamError::EntriesLimit {
+            limit: requested,
+            max,
+        }),
     }
-    // `n <= MAX_LIMIT` (a `u32`) was just checked above, so this narrowing
-    // conversion is always exact.
-    Ok(n as u32)
+}
+
+/// `limit` on `query_range` and `query`.
+pub(crate) fn query_limit(raw: Option<&str>, expr: &Expr, max: u32) -> Result<u32, ParamError> {
+    let requested = parse_limit(raw)?;
+    match expr {
+        Expr::Log(_) => entries_within(requested, DEFAULT_LIMIT, max),
+        // A metric query returns no log lines, and its plan reads no limit.
+        Expr::Metric(_) => Ok(DEFAULT_LIMIT),
+    }
 }
 
 /// The volume `limit` (issue #169, docs/api.md §2.6): absent **or 0** →
 /// [`DEFAULT_LIMIT`] (the oracle's `volumeLimit` resets 0 to its default,
-/// unlike [`parse_limit`], where 0 is taken literally); above
-/// [`MAX_LIMIT`] → 400, never clamped; non-numeric → 400.
+/// unlike [`query_limit`], where 0 is taken literally); above
+/// [`MAX_VOLUME_LIMIT`] → 400, never clamped; non-numeric → 400.
 pub(crate) fn parse_volume_limit(raw: Option<&str>) -> Result<u32, ParamError> {
-    match parse_limit(raw)? {
-        0 => Ok(DEFAULT_LIMIT),
-        n => Ok(n),
+    let requested = match parse_limit(raw)? {
+        None | Some(0) => return Ok(DEFAULT_LIMIT),
+        Some(requested) => requested,
+    };
+    match u32::try_from(requested) {
+        Ok(groups) if groups <= MAX_VOLUME_LIMIT => Ok(groups),
+        _ => Err(ParamError::LimitTooLarge {
+            limit: requested,
+            max: MAX_VOLUME_LIMIT,
+        }),
     }
 }
 
@@ -406,35 +433,30 @@ pub(crate) const DEFAULT_LINE_LIMIT: u32 = 100;
 pub(crate) const DEFAULT_FIELD_LIMIT: u32 = 1000;
 
 /// `/detected_fields`' `line_limit` — the ENTRY axis (issues #170, #253,
-/// docs/api.md §2.6.3). Absent **or empty** → [`DEFAULT_LINE_LIMIT`]: the
-/// reference's `parseInt(value, def)` returns `def` for `""`
-/// (`pkg/loghttp/params.go:154-159 @ v3.7.4 b318f282`) and Go's
-/// `r.Form.Get` cannot tell an absent key from an empty one, so empty
+/// #1025, docs/api.md §2.6.3). Absent **or empty** → [`DEFAULT_LINE_LIMIT`],
+/// or `max` if it is lower: the reference's `parseInt(value, def)` returns
+/// `def` for `""` (`pkg/loghttp/params.go:154-159 @ v3.7.4 b318f282`) and
+/// Go's `r.Form.Get` cannot tell an absent key from an empty one, so empty
 /// **is** absent there. Outside `i64::from_str` → 400 — that is exactly
 /// `strconv.Atoi`'s accepted set, established by measurement in
-/// [`parse_field_limit`]. `n <= 0` → 400. `n > MAX_LIMIT` → 400.
+/// [`parse_field_limit`]. Zero or below → 400. Above `max`, the setting
+/// `reader.logql_max_entries_limit` → 400 ([`entries_within`]).
 ///
-/// **This function never converts an out-of-range value; it refuses it.**
-/// `n` is compared against [`MAX_LIMIT`] as an `i64` and the `as u32`
-/// below is reached only on `0 < n <= 5000`. So there is no clamp, no
-/// saturation and no cast to wrap on this axis, at any magnitude — the
-/// only outcomes are a value in `1..=5000` or a 400.
+/// **An out-of-range value is refused, never converted**: no clamp, no
+/// saturation and no cast to wrap on this axis, at any magnitude.
 ///
-/// The 5000 is **parity, not a house cap**: the reference answers
-/// `line_limit=5001` with a 400 reading `max entries limit per query
-/// exceeded, limit > max_entries_limit_per_query (5001 > 5000)`, from
+/// The setting's default of 5000 is the reference's: it answers
+/// `line_limit=5001` with a 400 in the same words, from
 /// `validateMaxEntriesLimits` (`pkg/querier/queryrange/limits.go:767-780`,
 /// called at `pkg/querier/queryrange/detected_fields.go:189`) against
 /// `validation.max-entries-limit`, default 5000
 /// (`pkg/validation/limits.go:355`). Container-measured against
-/// `grafana/loki:3.7.4`, 2026-08-07. At that boundary only the 400's
-/// message text differs, which the owner ruling on #253 puts below the
-/// parity bar.
+/// `grafana/loki:3.7.4`, 2026-08-07.
 ///
 /// The two statuses agree over the whole of `[1, 2^32)`, which follows
-/// from the two implementations rather than from the probe: we compare `n`
-/// to 5000 directly, while the reference feeds `uint32(l)` — the identity
-/// on that range — to a check against the same 5000. Above `2^32` its cast
+/// from the two implementations rather than from the probe: we compare the
+/// parsed value directly, while the reference feeds `uint32(l)` — the
+/// identity on that range — to its check. Above `2^32` its cast
 /// (`pkg/loghttp/params.go:38-46`) stops being the identity and it accepts
 /// what it should reject: measured discriminatingly on a 30-entry fixture,
 /// `line_limit=4294967297` returns the same per-field cardinality 1 as
@@ -444,26 +466,18 @@ pub(crate) const DEFAULT_FIELD_LIMIT: u32 = 1000;
 /// `detected-fields-limit-saturates-not-wraps` ledger row, which names
 /// both parameters and the different way each of ours avoids the wrap.
 /// Pinned by `parse_line_limit_matches_the_reference_atoi_surface`.
-pub(crate) fn parse_line_limit(raw: Option<&str>) -> Result<u32, ParamError> {
-    let Some(text) = raw.filter(|s| !s.is_empty()) else {
-        return Ok(DEFAULT_LINE_LIMIT);
-    };
-    let n: i64 = text
-        .parse()
-        .map_err(|_| ParamError::InvalidLineLimit(text.to_string()))?;
-    if n <= 0 {
-        return Err(ParamError::InvalidLineLimit(text.to_string()));
-    }
-    if n > i64::from(MAX_LIMIT) {
-        return Err(ParamError::LimitTooLarge {
-            // `n > MAX_LIMIT > 0` here, so the widening is exact.
-            limit: n as u64,
-            max: MAX_LIMIT,
-        });
-    }
-    // `0 < n <= MAX_LIMIT` (a `u32`) was just checked, so this narrowing
-    // conversion is always exact.
-    Ok(n as u32)
+pub(crate) fn parse_line_limit(raw: Option<&str>, max: u32) -> Result<u32, ParamError> {
+    let requested = raw
+        .filter(|text| !text.is_empty())
+        .map(|text| {
+            text.parse::<i64>()
+                .ok()
+                .and_then(|lines| u64::try_from(lines).ok())
+                .filter(|lines| *lines > 0)
+                .ok_or_else(|| ParamError::InvalidLineLimit(text.to_string()))
+        })
+        .transpose()?;
+    entries_within(requested, DEFAULT_LINE_LIMIT, max)
 }
 
 /// `/detected_fields`' field-name `limit`, legacy alias `field_limit` —
@@ -506,13 +520,13 @@ pub(crate) fn parse_field_limit(
     else {
         return Ok(DEFAULT_FIELD_LIMIT);
     };
-    let n: i64 = text
+    let fields: i64 = text
         .parse()
         .map_err(|_| ParamError::InvalidFieldLimit(text.to_string()))?;
-    if n <= 0 {
+    if fields <= 0 {
         return Err(ParamError::InvalidFieldLimit(text.to_string()));
     }
-    Ok(u32::try_from(n).unwrap_or(u32::MAX))
+    Ok(u32::try_from(fields).unwrap_or(u32::MAX))
 }
 
 /// `direction`: `forward`|`backward`, default `backward` (docs/api.md
@@ -803,8 +817,8 @@ pub(crate) fn get_all<'a>(pairs: &'a [(String, String)], key: &str) -> Vec<&'a s
 /// rejected — the form is still meaningful to decode best-effort, and any
 /// resulting garbage value simply fails whatever typed parse consumes it
 /// next (e.g. [`parse_ts`]).
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -929,8 +943,8 @@ pub(crate) fn form_body_disposition(content_type: Option<&str>) -> Result<FormBo
 /// stitching pass (`mediatype.go:186-226`) writes only into the params map
 /// and cannot fail — every one of its decode steps swallows its error into
 /// an `ok` bool — so it cannot change either value this function returns.
-fn parse_media_type(v: &str) -> Result<String, MediaTypeError> {
-    let base = v.split(';').next().unwrap_or("");
+fn parse_media_type(header: &str) -> Result<String, MediaTypeError> {
+    let base = header.split(';').next().unwrap_or("");
     let media_type = base.trim().to_ascii_lowercase();
     check_media_type_disposition(&media_type)?;
 
@@ -941,7 +955,7 @@ fn parse_media_type(v: &str) -> Result<String, MediaTypeError> {
     // exactly when they are equal, and the continuation bucketing cannot
     // change that; `seen` therefore keys on the full name.
     let mut seen: Vec<(String, String)> = Vec::new();
-    let mut rest = &v[base.len()..];
+    let mut rest = &header[base.len()..];
     while !rest.is_empty() {
         rest = trim_start_unicode_space(rest);
         if rest.is_empty() {
@@ -999,8 +1013,8 @@ enum MediaTypeError {
 /// token with no slash at all is **legal** (`rest == ""` returns `nil`),
 /// which is why `Content-Type: garbage` is a measured `200` upstream and
 /// not a `400`.
-fn check_media_type_disposition(s: &str) -> Result<(), MediaTypeError> {
-    let (typ, rest) = consume_token(s);
+fn check_media_type_disposition(media_type: &str) -> Result<(), MediaTypeError> {
+    let (typ, rest) = consume_token(media_type);
     if typ.is_empty() {
         return Err(MediaTypeError::NoMediaType);
     }
@@ -1021,9 +1035,9 @@ fn check_media_type_disposition(s: &str) -> Result<(), MediaTypeError> {
 }
 
 /// Go's `isTSpecial` (`mime/grammar.go`): the RFC 1521/2045 `tspecials`.
-fn is_tspecial(c: u8) -> bool {
+fn is_tspecial(byte: u8) -> bool {
     matches!(
-        c,
+        byte,
         b'(' | b')'
             | b'<'
             | b'>'
@@ -1044,19 +1058,19 @@ fn is_tspecial(c: u8) -> bool {
 /// Go's `isTokenChar` (`mime/grammar.go`): any US-ASCII character that is
 /// not SPACE, a CTL, or a `tspecial`. Bytes >= 0x80 are not token
 /// characters, so a non-ASCII byte terminates a token exactly as upstream.
-fn is_token_char(c: u8) -> bool {
-    c > 0x20 && c < 0x7f && !is_tspecial(c)
+fn is_token_char(byte: u8) -> bool {
+    byte > 0x20 && byte < 0x7f && !is_tspecial(byte)
 }
 
 /// Go's `consumeToken` (`mime/mediatype.go`): the longest token prefix,
 /// and the remainder. Byte-wise, as upstream is.
-fn consume_token(v: &str) -> (&str, &str) {
-    let end = v
+fn consume_token(text: &str) -> (&str, &str) {
+    let end = text
         .as_bytes()
         .iter()
         .position(|c| !is_token_char(*c))
-        .unwrap_or(v.len());
-    v.split_at(end)
+        .unwrap_or(text.len());
+    text.split_at(end)
 }
 
 /// Go's `consumeValue` (`mime/mediatype.go`): a token, or a quoted-string
@@ -1064,13 +1078,13 @@ fn consume_token(v: &str) -> (&str, &str) {
 /// `tspecial`; before anything else it is a literal backslash). Returns
 /// `None` when no value could be consumed, which is upstream's
 /// `value == "" && rest2 == rest` signal.
-fn consume_value(v: &str) -> Option<(String, &str)> {
-    if v.is_empty() {
+fn consume_value(text: &str) -> Option<(String, &str)> {
+    if text.is_empty() {
         return None;
     }
-    let bytes = v.as_bytes();
+    let bytes = text.as_bytes();
     if bytes[0] != b'"' {
-        let (token, rest) = consume_token(v);
+        let (token, rest) = consume_token(text);
         if token.is_empty() {
             return None;
         }
@@ -1079,19 +1093,19 @@ fn consume_value(v: &str) -> Option<(String, &str)> {
     let mut out: Vec<u8> = Vec::new();
     let mut i = 1;
     while i < bytes.len() {
-        let c = bytes[i];
-        if c == b'"' {
-            return Some((String::from_utf8_lossy(&out).into_owned(), &v[i + 1..]));
+        let byte = bytes[i];
+        if byte == b'"' {
+            return Some((String::from_utf8_lossy(&out).into_owned(), &text[i + 1..]));
         }
-        if c == b'\\' && i + 1 < bytes.len() && is_tspecial(bytes[i + 1]) {
+        if byte == b'\\' && i + 1 < bytes.len() && is_tspecial(bytes[i + 1]) {
             out.push(bytes[i + 1]);
             i += 2;
             continue;
         }
-        if c == b'\r' || c == b'\n' {
+        if byte == b'\r' || byte == b'\n' {
             return None;
         }
-        out.push(c);
+        out.push(byte);
         i += 1;
     }
     // No closing quote.
@@ -1103,8 +1117,8 @@ fn consume_value(v: &str) -> Option<(String, &str)> {
 /// `None` is upstream's "returned `v` unchanged", which the caller turns
 /// into `ErrInvalidMediaParameter` unless what remains is a bare trailing
 /// semicolon.
-fn consume_media_param(v: &str) -> Option<(String, String, &str)> {
-    let rest = trim_start_unicode_space(v);
+fn consume_media_param(text: &str) -> Option<(String, String, &str)> {
+    let rest = trim_start_unicode_space(text);
     let rest = rest.strip_prefix(';')?;
     let rest = trim_start_unicode_space(rest);
     let (param, rest) = consume_token(rest);
@@ -1121,8 +1135,8 @@ fn consume_media_param(v: &str) -> Option<(String, String, &str)> {
 
 /// `strings.TrimLeftFunc(s, unicode.IsSpace)` — Go trims UNICODE space
 /// here, not just ASCII, so the port does too.
-fn trim_start_unicode_space(s: &str) -> &str {
-    s.trim_start_matches(|c: char| c.is_whitespace())
+fn trim_start_unicode_space(text: &str) -> &str {
+    text.trim_start_matches(|c: char| c.is_whitespace())
 }
 
 // ---------------------------------------------------------------------
@@ -1767,26 +1781,100 @@ mod tests {
         assert!(matches!(err, ParamError::InvalidTimestamp(_)));
     }
 
-    #[test]
-    fn parse_limit_defaults_to_100() {
-        assert_eq!(parse_limit(None).unwrap(), DEFAULT_LIMIT);
+    /// `reader.logql_max_entries_limit`'s default.
+    const DEFAULT_MAX_ENTRIES: u32 = 5000;
+
+    fn parsed(query: &str) -> Expr {
+        pulsus_logql::parse(query).expect("parses")
     }
 
+    /// Issue #1025: a log query is held to the setting, whatever it is.
     #[test]
-    fn parse_limit_accepts_a_value_at_the_cap() {
-        assert_eq!(parse_limit(Some("5000")).unwrap(), 5000);
+    fn query_limit_holds_a_log_query_to_the_setting() {
+        let log = parsed(r#"{app="x"}"#);
+        for (raw, max, accepted) in [
+            ("4999", 5000, Some(4999)),
+            ("5000", 5000, Some(5000)),
+            ("5001", 5000, None),
+            ("7000", 7000, Some(7000)),
+            ("7001", 7000, None),
+        ] {
+            assert_entries(query_limit(Some(raw), &log, max), raw, max, accepted);
+        }
     }
 
+    /// The same values on the detected-fields routes' own parameter.
     #[test]
-    fn parse_limit_rejects_a_value_above_the_cap() {
-        let err = parse_limit(Some("5001")).unwrap_err();
+    fn line_limit_is_held_to_the_setting() {
+        for (raw, max, accepted) in [
+            ("4999", 5000, Some(4999)),
+            ("5000", 5000, Some(5000)),
+            ("5001", 5000, None),
+            ("7000", 7000, Some(7000)),
+            ("7001", 7000, None),
+        ] {
+            assert_entries(parse_line_limit(Some(raw), max), raw, max, accepted);
+        }
+    }
+
+    /// `accepted`, or [`ParamError::EntriesLimit`] naming `raw` and `max`.
+    fn assert_entries(got: Result<u32, ParamError>, raw: &str, max: u32, accepted: Option<u32>) {
+        match (got, accepted) {
+            (Ok(entries), Some(want)) => assert_eq!(entries, want, "{raw} at {max}"),
+            (Err(ParamError::EntriesLimit { limit, max: named }), None) => {
+                assert_eq!((limit.to_string().as_str(), named), (raw, max));
+            }
+            (got, _) => panic!("{raw} at {max}: expected {accepted:?}, got {got:?}"),
+        }
+    }
+
+    /// Issue #1025: a metric query returns no log lines, so its `limit` is
+    /// checked for being a number and not held to the setting.
+    #[test]
+    fn query_limit_does_not_hold_a_metric_query() {
+        let rate = parsed(r#"rate({app="x"}[5m])"#);
+        for raw in ["5001", "10000"] {
+            let got = query_limit(Some(raw), &rate, DEFAULT_MAX_ENTRIES);
+            assert!(got.is_ok(), "{raw}: {got:?}");
+        }
         assert!(matches!(
-            err,
-            ParamError::LimitTooLarge {
+            query_limit(Some("abc"), &rate, DEFAULT_MAX_ENTRIES),
+            Err(ParamError::InvalidLimit(_))
+        ));
+        let variants = parsed(r#"variants(count_over_time({app="x"}[5m])) of ({app="x"}[5m])"#);
+        let got = query_limit(Some("5001"), &variants, DEFAULT_MAX_ENTRIES);
+        assert!(got.is_ok(), "variants: {got:?}");
+    }
+
+    #[test]
+    fn an_absent_limit_is_100_or_the_setting_if_lower() {
+        let log = parsed(r#"{app="x"}"#);
+        for (max, want) in [(5000, 100), (50, 50)] {
+            assert_eq!(
+                query_limit(None, &log, max).unwrap(),
+                want,
+                "limit at {max}"
+            );
+            for raw in [None, Some("")] {
+                assert_eq!(
+                    parse_line_limit(raw, max).unwrap(),
+                    want,
+                    "line_limit {raw:?} at {max}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_entries_limit_message_is_the_references() {
+        assert_eq!(
+            ParamError::EntriesLimit {
                 limit: 5001,
                 max: 5000
             }
-        ));
+            .to_string(),
+            "max entries limit per query exceeded, limit > max_entries_limit_per_query (5001 > 5000)"
+        );
     }
 
     #[test]
@@ -1921,27 +2009,33 @@ mod tests {
 
     #[test]
     fn parse_line_limit_defaults_to_100_when_absent() {
-        assert_eq!(parse_line_limit(None).unwrap(), DEFAULT_LINE_LIMIT);
+        assert_eq!(
+            parse_line_limit(None, DEFAULT_MAX_ENTRIES).unwrap(),
+            DEFAULT_LINE_LIMIT
+        );
     }
 
     #[test]
     fn parse_line_limit_rejects_zero_and_non_numeric() {
         assert!(matches!(
-            parse_line_limit(Some("0")).unwrap_err(),
+            parse_line_limit(Some("0"), DEFAULT_MAX_ENTRIES).unwrap_err(),
             ParamError::InvalidLineLimit(_)
         ));
         assert!(matches!(
-            parse_line_limit(Some("abc")).unwrap_err(),
+            parse_line_limit(Some("abc"), DEFAULT_MAX_ENTRIES).unwrap_err(),
             ParamError::InvalidLineLimit(_)
         ));
     }
 
     #[test]
     fn parse_line_limit_accepts_the_cap_and_rejects_one_above_it() {
-        assert_eq!(parse_line_limit(Some("5000")).unwrap(), 5000);
+        assert_eq!(
+            parse_line_limit(Some("5000"), DEFAULT_MAX_ENTRIES).unwrap(),
+            5000
+        );
         assert!(matches!(
-            parse_line_limit(Some("5001")).unwrap_err(),
-            ParamError::LimitTooLarge {
+            parse_line_limit(Some("5001"), DEFAULT_MAX_ENTRIES).unwrap_err(),
+            ParamError::EntriesLimit {
                 limit: 5001,
                 max: 5000
             }
@@ -2013,7 +2107,10 @@ mod tests {
     /// 100 default on the reference.
     #[test]
     fn parse_line_limit_treats_an_empty_value_as_absent() {
-        assert_eq!(parse_line_limit(Some("")).unwrap(), DEFAULT_LINE_LIMIT);
+        assert_eq!(
+            parse_line_limit(Some(""), DEFAULT_MAX_ENTRIES).unwrap(),
+            DEFAULT_LINE_LIMIT
+        );
     }
 
     /// The accepted numeric-literal set is `strconv.Atoi`'s, established
@@ -2105,9 +2202,8 @@ mod tests {
         }
     }
 
-    /// The same accepted set on the entry axis, where [`MAX_LIMIT`] then
-    /// applies. The reference rejects everything above 5000 too — this is
-    /// parity, not a house cap (`validation.max-entries-limit`, default
+    /// The same accepted set on the entry axis, where the setting then
+    /// applies. The reference holds this parameter to its own setting (`validation.max-entries-limit`, default
     /// 5000, `pkg/validation/limits.go:355`, enforced by
     /// `validateMaxEntriesLimits`, `pkg/querier/queryrange/limits.go:767-780`).
     #[test]
@@ -2115,14 +2211,18 @@ mod tests {
         // ref: 200 (the response is identical for every accepted value —
         // `line_limit` is not echoed).
         for (raw, want) in [("1", 1_u32), ("+100", 100), ("007", 7), ("5000", 5000)] {
-            assert_eq!(parse_line_limit(Some(raw)).unwrap(), want, "{raw:?}");
+            assert_eq!(
+                parse_line_limit(Some(raw), DEFAULT_MAX_ENTRIES).unwrap(),
+                want,
+                "{raw:?}"
+            );
         }
 
         // ref: 400 `limit must be a positive value`.
         for raw in ["0", "-1", "00"] {
             assert!(
                 matches!(
-                    parse_line_limit(Some(raw)).unwrap_err(),
+                    parse_line_limit(Some(raw), DEFAULT_MAX_ENTRIES).unwrap_err(),
                     ParamError::InvalidLineLimit(_)
                 ),
                 "{raw:?}"
@@ -2133,7 +2233,7 @@ mod tests {
         for raw in [" 100", "1.5", "1_0", "abc", "9223372036854775808"] {
             assert!(
                 matches!(
-                    parse_line_limit(Some(raw)).unwrap_err(),
+                    parse_line_limit(Some(raw), DEFAULT_MAX_ENTRIES).unwrap_err(),
                     ParamError::InvalidLineLimit(_)
                 ),
                 "{raw:?}"
@@ -2145,8 +2245,8 @@ mod tests {
         for raw in ["5001", "50000", "4294967295"] {
             assert!(
                 matches!(
-                    parse_line_limit(Some(raw)).unwrap_err(),
-                    ParamError::LimitTooLarge { max: 5000, .. }
+                    parse_line_limit(Some(raw), DEFAULT_MAX_ENTRIES).unwrap_err(),
+                    ParamError::EntriesLimit { max: 5000, .. }
                 ),
                 "{raw:?}"
             );
@@ -2159,14 +2259,14 @@ mod tests {
         // what it actually SAMPLES was measured on a per-entry-varying
         // field's cardinality: `4294967297` -> 1, like `line_limit=1`;
         // `4294967326` -> 30, like `line_limit=30`. `parse_line_limit`
-        // performs no such cast — it compares the `i64` to MAX_LIMIT and
+        // performs no such cast — it compares the value to the setting and
         // REJECTS, at every magnitude — so these stay 400 here. The
         // `detected-fields-limit-saturates-not-wraps` ledger row.
         for raw in ["4294967296", "4294967396", "8589934692"] {
             assert!(
                 matches!(
-                    parse_line_limit(Some(raw)).unwrap_err(),
-                    ParamError::LimitTooLarge { max: 5000, .. }
+                    parse_line_limit(Some(raw), DEFAULT_MAX_ENTRIES).unwrap_err(),
+                    ParamError::EntriesLimit { max: 5000, .. }
                 ),
                 "{raw:?}"
             );
@@ -2182,8 +2282,7 @@ mod tests {
     ///
     /// Also states the range invariant the doc comment claims — every
     /// accepted `line_limit`, including the absent/empty default, lands in
-    /// `1..=MAX_LIMIT` — which holds because the `as u32` in
-    /// [`parse_line_limit`] is reachable only under `0 < n <= MAX_LIMIT`.
+    /// the setting's range, `1..=5000` at its default.
     #[test]
     fn parse_line_limit_refuses_out_of_range_rather_than_saturating() {
         for (raw, want) in [
@@ -2192,20 +2291,20 @@ mod tests {
             ("4294967296", 4_294_967_296),
             ("9223372036854775807", 9_223_372_036_854_775_807),
         ] {
-            match parse_line_limit(Some(raw)).unwrap_err() {
-                ParamError::LimitTooLarge { limit, max } => {
+            match parse_line_limit(Some(raw), DEFAULT_MAX_ENTRIES).unwrap_err() {
+                ParamError::EntriesLimit { limit, max } => {
                     assert_eq!(limit, want, "{raw:?} must be reported as parsed");
-                    assert_eq!(max, MAX_LIMIT, "{raw:?}");
+                    assert_eq!(max, DEFAULT_MAX_ENTRIES, "{raw:?}");
                 }
-                other => panic!("{raw:?} must be LimitTooLarge, got {other:?}"),
+                other => panic!("{raw:?} must be EntriesLimit, got {other:?}"),
             }
         }
 
         for raw in [None, Some(""), Some("1"), Some("100"), Some("5000")] {
-            let got = parse_line_limit(raw).expect("accepted");
+            let got = parse_line_limit(raw, DEFAULT_MAX_ENTRIES).expect("accepted");
             assert!(
-                (1..=MAX_LIMIT).contains(&got),
-                "{raw:?} produced {got}, outside 1..={MAX_LIMIT}"
+                (1..=DEFAULT_MAX_ENTRIES).contains(&got),
+                "{raw:?} produced {got}, outside 1..={DEFAULT_MAX_ENTRIES}"
             );
         }
     }
@@ -2401,36 +2500,36 @@ mod tests {
     /// on them.
     #[test]
     fn pattern_step_follows_the_reference_derivation() {
-        const S: u64 = ONE_SECOND_NS;
+        const SECOND_NS: u64 = ONE_SECOND_NS;
 
         // Group 1 — MOVES (the fix). Old value in the comment.
         // k = 67_110, band width 1 ns. Was 67_100 s.
         assert_eq!(
             parse_pattern_step(None, 0, 16_777_499_999_999_999).unwrap(),
-            67_110 * S
+            67_110 * SECOND_NS
         );
         // k = 1_000_000, band width 14 ns — both endpoints, to pin that the
         // band is an interval and not a single point. Was 999_990 s.
         assert_eq!(
             parse_pattern_step(None, 0, 249_999_999_999_999_986).unwrap(),
-            1_000_000 * S
+            1_000_000 * SECOND_NS
         );
         assert_eq!(
             parse_pattern_step(None, 0, 249_999_999_999_999_999).unwrap(),
-            1_000_000 * S
+            1_000_000 * SECOND_NS
         );
 
         // Group 2 — does NOT move, inside/beside the band.
         // One nanosecond below that band's bottom.
         assert_eq!(
             parse_pattern_step(None, 0, 249_999_999_999_999_985).unwrap(),
-            999_990 * S
+            999_990 * SECOND_NS
         );
         // In the float band, but k = 67_109 is not a multiple of 10, so the
         // 10 s ingest-bucket floor absorbs the change.
         assert_eq!(
             parse_pattern_step(None, 0, 16_777_249_999_999_999).unwrap(),
-            67_100 * S
+            67_100 * SECOND_NS
         );
 
         // Group 3 — does NOT move, ordinary spans: every span in AC 1's
@@ -2457,11 +2556,11 @@ mod tests {
         }
         assert_eq!(
             parse_pattern_step(None, 0, 30_000_000_000_000).unwrap(),
-            120 * S
+            120 * SECOND_NS
         );
         assert_eq!(
             parse_pattern_step(None, 0, 30_249_000_000_000).unwrap(),
-            120 * S
+            120 * SECOND_NS
         );
     }
 
@@ -2494,9 +2593,9 @@ mod tests {
         let mut worst = 0i128;
         let mut worst_k = 0i128;
         let mut hist = std::collections::BTreeMap::<i128, u64>::new();
-        for k in 1i128..=36_893_488 {
-            let hi_k = std::cmp::min(i64::MAX as i128, BUCKET * (k + 1) - 1);
-            let lo_k = BUCKET * k;
+        for bucket in 1i128..=36_893_488 {
+            let hi_k = std::cmp::min(i64::MAX as i128, BUCKET * (bucket + 1) - 1);
+            let lo_k = BUCKET * bucket;
 
             let hi_ns = hi_k as i64;
             let lo_ns = lo_k as i64;
@@ -2504,18 +2603,18 @@ mod tests {
             let lo_step = parse_step(None, 0, lo_ns).unwrap();
             assert!(
                 ensure_range_resolution(0, hi_ns, hi_step).is_ok(),
-                "fence tripped at bucket k={k} top"
+                "fence tripped at bucket k={bucket} top"
             );
             assert!(
                 ensure_range_resolution(0, lo_ns, lo_step).is_ok(),
-                "fence tripped at bucket k={k} bottom"
+                "fence tripped at bucket k={bucket} bottom"
             );
 
-            let bound = hi_k / (k * 1_000_000_000) + 1;
-            assert!(bound <= 500, "bucket k={k} bounds {bound} points");
+            let bound = hi_k / (bucket * 1_000_000_000) + 1;
+            assert!(bound <= 500, "bucket k={bucket} bounds {bound} points");
             if bound > worst {
                 worst = bound;
-                worst_k = k;
+                worst_k = bucket;
             }
             *hist.entry(bound).or_insert(0u64) += 1;
         }
@@ -2626,15 +2725,15 @@ mod tests {
 
     #[test]
     fn resolution_at_the_11000_point_limit_is_accepted() {
-        let s = 1_000_000_000i64;
+        let second_ns = 1_000_000_000i64;
         // 11000 intervals exactly (Loki trips only on `> 11000`).
-        assert!(ensure_range_resolution(0, 11_000 * s, s as u64).is_ok());
+        assert!(ensure_range_resolution(0, 11_000 * second_ns, second_ns as u64).is_ok());
     }
 
     #[test]
     fn resolution_over_the_11000_point_limit_is_the_loki_400_message() {
-        let s = 1_000_000_000i64;
-        let err = ensure_range_resolution(0, 11_001 * s, s as u64).unwrap_err();
+        let second_ns = 1_000_000_000i64;
+        let err = ensure_range_resolution(0, 11_001 * second_ns, second_ns as u64).unwrap_err();
         assert!(matches!(err, ParamError::MaxResolutionExceeded));
         assert_eq!(
             err.to_string(),
@@ -2828,14 +2927,18 @@ mod tests {
     fn every_scalar_param_defaults_identically_whether_empty_or_absent() {
         let empty = parse_pairs("k=");
         let absent: Vec<(String, String)> = Vec::new();
+        let log = parsed(r#"{app="x"}"#);
 
         // ref: `?limit=` -> 200, 100 entries against a 150-entry stream
         // (`?limit=150` -> 150).
         assert_eq!(
-            parse_limit(get(&empty, "k")).unwrap(),
-            parse_limit(get(&absent, "k")).unwrap()
+            query_limit(get(&empty, "k"), &log, DEFAULT_MAX_ENTRIES).unwrap(),
+            query_limit(get(&absent, "k"), &log, DEFAULT_MAX_ENTRIES).unwrap()
         );
-        assert_eq!(parse_limit(get(&empty, "k")).unwrap(), DEFAULT_LIMIT);
+        assert_eq!(
+            query_limit(get(&empty, "k"), &log, DEFAULT_MAX_ENTRIES).unwrap(),
+            DEFAULT_LIMIT
+        );
 
         // ref: `/index/volume?limit=` -> 200, the `seriesvolume.DefaultLimit`
         // of 100 (`pkg/loghttp/query.go:723-739`, `volume.go:13`).
@@ -2878,11 +2981,11 @@ mod tests {
         // ref: `/detected_fields?line_limit=` -> 200, the 100 default
         // (issue #253's own measurement, re-pinned here through `get`).
         assert_eq!(
-            parse_line_limit(get(&empty, "k")).unwrap(),
-            parse_line_limit(get(&absent, "k")).unwrap()
+            parse_line_limit(get(&empty, "k"), DEFAULT_MAX_ENTRIES).unwrap(),
+            parse_line_limit(get(&absent, "k"), DEFAULT_MAX_ENTRIES).unwrap()
         );
         assert_eq!(
-            parse_line_limit(get(&empty, "k")).unwrap(),
+            parse_line_limit(get(&empty, "k"), DEFAULT_MAX_ENTRIES).unwrap(),
             DEFAULT_LINE_LIMIT
         );
 
@@ -2942,14 +3045,14 @@ mod tests {
     // -----------------------------------------------------------------
 
     fn hdr(values: &[&str]) -> axum::http::HeaderMap {
-        let mut h = axum::http::HeaderMap::new();
+        let mut headers = axum::http::HeaderMap::new();
         for v in values {
-            h.append(
+            headers.append(
                 "x-loki-response-encoding-flags",
                 axum::http::HeaderValue::from_str(v).expect("header value"),
             );
         }
-        h
+        headers
     }
 
     /// **Criterion 6 — the header parser reproduces every measured wire
@@ -3066,14 +3169,14 @@ mod tests {
     /// with three-element values, which the live suite asserts end to end.
     #[test]
     fn leading_optional_whitespace_is_stripped_by_the_http_layer_not_here() {
-        let mut h = axum::http::HeaderMap::new();
+        let mut headers = axum::http::HeaderMap::new();
         // `HeaderValue::from_str` keeps what it is given; a real request
         // line `X-...: <SP><SP>categorize-labels` arrives already trimmed.
-        h.insert(
+        headers.insert(
             "x-loki-response-encoding-flags",
             axum::http::HeaderValue::from_str("categorize-labels").expect("value"),
         );
-        assert!(wants_categorize_labels(&encoding_flags(&h)));
+        assert!(wants_categorize_labels(&encoding_flags(&headers)));
     }
 
     /// An absent header and a present-but-empty one are the same on the
