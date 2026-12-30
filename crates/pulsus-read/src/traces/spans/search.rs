@@ -246,13 +246,21 @@ const CANDIDATES: &str = r"(SELECT (groupArray(trace_id), groupArray(keys))
             GROUP BY trace_id)) AS cand_keys,
      ";
 
+/// The traces the statement returns, as the detail read's relations read them.
+const TOP_TRACES: &str = "trace_id IN (SELECT arrayJoin(top.1))";
+
 /// The candidates' keys: their slice buckets and their window buckets.
 const KEYS_CANDIDATES: &str = "(SELECT arrayJoin(arrayConcat(arrayFlatten(arrayMap((t, ks) -> arrayMap(k -> (k, t), ks), cand.1, cand.2)), cand_keys)))";
+
+/// The condition that reads the `(bucket, trace_id)` pairs of `keys` alone.
+fn keyed_on(keys: &str) -> String {
+    format!("(intDiv(start_ns, 300000000000), trace_id) IN\n{keys}")
+}
 
 /// Fills `template`'s `{name}` placeholders in ONE pass over the template:
 /// a value is never scanned again, so a client's string literal spelled
 /// like a placeholder — `{limit}` inside a predicate — stays as written.
-fn fill(template: &str, values: &[(&str, &str)]) -> String {
+pub(super) fn fill(template: &str, values: &[(&str, &str)]) -> String {
     let by_name: HashMap<&str, &str> = values.iter().copied().collect();
     let mut out = String::with_capacity(template.len() * 2);
     let mut rest = template;
@@ -289,11 +297,14 @@ pub enum SearchFilter {
     /// A spanset holding a structural operator (issue #602 part 2b):
     /// `leaves`, the OR of its filters, picks a slice's candidates, the
     /// traces with a span they keep in the slice; `member` is its
-    /// membership, every relation reading the candidates' keys when sliced
-    /// and the window when not.
+    /// membership for the top read, every relation reading the candidates'
+    /// keys when sliced and the window when not.
     Structural {
         leaves: String,
         member: SpanPredicate,
+        /// The membership for the detail read, its relations reading the
+        /// returned traces alone (issue #1094).
+        returned: SpanPredicate,
     },
     /// A selector, `One`, `Tree` or `Structural`, then the `|` stages
     /// [`super::fold`] folds (issue #602 part 2a).
@@ -700,7 +711,12 @@ fn search_sql_kept(
             // keeping one row per span identity computes every named column,
             // and a tree's flags, inside the wrap, and the fold reads them
             // by name.
+            let detail_sel = match &**selector {
+                SearchFilter::Structural { returned, .. } => returned.sql(),
+                _ => &sel,
+            };
             let base = |is_top: bool, keys_cond: &str| -> Src {
+                let sel = if is_top { sel.as_str() } else { detail_sel };
                 let scope = if is_top { scope_top } else { scope_detail };
                 let read = format!(
                     "{spans_table}\nWHERE {tenant} AND {keys_cond}{time}\n  AND {bucket}\n  AND {day}\n  AND ({sel})"
@@ -781,7 +797,7 @@ fn search_sql_kept(
                     ],
                 );
                 fold.render(
-                    base(true, &format!("(intDiv(start_ns, 300000000000), trace_id) IN\n{KEYS_CANDIDATES}\n  AND ")),
+                    base(true, &format!("{}\n  AND ", keyed_on(KEYS_CANDIDATES))),
                     true,
                     limit,
                     spss,
@@ -851,10 +867,7 @@ fn search_sql_kept(
                 }
             }
             let detail = fold.render(
-                base(
-                    false,
-                    &format!("(intDiv(start_ns, 300000000000), trace_id) IN\n{keys}\n  AND "),
-                ),
+                base(false, &format!("{}\n  AND ", keyed_on(keys))),
                 false,
                 limit,
                 spss,
@@ -890,10 +903,6 @@ pub struct SearchStatement {
     projection: Projection,
     demands: Vec<String>,
     grouping: Option<Grouping>,
-    /// `Some(max_depth)` when the statement climbs (`>>`, `<<`, issue
-    /// #593 part 2): it is issued with `max_recursive_cte_evaluation_depth
-    /// = max_depth + 1`.
-    climb_depth: Option<u32>,
     /// Whether a predicate reads the nested-set numbering (issue #594 part
     /// 2).
     numbered: bool,
@@ -926,11 +935,6 @@ pub struct Grouping {
 impl SearchStatement {
     pub fn sql(&self) -> &str {
         &self.sql
-    }
-
-    /// The climb bound the statement carries, when it climbs.
-    pub fn climb_depth(&self) -> Option<u32> {
-        self.climb_depth
     }
 
     /// Whether a predicate reads the nested-set numbering (issue #594 part
@@ -1244,22 +1248,28 @@ pub fn compile_search_sliced(
     let structural = super::structural::holds_structural(&query.spanset);
     // Issue #593: a spanset holding a structural operator is one
     // membership predicate. Issue #602 part 2b: sliced, its relations read
-    // the slice's candidates' keys alone.
-    let mut climb_depth = None;
+    // the slice's candidates' keys alone. Issue #1094: the detail read's
+    // read the returned traces alone.
     let selector = if structural {
-        let m = super::structural::compile_membership_in(
-            &query.spanset,
-            ctx,
-            spans_table,
-            max_depth,
-            slice.map(|_| KEYS_CANDIDATES),
-        )?;
-        if m.climbs {
-            climb_depth = Some(max_depth);
-        }
+        let candidates = slice.map(|_| keyed_on(KEYS_CANDIDATES));
+        let returned = match &candidates {
+            Some(keys) => format!("{keys} AND {TOP_TRACES}"),
+            None => TOP_TRACES.to_string(),
+        };
+        let member = |scope: Option<&str>| {
+            super::structural::compile_membership_in(
+                &query.spanset,
+                ctx,
+                spans_table,
+                max_depth,
+                scope,
+            )
+        };
+        let top = member(candidates.as_deref())?;
         SearchFilter::Structural {
-            leaves: m.leaves,
-            member: m.predicate,
+            leaves: top.leaves,
+            member: top.predicate,
+            returned: member(Some(&returned))?.predicate,
         }
     } else {
         compile_search_filter(&query.spanset, ctx)?
@@ -1345,7 +1355,6 @@ pub fn compile_search_sliced(
         projection,
         demands,
         grouping,
-        climb_depth,
         numbered: numbered > 0,
         structural,
         climbing_only: super::structural::only_climbing_relations(&query.spanset),

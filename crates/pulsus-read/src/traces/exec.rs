@@ -230,8 +230,8 @@ pub struct TraceReadConfig {
     /// [`TooBroadReason::TraceScanBudgetRows`]).
     pub scan_budget_rows: u64,
     /// `reader.traceql_max_depth` (`PULSUS_TRACEQL_MAX_DEPTH`, issue #593
-    /// part 2): the most parent links one climb of `>>` or `<<` follows.
-    /// A span with a parent left to follow past it answers `422`
+    /// part 2): the parent links past which `>>` and `<<` refuse a chain,
+    /// unless a `>>` finds its match within them, with a `422`
     /// ([`TooBroadReason::TraceStructuralDepth`]).
     pub max_depth: u32,
     /// `reader.traceql_max_series` (issue #182) — the metrics series cap;

@@ -178,20 +178,17 @@ impl StatementRows {
 }
 
 impl TraceEngine {
-    /// Issues `stmt` once with [`Self::statement_settings`] (and a climb's
-    /// depth bound), collecting its rows against `budget`. A ClickHouse
-    /// error comes back as it came, for [`statement_error`]; a statement
-    /// the dispatcher's checks refused comes back `Unsent` (issue #914).
+    /// Issues `stmt` once with [`Self::statement_settings`], collecting its
+    /// rows against `budget`. A ClickHouse error comes back as it came, for
+    /// [`statement_error`]; a statement the dispatcher's checks refused
+    /// comes back `Unsent` (issue #914).
     pub(super) async fn statement_rows(
         &self,
         stmt: &SearchStatement,
         budget: &mut ByteBudget,
         charged: &mut usize,
     ) -> Result<StatementRows, StatementError> {
-        let mut settings = self.statement_settings(stmt);
-        if let Some(depth) = stmt.climb_depth() {
-            settings = settings.set("max_recursive_cte_evaluation_depth", u64::from(depth) + 1);
-        }
+        let settings = self.statement_settings(stmt);
         if stmt.grouping().is_some() {
             self.collect_rows_charged::<SearchGroupedRow, _>(
                 stmt.sql(),

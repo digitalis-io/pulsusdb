@@ -10264,8 +10264,7 @@ async fn t_a10_t_a11_a_climb_past_the_bound_answers_422() {
 
 /// `PULSUS_TRACEQL_MAX_DEPTH` counts parent links: at a bound of 2, a B
 /// span two links under an A span matches and one three links under
-/// answers `422`; at 1,001, past the server's default recursion depth of
-/// 1,000, the same at 1,001 and 1,002 links.
+/// answers `422`; at 1,001, the same at 1,001 and 1,002 links.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_configured_bound_counts_parent_links() {
     skip_unless_live!();

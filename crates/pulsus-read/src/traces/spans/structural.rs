@@ -9,27 +9,22 @@
 //! same window, so the result is a predicate on one span row and every
 //! search template serves it as its selector.
 //!
-//! In a sliced statement, every relation, every `&&` and each climb's
-//! per-trace read reads only the `(bucket, trace_id)` pairs of `scope`, the
-//! slice's candidates' keys (issue #602 part 2b). A relation holds within
-//! one trace, so a trace's membership over all its buckets in the window is
-//! its membership over the window. The leaves, `MembershipSql::
+//! Every relation, every `&&` and each climb reads only the rows `scope`
+//! keeps: a slice's candidates' keys (issue #602 part 2b), and the returned
+//! traces in the detail read (issue #1094). A relation holds within one
+//! trace, so a trace's membership over all its rows in the window is its
+//! membership over the window. The leaves, `MembershipSql::
 //! leaves`, are the OR of the filters: every member span matches one.
 
 use pulsus_traceql::{BoolOp, FieldExpr, SpansetExpr, StructuralModifier, StructuralOp, Value};
 
+use super::climb::{Seed, climb_sql};
 use super::predicate::{PredicateCtx, SpanPredicate, compile_span_predicate_in};
 use super::tracelevel::{CHILDREN, TraceLeaf};
 use crate::traces::PlanError;
 
 /// The all-zero parent: a root.
 const ZERO: &str = "toFixedString('', 8)";
-
-/// A climb's key condition: the `(bucket, trace_id)` prefix of the sort
-/// key over the climb's traces' buckets, as the detail read keys its read.
-/// `climb_cand`, so a statement's own `cand` stays visible to the scope.
-const CAND_KEYS: &str = "(intDiv(start_ns, 300000000000), trace_id) IN \
-     (SELECT arrayJoin(arrayFlatten(arrayMap((t, ks) -> arrayMap(k -> (k, t), ks), climb_cand.1, climb_cand.2))))";
 
 /// Whether `spanset` holds a structural operator anywhere.
 pub fn holds_structural(spanset: &SpansetExpr) -> bool {
@@ -59,29 +54,27 @@ pub fn only_climbing_relations(spanset: &SpansetExpr) -> bool {
     holds_structural(spanset) && !direct(spanset)
 }
 
-/// The default of `PULSUS_TRACEQL_MAX_DEPTH`: the most parent links one
-/// climb of `>>` or `<<` follows.
+/// The default of `PULSUS_TRACEQL_MAX_DEPTH`: the parent links past which
+/// a `>>` or `<<` refuses a chain.
 pub const DEFAULT_MAX_DEPTH: u32 = 64;
 
-/// The message a climb raises when a span still has a parent to follow
-/// after `max_depth` links: a chain deeper than the bound. A cycle ends the
-/// climb instead, at the first span it revisits, as today's walk ends. The
-/// reader answers it `422 query_too_broad`.
+/// The message a climb ([`super::climb`]) raises on a chain deeper than
+/// `max_depth` parent links. A cycle, of any length, is answered instead.
+/// The reader answers the message `422 query_too_broad`.
 pub const CLIMB_OVERFLOW: &str =
     "a structural climb has more parent links than PULSUS_TRACEQL_MAX_DEPTH (issue #593)";
 
-/// A spanset's membership, whether it climbs (`>>`, `<<`), and its leaves:
-/// the OR of its filters, which every member span matches.
+/// A spanset's membership, and its leaves: the OR of its filters, which
+/// every member span matches.
 pub struct MembershipSql {
     pub predicate: SpanPredicate,
-    pub climbs: bool,
     pub leaves: String,
 }
 
 /// `M(spanset)` for a spanset holding a structural operator, over
-/// `spans_table` in `ctx`'s window, every subquery reading only the
-/// `(bucket, trace_id)` pairs of `scope` when one is given; a climb follows
-/// at most `max_depth` parent links.
+/// `spans_table` in `ctx`'s window, every subquery reading only the rows
+/// the condition `scope` keeps when one is given; a climb refuses a chain
+/// deeper than `max_depth` parent links.
 pub fn compile_membership_in(
     spanset: &SpansetExpr,
     ctx: &PredicateCtx<'_>,
@@ -89,15 +82,20 @@ pub fn compile_membership_in(
     max_depth: u32,
     scope: Option<&str>,
 ) -> Result<MembershipSql, PlanError> {
+    let window = ctx.window;
     let mut c = Membership {
         ctx,
         spans_table,
         max_depth,
-        scope: scope
-            .map(|keys| format!("(intDiv(start_ns, 300000000000), trace_id) IN {keys} AND "))
-            .unwrap_or_default(),
+        read: format!(
+            "{} AND {}{} AND {} AND {}",
+            ctx.tenant,
+            scope.map(|cond| format!("{cond} AND ")).unwrap_or_default(),
+            window.span_time_clause(),
+            window.span_bucket_clause(),
+            window.span_day_clause()
+        ),
         leaves: Vec::new(),
-        climbs: false,
         demands: Vec::new(),
         trace_leaves: Vec::new(),
         child_counts: false,
@@ -116,7 +114,6 @@ pub fn compile_membership_in(
             c.numbered,
             c.trace_values,
         ),
-        climbs: c.climbs,
         leaves: c.leaves.join(" OR "),
     })
 }
@@ -125,10 +122,10 @@ struct Membership<'a, 'b> {
     ctx: &'a PredicateCtx<'b>,
     spans_table: &'a str,
     max_depth: u32,
-    /// The scope's key condition, ending in ` AND `, or empty.
-    scope: String,
+    /// What every subquery reads: the tenant, the scope when given, and
+    /// the window.
+    read: String,
     leaves: Vec<String>,
-    climbs: bool,
     demands: Vec<String>,
     /// The filters' trace leaves, each once, and whether any reads child
     /// counts (issue #594 part 1): the statement's scalar defines them.
@@ -141,17 +138,11 @@ struct Membership<'a, 'b> {
 }
 
 impl Membership<'_, '_> {
-    /// `SELECT <cols> FROM spans WHERE <window> AND (<m>)`.
+    /// `SELECT <cols> FROM spans WHERE <read> AND (<m>)`.
     fn over(&self, cols: &str, m: &str, extra: &str) -> String {
-        let w = self.ctx.window;
         format!(
-            "SELECT {cols} FROM {} WHERE {} AND {}{} AND {} AND {} AND ({m}){extra}",
-            self.spans_table,
-            self.ctx.tenant,
-            self.scope,
-            w.span_time_clause(),
-            w.span_bucket_clause(),
-            w.span_day_clause(),
+            "SELECT {cols} FROM {} WHERE {} AND ({m}){extra}",
+            self.spans_table, self.read
         )
     }
 
@@ -257,95 +248,27 @@ impl Membership<'_, '_> {
                     self.over("trace_id, parent_span_id", seed, &under)
                 )
             }
-            // The candidate's chain of parents reaches a seed span: climb
-            // from the candidates in traces holding a seed span, keep the
-            // climbs whose reached span is a seed.
-            StructuralOp::Descendant => {
-                let climb = self.climb(cand, seed, true);
-                format!(
-                    "((trace_id, span_id) IN ({climb} \
-                     SELECT trace_id, start FROM climb \
-                     WHERE (throwIf(depth > {d}, '{CLIMB_OVERFLOW}') + found) = 1))",
-                    d = self.max_depth,
-                )
-            }
-            // The candidate is on a seed span's chain of parents: climb
-            // from the seed spans in traces holding a candidate.
-            StructuralOp::Ancestor => {
-                let climb = self.climb(seed, cand, false);
-                format!(
-                    "((trace_id, span_id) IN ({climb} \
-                     SELECT trace_id, cur FROM climb WHERE throwIf(depth > {d}, '{CLIMB_OVERFLOW}') = 0))",
-                    d = self.max_depth,
-                )
-            }
+            // The candidate's chain of parents reaches a seed span.
+            StructuralOp::Descendant => self.climb(Seed::Above, seed, cand),
+            // The candidate is on a seed span's chain of parents.
+            StructuralOp::Ancestor => self.climb(Seed::Below, seed, cand),
         })
     }
 }
 
 impl Membership<'_, '_> {
-    /// The window's three clauses on `start_ns`.
-    fn window(&self) -> String {
-        let w = self.ctx.window;
+    /// Whether the candidate has a `seed` span on `side` of it.
+    fn climb(&self, side: Seed, seed: &str, cand: &str) -> String {
         format!(
-            "{} AND {} AND {}",
-            w.span_time_clause(),
-            w.span_bucket_clause(),
-            w.span_day_clause()
-        )
-    }
-
-    /// `WITH RECURSIVE climb_cand, climb`. `climb_cand` is, per trace of
-    /// the window (of the scope, when given) holding a span `start` keeps
-    /// and a span `other` keeps, the
-    /// five-minute buckets of its spans, so every read of the climb is a
-    /// key read of those traces ([`CAND_KEYS`]). `climb` follows, from
-    /// each `start` span, its parent links one at a time, as
-    /// `(trace_id, start, cur, depth)`: `cur` is the span `depth` links
-    /// above `start`. A link is followed while the span is stored in the
-    /// window, its parent is neither the root marker nor itself, and the
-    /// parent is not already on the climb's path, as today's
-    /// `rel_ancestors` follows them. Rows run to `max_depth + 1`, so a row
-    /// past the bound exists exactly when a climb had a link left.
-    /// With `stop`, a climb ends at the first `other` span it reaches,
-    /// `found = 1`: the start is decided, and no row past it can raise.
-    fn climb(&mut self, start: &str, other: &str, stop: bool) -> String {
-        self.climbs = true;
-        let found = |t: &str, p: &str| {
-            if stop {
-                format!(
-                    "toUInt8(({t}, {p}) IN (SELECT trace_id, span_id FROM {} WHERE {} AND {CAND_KEYS} AND {} AND ({other})))",
-                    self.spans_table,
-                    self.ctx.tenant,
-                    self.window()
-                )
-            } else {
-                "toUInt8(0)".to_string()
-            }
-        };
-        let (found_base, found_step) = (
-            found("trace_id", "parent_span_id"),
-            found("x.trace_id", "x.parent_span_id"),
-        );
-        format!(
-            "WITH RECURSIVE (SELECT (groupArrayIf(trace_id, both), groupArrayIf(keys, both)) \
-             FROM (SELECT trace_id, groupUniqArray(intDiv(start_ns, 300000000000)) AS keys, \
-             countIf({start}) > 0 AND countIf({other}) > 0 AS both \
-             FROM {spans} WHERE {tenant} AND {scope}{window} GROUP BY trace_id)) AS climb_cand, \
-             climb AS (\
-             SELECT DISTINCT trace_id, span_id AS start, parent_span_id AS cur, toUInt32(1) AS depth, {found_base} AS found, CAST([], 'Array(FixedString(8))') AS path FROM {spans} \
-             WHERE {tenant} AND {CAND_KEYS} AND {window} AND ({start}) AND parent_span_id != {ZERO} AND parent_span_id != span_id \
-             UNION ALL \
-             SELECT c.trace_id, c.start, x.parent_span_id, c.depth + 1, {found_step}, arrayPushBack(c.path, c.cur) \
-             FROM (SELECT DISTINCT trace_id, span_id, parent_span_id FROM {spans} WHERE {tenant} AND {CAND_KEYS} AND {window}) AS x \
-             INNER JOIN climb AS c ON x.trace_id = c.trace_id AND x.span_id = c.cur \
-             WHERE c.found = 0 AND c.depth <= {d} AND x.parent_span_id != {ZERO} AND x.parent_span_id != x.span_id \
-             AND NOT has(c.path, x.parent_span_id))",
-            spans = self.spans_table,
-            tenant = self.ctx.tenant,
-            window = self.window(),
-            d = self.max_depth,
-            scope = self.scope,
+            "((trace_id, span_id) IN ({}))",
+            climb_sql(
+                side,
+                seed,
+                cand,
+                self.spans_table,
+                &self.read,
+                self.max_depth
+            )
         )
     }
 }

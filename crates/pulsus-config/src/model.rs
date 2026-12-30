@@ -600,10 +600,10 @@ pub struct ReaderConfig {
     /// at config load.
     pub template_timezone: TemplateTimezone,
     pub traceql_scan_budget_rows: u64,
-    /// Issue #593 part 2: the most parent links one climb of the `>>` and
-    /// `<<` structural operators follows (`PULSUS_TRACEQL_MAX_DEPTH`). A
-    /// span with a parent left past it — a deeper chain — answers
-    /// `422 query_too_broad`; a cycle ends the climb.
+    /// Issue #593 part 2: the parent links past which the `>>` and `<<`
+    /// structural operators refuse a chain (`PULSUS_TRACEQL_MAX_DEPTH`). A
+    /// deeper chain answers `422 query_too_broad`, unless a `>>` finds its
+    /// match within the bound; a cycle is answered.
     pub traceql_max_depth: u32,
     /// Issue #478: the window a §4.3 tag-value read covers when the
     /// client sends no usable `start`/`end`.
