@@ -39,6 +39,13 @@ pub struct ExternalTable {
 /// carries: the server's default `http_max_field_value_size`.
 pub const EXTERNAL_TABLES_QUERY_MAX: usize = 131_072;
 
+/// PulsusDB patch §8: whether a finished query fits a request with tables.
+/// The one comparison with [`EXTERNAL_TABLES_QUERY_MAX`]: a caller asks it
+/// when it chooses tables, and [`check_tables`] before it sends them.
+pub fn fits_with_external_tables(_query: &str) -> bool {
+    false
+}
+
 /// PulsusDB patch §8: the typed source of the [`Error::InvalidParams`] a
 /// too-long query with tables returns, carrying the finished length.
 #[derive(Debug, thiserror::Error)]

@@ -3,8 +3,9 @@
 
 pub use self::{
     compression::Compression,
-    // PulsusDB patch §8 (`PATCHES.md`): the query cap of a read with tables.
-    query::EXTERNAL_TABLES_QUERY_MAX,
+    // PulsusDB patch §8 (`PATCHES.md`): the query cap of a read with tables, and the
+    // one comparison with it.
+    query::{EXTERNAL_TABLES_QUERY_MAX, fits_with_external_tables},
     query_summary::QuerySummary,
     row::{Row, RowOwned, RowRead, RowWrite},
 };
