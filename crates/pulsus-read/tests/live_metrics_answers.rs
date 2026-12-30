@@ -56,7 +56,7 @@
 //!   |  LabelCache::resolve_labelled |                  |  its own matcher code    |
 //!   |  render::sample::sample_fetch*|                  |                          |
 //!   |  ChClient fetch, RowBinary    |                  |   (no SQL, no database)  |
-//!   |  group_rows / merge_series    |                  |                          |
+//!   |  Grouping, series by series   |                  |                          |
 //!   |  value_to_query_result        |                  |                          |
 //!   +-------------------------------+                  +--------------------------+
 //!   |  parse -> plan -> evaluate    |  <-- SHARED -->  | parse -> plan -> evaluate|

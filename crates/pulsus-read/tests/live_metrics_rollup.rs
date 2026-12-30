@@ -9437,7 +9437,8 @@ fn o904_land(db: &str, end: i64) -> Vec<String> {
 fn by_labels(answer: &Answer) -> BTreeMap<String, f64> {
     in_order(answer)
         .into_iter()
-        .map(|(mut labels, value)| {
+        .map(|(labels, value)| {
+            let mut labels = without_name(labels);
             labels.sort();
             (format!("{labels:?}"), value)
         })
@@ -9447,23 +9448,20 @@ fn by_labels(answer: &Answer) -> BTreeMap<String, f64> {
 /// A series' labels, in the order an answer gives them.
 type OrderedLabels = Vec<(String, String)>;
 
-/// A vector answer's samples and their labels less `__name__`, both in the
-/// answer's own order.
+fn without_name(mut labels: OrderedLabels) -> OrderedLabels {
+    labels.retain(|(name, _)| name != "__name__");
+    labels
+}
+
+/// A vector answer's samples and their labels, both in the answer's own
+/// order.
 fn in_order(answer: &Answer) -> Vec<(OrderedLabels, f64)> {
     let QueryResult::Vector(samples) = &answer.result else {
         panic!("not a vector: {:?}", answer.result);
     };
     samples
         .iter()
-        .map(|sample| {
-            let labels = sample
-                .labels
-                .iter()
-                .filter(|(name, _)| name != "__name__")
-                .cloned()
-                .collect();
-            (labels, sample.value)
-        })
+        .map(|sample| (sample.labels.clone(), sample.value))
         .collect()
 }
 
@@ -9871,7 +9869,12 @@ async fn listed_reads_of_one_request_are_one_statement() {
             .pushed_engine(Some(&c_k_alone))
             .await
             .with_split_probe(probe);
-        k_alone.push(in_order(&ask(&case_engine, &tenant, query, &instant).await));
+        let alone = in_order(&ask(&case_engine, &tenant, query, &instant).await);
+        // A sum has no metric name.
+        let unnamed = alone
+            .into_iter()
+            .map(|(labels, value)| (without_name(labels), value));
+        k_alone.push(unnamed.collect::<Vec<_>>());
         k_alone_rows.push(
             rows.lock()
                 .expect("the probe's rows")
