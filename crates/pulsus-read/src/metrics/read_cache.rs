@@ -1101,6 +1101,53 @@ fn grown(e: &Entry, tail: &QueryResult, c1_ms: i64) -> Option<Entry> {
     keep(&r, e.c0_ms, c1_ms, e.first_fill_ms)
 }
 
+/// Stands in for an entry not copied yet: it copies as today and tells no size.
+#[cfg(test)]
+struct Uncopied(Entry);
+
+#[cfg(test)]
+impl Uncopied {
+    fn of_answer(
+        result: &QueryResult,
+        start_ms: i64,
+        c1_ms: i64,
+        first_fill_ms: i64,
+    ) -> Option<Self> {
+        keep(result, start_ms, c1_ms, first_fill_ms).map(Self)
+    }
+
+    fn grown(entry: &Entry, tail: &QueryResult, c1_ms: i64) -> Option<Self> {
+        grown(entry, tail, c1_ms).map(Self)
+    }
+
+    fn bytes(&self, _key: &CacheKey) -> u64 {
+        0
+    }
+
+    fn entry(&self) -> Entry {
+        self.0.clone()
+    }
+}
+
+/// Stands in for what a copy asked for came to.
+#[cfg(test)]
+enum Copied {
+    TooLarge,
+}
+
+#[cfg(test)]
+impl ReadCache {
+    fn store_copied(
+        &self,
+        _key: CacheKey,
+        _copied: Copied,
+        _reads: ReadMix,
+        _generation: u64,
+    ) -> StoreOutcome {
+        StoreOutcome::Stale
+    }
+}
+
 /// Every series' kept float points in one allocation, each series holding
 /// its range of it.
 fn flat_series<'a, P: 'a>(
@@ -2814,6 +2861,215 @@ mod tests {
             assert_eq!(h.positive_spans.capacity(), h.positive_spans.len());
         }
         assert_eq!(charge(&key, &e) as usize, independent_charge(&key, &e));
+    }
+
+    /// 200 series of a point each 15 s over the range of `params`.
+    fn wide_matrix(params: &MetricQueryParams) -> QueryResult {
+        let steps = (params.end_ms - params.start_ms) / params.step_ms + 1;
+        QueryResult::Matrix(
+            (0..200)
+                .map(|at| MatrixSeries {
+                    labels: labels(&at.to_string()),
+                    points: (0..steps)
+                        .map(|step| (params.start_ms + step * params.step_ms, step as f64))
+                        .collect(),
+                })
+                .collect(),
+        )
+    }
+
+    /// One request over [`wide_matrix`], and the most memory held during
+    /// it, in bytes of its answer's points.
+    async fn wide_request(rig: &Rig, params: MetricQueryParams) -> (Answer, f64) {
+        use crate::metrics::promql_recent::tests::alloc_meter;
+        let points = ((params.end_ms - params.start_ms) / params.step_ms + 1) * 200;
+        let eval = |params: MetricQueryParams| async move {
+            Ok::<_, ()>((
+                wide_matrix(&params),
+                Annotations::new(),
+                EvalFacts::unrouted(1),
+            ))
+        };
+        let request = request("rate(x[5m])", params);
+        alloc_meter::watch();
+        let answer = answer_range(&rig.cache, request, eval, eval, &always).await;
+        let peak = alloc_meter::stop();
+        (
+            answer.expect("answered"),
+            peak as f64 / (points * 16) as f64,
+        )
+    }
+
+    /// Issue #990: what a request holds beside its answer is the entry,
+    /// once; an entry past the share is not copied at all.
+    #[tokio::test]
+    async fn a_request_holds_its_answer_and_one_copy_to_keep() {
+        const HOUR_MS: i64 = 3_600_000;
+        let sized = |budget: u64| async move {
+            let rig = rig_with(budget, 50, false);
+            rig.refresh_identity();
+            let end = rig.now().div_euclid(15_000) * 15_000;
+            let first = params(end - 6 * HOUR_MS, end - HOUR_MS, 15_000);
+            let longer = params(first.start_ms, end, 15_000);
+            let (miss, miss_peak) = wide_request(&rig, first.clone()).await;
+            let kept = rig.cache.usage().0;
+            let (hit, hit_peak) = wide_request(&rig, longer).await;
+            let after = rig.cache.usage().0;
+            let evictions = rig.cache.snapshot().evictions_total;
+            (
+                (miss.header, miss_peak),
+                (hit.outcome, hit_peak),
+                (kept, after, evictions),
+            )
+        };
+        // Room for both: the answer, and the one copy.
+        let (miss, hit, (kept, after, evictions)) = sized(256 << 20).await;
+        assert_eq!((miss.0, hit.0, evictions), (Header::Miss, Outcome::Hit, 0));
+        assert!(kept > 0 && after > kept, "the longer entry is kept");
+        assert!((2.0..2.1).contains(&miss.1), "a miss holds {}", miss.1);
+        assert!((2.0..2.1).contains(&hit.1), "a hit holds {}", hit.1);
+        // Room for the first only: the second's is refused uncopied.
+        let (_, hit, (same, after, evictions)) = sized(2 * kept + 1_024).await;
+        assert_eq!((hit.0, same, after), (Outcome::Hit, kept, kept));
+        assert_eq!(evictions, 1, "one refusal");
+        assert!(hit.1 < 1.1, "a refused entry was copied: {}", hit.1);
+        // Exactly the first's size is room for it.
+        let (miss, ..) = sized(2 * kept).await;
+        assert_eq!(miss.0, Header::Miss);
+        // Room for neither.
+        let (miss, _, (none, after, evictions)) = sized(2 * kept - 1_024).await;
+        assert_eq!((miss.0, none, after, evictions), (Header::Bypass, 0, 0, 2));
+        assert!(miss.1 < 1.1, "a refused entry was copied: {}", miss.1);
+    }
+
+    /// Issue #990: a merge's series are the kept ones in their order, then
+    /// the new ones in theirs; a series kept with no point in range takes
+    /// its place among the new.
+    #[test]
+    fn a_merge_places_kept_series_first_and_new_ones_after() {
+        let one = |name: &str, points: Vec<(i64, f64)>| (labels(name), Points::Float(points));
+        let entry = Entry {
+            series: vec![
+                one("b", vec![(10, 1.0)]),
+                one("a", vec![(0, 2.0)]),
+                one("c", vec![(10, 3.0)]),
+            ],
+            c1_ms: 10,
+            ..small_entry()
+        };
+        let new = |name: &str, points| MatrixSeries {
+            labels: labels(name),
+            points,
+        };
+        let tail = QueryResult::Matrix(vec![
+            new("e", vec![]),
+            new("a", vec![(20, 4.0)]),
+            new("d", vec![(20, 5.0)]),
+            new("b", vec![(20, 6.0)]),
+        ]);
+        assert_eq!(
+            merge(&entry, tail, 10, 20),
+            Some(QueryResult::Matrix(vec![
+                new("b", vec![(10, 1.0), (20, 6.0)]),
+                new("c", vec![(10, 3.0)]),
+                new("a", vec![(20, 4.0)]),
+                new("d", vec![(20, 5.0)]),
+            ]))
+        );
+    }
+
+    /// Issue #990: the size told before a copy is what the copy is charged,
+    /// for float and histogram points, from an answer and grown by a tail.
+    #[test]
+    fn the_size_told_before_a_copy_is_the_copy_s_charge() {
+        let key = key_for("rate(x[5m])", &params(0, 30, 10));
+        // Moved, not cloned: a clone has no spare capacity.
+        let spare = |points: Vec<(i64, HistOrFloat)>| {
+            let mut all = Vec::with_capacity(100);
+            all.extend(points);
+            all
+        };
+        let wide = || {
+            let mut wide = hist();
+            wide.positive_buckets = Vec::with_capacity(64);
+            wide.positive_buckets.extend([1.0, 2.0, 3.0]);
+            HistOrFloat::Hist(wide)
+        };
+        let mixed = |points: Vec<(i64, HistOrFloat)>| {
+            QueryResult::MatrixHist(vec![
+                HistMatrixSeries {
+                    labels: labels("a"),
+                    points: spare(points),
+                },
+                HistMatrixSeries {
+                    labels: labels("bb"),
+                    points: spare(vec![
+                        (10, HistOrFloat::Float(1.0)),
+                        (20, HistOrFloat::Float(2.0)),
+                    ]),
+                },
+            ])
+        };
+        let floats = QueryResult::Matrix(vec![MatrixSeries {
+            labels: labels("a"),
+            points: vec![(10, 1.0), (20, 2.0), (30, 3.0)],
+        }]);
+        let hists = mixed(vec![
+            (10, wide()),
+            (20, HistOrFloat::Float(5.0)),
+            (30, wide()),
+        ]);
+        let no_hists = mixed(vec![
+            (10, HistOrFloat::Float(4.0)),
+            (30, HistOrFloat::Float(5.0)),
+        ]);
+        for (what, first) in [("floats", &floats), ("hists", &hists), ("none", &no_hists)] {
+            let uncopied = Uncopied::of_answer(first, 0, 10, 0).expect("points");
+            let entry = uncopied.entry();
+            assert_eq!(uncopied.bytes(&key), charge(&key, &entry), "{what}");
+            let flat = matches!(entry.series[0].1, Points::Flat(..));
+            assert_eq!(flat, what != "hists", "{what}");
+            for (tail_is, tail) in [("floats", &floats), ("hists", &hists), ("none", &no_hists)] {
+                let uncopied = Uncopied::grown(&entry, tail, 30).expect("points");
+                let grown = uncopied.entry();
+                assert_eq!(
+                    uncopied.bytes(&key),
+                    charge(&key, &grown),
+                    "{what} then {tail_is}"
+                );
+                assert_eq!(
+                    independent_charge(&key, &grown) as u64,
+                    charge(&key, &grown),
+                    "{what} then {tail_is}"
+                );
+                let merged = merge(&entry, tail.clone(), 0, 30).expect("a matrix");
+                assert_eq!(
+                    Some(grown),
+                    keep(&merged, 0, 30, 0),
+                    "{what} then {tail_is}: what the merge answers"
+                );
+            }
+        }
+    }
+
+    /// Issue #990: a refused copy after a clear is stale, and not counted.
+    #[test]
+    fn a_refused_copy_after_a_clear_is_stale() {
+        let rig = rig();
+        let key = key_for("rate(x[5m])", &params(0, 30, 10));
+        let before = rig.cache.generation();
+        let refused = |generation| {
+            rig.cache
+                .store_copied(key.clone(), Copied::TooLarge, ReadMix::Unrouted, generation)
+        };
+        assert_eq!(
+            refused(before),
+            StoreOutcome::NotPublished { through: None }
+        );
+        assert_eq!(rig.cache.snapshot().evictions_total, 1);
+        rig.cache.clear();
+        assert_eq!(refused(before), StoreOutcome::Stale);
+        assert_eq!(rig.cache.snapshot().evictions_total, 1);
     }
 
     /// T4 (#835): an hour of refreshes stays answerable: each hit is
