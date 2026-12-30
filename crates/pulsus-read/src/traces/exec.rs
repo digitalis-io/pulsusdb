@@ -46,13 +46,15 @@ use super::metrics_result::{
     MetricExemplar, MetricLabel, MetricLabelValue, TraceMetricSeries, TraceMetricsResult,
 };
 use super::spans::fetch as span_fetch;
-use super::spans::graph::{GraphWindow, SERVICE_GRAPH_MAX_EDGES};
+use super::spans::graph::{GraphStep, GraphWindow, SERVICE_GRAPH_MAX_EDGES};
 use super::spans::rows::{
     FallbackFetchRow, FetchRoute, FetchWindow, FetchedTrace, IndexedFetchRow, SearchGroupTuple,
     SearchGroupedRow, SearchProjected, SearchSpanTuple, SearchTraceRow, WideFetchRow,
 };
 
-use super::rows::{GraphEdgeRow, GraphTargetRow, SpanNameRow, TagNameRow, TagValueRow};
+use super::rows::{
+    GraphEdgeRow, GraphStepsRow, GraphTargetRow, SpanNameRow, TagNameRow, TagValueRow,
+};
 use super::spans::predicate::PredicateCtx;
 use super::spans::tags::{
     TAG_STORE_READ_ROWS, TagNarrowing, TagShape, ValueScope, cut_rows, name_values_sql,
@@ -323,8 +325,8 @@ pub struct SearchOutput {
 /// non-silent cap indicator — `true` iff the `LIMIT cap + 1` probe row
 /// appeared (the search path's convention).
 #[derive(Debug, Clone, PartialEq)]
-pub struct ServiceGraph {
-    pub edges: Vec<GraphEdgeRow>,
+pub struct ServiceGraph<Edge = GraphEdgeRow> {
+    pub edges: Vec<Edge>,
     pub truncated: bool,
 }
 
@@ -846,6 +848,26 @@ impl TraceEngine {
             distributed: self.config.distributed,
             skip_unavailable_shards: self.config.skip_unavailable_shards,
         }
+    }
+
+    /// The service graph per step (issue #870). Not yet built: the edges
+    /// without their steps.
+    pub async fn service_graph_steps(
+        &self,
+        window: GraphWindow,
+        _step: GraphStep,
+    ) -> Result<ServiceGraph<GraphStepsRow>, ReadError> {
+        let whole = self.service_graph(window).await?;
+        let edges = whole.edges.into_iter().map(|edge| GraphStepsRow {
+            client: edge.client,
+            server: edge.server,
+            conn_type: edge.conn_type,
+            steps: Vec::new(),
+        });
+        Ok(ServiceGraph {
+            edges: edges.collect(),
+            truncated: whole.truncated,
+        })
     }
 
     /// Executes the §4.5 service-graph read (issues #173 and #599): one
@@ -3553,6 +3575,36 @@ mod tests {
             );
             assert!(!run.lead, "U2");
             assert_eq!(stub.arrived(), a0, "U2: nothing reached the server");
+        }
+
+        /// **U2s** (issue #870): with a step, the stepped statement alone,
+        /// capped for the window's steps.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn u2s_a_stepped_graph_lists_the_stepped_statement() {
+            let stub = StubServer::start(Mode::Code(60));
+            let (engine, a0) = withholding(&stub, cfg()).await;
+            let step = GraphStep::from_ns(60_000_000_000).expect("a minute");
+            let day = GraphWindow {
+                start_ns: T - 24 * HOUR,
+                end_ns: T,
+            };
+            let answer = engine.service_graph_steps(day, step).await;
+            not_sent("U2s", &answer);
+            let run = engine.take_explain_only();
+            assert_eq!(run.statements.len(), 1, "U2s: {run:?}");
+            assert_eq!(
+                run.statements[0].sql,
+                crate::traces::spans::graph::spans_graph_steps_sql(
+                    &engine.tenant,
+                    day,
+                    step,
+                    None,
+                    69
+                ),
+                "U2s: the stepped statement"
+            );
+            assert!(!run.lead, "U2s");
+            assert_eq!(stub.arrived(), a0, "U2s: nothing reached the server");
         }
 
         /// **U3**: a trace fetch's statement 1 is a lead.

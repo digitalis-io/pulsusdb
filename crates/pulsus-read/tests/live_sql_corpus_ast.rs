@@ -266,8 +266,8 @@ const CONTROL: &str = "with_binding_control.txt";
 ///
 /// **Issue #989 step P6b moves the PromQL freeze 55 -> 54: `topk`'s two reads
 /// are one statement.**
-const SQL_FILES: usize = 44;
-const SQL_STATEMENTS: usize = 68;
+const SQL_FILES: usize = 46;
+const SQL_STATEMENTS: usize = 70;
 const PROMQL_ENTRIES: usize = 30;
 const PROMQL_STATEMENTS: usize = 54;
 const CONTROL_STATEMENTS: usize = 1;

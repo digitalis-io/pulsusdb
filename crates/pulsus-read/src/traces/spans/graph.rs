@@ -46,6 +46,33 @@ pub struct GraphWindow {
     pub end_ns: i64,
 }
 
+/// The width of a stepped answer's steps (issue #870). Not yet built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct GraphStep {
+    step_ns: i64,
+}
+
+impl GraphStep {
+    pub fn from_ns(step_ns: i64) -> Option<Self> {
+        Some(Self { step_ns })
+    }
+
+    pub fn edge_cap(self, _window: GraphWindow) -> u64 {
+        SERVICE_GRAPH_MAX_EDGES
+    }
+}
+
+/// The stepped service-graph statement (issue #870). Not yet built.
+pub fn spans_graph_steps_sql(
+    tenant: &TenantTerm,
+    w: GraphWindow,
+    _step: GraphStep,
+    target: Option<&GraphTarget>,
+    max_edges: u64,
+) -> String {
+    spans_graph_sql(tenant, w, target, max_edges)
+}
+
 const NS_PER_MINUTE: i64 = 60_000_000_000;
 const NS_PER_BUCKET: i64 = 300_000_000_000;
 
@@ -235,5 +262,40 @@ mod tests {
         assert_eq!(floor60(119_999_999_999), 60_000_000_000);
         assert_eq!(bucket(299_999_999_999), 0);
         assert_eq!(bucket(300_000_000_000), 1);
+    }
+
+    fn step_of(minutes: i64) -> GraphStep {
+        GraphStep::from_ns(minutes * NS_PER_MINUTE).expect("whole minutes")
+    }
+
+    #[test]
+    fn a_step_is_a_positive_whole_number_of_minutes() {
+        for refused in [0, -NS_PER_MINUTE, 1, 90_000_000_000] {
+            assert_eq!(GraphStep::from_ns(refused), None, "{refused}");
+        }
+        assert_eq!(step_of(7).step_ns, 420_000_000_000);
+    }
+
+    /// The edges kept with each number of steps the window touches: the
+    /// last count that keeps 1,000, the first that does not, and a day by
+    /// minute.
+    #[test]
+    fn the_edge_cap_follows_the_steps_the_window_touches() {
+        let minutes = |start: i64, end: i64| GraphWindow {
+            start_ns: start * NS_PER_MINUTE,
+            end_ns: end * NS_PER_MINUTE,
+        };
+        for (step, window, want) in [
+            (5, minutes(0, 500), 1_000),
+            (5, minutes(2, 500), 1_000),
+            (5, minutes(2, 502), 990),
+            (1, minutes(0, 1_440), 69),
+            (1, minutes(0, 1_501), 66),
+            (60, minutes(30, 31), 1_000),
+            // A window wholly before the retention cutoff is empty.
+            (5, minutes(10, 10), 1_000),
+        ] {
+            assert_eq!(step_of(step).edge_cap(window), want, "{step} {window:?}");
+        }
     }
 }

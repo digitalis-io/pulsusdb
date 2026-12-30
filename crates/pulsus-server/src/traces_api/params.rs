@@ -9,8 +9,8 @@
 
 use thiserror::Error;
 
-use pulsus_read::FetchWindow;
 use pulsus_read::traces::spans::tags::ATTR_SCOPES;
+use pulsus_read::{FetchWindow, GraphStep};
 
 use super::querytext::{QueryTextError, TraceQlText, validate_traceql_query};
 
@@ -710,6 +710,10 @@ pub(crate) enum GraphParamError {
     InvalidRange { start: i64, end: i64 },
     #[error("invalid 'since' {0:?}: expected a duration such as 90s, 1h30m, 1d or 2w")]
     InvalidSince(String),
+    #[error("invalid 'step' {0:?}")]
+    InvalidStep(String),
+    #[error("step {step_ns} is under {minimum_ns}")]
+    StepTooSmall { step_ns: i64, minimum_ns: i64 },
 }
 
 /// The parsed service-graph request: just the validated window (issue
@@ -719,6 +723,7 @@ pub(crate) enum GraphParamError {
 pub(crate) struct RawGraphParams {
     pub start_ns: i64,
     pub end_ns: i64,
+    pub step: Option<GraphStep>,
 }
 
 /// Parses the service-graph query string (docs/api.md §4.5): the metrics
@@ -734,7 +739,11 @@ pub(crate) fn parse_graph_params(
         WindowFault::Since(raw) => GraphParamError::InvalidSince(raw),
         WindowFault::Range { start, end } => GraphParamError::InvalidRange { start, end },
     })?;
-    Ok(RawGraphParams { start_ns, end_ns })
+    Ok(RawGraphParams {
+        start_ns,
+        end_ns,
+        step: None,
+    })
 }
 
 /// The first nanosecond a windowed trace read returns (docs/api.md §4,
@@ -2130,6 +2139,61 @@ mod tests {
             parse_graph_params("since=soon", NOW_NS),
             Err(GraphParamError::InvalidSince(_))
         ));
+    }
+
+    /// Issue #870: every spelling the metrics route takes, when it is whole
+    /// minutes; an absent or empty `step` is none.
+    #[test]
+    fn a_graph_step_is_whole_minutes_in_the_metrics_spelling() {
+        let step_of = |raw: &str| {
+            parse_graph_params(&format!("start=1700000000&end=1700003600{raw}"), NOW_NS)
+                .map(|p| p.step)
+        };
+        assert_eq!(step_of("").unwrap(), None);
+        assert_eq!(step_of("&step=").unwrap(), None);
+        for (raw, minutes) in [
+            ("60", 1),
+            ("60s", 1),
+            ("60000ms", 1),
+            ("5m", 5),
+            ("+7m", 7),
+            ("1h30m", 90),
+            ("0.5h", 30),
+            ("24h", 1_440),
+        ] {
+            assert_eq!(
+                step_of(&format!("&step={}", raw.replace('+', "%2B"))).unwrap(),
+                GraphStep::from_ns(minutes * 60 * S_NS),
+                "{raw}"
+            );
+        }
+        for raw in ["90s", "0", "1d", "61", "9999999999h"] {
+            assert!(
+                matches!(step_of(&format!("&step={raw}")), Err(GraphParamError::InvalidStep(sent)) if sent == raw),
+                "{raw}"
+            );
+        }
+    }
+
+    /// Issue #870: 1,500 steps answer and one nanosecond more does not; the
+    /// step the refusal names is accepted.
+    #[test]
+    fn a_graph_window_holds_at_most_1500_steps() {
+        let start_ns = 1_700_000_000 * S_NS;
+        let width_ns = 1_500 * 60 * S_NS;
+        let request = |width_ns: i64, step: &str| {
+            parse_graph_params(
+                &format!("start={start_ns}&end={}&step={step}", start_ns + width_ns),
+                NOW_NS,
+            )
+        };
+        assert!(request(width_ns, "1m").is_ok());
+        assert!(matches!(
+            request(width_ns + 1, "1m"),
+            Err(GraphParamError::StepTooSmall { step_ns, minimum_ns })
+                if step_ns == 60 * S_NS && minimum_ns == 120 * S_NS
+        ));
+        assert!(request(width_ns + 1, "2m").is_ok());
     }
 
     #[test]

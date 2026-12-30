@@ -1575,7 +1575,18 @@ fn traces_graph_bad_since(req: &mut Req) {
     req.query = "since=soon".to_string();
 }
 
+fn traces_graph_bad_step(req: &mut Req) {
+    // Issue #870: the stored totals are per minute.
+    req.query.push_str("&step=90s");
+}
+
 const TRACES_GRAPH_CASES: &[CaseClass] = &[
+    CaseClass {
+        name: "bad_step",
+        build: traces_graph_bad_step,
+        expect_status: 400,
+        expect: ExpectedError::PlainText(PlainTextWriter::TempoFrontendResponse),
+    },
     CaseClass {
         name: "inverted_range",
         build: traces_graph_inverted_range,

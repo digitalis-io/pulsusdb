@@ -12,10 +12,11 @@ use axum::Json;
 use axum::extract::{RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use pulsus_model::{Tenant, tenant_from_headers};
-use pulsus_read::{GraphWindow, ServiceGraph};
+use pulsus_read::{GraphStepsRow, GraphWindow, ServiceGraph};
 
 use crate::app::AppState;
 
@@ -61,6 +62,16 @@ async fn graph_impl(state: AppState, tenant: Tenant, raw: &str) -> Result<Respon
     Ok((StatusCode::OK, Json(render(&graph))).into_response())
 }
 
+/// The stepped answer (issue #870). Not yet built.
+#[derive(Serialize)]
+struct SteppedGraph;
+
+impl SteppedGraph {
+    fn of(_graph: &ServiceGraph<GraphStepsRow>) -> Self {
+        Self
+    }
+}
+
 /// Shapes the documented docs/api.md §4.5 envelope: one object per
 /// `(client, server, connectionType)` edge with its replay-deduped `calls`,
 /// `failed` count, and the three TDigest latency quantiles as `p50Ns`/
@@ -97,7 +108,7 @@ mod tests {
     use crate::app::BuildInfo;
     use crate::ingest::{MetricWriterSink, TraceWriterSink, WriterSink};
     use pulsus_config::Config;
-    use pulsus_read::GraphEdgeRow;
+    use pulsus_read::{GraphEdgeRow, GraphStepValues};
     use std::sync::Arc;
     use tokio::sync::RwLock;
 
@@ -170,6 +181,31 @@ mod tests {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body {body}");
     }
 
+    /// Issue #870: every `step` fault is a `400` before the pool, with its
+    /// message; the window's own fault comes first.
+    #[tokio::test]
+    async fn a_step_fault_is_400_with_its_message() {
+        let whole = "expected a positive whole number of minutes (e.g. 60, 1m, 5m, 1h30m)";
+        for step in ["90s", "500ms", "0", "-60", "abc", "1d"] {
+            let (status, body) = run(&format!("start=1700000000&end=1700003600&step={step}")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{step}");
+            assert_eq!(body, format!("invalid 'step' {step:?}: {whole}"));
+        }
+        let (status, body) = run("start=1700000000&end=1700172800&step=1m").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body,
+            "step of 1m0s is too small, minimum step for given range is 2m0s"
+        );
+        let (_, body) = run("start=200&end=100&step=abc").await;
+        assert_eq!(
+            body,
+            "invalid range: end (100) must be greater than start (200)"
+        );
+        let (status, _) = run("start=1700000000&end=1700172800&step=2m0s").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
     #[tokio::test]
     async fn a_well_formed_request_without_a_pool_is_503() {
         let (status, body) = run("start=1700000000&end=1700003600").await;
@@ -201,6 +237,54 @@ mod tests {
         assert_eq!(edge["p50Ns"], 1_200_000.0);
         assert_eq!(edge["p95Ns"], 3_400_000.0);
         assert_eq!(edge["p99Ns"], 9_900_000.0);
+        assert_eq!(
+            serde_json::to_string(&json).expect("serializes"),
+            concat!(
+                r#"{"edges":[{"calls":123,"client":"checkout","connectionType":"rpc","failed":4,"#,
+                r#""p50Ns":1200000.0,"p95Ns":3400000.0,"p99Ns":9900000.0,"server":"payments"}],"#,
+                r#""truncated":false}"#
+            )
+        );
+    }
+
+    /// Issue #870: the stepped body, byte for byte.
+    #[test]
+    fn the_stepped_body_is_the_documented_one() {
+        let step = |start_ms, calls, failed, latency: f64| GraphStepValues {
+            start_ms,
+            calls,
+            failed,
+            quantiles_ns: vec![latency, latency * 2.0, latency * 3.0],
+        };
+        let graph = ServiceGraph {
+            edges: vec![GraphStepsRow {
+                client: "checkout".to_string(),
+                server: "payments".to_string(),
+                conn_type: "rpc".to_string(),
+                steps: vec![
+                    step(1_700_000_100_000, 123, 4, 1_200_000.0),
+                    step(1_700_000_700_000, 1, 0, 1.5),
+                ],
+            }],
+            truncated: true,
+        };
+        assert_eq!(
+            serde_json::to_string(&SteppedGraph::of(&graph)).expect("serializes"),
+            concat!(
+                r#"{"edges":[{"client":"checkout","connectionType":"rpc","server":"payments","steps":["#,
+                r#"{"calls":123,"failed":4,"p50Ns":1200000.0,"p95Ns":2400000.0,"p99Ns":3600000.0,"startMs":1700000100000},"#,
+                r#"{"calls":1,"failed":0,"p50Ns":1.5,"p95Ns":3.0,"p99Ns":4.5,"startMs":1700000700000}"#,
+                r#"]}],"truncated":true}"#
+            )
+        );
+        let empty: ServiceGraph<GraphStepsRow> = ServiceGraph {
+            edges: vec![],
+            truncated: false,
+        };
+        assert_eq!(
+            serde_json::to_string(&SteppedGraph::of(&empty)).expect("serializes"),
+            r#"{"edges":[],"truncated":false}"#
+        );
     }
 
     #[test]
