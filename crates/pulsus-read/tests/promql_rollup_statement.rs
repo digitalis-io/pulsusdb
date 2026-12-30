@@ -157,7 +157,6 @@ struct Fixture {
     /// `parts` ([`PARTS`] active parts per partition, merges stopped).
     state: &'static str,
     db: String,
-    client: ChClient,
     end: i64,
     /// Series `n`'s fingerprint.
     fps: std::collections::BTreeMap<u64, u128>,
@@ -322,9 +321,18 @@ async fn build_fixture(merged: bool) -> Fixture {
     Fixture {
         state: if merged { "merged" } else { "parts" },
         db,
-        client,
         end,
         fps,
+    }
+}
+
+impl Fixture {
+    /// A client of the calling test's own. The fixture holds none: a pooled
+    /// connection runs on the runtime that opened it, each test has its own
+    /// runtime, and a connection kept from an earlier test can break while
+    /// that test's runtime shuts down.
+    async fn client(&self) -> ChClient {
+        ChClient::new(test_config(&self.db)).await.expect("connect")
     }
 }
 
@@ -716,6 +724,7 @@ async fn the_level_statement_answers_as_before() {
     let mut failures = Vec::new();
     for fx in guard.iter() {
         let state = fx.state;
+        let client = fx.client().await;
         let mut data_rows = 0;
         for (i, (c, want)) in all.iter().enumerate() {
             let case = i + 1;
@@ -725,8 +734,8 @@ async fn the_level_statement_answers_as_before() {
                     "SELECT gid, gi, reinterpretAsUInt64(agg) AS bits FROM (\n{s}\n) ORDER BY gid, gi"
                 )
             };
-            let a: Vec<AggRow> = rows(&fx.client, &ordered(&r.before)).await;
-            let b: Vec<AggRow> = rows(&fx.client, &ordered(&r.after)).await;
+            let a: Vec<AggRow> = rows(&client, &ordered(&r.before)).await;
+            let b: Vec<AggRow> = rows(&client, &ordered(&r.after)).await;
             if a != b {
                 let first = a
                     .iter()
@@ -741,8 +750,8 @@ async fn the_level_statement_answers_as_before() {
                 b.get(first)
             ));
             }
-            let sa: Vec<StepRow> = rows(&fx.client, &r.steps_before).await;
-            let sb: Vec<StepRow> = rows(&fx.client, &r.steps_after).await;
+            let sa: Vec<StepRow> = rows(&client, &r.steps_before).await;
+            let sb: Vec<StepRow> = rows(&client, &r.steps_after).await;
             if sa != sb {
                 failures.push(format!(
                     "{state} case {case} (b): {} steps before, {} after",
@@ -786,6 +795,7 @@ async fn the_level_statement_answers_the_same_with_its_ids_once() {
     let mut failures = Vec::new();
     for fx in guard.iter() {
         let state = fx.state;
+        let client = fx.client().await;
         for (i, c) in all.iter().enumerate() {
             let case = i + 1;
             let ordered = |s: &str| {
@@ -793,10 +803,9 @@ async fn the_level_statement_answers_the_same_with_its_ids_once() {
                     "SELECT gid, gi, reinterpretAsUInt64(agg) AS bits FROM (\n{s}\n) ORDER BY gid, gi"
                 )
             };
-            let today: Vec<AggRow> =
-                rows(&fx.client, &ordered(&level_statement(fx, c, false))).await;
+            let today: Vec<AggRow> = rows(&client, &ordered(&level_statement(fx, c, false))).await;
             let once: Vec<AggRow> =
-                match try_rows(&fx.client, &ordered(&level_statement(fx, c, true))).await {
+                match try_rows(&client, &ordered(&level_statement(fx, c, true))).await {
                     Ok(r) => r,
                     Err(e) => {
                         failures.push(format!("{state} case {case}: with the IDs once: {e}"));
@@ -1032,7 +1041,8 @@ async fn measure(
 ) -> std::collections::BTreeMap<(String, bool), Paired> {
     let db = &fx.db;
     let state = fx.state;
-    let since = rows::<StrRow>(&fx.client, "SELECT toString(now64(6)) AS s")
+    let client = fx.client().await;
+    let since = rows::<StrRow>(&client, "SELECT toString(now64(6)) AS s")
         .await
         .remove(0)
         .s;
@@ -1045,7 +1055,7 @@ async fn measure(
         let r = render(fx, &named(q, *dist));
         let run = |sql: &str, comment: String| {
             let sql = format!("{sql}\nFORMAT Null");
-            let client = &fx.client;
+            let client = &client;
             async move {
                 client
                     .execute(
@@ -1073,9 +1083,9 @@ async fn measure(
         "startsWith(log_comment, '967_cpu_{state}_{tag}_') AND current_database = '{db}' \
          AND is_initial_query AND query_start_time_microseconds >= toDateTime64('{since}', 6)"
     );
-    settle_query_log(&[&fx.client], &filter, sent).await;
+    settle_query_log(&[&client], &filter, sent).await;
     let log: Vec<LogRow> = rows(
-        &fx.client,
+        &client,
         &format!(
             "SELECT log_comment, ProfileEvents['OSCPUVirtualTimeMicroseconds'] AS cpu, \
                ProfileEvents['QueryParseMicroseconds'] AS parse, \
