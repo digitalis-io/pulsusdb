@@ -407,14 +407,14 @@ fn q(path: &str, params: &[(&str, &str)]) -> String {
     format!("{path}?{query}")
 }
 
-fn urlencode(s: &str) -> String {
+fn urlencode(text: &str) -> String {
     let mut out = String::new();
-    for b in s.bytes() {
-        match b {
+    for byte in text.bytes() {
+        match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
+                out.push(byte as char)
             }
-            _ => out.push_str(&format!("%{b:02X}")),
+            _ => out.push_str(&format!("%{byte:02X}")),
         }
     }
     out
@@ -1504,8 +1504,8 @@ async fn query_range_fan_out_pipeline_filters_reformats_and_relabels_streams() {
         "expected a GET stream and a PUT stream, got: {streams:?}"
     );
     let mut by_method: HashMap<String, &serde_json::Value> = HashMap::new();
-    for s in streams {
-        let labels = &s["stream"];
+    for stream in streams {
+        let labels = &stream["stream"];
         assert_eq!(labels["env"], "prod", "base labels must be preserved");
         assert_eq!(labels["service_name"], "checkout");
         assert_eq!(
@@ -1513,15 +1513,15 @@ async fn query_range_fan_out_pipeline_filters_reformats_and_relabels_streams() {
             "parsed labels must be stream-level"
         );
         let method = labels["method"].as_str().expect("method label").to_string();
-        by_method.insert(method, s);
+        by_method.insert(method, stream);
     }
 
     // (a)+(b): only matching lines survive, and bodies are reformatted to
     // the template output.
     let get_values = by_method["GET"]["values"].as_array().unwrap();
     assert_eq!(get_values.len(), 2);
-    for v in get_values {
-        assert_eq!(v[1], "GET", "line must be rewritten by line_format");
+    for entry in get_values {
+        assert_eq!(entry[1], "GET", "line must be rewritten by line_format");
     }
     let put_values = by_method["PUT"]["values"].as_array().unwrap();
     assert_eq!(put_values.len(), 1);
@@ -1880,10 +1880,10 @@ async fn an_offset_past_the_timestamp_axis_issues_no_scan_at_all() {
             .as_array()
             .unwrap_or_else(|| panic!("no explain stages in {body}"))
             .iter()
-            .map(|s| {
+            .map(|stage| {
                 (
-                    s["name"].as_str().unwrap_or_default().to_string(),
-                    s["sql"].as_str().unwrap_or_default().to_string(),
+                    stage["name"].as_str().unwrap_or_default().to_string(),
+                    stage["sql"].as_str().unwrap_or_default().to_string(),
                 )
             })
             .collect()
@@ -1896,17 +1896,17 @@ async fn an_offset_past_the_timestamp_axis_issues_no_scan_at_all() {
     );
     let off_stages = stages(&off_axis);
     assert!(
-        !off_stages.iter().any(|(n, _)| n == "metric_read"),
+        !off_stages.iter().any(|(name, _)| name == "metric_read"),
         "a query whose window left the timestamp axis must issue no scan, \
          got stages {:?}",
-        off_stages.iter().map(|(n, _)| n).collect::<Vec<_>>()
+        off_stages.iter().map(|(name, _)| name).collect::<Vec<_>>()
     );
     // The degenerate window's signature at the wire: `months_overlapping(0,
     // -1)` yields the single literal `'1970-01-01'`. The saturating
     // predecessor named months at the far end of the axis instead.
     let stage1 = off_stages
         .iter()
-        .find(|(n, _)| n == "stage1_stream_resolution")
+        .find(|(name, _)| name == "stage1_stream_resolution")
         .map(|(_, sql)| sql.clone())
         .unwrap_or_default();
     assert!(
@@ -2182,12 +2182,12 @@ async fn variants_reads_each_variants_offset_window_intersected_with_the_shared_
         assert_eq!(res.status, 200, "{query}: {}", res.body);
         let body = json(&res);
         let mut out = BTreeMap::new();
-        for s in body["data"]["result"].as_array().expect("result array") {
-            let idx = s["metric"]["__variant__"]
+        for sample in body["data"]["result"].as_array().expect("result array") {
+            let idx = sample["metric"]["__variant__"]
                 .as_str()
                 .expect("__variant__ label")
                 .to_string();
-            out.insert(idx, s["value"][1].as_str().expect("value").to_string());
+            out.insert(idx, sample["value"][1].as_str().expect("value").to_string());
         }
         out
     };
@@ -2335,14 +2335,14 @@ async fn a_grouped_range_aggregation_merges_two_streams_raw_samples_end_to_end()
     // `b18_range_agg_grouping.test`.
     let mut values = Vec::new();
     for (fp, vs) in [(FP_A, [1, 2]), (FP_B, [10, 20])] {
-        for (i, v) in vs.iter().enumerate() {
+        for (i, value) in vs.iter().enumerate() {
             let ago = if fp == FP_A {
                 4 - i as i64
             } else {
                 2 - i as i64
             };
             let ts = base_ns - ago * 1_000_000_000;
-            values.push(format!("('checkout', {fp}, {ts}, 0, 'v={v}')"));
+            values.push(format!("('checkout', {fp}, {ts}, 0, 'v={value}')"));
         }
     }
     client
@@ -2380,10 +2380,13 @@ async fn a_grouped_range_aggregation_merges_two_streams_raw_samples_end_to_end()
             .as_array()
             .unwrap_or_else(|| panic!("{query}: no result array in {}", res.body))
             .iter()
-            .map(|r| {
+            .map(|sample| {
                 (
-                    serde_json::to_string(&r["metric"]).expect("metric renders"),
-                    r["value"][1].as_str().expect("string value").to_string(),
+                    serde_json::to_string(&sample["metric"]).expect("metric renders"),
+                    sample["value"][1]
+                        .as_str()
+                        .expect("string value")
+                        .to_string(),
                 )
             })
             .collect();
@@ -3224,8 +3227,8 @@ async fn a_post_reads_the_url_query_alongside_the_body() {
     let body = format!("query={selector}&start={start}&end={end}");
 
     let entries = |res: &HttpResponse| -> usize {
-        let v = json(res);
-        v["data"]["result"]
+        let body = json(res);
+        body["data"]["result"]
             .as_array()
             .expect("streams result")
             .iter()
@@ -3335,8 +3338,8 @@ async fn since_supplies_the_default_start() {
 
     let selector = urlencode(r#"{service_name="checkout"}"#);
     let entries = |res: &HttpResponse| -> usize {
-        let v = json(res);
-        v["data"]["result"]
+        let body = json(res);
+        body["data"]["result"]
             .as_array()
             .expect("streams result")
             .iter()
@@ -3419,8 +3422,8 @@ async fn a_seconds_valued_window_returns_the_seed() {
     let start_ns = start_s * 1_000_000_000;
     let end_ns = end_s * 1_000_000_000;
     let entries = |res: &HttpResponse| -> usize {
-        let v = json(res);
-        v["data"]["result"]
+        let body = json(res);
+        body["data"]["result"]
             .as_array()
             .expect("streams result")
             .iter()
@@ -3802,10 +3805,10 @@ fn svc_wire_sequence(res: &HttpResponse) -> Vec<String> {
         .as_array()
         .expect("vector result array")
         .iter()
-        .map(|s| {
-            s["metric"]["svc"]
+        .map(|sample| {
+            sample["metric"]["svc"]
                 .as_str()
-                .unwrap_or_else(|| panic!("sample has no svc label: {s}"))
+                .unwrap_or_else(|| panic!("sample has no svc label: {sample}"))
                 .to_string()
         })
         .collect()
@@ -3982,13 +3985,15 @@ fn matrix_points(res: &HttpResponse) -> Vec<(i64, u64)> {
         .as_array()
         .expect("values array")
         .iter()
-        .map(|p| {
-            let secs = p[0].as_f64().unwrap_or_else(|| panic!("timestamp: {p}"));
-            let value: f64 = p[1]
+        .map(|point| {
+            let secs = point[0]
+                .as_f64()
+                .unwrap_or_else(|| panic!("timestamp: {point}"));
+            let value: f64 = point[1]
                 .as_str()
-                .unwrap_or_else(|| panic!("value: {p}"))
+                .unwrap_or_else(|| panic!("value: {point}"))
                 .parse()
-                .unwrap_or_else(|e| panic!("value {p}: {e}"));
+                .unwrap_or_else(|e| panic!("value {point}: {e}"));
             ((secs * 1e9).round() as i64, value.to_bits())
         })
         .collect()

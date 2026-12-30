@@ -106,14 +106,14 @@ const ROWS: &[Row] = &[
     Row {
         var: "CLICKHOUSE_SERVERS",
         value: "ch1:8123=az-a,ch2=az-b",
-        check: |c| {
-            c.clickhouse.servers.len() == 2
-                && c.clickhouse.servers[0].host == "ch1"
-                && c.clickhouse.servers[0].http_port == Some(8123)
-                && c.clickhouse.servers[0].zone.as_deref() == Some("az-a")
-                && c.clickhouse.servers[1].host == "ch2"
-                && c.clickhouse.servers[1].http_port.is_none()
-                && c.clickhouse.servers[1].zone.as_deref() == Some("az-b")
+        check: |cfg| {
+            cfg.clickhouse.servers.len() == 2
+                && cfg.clickhouse.servers[0].host == "ch1"
+                && cfg.clickhouse.servers[0].http_port == Some(8123)
+                && cfg.clickhouse.servers[0].zone.as_deref() == Some("az-a")
+                && cfg.clickhouse.servers[1].host == "ch2"
+                && cfg.clickhouse.servers[1].http_port.is_none()
+                && cfg.clickhouse.servers[1].zone.as_deref() == Some("az-b")
         },
     },
     Row {
@@ -134,9 +134,9 @@ const ROWS: &[Row] = &[
     Row {
         var: "CLICKHOUSE_AUTH",
         value: "row-user:row-pass",
-        check: |c| {
-            c.clickhouse.auth.user == "row-user"
-                && c.clickhouse.auth.password.expose() == "row-pass"
+        check: |cfg| {
+            cfg.clickhouse.auth.user == "row-user"
+                && cfg.clickhouse.auth.password.expose() == "row-pass"
         },
     },
     Row {
@@ -781,9 +781,9 @@ fn each_variable_sets_exactly_one_yaml_key() {
     let _guard = support::lock_env();
     // A secret serialises as `***` whatever its value, so the admin
     // password, which has a default (issue #746), is compared by its value.
-    let leaves_of = |c: &Config| {
-        let mut leaves = support::leaf_values(&serde_norway::to_value(c).expect("serialise"));
-        if let Some(p) = &c.admin_password {
+    let leaves_of = |cfg: &Config| {
+        let mut leaves = support::leaf_values(&serde_norway::to_value(cfg).expect("serialise"));
+        if let Some(p) = &cfg.admin_password {
             leaves.insert("admin_password".to_string(), p.expose().into());
         }
         leaves
@@ -993,10 +993,10 @@ fn exp_histogram_mode_accepts_every_variant_and_rejects_unknown() {
 #[test]
 fn the_admin_pair_defaults_to_admin_and_either_variable_loads_alone() {
     let _guard = support::lock_env();
-    let pair = |c: &Config| {
+    let pair = |cfg: &Config| {
         (
-            c.admin_user.clone(),
-            c.admin_password.as_ref().map(|s| s.expose().to_string()),
+            cfg.admin_user.clone(),
+            cfg.admin_password.as_ref().map(|s| s.expose().to_string()),
         )
     };
     let some = |s: &str| Some(s.to_string());

@@ -125,7 +125,7 @@ pub const MAX_QUERY_SERIES: u64 = 500;
 /// Returning the breach as a value rather than an error is what lets the
 /// variants path skip-and-warn without destructuring a [`ReadError`].
 pub fn result_series_breach(result: &QueryResult) -> Option<u64> {
-    let n = match result {
+    let series = match result {
         QueryResult::Vector(v) => v.len() as u64,
         QueryResult::Matrix(m) => m.len() as u64,
         QueryResult::VectorHist(v) => v.len() as u64,
@@ -134,7 +134,7 @@ pub fn result_series_breach(result: &QueryResult) -> Option<u64> {
             return None;
         }
     };
-    if n > MAX_QUERY_SERIES {
+    if series > MAX_QUERY_SERIES {
         Some(MAX_QUERY_SERIES)
     } else {
         None
@@ -192,21 +192,21 @@ impl AggCaps {
         result_points: MAX_METRIC_RESULT_POINTS,
     };
 
-    /// The per-sub-state caps for a `variants(...)` query with `n`
+    /// The per-sub-state caps for a `variants(...)` query with that many
     /// sub-states. PLAIN integer division — a `max(1)` floor would break
     /// the sum property and let the emitted-points term scale with N; the
     /// derived backstop [`super::plan::MAX_VARIANT_SUB_STATES`] (`==
-    /// min_field()`) is what keeps every divided field ≥ 1. `n` is in
+    /// min_field()`) is what keeps every divided field ≥ 1. `sub_states` is in
     /// `1..=MAX_VARIANT_SUB_STATES` at every call site.
-    pub(crate) fn divided(self, n: u64) -> AggCaps {
+    pub(crate) fn divided(self, sub_states: u64) -> AggCaps {
         AggCaps {
-            group_bytes: self.group_bytes / n,
-            retention_points: self.retention_points / n,
-            quantile_values: self.quantile_values / n,
-            counter_values: self.counter_values / n,
-            collision_members: self.collision_members / n,
-            collision_bytes: self.collision_bytes / n,
-            result_points: self.result_points / n,
+            group_bytes: self.group_bytes / sub_states,
+            retention_points: self.retention_points / sub_states,
+            quantile_values: self.quantile_values / sub_states,
+            counter_values: self.counter_values / sub_states,
+            collision_members: self.collision_members / sub_states,
+            collision_bytes: self.collision_bytes / sub_states,
+            result_points: self.result_points / sub_states,
         }
     }
 
@@ -367,16 +367,16 @@ pub(crate) fn grown_alloc_bytes(content: u64) -> u64 {
 /// under-counted the `\u00xx` six-for-one expansion of a C0 control byte).
 /// [`rendered_labels_json_len_matches_the_renderer_byte_for_byte`] pins this
 /// against the renderer itself, so the two cannot drift.
-fn json_string_len(s: &str) -> u64 {
-    let mut n: u64 = 2; // the enclosing quotes
-    for c in s.chars() {
-        n = n.saturating_add(match c {
+fn json_string_len(text: &str) -> u64 {
+    let mut bytes: u64 = 2; // the enclosing quotes
+    for c in text.chars() {
+        bytes = bytes.saturating_add(match c {
             '"' | '\\' | '\n' | '\r' | '\t' | '\u{08}' | '\u{0C}' => 2,
             c if (c as u32) < 0x20 => 6, // `\u00xx`
             c => c.len_utf8() as u64,
         });
     }
-    n
+    bytes
 }
 
 /// The exact byte length [`render_labels_json_sorted`] will produce for
@@ -384,17 +384,17 @@ fn json_string_len(s: &str) -> u64 {
 pub(in crate::logql) fn rendered_labels_json_len(
     sorted_labels: &[(Cow<'_, str>, Cow<'_, str>)],
 ) -> u64 {
-    let mut n: u64 = 2; // `{` and `}`
-    for (i, (k, v)) in sorted_labels.iter().enumerate() {
+    let mut bytes: u64 = 2; // `{` and `}`
+    for (i, (key, value)) in sorted_labels.iter().enumerate() {
         if i > 0 {
-            n = n.saturating_add(1); // `,`
+            bytes = bytes.saturating_add(1); // `,`
         }
-        n = n
-            .saturating_add(json_string_len(k))
+        bytes = bytes
+            .saturating_add(json_string_len(key))
             .saturating_add(1) // `:`
-            .saturating_add(json_string_len(v));
+            .saturating_add(json_string_len(value));
     }
-    n
+    bytes
 }
 
 /// The sliding-window **concurrent** retained-point cap (issue #227):
@@ -806,10 +806,10 @@ pub(crate) fn map_entry_bytes(slot_bytes: usize) -> u64 {
 /// existing vocabulary — one scheme, not two.
 pub(crate) fn label_set_bytes(labels: &LabelSet) -> u64 {
     let mut bytes: u64 = 0;
-    for (k, v) in labels {
+    for (key, value) in labels {
         bytes = bytes
-            .saturating_add(alloc_block_bytes(k.len() as u64))
-            .saturating_add(alloc_block_bytes(v.len() as u64));
+            .saturating_add(alloc_block_bytes(key.len() as u64))
+            .saturating_add(alloc_block_bytes(value.len() as u64));
     }
     let elems = (labels.len() as u64).saturating_mul(size_of::<(String, String)>() as u64);
     bytes.saturating_add(alloc_block_bytes(elems))
@@ -1341,8 +1341,8 @@ pub(in crate::logql) fn entry_category_bytes(cats: &super::exec::EntryCategories
         structured_metadata,
         parsed,
     } = cats;
-    let pairs = |v: &Vec<(String, String)>| -> u64 {
-        let content: u64 = v
+    let pairs = |labels: &Vec<(String, String)>| -> u64 {
+        let content: u64 = labels
             .iter()
             .map(|(k, val)| {
                 alloc_block_bytes(k.len() as u64)
@@ -1352,7 +1352,7 @@ pub(in crate::logql) fn entry_category_bytes(cats: &super::exec::EntryCategories
         // The spine: `v.len()` slots of `(String, String)`, grown
         // geometrically like every other retained buffer here.
         content.saturating_add(grown_alloc_bytes(
-            (v.len() * size_of::<(String, String)>()) as u64,
+            (labels.len() * size_of::<(String, String)>()) as u64,
         ))
     };
     pairs(structured_metadata)
@@ -1632,23 +1632,23 @@ pub fn truncate_or_refuse(
             v.truncate(keep);
             QueryResult::Vector(v)
         }
-        QueryResult::Matrix(mut m) => {
+        QueryResult::Matrix(mut matrix) => {
             let dir = match order {
                 PartialOrder::StepMajor(dir) => Some(dir),
                 PartialOrder::Labels | PartialOrder::AsGiven => None,
             };
-            m.select_nth_unstable_by(keep, |a, b| step_major_cmp(a, b, dir));
+            matrix.select_nth_unstable_by(keep, |a, b| step_major_cmp(a, b, dir));
             // `m[keep]` is the least series left out: its first step is
             // where the reference stops.
-            let stop = m[keep].points.first().map(|&(t, _)| t);
-            m.truncate(keep);
+            let stop = matrix[keep].points.first().map(|&(t, _)| t);
+            matrix.truncate(keep);
             if let Some(stop) = stop {
-                for series in &mut m {
+                for series in &mut matrix {
                     let n = series.points.partition_point(|&(t, _)| t <= stop);
                     series.points.truncate(n);
                 }
             }
-            QueryResult::Matrix(m)
+            QueryResult::Matrix(matrix)
         }
         // Histogram shapes are metrics-only; the LogQL engine never
         // produces them.
@@ -1662,13 +1662,13 @@ pub fn truncate_or_refuse(
 /// (`Some(dir)`), by value there in its direction with NaN last, then by
 /// label set. A series with no point sorts last.
 fn step_major_cmp(
-    a: &MatrixSeries,
-    b: &MatrixSeries,
+    left: &MatrixSeries,
+    right: &MatrixSeries,
     dir: Option<super::order::SortDir>,
 ) -> std::cmp::Ordering {
     let first = |s: &MatrixSeries| s.points.first().copied();
-    match (first(a), first(b)) {
-        (None, None) => a.labels.cmp(&b.labels),
+    match (first(left), first(right)) {
+        (None, None) => left.labels.cmp(&right.labels),
         (None, Some(_)) => std::cmp::Ordering::Greater,
         (Some(_), None) => std::cmp::Ordering::Less,
         (Some((ta, va)), Some((tb, vb))) => ta
@@ -1686,7 +1686,7 @@ fn step_major_cmp(
                     va.total_cmp(&vb)
                 }
             })
-            .then_with(|| a.labels.cmp(&b.labels)),
+            .then_with(|| left.labels.cmp(&right.labels)),
     }
 }
 
@@ -1732,7 +1732,7 @@ mod tests {
         assert_eq!(cms::CMS_WIDTH, 27_183);
         assert_eq!(cms::CMS_DEPTH, 7);
         assert_eq!(cms::CMS_MAX_LABELS, 10_000);
-        let r = cms::CMS_MAX_LABELS as u64 + 1; // transient post-push size
+        let label_slots = cms::CMS_MAX_LABELS as u64 + 1; // transient post-push size
 
         // Row 4: the exact `vec![0.0; W*D]` counter grid.
         let grid = u64::from(cms::CMS_DEPTH) * u64::from(cms::CMS_WIDTH) * 8;
@@ -1740,7 +1740,7 @@ mod tests {
         // Row 6: hashbrown's `with_capacity(R)` table — `R*8/7` rounded
         // to the next power of two buckets, 8 B per u64 slot + 1 ctrl
         // byte per bucket + 16 trailing ctrl bytes.
-        let buckets = (r * 8).div_ceil(7).next_power_of_two();
+        let buckets = (label_slots * 8).div_ceil(7).next_power_of_two();
         let observed = buckets * 8 + buckets + 16;
         assert_eq!(observed, 147_472);
 
@@ -1748,16 +1748,16 @@ mod tests {
         // rows), each pinned to the doc-table figure on
         // `approx_topk_instant`.
         let rows: [(u64, u64); 10] = [
-            (alloc_block_bytes(grid), 3_044_496),             // 4: CMS grid
-            (alloc_block_bytes(24 * r), 480_048),             // 5: retention heap
-            (alloc_block_bytes(observed), 294_944),           // 6: observed set
-            (alloc_block_bytes(32 * r), 640_064),             // 7: retained output
-            (1_024, 1_024),                                   // 8a: groups table
-            (grown_alloc_bytes(8 * r), 480_048),              // 8b: member indices
-            (alloc_block_bytes(r), 20_002),                   // 9: keep
-            (alloc_block_bytes(16 * r), 320_032),             // 10: candidates
-            (alloc_block_bytes(16 * r.div_ceil(2)), 160_032), // 11: sort scratch
-            (grown_alloc_bytes(32 * r), 1_920_192),           // 12: selection output
+            (alloc_block_bytes(grid), 3_044_496),           // 4: CMS grid
+            (alloc_block_bytes(24 * label_slots), 480_048), // 5: retention heap
+            (alloc_block_bytes(observed), 294_944),         // 6: observed set
+            (alloc_block_bytes(32 * label_slots), 640_064), // 7: retained output
+            (1_024, 1_024),                                 // 8a: groups table
+            (grown_alloc_bytes(8 * label_slots), 480_048),  // 8b: member indices
+            (alloc_block_bytes(label_slots), 20_002),       // 9: keep
+            (alloc_block_bytes(16 * label_slots), 320_032), // 10: candidates
+            (alloc_block_bytes(16 * label_slots.div_ceil(2)), 160_032), // 11: sort scratch
+            (grown_alloc_bytes(32 * label_slots), 1_920_192), // 12: selection output
         ];
         let mut total = 0u64;
         for (i, (computed, pinned)) in rows.iter().enumerate() {
@@ -1773,10 +1773,10 @@ mod tests {
     #[test]
     fn alloc_block_bytes_covers_allocator_size_class_rounding_at_class_boundaries() {
         /// The worst retained block any mainstream allocator keeps for an
-        /// `n`-byte request (see the test doc).
-        fn worst_mainstream_retained(n: u64) -> u64 {
-            let pow2_class = n.max(1).next_power_of_two();
-            let glibc_chunk = (n + 8).div_ceil(16) * 16;
+        /// `request`-byte request (see the test doc).
+        fn worst_mainstream_retained(request: u64) -> u64 {
+            let pow2_class = request.max(1).next_power_of_two();
+            let glibc_chunk = (request + 8).div_ceil(16) * 16;
             pow2_class.max(glibc_chunk).max(32)
         }
 
@@ -1817,31 +1817,31 @@ mod tests {
             1 << 20,
             (1 << 20) + 1,
         ];
-        for &n in sizes {
-            let charge = alloc_block_bytes(n);
-            let worst = worst_mainstream_retained(n);
+        for &size in sizes {
+            let charge = alloc_block_bytes(size);
+            let worst = worst_mainstream_retained(size);
             assert!(
                 charge >= worst,
-                "alloc_block_bytes({n}) = {charge} under-counts a retained \
+                "alloc_block_bytes({size}) = {charge} under-counts a retained \
                  block of {worst}"
             );
-            // The realloc peak: the grown buffer's request is ≤ 2n and the
-            // old ≤ n-byte buffer is still mapped — BOTH size-class-rounded.
-            let grown = grown_alloc_bytes(n);
-            let peak = worst_mainstream_retained(2 * n) + worst;
+            // The realloc peak: the grown buffer's request is ≤ 2 × size and
+            // the old buffer of ≤ size bytes is still mapped — BOTH size-class-rounded.
+            let grown = grown_alloc_bytes(size);
+            let peak = worst_mainstream_retained(2 * size) + worst;
             assert!(
                 grown >= peak,
-                "grown_alloc_bytes({n}) = {grown} under-counts the realloc \
+                "grown_alloc_bytes({size}) = {grown} under-counts the realloc \
                  peak of {peak}"
             );
         }
         // Non-vacuous: at the class-boundary sizes the pre-round-7
-        // request-size charge (`n.max(32)`) sits BELOW the retained block,
+        // request-size charge (`size.max(32)`) sits BELOW the retained block,
         // so removing the rounding turns the asserts above red.
-        for &n in &[33u64, 65, 129, 257, 1025, 4097] {
+        for &size in &[33u64, 65, 129, 257, 1025, 4097] {
             assert!(
-                worst_mainstream_retained(n) > n.max(MIN_ALLOC_BYTES),
-                "size {n} must straddle a class boundary for this test to \
+                worst_mainstream_retained(size) > size.max(MIN_ALLOC_BYTES),
+                "size {size} must straddle a class boundary for this test to \
                  catch a removed rounding"
             );
         }
@@ -1912,9 +1912,9 @@ mod tests {
     // Issue #236 — the result-series cap.
     // -----------------------------------------------------------------
 
-    fn n_vector(n: usize) -> QueryResult {
+    fn n_vector(count: usize) -> QueryResult {
         QueryResult::Vector(
-            (0..n)
+            (0..count)
                 .map(|i| VectorSample {
                     labels: vec![("id".to_string(), i.to_string())],
                     value: i as f64,
@@ -1923,9 +1923,9 @@ mod tests {
         )
     }
 
-    fn n_matrix(n: usize) -> QueryResult {
+    fn n_matrix(count: usize) -> QueryResult {
         QueryResult::Matrix(
-            (0..n)
+            (0..count)
                 .map(|i| MatrixSeries {
                     labels: vec![("id".to_string(), i.to_string())],
                     points: vec![(0, i as f64), (1, i as f64)],
@@ -1987,17 +1987,17 @@ mod tests {
             "maximum number of series (500) reached for a single query; returning partial results"
                 .to_string(),
         ];
-        let ids = |r: &QueryResult| -> Vec<String> {
-            let mut v: Vec<String> = match r {
+        let ids = |result: &QueryResult| -> Vec<String> {
+            let mut ids: Vec<String> = match result {
                 QueryResult::Vector(v) => v.iter().map(|s| s.labels[0].1.clone()).collect(),
                 QueryResult::Matrix(m) => m.iter().map(|s| s.labels[0].1.clone()).collect(),
                 other => panic!("unexpected {other:?}"),
             };
-            v.sort();
-            v
+            ids.sort();
+            ids
         };
-        let as_given = |r: &QueryResult| -> Vec<String> {
-            match r {
+        let as_given = |result: &QueryResult| -> Vec<String> {
+            match result {
                 QueryResult::Vector(v) => v.iter().map(|s| s.labels[0].1.clone()).collect(),
                 other => panic!("unexpected {other:?}"),
             }
@@ -2013,35 +2013,35 @@ mod tests {
             }
             other => other,
         };
-        let sorted = |mut v: Vec<String>| {
-            v.sort();
-            v
+        let sorted = |mut ids: Vec<String>| {
+            ids.sort();
+            ids
         };
         let by_label =
             sorted((0..501).map(|i: usize| i.to_string()).collect::<Vec<_>>())[..500].to_vec();
 
         // At the cap: unchanged, no warning, partial or not.
-        let mut w = Warnings::new();
-        let at =
-            truncate_or_refuse(n_vector(500), true, PartialOrder::Labels, &mut w).expect("served");
+        let mut warnings = Warnings::new();
+        let at = truncate_or_refuse(n_vector(500), true, PartialOrder::Labels, &mut warnings)
+            .expect("served");
         assert_eq!(at, n_vector(500));
-        assert!(w.is_empty());
+        assert!(warnings.is_empty());
 
         // Over the cap, not partial: refused exactly as before.
-        let mut w = Warnings::new();
-        match truncate_or_refuse(n_matrix(501), false, PartialOrder::Labels, &mut w) {
+        let mut warnings = Warnings::new();
+        match truncate_or_refuse(n_matrix(501), false, PartialOrder::Labels, &mut warnings) {
             Err(ReadError::QueryTooBroad(TooBroadReason::MetricSeries { cap: 500 })) => {}
             other => panic!("expected MetricSeries, got {other:?}"),
         }
-        assert!(w.is_empty());
+        assert!(warnings.is_empty());
 
         // Label order, vector and matrix.
         for input in [reversed(n_vector(501)), reversed(n_matrix(501))] {
-            let mut w = Warnings::new();
-            let got =
-                truncate_or_refuse(input, true, PartialOrder::Labels, &mut w).expect("partial");
+            let mut warnings = Warnings::new();
+            let got = truncate_or_refuse(input, true, PartialOrder::Labels, &mut warnings)
+                .expect("partial");
             assert_eq!(ids(&got), by_label);
-            assert_eq!(w.as_strings(), warning);
+            assert_eq!(warnings.as_strings(), warning);
             // Every matrix series starts at step 0, so the reference stops
             // there: step 1's points go.
             if let QueryResult::Matrix(m) = &got {
@@ -2050,9 +2050,14 @@ mod tests {
         }
 
         // As given: the first 500 of the vector, in its own order.
-        let mut w = Warnings::new();
-        let got = truncate_or_refuse(reversed(n_vector(501)), true, PartialOrder::AsGiven, &mut w)
-            .expect("partial");
+        let mut warnings = Warnings::new();
+        let got = truncate_or_refuse(
+            reversed(n_vector(501)),
+            true,
+            PartialOrder::AsGiven,
+            &mut warnings,
+        )
+        .expect("partial");
         assert_eq!(
             as_given(&got),
             (1..501)
@@ -2065,20 +2070,20 @@ mod tests {
         // `i`; series 600-602 first appear at step 2 with NaN. Steps 0 and 1
         // fill 400; step 2 fills the last 100 in the sort's direction, NaN
         // last, so no NaN series is kept.
-        let m = |n: usize| {
-            let mut v: Vec<MatrixSeries> = (0..n)
+        let step_major_input = |count: usize| {
+            let mut matrix: Vec<MatrixSeries> = (0..count)
                 .map(|i| MatrixSeries {
                     labels: vec![("id".to_string(), format!("{i:04}"))],
                     points: vec![((i % 3) as i64, i as f64), (9, 0.0)],
                 })
                 .collect();
             for i in 600..603 {
-                v.push(MatrixSeries {
+                matrix.push(MatrixSeries {
                     labels: vec![("id".to_string(), format!("{i:04}"))],
                     points: vec![(2, f64::NAN)],
                 });
             }
-            QueryResult::Matrix(v)
+            QueryResult::Matrix(matrix)
         };
         let step = |k: usize| -> Vec<usize> { (0..600).filter(|i| i % 3 == k).collect() };
         let fmt = |v: Vec<usize>| v.into_iter().map(|i| format!("{i:04}")).collect::<Vec<_>>();
@@ -2088,26 +2093,41 @@ mod tests {
         want_desc.extend(step(2).iter().rev().take(100));
         want_asc.extend(step(2).iter().take(100));
         for (dir, want) in [(SortDir::Desc, want_desc), (SortDir::Asc, want_asc)] {
-            let mut w = Warnings::new();
-            let got = truncate_or_refuse(m(600), true, PartialOrder::StepMajor(dir), &mut w)
-                .expect("partial");
+            let mut warnings = Warnings::new();
+            let got = truncate_or_refuse(
+                step_major_input(600),
+                true,
+                PartialOrder::StepMajor(dir),
+                &mut warnings,
+            )
+            .expect("partial");
             assert_eq!(ids(&got), sorted(fmt(want)), "{dir:?}");
-            assert_eq!(w.as_strings(), warning);
+            assert_eq!(warnings.as_strings(), warning);
             // The walk stops at step 2, so the step-9 point of every kept
             // series goes and its first point stays.
             let QueryResult::Matrix(kept) = &got else {
                 panic!("a matrix");
             };
-            for s in kept {
-                let i: usize = s.labels[0].1.parse().expect("id");
-                assert_eq!(s.points, vec![((i % 3) as i64, i as f64)], "{dir:?} {i}");
+            for series in kept {
+                let id: usize = series.labels[0].1.parse().expect("id");
+                assert_eq!(
+                    series.points,
+                    vec![((id % 3) as i64, id as f64)],
+                    "{dir:?} {id}"
+                );
             }
         }
 
         // Without a sort, a matrix still admits by first step: 400 series of
         // steps 0 and 1, then step 2's first 100 by label set.
-        let mut w = Warnings::new();
-        let got = truncate_or_refuse(m(600), true, PartialOrder::Labels, &mut w).expect("partial");
+        let mut warnings = Warnings::new();
+        let got = truncate_or_refuse(
+            step_major_input(600),
+            true,
+            PartialOrder::Labels,
+            &mut warnings,
+        )
+        .expect("partial");
         let mut want: Vec<usize> = step(0);
         want.extend(step(1));
         let mut third: Vec<String> = step(2).into_iter().map(|i| format!("{i:04}")).collect();
@@ -2255,7 +2275,7 @@ mod tests {
     /// guard ENFORCES, not merely the one it declares.
     #[test]
     fn the_aggregation_depth_operand_reads_both_constants() {
-        let q = pulsus_logql::MAX_QUERY_BYTES as u64;
+        let query_bytes = pulsus_logql::MAX_QUERY_BYTES as u64;
 
         let too_deep = format!(
             "{}{}{}",
@@ -2271,8 +2291,11 @@ mod tests {
         assert_eq!(depth, 64);
 
         // Every nesting level costs at least `sum(` — four bytes of text.
-        let operand = depth.min(q / 4);
-        assert_eq!(operand, depth, "at Q = {q} the parser depth is binding");
+        let operand = depth.min(query_bytes / 4);
+        assert_eq!(
+            operand, depth,
+            "at Q = {query_bytes} the parser depth is binding"
+        );
     }
 
     /// B5 / AC 9, re-derived by issue #236 (AC 35) — `AggCaps::DEFAULT` is
@@ -2285,46 +2308,59 @@ mod tests {
     /// PERMISSIVE re-derivation (the reference is unbounded there).
     #[test]
     fn agg_caps_default_is_the_constants_and_divides_soundly() {
-        let d = AggCaps::DEFAULT;
-        assert_eq!(d.group_bytes, MAX_CLIENT_AGG_GROUP_BYTES);
-        assert_eq!(d.retention_points, MAX_RETAINED_WINDOW_POINTS);
-        assert_eq!(d.quantile_values, MAX_QUANTILE_VALUES);
-        assert_eq!(d.counter_values, MAX_COUNTER_VALUES);
-        assert_eq!(d.collision_members, MAX_TS_COLLISION_GROUP);
-        assert_eq!(d.collision_bytes, MAX_TS_COLLISION_GROUP_BYTES);
-        assert_eq!(d.result_points, MAX_METRIC_RESULT_POINTS);
-        assert_eq!(d.divided(1), d, "divided(1) must be byte-identical");
+        let whole_caps = AggCaps::DEFAULT;
+        assert_eq!(whole_caps.group_bytes, MAX_CLIENT_AGG_GROUP_BYTES);
+        assert_eq!(whole_caps.retention_points, MAX_RETAINED_WINDOW_POINTS);
+        assert_eq!(whole_caps.quantile_values, MAX_QUANTILE_VALUES);
+        assert_eq!(whole_caps.counter_values, MAX_COUNTER_VALUES);
+        assert_eq!(whole_caps.collision_members, MAX_TS_COLLISION_GROUP);
+        assert_eq!(whole_caps.collision_bytes, MAX_TS_COLLISION_GROUP_BYTES);
+        assert_eq!(whole_caps.result_points, MAX_METRIC_RESULT_POINTS);
+        assert_eq!(
+            whole_caps.divided(1),
+            whole_caps,
+            "divided(1) must be byte-identical"
+        );
         // The re-derivation, pinned to the SYMBOL and to the VALUE so a
         // future cap change cannot silently move the backstop.
-        assert_eq!(d.min_field(), MAX_TS_COLLISION_GROUP);
-        assert_eq!(d.min_field(), 10_000);
-        assert_eq!(plan::MAX_VARIANT_SUB_STATES, d.min_field());
-        for n in 1..=plan::MAX_VARIANT_SUB_STATES {
-            let v = d.divided(n);
+        assert_eq!(whole_caps.min_field(), MAX_TS_COLLISION_GROUP);
+        assert_eq!(whole_caps.min_field(), 10_000);
+        assert_eq!(plan::MAX_VARIANT_SUB_STATES, whole_caps.min_field());
+        for sub_states in 1..=plan::MAX_VARIANT_SUB_STATES {
+            let divided = whole_caps.divided(sub_states);
             for (field, whole) in [
-                (v.group_bytes, d.group_bytes),
-                (v.retention_points, d.retention_points),
-                (v.quantile_values, d.quantile_values),
-                (v.counter_values, d.counter_values),
-                (v.collision_members, d.collision_members),
-                (v.collision_bytes, d.collision_bytes),
-                (v.result_points, d.result_points),
+                (divided.group_bytes, whole_caps.group_bytes),
+                (divided.retention_points, whole_caps.retention_points),
+                (divided.quantile_values, whole_caps.quantile_values),
+                (divided.counter_values, whole_caps.counter_values),
+                (divided.collision_members, whole_caps.collision_members),
+                (divided.collision_bytes, whole_caps.collision_bytes),
+                (divided.result_points, whole_caps.result_points),
             ] {
-                assert!(field >= 1, "divided({n}) floored a cap to 0");
-                assert!(field * n <= whole, "divided({n}) sum exceeds the whole");
+                assert!(field >= 1, "divided({sub_states}) floored a cap to 0");
+                assert!(
+                    field * sub_states <= whole,
+                    "divided({sub_states}) sum exceeds the whole"
+                );
             }
         }
         // B12 — the collision staging caps are divided like every other
         // field (the fourth N-multiplied allocation, #221 Δ3.3).
         assert_eq!(
-            d.divided(2).collision_bytes,
+            whole_caps.divided(2).collision_bytes,
             MAX_TS_COLLISION_GROUP_BYTES / 2
         );
-        assert_eq!(d.divided(2).collision_members, MAX_TS_COLLISION_GROUP / 2);
+        assert_eq!(
+            whole_caps.divided(2).collision_members,
+            MAX_TS_COLLISION_GROUP / 2
+        );
         // Issue #236 §4: the result-point cap divides like every other
         // field, so a `variants(...)` query's sub-states SUM to the
         // single-query bound rather than each getting the whole of it.
-        assert_eq!(d.divided(2).result_points, MAX_METRIC_RESULT_POINTS / 2);
+        assert_eq!(
+            whole_caps.divided(2).result_points,
+            MAX_METRIC_RESULT_POINTS / 2
+        );
 
         // The hand-written field lists above are the census's weak point:
         // a NEW cap added to `AggCaps` would be divided by `divided` and
@@ -2338,7 +2374,7 @@ mod tests {
             collision_members: _,
             collision_bytes: _,
             result_points: _,
-        } = d;
+        } = whole_caps;
     }
 
     // -----------------------------------------------------------------
@@ -2606,13 +2642,13 @@ mod tests {
     #[test]
     fn the_docs_quote_the_shipped_bound() {
         /// `1828368384` → `"1,828,368,384"`, the spelling the docs use.
-        fn grouped(mut n: u64) -> String {
+        fn grouped(mut number: u64) -> String {
             let mut parts = Vec::new();
-            while n >= 1_000 {
-                parts.push(format!("{:03}", n % 1_000));
-                n /= 1_000;
+            while number >= 1_000 {
+                parts.push(format!("{:03}", number % 1_000));
+                number /= 1_000;
             }
-            parts.push(n.to_string());
+            parts.push(number.to_string());
             parts.reverse();
             parts.join(",")
         }
@@ -2620,12 +2656,12 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let features =
             std::fs::read_to_string(root.join("docs/features.md")).expect("features.md readable");
-        for c in [
+        for constant in [
             MAX_LEAF_RETAINED_BYTES,
             MAX_STREAMS_RESULT_BYTES,
             MAX_QUERY_RETAINED_BYTES,
         ] {
-            let spelled = grouped(c);
+            let spelled = grouped(constant);
             assert!(
                 features.contains(&spelled),
                 "docs/features.md does not quote {spelled} — the published bound has drifted \
@@ -3476,8 +3512,8 @@ mod tests {
     fn compact_ws(src: &str) -> String {
         let mut out = String::with_capacity(src.len());
         let mut space = false;
-        for c in src.chars() {
-            if c.is_whitespace() {
+        for character in src.chars() {
+            if character.is_whitespace() {
                 space = true;
                 continue;
             }
@@ -3485,7 +3521,7 @@ mod tests {
                 out.push(' ');
             }
             space = false;
-            out.push(c);
+            out.push(character);
         }
         out
     }
@@ -3495,8 +3531,8 @@ mod tests {
     fn first_argument(rest: &str) -> String {
         let mut depth = 0i32;
         let mut end = rest.len();
-        for (i, c) in rest.char_indices() {
-            match c {
+        for (i, character) in rest.char_indices() {
+            match character {
                 '(' | '[' | '{' => depth += 1,
                 ')' | ']' | '}' => {
                     if depth == 0 {

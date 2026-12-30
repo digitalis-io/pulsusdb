@@ -265,14 +265,14 @@ pub(crate) fn now_ns() -> i64 {
 pub(crate) fn parse_ts(raw: &str) -> Result<i64, ParamError> {
     // 1. A fractional value is ALWAYS seconds, at any length.
     if raw.contains('.')
-        && let Ok(t) = raw.parse::<f64>()
+        && let Ok(seconds) = raw.parse::<f64>()
     {
         // `math.Modf`: integer and fractional parts, both carrying the
         // sign. The fraction is rounded to milliseconds BEFORE it becomes
         // nanoseconds — `…706.123456` is `…706.123` at the reference, a
         // real truncation and not a float artifact.
-        let secs = t.trunc();
-        let frac = (t.fract() * 1000.0).round() / 1000.0;
+        let secs = seconds.trunc();
+        let frac = (seconds.fract() * 1000.0).round() / 1000.0;
         // `f64 as i64` saturates in Rust, so a non-finite or astronomical
         // `secs` lands on `i64::MIN`/`i64::MAX` and the `checked_mul`
         // below refuses it — no wrap, no UB.
@@ -520,13 +520,13 @@ pub(crate) fn parse_field_limit(
     else {
         return Ok(DEFAULT_FIELD_LIMIT);
     };
-    let n: i64 = text
+    let fields: i64 = text
         .parse()
         .map_err(|_| ParamError::InvalidFieldLimit(text.to_string()))?;
-    if n <= 0 {
+    if fields <= 0 {
         return Err(ParamError::InvalidFieldLimit(text.to_string()));
     }
-    Ok(u32::try_from(n).unwrap_or(u32::MAX))
+    Ok(u32::try_from(fields).unwrap_or(u32::MAX))
 }
 
 /// `direction`: `forward`|`backward`, default `backward` (docs/api.md
@@ -817,8 +817,8 @@ pub(crate) fn get_all<'a>(pairs: &'a [(String, String)], key: &str) -> Vec<&'a s
 /// rejected — the form is still meaningful to decode best-effort, and any
 /// resulting garbage value simply fails whatever typed parse consumes it
 /// next (e.g. [`parse_ts`]).
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -943,8 +943,8 @@ pub(crate) fn form_body_disposition(content_type: Option<&str>) -> Result<FormBo
 /// stitching pass (`mediatype.go:186-226`) writes only into the params map
 /// and cannot fail — every one of its decode steps swallows its error into
 /// an `ok` bool — so it cannot change either value this function returns.
-fn parse_media_type(v: &str) -> Result<String, MediaTypeError> {
-    let base = v.split(';').next().unwrap_or("");
+fn parse_media_type(header: &str) -> Result<String, MediaTypeError> {
+    let base = header.split(';').next().unwrap_or("");
     let media_type = base.trim().to_ascii_lowercase();
     check_media_type_disposition(&media_type)?;
 
@@ -955,7 +955,7 @@ fn parse_media_type(v: &str) -> Result<String, MediaTypeError> {
     // exactly when they are equal, and the continuation bucketing cannot
     // change that; `seen` therefore keys on the full name.
     let mut seen: Vec<(String, String)> = Vec::new();
-    let mut rest = &v[base.len()..];
+    let mut rest = &header[base.len()..];
     while !rest.is_empty() {
         rest = trim_start_unicode_space(rest);
         if rest.is_empty() {
@@ -1013,8 +1013,8 @@ enum MediaTypeError {
 /// token with no slash at all is **legal** (`rest == ""` returns `nil`),
 /// which is why `Content-Type: garbage` is a measured `200` upstream and
 /// not a `400`.
-fn check_media_type_disposition(s: &str) -> Result<(), MediaTypeError> {
-    let (typ, rest) = consume_token(s);
+fn check_media_type_disposition(media_type: &str) -> Result<(), MediaTypeError> {
+    let (typ, rest) = consume_token(media_type);
     if typ.is_empty() {
         return Err(MediaTypeError::NoMediaType);
     }
@@ -1035,9 +1035,9 @@ fn check_media_type_disposition(s: &str) -> Result<(), MediaTypeError> {
 }
 
 /// Go's `isTSpecial` (`mime/grammar.go`): the RFC 1521/2045 `tspecials`.
-fn is_tspecial(c: u8) -> bool {
+fn is_tspecial(byte: u8) -> bool {
     matches!(
-        c,
+        byte,
         b'(' | b')'
             | b'<'
             | b'>'
@@ -1058,19 +1058,19 @@ fn is_tspecial(c: u8) -> bool {
 /// Go's `isTokenChar` (`mime/grammar.go`): any US-ASCII character that is
 /// not SPACE, a CTL, or a `tspecial`. Bytes >= 0x80 are not token
 /// characters, so a non-ASCII byte terminates a token exactly as upstream.
-fn is_token_char(c: u8) -> bool {
-    c > 0x20 && c < 0x7f && !is_tspecial(c)
+fn is_token_char(byte: u8) -> bool {
+    byte > 0x20 && byte < 0x7f && !is_tspecial(byte)
 }
 
 /// Go's `consumeToken` (`mime/mediatype.go`): the longest token prefix,
 /// and the remainder. Byte-wise, as upstream is.
-fn consume_token(v: &str) -> (&str, &str) {
-    let end = v
+fn consume_token(text: &str) -> (&str, &str) {
+    let end = text
         .as_bytes()
         .iter()
         .position(|c| !is_token_char(*c))
-        .unwrap_or(v.len());
-    v.split_at(end)
+        .unwrap_or(text.len());
+    text.split_at(end)
 }
 
 /// Go's `consumeValue` (`mime/mediatype.go`): a token, or a quoted-string
@@ -1078,13 +1078,13 @@ fn consume_token(v: &str) -> (&str, &str) {
 /// `tspecial`; before anything else it is a literal backslash). Returns
 /// `None` when no value could be consumed, which is upstream's
 /// `value == "" && rest2 == rest` signal.
-fn consume_value(v: &str) -> Option<(String, &str)> {
-    if v.is_empty() {
+fn consume_value(text: &str) -> Option<(String, &str)> {
+    if text.is_empty() {
         return None;
     }
-    let bytes = v.as_bytes();
+    let bytes = text.as_bytes();
     if bytes[0] != b'"' {
-        let (token, rest) = consume_token(v);
+        let (token, rest) = consume_token(text);
         if token.is_empty() {
             return None;
         }
@@ -1093,19 +1093,19 @@ fn consume_value(v: &str) -> Option<(String, &str)> {
     let mut out: Vec<u8> = Vec::new();
     let mut i = 1;
     while i < bytes.len() {
-        let c = bytes[i];
-        if c == b'"' {
-            return Some((String::from_utf8_lossy(&out).into_owned(), &v[i + 1..]));
+        let byte = bytes[i];
+        if byte == b'"' {
+            return Some((String::from_utf8_lossy(&out).into_owned(), &text[i + 1..]));
         }
-        if c == b'\\' && i + 1 < bytes.len() && is_tspecial(bytes[i + 1]) {
+        if byte == b'\\' && i + 1 < bytes.len() && is_tspecial(bytes[i + 1]) {
             out.push(bytes[i + 1]);
             i += 2;
             continue;
         }
-        if c == b'\r' || c == b'\n' {
+        if byte == b'\r' || byte == b'\n' {
             return None;
         }
-        out.push(c);
+        out.push(byte);
         i += 1;
     }
     // No closing quote.
@@ -1117,8 +1117,8 @@ fn consume_value(v: &str) -> Option<(String, &str)> {
 /// `None` is upstream's "returned `v` unchanged", which the caller turns
 /// into `ErrInvalidMediaParameter` unless what remains is a bare trailing
 /// semicolon.
-fn consume_media_param(v: &str) -> Option<(String, String, &str)> {
-    let rest = trim_start_unicode_space(v);
+fn consume_media_param(text: &str) -> Option<(String, String, &str)> {
+    let rest = trim_start_unicode_space(text);
     let rest = rest.strip_prefix(';')?;
     let rest = trim_start_unicode_space(rest);
     let (param, rest) = consume_token(rest);
@@ -1135,8 +1135,8 @@ fn consume_media_param(v: &str) -> Option<(String, String, &str)> {
 
 /// `strings.TrimLeftFunc(s, unicode.IsSpace)` — Go trims UNICODE space
 /// here, not just ASCII, so the port does too.
-fn trim_start_unicode_space(s: &str) -> &str {
-    s.trim_start_matches(|c: char| c.is_whitespace())
+fn trim_start_unicode_space(text: &str) -> &str {
+    text.trim_start_matches(|c: char| c.is_whitespace())
 }
 
 // ---------------------------------------------------------------------
@@ -2500,36 +2500,36 @@ mod tests {
     /// on them.
     #[test]
     fn pattern_step_follows_the_reference_derivation() {
-        const S: u64 = ONE_SECOND_NS;
+        const SECOND_NS: u64 = ONE_SECOND_NS;
 
         // Group 1 — MOVES (the fix). Old value in the comment.
         // k = 67_110, band width 1 ns. Was 67_100 s.
         assert_eq!(
             parse_pattern_step(None, 0, 16_777_499_999_999_999).unwrap(),
-            67_110 * S
+            67_110 * SECOND_NS
         );
         // k = 1_000_000, band width 14 ns — both endpoints, to pin that the
         // band is an interval and not a single point. Was 999_990 s.
         assert_eq!(
             parse_pattern_step(None, 0, 249_999_999_999_999_986).unwrap(),
-            1_000_000 * S
+            1_000_000 * SECOND_NS
         );
         assert_eq!(
             parse_pattern_step(None, 0, 249_999_999_999_999_999).unwrap(),
-            1_000_000 * S
+            1_000_000 * SECOND_NS
         );
 
         // Group 2 — does NOT move, inside/beside the band.
         // One nanosecond below that band's bottom.
         assert_eq!(
             parse_pattern_step(None, 0, 249_999_999_999_999_985).unwrap(),
-            999_990 * S
+            999_990 * SECOND_NS
         );
         // In the float band, but k = 67_109 is not a multiple of 10, so the
         // 10 s ingest-bucket floor absorbs the change.
         assert_eq!(
             parse_pattern_step(None, 0, 16_777_249_999_999_999).unwrap(),
-            67_100 * S
+            67_100 * SECOND_NS
         );
 
         // Group 3 — does NOT move, ordinary spans: every span in AC 1's
@@ -2556,11 +2556,11 @@ mod tests {
         }
         assert_eq!(
             parse_pattern_step(None, 0, 30_000_000_000_000).unwrap(),
-            120 * S
+            120 * SECOND_NS
         );
         assert_eq!(
             parse_pattern_step(None, 0, 30_249_000_000_000).unwrap(),
-            120 * S
+            120 * SECOND_NS
         );
     }
 
@@ -2593,9 +2593,9 @@ mod tests {
         let mut worst = 0i128;
         let mut worst_k = 0i128;
         let mut hist = std::collections::BTreeMap::<i128, u64>::new();
-        for k in 1i128..=36_893_488 {
-            let hi_k = std::cmp::min(i64::MAX as i128, BUCKET * (k + 1) - 1);
-            let lo_k = BUCKET * k;
+        for bucket in 1i128..=36_893_488 {
+            let hi_k = std::cmp::min(i64::MAX as i128, BUCKET * (bucket + 1) - 1);
+            let lo_k = BUCKET * bucket;
 
             let hi_ns = hi_k as i64;
             let lo_ns = lo_k as i64;
@@ -2603,18 +2603,18 @@ mod tests {
             let lo_step = parse_step(None, 0, lo_ns).unwrap();
             assert!(
                 ensure_range_resolution(0, hi_ns, hi_step).is_ok(),
-                "fence tripped at bucket k={k} top"
+                "fence tripped at bucket k={bucket} top"
             );
             assert!(
                 ensure_range_resolution(0, lo_ns, lo_step).is_ok(),
-                "fence tripped at bucket k={k} bottom"
+                "fence tripped at bucket k={bucket} bottom"
             );
 
-            let bound = hi_k / (k * 1_000_000_000) + 1;
-            assert!(bound <= 500, "bucket k={k} bounds {bound} points");
+            let bound = hi_k / (bucket * 1_000_000_000) + 1;
+            assert!(bound <= 500, "bucket k={bucket} bounds {bound} points");
             if bound > worst {
                 worst = bound;
-                worst_k = k;
+                worst_k = bucket;
             }
             *hist.entry(bound).or_insert(0u64) += 1;
         }
@@ -2725,15 +2725,15 @@ mod tests {
 
     #[test]
     fn resolution_at_the_11000_point_limit_is_accepted() {
-        let s = 1_000_000_000i64;
+        let second_ns = 1_000_000_000i64;
         // 11000 intervals exactly (Loki trips only on `> 11000`).
-        assert!(ensure_range_resolution(0, 11_000 * s, s as u64).is_ok());
+        assert!(ensure_range_resolution(0, 11_000 * second_ns, second_ns as u64).is_ok());
     }
 
     #[test]
     fn resolution_over_the_11000_point_limit_is_the_loki_400_message() {
-        let s = 1_000_000_000i64;
-        let err = ensure_range_resolution(0, 11_001 * s, s as u64).unwrap_err();
+        let second_ns = 1_000_000_000i64;
+        let err = ensure_range_resolution(0, 11_001 * second_ns, second_ns as u64).unwrap_err();
         assert!(matches!(err, ParamError::MaxResolutionExceeded));
         assert_eq!(
             err.to_string(),
@@ -3045,14 +3045,14 @@ mod tests {
     // -----------------------------------------------------------------
 
     fn hdr(values: &[&str]) -> axum::http::HeaderMap {
-        let mut h = axum::http::HeaderMap::new();
+        let mut headers = axum::http::HeaderMap::new();
         for v in values {
-            h.append(
+            headers.append(
                 "x-loki-response-encoding-flags",
                 axum::http::HeaderValue::from_str(v).expect("header value"),
             );
         }
-        h
+        headers
     }
 
     /// **Criterion 6 — the header parser reproduces every measured wire
@@ -3169,14 +3169,14 @@ mod tests {
     /// with three-element values, which the live suite asserts end to end.
     #[test]
     fn leading_optional_whitespace_is_stripped_by_the_http_layer_not_here() {
-        let mut h = axum::http::HeaderMap::new();
+        let mut headers = axum::http::HeaderMap::new();
         // `HeaderValue::from_str` keeps what it is given; a real request
         // line `X-...: <SP><SP>categorize-labels` arrives already trimmed.
-        h.insert(
+        headers.insert(
             "x-loki-response-encoding-flags",
             axum::http::HeaderValue::from_str("categorize-labels").expect("value"),
         );
-        assert!(wants_categorize_labels(&encoding_flags(&h)));
+        assert!(wants_categorize_labels(&encoding_flags(&headers)));
     }
 
     /// An absent header and a present-but-empty one are the same on the

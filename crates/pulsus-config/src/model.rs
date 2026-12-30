@@ -313,23 +313,23 @@ impl std::str::FromStr for ChServerEntry {
     /// then an optional `:port` from the right of the host (so a bare host,
     /// `host:port`, `host=zone`, and `host:port=zone` all parse). An empty
     /// zone (`host=`) is treated as no zone.
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let (hostport, zone) = match s.split_once('=') {
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let (hostport, zone) = match text.split_once('=') {
             Some((hp, z)) if !z.is_empty() => (hp, Some(z.to_string())),
             Some((hp, _)) => (hp, None),
-            None => (s, None),
+            None => (text, None),
         };
         let (host, http_port) = match hostport.rsplit_once(':') {
             Some((h, p)) => {
                 let port = p
                     .parse::<u16>()
-                    .map_err(|e| format!("invalid port {p:?} in server entry {s:?}: {e}"))?;
+                    .map_err(|e| format!("invalid port {p:?} in server entry {text:?}: {e}"))?;
                 (h.to_string(), Some(port))
             }
             None => (hostport.to_string(), None),
         };
         if host.trim().is_empty() {
-            return Err(format!("empty host in server entry {s:?}"));
+            return Err(format!("empty host in server entry {text:?}"));
         }
         Ok(ChServerEntry {
             host,
@@ -841,8 +841,8 @@ impl std::str::FromStr for Mode {
     /// writer, reader"`) — callers wrap this with the offending
     /// input and their own error context (`ConfigError::Env` /
     /// `ConfigError::Value`), so the "expected" clause is stated once.
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
             "all" => Ok(Mode::All),
             "writer" => Ok(Mode::Writer),
             "reader" => Ok(Mode::Reader),
@@ -866,8 +866,8 @@ pub enum LogLevel {
 impl std::str::FromStr for LogLevel {
     type Err = String;
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
             "error" => Ok(LogLevel::Error),
             "warn" => Ok(LogLevel::Warn),
             "info" => Ok(LogLevel::Info),
@@ -891,8 +891,8 @@ pub enum ChProto {
 impl std::str::FromStr for ChProto {
     type Err = String;
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
             "native" => Ok(ChProto::Native),
             "http" => Ok(ChProto::Http),
             "https" => Ok(ChProto::Https),
@@ -921,8 +921,8 @@ pub enum AzDetect {
 impl std::str::FromStr for AzDetect {
     type Err = String;
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
             "off" => Ok(AzDetect::Off),
             "aws" => Ok(AzDetect::Aws),
             "gcp" => Ok(AzDetect::Gcp),
@@ -948,8 +948,8 @@ pub enum ReadSpread {
 impl std::str::FromStr for ReadSpread {
     type Err = String;
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
             "all" => Ok(ReadSpread::All),
             "zone" => Ok(ReadSpread::Zone),
             _ => Err("one of: all, zone".to_string()),
@@ -969,8 +969,8 @@ pub enum InsertMode {
 impl std::str::FromStr for InsertMode {
     type Err = String;
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
             "sync" => Ok(InsertMode::Sync),
             "async" => Ok(InsertMode::Async),
             _ => Err("one of: sync, async".to_string()),
@@ -997,8 +997,8 @@ pub enum ExpHistogramMode {
 impl std::str::FromStr for ExpHistogramMode {
     type Err = String;
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
             "classic" => Ok(ExpHistogramMode::Classic),
             "native" => Ok(ExpHistogramMode::Native),
             "dual" => Ok(ExpHistogramMode::Dual),
@@ -1078,8 +1078,8 @@ impl std::str::FromStr for OtlpTranslationStrategy {
     /// Accepts exactly the four reference spellings, case-sensitive — a
     /// value copied from a Prometheus `otlp:` block must mean the same
     /// thing here.
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
             "NoUTF8EscapingWithSuffixes" => Ok(OtlpTranslationStrategy::NoUtf8EscapingWithSuffixes),
             "UnderscoreEscapingWithSuffixes" => {
                 Ok(OtlpTranslationStrategy::UnderscoreEscapingWithSuffixes)
@@ -1138,14 +1138,14 @@ impl Default for ChAuth {
 impl std::str::FromStr for ChAuth {
     type Err = String;
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.split_once(':') {
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text.split_once(':') {
             Some((user, password)) => Ok(ChAuth {
                 user: user.to_string(),
                 password: Secret::new(password.to_string()),
             }),
             None => Err(format!(
-                "invalid value {s:?} (expected \"user:password\", missing ':')"
+                "invalid value {text:?} (expected \"user:password\", missing ':')"
             )),
         }
     }
@@ -1165,8 +1165,8 @@ impl<'de> Deserialize<'de> for ChAuth {
     where
         D: Deserializer<'de>,
     {
-        let s = String::deserialize(deserializer)?;
-        s.parse().map_err(serde::de::Error::custom)
+        let text = String::deserialize(deserializer)?;
+        text.parse().map_err(serde::de::Error::custom)
     }
 }
 
