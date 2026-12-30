@@ -185,7 +185,10 @@ async fn detected_fields_impl(
     }
     let (start_ns, end_ns) = parse_bounds_ordered(&pairs)?;
     let bounds = TimeBounds { start_ns, end_ns };
-    let line_limit = params::parse_line_limit(params::get(&pairs, "line_limit"))?;
+    let line_limit = params::parse_line_limit(
+        params::get(&pairs, "line_limit"),
+        state.config.reader.logql_max_entries_limit,
+    )?;
     let field_limit = params::parse_field_limit(
         params::get(&pairs, "limit"),
         params::get(&pairs, "field_limit"),
@@ -280,7 +283,10 @@ async fn detected_field_values_impl(
     }
     let (start_ns, end_ns) = parse_bounds_ordered(&pairs)?;
     let bounds = TimeBounds { start_ns, end_ns };
-    let line_limit = params::parse_line_limit(params::get(&pairs, "line_limit"))?;
+    let line_limit = params::parse_line_limit(
+        params::get(&pairs, "line_limit"),
+        state.config.reader.logql_max_entries_limit,
+    )?;
     let value_limit = params::parse_field_limit(
         params::get(&pairs, "limit"),
         params::get(&pairs, "field_limit"),
@@ -561,7 +567,7 @@ mod tests {
     }
 
     /// The reject surface that stays: values `<= 0`, spellings outside
-    /// `i64::from_str`, and `line_limit` past `MAX_LIMIT` are all still
+    /// `i64::from_str`, and `line_limit` past the entries limit are all still
     /// a `400`, on both parameters. The reference answers `400` to each of
     /// these too (measured).
     #[tokio::test]

@@ -531,13 +531,13 @@ reference's call sites spells `End.Before(Start)`, despite its message's
 
 **A `POST` reads the URL query alongside the body.** `POST
 /query_range?limit=5` with a body carrying no `limit` serves 5 entries, not
-the default 100. Go's `ParseForm` copies the parsed body into `r.Form` and
+the 100 it serves without one at the default setting. Go's `ParseForm` copies the parsed body into `r.Form` and
 then appends the URL query per key, so on a collision the **body wins** for
 a scalar parameter (`?limit=7` + body `limit=5` serves 5) and a **repeated**
 parameter takes **both, concatenated** (`?match[]={app="b"}` + body
 `match[]={app="a"}` returns both series). An empty body value is still the
 body's value and still collapses to the default — `?limit=5` + body
-`limit=` serves 100, not 5.
+`limit=` serves 100 at the default setting, not 5.
 
 **A `POST`'s `Content-Type` decides whether its BODY is read, not whether
 the request is served.** The body is parsed as form pairs only under
@@ -658,7 +658,7 @@ arrive. When that statement is stage 1 (`stage1_stream_resolution`) or the serie
 | `query` | LogQL | required |
 | `start`, `end` | unix s (<= 10 chars) / ns / fractional s / RFC3339 (§2 preamble) | default: `end = now`, `start = min(end, now) - since`; `since` defaults to `1h`. `end < start` is `400` |
 | `step` | duration \| int (seconds) | metric queries only; when omitted, derived as **whole seconds**: `max(floor((end-start) in seconds / 250), 1)` — the reference's `defaultQueryRangeStep` (`pkg/loghttp/params.go:140-142 @ grafana/loki v3.7.4 b318f282`). A 1 h window derives `14s`, a 900 s window `3s`, a 499 s window `1s`. The point count therefore varies with the window instead of being fixed, and is **at most 500** — the maximum, at a 499 s window. There is no lower bound worth quoting: any window under 250 s derives `1s`, so a 10 s window is 11 points and a zero-length one is a single point |
-| `limit` | int | max **total** entries returned across the response, ordered by `direction` (newest-first for `backward`); global, not per-stream (default 100, hard cap 5000 — values above the cap are rejected with `400`). This is the **entry** axis; §2.6.3's same-named `limit` counts field *names* and carries no ceiling |
+| `limit` | int | max **total** entries returned across the response, ordered by `direction` (newest-first for `backward`); global, not per-stream. Absent or empty → 100, or the setting if it is lower. At most `reader.logql_max_entries_limit` (default 5000): a log query above it is `400` `max entries limit per query exceeded, limit > max_entries_limit_per_query (5001 > 5000)`. A metric query returns no log lines, so its `limit` must be a number and is not checked against the setting. This is the **entry** axis; §2.6.3's same-named `limit` counts field *names* and carries no ceiling |
 | `direction` | `forward`\|`backward` | default `backward` |
 | `since` | duration | the default `start`'s lookback (default `1h`); ignored when `start` is present |
 
@@ -1048,7 +1048,7 @@ Per-label-set log byte volumes over `[start, end]` — the drilldown UI's "which
 |-------|-------|
 | `query` | LogQL **stream selector, matchers only** — required. ANY pipeline stage is rejected `400` (line filters included, unlike §2.5: the rollup is body-content-blind and volume has no raw scan to fall back on), as are metric queries. The match-all `{}` is rejected `400` (a selector needs a matcher that does not match the empty string, §2; the reference accepts `{}` here — documented deviation; `targetLabels` remains fully usable with any non-empty selector, e.g. `{env=~".+"}`) |
 | `start`, `end`, `since` | §2's timestamp rules; default `end = now`, `start = min(end, now) - since`, `since = 1h`. `end < start` is `400` |
-| `limit` | top-N entries kept **after** the bytes-desc sort. Absent **or `0`** → 100 (the reference resets an explicit 0 to its default); above 5000 → `400`, never clamped (§2.1's cap rule) |
+| `limit` | top-N entries kept **after** the bytes-desc sort. Absent **or `0`** → 100 (the reference resets an explicit 0 to its default); above 5000 → `400`, never clamped. This 5000 is the volume route's own maximum: it counts groups, not log lines |
 | `aggregateBy` | `series` (default): group by the matched label **pairs**. `labels`: group by bare label **names** — each entry's metric is `{"<name>":""}` (the reference's empty-value shape) |
 | `targetLabels` | comma-separated label names re-keying the aggregation. When supplied, entries key on these names alone (both modes); each target with no matcher of its name in the selector is injected as `name=~".+"` before planning, so negative-only or unrelated selectors still resolve target-keyed streams. **Bounded** (documented deviation — the reference has no caps; same defensive 400-not-clamp posture as `limit`): at most **32** names post-dedupe, each at most **256** bytes (post-percent-decode) — oversized requests are rejected `400` in pure param parsing, before any planning or SQL |
 
@@ -1085,7 +1085,7 @@ Per-entry **fields** detected from a bounded sample of matching log entries: str
 |-------|-------|
 | `query` | **required** — a full LogQL log-selector expression including pipeline stages; metric queries are rejected `400` |
 | `start`, `end` | ns / RFC3339; §2.1 defaults |
-| `line_limit` | entries sampled — the **entry** axis. Absent **or empty** → 100. Non-positive or outside the accepted integer set → `400`. That set is an optional `+`/`-` then ASCII digits only — no surrounding whitespace, underscores, radix prefixes or exponents — with the value fitting an `i64`, which is exactly Go `strconv.Atoi`'s set on a 64-bit platform; greater than 5000 → `400` — refused outright, never clamped and never saturated, at any magnitude. That 5000 is **parity, not a house cap**: the reference rejects `line_limit=5001` at its own `validation.max-entries-limit` (default 5000), enforced by `validateMaxEntriesLimits` (`pkg/querier/queryrange/limits.go`) from the detected-fields handler, and at that boundary only the 400's message text differs. Above 2^32 the reference's unchecked `uint32()` cast wraps back into its legal range and it accepts where we go on refusing — recorded in `detected-fields-limit-saturates-not-wraps` |
+| `line_limit` | entries sampled — the **entry** axis. Absent **or empty** → 100, or the setting if it is lower. Non-positive or outside the accepted integer set → `400`. That set is an optional `+`/`-` then ASCII digits only — no surrounding whitespace, underscores, radix prefixes or exponents — with the value fitting an `i64`, which is exactly Go `strconv.Atoi`'s set on a 64-bit platform; greater than `reader.logql_max_entries_limit` (default 5000) → `400` in the same words as §2.1's `limit` — refused outright, never clamped and never saturated, at any magnitude. The default is the reference's own (`validation.max-entries-limit`), enforced there by `validateMaxEntriesLimits` (`pkg/querier/queryrange/limits.go`) from the detected-fields handler. Above 2^32 the reference's unchecked `uint32()` cast wraps back into its legal range and it accepts where we go on refusing — recorded in `detected-fields-limit-saturates-not-wraps` |
 | `limit` (legacy alias `field_limit`) | max distinct field **names** — a different axis from §2.1's `limit`, with **no ceiling**: any positive value is accepted, as on the reference. First-seen wins; later names are skipped entirely. `limit` is read first, then the alias, and a **present-but-empty** value on either counts as absent (default 1000). Non-positive or outside the accepted integer set → `400`. That set is an optional `+`/`-` then ASCII digits only — no surrounding whitespace, underscores, radix prefixes or exponents — with the value fitting an `i64`, which is exactly Go `strconv.Atoi`'s set on a 64-bit platform. Above `u32::MAX` PulsusDB **saturates** at `u32::MAX` where the reference's unchecked `uint32()` cast wraps and returns *fewer* fields for a larger limit — a deliberate divergence, `detected-fields-limit-saturates-not-wraps` in docs/benchmarks/logs-differential-ledger.md. What actually bounds the response is the retention model below, not this parameter |
 | `step`, `since` | accepted and **ignored** (documented deviation: the reference validates `step` only as a shared-codec artifact and neither param affects detection) |
 

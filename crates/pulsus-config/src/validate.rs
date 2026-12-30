@@ -70,8 +70,8 @@ fn value_err(field: &str, msg: &str, expected: &str) -> ConfigError {
     }
 }
 
-fn positive_duration(field: &str, d: HumanDuration) -> Result<(), ConfigError> {
-    if d.0.is_zero() {
+fn positive_duration(field: &str, duration: HumanDuration) -> Result<(), ConfigError> {
+    if duration.0.is_zero() {
         return Err(value_err(field, "must be greater than zero", "> 0"));
     }
     Ok(())
@@ -161,27 +161,35 @@ fn validate_peer_list(cfg: &Config) -> Result<(), ConfigError> {
 }
 
 /// Issue #18 part 2c: `d` is whole seconds from `lo` to `hi` inclusive.
-fn whole_seconds_in(field: &str, d: HumanDuration, lo: u64, hi: u64) -> Result<(), ConfigError> {
-    let d = d.0;
-    if !d.as_millis().is_multiple_of(1000) || d.as_secs() < lo || d.as_secs() > hi {
+fn whole_seconds_in(
+    field: &str,
+    duration: HumanDuration,
+    lo: u64,
+    hi: u64,
+) -> Result<(), ConfigError> {
+    let duration = duration.0;
+    if !duration.as_millis().is_multiple_of(1000)
+        || duration.as_secs() < lo
+        || duration.as_secs() > hi
+    {
         return Err(value_err(
             field,
-            &format!("{d:?} is not whole seconds from {lo}s to {hi}s"),
+            &format!("{duration:?} is not whole seconds from {lo}s to {hi}s"),
             &format!("{lo}s..={hi}s"),
         ));
     }
     Ok(())
 }
 
-fn positive_bytes(field: &str, b: ByteSize) -> Result<(), ConfigError> {
-    if b.0 == 0 {
+fn positive_bytes(field: &str, bytes: ByteSize) -> Result<(), ConfigError> {
+    if bytes.0 == 0 {
         return Err(value_err(field, "must be greater than zero", "> 0"));
     }
     Ok(())
 }
 
-fn positive_u64(field: &str, v: u64) -> Result<(), ConfigError> {
-    if v == 0 {
+fn positive_u64(field: &str, value: u64) -> Result<(), ConfigError> {
+    if value == 0 {
         return Err(value_err(field, "must be greater than zero", "> 0"));
     }
     Ok(())
@@ -481,6 +489,10 @@ pub const TRACEQL_MAX_DEPTH_CEILING: u64 = 10_000;
 /// ClickHouse treats `0` as *unlimited*, so zero is rejected too. 64x the
 /// 8 GiB default (512 GiB, the power-of-two byte analogue).
 pub const LOGQL_READ_MAX_MEMORY_BYTES_CEILING: u64 = 512 * 1024 * 1024 * 1024;
+
+/// `reader.logql_max_entries_limit` (issue #1025): the most log lines a
+/// request may ask for. The range of `reader.tail_max_fetch_limit`.
+pub const LOGQL_MAX_ENTRIES_LIMIT_CEILING: u32 = 5_000_000;
 
 /// `reader.promql_read_max_memory_bytes` (issue #398) — the PromQL
 /// surface's twin of [`LOGQL_READ_MAX_MEMORY_BYTES_CEILING`], same value
@@ -1041,6 +1053,18 @@ pub fn validate(cfg: &Config) -> Result<(), ConfigError> {
             LOGQL_READ_MAX_MEMORY_BYTES_CEILING,
             1,
             "the LogQL read memory guard",
+        ));
+    }
+    positive_u64(
+        "reader.logql_max_entries_limit",
+        u64::from(cfg.reader.logql_max_entries_limit),
+    )?;
+    if cfg.reader.logql_max_entries_limit > LOGQL_MAX_ENTRIES_LIMIT_CEILING {
+        return Err(ceiling_err(
+            "reader.logql_max_entries_limit",
+            u64::from(LOGQL_MAX_ENTRIES_LIMIT_CEILING),
+            1,
+            "the log line limit",
         ));
     }
     positive_u64(
@@ -1652,12 +1676,12 @@ mod tests {
     /// no range check accepts the out-of-range value and fails here.
     #[test]
     fn the_metrics_landing_dials_reject_both_sides_and_accept_both_ends() {
-        let d = Config::default();
-        assert_eq!(d.metrics_dedup_window, 10_000);
-        assert_eq!(d.writer.metrics_landing_retries, 3);
-        assert_eq!(d.writer.metrics_landing_inserters, 4);
-        assert_eq!(d.writer.metrics_landing_max_rows, 1_048_576);
-        assert!(validate(&d).is_ok());
+        let defaults = Config::default();
+        assert_eq!(defaults.metrics_dedup_window, 10_000);
+        assert_eq!(defaults.writer.metrics_landing_retries, 3);
+        assert_eq!(defaults.writer.metrics_landing_inserters, 4);
+        assert_eq!(defaults.writer.metrics_landing_max_rows, 1_048_576);
+        assert!(validate(&defaults).is_ok());
 
         // (field, setter, bad values, good values)
         type Set = fn(&mut Config, u64);
@@ -1731,12 +1755,12 @@ mod tests {
     /// lets that figure be cited rather than recomputed.
     #[test]
     fn the_logs_landing_dials_reject_both_sides_and_accept_both_ends() {
-        let d = Config::default();
-        assert_eq!(d.log_dedup_window, 10_000);
-        assert_eq!(d.writer.log_landing_retries, 3);
-        assert_eq!(d.writer.log_landing_inserters, 4);
-        assert_eq!(d.writer.log_landing_max_rows, 1_048_576);
-        assert!(validate(&d).is_ok());
+        let defaults = Config::default();
+        assert_eq!(defaults.log_dedup_window, 10_000);
+        assert_eq!(defaults.writer.log_landing_retries, 3);
+        assert_eq!(defaults.writer.log_landing_inserters, 4);
+        assert_eq!(defaults.writer.log_landing_max_rows, 1_048_576);
+        assert!(validate(&defaults).is_ok());
 
         // (field, setter, bad values, good values)
         type Set = fn(&mut Config, u64);
@@ -1805,17 +1829,20 @@ mod tests {
     /// recomputed.
     #[test]
     fn the_trace_landing_dials_reject_both_sides_and_accept_both_ends() {
-        let d = Config::default();
-        assert_eq!(d.trace_dedup_window, 10_000);
-        assert_eq!(d.profile_dedup_window, 10_000);
-        assert_eq!(d.writer.trace_landing_retries, 3);
-        assert_eq!(d.writer.trace_landing_inserters, 4);
-        assert_eq!(d.writer.trace_landing_max_rows, 1_048_576);
-        assert_eq!(d.writer.profile_landing_retries, 3);
-        assert_eq!(d.writer.profile_landing_inserters, 4);
-        assert_eq!(d.writer.profile_landing_max_rows, 1_048_576);
-        assert_eq!(d.writer.profile_max_body_bytes, ByteSize(268_435_456));
-        assert!(validate(&d).is_ok());
+        let defaults = Config::default();
+        assert_eq!(defaults.trace_dedup_window, 10_000);
+        assert_eq!(defaults.profile_dedup_window, 10_000);
+        assert_eq!(defaults.writer.trace_landing_retries, 3);
+        assert_eq!(defaults.writer.trace_landing_inserters, 4);
+        assert_eq!(defaults.writer.trace_landing_max_rows, 1_048_576);
+        assert_eq!(defaults.writer.profile_landing_retries, 3);
+        assert_eq!(defaults.writer.profile_landing_inserters, 4);
+        assert_eq!(defaults.writer.profile_landing_max_rows, 1_048_576);
+        assert_eq!(
+            defaults.writer.profile_max_body_bytes,
+            ByteSize(268_435_456)
+        );
+        assert!(validate(&defaults).is_ok());
 
         // (field, setter, bad values, good values)
         type Set = fn(&mut Config, u64);
@@ -2126,6 +2153,29 @@ mod tests {
         );
     }
 
+    /// Issue #1025: 5000 by default; zero would leave no accepted `limit`
+    /// for a log query, so it is refused as the other reader settings are.
+    #[test]
+    fn logql_max_entries_limit_is_5000_rejects_zero_and_accepts_the_max() {
+        assert_eq!(Config::default().reader.logql_max_entries_limit, 5_000);
+        let mut cfg = Config::default();
+        cfg.reader.logql_max_entries_limit = 0;
+        match validate(&cfg) {
+            Err(ConfigError::Value { field, .. }) => {
+                assert_eq!(field, "reader.logql_max_entries_limit");
+            }
+            other => panic!("expected a Value error for zero, got {other:?}"),
+        }
+        assert_ceiling_boundary(
+            "reader.logql_max_entries_limit",
+            |cfg, value| {
+                cfg.reader.logql_max_entries_limit = u32::try_from(value).unwrap_or(u32::MAX)
+            },
+            u64::from(u32::MAX),
+            u64::from(LOGQL_MAX_ENTRIES_LIMIT_CEILING),
+        );
+    }
+
     #[test]
     fn promql_read_max_memory_bytes_rejects_zero_and_the_absurd_and_accepts_the_max() {
         let mut cfg = Config::default();
@@ -2266,22 +2316,25 @@ mod tests {
     /// container defaults match the documented values.
     #[test]
     fn tail_floors_are_rejected_and_defaults_match_the_documented_values() {
-        let d = Config::default();
+        let defaults = Config::default();
         assert_eq!(
-            d.reader.tail_poll_interval.0,
+            defaults.reader.tail_poll_interval.0,
             std::time::Duration::from_secs(1)
         );
-        assert_eq!(d.reader.tail_max_delay.0, std::time::Duration::from_secs(5));
-        assert_eq!(d.reader.tail_max_connections, 100);
-        assert_eq!(d.reader.tail_max_entries_per_frame, 1_000);
-        assert_eq!(d.reader.tail_channel_depth, 4);
         assert_eq!(
-            d.reader.tail_send_timeout.0,
+            defaults.reader.tail_max_delay.0,
+            std::time::Duration::from_secs(5)
+        );
+        assert_eq!(defaults.reader.tail_max_connections, 100);
+        assert_eq!(defaults.reader.tail_max_entries_per_frame, 1_000);
+        assert_eq!(defaults.reader.tail_channel_depth, 4);
+        assert_eq!(
+            defaults.reader.tail_send_timeout.0,
             std::time::Duration::from_secs(30)
         );
-        assert_eq!(d.reader.tail_max_fetch_limit, 5_000);
+        assert_eq!(defaults.reader.tail_max_fetch_limit, 5_000);
         assert_eq!(
-            d.reader.tail_catchup_slice.0,
+            defaults.reader.tail_catchup_slice.0,
             std::time::Duration::from_secs(60)
         );
 
@@ -2380,9 +2433,9 @@ mod tests {
     /// and 50.
     #[test]
     fn the_read_cache_tenant_share_is_1_to_100_and_the_defaults_are_256mib_and_50() {
-        let d = Config::default();
-        assert_eq!(d.reader.read_cache_bytes.0, 256 * 1024 * 1024);
-        assert_eq!(d.reader.read_cache_tenant_share, 50);
+        let defaults = Config::default();
+        assert_eq!(defaults.reader.read_cache_bytes.0, 256 * 1024 * 1024);
+        assert_eq!(defaults.reader.read_cache_tenant_share, 50);
         for share in [0u8, 101] {
             let mut cfg = Config::default();
             cfg.reader.read_cache_tenant_share = share;
@@ -2480,15 +2533,15 @@ mod tests {
         }
 
         // Default is self-consistent (120s == 120s).
-        let d = Config::default();
-        assert_eq!(d.clickhouse.insert_quorum, 0);
-        assert!(d.clickhouse.insert_quorum_parallel);
+        let defaults = Config::default();
+        assert_eq!(defaults.clickhouse.insert_quorum, 0);
+        assert!(defaults.clickhouse.insert_quorum_parallel);
         assert_eq!(
-            d.clickhouse.insert_quorum_timeout.0,
+            defaults.clickhouse.insert_quorum_timeout.0,
             std::time::Duration::from_secs(120)
         );
-        assert!(!d.clickhouse.select_sequential_consistency);
-        assert!(validate(&d).is_ok());
+        assert!(!defaults.clickhouse.select_sequential_consistency);
+        assert!(validate(&defaults).is_ok());
     }
 
     /// Issue #114 (code review round 1, finding 2): `insert_quorum == 1` is a
