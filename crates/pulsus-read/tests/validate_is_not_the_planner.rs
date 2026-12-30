@@ -109,6 +109,7 @@ fn every_plan_error_variant_is_witnessed_by_an_accepted_vector() {
     let mut unsupported_field = 0usize;
     let mut type_mismatch = 0usize;
     let mut point_cap = 0usize;
+    let mut too_many = 0usize;
 
     let params = search_params();
     let tables = StatementTables {
@@ -147,6 +148,7 @@ fn every_plan_error_variant_is_witnessed_by_an_accepted_vector() {
             Err(TracePlanError::UnsupportedField(_)) => unsupported_field += 1,
             Err(TracePlanError::TypeMismatch(_)) => type_mismatch += 1,
             Err(TracePlanError::MetricsPointCap { .. }) => point_cap += 1,
+            Err(TracePlanError::TooManyOperators { .. }) => too_many += 1,
             Ok(_) => {}
         }
         if let Err(TracePlanError::MetricsPointCap { .. }) =
@@ -156,12 +158,22 @@ fn every_plan_error_variant_is_witnessed_by_an_accepted_vector() {
         }
     }
 
+    // No vector holds 17 operators between spansets, so one is written here.
+    let chain = parse(&["{ }"; 18].join(" > ")).expect("parses");
+    assert_eq!(validate(&chain), Ok(()));
+    if let Err(TracePlanError::TooManyOperators { .. }) =
+        plan_search_request(&chain, &params, &tables, 64)
+    {
+        too_many += 1;
+    }
+
     // The exhaustive destructure over the enum (`filter.rs:75-82`): a
     // new variant breaks this block until it is decided here.
     let witness_of = |e: &TracePlanError| match e {
         TracePlanError::UnsupportedField(_) => "unsupported-field",
         TracePlanError::TypeMismatch(_) => "type-mismatch",
         TracePlanError::MetricsPointCap { .. } => "metrics-point-cap",
+        TracePlanError::TooManyOperators { .. } => "too-many-operators",
     };
     let _ = witness_of;
 
@@ -175,6 +187,7 @@ fn every_plan_error_variant_is_witnessed_by_an_accepted_vector() {
         "no accept vector witnesses PlanError::TypeMismatch — expected e.g. `{{}} | rate()` \
          (reference-accepted, the search route refuses metrics stages)"
     );
+    assert_eq!(too_many, 1, "17 operators are refused once");
     assert!(
         point_cap >= 1,
         "no accept vector witnesses PlanError::MetricsPointCap — expected any valid metrics \

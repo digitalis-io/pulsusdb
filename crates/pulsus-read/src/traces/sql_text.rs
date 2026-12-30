@@ -27,6 +27,10 @@ pub enum PlanError {
     TypeMismatch(String),
     #[error("metrics range resolves {buckets} buckets, exceeding the {cap}-point cap")]
     MetricsPointCap { buckets: i64, cap: i64 },
+    /// A structural search with more operators between its spansets than one
+    /// statement can hold (issue #1094).
+    #[error("the search joins its spansets with {count} operators, more than the {cap} allowed")]
+    TooManyOperators { count: usize, cap: usize },
 }
 
 pub(crate) const OP_SYMBOLS: [(ComparisonOp, &str); 6] = [

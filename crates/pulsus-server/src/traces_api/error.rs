@@ -1087,6 +1087,16 @@ mod tests {
                 None,
             ),
             (
+                "Plan(TooManyOperators)",
+                ApiError::Plan(pulsus_read::TracePlanError::TooManyOperators {
+                    count: 17,
+                    cap: 16,
+                }),
+                StatusCode::BAD_REQUEST,
+                r#"the search joins its spansets with 17 operators, more than the 16 allowed"#,
+                None,
+            ),
+            (
                 "NotFound",
                 ApiError::NotFound,
                 StatusCode::NOT_FOUND,

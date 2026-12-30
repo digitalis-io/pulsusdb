@@ -5930,17 +5930,18 @@ fn a_structural_statement_nests_its_reads() {
 }
 
 /// Issue #1094: no form of `>>` or `<<` sends a recursive statement, and
-/// each climb groups its spans in small blocks.
+/// each half of the statement groups the traces' spans once, in small blocks.
 #[test]
 fn a_climb_is_not_recursive() {
     let mut wrong = Vec::new();
-    for (query, climbs) in [
-        ("{ .a = 1 } >> { .b = 2 }", 1),
-        ("{ .a = 1 } !>> { .b = 2 }", 1),
-        ("{ .a = 1 } &>> { .b = 2 }", 2),
-        ("{ .a = 1 } << { .b = 2 }", 1),
-        ("{ .a = 1 } !<< { .b = 2 }", 1),
-        ("{ .a = 1 } &<< { .b = 2 }", 2),
+    for query in [
+        "{ .a = 1 } >> { .b = 2 }",
+        "{ .a = 1 } !>> { .b = 2 }",
+        "{ .a = 1 } &>> { .b = 2 }",
+        "{ .a = 1 } << { .b = 2 }",
+        "{ .a = 1 } !<< { .b = 2 }",
+        "{ .a = 1 } &<< { .b = 2 }",
+        "{ .a = 1 } &>> { .b = 2 } &<< { .c = 3 } ~ { .d = 4 }",
     ] {
         let statement = compile_search_of(query).unwrap_or_else(|e| panic!("{query}: {e}"));
         // Once in the top-K and once in the detail.
@@ -5949,7 +5950,7 @@ fn a_climb_is_not_recursive() {
             .matches("GROUP BY trace_id\n            SETTINGS max_block_size = 256")
             .count();
         let got = (statement.sql().contains("RECURSIVE"), small_blocks);
-        let want = (false, 2 * climbs);
+        let want = (false, 2);
         if got != want {
             wrong.push(format!(
                 "{query}: (recursive, small-block groupings) {got:?}, want {want:?}"
@@ -5957,6 +5958,150 @@ fn a_climb_is_not_recursive() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Issue #1094: for each place a filter stands in the search, one walk writes
+/// it at most ten times in a statement, whatever the operators, their number
+/// and their nesting: once for the newest slice's candidates, once for the
+/// value the answer shows, and, in each half, where the traces are chosen,
+/// where the spans are flagged, where the rows are kept and, under a leading
+/// `!`, as the rows it takes from.
+#[test]
+fn a_chain_writes_each_filter_a_fixed_number_of_times() {
+    let slice = WindowSql::start_closed_end_open(T_B1_END - 300_000_000_000, T_B1_END);
+    let filter = |index: usize| format!("{{ name = \"op{index}\" }}");
+    let mut wrong = Vec::new();
+    for op in [
+        ">>", "<<", "!>>", "!<<", "&>>", "&<<", ">", "<", "!>", "!<", "&>", "&<", "~", "!~", "&~",
+        "&&", "||",
+    ] {
+        let first = filter(0);
+        let on_the_left = (1..4).fold(first.clone(), |chain, index| {
+            format!("({chain}) {op} {}", filter(index))
+        });
+        let on_the_right = (1..4).fold(first, |chain, index| {
+            format!("{} {op} ({chain})", filter(index))
+        });
+        for spanset in [
+            format!("({on_the_left}) >> {}", filter(4)),
+            format!("{} >> ({on_the_right})", filter(4)),
+            format!("({} >> {on_the_left})", filter(4)),
+            format!("({on_the_right}) {op} ({} << {})", filter(4), filter(5)),
+        ] {
+            let query = pulsus_traceql::parse(&spanset).expect("parses");
+            let statement = pulsus_read::traces::spans::search::compile_search_sliced(
+                &query,
+                &ctx(),
+                "spans",
+                "traces",
+                20,
+                3,
+                64,
+                Some(slice),
+            )
+            .expect("served");
+            for index in 0..6 {
+                let text = format!("name = 'op{index}'");
+                let written = statement.sql().matches(&text).count();
+                if written > 10 {
+                    wrong.push(format!("{spanset}: {text} {written} times"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Issue #1094: a search without `>>` or `<<` is set tests while these write
+/// at most 12 filters, and one walk beyond, each side of a `||` at the top
+/// for itself. The search holds at most 16 operators, and a `||` of filters
+/// is one filter.
+///
+/// Never run this against a renderer that writes an operator's sides out more
+/// than once per operator, as before the walk of a whole condition: the
+/// chains of 16 and 17 would use up the machine's memory while their text is
+/// built.
+#[test]
+fn a_condition_of_many_operators_is_walked_and_of_more_than_sixteen_refused() {
+    let chain = |op: &str, operators: usize| vec!["{ .a = 7 }"; operators + 1].join(op);
+    let count = |query: &str, text: &str| {
+        let statement = compile_search_of(query).expect("served");
+        statement.sql().matches(text).count()
+    };
+    let mut wrong = Vec::new();
+    // The longest chain of each operator that is set tests.
+    for (op, longest) in [
+        (" > ", 11),
+        (" < ", 11),
+        (" ~ ", 1),
+        (" !> ", 11),
+        (" !< ", 11),
+        (" !~ ", 1),
+        (" &> ", 2),
+        (" &< ", 2),
+        (" &~ ", 1),
+        (" >> ", 0),
+    ] {
+        for (operators, walks) in [(longest, 0), (longest + 1, 2), (16, 2)] {
+            let got = count(&chain(op, operators), "AS linked");
+            if got != walks {
+                wrong.push(format!("{operators} {op}: {got} walks, want {walks}"));
+            }
+        }
+    }
+    for (query, walks) in [
+        (format!("({}) && {{ .b = 1 }}", chain(" > ", 4)), 0),
+        (format!("({}) && {{ .b = 1 }}", chain(" > ", 5)), 2),
+        (format!("{} || {}", chain(" ~ ", 7), chain(" ~ ", 8)), 4),
+        (format!("({}) > {{ }}", chain(" || ", 40)), 0),
+        (
+            "(({ .a = 1 } > { .b = 1 }) || { .c = 1 }) ~ { .d = 1 }".to_string(),
+            0,
+        ),
+        (
+            "(({ .a = 1 } > { .b = 1 } > { .c = 1 }) || { .d = 1 }) ~ { .e = 1 }".to_string(),
+            2,
+        ),
+    ] {
+        let got = count(&query, "AS linked");
+        if got != walks {
+            wrong.push(format!("{query}: {got} walks, want {walks}"));
+        }
+    }
+    for query in [
+        chain(" > ", 17),
+        chain(" >> ", 17),
+        format!("({}) && {{ .b = 1 }}", chain(" ~ ", 16)),
+        format!("{} || {}", chain(" !> ", 8), chain(" ~ ", 8)),
+    ] {
+        let refused = compile_search_of(&query).err();
+        if refused != Some(PlanError::TooManyOperators { count: 17, cap: 16 }) {
+            wrong.push(format!("{query}: {refused:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Issue #1094: a filter used again in a chain is the walk's same array, and
+/// the 17 filters a walk can hold each have a bit of their own.
+#[test]
+fn a_walk_holds_each_filter_once() {
+    let again = compile_search_of("{ .a = 1 } >> { .a = 1 } ~ { .a = 1 }").expect("served");
+    let arrays = |name: &str| again.sql().matches(&format!("nodes) AS {name},")).count();
+    assert_eq!((arrays("f1"), arrays("f2")), (2, 0), "{}", again.sql());
+
+    // Never run this case against a renderer that writes an operator's sides
+    // out more than once: its text would use up the machine's memory. There
+    // the assertion above fails first, so keep it first.
+    let most: Vec<String> = (0..17).map(|index| format!("{{ .a = {index} }}")).collect();
+    let most = compile_search_of(&most.join(" >> ")).expect("served");
+    for index in 0..17 {
+        let flag = format!("> 0, {}, 0) AS f{}", 1_u64 << index, index + 1);
+        assert!(
+            most.sql().contains(&format!("{flag},")) || most.sql().contains(&format!("{flag}\n")),
+            "{flag}"
+        );
+    }
 }
 
 /// Issue #602 part 2b: sliced, every read inside a structural membership
