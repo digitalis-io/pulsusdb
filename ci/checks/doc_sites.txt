@@ -149,7 +149,10 @@ rewrite docs/schemas.md:691-692
 # says a stale miss ending in the future is asked again at now.
 # Issue #989 adds #989, its own issue, where `sum` and `avg` over a plain
 # selector join the shapes compiled into SQL.
-rewrite docs/architecture.md:378-378 refs=#560,#549,#579,#635,#544,#624,#596,#507,#594,#602,#592,#653,#614,#597,#599,#501,#601,#738,#757,#399,#786,#778,#904,#33,#913,#917,#948,#956,#980,#31,#989
+# Issue #988 adds #30, carried: the label cache's recency gate already cited it,
+# and now also says which window a selector matched on its name asks for, so the
+# rule reads the line as added.
+rewrite docs/architecture.md:378-378 refs=#560,#549,#579,#635,#544,#624,#596,#507,#594,#602,#592,#653,#614,#597,#599,#501,#601,#738,#757,#399,#786,#778,#904,#33,#913,#917,#948,#956,#980,#31,#989,#30
 rewrite docs/116.md:64-64
 rewrite docs/116.md:75-75
 # Issue #803 adds #803, its own issue, where the client gains a read binding,

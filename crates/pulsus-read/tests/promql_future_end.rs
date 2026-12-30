@@ -10,7 +10,8 @@
 //! derived on main before the change: points by bits with their step
 //! index, annotations, charges and errors. Queries 5 and 6 on the pushed
 //! engine carry #989 step P4a-2's charges (a unit a run: 1 and 31 in both
-//! tenants); their points are main's.
+//! tenants); their points are main's. Query 4's lines are query 1's, which
+//! selects the same series by its plain name.
 //!
 //! Gated behind `PULSUS_TEST_CLICKHOUSE=1`:
 //!
@@ -192,8 +193,8 @@ fn without_age(line: &str) -> String {
 }
 
 /// **L1**: queries 1–7, future-end, both engines and both tenants, equal
-/// today's answers; query 4 stays unresolvable, and queries 1, 3, 5 and 6
-/// send no split lookup: the cache lists their series.
+/// today's answers; query 4, a name regex, answers query 1's points, and
+/// queries 1, 3, 5 and 6 send no split lookup: the cache lists their series.
 #[tokio::test(flavor = "multi_thread")]
 async fn l1_a_future_end_is_answered_as_today() {
     skip_unless_live!();
@@ -341,12 +342,13 @@ async fn l5_a_cache_stale_at_now_keeps_the_lookup() {
     exec(&bootstrap, &format!("DROP DATABASE IF EXISTS {db}")).await;
 }
 
-/// `m{job="x", i=<i>}` registered now, with 40 samples 15 s apart over
+/// `m{job="x", i=<label_value>}` registered now, with 40 samples 15 s apart over
 /// (T − 10 min, T], value `7 × k`.
-async fn register_late(client: &ChClient, db: &str, end: i64, i: &str) {
+async fn register_late(client: &ChClient, db: &str, end: i64, label_value: &str) {
     let now = server_now_ms(client).await;
     let org: Arc<str> = Arc::from("");
-    let (labels, _) = LabelSet::from_normalized(pairs(&[("job", "x"), ("i", i)]).into_iter());
+    let (labels, _) =
+        LabelSet::from_normalized(pairs(&[("job", "x"), ("i", label_value)]).into_iter());
     let fingerprint = pulsus_model::series_fingerprint("m", &labels);
     let name: Arc<str> = Arc::from("m");
     let series = SeriesRef {
@@ -378,7 +380,7 @@ async fn register_late(client: &ChClient, db: &str, end: i64, i: &str) {
         .insert_block_with(
             "metric_landing",
             &rows,
-            &QuerySettings::landing_insert(&format!("{db}_{i}"), 1_048_576),
+            &QuerySettings::landing_insert(&format!("{db}_{label_value}"), 1_048_576),
         )
         .await
         .expect("the landing insert commits");

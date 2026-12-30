@@ -2523,7 +2523,6 @@ mod tests {
             ("exec.rs", "exemplars"),
             ("exec.rs", "metadata"),
             ("exec.rs", "tsdb_status"),
-            ("series.rs", "cache_groups"),
             ("series.rs", "first_answers"),
         ]
         .into_iter()
@@ -2574,7 +2573,7 @@ mod tests {
                     "raw_again",
                 ][..],
             ),
-            ("series.rs", &["take_series", "split"][..]),
+            ("series.rs", &["take_series", "cache_groups", "split"][..]),
         ] {
             for fn_name in fns {
                 let body = bodies(file(name), fn_name);

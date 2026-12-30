@@ -896,19 +896,25 @@ mod split_lookup {
         query: &str,
         params: &MetricQueryParams,
     ) -> (Vec<String>, crate::logql::PlanExplain) {
-        let server = StubServer::start(Mode::Code(60));
         let cache_server = StubServer::start(Mode::Code(60));
         let tenant = tenant(None);
-        let only = engine_over(
-            &server,
-            cache_at(&cache_server, residents, &tenant, sweep, config).await,
-            metrics_config(),
-        )
-        .await
-        .explain_only();
+        let cache = cache_at(&cache_server, residents, &tenant, sweep, config).await;
+        listed_from(cache, query, params).await
+    }
+
+    /// [`listed`] over `cache`, for no tenant.
+    async fn listed_from(
+        cache: Arc<LabelCache>,
+        query: &str,
+        params: &MetricQueryParams,
+    ) -> (Vec<String>, crate::logql::PlanExplain) {
+        let server = StubServer::start(Mode::Code(60));
+        let only = engine_over(&server, cache, metrics_config())
+            .await
+            .explain_only();
         let expr = pulsus_promql::parse(query).expect("parses");
         let answer = only
-            .query_explain_only(&tenant, &expr, params, None, false)
+            .query_explain_only(&tenant(None), &expr, params, None, false)
             .await
             .expect("lists");
         (
@@ -1043,6 +1049,106 @@ mod split_lookup {
                 assert!(sent[0].contains(" AS key FROM ("), "{}", sent[0]);
                 assert_eq!(stages.len(), 1, "{stages:#?}");
                 assert_eq!(stages[0].0, sent[0]);
+            }
+        }
+    }
+
+    /// **T-988-1**: a selector matched on its name whose window ends after now
+    /// is read as one that ends now is: one statement naming the label
+    /// cache's series that match, no lookup.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t_988_1_a_name_regex_past_now_is_read_as_of_now() {
+        let now = now();
+        let stage = "label cache: 3 matching series across 1 metric names \
+                     (name-less selector fan-out, cap 1000)";
+        let cache_server = StubServer::start(Mode::Code(60));
+        let tenant = tenant(None);
+        let cache = cache_at(&cache_server, held(3), &tenant, now, cache_config()).await;
+        // A series of `up`, which only its name tells from those of `m`.
+        cache.tenant_cache(&tenant).write_index().apply(
+            Fingerprint::from_raw(FP + 50_003),
+            "up",
+            now - HOUR,
+            0,
+            || LabelSet::from_normalized([("job".to_string(), "x".to_string())]).0,
+        );
+        for (query, pushed) in [
+            (r#"{__name__=~"m",job="x"}"#, false),
+            (r#"{__name__!="up",job="x"}"#, false),
+            (r#"sum by (i) (rate({__name__=~"m"}[5m]))"#, true),
+        ] {
+            for params in [range(now - 30 * 60_000, now), future(now)] {
+                let (sent, explain) = listed_from(Arc::clone(&cache), query, &params).await;
+                assert_eq!(sent.len(), 1, "{query}: {sent:#?}");
+                assert!(!sent[0].contains("metric_series"), "{}", sent[0]);
+                // The samples are read to the request's own end.
+                let read_to = format!("unix_milli <= {}", params.end_ms);
+                assert!(sent[0].contains(&read_to), "{read_to}: {}", sent[0]);
+                if pushed {
+                    assert!(sent[0].contains("FROM ids_lhs"), "{}", sent[0]);
+                    assert!(rows_sent(&explain.stages, 3), "{explain:#?}");
+                } else {
+                    let named: Vec<usize> = (0..4)
+                        .filter(|&resident| sent[0].contains(&held_lit(resident)))
+                        .collect();
+                    assert_eq!(named, [0, 1, 2], "{query}: {}", sent[0]);
+                }
+                let resolved: Vec<&str> = explain
+                    .stages
+                    .iter()
+                    .filter(|stage| stage.name == "series_resolution")
+                    .map(|stage| stage.sql.as_str())
+                    .collect();
+                assert_eq!(resolved, [stage], "{query}");
+            }
+        }
+        // Nothing matches: nothing to send.
+        let none = r#"{__name__=~"none",job="x"}"#;
+        let (sent, _) = listed_from(cache, none, &future(now)).await;
+        assert_eq!(sent, Vec::<String>::new());
+    }
+
+    /// **T-988-2**: a label cache last read too long ago refuses a selector
+    /// matched on its name whose window ends at or after now, and answers one
+    /// that ended while the cache was fresh.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t_988_2_a_stale_cache_answers_only_what_it_knew() {
+        let now = now();
+        let read_at = now - tolerance() - HOUR;
+        let tenant = tenant(None);
+        let query = r#"{__name__=~"m",job="x"}"#;
+        for (params, answered) in [
+            (range(read_at - HOUR, read_at), true),
+            (range(read_at - HOUR, now), false),
+            (range(read_at - HOUR, now + tolerance() + HOUR), false),
+        ] {
+            let server = StubServer::start(Mode::Code(60));
+            let cache_server = StubServer::start(Mode::Code(60));
+            let cache = cache_at(&cache_server, held(3), &tenant, read_at, cache_config()).await;
+            let only = engine_over(&server, cache, metrics_config())
+                .await
+                .explain_only();
+            let expr = pulsus_promql::parse(query).expect("parses");
+            let answer = only
+                .query_explain_only(&tenant, &expr, &params, None, false)
+                .await;
+            match answer {
+                Ok(answer) => {
+                    assert!(answered, "{params:?}");
+                    assert_eq!(answer.statements.len(), 1, "{params:?}");
+                }
+                Err(crate::ReadError::NamelessSelectorUnresolvable { reason }) => {
+                    assert!(!answered, "{params:?}: {reason}");
+                    // Counted to now, not to the window's end.
+                    let age: i64 = reason
+                        .strip_prefix("StaleCache { age_ms: ")
+                        .and_then(|rest| rest.strip_suffix(" }"))
+                        .and_then(|digits| digits.parse().ok())
+                        .unwrap_or_else(|| panic!("{reason}"));
+                    let since_read = now - read_at;
+                    assert!((since_read..since_read + HOUR).contains(&age), "{reason}");
+                }
+                Err(err) => panic!("{params:?}: {err:?}"),
             }
         }
     }
