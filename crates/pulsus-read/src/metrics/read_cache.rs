@@ -675,14 +675,11 @@ impl ReadCache {
             return StoreOutcome::Stale;
         }
         let budget = self.config.budget_bytes;
-        let share = budget * u64::from(self.config.tenant_share_pct) / 100;
         let stored_through = |store: &Store| store.map.get(&key).map(|(e, _)| e.c1_ms);
-        if entry.bytes > share || entry.bytes > budget {
-            self.metrics.evictions.fetch_add(1, Ordering::Relaxed);
-            return StoreOutcome::NotPublished {
-                through: stored_through(store),
-            };
+        if !self.fits_share(entry.bytes) {
+            return self.too_large(store, &key);
         }
+        let share = self.share_bytes();
         // What `key`'s tenant would hold with the entry in place of `key`'s.
         let tenant_with_entry = |store: &Store| {
             let own = store.map.get(&key).map_or(0, |(e, _)| e.bytes);
@@ -749,12 +746,48 @@ impl ReadCache {
         (entry, out)
     }
 
-    /// Whether `entry` is within the tenant share and the budget, the
-    /// test of [`Self::store`]'s step 2 (#835).
-    fn fits_share(&self, key: &CacheKey, entry: &Entry) -> bool {
-        let b = charge(key, entry);
-        let budget = self.config.budget_bytes;
-        b <= budget * u64::from(self.config.tenant_share_pct) / 100 && b <= budget
+    /// Whether an entry of `bytes` may be kept.
+    fn fits_share(&self, bytes: u64) -> bool {
+        bytes <= self.share_bytes()
+    }
+
+    /// [`Self::store`]'s step 2: an entry past the share is counted as an
+    /// eviction, and whatever is stored under `key` stays.
+    fn too_large(&self, store: &Store, key: &CacheKey) -> StoreOutcome {
+        self.metrics.evictions.fetch_add(1, Ordering::Relaxed);
+        StoreOutcome::NotPublished {
+            through: store.map.get(key).map(|(entry, _)| entry.c1_ms),
+        }
+    }
+
+    /// Issue #990: the copy of `uncopied`, made only when it will be within
+    /// the tenant's share.
+    fn copy(&self, key: &CacheKey, uncopied: &Uncopied<'_>) -> Copied {
+        if self.fits_share(uncopied.bytes(key)) {
+            Copied::Entry(uncopied.entry())
+        } else {
+            Copied::TooLarge
+        }
+    }
+
+    /// [`Self::store`] of what [`Self::copy`] made.
+    fn store_copied(
+        &self,
+        key: CacheKey,
+        copied: Copied,
+        reads: ReadMix,
+        generation: u64,
+    ) -> StoreOutcome {
+        match copied {
+            Copied::Entry(entry) => self.store(key, Entry { reads, ..entry }, generation),
+            Copied::TooLarge => {
+                let store = lock(&self.store);
+                if self.generation() != generation {
+                    return StoreOutcome::Stale;
+                }
+                self.too_large(&store, &key)
+            }
+        }
     }
 
     /// The `c1` of the entry stored under `key`, without making it recently
@@ -1024,149 +1057,190 @@ fn kept_range<P>(points: &[(i64, P)], start_ms: i64, c1_ms: i64) -> Range<usize>
     lo..hi
 }
 
-/// The points of `result` in `[start, c1]`, as an entry; `None` when the
-/// result is not a matrix. A float answer's points go in one allocation
-/// every series holds a range of; an answer with a histogram point in that
-/// range keeps each series' points in a vector of its own, at its length.
+/// What [`ReadCache::copy`] made.
+enum Copied {
+    Entry(Entry),
+    /// Past the tenant's share: nothing was copied.
+    TooLarge,
+}
+
+/// One series' labels, its kept points and its new points.
+type UncopiedSeries<'a> = (&'a Vec<(String, String)>, [Run<'a>; 2]);
+
+/// Issue #990: an entry not copied yet: each series' labels and points where
+/// they lie, the kept points and then the new ones.
+struct Uncopied<'a> {
+    series: Vec<UncopiedSeries<'a>>,
+    /// A histogram point is among them: each series' points go in a vector
+    /// of its own, and otherwise all in one shared allocation.
+    mixed: bool,
+    c0_ms: i64,
+    c1_ms: i64,
+    first_fill_ms: i64,
+}
+
+impl<'a> Uncopied<'a> {
+    /// The points of `result` in `[start, c1]`; `None` when it has none
+    /// there or is not a matrix.
+    fn of_answer(
+        result: &'a QueryResult,
+        start_ms: i64,
+        c1_ms: i64,
+        first_fill_ms: i64,
+    ) -> Option<Self> {
+        let series = answer_runs(result, start_ms, c1_ms)?
+            .into_iter()
+            .filter(|(_, run)| run.len() > 0)
+            .map(|(labels, run)| (labels, [run, Run::Float(&[])]))
+            .collect();
+        Self::if_any(series, start_ms, c1_ms, first_fill_ms)
+    }
+
+    /// The entry's points, then the tail's in `(e.c1, c1]`, from `e.c0`
+    /// (#835); `None` when no point is added or the tail is not a matrix.
+    fn grown(entry: &'a Entry, tail: &'a QueryResult, c1_ms: i64) -> Option<Self> {
+        if c1_ms <= entry.c1_ms {
+            return None;
+        }
+        let kept = entry_runs(entry, entry.c0_ms, entry.c1_ms);
+        let new = answer_runs(tail, entry.c1_ms.saturating_add(1), c1_ms)?;
+        let none = Run::Float(&[]);
+        let series = joined(&kept, &new)
+            .into_iter()
+            .filter_map(|one| {
+                let kept = one.kept.map(|at| kept[at]);
+                let new = one.new.map(|at| new[at]);
+                let (labels, _) = kept.or(new)?;
+                Some((
+                    labels,
+                    [kept.map_or(none, |of| of.1), new.map_or(none, |of| of.1)],
+                ))
+            })
+            .collect();
+        Self::if_any(series, entry.c0_ms, c1_ms, entry.first_fill_ms)
+    }
+
+    /// An entry with no kept point stores nothing (§5.4): an answer with no
+    /// series in `[start, c1]` is evaluated in full again next time.
+    fn if_any(
+        series: Vec<UncopiedSeries<'a>>,
+        c0_ms: i64,
+        c1_ms: i64,
+        first_fill_ms: i64,
+    ) -> Option<Self> {
+        let mut runs = series.iter().flat_map(|(_, runs)| runs);
+        let mixed = runs.any(Run::any_hist);
+        (!series.is_empty()).then_some(Uncopied {
+            series,
+            mixed,
+            c0_ms,
+            c1_ms,
+            first_fill_ms,
+        })
+    }
+
+    fn runs(&self) -> impl Iterator<Item = &Run<'a>> {
+        self.series.iter().flat_map(|(_, runs)| runs)
+    }
+
+    /// What [`charge`] will say of the copy.
+    fn bytes(&self, key: &CacheKey) -> u64 {
+        let points: usize = self.runs().map(Run::len).sum();
+        let points = if self.mixed {
+            mixed_bytes(points, self.runs().map(Run::hist_bytes).sum())
+        } else {
+            shared_bytes(points)
+        };
+        let labels: usize = self
+            .series
+            .iter()
+            .map(|(labels, _)| {
+                labels_bytes(
+                    labels.len(),
+                    labels.iter().map(|(k, v)| k.len() + v.len()).sum(),
+                )
+            })
+            .sum();
+        entry_bytes(key, self.series.len()) + (labels + points) as u64
+    }
+
+    /// The copy. Float points go in one allocation every series holds a
+    /// range of; with a histogram point each series' points are in a vector
+    /// of its own, at its length.
+    fn entry(&self) -> Entry {
+        let series = if self.mixed {
+            self.series
+                .iter()
+                .map(|(labels, runs)| {
+                    let mut points = Vec::with_capacity(runs.iter().map(Run::len).sum());
+                    for run in runs {
+                        match run {
+                            Run::Float(run) => {
+                                points.extend(run.iter().map(|&(t, v)| (t, HistOrFloat::Float(v))))
+                            }
+                            Run::Mixed(run) => points.extend(run.iter().cloned()),
+                        }
+                    }
+                    ((*labels).clone(), Points::Mixed(points))
+                })
+                .collect()
+        } else {
+            self.float_series()
+        };
+        let mut entry = Entry {
+            series,
+            c0_ms: self.c0_ms,
+            c1_ms: self.c1_ms,
+            first_fill_ms: self.first_fill_ms,
+            bytes: 0,
+            reads: ReadMix::Unrouted,
+        };
+        shrink_entry(&mut entry);
+        entry
+    }
+
+    /// Every series' float points in one allocation, filled in place.
+    fn float_series(&self) -> Vec<(Vec<(String, String)>, Points)> {
+        let total: usize = self.runs().map(Run::len).sum();
+        let mut all: Arc<[(i64, f64)]> = std::iter::repeat_n((0, 0.0), total).collect();
+        let slots = Arc::get_mut(&mut all).expect("a new allocation");
+        let mut at = 0;
+        let mut ranges = Vec::with_capacity(self.series.len());
+        for (_, runs) in &self.series {
+            let from = at;
+            for run in runs {
+                let into = &mut slots[at..at + run.len()];
+                match run {
+                    Run::Float(run) => into.copy_from_slice(run),
+                    Run::Mixed(run) => {
+                        for (slot, (t, point)) in into.iter_mut().zip(*run) {
+                            if let HistOrFloat::Float(v) = point {
+                                *slot = (*t, *v);
+                            }
+                        }
+                    }
+                }
+                at += run.len();
+            }
+            ranges.push(from..at);
+        }
+        self.series
+            .iter()
+            .zip(ranges)
+            .map(|((labels, _), range)| ((*labels).clone(), Points::Flat(Arc::clone(&all), range)))
+            .collect()
+    }
+}
+
+/// The points of `result` in `[start, c1]`, as an entry.
+#[cfg(test)]
 pub(crate) fn keep(
     result: &QueryResult,
     start_ms: i64,
     c1_ms: i64,
     first_fill_ms: i64,
 ) -> Option<Entry> {
-    let series = match result {
-        QueryResult::Matrix(items) => {
-            let parts: Vec<(&MatrixSeries, &[(i64, f64)])> = items
-                .iter()
-                .map(|s| (s, &s.points[kept_range(&s.points, start_ms, c1_ms)]))
-                .filter(|(_, kept)| !kept.is_empty())
-                .collect();
-            flat_series(parts.iter().map(|(s, kept)| (&s.labels, *kept)), |p| *p)
-        }
-        QueryResult::MatrixHist(items) => {
-            let parts: Vec<(&HistMatrixSeries, &[(i64, HistOrFloat)])> = items
-                .iter()
-                .map(|s| (s, &s.points[kept_range(&s.points, start_ms, c1_ms)]))
-                .filter(|(_, kept)| !kept.is_empty())
-                .collect();
-            let any_hist = parts
-                .iter()
-                .any(|(_, kept)| kept.iter().any(|(_, x)| matches!(x, HistOrFloat::Hist(_))));
-            if any_hist {
-                parts
-                    .iter()
-                    .map(|(s, kept)| {
-                        let mut v = Vec::with_capacity(kept.len());
-                        v.extend(kept.iter().cloned());
-                        (s.labels.clone(), Points::Mixed(v))
-                    })
-                    .collect()
-            } else {
-                flat_series(
-                    parts.iter().map(|(s, kept)| (&s.labels, *kept)),
-                    |(t, x)| match x {
-                        HistOrFloat::Float(f) => (*t, *f),
-                        HistOrFloat::Hist(_) => unreachable!("no histogram point"),
-                    },
-                )
-            }
-        }
-        _ => return None,
-    };
-    // A store with no kept point stores nothing (§5.4): an answer with no
-    // series in `[start, c1]` is evaluated in full again next time.
-    if series.is_empty() {
-        return None;
-    }
-    let mut entry = Entry {
-        series,
-        c0_ms: start_ms,
-        c1_ms,
-        first_fill_ms,
-        bytes: 0,
-        reads: ReadMix::Unrouted,
-    };
-    shrink_entry(&mut entry);
-    Some(entry)
-}
-
-/// The entry's points, then the tail's in `(e.c1, c1]`, as one entry from
-/// `e.c0` (#835); `None` when no point is added or the tail is not a
-/// matrix.
-fn grown(e: &Entry, tail: &QueryResult, c1_ms: i64) -> Option<Entry> {
-    if c1_ms <= e.c1_ms {
-        return None;
-    }
-    let r = merge(e, tail.clone(), e.c0_ms, c1_ms)?;
-    keep(&r, e.c0_ms, c1_ms, e.first_fill_ms)
-}
-
-/// Stands in for an entry not copied yet: it copies as today and tells no size.
-#[cfg(test)]
-struct Uncopied(Entry);
-
-#[cfg(test)]
-impl Uncopied {
-    fn of_answer(
-        result: &QueryResult,
-        start_ms: i64,
-        c1_ms: i64,
-        first_fill_ms: i64,
-    ) -> Option<Self> {
-        keep(result, start_ms, c1_ms, first_fill_ms).map(Self)
-    }
-
-    fn grown(entry: &Entry, tail: &QueryResult, c1_ms: i64) -> Option<Self> {
-        grown(entry, tail, c1_ms).map(Self)
-    }
-
-    fn bytes(&self, _key: &CacheKey) -> u64 {
-        0
-    }
-
-    fn entry(&self) -> Entry {
-        self.0.clone()
-    }
-}
-
-/// Stands in for what a copy asked for came to.
-#[cfg(test)]
-enum Copied {
-    TooLarge,
-}
-
-#[cfg(test)]
-impl ReadCache {
-    fn store_copied(
-        &self,
-        _key: CacheKey,
-        _copied: Copied,
-        _reads: ReadMix,
-        _generation: u64,
-    ) -> StoreOutcome {
-        StoreOutcome::Stale
-    }
-}
-
-/// Every series' kept float points in one allocation, each series holding
-/// its range of it.
-fn flat_series<'a, P: 'a>(
-    parts: impl Iterator<Item = (&'a Vec<(String, String)>, &'a [P])> + Clone,
-    point: impl Fn(&P) -> (i64, f64),
-) -> Vec<(Vec<(String, String)>, Points)> {
-    let total: usize = parts.clone().map(|(_, kept)| kept.len()).sum();
-    let mut all: Vec<(i64, f64)> = Vec::with_capacity(total);
-    let mut ranges = Vec::new();
-    for (labels, kept) in parts {
-        let from = all.len();
-        all.extend(kept.iter().map(&point));
-        ranges.push((labels.clone(), from..all.len()));
-    }
-    let all: Arc<[(i64, f64)]> = Arc::from(all);
-    ranges
-        .into_iter()
-        .map(|(labels, r)| (labels, Points::Flat(Arc::clone(&all), r)))
-        .collect()
+    Uncopied::of_answer(result, start_ms, c1_ms, first_fill_ms).map(|uncopied| uncopied.entry())
 }
 
 /// `shrink_to_fit` on every vector and string an entry keeps.
@@ -1182,154 +1256,236 @@ pub fn shrink_entry(entry: &mut Entry) {
     }
 }
 
+/// An entry's bytes but for its labels and points: `slots` series.
+pub(super) fn entry_bytes(key: &CacheKey, slots: usize) -> u64 {
+    use std::mem::size_of;
+    (size_of::<CacheKey>()
+        + key.query.len()
+        + key.tenant.as_str().len()
+        + size_of::<Entry>()
+        + ENTRY_OVERHEAD_BYTES as usize
+        + slots * size_of::<(Vec<(String, String)>, Points)>()) as u64
+}
+
+/// One series' labels: room for `slots` pairs, and `text` bytes in them.
+pub(super) fn labels_bytes(slots: usize, text: usize) -> usize {
+    slots * std::mem::size_of::<(String, String)>() + text
+}
+
+/// One series' own points: room for `slots` of them, and `histograms` bytes.
+pub(super) fn mixed_bytes(slots: usize, histograms: usize) -> usize {
+    slots * std::mem::size_of::<(i64, HistOrFloat)>() + histograms
+}
+
+/// The one allocation every float series shares, and its `Arc` counts.
+pub(super) fn shared_bytes(points: usize) -> usize {
+    points * std::mem::size_of::<(i64, f64)>() + 16
+}
+
 /// Every retained allocation of `key` and `entry`, by capacity (§5.6).
 pub fn charge(key: &CacheKey, entry: &Entry) -> u64 {
     use std::mem::size_of;
-    let mut bytes = size_of::<CacheKey>() + key.query.len() + key.tenant.as_str().len();
-    bytes += size_of::<Entry>() + ENTRY_OVERHEAD_BYTES as usize;
-    bytes += entry.series.capacity() * size_of::<(Vec<(String, String)>, Points)>();
+    let mut bytes = 0;
     for (labels, points) in &entry.series {
-        bytes += labels.capacity() * size_of::<(String, String)>();
-        bytes += labels
-            .iter()
-            .map(|(k, v)| k.capacity() + v.capacity())
-            .sum::<usize>();
+        bytes += labels_bytes(
+            labels.capacity(),
+            labels
+                .iter()
+                .map(|(k, v)| k.capacity() + v.capacity())
+                .sum(),
+        );
         bytes += match points {
             Points::Float(v) => v.capacity() * size_of::<(i64, f64)>(),
-            // The one allocation every series shares, and its `Arc` counts,
-            // counted on the series whose range starts it.
-            Points::Flat(all, r) if r.start == 0 => all.len() * size_of::<(i64, f64)>() + 16,
+            // Counted on the series whose range starts the allocation.
+            Points::Flat(all, r) if r.start == 0 => shared_bytes(all.len()),
             Points::Flat(..) => 0,
             Points::Mixed(v) => {
-                v.capacity() * size_of::<(i64, HistOrFloat)>()
-                    + v.iter()
-                        .map(|(_, p)| match p {
-                            HistOrFloat::Hist(h) => histogram_bytes(h),
-                            HistOrFloat::Float(_) => 0,
-                        })
-                        .sum::<usize>()
+                let histograms = v.iter().map(|(_, point)| match point {
+                    HistOrFloat::Hist(hist) => histogram_bytes(hist),
+                    HistOrFloat::Float(_) => 0,
+                });
+                mixed_bytes(v.capacity(), histograms.sum())
             }
         };
     }
-    bytes as u64
+    entry_bytes(key, entry.series.capacity()) + bytes as u64
 }
 
 pub(crate) fn histogram_bytes(h: &FloatHistogram) -> usize {
     h.bytes()
 }
 
-/// A tail series' points.
-enum TailPoints {
-    Float(Vec<(i64, f64)>),
-    Mixed(Vec<(i64, HistOrFloat)>),
-}
-
-/// One series' kept points as the merge reads them.
-enum KeptPoints<'a> {
+/// One series' points in a window, where they lie.
+#[derive(Clone, Copy)]
+enum Run<'a> {
     Float(&'a [(i64, f64)]),
     Mixed(&'a [(i64, HistOrFloat)]),
 }
 
-fn kept_points(p: &Points) -> KeptPoints<'_> {
-    match p {
-        Points::Float(v) => KeptPoints::Float(v),
-        Points::Flat(all, r) => KeptPoints::Float(&all[r.clone()]),
-        Points::Mixed(v) => KeptPoints::Mixed(v),
+impl Run<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Run::Float(run) => run.len(),
+            Run::Mixed(run) => run.len(),
+        }
+    }
+
+    fn hists(&self) -> impl Iterator<Item = &FloatHistogram> {
+        let mixed = match self {
+            Run::Float(_) => &[][..],
+            Run::Mixed(run) => run,
+        };
+        mixed.iter().filter_map(|(_, point)| match point {
+            HistOrFloat::Hist(hist) => Some(&**hist),
+            HistOrFloat::Float(_) => None,
+        })
+    }
+
+    fn any_hist(&self) -> bool {
+        self.hists().next().is_some()
+    }
+
+    /// The bytes a copy of its histograms holds.
+    fn hist_bytes(&self) -> usize {
+        self.hists().map(FloatHistogram::clone_bytes).sum()
     }
 }
 
-/// The kept points in `[start, c1]`, then the tail's (§5.3). A series with
-/// no point in `[start, end]` is dropped; the answer is `MatrixHist` when a
-/// histogram point remains. `None` when the tail is not a matrix. Each
-/// output series is built once, at its length, and its labels cloned once.
-pub fn merge(entry: &Entry, tail: QueryResult, start_ms: i64, end_ms: i64) -> Option<QueryResult> {
-    let c1 = entry.c1_ms;
-    let kept_in = |t: i64| t >= start_ms && t <= end_ms && t <= c1;
-    let tail_in = |t: i64| t >= start_ms && t <= end_ms && t > c1;
-    let mut tails: Vec<(Vec<(String, String)>, TailPoints)> = match tail {
-        QueryResult::Matrix(items) => items
-            .into_iter()
-            .map(|s| (s.labels, TailPoints::Float(s.points)))
-            .collect(),
-        QueryResult::MatrixHist(items) => items
-            .into_iter()
-            .map(|s| (s.labels, TailPoints::Mixed(s.points)))
-            .collect(),
-        _ => return None,
-    };
-    let kept: Vec<(&Vec<(String, String)>, KeptPoints<'_>)> = entry
+type LabelledRun<'a> = (&'a Vec<(String, String)>, Run<'a>);
+
+fn float_run(points: &[(i64, f64)], from_ms: i64, to_ms: i64) -> Run<'_> {
+    Run::Float(&points[kept_range(points, from_ms, to_ms)])
+}
+
+fn mixed_run(points: &[(i64, HistOrFloat)], from_ms: i64, to_ms: i64) -> Run<'_> {
+    Run::Mixed(&points[kept_range(points, from_ms, to_ms)])
+}
+
+/// Every series of `entry` and its points in `[from, to]`.
+fn entry_runs(entry: &Entry, from_ms: i64, to_ms: i64) -> Vec<LabelledRun<'_>> {
+    entry
         .series
         .iter()
-        .map(|(labels, p)| (labels, kept_points(p)))
-        .collect();
-    let kept_count = |k: &KeptPoints<'_>| match k {
-        KeptPoints::Float(v) => v.iter().filter(|(t, _)| kept_in(*t)).count(),
-        KeptPoints::Mixed(v) => v.iter().filter(|(t, _)| kept_in(*t)).count(),
-    };
-    let tail_count = |p: &TailPoints| match p {
-        TailPoints::Float(v) => v.iter().filter(|(t, _)| tail_in(*t)).count(),
-        TailPoints::Mixed(v) => v.iter().filter(|(t, _)| tail_in(*t)).count(),
-    };
-    let any_hist = kept.iter().any(|(_, k)| match k {
-        KeptPoints::Mixed(v) => v
-            .iter()
-            .any(|(t, x)| kept_in(*t) && matches!(x, HistOrFloat::Hist(_))),
-        KeptPoints::Float(_) => false,
-    }) || tails.iter().any(|(_, p)| match p {
-        TailPoints::Mixed(v) => v
-            .iter()
-            .any(|(t, x)| tail_in(*t) && matches!(x, HistOrFloat::Hist(_))),
-        TailPoints::Float(_) => false,
-    });
-    // The tail series each kept series continues. A kept series with no
-    // point in range leaves its tail to be placed in the tail's order.
-    let mut used = vec![false; tails.len()];
-    let pairs: Vec<(usize, Option<usize>)> = {
-        let index: HashMap<&Vec<(String, String)>, usize> = tails
-            .iter()
-            .enumerate()
-            .rev()
-            .map(|(i, (labels, _))| (labels, i))
-            .collect();
-        kept.iter()
-            .enumerate()
-            .filter(|(_, (_, k))| kept_count(k) > 0)
-            .map(|(i, (labels, _))| {
-                let ti = index.get(*labels).copied().filter(|ti| !used[*ti]);
-                if let Some(ti) = ti {
-                    used[ti] = true;
-                }
-                (i, ti)
-            })
-            .collect()
-    };
-    let mut out = Output::new(any_hist, pairs.len() + used.iter().filter(|u| !**u).count());
-    for (i, ti) in pairs {
-        let (labels, k) = &kept[i];
-        let n = kept_count(k) + ti.map_or(0, |ti| tail_count(&tails[ti].1));
-        let mut series = out.series(n);
-        match k {
-            KeptPoints::Float(v) => series.floats(v.iter().filter(|(t, _)| kept_in(*t)).copied()),
-            KeptPoints::Mixed(v) => series.mixed(v.iter().filter(|(t, _)| kept_in(*t)).cloned()),
-        }
-        if let Some(ti) = ti {
-            series.tail(
-                std::mem::replace(&mut tails[ti].1, TailPoints::Float(Vec::new())),
-                tail_in,
-            );
-        }
-        out.push((*labels).clone(), series);
+        .map(|(labels, points)| {
+            let run = match points {
+                Points::Float(points) => float_run(points, from_ms, to_ms),
+                Points::Flat(all, range) => float_run(&all[range.clone()], from_ms, to_ms),
+                Points::Mixed(points) => mixed_run(points, from_ms, to_ms),
+            };
+            (labels, run)
+        })
+        .collect()
+}
+
+/// Every series of `result` and its points in `[from, to]`; `None` when it
+/// is not a matrix.
+fn answer_runs(result: &QueryResult, from_ms: i64, to_ms: i64) -> Option<Vec<LabelledRun<'_>>> {
+    match result {
+        QueryResult::Matrix(items) => Some(
+            items
+                .iter()
+                .map(|one| (&one.labels, float_run(&one.points, from_ms, to_ms)))
+                .collect(),
+        ),
+        QueryResult::MatrixHist(items) => Some(
+            items
+                .iter()
+                .map(|one| (&one.labels, mixed_run(&one.points, from_ms, to_ms)))
+                .collect(),
+        ),
+        _ => None,
     }
-    for (ti, (labels, points)) in tails.into_iter().enumerate() {
-        if used[ti] {
+}
+
+/// One series of a merge: where its kept and its new points are.
+struct Joined {
+    kept: Option<usize>,
+    new: Option<usize>,
+}
+
+/// The series of a merge, in order (§5.3): each kept series with a point,
+/// with the new series of the same labels, then each other new series with
+/// a point. A kept series with no point leaves its new points to be placed
+/// in the new series' order.
+fn joined(kept: &[LabelledRun<'_>], new: &[LabelledRun<'_>]) -> Vec<Joined> {
+    let mut used = vec![false; new.len()];
+    let index: HashMap<&Vec<(String, String)>, usize> = new
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(at, (labels, _))| (*labels, at))
+        .collect();
+    let mut out: Vec<Joined> = Vec::with_capacity(kept.len().max(new.len()));
+    for (at_kept, (labels, run)) in kept.iter().enumerate() {
+        if run.len() == 0 {
             continue;
         }
-        let n = tail_count(&points);
-        if n == 0 {
-            continue;
+        let at_new = index.get(*labels).copied().filter(|&at| !used[at]);
+        if let Some(at) = at_new {
+            used[at] = true;
         }
-        let mut series = out.series(n);
-        series.tail(points, tail_in);
+        out.push(Joined {
+            kept: Some(at_kept),
+            new: at_new,
+        });
+    }
+    let alone = (0..new.len()).filter(|&at| !used[at] && new[at].1.len() > 0);
+    out.extend(alone.map(|at| Joined {
+        kept: None,
+        new: Some(at),
+    }));
+    out
+}
+
+/// The kept points in `[start, c1]`, then the tail's (§5.3), in the order of
+/// [`joined`]. The answer is `MatrixHist` when a histogram point remains.
+/// `None` when the tail is not a matrix. Each output series is built once, at
+/// its length, its labels cloned once, and the tail's freed as it is read.
+pub fn merge(
+    entry: &Entry,
+    mut tail: QueryResult,
+    start_ms: i64,
+    end_ms: i64,
+) -> Option<QueryResult> {
+    let kept = entry_runs(entry, start_ms, end_ms.min(entry.c1_ms));
+    let from_ms = start_ms.max(entry.c1_ms.saturating_add(1));
+    let new = answer_runs(&tail, from_ms, end_ms)?;
+    let any_hist = kept.iter().chain(&new).any(|(_, run)| run.any_hist());
+    let order = joined(&kept, &new);
+    let new_lengths: Vec<usize> = new.iter().map(|(_, run)| run.len()).collect();
+    let mut out = Output::new(any_hist, order.len());
+    for one in order {
+        let kept = one.kept.map(|at| kept[at]);
+        let length = kept.map_or(0, |(_, run)| run.len()) + one.new.map_or(0, |at| new_lengths[at]);
+        let mut series = out.series(length);
+        match kept {
+            Some((_, Run::Float(run))) => series.floats(run.iter().copied()),
+            Some((_, Run::Mixed(run))) => series.mixed(run.iter().cloned()),
+            None => {}
+        }
+        let mut labels = Vec::new();
+        if let Some(at) = one.new {
+            match &mut tail {
+                QueryResult::Matrix(items) => {
+                    let added = &mut items[at];
+                    labels = std::mem::take(&mut added.labels);
+                    let points = std::mem::take(&mut added.points);
+                    let range = kept_range(&points, from_ms, end_ms);
+                    series.floats(points[range].iter().copied());
+                }
+                QueryResult::MatrixHist(items) => {
+                    let added = &mut items[at];
+                    labels = std::mem::take(&mut added.labels);
+                    let mut points = std::mem::take(&mut added.points);
+                    let range = kept_range(&points, from_ms, end_ms);
+                    series.mixed(points.drain(range));
+                }
+                _ => {}
+            }
+        }
+        if let Some((kept_labels, _)) = kept {
+            labels = kept_labels.clone();
+        }
         out.push(labels, series);
     }
     Some(out.finish())
@@ -1398,13 +1554,6 @@ impl OutSeries {
                 HistOrFloat::Hist(_) => unreachable!("no histogram point"),
             })),
             OutSeries::Mixed(v) => v.extend(points),
-        }
-    }
-
-    fn tail(&mut self, points: TailPoints, tail_in: impl Fn(i64) -> bool) {
-        match points {
-            TailPoints::Float(v) => self.floats(v.into_iter().filter(|(t, _)| tail_in(*t))),
-            TailPoints::Mixed(v) => self.mixed(v.into_iter().filter(|(t, _)| tail_in(*t))),
         }
     }
 }
@@ -1670,13 +1819,11 @@ where
         && cache.fills_allowed(v)
         && cache.identity_fresh()
         && let Some(c1) = through(&result)
-        && let Some(entry) = keep(&result, p.start_ms, c1, now)
-        && let StoreOutcome::Published { through } = cache.store(
+        && let Some(uncopied) = Uncopied::of_answer(&result, p.start_ms, c1, now)
+        && let StoreOutcome::Published { through } = cache.store_copied(
             req.key.clone(),
-            Entry {
-                reads: full_facts.reads,
-                ..entry
-            },
+            cache.copy(&req.key, &uncopied),
+            full_facts.reads,
             g,
         )
     {
@@ -1743,9 +1890,12 @@ where
         .filter(|_| matrix)
         .map(|c1| c1.min(answered));
     let keepable = tail_ann.is_empty() && !tail_facts.raw;
-    let grown_entry = through
+    // Copied before the merge takes the tail's points.
+    let grown = through
         .filter(|_| keepable)
-        .and_then(|c1| grown(e, &tail_result, c1));
+        .and_then(|c1| Uncopied::grown(e, &tail_result, c1))
+        .map(|uncopied| cache.copy(&req.key, &uncopied))
+        .filter(|copied| matches!(copied, Copied::Entry(_)));
     let answer = if matrix {
         merge(e, tail_result, p.start_ms, p.end_ms).unwrap_or(QueryResult::Matrix(Vec::new()))
     } else {
@@ -1761,18 +1911,11 @@ where
         && cache.identity_fresh()
         && let Some(c1) = through
         && c1 > e.c1_ms
-        && let Some(entry) = grown_entry
-            .filter(|g| cache.fits_share(&req.key, g))
-            .or_else(|| keep(&answer, p.start_ms, c1, e.first_fill_ms))
-    {
-        Some(cache.store(
-            req.key.clone(),
-            Entry {
-                reads: e.reads,
-                ..entry
-            },
-            g0,
-        ))
+        && let Some(copied) = grown.or_else(|| {
+            Uncopied::of_answer(&answer, p.start_ms, c1, e.first_fill_ms)
+                .map(|uncopied| cache.copy(&req.key, &uncopied))
+        }) {
+        Some(cache.store_copied(req.key.clone(), copied, e.reads, g0))
     } else {
         None
     };

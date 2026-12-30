@@ -125,16 +125,30 @@ pub struct FloatHistogram {
 }
 
 impl FloatHistogram {
-    /// Issue #917: the bytes this histogram holds, the struct and its
-    /// vectors by capacity.
-    pub fn bytes(&self) -> usize {
+    /// Issue #990: the bytes a histogram of `spans` spans and `values` bucket
+    /// and bound values holds, the struct included.
+    pub const fn bytes_of(spans: usize, values: usize) -> usize {
         use std::mem::size_of;
-        size_of::<FloatHistogram>()
-            + self.positive_spans.capacity() * size_of::<Span>()
-            + self.negative_spans.capacity() * size_of::<Span>()
-            + self.positive_buckets.capacity() * size_of::<f64>()
-            + self.negative_buckets.capacity() * size_of::<f64>()
-            + self.custom_values.capacity() * size_of::<f64>()
+        size_of::<FloatHistogram>() + spans * size_of::<Span>() + values * size_of::<f64>()
+    }
+
+    /// Issue #917: the bytes this histogram holds, its vectors by capacity.
+    pub fn bytes(&self) -> usize {
+        Self::bytes_of(
+            self.positive_spans.capacity() + self.negative_spans.capacity(),
+            self.positive_buckets.capacity()
+                + self.negative_buckets.capacity()
+                + self.custom_values.capacity(),
+        )
+    }
+
+    /// Issue #990: [`Self::bytes`] of a clone, whose vectors have no spare
+    /// capacity.
+    pub fn clone_bytes(&self) -> usize {
+        Self::bytes_of(
+            self.positive_spans.len() + self.negative_spans.len(),
+            self.positive_buckets.len() + self.negative_buckets.len() + self.custom_values.len(),
+        )
     }
 
     /// Mirrors upstream `UsesCustomBuckets` (`float_histogram.go:64`).

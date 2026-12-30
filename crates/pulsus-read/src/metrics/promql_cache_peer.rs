@@ -36,8 +36,8 @@ use pulsus_recent::wire::{self, PAST_LIMIT, WireError};
 use super::exec::ReadMix;
 use super::promql_recent::PEER_DEADLINE;
 use super::read_cache::{
-    CacheKey, CopyPastLimit, ENTRY_MAX_AGE_MS, ENTRY_OVERHEAD_BYTES, Entry, PeerAsk, PeerLookup,
-    Points, ReadCache,
+    CacheKey, CopyPastLimit, ENTRY_MAX_AGE_MS, Entry, PeerAsk, PeerLookup, Points, ReadCache,
+    entry_bytes, labels_bytes, mixed_bytes, shared_bytes,
 };
 use crate::logql::HistOrFloat;
 use pulsus_model::{CounterResetHint, FloatHistogram, Span};
@@ -419,41 +419,39 @@ fn read_hist(c: &mut Cursor<'_>) -> Result<FloatHistogram, WireError> {
 /// Skips one histogram; returns the bytes it holds once built, as
 /// [`FloatHistogram::bytes`] counts them.
 fn skip_hist(c: &mut Cursor<'_>) -> Result<usize, WireError> {
-    use std::mem::size_of;
     if c.u8()? > 3 {
         return Err(WireError("not a reset hint"));
     }
     c.take(4 + 32)?;
-    let mut held = size_of::<FloatHistogram>();
+    let (mut spans, mut values) = (0, 0);
     for _ in 0..2 {
         let n = c.count()?;
         c.take(n.checked_mul(8).ok_or(CUT)?)?;
-        held += n * size_of::<Span>();
+        spans += n;
     }
     for _ in 0..3 {
         let n = c.count()?;
         c.take(n.checked_mul(8).ok_or(CUT)?)?;
-        held += n * size_of::<f64>();
+        values += n;
     }
-    Ok(held)
+    Ok(FloatHistogram::bytes_of(spans, values))
 }
 
 /// A mixed series' point count and the bytes its points hold once built.
 fn skip_mixed(c: &mut Cursor<'_>) -> Result<(usize, usize), WireError> {
-    use std::mem::size_of;
     let n = c.count()?;
-    let mut held = n.checked_mul(size_of::<(i64, HistOrFloat)>()).ok_or(CUT)?;
+    let mut histograms = 0;
     for _ in 0..n {
         c.i64()?;
         match c.u8()? {
             TAG_FLOAT => {
                 c.u64()?;
             }
-            TAG_HIST => held += skip_hist(c)?,
+            TAG_HIST => histograms += skip_hist(c)?,
             _ => return Err(WireError("not a point tag")),
         }
     }
-    Ok((n, held))
+    Ok((n, mixed_bytes(n, histograms)))
 }
 
 /// A mixed series' points, each vector at its length.
@@ -483,18 +481,15 @@ pub fn decode_entry(
     key: &CacheKey,
     reserve: &Reserve,
 ) -> Result<(Entry, Hold), WireError> {
-    use std::mem::size_of;
     // Pass 1: the shape and the charge, nothing allocated.
     let mut c = Cursor { rest: raw };
     let (c0_ms, c1_ms, first_fill_ms, reads, n_series) = entry_head(&mut c)?;
-    let mut charged = size_of::<CacheKey>() + key.query.len() + key.tenant.as_str().len();
-    charged += size_of::<Entry>() + ENTRY_OVERHEAD_BYTES as usize;
+    let mut charged = entry_bytes(key, n_series);
     let mut total = 0usize;
     let mut at_start = 0usize;
     for _ in 0..n_series {
         let (labels, label_bytes) = skip_labels(&mut c)?;
-        charged += size_of::<(Vec<(String, String)>, Points)>();
-        charged += labels * size_of::<(String, String)>() + label_bytes;
+        charged += labels_bytes(labels, label_bytes) as u64;
         match c.u8()? {
             KIND_FLOAT => {
                 let (n, _) = points_of(&mut c)?;
@@ -505,13 +500,13 @@ pub fn decode_entry(
                 }
                 total += n;
             }
-            KIND_MIXED => charged += skip_mixed(&mut c)?.1,
+            KIND_MIXED => charged += skip_mixed(&mut c)?.1 as u64,
             _ => return Err(WireError("not a series kind")),
         }
     }
     c.end()?;
-    charged += at_start * (total * size_of::<(i64, f64)>() + 16);
-    let hold = reserve.take(charged as u64).ok_or(PAST_LIMIT)?;
+    charged += (at_start * shared_bytes(total)) as u64;
+    let hold = reserve.take(charged).ok_or(PAST_LIMIT)?;
 
     // Pass 2: the labels, and every point in place.
     let mut all = Arc::<[(i64, f64)]>::new_uninit_slice(total);
