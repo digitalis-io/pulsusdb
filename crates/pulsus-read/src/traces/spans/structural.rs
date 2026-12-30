@@ -83,7 +83,7 @@ pub fn compile_membership_in(
     scope: Option<&str>,
 ) -> Result<MembershipSql, PlanError> {
     let window = ctx.window;
-    let mut c = Membership {
+    let mut membership = Membership {
         ctx,
         spans_table,
         max_depth,
@@ -102,19 +102,19 @@ pub fn compile_membership_in(
         numbered: 0,
         trace_values: Vec::new(),
     };
-    let sql = c.member(spanset)?;
+    let sql = membership.member(spanset)?;
     // Every relation and every `&&` reads a window-bounded subquery.
     Ok(MembershipSql {
         predicate: SpanPredicate::composed(
             sql,
             Some(ctx.window),
-            c.demands,
-            c.trace_leaves,
-            c.child_counts,
-            c.numbered,
-            c.trace_values,
+            membership.demands,
+            membership.trace_leaves,
+            membership.child_counts,
+            membership.numbered,
+            membership.trace_values,
         ),
-        leaves: c.leaves.join(" OR "),
+        leaves: membership.leaves.join(" OR "),
     })
 }
 
@@ -139,51 +139,51 @@ struct Membership<'a, 'b> {
 
 impl Membership<'_, '_> {
     /// `SELECT <cols> FROM spans WHERE <read> AND (<m>)`.
-    fn over(&self, cols: &str, m: &str, extra: &str) -> String {
+    fn over(&self, cols: &str, condition: &str, extra: &str) -> String {
         format!(
-            "SELECT {cols} FROM {} WHERE {} AND ({m}){extra}",
+            "SELECT {cols} FROM {} WHERE {} AND ({condition}){extra}",
             self.spans_table, self.read
         )
     }
 
-    fn member(&mut self, e: &SpansetExpr) -> Result<String, PlanError> {
-        match e {
+    fn member(&mut self, spanset: &SpansetExpr) -> Result<String, PlanError> {
+        match spanset {
             SpansetExpr::Filter(f) => {
                 let body = f
                     .body
                     .clone()
                     .unwrap_or(FieldExpr::Literal(Value::Bool(true)));
-                let p = compile_span_predicate_in(&body, self.ctx)?;
-                for d in p.demand_messages() {
-                    if !self.demands.contains(d) {
-                        self.demands.push(d.clone());
+                let predicate = compile_span_predicate_in(&body, self.ctx)?;
+                for message in predicate.demand_messages() {
+                    if !self.demands.contains(message) {
+                        self.demands.push(message.clone());
                     }
                 }
-                for l in p.trace_leaves() {
-                    if !self.trace_leaves.contains(l) {
-                        self.trace_leaves.push(l.clone());
+                for leaf in predicate.trace_leaves() {
+                    if !self.trace_leaves.contains(leaf) {
+                        self.trace_leaves.push(leaf.clone());
                     }
                 }
-                self.child_counts |= p.reads_child_counts();
-                self.numbered += p.numbered_leaves();
-                for v in p.trace_values() {
-                    if !self.trace_values.contains(v) {
-                        self.trace_values.push(*v);
+                self.child_counts |= predicate.reads_child_counts();
+                self.numbered += predicate.numbered_leaves();
+                for value in predicate.trace_values() {
+                    if !self.trace_values.contains(value) {
+                        self.trace_values.push(*value);
                     }
                 }
-                let leaf = format!("({})", p.sql());
+                let leaf = format!("({})", predicate.sql());
                 self.leaves.push(leaf.clone());
                 Ok(leaf)
             }
             SpansetExpr::Binary { op, lhs, rhs } => {
-                let l = self.member(lhs)?;
-                let r = self.member(rhs)?;
+                let left = self.member(lhs)?;
+                let right = self.member(rhs)?;
                 Ok(match op {
-                    BoolOp::Or => format!("({l} OR {r})"),
+                    BoolOp::Or => format!("({left} OR {right})"),
                     BoolOp::And => format!(
-                        "(({l} OR {r}) AND trace_id IN ({}) AND trace_id IN ({}))",
-                        self.over("trace_id", &l, ""),
-                        self.over("trace_id", &r, "")
+                        "(({left} OR {right}) AND trace_id IN ({}) AND trace_id IN ({}))",
+                        self.over("trace_id", &left, ""),
+                        self.over("trace_id", &right, "")
                     ),
                 })
             }
@@ -193,15 +193,15 @@ impl Membership<'_, '_> {
                 lhs,
                 rhs,
             } => {
-                let a = self.member(lhs)?;
-                let b = self.member(rhs)?;
-                let rhs_part = self.relation(*op, &a, &b)?;
+                let left = self.member(lhs)?;
+                let right = self.member(rhs)?;
+                let rhs_part = self.relation(*op, &left, &right)?;
                 Ok(match modifier {
-                    StructuralModifier::Plain => format!("({b} AND {rhs_part})"),
-                    StructuralModifier::Negated => format!("({b} AND NOT {rhs_part})"),
+                    StructuralModifier::Plain => format!("({right} AND {rhs_part})"),
+                    StructuralModifier::Negated => format!("({right} AND NOT {rhs_part})"),
                     StructuralModifier::Union => {
-                        let lhs_part = self.relation(mirror(*op), &b, &a)?;
-                        format!("(({b} AND {rhs_part}) OR ({a} AND {lhs_part}))")
+                        let lhs_part = self.relation(mirror(*op), &right, &left)?;
+                        format!("(({right} AND {rhs_part}) OR ({left} AND {lhs_part}))")
                     }
                 })
             }
@@ -292,13 +292,13 @@ mod tests {
     /// demand order rely on this rendering.
     #[test]
     fn the_sibling_statement_carries_the_inline_demand() {
-        let q = "{ !span.x } ~ { span.b = true }";
+        let query = "{ !span.x } ~ { span.b = true }";
         let request = crate::traces::spans::search::SearchRequest {
             start_ns: 1_700_000_000_000_000_000,
             end_ns: 1_700_003_600_000_000_000,
             limit: 20,
             spss: 3,
-            query: pulsus_traceql::parse(q).expect("parses"),
+            query: pulsus_traceql::parse(query).expect("parses"),
         };
         let stmt = crate::traces::spans::search::plan_statement_sliced(
             crate::traces::tenant_scope::empty_term(),
@@ -310,7 +310,7 @@ mod tests {
             &[],
             None,
         )
-        .unwrap_or_else(|e| panic!("{q}: {e}"));
+        .unwrap_or_else(|e| panic!("{query}: {e}"));
         let demand = "(throwIf(dynamicType(attrs.`x`) IN ('String', 'Int64', 'Float64', 'Bool', \
              'Array(Nullable(String))', 'Array(Nullable(Int64))', 'Array(Nullable(Float64))', \
              'Array(Nullable(Bool))') AND dynamicType(attrs.`x`) != 'Bool', \
