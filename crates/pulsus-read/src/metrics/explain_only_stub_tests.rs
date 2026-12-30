@@ -2609,11 +2609,14 @@ mod split_lookup {
     // Step P8a2: the plain metric is sent beside its series' table and its
     // groups' numbers are held until its rows come: 4,739 allocations, peak
     // 74,292, 18,201 held after the loop before.
+    // Step P6b, here and in the other records of a request with a pushed node:
+    // a node says which members it keeps and may hold them; two allocations,
+    // 72 bytes at the peak, 176 for a pair, 168 where its series are looked up.
     const S3_7_PUSHED: Phased = Phased {
-        count: 1_384,
-        peak: 64_280,
-        phases: [33_938, 33_254, 64_280],
-        after_loop: 40_044,
+        count: 1_386,
+        peak: 64_352,
+        phases: [33_970, 33_286, 64_352],
+        after_loop: 40_148,
     };
 
     // -- issue #989 step 3.3: stage S decides every selector's source ------
@@ -2828,9 +2831,9 @@ mod split_lookup {
         },
         Phased {
             count: 760,
-            peak: 25_345,
-            phases: [2_760, 21_598, 25_345],
-            after_loop: 6_283,
+            peak: 25_513,
+            phases: [2_792, 21_678, 25_513],
+            after_loop: 6_483,
         },
         // P3-cut: a pending range push holds one `Option<i64>` more
         // (`BuiltLeaves`): peak 116,720 on b26d5c50. Step 9b-2: its fan-out's
@@ -2843,9 +2846,9 @@ mod split_lookup {
         // match: 64 bytes in the first two phases, 48 held.
         Phased {
             count: 1_623,
-            peak: 96_041,
-            phases: [3_002, 3_118, 96_041],
-            after_loop: 63_492,
+            peak: 96_113,
+            phases: [3_034, 3_150, 96_113],
+            after_loop: 63_596,
         },
         // (f), added for code review r1's note 1: recorded on 5395d7e3,
         // whose S3-10 values (a) to (e) are the base's, 20 runs agreeing.
@@ -3816,41 +3819,41 @@ mod split_lookup {
     const T4_3: [Phased; 8] = [
         Phased {
             count: 1_409,
-            peak: 70_292,
-            phases: [33_737, 33_053, 70_292],
-            after_loop: 42_943,
+            peak: 70_364,
+            phases: [33_769, 33_085, 70_364],
+            after_loop: 43_047,
         },
         Phased {
             count: 2_470,
-            peak: 127_313,
-            phases: [65_565, 64_881, 127_313],
-            after_loop: 91_313,
+            peak: 127_489,
+            phases: [65_605, 64_921, 127_489],
+            after_loop: 91_449,
         },
         Phased {
             count: 1_712,
-            peak: 80_780,
-            phases: [33_850, 41_764, 80_780],
-            after_loop: 52_872,
+            peak: 80_852,
+            phases: [33_882, 41_796, 80_852],
+            after_loop: 52_976,
         },
         Phased {
             count: 2_381,
-            peak: 110_617,
-            phases: [3_002, 3_118, 110_617],
-            after_loop: 81_180,
+            peak: 110_689,
+            phases: [3_034, 3_150, 110_689],
+            after_loop: 81_284,
         },
         // (e), step 4.2: recorded on 96a4aea1 (5395d7e3's product code),
         // 20 runs agreeing.
         Phased {
             count: 2_631,
-            peak: 134_371,
-            phases: [65_635, 75_957, 134_371],
-            after_loop: 96_403,
+            peak: 134_507,
+            phases: [65_675, 75_997, 134_507],
+            after_loop: 96_539,
         },
         // (f), step 4.2 review r1: recorded on 96a4aea1, 20 runs agreeing.
         Phased {
             count: 2_355,
             peak: 69_493,
-            phases: [34_078, 33_394, 69_493],
+            phases: [34_110, 33_426, 69_493],
             after_loop: 41_040,
         },
         // (g), (h), issue #989 step 8: two raw join sides of 6 and 16
@@ -3862,15 +3865,15 @@ mod split_lookup {
         // 13,309 (each side's list held until the node is staged).
         Phased {
             count: 530,
-            peak: 36_996,
-            phases: [5_901, 5_993, 36_996],
-            after_loop: 7_593,
+            peak: 37_172,
+            phases: [5_941, 6_033, 37_172],
+            after_loop: 7_729,
         },
         Phased {
             count: 630,
-            peak: 41_636,
-            phases: [8_961, 9_013, 41_636],
-            after_loop: 11_893,
+            peak: 41_812,
+            phases: [9_001, 9_053, 41_812],
+            after_loop: 12_029,
         },
     ];
     /// T4-3 (c): the level node's statement.
@@ -4927,40 +4930,40 @@ mod split_lookup {
     const WHOLE_A: [WholeWant; 2] = [
         want(
             None,
-            15_854,
-            25_851_967,
-            3_862_097,
-            [320_518, 312_634, 3_862_097],
-            366_119,
+            15_856,
+            25_852_510,
+            3_862_169,
+            [320_550, 312_666, 3_862_169],
+            366_223,
             "series=200 points=72200 digest=c650259d1e065f02",
         ),
         want(
             Some("t2"),
-            15_854,
-            25_852_003,
-            3_862_097,
-            [320_518, 312_634, 3_862_097],
-            366_123,
+            15_856,
+            25_852_546,
+            3_862_169,
+            [320_550, 312_666, 3_862_169],
+            366_227,
             "series=200 points=72200 digest=7bdb0f8dbbab9988",
         ),
     ];
     const WHOLE_AS: [WholeWant; 2] = [
         want(
             None,
-            26_584,
-            12_368_767,
-            2_289_990,
-            [217_618, 209_734, 2_289_990],
-            334_419,
+            26_586,
+            12_369_310,
+            2_290_006,
+            [217_650, 209_766, 2_290_006],
+            334_523,
             "series=1999 points=28443 digest=b1e99c826a630e31",
         ),
         want(
             Some("t2"),
-            26_584,
-            12_368_803,
-            2_289_990,
-            [217_618, 209_734, 2_289_990],
-            334_423,
+            26_586,
+            12_369_346,
+            2_290_006,
+            [217_650, 209_766, 2_290_006],
+            334_527,
             "series=1999 points=28443 digest=88bef2e16714bddd",
         ),
     ];
@@ -9628,40 +9631,40 @@ mod split_lookup {
                 const HELD: i64 = 64;
                 let mut failures = Vec::new();
                 for (name, count, peak, raw, want_held) in [
-                    ("range kept", 1_503, 73_435, 0, 0),
-                    ("range F6", 1_874, 88_323, 0, 0),
-                    ("kept, the query raw", 2_315, 99_457, 75_097, 41_375),
+                    ("range kept", 1_506, 73_507, 0, 0),
+                    ("range F6", 1_877, 88_371, 0, 0),
+                    ("kept, the query raw", 2_320, 99_529, 75_217, 41_431),
                     (
                         "level instant kept, the query raw",
-                        2_301,
-                        96_341,
-                        71_260,
-                        41_468,
+                        2_309,
+                        96_413,
+                        71_380,
+                        41_524,
                     ),
-                    ("names by regex F6", 3_189, 123_552, 0, 0),
-                    ("no name F6", 1_170, 31_783, 0, 0),
-                    ("range, a small text limit", 1_871, 46_992, 0, 0),
-                    ("looked up, range F6", 1_175, 37_531, 0, 0),
+                    ("names by regex F6", 3_191, 123_600, 0, 0),
+                    ("no name F6", 1_172, 31_951, 0, 0),
+                    ("range, a small text limit", 1_874, 47_024, 0, 0),
+                    ("looked up, range F6", 1_178, 37_675, 0, 0),
                     (
                         "looked up and kept, the query raw",
-                        1_628,
-                        56_300,
-                        34_224,
-                        5_651,
+                        1_633,
+                        56_468,
+                        34_440,
+                        5_803,
                     ),
                     (
                         "level instant looked up, the query raw",
-                        1_615,
-                        53_173,
-                        30_376,
-                        5_732,
+                        1_623,
+                        53_341,
+                        30_592,
+                        5_884,
                     ),
                     (
                         "level instant kept, its lookup recorded, the query raw",
-                        2_316,
-                        66_517,
-                        41_436,
-                        11_644,
+                        2_324,
+                        66_589,
+                        41_556,
+                        11_700,
                     ),
                 ] {
                     let mut case = cases()
@@ -10277,23 +10280,23 @@ mod split_lookup {
                 fn t9b3_6_no_form_holds_more() {
                     let mut failures = Vec::new();
                     for (name, statements, peak) in [
-                        ("listed instant", 1, 66446),
-                        ("listed instant, a small text limit", 1, 66446),
-                        ("groups instant", 1, 112996),
-                        ("groups instant, a small text limit", 1, 112996),
-                        ("no-name instant", 2, 27764),
-                        ("looked-up instant", 2, 27652),
-                        ("raw range", 1, 70310),
-                        ("raw range, a small text limit", 1, 70310),
-                        ("raw join", 1, 127331),
-                        ("level join kept", 1, 132985),
-                        ("a join before an instant", 2, 170228),
-                        ("a join before an instant, a small text limit", 2, 170228),
-                        ("two joins and a range", 3, 273870),
-                        ("four joins", 4, 437848),
-                        ("five joins", 5, 552457),
-                        ("nine joins", 9, 995322),
-                        ("a join, two ranges, four joins", 7, 653704),
+                        ("listed instant", 1, 66518),
+                        ("listed instant, a small text limit", 1, 66518),
+                        ("groups instant", 1, 113068),
+                        ("groups instant, a small text limit", 1, 113068),
+                        ("no-name instant", 2, 27932),
+                        ("looked-up instant", 2, 27820),
+                        ("raw range", 1, 70382),
+                        ("raw range, a small text limit", 1, 70382),
+                        ("raw join", 1, 127507),
+                        ("level join kept", 1, 133161),
+                        ("a join before an instant", 2, 170436),
+                        ("a join before an instant, a small text limit", 2, 170436),
+                        ("two joins and a range", 3, 274230),
+                        ("four joins", 4, 438456),
+                        ("five joins", 5, 553529),
+                        ("nine joins", 9, 997418),
+                        ("a join, two ranges, four joins", 7, 654856),
                     ] {
                         let mut case = cases()
                             .into_iter()
@@ -10611,14 +10614,14 @@ mod split_lookup {
                     };
                     let mut failures = Vec::new();
                     for (name, query, statements, peak) in [
-                        ("twelve instants", of(12, &instant), 12, 213716),
-                        ("forty instants", of(40, &instant), 40, 735608),
-                        ("twelve looked up", of(12, &looked), 24, 181190),
-                        ("twelve ranges", of(12, &range), 12, 229424),
-                        ("forty ranges", of(40, &range), 40, 788108),
-                        ("twelve joins", of(12, &join), 12, 400144),
-                        ("forty joins", of(40, &join), 40, 1367820),
-                        ("thirty of three kinds", of(30, &any), 30, 714442),
+                        ("twelve instants", of(12, &instant), 12, 214580),
+                        ("forty instants", of(40, &instant), 40, 738776),
+                        ("twelve looked up", of(12, &looked), 24, 182438),
+                        ("twelve ranges", of(12, &range), 12, 230288),
+                        ("forty ranges", of(40, &range), 40, 791276),
+                        ("twelve joins", of(12, &join), 12, 402640),
+                        ("forty joins", of(40, &join), 40, 1377452),
+                        ("thirty of three kinds", of(30, &any), 30, 718026),
                     ] {
                         let case = Case {
                             series: 20,
@@ -13050,7 +13053,7 @@ mod split_lookup {
                             Some(12_000),
                             counted(),
                             3,
-                            [129_219, 138_119],
+                            [129_219, 138_228],
                         ),
                         (
                             "a pair declined",
@@ -13060,7 +13063,7 @@ mod split_lookup {
                             Some(12_000),
                             counted(),
                             4,
-                            [278_526, 286_893],
+                            [278_582, 287_003],
                         ),
                         (
                             "fan-out",
