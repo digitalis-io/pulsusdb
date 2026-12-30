@@ -70,9 +70,9 @@ pub(crate) fn try_over_streams<E>(
 mod tests {
     use super::*;
 
-    fn fps(n: usize) -> Vec<Fingerprint> {
+    fn fps(count: usize) -> Vec<Fingerprint> {
         // Half above 2^64, so a byte-order or width slip shows.
-        (0..n as u128)
+        (0..count as u128)
             .map(|i| Fingerprint::from_raw(if i % 2 == 0 { (1u128 << 100) + i } else { i }))
             .collect()
     }
@@ -84,39 +84,40 @@ mod tests {
     /// T2: 511 and 512 streams are listed; 513 travel as the table.
     #[test]
     fn a_set_above_512_streams_travels_as_the_table() {
-        for n in [511usize, 512] {
-            let s = over_streams(&fps(n), render);
-            assert!(s.table.is_none(), "{n}: no table");
+        for count in [511usize, 512] {
+            let statement = over_streams(&fps(count), render);
+            assert!(statement.table.is_none(), "{count}: no table");
             assert!(
-                s.sql
+                statement
+                    .sql
                     .starts_with("x IN ('1267650600228229401496703205376', '1', "),
-                "{n}"
+                "{count}"
             );
             assert_eq!(
-                s.sql.matches(", ").count(),
-                n - 1,
-                "{n}: every stream listed"
+                statement.sql.matches(", ").count(),
+                count - 1,
+                "{count}: every stream listed"
             );
         }
-        let s = over_streams(&fps(513), render);
-        assert_eq!(s.sql, "x IN (SELECT fingerprint FROM _streams)");
-        let t = s.table.expect("513: a table");
-        assert_eq!(t.name, "_streams");
-        assert_eq!(t.structure, "fingerprint UInt128");
-        assert_eq!(t.format, "RowBinary");
-        assert_eq!(t.data.len(), 513 * 16);
+        let statement = over_streams(&fps(513), render);
+        assert_eq!(statement.sql, "x IN (SELECT fingerprint FROM _streams)");
+        let table = statement.table.expect("513: a table");
+        assert_eq!(table.name, "_streams");
+        assert_eq!(table.structure, "fingerprint UInt128");
+        assert_eq!(table.format, "RowBinary");
+        assert_eq!(table.data.len(), 513 * 16);
         // Row 0 is 2^100, row 1 is 1, row 512 is 2^100 + 512: little-endian, in order.
         let mut want0 = [0u8; 16];
         want0[12] = 0x10;
-        assert_eq!(&t.data[0..16], &want0);
+        assert_eq!(&table.data[0..16], &want0);
         let mut want1 = [0u8; 16];
         want1[0] = 1;
-        assert_eq!(&t.data[16..32], &want1);
+        assert_eq!(&table.data[16..32], &want1);
         let mut want512 = [0u8; 16];
         want512[0] = 0x00;
         want512[1] = 0x02;
         want512[12] = 0x10;
-        assert_eq!(&t.data[512 * 16..513 * 16], &want512);
+        assert_eq!(&table.data[512 * 16..513 * 16], &want512);
     }
 
     /// T3: a table text of 131,072 bytes is sent with the table; one byte
@@ -124,28 +125,28 @@ mod tests {
     /// the driver undoes, so the driver's own check agrees at the edge.
     #[test]
     fn a_table_text_over_the_form_field_cap_is_listed() {
-        for (pad, table) in [(131_072usize, true), (131_073, false)] {
-            let s = over_streams(&fps(513), |set| match set {
+        for (pad, has_table) in [(131_072usize, true), (131_073, false)] {
+            let statement = over_streams(&fps(513), |set| match set {
                 StreamSet::Table => {
                     let head = format!("x IN ({set})");
                     format!("{head}{}", "?".repeat(pad - head.len()))
                 }
                 StreamSet::Listed(_) => format!("x IN ({set})"),
             });
-            assert_eq!(s.table.is_some(), table, "text of {pad} bytes");
-            match s.table {
-                Some(t) => {
-                    let escaped = super::super::escape_query_placeholders(&s.sql);
+            assert_eq!(statement.table.is_some(), has_table, "text of {pad} bytes");
+            match statement.table {
+                Some(table) => {
+                    let escaped = super::super::escape_query_placeholders(&statement.sql);
                     let (finished, params) = clickhouse::Client::default()
                         .with_url("http://localhost")
                         .query(&escaped)
-                        .preview_fetch_with_tables::<crate::logql::rows::StreamRow>(&[t])
+                        .preview_fetch_with_tables::<crate::logql::rows::StreamRow>(&[table])
                         .expect("the driver accepts what over_streams chose");
                     assert_eq!(finished.len(), pad, "the driver measures the same text");
                     // The two request parameters the table adds, and no other.
                     let table_params: Vec<(String, String)> = params
                         .into_iter()
-                        .filter(|(k, _)| k.starts_with("_streams"))
+                        .filter(|(key, _)| key.starts_with("_streams"))
                         .collect();
                     assert_eq!(
                         table_params,
@@ -158,7 +159,7 @@ mod tests {
                         ]
                     );
                 }
-                None => assert!(s.sql.contains("'1', "), "listed text"),
+                None => assert!(statement.sql.contains("'1', "), "listed text"),
             }
         }
     }
