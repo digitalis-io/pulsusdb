@@ -2461,11 +2461,15 @@ impl MetricsEngine {
                         got.ids_seen = Some(u64::try_from(t).unwrap_or(0));
                     }
                     LabelledClass::Label => {
-                        let text = row.h.into_iter().next().map(|x| x.labels).ok_or_else(|| {
-                            ReadError::NamelessSelectorUnresolvable {
-                                reason: "issue #904 part 5: a label row without its text".into(),
-                            }
-                        })?;
+                        let text =
+                            row.hists
+                                .into_iter()
+                                .next()
+                                .map(|x| x.labels)
+                                .ok_or_else(|| ReadError::NamelessSelectorUnresolvable {
+                                    reason: "issue #904 part 5: a label row without its text"
+                                        .into(),
+                                })?;
                         // Parsed as it arrives, overlapping the decode of the
                         // rows still to come (addendum 1).
                         let (name, labels) = if nameless {
@@ -2482,9 +2486,9 @@ impl MetricsEngine {
                         got.samples.paired(PairedSampleRow {
                             arm: row.arm,
                             fingerprint: row.fingerprint,
-                            t: row.t,
-                            v: row.v,
-                            h: row.h.into_iter().map(|x| x.hist).collect(),
+                            unix_milli: row.unix_milli,
+                            value: row.value,
+                            hists: row.hists.into_iter().map(|x| x.hist).collect(),
                         });
                     }
                 }
@@ -2566,7 +2570,7 @@ impl MetricsEngine {
                     let read_index = rest.trailing_zeros() as usize;
                     rest &= rest - 1;
                     let (lo, hi) = windows[read_index];
-                    if paired.t > lo && paired.t <= hi {
+                    if paired.unix_milli > lo && paired.unix_milli <= hi {
                         mask |= 1u64 << read_index;
                     }
                 }
@@ -6069,11 +6073,11 @@ pub(super) fn paired_is_hist(row: &PairedSampleRow) -> bool {
 
 /// A paired row's histogram sample.
 pub(super) fn paired_hist(row: PairedSampleRow) -> Option<HistSampleRow> {
-    let (fingerprint, t) = (row.fingerprint, row.t);
-    row.h
+    let (fingerprint, unix_milli) = (row.fingerprint, row.unix_milli);
+    row.hists
         .into_iter()
         .next()
-        .map(|hist| hist_row(fingerprint, t, hist))
+        .map(|hist| hist_row(fingerprint, unix_milli, hist))
 }
 
 fn hist_row(

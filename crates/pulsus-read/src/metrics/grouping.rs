@@ -82,7 +82,7 @@ impl Grouping {
 
     pub(super) fn paired(&mut self, row: PairedSampleRow) {
         if !paired_is_hist(&row) {
-            self.float(row.fingerprint, row.t, row.v);
+            self.float(row.fingerprint, row.unix_milli, row.value);
         } else if let Some(hist) = paired_hist(row) {
             self.hist(hist);
         }

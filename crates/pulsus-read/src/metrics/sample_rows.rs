@@ -82,36 +82,42 @@ mod tests {
 
     #[test]
     fn sample_row_derives_are_usable() {
-        let a = SampleRow {
+        let row = SampleRow {
             fingerprint: Fingerprint::from_raw(1),
             unix_milli: 1_000,
             value: 1.5,
         };
-        let b = a;
-        assert_eq!(a, b);
+        let copy = row;
+        assert_eq!(row, copy);
     }
 }
 
 /// #835 addendum: one row of a paired read ([`super::render::sample::paired_fetch`]):
-/// a float sample (`arm` 3, `v`) or a native-histogram sample (`arm` 1,
-/// `h`'s one element).
+/// a float sample (`arm` 3, `value`) or a native-histogram sample (`arm`
+/// 1, the one element of `hists`).
 #[derive(Debug, Clone, Row, Serialize, Deserialize)]
 pub struct PairedSampleRow {
     pub arm: u8,
     pub fingerprint: Fingerprint,
-    pub t: i64,
-    pub v: f64,
-    pub h: Vec<super::rollup::HistTuple>,
+    #[serde(rename = "t")]
+    pub unix_milli: i64,
+    #[serde(rename = "v")]
+    pub value: f64,
+    #[serde(rename = "h")]
+    pub hists: Vec<super::rollup::HistTuple>,
 }
 
 /// Issue #904 part 5: one row of a raw read with its labels branch
 /// ([`super::render::sample::labelled_paired_fetch`]): a sample row (`arm` 3 or
-/// 1) or a series' label row (`arm` 2, its text in `h`'s one element).
+/// 1) or a series' label row (`arm` 2, its text in the one element of `hists`).
 #[derive(Debug, Clone, Row, Serialize, Deserialize)]
 pub struct LabelledPairedRow {
     pub arm: u8,
     pub fingerprint: Fingerprint,
-    pub t: i64,
-    pub v: f64,
-    pub h: Vec<super::rollup::LabelledHistTuple>,
+    #[serde(rename = "t")]
+    pub unix_milli: i64,
+    #[serde(rename = "v")]
+    pub value: f64,
+    #[serde(rename = "h")]
+    pub hists: Vec<super::rollup::LabelledHistTuple>,
 }

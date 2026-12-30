@@ -1190,8 +1190,9 @@ async fn b2_column(
             }
         }
     }
-    let kept = |x: BTreeMap<(String, i64), f64>| -> BTreeMap<(String, i64), f64> {
-        x.into_iter()
+    let kept = |points: BTreeMap<(String, i64), f64>| -> BTreeMap<(String, i64), f64> {
+        points
+            .into_iter()
             .filter(|((_, t), _)| *t >= column.from)
             .collect()
     };
@@ -1936,8 +1937,11 @@ async fn stale_and_nan_read_as_raw() {
         // The steps from `b − 5 res`, part B's range: an earlier window
         // holds the counter's first sample, which part B never compared.
         let from = band_start - 5 * res;
-        let kept = |x: BTreeMap<(String, i64), f64>| -> BTreeMap<(String, i64), f64> {
-            x.into_iter().filter(|((_, t), _)| *t >= from).collect()
+        let kept = |points: BTreeMap<(String, i64), f64>| -> BTreeMap<(String, i64), f64> {
+            points
+                .into_iter()
+                .filter(|((_, t), _)| *t >= from)
+                .collect()
         };
         let (pa, pb) = (kept(routed_answer.points()), kept(raw.points()));
         let dist = distances(&pa, &pb);
@@ -9495,7 +9499,12 @@ fn split_probe() -> (pulsus_read::metrics::exec::SplitProbe, ProbeRows) {
             .expect("the probe's rows")
             .entry(sel)
             .or_default()
-            .push((row.arm, row.fingerprint, row.t, row.v.to_bits()));
+            .push((
+                row.arm,
+                row.fingerprint,
+                row.unix_milli,
+                row.value.to_bits(),
+            ));
     });
     (probe, seen)
 }

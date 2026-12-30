@@ -180,7 +180,7 @@ pub(super) enum LabelledClass {
 /// row, any other arm a sample.
 pub(super) fn labelled_read_class(row: &LabelledPairedRow) -> LabelledClass {
     match row.arm {
-        4 => LabelledClass::IdCount(row.t),
+        4 => LabelledClass::IdCount(row.unix_milli),
         2 => LabelledClass::Label,
         _ => LabelledClass::Sample,
     }
@@ -509,9 +509,9 @@ mod tests {
         LabelledPairedRow {
             arm,
             fingerprint: Fingerprint::from_raw(5),
-            t: at_ms,
-            v: value,
-            h: labels
+            unix_milli: at_ms,
+            value,
+            hists: labels
                 .map(|l| LabelledHistTuple {
                     hist: hist(),
                     labels: l.to_string(),
@@ -920,9 +920,9 @@ mod tests {
         let paired = PairedSampleRow {
             arm: 3,
             fingerprint: Fingerprint::from_raw(5),
-            t: 0,
-            v: 0.0,
-            h: Vec::new(),
+            unix_milli: 0,
+            value: 0.0,
+            hists: Vec::new(),
         };
         assert_eq!(takes(ChargeRule::PerCopy, &[paired]), vec![((), 0)]);
         let budget = SampleBudget::new(2);
