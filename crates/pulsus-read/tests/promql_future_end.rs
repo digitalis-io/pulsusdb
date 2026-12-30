@@ -342,12 +342,13 @@ async fn l5_a_cache_stale_at_now_keeps_the_lookup() {
     exec(&bootstrap, &format!("DROP DATABASE IF EXISTS {db}")).await;
 }
 
-/// `m{job="x", i=<i>}` registered now, with 40 samples 15 s apart over
+/// `m{job="x", i=<label_value>}` registered now, with 40 samples 15 s apart over
 /// (T − 10 min, T], value `7 × k`.
-async fn register_late(client: &ChClient, db: &str, end: i64, i: &str) {
+async fn register_late(client: &ChClient, db: &str, end: i64, label_value: &str) {
     let now = server_now_ms(client).await;
     let org: Arc<str> = Arc::from("");
-    let (labels, _) = LabelSet::from_normalized(pairs(&[("job", "x"), ("i", i)]).into_iter());
+    let (labels, _) =
+        LabelSet::from_normalized(pairs(&[("job", "x"), ("i", label_value)]).into_iter());
     let fingerprint = pulsus_model::series_fingerprint("m", &labels);
     let name: Arc<str> = Arc::from("m");
     let series = SeriesRef {
@@ -379,7 +380,7 @@ async fn register_late(client: &ChClient, db: &str, end: i64, i: &str) {
         .insert_block_with(
             "metric_landing",
             &rows,
-            &QuerySettings::landing_insert(&format!("{db}_{i}"), 1_048_576),
+            &QuerySettings::landing_insert(&format!("{db}_{label_value}"), 1_048_576),
         )
         .await
         .expect("the landing insert commits");

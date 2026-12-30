@@ -14,23 +14,24 @@
 
 pub use pulsus_model::{LabelMatcher, MatchOp};
 
-/// Issue #635: whether `m` matches the empty string — what an absent label
+/// Issue #635: whether `matcher` matches the empty string — what an absent label
 /// reads as. A regex is decided by the same in-process compile the label
 /// cache's evaluator uses; `None` when the screen leaves the pattern to
 /// ClickHouse's RE2, or the compile fails.
-pub(super) fn matches_empty(m: &LabelMatcher) -> Option<bool> {
+pub(super) fn matches_empty(matcher: &LabelMatcher) -> Option<bool> {
     let regex_matches_empty = || -> Option<bool> {
-        if super::re2_authority::pattern_requires_re2_authority(&m.value) {
+        if super::re2_authority::pattern_requires_re2_authority(&matcher.value) {
             return None;
         }
-        let re =
-            pulsus_re2::compile_user_regex_anchored(&pulsus_promql::re2_pattern_to_rust(&m.value))
-                .ok()?;
+        let re = pulsus_re2::compile_user_regex_anchored(&pulsus_promql::re2_pattern_to_rust(
+            &matcher.value,
+        ))
+        .ok()?;
         Some(re.is_match(""))
     };
-    match m.op {
-        MatchOp::Eq => Some(m.value.is_empty()),
-        MatchOp::Neq => Some(!m.value.is_empty()),
+    match matcher.op {
+        MatchOp::Eq => Some(matcher.value.is_empty()),
+        MatchOp::Neq => Some(!matcher.value.is_empty()),
         MatchOp::Re => regex_matches_empty(),
         MatchOp::Nre => regex_matches_empty().map(|b| !b),
     }
@@ -99,24 +100,24 @@ mod tests {
 
     #[test]
     fn data_window_carries_start_and_end_verbatim() {
-        let w = DataWindow {
+        let window = DataWindow {
             start_ms: 10,
             end_ms: 20,
         };
-        assert_eq!(w.start_ms, 10);
-        assert_eq!(w.end_ms, 20);
+        assert_eq!(window.start_ms, 10);
+        assert_eq!(window.end_ms, 20);
     }
 
     #[test]
     fn label_matcher_and_match_op_are_the_pulsus_model_types() {
         // Structural assertion: this module must not shadow/duplicate the
         // `pulsus_model` types — it only re-exports them.
-        let m: LabelMatcher = pulsus_model::LabelMatcher {
+        let matcher: LabelMatcher = pulsus_model::LabelMatcher {
             key: "job".to_string(),
             op: MatchOp::Eq,
             value: "api".to_string(),
         };
-        assert_eq!(m.op, pulsus_model::MatchOp::Eq);
+        assert_eq!(matcher.op, pulsus_model::MatchOp::Eq);
     }
 
     fn mm(op: MatchOp, value: &str) -> LabelMatcher {
