@@ -11,7 +11,7 @@
 use super::exec::{SampleBudget, StatementGuard, StatementProbe};
 use super::render::check::{Breach, Rule, UNCHECKED};
 use super::rollup::RoutedRow;
-use super::sample_rows::{LabelledPairedRow, MultiHistSampleRow, MultiSampleRow, PairedSampleRow};
+use super::sample_rows::{HistSampleRow, LabelledPairedRow, PairedSampleRow, SampleRow};
 use crate::logql::error::ReadError;
 
 /// Whether a reply of `series_n` series is accepted at `cap`: read where its
@@ -275,7 +275,7 @@ macro_rules! every_row {
         }
     )*};
 }
-every_row!(MultiSampleRow, MultiHistSampleRow);
+every_row!(SampleRow, HistSampleRow);
 
 /// Issue #989 step 5.1, tests only: the rows each charged drain takes,
 /// counted for the statement probe its statement entered.

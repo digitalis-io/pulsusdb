@@ -190,8 +190,7 @@ pub fn fixture(t: i64) -> Vec<FixtureSeries> {
     ];
     // The fan-out's own dual-read member: a histogram sample and a later
     // float sample on one series of the second metric, so the fan-out's
-    // histogram fetch is non-empty and the whole fan-out takes the merge
-    // path (the `MultiSampleRow` copy of the float-half accessor).
+    // histogram fetch is non-empty and its two parts are joined.
     v.push(FixtureSeries {
         fp: 31,
         metric: "http_request_errors_total",

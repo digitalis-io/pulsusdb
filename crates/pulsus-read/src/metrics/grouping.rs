@@ -1,34 +1,184 @@
 //! Issue #990: a read's rows as series, built while they arrive.
-#![allow(dead_code)]
 
 use pulsus_model::{Fingerprint, LabelSet};
-use pulsus_promql::value::FetchedSeries;
+use pulsus_promql::value::{FetchedSeries, Labels, Sample};
 
-use super::sample_rows::HistSampleRow;
+use super::exec::{RunDedup, emit_histogram_run, paired_hist, paired_is_hist, to_promql_labels};
+use super::sample_rows::{HistSampleRow, PairedSampleRow};
 use crate::ReadError;
 
 /// One read's rows, each sample held once, in its series, from the moment
-/// it arrives. Not built yet: it keeps nothing.
+/// it arrives. Each part arrives in `(fingerprint, time)` order; the parts
+/// may interleave.
 #[derive(Default)]
 pub(super) struct Grouping {
     floats: Vec<FetchedSeries>,
+    hists: Vec<FetchedSeries>,
+    run: RunDedup,
+    /// The histogram rows of one series at one millisecond, until the next.
+    hist_run: Vec<HistSampleRow>,
+    /// Series with a stored histogram that cannot be decoded: an error for a
+    /// series that has labels, as one without is left out.
+    broken: Vec<(Fingerprint, ReadError)>,
+}
+
+/// The samples of `fingerprint`, the last series of `part` or a new one,
+/// named and labelled at the end.
+fn samples_of(part: &mut Vec<FetchedSeries>, fingerprint: Fingerprint) -> &mut Vec<Sample> {
+    if part
+        .last()
+        .is_none_or(|last| last.fingerprint != fingerprint)
+    {
+        if let Some(last) = part.last_mut() {
+            last.samples.shrink_to_fit();
+        }
+        part.push(FetchedSeries {
+            fingerprint,
+            metric_name: None,
+            labels: Labels::new(Vec::new()),
+            samples: Vec::new(),
+            start_ts: None,
+            raw_overlay: None,
+        });
+    }
+    &mut part.last_mut().expect("just pushed").samples
 }
 
 impl Grouping {
-    pub(super) fn float(&mut self, _fingerprint: Fingerprint, _t_ms: i64, _value: f64) {}
+    pub(super) fn is_empty(&self) -> bool {
+        self.floats.is_empty() && self.hists.is_empty() && self.hist_run.is_empty()
+    }
 
-    pub(super) fn hist(&mut self, _row: HistSampleRow) {}
+    pub(super) fn float(&mut self, fingerprint: Fingerprint, t_ms: i64, value: f64) {
+        if self
+            .floats
+            .last()
+            .is_none_or(|last| last.fingerprint != fingerprint)
+        {
+            self.run.end_run();
+        }
+        self.run
+            .push_float(samples_of(&mut self.floats, fingerprint), t_ms, value);
+    }
 
-    pub(super) fn with_hists(self, _other: Self) -> Self {
+    pub(super) fn hist(&mut self, row: HistSampleRow) {
+        if self.hist_run.first().is_some_and(|first| {
+            (first.fingerprint, first.unix_milli) != (row.fingerprint, row.unix_milli)
+        }) {
+            self.end_hist_run();
+        }
+        self.hist_run.push(row);
+    }
+
+    fn end_hist_run(&mut self) {
+        if let Some(first) = self.hist_run.first() {
+            let samples = samples_of(&mut self.hists, first.fingerprint);
+            if let Err(error) = emit_histogram_run(samples, first.unix_milli, &self.hist_run) {
+                self.broken.push((first.fingerprint, error));
+            }
+            self.hist_run.clear();
+        }
+    }
+
+    pub(super) fn paired(&mut self, row: PairedSampleRow) {
+        if !paired_is_hist(&row) {
+            self.float(row.fingerprint, row.t, row.v);
+        } else if let Some(hist) = paired_hist(row) {
+            self.hist(hist);
+        }
+    }
+
+    /// `self` with the histogram samples of `other`.
+    pub(super) fn with_hists(mut self, other: Self) -> Self {
+        self.hists = other.hists;
+        self.hist_run = other.hist_run;
+        self.broken = other.broken;
         self
     }
 
+    /// The series, in ID order. A series `of` names no labels for is left
+    /// out (issue #623).
     pub(super) fn finish<'l>(
-        self,
-        _of: impl Fn(Fingerprint) -> Option<(&'l str, &'l LabelSet)>,
+        mut self,
+        of: impl Fn(Fingerprint) -> Option<(&'l str, &'l LabelSet)>,
     ) -> Result<Vec<FetchedSeries>, ReadError> {
-        Ok(self.floats)
+        self.end_hist_run();
+        for (fingerprint, error) in self.broken {
+            if of(fingerprint).is_some() {
+                return Err(error);
+            }
+        }
+        let mut series = if self.hists.is_empty() {
+            self.floats
+        } else {
+            both(self.floats, self.hists)
+        };
+        series.retain_mut(|one| {
+            let Some((name, labels)) = of(one.fingerprint) else {
+                return false;
+            };
+            one.metric_name = Some(name.to_string());
+            one.labels = to_promql_labels(labels);
+            true
+        });
+        Ok(series)
     }
+}
+
+/// The two parts' series in ID order, a series of both once.
+fn both(floats: Vec<FetchedSeries>, hists: Vec<FetchedSeries>) -> Vec<FetchedSeries> {
+    let mut out = Vec::with_capacity(floats.len().max(hists.len()));
+    let mut floats = floats.into_iter().peekable();
+    for mut hist in hists {
+        out.extend(std::iter::from_fn(|| {
+            floats.next_if(|next| next.fingerprint < hist.fingerprint)
+        }));
+        if let Some(own) = floats.next_if(|next| next.fingerprint == hist.fingerprint) {
+            hist.samples = joined(own.samples, hist.samples);
+        }
+        out.push(hist);
+    }
+    out.extend(floats);
+    out
+}
+
+/// One series' two parts as one.
+fn joined(floats: Vec<Sample>, hists: Vec<Sample>) -> Vec<Sample> {
+    let mut out = Vec::with_capacity(floats.len() + hists.len());
+    let at = |sample: &Sample| sample.t_ms;
+    let Ok(()) = hists_win(floats, at, hists, at, |kept| {
+        let (Kept::Float(sample) | Kept::Hist(sample)) = kept;
+        out.push(sample);
+        Ok::<(), std::convert::Infallible>(())
+    });
+    out
+}
+
+/// What [`hists_win`] keeps.
+pub(super) enum Kept<F, H> {
+    Float(F),
+    Hist(H),
+}
+
+/// Issue #494 §7: one series' floats and histograms, handed on in time
+/// order; at a time with a histogram no float is.
+pub(super) fn hists_win<F, H, E>(
+    floats: impl IntoIterator<Item = F>,
+    float_at: impl Fn(&F) -> i64,
+    hists: impl IntoIterator<Item = H>,
+    hist_at: impl Fn(&H) -> i64,
+    mut keep: impl FnMut(Kept<F, H>) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut floats = floats.into_iter().peekable();
+    for hist in hists {
+        let at = hist_at(&hist);
+        while let Some(float) = floats.next_if(|float| float_at(float) < at) {
+            keep(Kept::Float(float))?;
+        }
+        while floats.next_if(|float| float_at(float) == at).is_some() {}
+        keep(Kept::Hist(hist))?;
+    }
+    floats.try_for_each(|float| keep(Kept::Float(float)))
 }
 
 #[cfg(test)]

@@ -18,17 +18,6 @@ pub struct SampleRow {
     pub value: f64,
 }
 
-/// One `metric_samples` row from [`super::render::sample::sample_fetch_multi`]
-/// (issue #85, M6-08c): the multi-metric fan-out fetch. The series ID
-/// includes the metric name (issue #623), so rows group by ID and each
-/// takes its name from the resolution; the row carries no name.
-#[derive(Debug, Clone, PartialEq, Row, Serialize, Deserialize)]
-pub struct MultiSampleRow {
-    pub fingerprint: Fingerprint,
-    pub unix_milli: i64,
-    pub value: f64,
-}
-
 /// One `metric_hist_samples` row from
 /// [`super::render::sample::hist_sample_fetch`] /
 /// [`super::render::sample::hist_sample_fetch_subquery`] (M7-A5a dual-read):
@@ -68,53 +57,6 @@ impl HistSampleRow {
     /// Projects the value columns into [`HistogramColumns`] for
     /// `NativeHistogram::from_columns` (the trusted-storage decode; no
     /// re-validate — validation ran at the A4 ingest seam).
-    pub fn to_columns(&self) -> HistogramColumns {
-        HistogramColumns {
-            schema: self.schema,
-            zero_threshold: self.zero_threshold,
-            zero_count: self.zero_count,
-            count: self.count,
-            sum: self.sum,
-            pos_span_offsets: self.pos_span_offsets.clone(),
-            pos_span_lengths: self.pos_span_lengths.clone(),
-            pos_bucket_deltas: self.pos_bucket_deltas.clone(),
-            neg_span_offsets: self.neg_span_offsets.clone(),
-            neg_span_lengths: self.neg_span_lengths.clone(),
-            neg_bucket_deltas: self.neg_bucket_deltas.clone(),
-            custom_values: self.custom_values.clone(),
-            counter_reset_hint: self.counter_reset_hint,
-        }
-    }
-}
-
-/// One `metric_hist_samples` row from
-/// [`super::render::sample::hist_sample_fetch_multi`] — the multi-metric
-/// fan-out's histogram half, mirroring [`MultiSampleRow`]: rows group by
-/// series ID (issue #623).
-#[derive(Debug, Clone, Row, Serialize, Deserialize)]
-pub struct MultiHistSampleRow {
-    pub fingerprint: Fingerprint,
-    pub unix_milli: i64,
-    pub schema: i8,
-    pub zero_threshold: f64,
-    pub zero_count: u64,
-    pub count: u64,
-    pub sum: f64,
-    pub pos_span_offsets: Vec<i32>,
-    pub pos_span_lengths: Vec<u32>,
-    pub pos_bucket_deltas: Vec<i64>,
-    pub neg_span_offsets: Vec<i32>,
-    pub neg_span_lengths: Vec<u32>,
-    pub neg_bucket_deltas: Vec<i64>,
-    pub custom_values: Vec<f64>,
-    /// See [`HistSampleRow::counter_reset_hint`] — LAST, matching the
-    /// SELECT list (issue #125).
-    pub counter_reset_hint: u8,
-}
-
-impl MultiHistSampleRow {
-    /// Projects the value columns into [`HistogramColumns`] — the
-    /// multi-metric counterpart of [`HistSampleRow::to_columns`].
     pub fn to_columns(&self) -> HistogramColumns {
         HistogramColumns {
             schema: self.schema,
