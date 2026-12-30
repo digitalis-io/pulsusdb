@@ -317,8 +317,8 @@ fn shell_pipeline(pipeline: &[PipelineStage]) -> (Vec<PipelineStage>, Asked) {
             | MetricFn::HistogramOverTime(f)
             | MetricFn::QuantileOverTime { field: f, .. } => Some(f),
         };
-        if let Some(f) = field {
-            asked.target = match &*f {
+        if let Some(target_field) = field {
+            asked.target = match &*target_field {
                 Field::Intrinsic(Intrinsic::Duration) => Target::Duration,
                 Field::Intrinsic(Intrinsic::ChildCount) => Target::Children,
                 Field::Intrinsic(i) => {
@@ -328,9 +328,9 @@ fn shell_pipeline(pipeline: &[PipelineStage]) -> (Vec<PipelineStage>, Asked) {
                     ));
                     Target::Duration
                 }
-                Field::Attribute { .. } => Target::Attribute(f.clone()),
+                Field::Attribute { .. } => Target::Attribute(target_field.clone()),
             };
-            *f = Field::Intrinsic(Intrinsic::Duration);
+            *target_field = Field::Intrinsic(Intrinsic::Duration);
         }
         out.push(PipelineStage::Metric(metric));
     }
@@ -387,21 +387,27 @@ fn predicate(
     let Some(body) = body else {
         return Ok(("true".to_string(), String::new(), false));
     };
-    let p = compile_span_predicate_in(body, ctx)?;
-    let w = ctx.window;
-    let leaves: Vec<&TraceLeaf> = p.trace_leaves().iter().collect();
-    let mut bound = per_trace_sql(ctx.tenant, &leaves, p.reads_child_counts(), w, traces);
+    let compiled = compile_span_predicate_in(body, ctx)?;
+    let window = ctx.window;
+    let leaves: Vec<&TraceLeaf> = compiled.trace_leaves().iter().collect();
+    let mut bound = per_trace_sql(
+        ctx.tenant,
+        &leaves,
+        compiled.reads_child_counts(),
+        window,
+        traces,
+    );
     bound.push_str(&trace_values_sql(
         ctx.tenant,
-        p.trace_values(),
-        w,
-        w,
+        compiled.trace_values(),
+        window,
+        window,
         traces,
     ));
-    if p.reads_numbering() {
+    if compiled.reads_numbering() {
         bound.push_str(&format!(
             "{} AS nested_keys",
-            trace_keys(ctx.tenant, traces, w)
+            trace_keys(ctx.tenant, traces, window)
         ));
     }
     let bound = bound.trim_end().trim_end_matches(',');
@@ -411,11 +417,12 @@ fn predicate(
         format!("WITH {bound} ")
     };
     Ok((
-        p.with_hints(&index_hints(body, ctx.indexed))
+        compiled
+            .with_hints(&index_hints(body, ctx.indexed))
             .sql()
             .to_string(),
         with,
-        p.reads_numbering(),
+        compiled.reads_numbering(),
     ))
 }
 
@@ -455,14 +462,14 @@ struct Joins {
 
 /// What the statement reads over one window: the `WITH` the predicate
 /// binds; the `FROM` clause, its joins and the window's three bounds, the
-/// predicate and the target's condition; the key array `g`; the target's
-/// `X` (a double) and `I` (an integer).
+/// predicate and the target's condition; the key array `keys`; the
+/// target as `X`, a double, and as `I`, an integer.
 struct Read {
     with: String,
     from: String,
-    g: String,
-    x: Option<String>,
-    i: Option<String>,
+    keys: String,
+    target: Option<String>,
+    integer: Option<String>,
     /// Whether the read keeps `final`: it reads the numbering.
     keeps_final: bool,
 }
@@ -488,12 +495,12 @@ impl Read {
         for key in &asked.keys {
             texts.push(key_text(key, &ctx, &mut joins)?);
         }
-        let g = if texts.is_empty() {
+        let keys = if texts.is_empty() {
             NO_KEYS.to_string()
         } else {
             folded_keys(&texts.join(", "))
         };
-        let (x, i) = match &asked.target {
+        let (target, integer) = match &asked.target {
             Target::Duration => (None, None),
             Target::Children => {
                 joins.children = true;
@@ -524,14 +531,17 @@ impl Read {
             (PlanKind::Histogram, Target::Duration) => " AND duration_ns >= 2".to_string(),
             (PlanKind::Histogram, Target::Children) => " AND toInt64(ch.cc) >= 2".to_string(),
             (PlanKind::Histogram, _) => {
-                let i = i.as_deref().unwrap_or_default();
+                let i = integer.as_deref().unwrap_or_default();
                 format!(" AND {i} IS NOT NULL AND {i} >= 2")
             }
             (PlanKind::Quantile, Target::Attribute(_)) => {
-                format!(" AND {} IS NOT NULL", i.as_deref().unwrap_or_default())
+                format!(
+                    " AND {} IS NOT NULL",
+                    integer.as_deref().unwrap_or_default()
+                )
             }
             (PlanKind::Agg(_), Target::Attribute(_)) => {
-                format!(" AND {} IS NOT NULL", x.as_deref().unwrap_or_default())
+                format!(" AND {} IS NOT NULL", target.as_deref().unwrap_or_default())
             }
             _ => String::new(),
         };
@@ -545,50 +555,50 @@ impl Read {
         // so the wrap reads each subcolumn they name and not its whole
         // column. An ungrouped statement's key array is a constant, which
         // reads no column and stays outside, where it is not grouped by.
-        let (inner, g, x, i) = if dedup {
+        let (inner, keys, target, integer) = if dedup {
             let keyed = !texts.is_empty();
             let mut inner = if keyed {
-                format!(", {g} AS w_g")
+                format!(", {keys} AS w_g")
             } else {
                 String::new()
             };
-            if let Some(x) = &x {
+            if let Some(x) = &target {
                 inner.push_str(&format!(", {x} AS w_x"));
             }
-            if let Some(i) = &i {
+            if let Some(i) = &integer {
                 inner.push_str(&format!(", {i} AS w_i"));
             }
             (
                 inner,
-                if keyed { "w_g".to_string() } else { g },
-                x.map(|_| "w_x".to_string()),
-                i.map(|_| "w_i".to_string()),
+                if keyed { "w_g".to_string() } else { keys },
+                target.map(|_| "w_x".to_string()),
+                integer.map(|_| "w_i".to_string()),
             )
         } else {
-            (String::new(), g, x, i)
+            (String::new(), keys, target, integer)
         };
         Ok(Read {
             with,
             from: from_clause(tables, joins, window, &predicate, &condition, dedup, &inner),
-            g,
-            x,
-            i,
+            keys,
+            target,
+            integer,
             keeps_final,
         })
     }
 
     /// The target's double `X`, non-null where the statement reads it.
-    fn x(&self) -> String {
+    fn target(&self) -> String {
         format!(
             "assumeNotNull({})",
-            self.x.as_deref().unwrap_or("duration_ns")
+            self.target.as_deref().unwrap_or("duration_ns")
         )
     }
 
     /// The target's integer `I`, non-null where the statement reads it.
-    fn i(&self) -> String {
-        match &self.i {
-            Some(i) => format!("assumeNotNull({i})"),
+    fn integer(&self) -> String {
+        match &self.integer {
+            Some(integer) => format!("assumeNotNull({integer})"),
             None => "duration_ns".to_string(),
         }
     }
@@ -605,13 +615,13 @@ fn folded_keys(texts: &str) -> String {
     format!("arrayMap(x -> if(x.2 IN ('n', 'N'), ('', x.2), x), [{texts}])")
 }
 
-/// `D(x)`: a `Dynamic` read as `(text, type)`, `missing` the type of an
+/// `D(column)`: a `Dynamic` read as `(text, type)`, `missing` the type of an
 /// absent value — `'N'` for a well-known key, `'n'` for any other.
-fn dynamic_key(x: &str, missing: char) -> String {
+fn dynamic_key(column: &str, missing: char) -> String {
     format!(
-        "(toString({x}), multiIf(dynamicType({x}) = 'Int64', 'i', dynamicType({x}) = 'Float64', \
-         'd', dynamicType({x}) = 'Bool', 'b', dynamicType({x}) = 'String', 's', \
-         NOT (dynamicType({x}) {HELD}), '{missing}', 'a'))"
+        "(toString({column}), multiIf(dynamicType({column}) = 'Int64', 'i', dynamicType({column}) = 'Float64', \
+         'd', dynamicType({column}) = 'Bool', 'b', dynamicType({column}) = 'String', 's', \
+         NOT (dynamicType({column}) {HELD}), '{missing}', 'a'))"
     )
 }
 
@@ -864,17 +874,17 @@ impl Shape {
         })
     }
 
-    /// The comparison applied to `x`.
-    fn compare(&self, x: &str) -> Option<String> {
+    /// The comparison applied to `operand`.
+    fn compare(&self, operand: &str) -> Option<String> {
         self.comparison
             .as_ref()
-            .map(|(op, threshold)| format!("{x} {op} {threshold}"))
+            .map(|(op, threshold)| format!("{operand} {op} {threshold}"))
     }
 
     /// `O`: the series' order — a histogram's bucket, else `0`.
     fn order(&self, read: &Read) -> String {
         if self.kind == PlanKind::Histogram {
-            format!("toUInt64(roundToExp2({} - 1)) * 2", read.i())
+            format!("toUInt64(roundToExp2({} - 1)) * 2", read.integer())
         } else {
             "toUInt64(0)".to_string()
         }
@@ -883,12 +893,12 @@ impl Shape {
     /// `V`: the value, a rate divided by `seconds`; a duration scaled to
     /// seconds, any other target unscaled.
     fn value(&self, read: &Read, seconds: f64) -> String {
-        let duration = read.x.is_none();
+        let duration = read.target.is_none();
         let agg = |f: &str| {
             if duration {
                 format!("toFloat64({f}(duration_ns)) / 1000000000")
             } else {
-                format!("{f}({})", read.x())
+                format!("{f}({})", read.target())
             }
         };
         match self.kind {
@@ -912,16 +922,16 @@ impl Shape {
 
     /// The quantile levels over the target, a duration scaled to seconds.
     fn levels(&self, plan: &TraceMetricsPlan, read: &Read) -> String {
-        let scale = if read.x.is_none() {
+        let scale = if read.target.is_none() {
             " / 1000000000"
         } else {
             ""
         };
         format!(
-            "arrayMap(x -> if(isFinite(x), x{scale}, 0), CAST(quantilesTDigest({levels})({i}) AS \
+            "arrayMap(x -> if(isFinite(x), x{scale}, 0), CAST(quantilesTDigest({levels})({integer}) AS \
              Array(Float64)))",
             levels = levels(plan),
-            i = read.i()
+            integer = read.integer()
         )
     }
 
@@ -946,15 +956,15 @@ fn count_of(read: &Read) -> &'static str {
 
 /// An `f64` as ClickHouse reads it back to the same value: Rust's shortest
 /// round-trip text, a non-finite value by name.
-fn f64_text(v: f64) -> String {
-    if v.is_nan() {
+fn f64_text(number: f64) -> String {
+    if number.is_nan() {
         "nan".to_string()
-    } else if v == f64::INFINITY {
+    } else if number == f64::INFINITY {
         "inf".to_string()
-    } else if v == f64::NEG_INFINITY {
+    } else if number == f64::NEG_INFINITY {
         "-inf".to_string()
     } else {
-        format!("{v}")
+        format!("{number}")
     }
 }
 
@@ -981,21 +991,21 @@ fn range_sql(plan: &TraceMetricsPlan, shape: &Shape, read: &Read, max_series: u6
     let own = matches!(shape.kind, PlanKind::Agg(_));
     let ex0 = if own { EX0_OWN } else { EX0 };
     let bucket = format!("intDiv(start_ns - 1, {step_ns}) + 1 - {first}");
-    let g = &read.g;
+    let keys = &read.keys;
     let from = &read.from;
-    let s = if shape.kind == PlanKind::Quantile {
+    let series_rows = if shape.kind == PlanKind::Quantile {
         let indented = from.replace('\n', "\n      ");
         let ex = if budget == 0 {
             EX0.to_string()
-        } else if read.x.is_none() {
+        } else if read.target.is_none() {
             LONGEST.to_string()
         } else {
             format!(
                 "argMax((trace_id, start_ns, {}), (duration_ns, span_id))",
-                read.i()
+                read.integer()
             )
         };
-        let scale = if read.x.is_none() {
+        let scale = if read.target.is_none() {
             " / 1000000000"
         } else {
             ""
@@ -1005,7 +1015,7 @@ fn range_sql(plan: &TraceMetricsPlan, shape: &Shape, read: &Read, max_series: u6
             "SELECT g, toUInt64(qi) AS o, p, q AS v,\n       \
              if(qi = indexOf(arrayMap(x -> abs(x - x0.3{scale}), qq), \
              arrayMin(arrayMap(x -> abs(x - x0.3{scale}), qq))), x0, {EX0}) AS ex\n\
-             FROM ({with}SELECT {g} AS g, {bucket} AS p,\n             {levels} AS qq,\n             \
+             FROM ({with}SELECT {keys} AS g, {bucket} AS p,\n             {levels} AS qq,\n             \
              {ex} AS x0\n      {indented}\n      GROUP BY {by})\n\
              ARRAY JOIN qq AS q, arrayEnumerate(qq) AS qi",
             with = read.with,
@@ -1016,19 +1026,19 @@ fn range_sql(plan: &TraceMetricsPlan, shape: &Shape, read: &Read, max_series: u6
             (false, _) => ex0.to_string(),
             (true, false) => LONGEST.to_string(),
             (true, true) => {
-                let value = if read.x.is_none() {
+                let value = if read.target.is_none() {
                     "toFloat64(duration_ns) / 1000000000".to_string()
                 } else {
-                    read.x()
+                    read.target()
                 };
                 format!("argMax((trace_id, start_ns, {value}), (duration_ns, span_id))")
             }
         };
         format!(
-            "{with}SELECT {g} AS g, {o} AS o, {bucket} AS p, {v} AS v, {ex} AS ex\n{from}\nGROUP BY {by}",
+            "{with}SELECT {keys} AS g, {order} AS o, {bucket} AS p, {value} AS v, {ex} AS ex\n{from}\nGROUP BY {by}",
             with = read.with,
-            o = shape.order(read),
-            v = shape.value(read, plan.step_seconds()),
+            order = shape.order(read),
+            value = shape.value(read, plan.step_seconds()),
             by = if shape.many { "g, o, p" } else { "p" }
         )
     };
@@ -1038,11 +1048,13 @@ fn range_sql(plan: &TraceMetricsPlan, shape: &Shape, read: &Read, max_series: u6
         String::new()
     };
     let ser = if shape.many {
-        format!("SELECT g, o, groupArray((p, v, ex)) AS cells{cap}\nFROM ({s})\nGROUP BY g, o")
+        format!(
+            "SELECT g, o, groupArray((p, v, ex)) AS cells{cap}\nFROM ({series_rows})\nGROUP BY g, o"
+        )
     } else {
         format!(
             "SELECT {NO_KEYS} AS g, toUInt64(0) AS o, groupArray((p, v, ex)) AS cells{cap}\n\
-             FROM ({s})"
+             FROM ({series_rows})"
         )
     };
     let over: Vec<String> = if shape.grouped {
@@ -1053,7 +1065,7 @@ fn range_sql(plan: &TraceMetricsPlan, shape: &Shape, read: &Read, max_series: u6
     let rows = match shape.ranking() {
         None => {
             let mut wheres = over;
-            let v = match shape.compare("c.2") {
+            let value = match shape.compare("c.2") {
                 Some(c) if shape.fill => format!("if({c}, c.2, nan)"),
                 Some(c) => {
                     wheres.push(c);
@@ -1062,35 +1074,44 @@ fn range_sql(plan: &TraceMetricsPlan, shape: &Shape, read: &Read, max_series: u6
                 None => "c.2".to_string(),
             };
             format!(
-                "SELECT g, o, empty(cells) AS none, c.1 AS p, {v} AS v, if(isNaN(v), {ex0}, c.3) AS ex\n\
+                "SELECT g, o, empty(cells) AS none, c.1 AS p, {value} AS v, if(isNaN(v), {ex0}, c.3) AS ex\n\
                  FROM ({ser})\nLEFT ARRAY JOIN cells AS c{}",
                 where_clause(&wheres)
             )
         }
-        Some((dir, n)) => {
+        Some((dir, limit)) => {
+            let held = if shape.dense {
+                "notEmpty(cells) AS held, "
+            } else {
+                ""
+            };
             let mut cells = format!(
-                "SELECT g, o, c.1 AS p, c.2 AS v, c.3 AS ex\nFROM ({ser})\nARRAY JOIN cells AS c{}",
+                "SELECT {held}g, o, c.1 AS p, c.2 AS v, c.3 AS ex\nFROM ({ser})\nARRAY JOIN cells AS c{}",
                 where_clause(&over)
             );
+            let mut kept: Vec<String> = Vec::new();
             if shape.dense {
+                // Issue #1095: over no rows, ClickHouse still fills `p`'s
+                // range, once, with every other column at its default. `held`
+                // sorts before `p`, so a filled row takes its series' `1`
+                // and those rows, of no series, are `0`.
                 cells = format!(
-                    "SELECT g, o, p, v, ex FROM ({cells})\nORDER BY g, o, p WITH FILL FROM 0 TO {}",
+                    "SELECT held, g, o, p, v, ex FROM ({cells})\nORDER BY held, g, o, p WITH FILL FROM 0 TO {}",
                     axis.points
                 );
+                kept.push("held = 1".to_string());
             }
-            let compared = shape
-                .compare("v")
-                .map(|c| format!("\nWHERE {c}"))
-                .unwrap_or_default();
+            kept.extend(shape.compare("v"));
+            let kept = where_clause(&kept);
             format!(
                 "SELECT 0 AS none, g, o, p, v, ex FROM (SELECT g, o, p, v, ex, \
                  row_number() OVER (PARTITION BY p ORDER BY v {dir}, g, o) AS r\n\
-                 FROM ({cells}){compared}) WHERE r <= {n}"
+                 FROM ({cells}){kept}) WHERE r <= {limit}"
             )
         }
     };
     let (selected, exemplars) = if budget > 0 {
-        let value = match (shape.kind, read.x.is_none()) {
+        let value = match (shape.kind, read.target.is_none()) {
             (PlanKind::Quantile, true) => "ex.3 / 1000000000",
             (PlanKind::Quantile, false) => "toFloat64(ex.3)",
             (PlanKind::Agg(_), _) => "ex.3",
@@ -1115,10 +1136,10 @@ fn range_sql(plan: &TraceMetricsPlan, shape: &Shape, read: &Read, max_series: u6
         )
     };
     format!(
-        "SELECT g, o, points, exemplars, {f} AS f\n\
+        "SELECT g, o, points, exemplars, {fill} AS f\n\
          FROM (SELECT g, o, arraySort(groupArrayIf((({first} + p) * {step_ms}, v), NOT none)) AS points,\n             \
          {exemplars} AS exemplars\n      FROM ({selected})\n      GROUP BY g, o)\n{only}ORDER BY g, o",
-        f = u8::from(shape.fill),
+        fill = u8::from(shape.fill),
         only = if shape.fill {
             ""
         } else {
@@ -1129,7 +1150,7 @@ fn range_sql(plan: &TraceMetricsPlan, shape: &Shape, read: &Read, max_series: u6
 
 /// The instant statement (section 3 of the design).
 fn instant_sql(plan: &TraceMetricsPlan, shape: &Shape, read: &Read, max_series: u64) -> String {
-    let g = &read.g;
+    let keys = &read.keys;
     let from = &read.from;
     let mut sql = if shape.kind == PlanKind::Quantile {
         let tail = if shape.grouped {
@@ -1138,7 +1159,7 @@ fn instant_sql(plan: &TraceMetricsPlan, shape: &Shape, read: &Read, max_series: 
             "\nHAVING count() > 0"
         };
         format!(
-            "SELECT g, toUInt64(qi) AS o, q AS v FROM ({with}SELECT {g} AS g, {levels} AS qq\n\
+            "SELECT g, toUInt64(qi) AS o, q AS v FROM ({with}SELECT {keys} AS g, {levels} AS qq\n\
              {from}{tail})\nARRAY JOIN qq AS q, arrayEnumerate(qq) AS qi",
             with = read.with,
             levels = shape.levels(plan, read)
@@ -1152,10 +1173,10 @@ fn instant_sql(plan: &TraceMetricsPlan, shape: &Shape, read: &Read, max_series: 
             ""
         };
         format!(
-            "{with}SELECT {g} AS g, {o} AS o, {v} AS v\n{from}{tail}",
+            "{with}SELECT {keys} AS g, {order} AS o, {value} AS v\n{from}{tail}",
             with = read.with,
-            o = shape.order(read),
-            v = shape.value(read, plan.window_seconds())
+            order = shape.order(read),
+            value = shape.value(read, plan.window_seconds())
         )
     };
     let compare = shape.compare("v");
@@ -1175,10 +1196,10 @@ fn instant_sql(plan: &TraceMetricsPlan, shape: &Shape, read: &Read, max_series: 
     } else if let Some(c) = compare {
         sql = format!("SELECT g, o, v FROM ({sql})\nWHERE {c}");
     }
-    if let Some((dir, n)) = shape.ranking() {
+    if let Some((dir, limit)) = shape.ranking() {
         sql = format!(
             "SELECT g, o, v FROM (SELECT g, o, v, row_number() OVER (ORDER BY v {dir}, g, o) AS r \
-             FROM ({sql})) WHERE r <= {n}"
+             FROM ({sql})) WHERE r <= {limit}"
         );
     }
     format!(
@@ -1301,7 +1322,7 @@ fn compare_intrinsic(key: &str) -> &'static str {
     }
 }
 
-/// The section 3 statement over `w`, its bucket `p`, and whether it keeps
+/// The section 3 statement over `read_window`, its bucket `bucket`, and whether it keeps
 /// `final` (issue #601 part 4a): a body reads the nested-set numbering.
 #[allow(clippy::too_many_arguments)]
 fn compare_sql(
@@ -1311,11 +1332,11 @@ fn compare_sql(
     window: Option<(i64, i64)>,
     max_series: u64,
     tables: &StatementTables<'_>,
-    w: WindowSql,
-    p: &str,
+    read_window: WindowSql,
+    bucket: &str,
 ) -> Result<(String, bool), PlanError> {
     let ctx = PredicateCtx {
-        window: w,
+        window: read_window,
         spans_table: tables.spans,
         resources_table: tables.resources,
         indexed: tables.indexed,
@@ -1337,19 +1358,19 @@ fn compare_sql(
             values.push(*v);
         }
     }
-    let mut bound = per_trace_sql(tables.tenant, &leaves, children, w, tables.traces);
+    let mut bound = per_trace_sql(tables.tenant, &leaves, children, read_window, tables.traces);
     bound.push_str(&trace_values_sql(
         tables.tenant,
         &values,
-        w,
-        w,
+        read_window,
+        read_window,
         tables.traces,
     ));
     let keeps_final = both.iter().any(|p| p.reads_numbering());
     if keeps_final {
         bound.push_str(&format!(
             "{} AS nested_keys",
-            trace_keys(tables.tenant, tables.traces, w)
+            trace_keys(tables.tenant, tables.traces, read_window)
         ));
     }
     let bound = bound.trim_end().trim_end_matches(',');
@@ -1393,7 +1414,7 @@ fn compare_sql(
         compare_pairs("resource.", "attrs"),
         tables.resources,
         tables.tenant,
-        w.resources_day_clause()
+        read_window.resources_day_clause()
     );
     let from = from_clause(
         tables,
@@ -1401,7 +1422,7 @@ fn compare_sql(
             trace: true,
             ..Joins::default()
         },
-        w,
+        read_window,
         &outer_sql,
         "",
         !keeps_final,
@@ -1420,7 +1441,7 @@ FROM (SELECT s, g, k, v, y, pts, ex, row_number() OVER (PARTITION BY s, g, k ORD
             FROM (SELECT s, e.1 AS k, e.2 AS v, e.3 AS y, p, sum(n) AS n, argMax(x, (x.3, x.4)) AS x, toUInt8(grouping(e.2)) AS g
                   FROM (SELECT s, k, v, y, p, count() AS n, argMax((trace_id, st, du, sid), (du, sid)) AS x
                         FROM (SELECT s, p, e.1 AS k, e.2 AS v, e.3 AS y, trace_id, st, du, sid
-                              FROM (SELECT toUInt8({sel}) AS s, {p} AS p, trace_id, start_ns AS st, duration_ns AS du, span_id AS sid,
+                              FROM (SELECT toUInt8({sel}) AS s, {bucket} AS p, trace_id, start_ns AS st, duration_ns AS du, span_id AS sid,
                                            {kvs} AS kvs
                                     {from})
                               ARRAY JOIN kvs AS e
@@ -1470,18 +1491,18 @@ mod tests {
             tenant: crate::traces::tenant_scope::empty_term(),
         });
 
-    fn routed(q: &str, params: &MetricsParams) -> Result<RoutedMetricsPlan, PlanError> {
+    fn routed(query: &str, params: &MetricsParams) -> Result<RoutedMetricsPlan, PlanError> {
         plan_trace_metrics_routed(
-            &parse(q).unwrap_or_else(|e| panic!("{q} must parse: {e:?}")),
+            &parse(query).unwrap_or_else(|e| panic!("{query} must parse: {e:?}")),
             params,
             &ctx(),
             &TABLES,
         )
     }
 
-    fn shell(q: &str, params: &MetricsParams) -> Result<TraceMetricsPlan, PlanError> {
+    fn shell(query: &str, params: &MetricsParams) -> Result<TraceMetricsPlan, PlanError> {
         plan_trace_metrics(
-            &parse(q).unwrap_or_else(|e| panic!("{q} must parse: {e:?}")),
+            &parse(query).unwrap_or_else(|e| panic!("{query} must parse: {e:?}")),
             params,
             &ctx(),
         )
@@ -1491,12 +1512,12 @@ mod tests {
     /// served from the statement.
     #[test]
     fn a_field_against_a_field_is_served() {
-        for q in [
+        for query in [
             "{ span.a = span.b } | rate()",
             "{ duration * 2 > 700ms } | rate()",
             "{ .a = nil } | rate()",
         ] {
-            routed(q, &PARAMS).unwrap_or_else(|e| panic!("{q}: routed refused: {e}"));
+            routed(query, &PARAMS).unwrap_or_else(|e| panic!("{query}: routed refused: {e}"));
         }
     }
 
@@ -1506,7 +1527,7 @@ mod tests {
     /// numbered traces — in both forms; so does a `!` demand.
     #[test]
     fn the_seven_take_the_statement() {
-        for (q, binding) in [
+        for (query, binding) in [
             ("{ trace:duration > 1s } | rate()", "AS per_trace"),
             ("{ rootServiceName = \"a\" } | rate()", "AS per_trace"),
             ("{ trace:rootName = \"a\" } | rate()", "AS per_trace"),
@@ -1524,31 +1545,36 @@ mod tests {
                 "AS nested_keys",
             ),
         ] {
-            let r = routed(q, &PARAMS).unwrap_or_else(|e| panic!("{q}: routed refused: {e}"));
-            let s = r.statement();
-            for (form, sql) in [("range", s.range_sql()), ("instant", s.instant_sql())] {
+            let planned =
+                routed(query, &PARAMS).unwrap_or_else(|e| panic!("{query}: routed refused: {e}"));
+            let statement = planned.statement();
+            for (form, sql) in [
+                ("range", statement.range_sql()),
+                ("instant", statement.instant_sql()),
+            ] {
                 assert!(
                     sql.contains(binding),
-                    "{q}: the {form} form lacks {binding}"
+                    "{query}: the {form} form lacks {binding}"
                 );
             }
         }
         // Issue #602 part 2a: a `!` demand takes the statement too, which
         // carries the demand for its `400`.
-        let q = "{ !span.a } | rate()";
-        let r = routed(q, &PARAMS).unwrap_or_else(|e| panic!("{q}: routed refused: {e}"));
-        let s = r.statement();
+        let query = "{ !span.a } | rate()";
+        let planned =
+            routed(query, &PARAMS).unwrap_or_else(|e| panic!("{query}: routed refused: {e}"));
+        let statement = planned.statement();
         assert!(
-            !s.demands().is_empty(),
-            "{q}: the statement carries no demand"
+            !statement.demands().is_empty(),
+            "{query}: the statement carries no demand"
         );
     }
 
-    /// The refused text of `q`, which must be a `TypeMismatch`.
-    fn refusal(q: &str) -> String {
-        match routed(q, &PARAMS) {
+    /// The refused text of `query`, which must be a `TypeMismatch`.
+    fn refusal(query: &str) -> String {
+        match routed(query, &PARAMS) {
             Err(PlanError::TypeMismatch(text)) => text,
-            other => panic!("{q}: not a TypeMismatch refusal: {other:?}"),
+            other => panic!("{query}: not a TypeMismatch refusal: {other:?}"),
         }
     }
 
@@ -1557,11 +1583,11 @@ mod tests {
     /// compiler answers nothing.
     #[test]
     fn a_refusal_is_the_statement_compilers() {
-        let q = "{ !instrumentation:name } | rate()";
+        let query = "{ !instrumentation:name } | rate()";
         assert_eq!(
-            refusal(q),
+            refusal(query),
             "expression (!instrumentation:name) expected a boolean",
-            "{q}"
+            "{query}"
         );
     }
 
@@ -1571,21 +1597,28 @@ mod tests {
     #[test]
     fn an_intrinsic_presence_takes_the_statement() {
         let drilldown = "{nestedSetParent<0 && true && status != nil} | rate() by(status)";
-        for q in [
+        for query in [
             drilldown,
             "{ event:name != nil } | rate()",
             "{ span:childCount != nil } | rate()",
         ] {
-            let r = routed(q, &PARAMS);
-            assert!(r.is_ok(), "{q}: routed refused: {:?}", r.err());
+            let planned = routed(query, &PARAMS);
+            assert!(
+                planned.is_ok(),
+                "{query}: routed refused: {:?}",
+                planned.err()
+            );
         }
-        let r = routed(drilldown, &PARAMS);
-        let Ok(r) = r else {
-            panic!("{drilldown}: routed refused: {:?}", r.err());
+        let planned = routed(drilldown, &PARAMS);
+        let Ok(planned) = planned else {
+            panic!("{drilldown}: routed refused: {:?}", planned.err());
         };
-        let s = r.statement();
+        let statement = planned.statement();
         let filter = "((parent_span_id = toFixedString('', 8)) AND (true)) AND (true)";
-        for (form, sql) in [("range", s.range_sql()), ("instant", s.instant_sql())] {
+        for (form, sql) in [
+            ("range", statement.range_sql()),
+            ("instant", statement.instant_sql()),
+        ] {
             assert!(
                 sql.contains(filter),
                 "{drilldown}: the {form} form lacks {filter}"
@@ -1597,7 +1630,7 @@ mod tests {
     /// and `span:childCount` is refused by name.
     #[test]
     fn an_intrinsic_target_is_refused_by_name() {
-        for (q, want) in [
+        for (query, want) in [
             (
                 "{} | sum_over_time(nestedSetLeft)",
                 "sum_over_time() over nestedSetLeft is not supported: its target must be \
@@ -1609,7 +1642,7 @@ mod tests {
                  duration, span:childCount or an attribute",
             ),
         ] {
-            assert_eq!(refusal(q), want, "{q}");
+            assert_eq!(refusal(query), want, "{query}");
         }
     }
 
@@ -1617,11 +1650,11 @@ mod tests {
     /// validator's refusal.
     #[test]
     fn compare_with_another_stage_is_the_validators_refusal() {
-        let q = "{ } | by(name) | compare({ status = error })";
+        let query = "{ } | by(name) | compare({ status = error })";
         assert_eq!(
-            refusal(q),
+            refusal(query),
             "compare() cannot be combined with any other pipeline stage",
-            "{q}"
+            "{query}"
         );
     }
 
@@ -1629,15 +1662,15 @@ mod tests {
     /// request is planned, not when it runs.
     #[test]
     fn an_invalid_regex_is_refused_at_plan_time() {
-        for q in [
+        for query in [
             r#"{ name =~ "(" } | rate()"#,
             r#"{ .a =~ "(" } | compare({ .b = 1 })"#,
             r#"{ } | compare({ .b =~ "(" })"#,
         ] {
             assert_eq!(
-                refusal(q),
+                refusal(query),
                 r#"invalid regex "(": not a valid RE2 regular expression"#,
-                "{q}"
+                "{query}"
             );
         }
     }
@@ -1647,7 +1680,7 @@ mod tests {
     /// statement; the child counts read the `ch` join.
     #[test]
     fn any_key_routes_to_the_statement() {
-        for q in [
+        for query in [
             "{} | rate() by(span.http.route)",
             "{} | rate() by(trace:rootService)",
             "{} | rate() by(nestedSetParent)",
@@ -1657,13 +1690,17 @@ mod tests {
             "{} | rate() by(span:childCount)",
             "{} | avg_over_time(span:childCount)",
         ] {
-            let r = routed(q, &PARAMS);
-            assert!(r.is_ok(), "{q}: routed refused: {r:?}");
-            let r = r.expect("checked");
-            let st = r.statement();
-            let children = q.contains("span:childCount");
+            let planned = routed(query, &PARAMS);
+            assert!(planned.is_ok(), "{query}: routed refused: {planned:?}");
+            let planned = planned.expect("checked");
+            let st = planned.statement();
+            let children = query.contains("span:childCount");
             for sql in [st.range_sql(), st.instant_sql()] {
-                assert_eq!(sql.contains(") AS ch USING"), children, "{q}: the ch join");
+                assert_eq!(
+                    sql.contains(") AS ch USING"),
+                    children,
+                    "{query}: the ch join"
+                );
             }
         }
     }
@@ -1687,10 +1724,14 @@ mod tests {
             "span.http.url",
         ];
         let statement = |key: &str| {
-            let q = format!("{{}} | count_over_time() by({key})");
-            let r = routed(&q, &PARAMS);
-            assert!(r.is_ok(), "{q}: routed refused: {r:?}");
-            r.expect("checked").statement().range_sql().to_string()
+            let query = format!("{{}} | count_over_time() by({key})");
+            let planned = routed(&query, &PARAMS);
+            assert!(planned.is_ok(), "{query}: routed refused: {planned:?}");
+            planned
+                .expect("checked")
+                .statement()
+                .range_sql()
+                .to_string()
         };
         // The key's own missing arm (`dynamic_key`, the service column's, or
         // a resource label's, issue #601 part 4c), not `folded_keys`, which
@@ -1725,28 +1766,28 @@ mod tests {
             indexed: &[],
             tenant: crate::traces::tenant_scope::empty_term(),
         };
-        let sql = |q: &str| {
-            let r = plan_trace_metrics_routed(
-                &parse(q).unwrap_or_else(|e| panic!("{q} must parse: {e:?}")),
+        let sql = |query: &str| {
+            let planned = plan_trace_metrics_routed(
+                &parse(query).unwrap_or_else(|e| panic!("{query} must parse: {e:?}")),
                 &PARAMS,
                 &ctx(),
                 &tables,
             );
-            assert!(r.is_ok(), "{q}: routed refused: {r:?}");
-            let r = r.expect("checked");
-            let st = r.statement();
+            assert!(planned.is_ok(), "{query}: routed refused: {planned:?}");
+            let planned = planned.expect("checked");
+            let st = planned.statement();
             [st.range_sql().to_string(), st.instant_sql().to_string()]
         };
-        for q in [
+        for query in [
             "{} | rate() by(trace:rootService)",
             "{} | rate() by(nestedSetParent)",
             "{} | rate() by(span:childCount)",
         ] {
-            for text in sql(q) {
-                assert!(text.contains("FROM tr_t"), "{q}: no FROM tr_t");
-                assert!(text.contains("FROM sp_t"), "{q}: no FROM sp_t");
+            for text in sql(query) {
+                assert!(text.contains("FROM tr_t"), "{query}: no FROM tr_t");
+                assert!(text.contains("FROM sp_t"), "{query}: no FROM sp_t");
                 for written in ["FROM traces", "FROM spans", "FROM resources"] {
-                    assert!(!text.contains(written), "{q}: {written}");
+                    assert!(!text.contains(written), "{query}: {written}");
                 }
             }
         }
@@ -1761,7 +1802,7 @@ mod tests {
     /// D2: a window error is the shell planner's, word for word.
     #[test]
     fn a_window_error_is_todays() {
-        let q = "{ span.a = span.b } | rate()";
+        let query = "{ span.a = span.b } | rate()";
         for params in [
             MetricsParams {
                 step_ms: 0,
@@ -1777,7 +1818,7 @@ mod tests {
             },
         ] {
             let want = shell("{} | rate()", &params).expect_err("the shell planner refuses it");
-            assert_eq!(routed(q, &params).err(), Some(want), "{params:?}");
+            assert_eq!(routed(query, &params).err(), Some(want), "{params:?}");
         }
     }
 
@@ -1785,11 +1826,11 @@ mod tests {
     /// ranking.
     #[test]
     fn zero_passing_is_decided_once() {
-        let flag = |q: &str| {
-            let plan = shell(q, &PARAMS).unwrap_or_else(|e| panic!("{q}: {e}"));
-            fills(&plan, q.contains("by("))
+        let flag = |query: &str| {
+            let plan = shell(query, &PARAMS).unwrap_or_else(|e| panic!("{query}: {e}"));
+            fills(&plan, query.contains("by("))
         };
-        for (q, want) in [
+        for (query, want) in [
             ("{} | count_over_time() > 0", false),
             ("{} | count_over_time() >= 0", true),
             ("{} | count_over_time() < 1", true),
@@ -1816,7 +1857,7 @@ mod tests {
                 false,
             ),
         ] {
-            assert_eq!(flag(q), want, "{q}");
+            assert_eq!(flag(query), want, "{query}");
         }
     }
 
@@ -1862,8 +1903,8 @@ ORDER BY s, g, k, v, y";
         )
     }
 
-    /// §3's statement for `{} | compare(<selection>…)` over `w`, typed out.
-    fn typed_compare(sel: &str, p: &str, w: WindowSql, top_n: u64) -> String {
+    /// §3's statement for `{} | compare(<selection>…)` over `window`, typed out.
+    fn typed_compare(sel: &str, bucket: &str, window: WindowSql, top_n: u64) -> String {
         let kvs = format!(
             "arrayConcat({}, {}, if(service_type = 'string', [('resource.service.name', \
              toString(service), 's')], []), [('name', toString(name), 's'), ('kind', \
@@ -1881,7 +1922,7 @@ ORDER BY s, g, k, v, y";
              (SELECT service, resource_id, arrayFilter(t -> t.3 != '', {}) AS kvs FROM resources \
              WHERE org_id = '' AND {}) GROUP BY rk)",
             typed_j("resource.", "attrs"),
-            w.resources_day_clause()
+            window.resources_day_clause()
         );
         // Issue #601 part 4a: one row per span identity, the join inside
         // and its three columns named as the statement reads them.
@@ -1891,10 +1932,10 @@ ORDER BY s, g, k, v, y";
              AS r, if(r.1 = 0, r.5, '') AS rn, if(r.1 = 0, r.4, '') AS rs FROM traces WHERE org_id = '' AND {} \
              GROUP BY trace_id) AS tv USING trace_id\nWHERE org_id = '' AND {}\n  AND {}\n  AND {}\n  AND (true)\n\
              LIMIT 1 BY trace_id, start_ns, span_id, kind)",
-            w.per_trace_day_clause(),
-            w.span_time_clause(),
-            w.span_bucket_clause(),
-            w.span_day_clause()
+            window.per_trace_day_clause(),
+            window.span_time_clause(),
+            window.span_bucket_clause(),
+            window.span_day_clause()
         )
         .replace('\n', &format!("\n{}", " ".repeat(36)));
         COMPARE_TEMPLATE
@@ -1902,21 +1943,21 @@ ORDER BY s, g, k, v, y";
             .replace("{CAP}", "1000")
             .replace("{EXB}", "1")
             .replace("{SEL}", sel)
-            .replace("{P}", p)
+            .replace("{P}", bucket)
             .replace("{KVS}", &kvs)
             .replace("{FROM}", &from)
             .replace("{RES}", &res)
             .replace("{TOPN}", &top_n.to_string())
     }
 
-    /// The SQL of `status = error` compiled over `w`.
-    fn status_error_sql(w: WindowSql) -> String {
-        let q = parse("{ status = error } | rate()").expect("parse");
-        let SpansetExpr::Filter(SpansetFilter { body: Some(body) }) = &q.spanset else {
+    /// The SQL of `status = error` compiled over `window`.
+    fn status_error_sql(window: WindowSql) -> String {
+        let query = parse("{ status = error } | rate()").expect("parse");
+        let SpansetExpr::Filter(SpansetFilter { body: Some(body) }) = &query.spanset else {
             panic!("a filter body");
         };
         let ctx = PredicateCtx {
-            window: w,
+            window,
             spans_table: "spans",
             resources_table: "resources",
             indexed: &[],
@@ -1932,38 +1973,39 @@ ORDER BY s, g, k, v, y";
     /// byte; a selection window wraps the selection and `topN` bounds `rn`.
     #[test]
     fn the_compare_statement_is_byte_exact() {
-        let routed =
-            |q: &str| routed(q, &CMP_PARAMS).unwrap_or_else(|e| panic!("{q}: routed refused: {e}"));
-        let r = routed("{} | compare({ status = error })");
-        let st = r.statement();
-        let (rlo, rhi) = r.plan().range_window_ns();
+        let routed = |query: &str| {
+            routed(query, &CMP_PARAMS).unwrap_or_else(|e| panic!("{query}: routed refused: {e}"))
+        };
+        let planned = routed("{} | compare({ status = error })");
+        let st = planned.statement();
+        let (rlo, rhi) = planned.plan().range_window_ns();
         let range_w = WindowSql::start_closed_end_open(rlo, rhi);
-        let p = status_error_sql(range_w);
+        let range_predicate = status_error_sql(range_w);
         let bucket = "(intDiv(start_ns - 1, 60000000000) + 1) * 60000";
         assert_eq!(
             st.range_sql(),
-            typed_compare(&format!("({p})"), bucket, range_w, 10)
+            typed_compare(&format!("({range_predicate})"), bucket, range_w, 10)
         );
-        let (ilo, ihi) = r.plan().snapped_window_ns();
+        let (ilo, ihi) = planned.plan().snapped_window_ns();
         let instant_w = WindowSql::start_closed_end_open(ilo, ihi);
         let ip = status_error_sql(instant_w);
         assert_eq!(
             st.instant_sql(),
             typed_compare(
                 &format!("({ip})"),
-                &format!("toInt64({})", r.plan().snapped_end_ms()),
+                &format!("toInt64({})", planned.plan().snapped_end_ms()),
                 instant_w,
                 10
             )
         );
-        let r =
+        let planned =
             routed("{} | compare({ status = error }, 3, 1700000600000000000, 1700001200000000000)");
-        let st = r.statement();
+        let st = planned.statement();
         assert_eq!(
             st.range_sql(),
             typed_compare(
                 &format!(
-                    "(({p}) AND start_ns > 1700000600000000000 AND start_ns <= \
+                    "(({range_predicate}) AND start_ns > 1700000600000000000 AND start_ns <= \
                      1700001200000000000)"
                 ),
                 bucket,
@@ -1977,18 +2019,19 @@ ORDER BY s, g, k, v, y";
     /// statement; a structural spanset is the shell planner's refusal.
     #[test]
     fn compare_takes_the_statement_where_its_spanset_is_one_filter() {
-        let q = "{ .a = 1 } | compare({ .b = 2 })";
-        let r = routed(q, &PARAMS).unwrap_or_else(|e| panic!("{q}: routed refused: {e}"));
-        let st = r.statement();
-        assert!(st.is_compare(), "{q}: not a compare statement");
+        let query = "{ .a = 1 } | compare({ .b = 2 })";
+        let planned =
+            routed(query, &PARAMS).unwrap_or_else(|e| panic!("{query}: routed refused: {e}"));
+        let st = planned.statement();
+        assert!(st.is_compare(), "{query}: not a compare statement");
         // A structural spanset is the shell planner's refusal.
-        let q = "{ .a = 1 } >> { .b = 2 } | compare({ .c = 3 })";
-        let r = routed(q, &PARAMS);
-        assert!(r.is_err(), "{q}: a statement");
+        let query = "{ .a = 1 } >> { .b = 2 } | compare({ .c = 3 })";
+        let planned = routed(query, &PARAMS);
+        assert!(planned.is_err(), "{query}: a statement");
         assert_eq!(
-            r.as_ref().err(),
-            shell(q, &PARAMS).err().as_ref(),
-            "{q}: the shell planner's answer"
+            planned.as_ref().err(),
+            shell(query, &PARAMS).err().as_ref(),
+            "{query}: the shell planner's answer"
         );
     }
 
@@ -2009,9 +2052,10 @@ ORDER BY s, g, k, v, y";
                 "rootServiceName",
             ]
         );
-        let q = "{} | compare({ status = error })";
-        let r = routed(q, &PARAMS).unwrap_or_else(|e| panic!("{q}: routed refused: {e}"));
-        let sql = r.statement().range_sql().to_string();
+        let query = "{} | compare({ status = error })";
+        let planned =
+            routed(query, &PARAMS).unwrap_or_else(|e| panic!("{query}: routed refused: {e}"));
+        let sql = planned.statement().range_sql().to_string();
         for key in COMPARE_INTRINSIC_KEYS {
             assert!(sql.contains(&format!("('{key}', ")), "{key} missing");
         }
@@ -2042,9 +2086,10 @@ ORDER BY s, g, k, v, y";
     /// `WITH`, so a leaf both read is bound once.
     #[test]
     fn two_bodies_with_one_trace_leaf_bind_it_once() {
-        let q = "{ traceDuration > 1s } | compare({ traceDuration > 1s && status = error })";
-        let r = routed(q, &PARAMS).unwrap_or_else(|e| panic!("{q}: routed refused: {e}"));
-        let st = r.statement();
+        let query = "{ traceDuration > 1s } | compare({ traceDuration > 1s && status = error })";
+        let planned =
+            routed(query, &PARAMS).unwrap_or_else(|e| panic!("{query}: routed refused: {e}"));
+        let st = planned.statement();
         for sql in [st.range_sql(), st.instant_sql()] {
             assert_eq!(sql.matches("WITH ").count(), 1, "one WITH: {sql}");
             let aliases: Vec<&str> = sql
