@@ -2954,7 +2954,8 @@ mod split_lookup {
             want(T5_12_C),
             "(c) the lookup, then the fallback read"
         );
-        let has = |pairs: &Vec<(String, String)>, k: &str| pairs.iter().any(|(key, _)| key == k);
+        let has =
+            |pairs: &Vec<(String, String)>, name: &str| pairs.iter().any(|(key, _)| key == name);
         // The listed read keeps the lag guard and joins nothing.
         assert!(has(&listed[0], "max_replica_delay_for_distributed_queries"));
         assert!(!has(&listed[0], "join_algorithm"));
@@ -7624,10 +7625,10 @@ mod split_lookup {
                 let points = match got {
                     QueryResult::Matrix(matrix) => matrix
                         .iter()
-                        .map(|s| {
+                        .map(|series| {
                             let bits: Vec<(i64, u64)> =
-                                s.points.iter().map(|p| (p.0, p.1.to_bits())).collect();
-                            format!("{:?} {bits:x?}", s.labels)
+                                series.points.iter().map(|p| (p.0, p.1.to_bits())).collect();
+                            format!("{:?} {bits:x?}", series.labels)
                         })
                         .collect::<Vec<_>>(),
                     other => vec![format!("{other:?}")],
@@ -7657,10 +7658,16 @@ mod split_lookup {
                 let mut out: Vec<String> = explain
                     .stages
                     .iter()
-                    .map(|s| {
-                        let sql = ["SELECT", "WITH", "("].iter().any(|p| s.sql.starts_with(p));
-                        let text = if sql { digest(&s.sql) } else { s.sql.clone() };
-                        format!("  stage {} [{text}] {:?}", s.name, s.note)
+                    .map(|stage| {
+                        let sql = ["SELECT", "WITH", "("]
+                            .iter()
+                            .any(|p| stage.sql.starts_with(p));
+                        let text = if sql {
+                            digest(&stage.sql)
+                        } else {
+                            stage.sql.clone()
+                        };
+                        format!("  stage {} [{text}] {:?}", stage.name, stage.note)
                     })
                     .collect();
                 out.push(format!(
@@ -10754,10 +10761,13 @@ mod split_lookup {
                         .stages
                         .iter()
                         .filter(|s| ["pushed_aggregate"].contains(&s.name))
-                        .map(|s| {
-                            let again = s.note.as_deref().is_some_and(|n| n.contains("again raw"));
+                        .map(|stage| {
+                            let again = stage
+                                .note
+                                .as_deref()
+                                .is_some_and(|n| n.contains("again raw"));
                             let again = if again { " again" } else { "" };
-                            format!("{}{again}", node(&s.sql).expect("a node"))
+                            format!("{}{again}", node(&stage.sql).expect("a node"))
                         })
                         .collect();
                     out.push(format!("stages {}", stages.join(", ")));
@@ -12776,10 +12786,10 @@ mod split_lookup {
                 /// and for as many more as its note counts, alike but for the
                 /// series they name.
                 fn apart(explain: &crate::logql::PlanExplain, sent: &[String]) -> Vec<String> {
-                    let is_sql = |s: &str| {
+                    let is_sql = |text: &str| {
                         ["SELECT", "WITH", "("]
                             .iter()
-                            .any(|start| s.starts_with(start))
+                            .any(|start| text.starts_with(start))
                     };
                     // A statement sent beside tables stands inside its body.
                     let same = |sent: &str, stage: &str| {

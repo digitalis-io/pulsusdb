@@ -10254,8 +10254,8 @@ fn p4b_is_node(sql: &str) -> bool {
 
 /// Whether `sql` reads a level table (`metric_samples_<n>s_dist`).
 fn p4b_reads_level(sql: &str) -> bool {
-    sql.match_indices("metric_samples_").any(|(i, m)| {
-        let rest = &sql[i + m.len()..];
+    sql.match_indices("metric_samples_").any(|(i, found)| {
+        let rest = &sql[i + found.len()..];
         let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
         digits > 0 && rest[digits..].starts_with("s_dist")
     })

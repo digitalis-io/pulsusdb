@@ -2333,10 +2333,10 @@ async fn a_grid_from_start_routes_where_the_times_fit() {
         let (p99, max) = p99_max(&apart);
         let over: Vec<String> = pa
             .iter()
-            .filter_map(|(k, x)| {
-                let expected_value = pb.get(k)?;
-                (d_of(Some(x), Some(expected_value))? > limit)
-                    .then(|| format!("{} {}: {x} vs {expected_value}", k.0, k.1))
+            .filter_map(|(key, routed_value)| {
+                let expected_value = pb.get(key)?;
+                (d_of(Some(routed_value), Some(expected_value))? > limit)
+                    .then(|| format!("{} {}: {routed_value} vs {expected_value}", key.0, key.1))
             })
             .collect();
         println!(
@@ -3799,8 +3799,8 @@ async fn pushed_against_in_process(
 
 /// Issue #967: whether `sql` reads a level table, `FROM metric_samples_<n>s`.
 fn reads_a_level(sql: &str) -> bool {
-    sql.match_indices("FROM metric_samples_").any(|(i, m)| {
-        let rest = &sql[i + m.len()..];
+    sql.match_indices("FROM metric_samples_").any(|(i, found)| {
+        let rest = &sql[i + found.len()..];
         let digits = rest.chars().take_while(char::is_ascii_digit).count();
         digits > 0 && rest[digits..].starts_with('s')
     })
@@ -4427,8 +4427,9 @@ async fn a_vector_match_under_an_aggregate_answers_as_in_process() {
     ] {
         failures.extend(pushed_against_in_process(&on, &off, query, &params).await.2);
     }
-    let unit = |a: &Answer| {
-        a.cells()
+    let unit = |answer: &Answer| {
+        answer
+            .cells()
             .keys()
             .any(|(l, _)| l.contains("(\"__unit__\", \"bytes\")"))
     };
@@ -9757,10 +9758,10 @@ async fn listed_reads_of_one_request_are_one_statement() {
         }
         let want: BTreeMap<String, u64> = left
             .iter()
-            .filter_map(|(k, l)| {
+            .filter_map(|(key, left)| {
                 right_v
-                    .get(k)
-                    .map(|r| (k.clone(), (1000.0 * l + r).to_bits()))
+                    .get(key)
+                    .map(|right| (key.clone(), (1000.0 * left + right).to_bits()))
             })
             .collect();
         let got_bits: BTreeMap<String, u64> =
@@ -9904,10 +9905,10 @@ async fn listed_reads_of_one_request_are_one_statement() {
     }
     let k_want: BTreeMap<String, u64> = k_alone[0]
         .iter()
-        .filter_map(|(key, x)| {
+        .filter_map(|(key, first)| {
             let second_value = k_alone[1].get(key)?;
             let third_value = k_alone[2].get(key)?;
-            Some((key.clone(), (x + second_value + third_value).to_bits()))
+            Some((key.clone(), (first + second_value + third_value).to_bits()))
         })
         .collect();
     let mut k_results: Vec<Vec<u8>> = Vec::new();
