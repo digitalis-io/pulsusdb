@@ -23,7 +23,7 @@ use super::grouped::{
 use super::names::{Col, Set, member};
 use super::routed::last_events;
 use super::sample;
-use super::stages::{FoldSql, NODE_HISTOGRAMS, Points, by_step, on_grid, sent};
+use super::stages::{Facts, FoldSql, NODE_HISTOGRAMS, Points, by_step, on_grid, sent};
 use super::tenancy::{TenantLit, level_markers, level_rows, sql_text, table_read};
 
 /// The step of what is gathered of a group's only series: past every grid's.
@@ -284,13 +284,13 @@ impl Fact {
         if readings.built.is_some() {
             Some(Fact {
                 row: "sn = 0",
-                steps: "[toUInt32(grid_n)]".to_string(),
+                steps: format!("[toUInt32({})]", Facts::FROM),
                 value: "built",
             })
         } else if readings.histograms && on_histogram != OnHistogram::Counted {
             Some(Fact {
                 row: "is_hist",
-                steps: format!("[toUInt32(grid_n + {NODE_HISTOGRAMS})]"),
+                steps: format!("[toUInt32({} + {NODE_HISTOGRAMS})]", Facts::FROM),
                 value: "1.",
             })
         } else {
@@ -308,7 +308,7 @@ pub(super) struct Alone<'t> {
 /// number, and under number 0 the facts its readings tell.
 pub(super) struct Leaf {
     pub rows: String,
-    /// The value of the facts, at the steps from `grid_n` on, over the rows
+    /// The value of the facts, at the steps from [`Facts::FROM`] on, over the rows
     /// under number 0. A level's built point is an aggregate of them, and
     /// they have `shard` and `ts` for it.
     fact: Option<Fact>,
@@ -411,7 +411,8 @@ pub(super) fn rows(fold: &FoldSql<'_>, number: &str) -> (String, Option<&'static
         Some(fact) => {
             let own = gather.agg.strip_suffix(" AS agg").expect("it names agg");
             format!(
-                "{own} AS own,\n  if(gi >= grid_n, {}, own) AS agg",
+                "{own} AS own,\n  if({}, {}, own) AS agg",
+                Facts::PAST,
                 fact.value
             )
         }

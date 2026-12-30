@@ -8,7 +8,7 @@ use super::super::grouped::{
     BuiltLeaves, Grid, JoinOp, LeafValue, OnHistogram, PushedRangeFn, RangeAggOp, ScalarSteps,
 };
 use super::grouped::{
-    self, CARRIER_GI, RangeWindows, SideSql, Stepped, agg_with_fact, binary_value, built_point_sql,
+    self, RangeWindows, SideSql, Stepped, agg_with_fact, binary_value, built_point_sql,
     grouped_value, level_steps, pick, range_agg_expression, range_window, range_windows, stepped,
     values_in_order,
 };
@@ -27,7 +27,7 @@ fn number(ids: &str) -> String {
 }
 
 /// The `gi` past the grid's of the facts beside a level's built point
-/// (`grid_n`): native histograms met by the node, and by any selector the
+/// ([`Facts::FROM`]): native histograms met by the node, and by any selector the
 /// guard for levels covers.
 pub const NODE_HISTOGRAMS: u32 = 1;
 pub const SCOPE_HISTOGRAMS: u32 = 2;
@@ -174,29 +174,46 @@ impl<'a> FoldSql<'a> {
     /// What number 0 holds past the grid's steps, over its rows there.
     fn facts(&self) -> Option<Facts> {
         let histograms = self.pair.is_some() && self.leaves().any(tells_histograms);
-        let past = "gi >= grid_n";
         match (self.least_built(), histograms) {
             (None, false) => None,
             (Some(value), false) => Some(Facts {
                 value,
-                at: CARRIER_GI,
+                at: Facts::BUILT,
             }),
             (None, true) => Some(Facts {
                 value: "1.".to_string(),
-                at: past,
+                at: Facts::PAST,
             }),
             (Some(least), true) => Some(Facts {
-                value: format!("if({CARRIER_GI}, {least}, 1.)"),
-                at: past,
+                value: format!("if({}, {least}, 1.)", Facts::BUILT),
+                at: Facts::PAST,
             }),
         }
     }
 }
 
+/// The first `gi` of number 0's facts, just past the grid's steps. Everything
+/// that puts a fact there or tells one from a step takes it from [`Facts`].
+macro_rules! facts_from {
+    () => {
+        "grid_n"
+    };
+}
+
 /// What number 0 holds: `value`, and the test of the steps it is `at`.
-struct Facts {
+pub(super) struct Facts {
     value: String,
     at: &'static str,
+}
+
+impl Facts {
+    /// Their first `gi`, a level's built point's.
+    pub(super) const FROM: &'static str = facts_from!();
+    /// Whether a row is a level's built point.
+    pub(super) const BUILT: &'static str = concat!("gi = ", facts_from!());
+    /// Whether a row is a fact, and whether it is a step's.
+    pub(super) const PAST: &'static str = concat!("gi >= ", facts_from!());
+    const ON_A_STEP: &'static str = concat!("gi < ", facts_from!());
 }
 
 /// Whether a leaf tells of a native histogram by a row of its own.
@@ -284,9 +301,13 @@ fn counted(fold: &FoldSql<'_>, rows: &str, beside: Option<&str>) -> String {
         (false, false) => write!(formatter, "{own_count}"),
     });
     let facts = std::fmt::from_fn(|formatter| {
-        write!(formatter, "(grid_n + {NODE_HISTOGRAMS}, {own_n})")?;
+        write!(formatter, "({} + {NODE_HISTOGRAMS}, {own_n})", Facts::FROM)?;
         match fold.hist_parts {
-            Some(_) => write!(formatter, ", (grid_n + {SCOPE_HISTOGRAMS}, hist_n)"),
+            Some(_) => write!(
+                formatter,
+                ", ({} + {SCOPE_HISTOGRAMS}, hist_n)",
+                Facts::FROM
+            ),
             None => Ok(()),
         }
     });
@@ -616,7 +637,7 @@ fn folded(rows: &str, fold: &FoldSql<'_>, facts: Option<Facts>) -> String {
     let agg = if checked {
         let wrong = "toFloat64(arrayReduce('groupBitOr', arrayMap(x -> toUInt8(x), vs)) = 3)";
         let of_facts = match facts.is_some() {
-            true => format!("if(gi < grid_n, {wrong}, arrayMin(vs))"),
+            true => format!("if({}, {wrong}, arrayMin(vs))", Facts::ON_A_STEP),
             false => wrong.to_string(),
         };
         agg_with_fact(fold.op, format_args!("if(g = 0, {of_facts}, agg0)"))
@@ -632,13 +653,13 @@ fn folded(rows: &str, fold: &FoldSql<'_>, facts: Option<Facts>) -> String {
         "grouped[sn]"
     };
     let left_out = if checked {
-        "\nWHERE g > 0 OR gi >= grid_n OR agg > 0"
+        format!("\nWHERE g > 0 OR {} OR agg > 0", Facts::PAST)
     } else {
-        ""
+        String::new()
     };
     let values = format!("{} AS vs", values_in_order(&value, "sn"));
     let groups = by_step(group, "gi", &values, rows, &kept);
-    sent(Points::Each, &agg, &groups, left_out)
+    sent(Points::Each, &agg, &groups, &left_out)
 }
 
 /// The values of a group at a step, gathered: `group` tells a row's group,

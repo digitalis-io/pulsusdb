@@ -26,6 +26,7 @@ use super::super::grouped::{
     Grid, GridCall, JoinOp, LeafValue, Parameter, PushedRangeFn, RangeAggOp, ScalarSteps, WindowEnd,
 };
 use super::names::{Col, Set, TableName, member};
+use super::stages::Facts;
 use super::tenancy::{TenantLit, level_markers, level_rows, shared_run_rows, sql_text, table_read};
 
 /// The bits of the reference's stale marker, as ClickHouse's
@@ -54,8 +55,8 @@ pub(super) fn grouped_value(steps: &ScalarSteps, carrier: bool) -> (Cow<'static,
     let Stepped { value, kept } = stepped(steps, "v");
     let (value, spared) = if carrier && !steps.is_empty() {
         (
-            Cow::Owned(format!("if({CARRIER_GI}, v, {value})")),
-            format!("{CARRIER_GI} OR "),
+            Cow::Owned(format!("if({}, v, {value})", Facts::BUILT)),
+            format!("{} OR ", Facts::BUILT),
         )
     } else {
         (value, String::new())
@@ -604,9 +605,6 @@ pub(super) fn pick<'a>(
     std::fmt::from_fn(move |f| write!(f, "[{first}, {second}][({condition}) + 1]"))
 }
 
-/// P3-cut: the carrier row's test, its grid index past the last step.
-pub(super) const CARRIER_GI: &str = "gi = grid_n";
-
 /// Issue #836: what a level's built point is read by: the expression
 /// naming a row's shard (`_shard_num` over a distributed table, else `1`)
 /// and the shards it is the minimum over.
@@ -812,7 +810,8 @@ fn counter_steps(
         if carry {
             write!(
                 formatter,
-                "if(fingerprint = 0, [((toUInt32(0), toInt64(0), 0.), (toUInt32(0), toInt64(0), 0.), grid_n)], {zip})"
+                "if(fingerprint = 0, [((toUInt32(0), toInt64(0), 0.), (toUInt32(0), toInt64(0), 0.), {})], {zip})",
+                Facts::FROM
             )
         } else {
             formatter.write_str(zip)
@@ -849,17 +848,18 @@ FROM (
 }
 
 /// P3-cut: with a built point, a level side's steps carry it, ` built,`, and
-/// are cut at it. The run rows' group gives one row at `gi = grid_n`, never a
+/// are cut at it. The run rows' group gives one row at [`Facts::FROM`], never a
 /// step, whose value is the point ([`with_built`]).
-fn level_cut(carry: bool) -> (&'static str, &'static str) {
-    if carry {
-        (
-            " built,",
-            "\n  WHERE gi = grid_n OR grid_start + gi * grid_step <= built",
-        )
-    } else {
-        ("", "")
-    }
+fn level_cut(carry: bool) -> (&'static str, impl std::fmt::Display) {
+    let cut = std::fmt::from_fn(move |formatter| match carry {
+        true => write!(
+            formatter,
+            "\n  WHERE {} OR grid_start + gi * grid_step <= built",
+            Facts::BUILT
+        ),
+        false => Ok(()),
+    });
+    (if carry { " built," } else { "" }, cut)
 }
 
 /// A level side's value lines, the last of which names `v`: on the row that
@@ -872,7 +872,7 @@ fn with_built(mut lines: Vec<String>, ahead_ms: Option<i64>) -> Vec<String> {
             0 => "toFloat64(built)".to_string(),
             _ => format!("toFloat64(built + {ahead_ms})"),
         };
-        lines.push(format!("{} AS v", pick(value, point, CARRIER_GI)));
+        lines.push(format!("{} AS v", pick(value, point, Facts::BUILT)));
     }
     lines
 }
@@ -894,11 +894,14 @@ fn sample_steps(
     let (body, cut) = level_cut(carry);
     let value = value_parts(PushedRangeFn::Grid(call), "", side.scale).concat();
     let value = with_built(value, carry.then_some(ahead_ms)).join(",\n  ");
-    let steps = if carry {
-        "if(fingerprint = 0, [(toUInt32(grid_n), CAST(0, 'Nullable(Float64)'))], e)"
-    } else {
-        "e"
-    };
+    let steps = std::fmt::from_fn(|formatter| match carry {
+        true => write!(
+            formatter,
+            "if(fingerprint = 0, [(toUInt32({}), CAST(0, 'Nullable(Float64)'))], e)",
+            Facts::FROM
+        ),
+        false => formatter.write_str("e"),
+    });
     format!(
         "SELECT sn, gi,
   {value}
