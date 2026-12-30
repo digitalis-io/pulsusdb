@@ -553,6 +553,17 @@ async fn a_numbered_search_answers_over_two_shards() {
             wrong.push(format!("{query}\n  want: {want}\n  got:  {got}"));
         }
     }
+    // Issue #1094: four `<<` in a row are a statement ClickHouse refuses as
+    // too large, which the client gets as a `500`.
+    let four = "{ } << { } << { } << { } << { }";
+    match engine
+        .search_routed(&plan(four, window.0, window.1, 30))
+        .await
+    {
+        Err(ReadError::Clickhouse(ChError::Server { code: 36, message }))
+            if message.contains("Query tree is too big") => {}
+        other => wrong.push(format!("{four}: want code 36, got {other:?}")),
+    }
     // Issue #594 part 5: the seven in a metrics filter, one statement over
     // the distributed tables, instant over the minute holding the traces.
     let tables = pulsus_read::StatementTables {
