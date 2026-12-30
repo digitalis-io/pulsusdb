@@ -7943,7 +7943,34 @@ async fn listed_reads_of_one_request_are_one_statement() {
             .await
             .with_eval_gate(Arc::clone(&gate))
             .with_split_probe(probe);
-        let answer = ask(&e, &t, &k_q, &instant).await;
+        // With one permit, the test holds it until all three reads' groupings
+        // wait for it at once; grouped one after another on the request's
+        // task, no more than one ever would. Left to run, the first could
+        // give the permit back before the second asked.
+        let held = if permits == 1 {
+            Some(gate.acquire().await)
+        } else {
+            None
+        };
+        let release = async {
+            let mut most = 0;
+            if let Some(permit) = held {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while most < k_reads.len() as u64 && std::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    most = most.max(gate.snapshot().waiting);
+                }
+                drop(permit);
+            }
+            most
+        };
+        let (answer, waited) = tokio::join!(ask(&e, &t, &k_q, &instant), release);
+        if permits == 1 && waited != k_reads.len() as u64 {
+            failures.push(format!(
+                "(k) gate 1: {waited} groupings waited for the permit at once, want {}",
+                k_reads.len()
+            ));
+        }
         let got: BTreeMap<String, u64> = by_labels(&answer)
             .into_iter()
             .map(|(key, v)| (key, v.to_bits()))
@@ -7971,13 +7998,6 @@ async fn listed_reads_of_one_request_are_one_statement() {
                 "(k) gate {permits}: {} statements, want 1 with `has(ids0,` and no `AS mask`",
                 sent.len()
             ));
-        }
-        // With one permit, the three reads' groupings ask for it at once,
-        // so at least one waits; grouped one after another on the request's
-        // task, none would.
-        let contended = gate.snapshot().contended_total;
-        if permits == 1 && contended == 0 {
-            failures.push("(k) gate 1: no grouping waited for the permit".to_string());
         }
         k_results.push(wire_bytes(&answer.result));
     }
