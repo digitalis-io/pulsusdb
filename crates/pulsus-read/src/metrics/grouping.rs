@@ -23,12 +23,17 @@ pub(super) struct Grouping {
 }
 
 /// The samples of `fingerprint`, the last series of `part` or a new one,
-/// named and labelled at the end.
-fn samples_of(part: &mut Vec<FetchedSeries>, fingerprint: Fingerprint) -> &mut Vec<Sample> {
+/// named and labelled at the end. `on_new` is told of a new one.
+fn samples_of(
+    part: &mut Vec<FetchedSeries>,
+    fingerprint: Fingerprint,
+    on_new: impl FnOnce(),
+) -> &mut Vec<Sample> {
     if part
         .last()
         .is_none_or(|last| last.fingerprint != fingerprint)
     {
+        on_new();
         if let Some(last) = part.last_mut() {
             last.samples.shrink_to_fit();
         }
@@ -50,15 +55,8 @@ impl Grouping {
     }
 
     pub(super) fn float(&mut self, fingerprint: Fingerprint, t_ms: i64, value: f64) {
-        if self
-            .floats
-            .last()
-            .is_none_or(|last| last.fingerprint != fingerprint)
-        {
-            self.run.end_run();
-        }
-        self.run
-            .push_float(samples_of(&mut self.floats, fingerprint), t_ms, value);
+        let samples = samples_of(&mut self.floats, fingerprint, || self.run.end_run());
+        self.run.push_float(samples, t_ms, value);
     }
 
     pub(super) fn hist(&mut self, row: HistSampleRow) {
@@ -72,7 +70,7 @@ impl Grouping {
 
     fn end_hist_run(&mut self) {
         if let Some(first) = self.hist_run.first() {
-            let samples = samples_of(&mut self.hists, first.fingerprint);
+            let samples = samples_of(&mut self.hists, first.fingerprint, || {});
             if let Err(error) = emit_histogram_run(samples, first.unix_milli, &self.hist_run) {
                 self.broken.push((first.fingerprint, error));
             }

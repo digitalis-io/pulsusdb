@@ -7658,32 +7658,26 @@ mod tests {
             .into_iter()
             .map(|(fp, v)| (Fingerprint::from_raw(fp), v))
             .collect();
-        let make_rows = |fps: &[Fingerprint]| -> Vec<SampleRow> {
-            fps.iter()
-                .map(|&fp| SampleRow {
-                    fingerprint: fp,
-                    unix_milli: 0,
-                    value: values[&fp],
-                })
-                .collect()
+        let labels = ls(&[("job", "a")]);
+        // One chunk's series, grouped as `fetch_grouped`'s are.
+        let make_series = |raw_ids: &[u128]| {
+            let mut grouping = Grouping::default();
+            for fingerprint in raw_ids.iter().copied().map(Fingerprint::from_raw) {
+                grouping.float(fingerprint, 0, values[&fingerprint]);
+            }
+            grouping.finish(|_| Some(("m", &labels)))
         };
 
         // Chunked (2 chunks of 2), fetched concurrently with reversed
         // completion order (mirrors the test above).
         let chunked_sqls = vec!["chunk_a(1,2)".to_string(), "chunk_b(3,4)".to_string()];
-        let chunked_rows = fetch_all_concurrently(chunked_sqls, |sql| async move {
+        let chunked_series = fetch_all_concurrently(chunked_sqls, |sql| async move {
             if sql.starts_with("chunk_a") {
                 tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-                Ok(make_rows(&[
-                    Fingerprint::from_raw(1),
-                    Fingerprint::from_raw(2),
-                ]))
+                make_series(&[1, 2])
             } else {
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                Ok(make_rows(&[
-                    Fingerprint::from_raw(3),
-                    Fingerprint::from_raw(4),
-                ]))
+                make_series(&[3, 4])
             }
         })
         .await
@@ -7692,22 +7686,13 @@ mod tests {
         // Reference: a single "chunk" covering every fingerprint, no
         // concurrency, no reordering possible.
         let reference_sqls = vec!["single_chunk(1,2,3,4)".to_string()];
-        let reference_rows = fetch_all_concurrently(reference_sqls, |_sql| async move {
-            Ok(make_rows(&[
-                Fingerprint::from_raw(1),
-                Fingerprint::from_raw(2),
-                Fingerprint::from_raw(3),
-                Fingerprint::from_raw(4),
-            ]))
-        })
-        .await
-        .unwrap();
-
-        let labels_by_fp: HashMap<Fingerprint, LabelSet> = (1..=4)
-            .map(|fp| (Fingerprint::from_raw(fp), ls(&[("job", "a")])))
-            .collect();
-        let chunked_series = group_rows(chunked_rows, &labels_by_fp, "m");
-        let reference_series = group_rows(reference_rows, &labels_by_fp, "m");
+        let reference_series =
+            fetch_all_concurrently(
+                reference_sqls,
+                |_sql| async move { make_series(&[1, 2, 3, 4]) },
+            )
+            .await
+            .unwrap();
 
         let to_vector = |series: &[FetchedSeries]| -> Vec<InstantSample> {
             series
