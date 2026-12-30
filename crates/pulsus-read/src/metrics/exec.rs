@@ -51,6 +51,8 @@ use super::charge::{LabelledClass, Meter, Metered};
 use super::compiled::{CompiledQuery, Front, MemoryGate, MemoryMode};
 use super::explain::{Round, Trace};
 use super::grouped::{LeafValue, OnHistogram};
+#[cfg(test)]
+use super::grouping::Grouping;
 use super::labels::MetricSeriesGroup;
 use super::matcher::{DataWindow, DiscoveryFilter};
 use super::pair_table::NumberedSide;
@@ -743,7 +745,7 @@ pub enum PeerEvent {
 pub type RecentEvalHook = std::sync::Arc<dyn Fn(EvalPhase) + Send + Sync>;
 
 /// TEST SEAM (issue #904 part 4): see [`MetricsEngine::with_split_probe`].
-pub type SplitProbe = std::sync::Arc<dyn Fn(SelectorId, &[PairedSampleRow]) + Send + Sync>;
+pub type SplitProbe = std::sync::Arc<dyn Fn(SelectorId, &PairedSampleRow) + Send + Sync>;
 
 /// TEST SEAM (issue #989 step 3.2): a hook `read_selectors` calls.
 #[cfg(test)]
@@ -2657,7 +2659,7 @@ impl MetricsEngine {
                     }
                 };
                 if let Some(probe) = &self.split_probe {
-                    probe(sel.id, &paired)
+                    paired.iter().for_each(|row| probe(sel.id, row));
                 }
                 if read_was_merged {
                     let name = metric_name.to_string();
@@ -5715,6 +5717,19 @@ fn raw_routed_series(
     group_merged_rows(floats, hists, labels, metric_name)
 }
 
+/// Issue #990: a routed statement's rows, each arm kept as what it becomes.
+#[cfg(test)]
+#[derive(Default)]
+struct RoutedRows {
+    raw: Grouping,
+    hist_n: i64,
+}
+
+#[cfg(test)]
+impl RoutedRows {
+    fn push(&mut self, _row: super::rollup::RoutedRow) {}
+}
+
 /// Issue #18 part B: what a routed read's rows say beside its series.
 pub(super) struct RoutedReply {
     /// Addendum r6: the read returned level rows; how it is read again raw
@@ -8392,7 +8407,29 @@ mod tests {
         assert!(group_rows(Vec::new(), &HashMap::new(), "up").is_empty());
     }
 
-    // --- group_multi_rows (issue #85, M6-08c) ---
+    /// `Grouping` over rows whose series each have a name and labels.
+    fn grouped(
+        floats: &[SampleRow],
+        hists: Vec<HistSampleRow>,
+        labels_by: &HashMap<Fingerprint, (String, LabelSet)>,
+    ) -> Vec<FetchedSeries> {
+        let mut grouping = Grouping::default();
+        for row in floats {
+            grouping.float(row.fingerprint, row.unix_milli, row.value);
+        }
+        for row in hists {
+            grouping.hist(row);
+        }
+        grouping
+            .finish(|fp| {
+                labels_by
+                    .get(&fp)
+                    .map(|(name, labels)| (name.as_str(), labels))
+            })
+            .unwrap()
+    }
+
+    // --- several names in one read (issue #85, M6-08c) ---
 
     /// F11 (issue #623): one multi fetch returns two IDs under two
     /// names. The rows carry no name; each series takes its name and its
@@ -8401,14 +8438,14 @@ mod tests {
     fn a_multi_fetch_gives_each_id_its_own_name_and_labels() {
         let (first_id, second_id) = (Fingerprint::from_raw(7), Fingerprint::from_raw(9));
         let rows = vec![
-            multi_float_row(first_id, 0, 1.0),
-            multi_float_row(first_id, 1_000, 2.0),
-            multi_float_row(second_id, 0, 9.0),
+            float_row(first_id, 0, 1.0),
+            float_row(first_id, 1_000, 2.0),
+            float_row(second_id, 0, 9.0),
         ];
         let mut labels_by = HashMap::new();
         labels_by.insert(first_id, ("aaa".to_string(), ls(&[("job", "a")])));
         labels_by.insert(second_id, ("bbb".to_string(), ls(&[("job", "b")])));
-        let series = group_multi_rows(rows.clone(), &labels_by);
+        let series = grouped(&rows, Vec::new(), &labels_by);
         assert_eq!(series.len(), 2, "{series:?}");
         assert_eq!(series[0].fingerprint, first_id);
         assert_eq!(series[0].metric_name.as_deref(), Some("aaa"));
@@ -8419,8 +8456,8 @@ mod tests {
         assert_eq!(series[1].labels, to_promql_labels(&ls(&[("job", "b")])));
         assert_eq!(series[1].samples.len(), 1);
 
-        let hist = vec![multi_hist_row(second_id, 5)];
-        let merged = group_merged_multi_rows(rows, hist, &labels_by).unwrap();
+        let hist = vec![hist_row(second_id, 5, &single_histogram())];
+        let merged = grouped(&rows, hist, &labels_by);
         assert_eq!(merged.len(), 2, "{merged:?}");
         assert_eq!(merged[0].metric_name.as_deref(), Some("aaa"));
         assert_eq!(merged[1].metric_name.as_deref(), Some("bbb"));
@@ -8429,8 +8466,8 @@ mod tests {
     }
 
     #[test]
-    fn group_multi_rows_of_an_empty_input_is_empty() {
-        assert!(group_multi_rows(Vec::new(), &HashMap::new()).is_empty());
+    fn grouping_nothing_is_empty() {
+        assert!(grouped(&[], Vec::new(), &HashMap::new()).is_empty());
     }
 
     /// U9 (issue #623): a fingerprint the hydration found no label row for
@@ -8456,16 +8493,16 @@ mod tests {
     /// An ID with no label entry is skipped whole, including its
     /// follow-on rows, which must not attach to the preceding series.
     #[test]
-    fn group_multi_rows_skips_a_wholly_unknown_id_and_all_its_rows() {
+    fn grouping_skips_a_wholly_unknown_id_and_all_its_rows() {
         let (known, unknown) = (Fingerprint::from_raw(7), Fingerprint::from_raw(9));
         let rows = vec![
-            multi_float_row(known, 0, 1.0),
-            multi_float_row(unknown, 0, 2.0),
-            multi_float_row(unknown, 1_000, 3.0),
+            float_row(known, 0, 1.0),
+            float_row(unknown, 0, 2.0),
+            float_row(unknown, 1_000, 3.0),
         ];
         let mut labels_by = HashMap::new();
         labels_by.insert(known, ("aaa".to_string(), ls(&[("job", "a")])));
-        let series = group_multi_rows(rows, &labels_by);
+        let series = grouped(&rows, Vec::new(), &labels_by);
         assert_eq!(series.len(), 1, "unknown ID never surfaces: {series:?}");
         assert_eq!(series[0].metric_name.as_deref(), Some("aaa"));
         assert_eq!(
@@ -8675,35 +8712,6 @@ mod tests {
         HashMap::from([(Fingerprint::from_raw(fp), ls(&[("job", "a")]))])
     }
 
-    fn multi_float_row(fp: Fingerprint, at_ms: i64, value: f64) -> MultiSampleRow {
-        MultiSampleRow {
-            fingerprint: fp,
-            unix_milli: at_ms,
-            value,
-        }
-    }
-
-    fn multi_hist_row(fp: Fingerprint, at_ms: i64) -> MultiHistSampleRow {
-        let row = hist_row(fp, at_ms, &single_histogram());
-        MultiHistSampleRow {
-            fingerprint: fp,
-            unix_milli: at_ms,
-            schema: row.schema,
-            zero_threshold: row.zero_threshold,
-            zero_count: row.zero_count,
-            count: row.count,
-            sum: row.sum,
-            pos_span_offsets: row.pos_span_offsets,
-            pos_span_lengths: row.pos_span_lengths,
-            pos_bucket_deltas: row.pos_bucket_deltas,
-            neg_span_offsets: row.neg_span_offsets,
-            neg_span_lengths: row.neg_span_lengths,
-            neg_bucket_deltas: row.neg_bucket_deltas,
-            custom_values: row.custom_values,
-            counter_reset_hint: row.counter_reset_hint,
-        }
-    }
-
     fn hist_row(fp: Fingerprint, at_ms: i64, hist: &NativeHistogram) -> HistSampleRow {
         let columns = hist.to_columns().expect("to_columns");
         HistSampleRow {
@@ -8843,16 +8851,17 @@ mod tests {
     }
 
     #[test]
-    fn group_multi_rows_keeps_one_sample_per_distinct_value_at_one_millisecond() {
+    fn grouping_keeps_one_sample_per_distinct_value_at_one_millisecond() {
         let fp = Fingerprint::from_raw(1);
         let rows = vec![
-            multi_float_row(fp, 1, 5.0),
-            multi_float_row(fp, 1, 7.0),
-            multi_float_row(fp, 1, 5.0),
+            float_row(fp, 1, 5.0),
+            float_row(fp, 1, 7.0),
+            float_row(fp, 1, 5.0),
         ];
         let mut labels_by = HashMap::new();
         labels_by.insert(fp, ("m".to_string(), ls(&[("job", "a")])));
-        let series = group_multi_rows(rows, &labels_by);
+        let series = grouped(&rows, Vec::new(), &labels_by);
+        assert_eq!(series.len(), 1);
         let values: Vec<f64> = series[0].samples.iter().map(|s| s.v).collect();
         assert_eq!(values, vec![5.0, 7.0]);
     }
@@ -9021,11 +9030,11 @@ mod tests {
         let (bf, bh) = (barrier.clone(), barrier.clone());
         let float_fut = async move {
             bf.wait().await;
-            Ok::<_, ReadError>(Vec::<MultiSampleRow>::new())
+            Ok::<_, ReadError>(Vec::<SampleRow>::new())
         };
         let hist_fut = async move {
             bh.wait().await;
-            Ok::<_, ReadError>(Vec::<MultiHistSampleRow>::new())
+            Ok::<_, ReadError>(Vec::<HistSampleRow>::new())
         };
         let out = tokio::time::timeout(
             Duration::from_secs(5),
@@ -9531,8 +9540,9 @@ mod timestamp_run_cost {
         let mut out = Vec::new();
         let mut run = RunDedup::default();
         RUN_SAMPLES_EXAMINED.with(|c| c.set(0));
-        emit_timestamp_run::<SampleRow, HistSampleRow>(&mut out, 1, &floats, &[], &mut run)
-            .expect("float-only run");
+        for row in &floats {
+            run.push_float(&mut out, row.unix_milli, row.value);
+        }
         assert_eq!(out.len(), distinct, "the rule's answer is unchanged");
         (RUN_SAMPLES_EXAMINED.with(Cell::get), out.len())
     }
@@ -9708,8 +9718,9 @@ mod timestamp_run_cost {
             let mut run = RunDedup::default();
             RUN_SAMPLES_EXAMINED.with(|c| c.set(0));
             let started = std::time::Instant::now();
-            emit_timestamp_run::<SampleRow, HistSampleRow>(&mut out, 1, &floats, &[], &mut run)
-                .expect("float-only run");
+            for row in &floats {
+                run.push_float(&mut out, row.unix_milli, row.value);
+            }
             let elapsed = started.elapsed();
             println!(
                 "TIMING n={run_len} elapsed={elapsed:?} samples_examined={}",
@@ -10495,6 +10506,70 @@ mod routed_form_tests {
             routed_labels(&rows, LabelSource::Rows, given()),
             want,
             "from the rows"
+        );
+    }
+
+    /// Issue #990: a routed statement's raw rows, floats and histograms
+    /// mixed, become its series; its histogram count is kept.
+    #[test]
+    fn a_routed_statement_keeps_its_raw_rows_as_samples() {
+        let labels = set("a");
+        let raw = |arm: u8, at_ms: i64, value: f64| RoutedRow {
+            arm,
+            time_or_count: at_ms,
+            last: value,
+            hists: Vec::new(),
+            ..label_row(7, &labels)
+        };
+        let hist = super::super::rollup::HistTuple {
+            schema: 0,
+            zero_threshold: 0.,
+            zero_count: 0,
+            count: 4,
+            sum: 5.,
+            pos_span_offsets: vec![0],
+            pos_span_lengths: vec![1],
+            pos_bucket_deltas: vec![4],
+            neg_span_offsets: vec![],
+            neg_span_lengths: vec![],
+            neg_bucket_deltas: vec![],
+            custom_values: vec![],
+            counter_reset_hint: 0,
+        };
+        let mut arrived = RoutedRows::default();
+        for row in [
+            raw(4, 1, 0.),
+            raw(3, 10, 1.5),
+            RoutedRow {
+                hists: vec![hist],
+                ..raw(1, 20, 0.)
+            },
+            raw(3, 20, 2.5),
+            raw(3, 30, -0.),
+        ] {
+            arrived.push(row);
+        }
+        assert_eq!(arrived.hist_n, 1);
+        let series = arrived.raw.finish(|_| Some(("m", &labels))).unwrap();
+        assert_eq!(series.len(), 1);
+        let got: Vec<(i64, Option<u64>, f64)> = series[0]
+            .samples
+            .iter()
+            .map(|sample| {
+                (
+                    sample.t_ms,
+                    sample.h.is_none().then(|| sample.v.to_bits()),
+                    sample.h.as_ref().map_or(0., |hist| hist.count),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (10, Some(1.5f64.to_bits()), 0.),
+                (20, None, 4.),
+                (30, Some((-0.0f64).to_bits()), 0.),
+            ]
         );
     }
 

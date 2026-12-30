@@ -638,11 +638,8 @@ mod tests {
         // (c) the charged dispatch entries and the probe, each in its one
         // engine function.
         let exec = file("exec.rs");
-        for (call, owner) in [
-            ("self.dispatch.fetch_each_charged(", "fetch_each_charged"),
-            // Step 9c: a read whose rows are collected goes through it.
-            ("Vec::new();self.fetch_each_charged(", "fetch_charged"),
-        ] {
+        {
+            let (call, owner) = ("self.dispatch.fetch_each_charged(", "fetch_each_charged");
             let owners = blocks(exec, &|text_line: &str| {
                 text_line.starts_with(&format!("fn {owner}<"))
                     || text_line.starts_with(&format!("async fn {owner}<"))
@@ -738,16 +735,24 @@ mod tests {
                 }
             }
         }
-        // (g) the paired split's one predicate, called by `split_paired`.
-        let split = blocks(exec, &fn_named(&["split_paired"]));
-        let calls: Vec<usize> = (0..exec.len())
-            .filter(|&i| {
-                exec[i].contains("paired_is_hist(") && !exec[i].contains("fn paired_is_hist(")
-            })
-            .collect();
-        if calls.is_empty() || !calls.iter().all(|&i| within(&split, i)) {
+        // (g) the paired split's one predicate, called by `Grouping::paired`.
+        let mut calls = Vec::new();
+        let grouping = file("grouping.rs");
+        let owner = blocks(grouping, &fn_named(&["paired"]));
+        for (name, lines) in &files {
+            for (i, line) in lines.iter().enumerate() {
+                if line.contains("paired_is_hist(") && !line.contains("fn paired_is_hist(") {
+                    calls.push((name, i));
+                }
+            }
+        }
+        if calls.is_empty()
+            || !calls
+                .iter()
+                .all(|&(name, i)| name == "grouping.rs" && within(&owner, i))
+        {
             failures.push(format!(
-                "(g) `paired_is_hist(` at {calls:?}, want in `split_paired`"
+                "(g) `paired_is_hist(` at {calls:?}, want in `Grouping::paired`"
             ));
         }
         // (h) the copy charger, made once in the merged read before its

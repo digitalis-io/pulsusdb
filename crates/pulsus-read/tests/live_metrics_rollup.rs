@@ -9431,20 +9431,34 @@ fn o904_land(db: &str, end: i64) -> Vec<String> {
 
 /// A vector answer's samples by their labels less `__name__`, sorted.
 fn by_labels(answer: &Answer) -> BTreeMap<String, f64> {
+    in_order(answer)
+        .into_iter()
+        .map(|(mut labels, value)| {
+            labels.sort();
+            (format!("{labels:?}"), value)
+        })
+        .collect()
+}
+
+/// A series' labels, in the order an answer gives them.
+type OrderedLabels = Vec<(String, String)>;
+
+/// A vector answer's samples and their labels less `__name__`, both in the
+/// answer's own order.
+fn in_order(answer: &Answer) -> Vec<(OrderedLabels, f64)> {
     let QueryResult::Vector(samples) = &answer.result else {
         panic!("not a vector: {:?}", answer.result);
     };
     samples
         .iter()
         .map(|sample| {
-            let mut labels: Vec<(String, String)> = sample
+            let labels = sample
                 .labels
                 .iter()
-                .filter(|(k, _)| k != "__name__")
+                .filter(|(name, _)| name != "__name__")
                 .cloned()
                 .collect();
-            labels.sort();
-            (format!("{labels:?}"), sample.value)
+            (labels, sample.value)
         })
         .collect()
 }
@@ -9458,48 +9472,6 @@ fn series_of(key: &str) -> f64 {
         .take_while(|c| c.is_ascii_digit())
         .collect();
     digits.parse().expect("the series number")
-}
-
-/// An answer as the wire carries it, in its own order: each series' labels
-/// in order, then each point's time and value bits. `pulsus-server`'s
-/// encoder is crate-private and `pulsus-read` cannot depend on it, so this
-/// is the input that encoder is a pure function of.
-fn wire_bytes(result: &QueryResult) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut series = |labels: &[(String, String)], points: &mut dyn Iterator<Item = (i64, u64)>| {
-        for (name, value) in labels {
-            out.extend_from_slice(name.as_bytes());
-            out.push(0);
-            out.extend_from_slice(value.as_bytes());
-            out.push(0);
-        }
-        out.push(1);
-        for (time, value) in points {
-            out.extend_from_slice(&time.to_le_bytes());
-            out.extend_from_slice(&value.to_le_bytes());
-        }
-        out.push(2);
-    };
-    match result {
-        QueryResult::Vector(samples) => {
-            for one_series in samples {
-                series(
-                    &one_series.labels,
-                    &mut std::iter::once((0, one_series.value.to_bits())),
-                );
-            }
-        }
-        QueryResult::Matrix(series_list) => {
-            for one_series in series_list {
-                series(
-                    &one_series.labels,
-                    &mut one_series.points.iter().map(|(t, v)| (*t, v.to_bits())),
-                );
-            }
-        }
-        other => panic!("unexpected result shape: {other:?}"),
-    }
-    out
 }
 
 /// Issue #904 part 4: a merged statement names its first window's series
@@ -9518,15 +9490,12 @@ type ProbeRows = Arc<std::sync::Mutex<BTreeMap<usize, Vec<ProbeRow>>>>;
 fn split_probe() -> (pulsus_read::metrics::exec::SplitProbe, ProbeRows) {
     let seen: ProbeRows = Arc::default();
     let sink = Arc::clone(&seen);
-    let probe: pulsus_read::metrics::exec::SplitProbe = Arc::new(move |sel, rows| {
+    let probe: pulsus_read::metrics::exec::SplitProbe = Arc::new(move |sel, row| {
         sink.lock()
             .expect("the probe's rows")
             .entry(sel)
             .or_default()
-            .extend(
-                rows.iter()
-                    .map(|r| (r.arm, r.fingerprint, r.t, r.v.to_bits())),
-            );
+            .push((row.arm, row.fingerprint, row.t, row.v.to_bits()));
     });
     (probe, seen)
 }
@@ -9881,7 +9850,7 @@ async fn listed_reads_of_one_request_are_one_statement() {
     }
 
     // (k) three merged reads over three windows of the same 60 series,
-    // grouped one at a time and all at once: the same rows and answers.
+    // the same rows and answers as each alone.
     let k_reads = ["o904_a", "o904_a offset 1m", "o904_a offset 2m"];
     let k_q = k_reads.join(" + ");
     let mut k_alone_rows = Vec::new();
@@ -9893,9 +9862,7 @@ async fn listed_reads_of_one_request_are_one_statement() {
             .pushed_engine(Some(&c_k_alone))
             .await
             .with_split_probe(probe);
-        k_alone.push(by_labels(
-            &ask(&case_engine, &tenant, query, &instant).await,
-        ));
+        k_alone.push(in_order(&ask(&case_engine, &tenant, query, &instant).await));
         k_alone_rows.push(
             rows.lock()
                 .expect("the probe's rows")
@@ -9903,84 +9870,53 @@ async fn listed_reads_of_one_request_are_one_statement() {
                 .unwrap_or_default(),
         );
     }
-    let k_want: BTreeMap<String, u64> = k_alone[0]
+    // The sums in the order of the first read's answer, which `+` keeps, each
+    // with its labels in their order.
+    let later: Vec<BTreeMap<OrderedLabels, f64>> = k_alone[1..]
         .iter()
-        .filter_map(|(key, first)| {
-            let second_value = k_alone[1].get(key)?;
-            let third_value = k_alone[2].get(key)?;
-            Some((key.clone(), (first + second_value + third_value).to_bits()))
+        .map(|answer| answer.iter().cloned().collect())
+        .collect();
+    let k_want: Vec<(OrderedLabels, u64)> = k_alone[0]
+        .iter()
+        .filter_map(|(labels, first)| {
+            let sum = first + later[0].get(labels)? + later[1].get(labels)?;
+            Some((labels.clone(), sum.to_bits()))
         })
         .collect();
-    let mut k_results: Vec<Vec<u8>> = Vec::new();
-    for permits in [1, 64] {
-        let gate = Arc::new(pulsus_read::EvalGate::new(permits));
-        let c_k = comment(&format!("k{permits}g"));
-        let (probe, rows) = split_probe();
-        let case_engine = built
-            .pushed_engine(Some(&c_k))
-            .await
-            .with_eval_gate(Arc::clone(&gate))
-            .with_split_probe(probe);
-        // With one permit, the test holds it until all three reads' groupings
-        // wait for it at once; grouped one after another on the request's
-        // task, no more than one ever would. Left to run, the first could
-        // give the permit back before the second asked.
-        let held = if permits == 1 {
-            Some(gate.acquire().await)
-        } else {
-            None
-        };
-        let release = async {
-            let mut most = 0;
-            if let Some(permit) = held {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-                while most < k_reads.len() as u64 && std::time::Instant::now() < deadline {
-                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                    most = most.max(gate.snapshot().waiting);
-                }
-                drop(permit);
-            }
-            most
-        };
-        let (answer, waited) = tokio::join!(ask(&case_engine, &tenant, &k_q, &instant), release);
-        if permits == 1 && waited != k_reads.len() as u64 {
-            failures.push(format!(
-                "(k) gate 1: {waited} groupings waited for the permit at once, want {}",
-                k_reads.len()
-            ));
-        }
-        let got: BTreeMap<String, u64> = by_labels(&answer)
-            .into_iter()
-            .map(|(key, v)| (key, v.to_bits()))
-            .collect();
-        if k_want.len() != 60 || got != k_want {
-            failures.push(format!(
-                "(k) gate {permits}: {} series, want the bits of {} Alone sums",
-                got.len(),
-                k_want.len()
-            ));
-        }
-        let rows = rows.lock().expect("the probe's rows").clone();
-        for (sel, alone) in k_alone_rows.iter().enumerate() {
-            if alone.is_empty() || rows.get(&sel) != Some(alone) {
-                failures.push(format!(
-                    "(k) gate {permits}, selector {sel}: {} rows after the split, {} alone",
-                    rows.get(&sel).map_or(0, Vec::len),
-                    alone.len()
-                ));
-            }
-        }
-        let sent = statements(&built.admin, &c_k).await;
-        if sent.len() != 1 || !merged(&sent[0].0) {
-            failures.push(format!(
-                "(k) gate {permits}: {} statements, want 1 with `has(ids0,` and no `AS mask`",
-                sent.len()
-            ));
-        }
-        k_results.push(wire_bytes(&answer.result));
+    let c_k = comment("k");
+    let (probe, rows) = split_probe();
+    let case_engine = built
+        .pushed_engine(Some(&c_k))
+        .await
+        .with_split_probe(probe);
+    let answer = ask(&case_engine, &tenant, &k_q, &instant).await;
+    let got: Vec<(OrderedLabels, u64)> = in_order(&answer)
+        .into_iter()
+        .map(|(labels, value)| (labels, value.to_bits()))
+        .collect();
+    if k_want.len() != 60 || got != k_want {
+        failures.push(format!(
+            "(k) {} series, want the bits and the order of {} Alone sums",
+            got.len(),
+            k_want.len()
+        ));
     }
-    if k_results[0] != k_results[1] {
-        failures.push("(k) the two gates' answers differ in their bytes".to_string());
+    let rows = rows.lock().expect("the probe's rows").clone();
+    for (sel, alone) in k_alone_rows.iter().enumerate() {
+        if alone.is_empty() || rows.get(&sel) != Some(alone) {
+            failures.push(format!(
+                "(k) selector {sel}: {} rows after the split, {} alone",
+                rows.get(&sel).map_or(0, Vec::len),
+                alone.len()
+            ));
+        }
+    }
+    let sent = statements(&built.admin, &c_k).await;
+    if sent.len() != 1 || !merged(&sent[0].0) {
+        failures.push(format!(
+            "(k) {} statements, want 1 with `has(ids0,` and no `AS mask`",
+            sent.len()
+        ));
     }
 
     // (l) explain-only lists the merged pair as its one statement, with

@@ -13053,6 +13053,54 @@ mod split_lookup {
                     );
                 }
 
+                /// Issue #990: what a request holds with no sample read, by
+                /// how many selectors one statement reads, and by how many
+                /// statements read a level. `today` is the figure before
+                /// samples were held once.
+                #[test]
+                fn a_read_costs_little_for_each_selector_and_statement() {
+                    let listed = |k: usize| format!("m offset {}m", k + 1);
+                    let level =
+                        |k: usize| format!("max_over_time(m[12m] offset {}m)", 12 * (k + 1));
+                    let of = |count: usize, member: &dyn Fn(usize) -> String| -> &'static str {
+                        let members: Vec<String> = (0..count).map(member).collect();
+                        Box::leak(members.join(" + ").into_boxed_str())
+                    };
+                    let empty = || vec![("SELECT", Reply::Empty(paired_header()))];
+                    let level_reply = || vec![(ROUTED, level_rows(0..20))];
+                    let mut failures = Vec::new();
+                    for (query, levels, routes, selectors, statements, today) in [
+                        (of(1, &listed), false, empty(), 1, 1, 31_343),
+                        (of(2, &listed), false, empty(), 2, 1, 32_933),
+                        (of(8, &listed), false, empty(), 8, 1, 105_000),
+                        (of(64, &listed), false, empty(), 64, 1, 855_424),
+                        (of(1, &level), true, level_reply(), 1, 1, 50_002),
+                        (of(8, &level), true, level_reply(), 8, 8, 212_551),
+                        (of(64, &level), true, level_reply(), 64, 64, 2_388_050),
+                    ] {
+                        let request = Case {
+                            series: 20,
+                            cache: 100_000,
+                            levels,
+                            ..case("selectors", query, routes)
+                        };
+                        let got = held(&request, &grid());
+                        let most = today + 1_400 * statements + 550 * selectors;
+                        println!(
+                            "{selectors} selectors, {statements} statements: {}",
+                            got.peak
+                        );
+                        if got.statements as i64 != statements || got.peak > most {
+                            failures.push(format!(
+                                "{selectors} selectors: {} statements, {} bytes, want \
+                                 {statements}, at most {most}",
+                                got.statements, got.peak
+                            ));
+                        }
+                    }
+                    assert!(failures.is_empty(), "{}", failures.join("\n"));
+                }
+
                 /// **T10-2**: requests over many series and many reads hold
                 /// no more than recorded here, plain and explained, to the byte
                 /// ([`held_as`]).

@@ -1122,7 +1122,6 @@ mod tests {
         let exec = file("exec.rs");
         // Step 9c: none takes settings beside the statement that holds them.
         for (entry, takes) in [
-            ("fetch_charged", ["stmt: Statement", "meter: &mut Meter"]),
             (
                 "fetch_each_charged",
                 ["stmt: Statement", "meter: &mut Meter"],
