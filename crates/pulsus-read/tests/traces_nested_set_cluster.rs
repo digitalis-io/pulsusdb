@@ -513,6 +513,12 @@ async fn a_numbered_search_answers_over_two_shards() {
         ("{ } > { }", false, "[02, 03]"),
         ("{ } >> { }", false, "[02, 03]"),
         ("{ } << { }", false, "[01, 02]"),
+        ("{ } !>> { }", false, "[01, 04]"),
+        ("{ } !<< { }", false, "[03, 04]"),
+        ("{ } &>> { }", false, "[01, 02, 03]"),
+        ("{ } &<< { }", false, "[01, 02, 03]"),
+        ("{ } >> { } >> { }", false, "[03]"),
+        ("{ } << ({ } << { })", false, "[01, 02]"),
         ("{ nestedSetRight - nestedSetLeft = 1 }", false, "[03]"),
         ("{ span:childCount * 1s > duration }", false, "[01, 02]"),
         (

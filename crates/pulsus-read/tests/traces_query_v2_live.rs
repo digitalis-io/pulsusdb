@@ -10008,6 +10008,12 @@ async fn a_transitive_operator_answers_as_today() {
         ("{ span.a = true } &>> ({ span.b = true } || { span.c = true })", "36 2 [61, 62]; 35 4 [51, 52, 53, 54]; 31 3 [01, 02, 03]"),
         ("{ span.a = true } >> { span.b = true } | count() > 1", "31 2 [02, 03]"),
         ("{ span.a = true } << { span.b = true } | select(span.c)", ""),
+        ("{ span.a = true } >> { span.b = true } >> { span.c = true }", "35 1 [53]"),
+        ("{ span.a = true } >> ({ span.b = true } >> { span.c = true })", "35 1 [53]"),
+        ("{ span.c = true } << ({ span.b = true } << { span.a = true })", "35 1 [51]"),
+        ("{ span.a = true } &>> { span.b = true } &>> { span.c = true }", "35 4 [51, 52, 53, 54]"),
+        ("{ span.a = true } !>> { span.b = true } !>> { span.c = true }", "35 2 [53, 54]"),
+        ("({ span.a = true } >> { span.b = true }) > { span.c = true }", "35 1 [53]"),
     ]).await;
 }
 
@@ -10281,15 +10287,7 @@ async fn a_configured_bound_counts_parent_links() {
         .await;
         let mut config = engine_config();
         config.max_depth = depth;
-        // The 1,001-link climbs take 40-47 s on an idle machine, close to the
-        // shared client's 60 s timeout, and one timed out under load. Those
-        // two cases get a longer client timeout; the depth stays past 1,000
-        // so the database's own recursion limit is still exercised.
-        let mut conn = client_config(&db);
-        if depth > 1_000 {
-            conn.query_timeout = StdDuration::from_secs(300);
-        }
-        let engine = pulsus_read::TraceEngine::new(ChClient::new(conn).await.expect("connect"), config, empty_tenant());
+        let engine = pulsus_read::TraceEngine::new(ChClient::new(client_config(&db)).await.expect("connect"), config, empty_tenant());
         let plan = plan_of(&engine, &parse_query(DOWN), (base_ns, base_ns + 60_000_000_000), 20, 20);
         let routed = answer_of(&engine.search_routed(&plan).await.map(normalise_today));
         if routed != want {
@@ -10424,6 +10422,12 @@ async fn a_broad_climb_is_one_statement() {
             Ok(_) => settled_statements(&client, &db, t0).await.0,
             Err(_) => 0,
         };
+        // One climb reads the spans six times at most, whatever the depth:
+        // three times to pick the traces and three to fetch them.
+        let read = read_rows_since(&client, &db, t0).await;
+        if read > 6 * 140_000 {
+            wrong.push(format!("{query}: read {read} rows, want at most 840000"));
+        }
         if query.contains("pick") && answer_of(&routed) != "07 1 [e4]" {
             wrong.push(format!("{query}: {}, want 07 1 [e4]", answer_of(&routed)));
         }
@@ -10434,6 +10438,171 @@ async fn a_broad_climb_is_one_statement() {
     }
     drop_db(&db).await;
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Two tenants store one trace id and the same span ids; in `other` the
+/// middle span is a root, so its climb meets no `a` span (issue #1094).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_climb_reads_its_own_tenant() {
+    skip_unless_live!();
+    let base_ns = (now_ns() / 1_000_000_000) * 1_000_000_000;
+    let db = pulsus_testkit::test_db("pulsus_read_it_t1094_tenant");
+    let (db, client) = seed(db, &climb_rule_bodies(base_ns), 25, "t1094-tenant").await;
+    for table in ["spans", "traces"] {
+        let parent = if table == "spans" {
+            ", toFixedString('', 8) AS parent_span_id"
+        } else {
+            ""
+        };
+        run_bounded(
+            &client,
+            format!("INSERT INTO {table} SELECT * REPLACE('other' AS org_id{parent}) FROM {table}"),
+        )
+        .await;
+    }
+    let mut wrong = Vec::new();
+    for (tenant, query, want) in [
+        (
+            None,
+            "{ span.a = true } >> { span.b = true }",
+            "36 1 [62]; 35 1 [52]; 31 2 [02, 03]",
+        ),
+        (None, "{ span.c = true } << { span.a = true }", "35 1 [51]"),
+        (Some("other"), "{ span.a = true } >> { span.b = true }", ""),
+        (Some("other"), "{ span.c = true } << { span.a = true }", ""),
+    ] {
+        let tenant = pulsus_model::Tenant::from_header(
+            tenant.map(http::HeaderValue::from_static).as_ref(),
+            false,
+        )
+        .expect("a tenant");
+        let engine = pulsus_read::TraceEngine::new(
+            ChClient::new(client_config(&db)).await.expect("connect"),
+            engine_config(),
+            tenant.clone(),
+        );
+        let plan = plan_of(
+            &engine,
+            &parse_query(query),
+            (base_ns, base_ns + 60_000_000_000),
+            20,
+            20,
+        );
+        let got = answer_of(&engine.search_routed(&plan).await.map(normalise_today));
+        if got != want {
+            wrong.push(format!("{tenant:?} {query}: {got}, want {want}"));
+        }
+    }
+    drop_db(&db).await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Two spans with one id and different parents (`21` under `10` and under
+/// `11`): the climb follows one parent per span id, the larger.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repeated_span_id_climbs_its_larger_parent() {
+    skip_unless_live!();
+    let base_ns = (now_ns() / 1_000_000_000) * 1_000_000_000;
+    const SECOND_NS: i64 = 1_000_000_000;
+    let span = |id: u8, parent: u8, kind: i32, keys: &[&str]| {
+        span_of(
+            vec![0x3b; 16],
+            span_id_bytes(id),
+            if parent == 0 {
+                Vec::new()
+            } else {
+                span_id_bytes(parent)
+            },
+            "op",
+            kind,
+            base_ns + i64::from(id) * SECOND_NS / 10,
+            SECOND_NS / 10,
+            keys.iter().map(|key| kv(key, bool_value(true))).collect(),
+            0,
+            Vec::new(),
+            Vec::new(),
+        )
+    };
+    check_climbing(
+        "twoparents",
+        &[by_body(
+            "svc",
+            vec![
+                span(0x10, 0, 2, &["a"]),
+                span(0x11, 0, 2, &["c"]),
+                span(0x21, 0x10, 2, &[]),
+                span(0x21, 0x11, 3, &[]),
+                span(0x30, 0x21, 2, &["b"]),
+                // One id, one parent, two kinds: a call's two halves.
+                span(0x41, 0x10, 2, &["d"]),
+                span(0x41, 0x10, 3, &[]),
+                span(0x42, 0x41, 2, &["e"]),
+            ],
+        )],
+        8,
+        base_ns,
+        &[
+            ("{ span.c = true } >> { span.b = true }", "3b 1 [30]"),
+            ("{ span.b = true } << { span.c = true }", "3b 1 [11]"),
+            ("{ span.a = true } >> { span.b = true }", ""),
+            ("{ span.b = true } << { span.a = true }", ""),
+            ("{ span.a = true } >> { span.e = true }", "3b 1 [42]"),
+            ("{ span.d = true } >> { span.e = true }", "3b 1 [42]"),
+            ("{ span.e = true } << { span.a = true }", "3b 1 [10]"),
+        ],
+    )
+    .await;
+}
+
+/// A loop of 70 spans, more than the bound: a climb into it ends, and is
+/// not refused; its two ends answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_loop_longer_than_the_bound_ends_the_climb() {
+    skip_unless_live!();
+    let base_ns = (now_ns() / 1_000_000_000) * 1_000_000_000;
+    const SECOND_NS: i64 = 1_000_000_000;
+    let span = |id: u8, parent: u8, keys: &[&str]| {
+        span_of(
+            vec![0x3c; 16],
+            span_id_bytes(id),
+            if parent == 0 {
+                Vec::new()
+            } else {
+                span_id_bytes(parent)
+            },
+            "op",
+            2,
+            base_ns + i64::from(id) * SECOND_NS / 10,
+            SECOND_NS / 10,
+            keys.iter().map(|key| kv(key, bool_value(true))).collect(),
+            0,
+            Vec::new(),
+            Vec::new(),
+        )
+    };
+    let mut spans: Vec<Span> = (1..=70u8)
+        .map(|id| {
+            span(
+                id,
+                if id == 1 { 70 } else { id - 1 },
+                if id == 1 { &["a"] } else { &[] },
+            )
+        })
+        .collect();
+    spans.push(span(0x64, 70, &["b"]));
+    spans.push(span(0x65, 0, &["d"]));
+    check_climbing(
+        "longloop",
+        &[by_body("svc", spans)],
+        72,
+        base_ns,
+        &[
+            ("{ span.d = true } >> { span.b = true }", ""),
+            ("{ span.a = true } >> { span.b = true }", "3c 1 [64]"),
+            ("{ span.b = true } << { span.a = true }", "3c 1 [01]"),
+        ],
+    )
+    .await;
 }
 
 /// A two-span cycle beside a root, `81` on both sides and `82` on neither: today's walk
@@ -20040,13 +20209,9 @@ async fn a_retried_push_is_read_once() {
                 .find(|s| s.name == "search_statement")
                 .map(|s| s.sql.clone())
                 .unwrap_or_default();
-            for needle in [
-                "SELECT DISTINCT trace_id, span_id AS start",
-                "SELECT DISTINCT trace_id, span_id, parent_span_id FROM",
-            ] {
-                if !stmt.contains(needle) {
-                    wrong.push(format!("T20: the climb lacks {needle:?}"));
-                }
+            let once = "GROUP BY trace_id, span_id)";
+            if !stmt.contains(once) {
+                wrong.push(format!("T20: the climb lacks {once:?}"));
             }
             grouped_answer_of(&Ok(out))
         } else {

@@ -5844,20 +5844,53 @@ fn a_structural_statement_nests_its_reads() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Issue #1094: no form of `>>` or `<<` sends a recursive statement, and
+/// each climb groups its spans in small blocks.
+#[test]
+fn a_climb_is_not_recursive() {
+    let mut wrong = Vec::new();
+    for (query, climbs) in [
+        ("{ .a = 1 } >> { .b = 2 }", 1),
+        ("{ .a = 1 } !>> { .b = 2 }", 1),
+        ("{ .a = 1 } &>> { .b = 2 }", 2),
+        ("{ .a = 1 } << { .b = 2 }", 1),
+        ("{ .a = 1 } !<< { .b = 2 }", 1),
+        ("{ .a = 1 } &<< { .b = 2 }", 2),
+    ] {
+        let statement = compile_search_of(query).unwrap_or_else(|e| panic!("{query}: {e}"));
+        // Once in the top-K and once in the detail.
+        let small_blocks = statement
+            .sql()
+            .matches("GROUP BY trace_id\n            SETTINGS max_block_size = 256")
+            .count();
+        let got = (statement.sql().contains("RECURSIVE"), small_blocks);
+        let want = (false, 2 * climbs);
+        if got != want {
+            wrong.push(format!(
+                "{query}: (recursive, small-block groupings) {got:?}, want {want:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Issue #602 part 2b: sliced, every read inside a structural membership
-/// is keyed on the slice's candidates; whole, each reads the window.
+/// is keyed on the slice's candidates; whole, the top-K's read the window.
+/// The detail's read the returned traces alone (issue #1094).
 #[test]
 fn a_sliced_structural_statement_reads_only_its_candidates() {
     let unscoped = "FROM spans WHERE org_id = '' AND start_ns >= ";
-    let scoped = "FROM spans WHERE org_id = '' AND (intDiv(start_ns, 300000000000), trace_id) IN \
+    let scoped = "FROM spans WHERE org_id = '' AND (intDiv(start_ns, 300000000000), trace_id) IN\n\
                   (SELECT arrayJoin(arrayConcat(arrayFlatten(arrayMap((t, ks) -> arrayMap(k -> (k, t), ks), \
                   cand.1, cand.2)), cand_keys)))";
+    let scoped_returned = format!("{scoped} AND trace_id IN (SELECT arrayJoin(top.1)) AND ");
+    let returned = "FROM spans WHERE org_id = '' AND trace_id IN (SELECT arrayJoin(top.1)) AND ";
     let slice = WindowSql::start_closed_end_open(T_B1_END - 300_000_000_000, T_B1_END);
     let mut wrong = Vec::new();
     for (query, reads) in [
         (r#"{ .a = 1 } > { .b = 2 }"#, 1),
         (r#"{ .a = 1 } ~ { .b = 2 }"#, 2),
-        (r#"{ .a = 1 } >> { .b = 2 }"#, 1),
+        (r#"{ .a = 1 } >> { .b = 2 }"#, 2),
         (r#"({ .a = 1 } > { .b = 2 }) && { .c = 3 }"#, 4),
     ] {
         let parsed = pulsus_traceql::parse(query).expect("parses");
@@ -5878,14 +5911,16 @@ fn a_sliced_structural_statement_reads_only_its_candidates() {
         let got = (
             sliced.sql().matches(scoped).count(),
             sliced.sql().matches(unscoped).count(),
+            sliced.sql().matches(&scoped_returned).count(),
             whole.sql().matches(scoped).count(),
             whole.sql().matches(unscoped).count(),
+            whole.sql().matches(returned).count(),
         );
-        if got != (2 * reads, 0, 0, 2 * reads) {
+        let want = (2 * reads, 0, reads, 0, reads, reads);
+        if got != want {
             wrong.push(format!(
-                "{query}: (sliced scoped, sliced window, whole scoped, whole window) {got:?}, \
-                 want {:?}",
-                (2 * reads, 0, 0, 2 * reads)
+                "{query}: (sliced scoped, sliced window, sliced returned, whole scoped, \
+                 whole window, whole returned) {got:?}, want {want:?}"
             ));
         }
     }
