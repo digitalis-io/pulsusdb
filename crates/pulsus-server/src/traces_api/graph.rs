@@ -1,22 +1,23 @@
 //! `GET /api/traces/v1/service_graph` (issue #173, M7-E1; docs/api.md
-//! §4.5): parse the window (`params.rs`) — all **before** the pool, same
-//! discipline as `search.rs`/`metrics.rs`, so every 400-class failure
-//! resolves without ClickHouse — → `TraceEngine::service_graph` → shape the
-//! documented JSON envelope here. Thin by design: the two-level pushed-down
-//! aggregation and its 422 scan-budget throw stay in `pulsus-read`. There is
-//! no Tempo-compat alias: the interop reference has no service-graph HTTP
-//! endpoint (its panels read the edge metrics as Prometheus series), so this
-//! is a PulsusDB-native surface only.
+//! §4.5): parse the window and the optional `step` (`params.rs`) — all
+//! **before** the pool, same discipline as `search.rs`/`metrics.rs`, so
+//! every 400-class failure resolves without ClickHouse — →
+//! `TraceEngine::service_graph`, or `service_graph_steps` with a step
+//! (issue #870) → shape the documented JSON envelope here. Thin by design:
+//! the two-level pushed-down aggregation and its 422 scan-budget throw stay
+//! in `pulsus-read`. There is no Tempo-compat alias: the interop reference
+//! has no service-graph HTTP endpoint (its panels read the edge metrics as
+//! Prometheus series), so this is a PulsusDB-native surface only.
 
 use axum::Json;
 use axum::extract::{RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use serde_json::{Value, json};
 
 use pulsus_model::{Tenant, tenant_from_headers};
-use pulsus_read::{GraphStepsRow, GraphWindow, ServiceGraph};
+use pulsus_read::{GraphStepValues, GraphStepsRow, GraphWindow, ServiceGraph};
 
 use crate::app::AppState;
 
@@ -55,21 +56,84 @@ async fn graph_impl(state: AppState, tenant: Tenant, raw: &str) -> Result<Respon
         end_ns: params.end_ns,
     };
 
+    let Some(step) = params.step else {
+        let graph = with_engine(&state, &tenant, None, |engine| async move {
+            Ok(engine.service_graph(window).await?)
+        })
+        .await?;
+        return Ok((StatusCode::OK, Json(render(&graph))).into_response());
+    };
     let graph = with_engine(&state, &tenant, None, |engine| async move {
-        Ok(engine.service_graph(window).await?)
+        Ok(engine.service_graph_steps(window, step).await?)
     })
     .await?;
-    Ok((StatusCode::OK, Json(render(&graph))).into_response())
+    Ok((StatusCode::OK, Json(SteppedGraph::of(&graph))).into_response())
 }
 
-/// The stepped answer (issue #870). Not yet built.
+/// The stepped answer (issue #870), written straight to the body: its
+/// steps can number 100,000, and a [`Value`] of each costs many times its
+/// text. Fields are in the order [`render`]'s are written.
 #[derive(Serialize)]
-struct SteppedGraph;
+struct SteppedGraph<'a> {
+    edges: Vec<SteppedEdge<'a>>,
+    truncated: bool,
+}
 
-impl SteppedGraph {
-    fn of(_graph: &ServiceGraph<GraphStepsRow>) -> Self {
-        Self
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SteppedEdge<'a> {
+    client: &'a str,
+    connection_type: &'a str,
+    server: &'a str,
+    #[serde(serialize_with = "write_steps")]
+    steps: &'a [GraphStepValues],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Step {
+    calls: u64,
+    failed: u64,
+    p50_ns: f64,
+    p95_ns: f64,
+    p99_ns: f64,
+    start_ms: i64,
+}
+
+impl<'a> SteppedGraph<'a> {
+    fn of(graph: &'a ServiceGraph<GraphStepsRow>) -> Self {
+        let edges = graph.edges.iter().map(|edge| SteppedEdge {
+            client: &edge.client,
+            connection_type: &edge.conn_type,
+            server: &edge.server,
+            steps: &edge.steps,
+        });
+        Self {
+            edges: edges.collect(),
+            truncated: graph.truncated,
+        }
     }
+}
+
+fn write_steps<S: Serializer>(
+    steps: &&[GraphStepValues],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(steps.iter().map(|step| Step {
+        calls: step.calls,
+        failed: step.failed,
+        p50_ns: quantile(&step.quantiles_ns, 0),
+        p95_ns: quantile(&step.quantiles_ns, 1),
+        p99_ns: quantile(&step.quantiles_ns, 2),
+        start_ms: step.start_ms,
+    }))
+}
+
+/// `quantiles_ns` is `[p50, p95, p99]` by construction
+/// (`quantilesTDigest(0.5, 0.95, 0.99)`); read defensively so a
+/// pathologically short array can never panic the handler.
+fn quantile(quantiles_ns: &[f64], index: usize) -> f64 {
+    quantiles_ns.get(index).copied().unwrap_or(0.0)
 }
 
 /// Shapes the documented docs/api.md §4.5 envelope: one object per
@@ -82,19 +146,15 @@ fn render(graph: &ServiceGraph) -> Value {
         .edges
         .iter()
         .map(|e| {
-            // `quantiles_ns` is `[p50, p95, p99]` by construction
-            // (`quantilesTDigest(0.5, 0.95, 0.99)`); index defensively so a
-            // pathologically short array can never panic the handler.
-            let q = |i: usize| e.quantiles_ns.get(i).copied().unwrap_or(0.0);
             json!({
                 "client": e.client,
                 "server": e.server,
                 "connectionType": e.conn_type,
                 "calls": e.calls,
                 "failed": e.failed,
-                "p50Ns": q(0),
-                "p95Ns": q(1),
-                "p99Ns": q(2),
+                "p50Ns": quantile(&e.quantiles_ns, 0),
+                "p95Ns": quantile(&e.quantiles_ns, 1),
+                "p99Ns": quantile(&e.quantiles_ns, 2),
             })
         })
         .collect();
@@ -108,7 +168,7 @@ mod tests {
     use crate::app::BuildInfo;
     use crate::ingest::{MetricWriterSink, TraceWriterSink, WriterSink};
     use pulsus_config::Config;
-    use pulsus_read::{GraphEdgeRow, GraphStepValues};
+    use pulsus_read::GraphEdgeRow;
     use std::sync::Arc;
     use tokio::sync::RwLock;
 

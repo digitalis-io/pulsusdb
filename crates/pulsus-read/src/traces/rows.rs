@@ -40,8 +40,13 @@ pub struct GraphStepsRow {
     pub steps: Vec<GraphStepValues>,
 }
 
+/// The `Tuple(Int64, UInt64, UInt64, Array(Float64))` a step is read as: the
+/// client reads a nested tuple into a tuple, not into a struct.
+type GraphStepTuple = (i64, u64, u64, Vec<f64>);
+
 /// One step of a [`GraphStepsRow`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "GraphStepTuple", into = "GraphStepTuple")]
 pub struct GraphStepValues {
     /// The step's start, in Unix milliseconds.
     pub start_ms: i64,
@@ -49,6 +54,23 @@ pub struct GraphStepValues {
     pub failed: u64,
     /// `[p50, p95, p99]`, as [`GraphEdgeRow::quantiles_ns`].
     pub quantiles_ns: Vec<f64>,
+}
+
+impl From<GraphStepTuple> for GraphStepValues {
+    fn from((start_ms, calls, failed, quantiles_ns): GraphStepTuple) -> Self {
+        Self {
+            start_ms,
+            calls,
+            failed,
+            quantiles_ns,
+        }
+    }
+}
+
+impl From<GraphStepValues> for GraphStepTuple {
+    fn from(step: GraphStepValues) -> Self {
+        (step.start_ms, step.calls, step.failed, step.quantiles_ns)
+    }
 }
 
 /// The routing table's definition, the one column of

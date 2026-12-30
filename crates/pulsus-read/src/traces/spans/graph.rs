@@ -21,6 +21,10 @@
 //! A call counts only when both halves start in `[start, end)`, the rule
 //! the old ledger read kept (docs/api.md §4.5).
 //!
+//! With a [`GraphStep`] (issue #870) both sources also name the step the
+//! call's server span starts in, and the merge groups by it. The rows read
+//! are the same.
+//!
 //! Pure SQL builder: no `ChClient`, no I/O. The window is integers and the
 //! target is the database's own catalogue entry, read by
 //! [`crate::traces::exec::graph_target_from_engine`]; neither is client
@@ -46,34 +50,65 @@ pub struct GraphWindow {
     pub end_ns: i64,
 }
 
-/// The width of a stepped answer's steps (issue #870). Not yet built.
+/// The most steps, over all its edges, a stepped answer holds (docs/api.md
+/// §4.5): [`GraphStep::edge_cap`] lowers the edge cap so that the edges
+/// times the steps the window touches never pass it.
+pub const SERVICE_GRAPH_MAX_POINTS: u64 = 100_000;
+
+const NS_PER_MINUTE: i64 = 60_000_000_000;
+
+/// The width of a stepped answer's steps (issue #870): a whole number of
+/// stored minutes. Steps start at the multiples of the width counted from
+/// the Unix epoch, so every stored minute lies in exactly one step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GraphStep {
     step_ns: i64,
 }
 
 impl GraphStep {
+    /// `None` unless `step_ns` is a positive whole number of minutes.
     pub fn from_ns(step_ns: i64) -> Option<Self> {
-        Some(Self { step_ns })
+        (step_ns > 0 && step_ns % NS_PER_MINUTE == 0).then_some(Self { step_ns })
     }
 
-    pub fn edge_cap(self, _window: GraphWindow) -> u64 {
-        SERVICE_GRAPH_MAX_EDGES
+    /// The smallest step by which `window` is at most `most` steps long.
+    pub fn smallest(window: GraphWindow, most: i64) -> Self {
+        let width = i128::from(window.end_ns) - i128::from(window.start_ns);
+        let most_minutes = i128::from(most) * i128::from(NS_PER_MINUTE);
+        let minutes = ((width + most_minutes - 1) / most_minutes).max(1);
+        let step_ns = i64::try_from(minutes * i128::from(NS_PER_MINUTE));
+        Self {
+            step_ns: step_ns.unwrap_or(i64::MAX / NS_PER_MINUTE * NS_PER_MINUTE),
+        }
+    }
+
+    pub fn as_ns(self) -> i64 {
+        self.step_ns
+    }
+
+    /// The most edges an answer over `window` carries.
+    pub fn edge_cap(self, window: GraphWindow) -> u64 {
+        SERVICE_GRAPH_MAX_EDGES.min(SERVICE_GRAPH_MAX_POINTS / self.steps_in(window))
+    }
+
+    /// How many steps `window` touches, at least one.
+    fn steps_in(self, window: GraphWindow) -> u64 {
+        let first = window.start_ns.div_euclid(self.step_ns);
+        let last = (window.end_ns - 1).div_euclid(self.step_ns);
+        u64::try_from(last - first + 1).unwrap_or(1).max(1)
+    }
+
+    /// The step's start, in Unix milliseconds, of the instant `at_ns`, an
+    /// `Int64` expression in nanoseconds.
+    fn start_ms_sql(self, at_ns: &str) -> String {
+        format!(
+            "intDiv({at_ns}, {}) * {}",
+            self.step_ns,
+            self.step_ns / 1_000_000
+        )
     }
 }
 
-/// The stepped service-graph statement (issue #870). Not yet built.
-pub fn spans_graph_steps_sql(
-    tenant: &TenantTerm,
-    w: GraphWindow,
-    _step: GraphStep,
-    target: Option<&GraphTarget>,
-    max_edges: u64,
-) -> String {
-    spans_graph_sql(tenant, w, target, max_edges)
-}
-
-const NS_PER_MINUTE: i64 = 60_000_000_000;
 const NS_PER_BUCKET: i64 = 300_000_000_000;
 
 /// `x` rounded up to a whole minute.
@@ -96,11 +131,21 @@ fn bucket(x: i64) -> i64 {
 fn per_shard(
     tenant: &TenantTerm,
     w: GraphWindow,
+    step: Option<GraphStep>,
     markers: &str,
     edges: &str,
     spans: &str,
 ) -> String {
     let (s, e) = (w.start_ns, w.end_ns);
+    // A call is in the step its server span starts in.
+    let step_column = |server_start_ns: &str| {
+        step.map_or_else(String::new, |step| {
+            format!(", {} AS step", step.start_ms_sql(server_start_ns))
+        })
+    };
+    let stored_step = step_column("toInt64(toUnixTimestamp(minute)) * 1000000000");
+    let paired_step = step_column("s.6");
+    let step_key = step.map_or("", |_| ", step");
     format!(
         "{markers}\n\
         \x20    ms[1] AS first,\n\
@@ -109,7 +154,7 @@ fn per_shard(
         \x20    least({floor_e}, toInt64(toUnixTimestamp(last)) * 1000000000 + 60000000000) AS B,\n\
         \x20    if(A < B, if(A > {s}, A + 60000000000, {s}), {e}) AS h1,\n\
         \x20    if(A < B, if(B < {e}, B - 60000000000, {e}), {e}) AS t0\n\
-        SELECT client, server, conn_type, calls, failed, q\n\
+        SELECT client, server, conn_type, calls, failed, q{stored_step}\n\
         FROM {edges} FINAL\n\
         WHERE {tenant} AND conn_type IN ('rpc', 'messaging')\n\
         \x20 AND minute >= toDateTime(intDiv(A, 1000000000), 'UTC') AND minute < toDateTime(intDiv(B, 1000000000), 'UTC')\n\
@@ -117,7 +162,7 @@ fn per_shard(
         UNION ALL\n\
         SELECT c.1 AS client, s.2 AS server, if(c.3 = 3, 'rpc', 'messaging') AS conn_type,\n\
         \x20      count() AS calls, countIf(s.3 = 2 OR c.2 = 2) AS failed,\n\
-        \x20      quantilesTDigestState(0.5, 0.95, 0.99)(s.4) AS q\n\
+        \x20      quantilesTDigestState(0.5, 0.95, 0.99)(s.4) AS q{paired_step}\n\
         FROM (SELECT trace_id,\n\
         \x20            if(kind IN (3, 4) OR attrs.`zipkin%2Eshared`.:String = 'true', span_id, parent_span_id) AS k,\n\
         \x20            anyIf((service, status_code, kind, start_ns), kind IN (3, 4)) AS c,\n\
@@ -134,7 +179,7 @@ fn per_shard(
         ARRAY JOIN arrayDistinct(ss) AS s\n\
         WHERE ((c.3 = 3 AND s.5 = 2) OR (c.3 = 4 AND s.5 = 5))\n\
         \x20 AND NOT (s.6 >= A AND s.6 < B AND c.4 >= A AND c.4 < B)\n\
-        GROUP BY client, server, conn_type",
+        GROUP BY client, server, conn_type{step_key}",
         ceil_s = ceil60(s),
         floor_e = floor60(e),
         bucket_s = bucket(s),
@@ -184,12 +229,70 @@ pub fn spans_graph_sql(
     target: Option<&GraphTarget>,
     max_edges: u64,
 ) -> String {
-    let src = match target {
+    format!(
+        "SELECT client, server, conn_type, {MERGED}\n\
+        FROM {src}\n\
+        {busiest}",
+        src = source(tenant, w, None, target),
+        busiest = busiest("calls", max_edges),
+    )
+}
+
+/// The stepped service-graph statement (issue #870): [`spans_graph_sql`]'s
+/// rows merged per edge and step, then one row per edge holding its steps
+/// in order. The edges, their order and the truncation probe are
+/// [`spans_graph_sql`]'s.
+pub fn spans_graph_steps_sql(
+    tenant: &TenantTerm,
+    w: GraphWindow,
+    step: GraphStep,
+    target: Option<&GraphTarget>,
+    max_edges: u64,
+) -> String {
+    format!(
+        "SELECT client, server, conn_type,\n\
+        \x20      arraySort(x -> x.1, groupArray((step, calls, failed, quantiles_ns))) AS steps\n\
+        FROM (\n\
+        SELECT client, server, conn_type, step, {MERGED}\n\
+        FROM {src}\n\
+        GROUP BY client, server, conn_type, step\n\
+        )\n\
+        {busiest}",
+        src = source(tenant, w, Some(step), target),
+        busiest = busiest("sum(calls)", max_edges),
+    )
+}
+
+/// One row per edge, the busiest first, and one more than `max_edges` (the
+/// truncation probe). `calls` is an edge's calls over the window.
+fn busiest(calls: &str, max_edges: u64) -> String {
+    format!(
+        "GROUP BY client, server, conn_type\n\
+        ORDER BY {calls} DESC, client ASC, server ASC, conn_type ASC\n\
+        LIMIT {}",
+        max_edges + 1
+    )
+}
+
+/// The merged measures of one group of [`source`]'s rows.
+const MERGED: &str = "sum(calls) AS calls, sum(failed) AS failed,\n       \
+    CAST(quantilesTDigestMerge(0.5, 0.95, 0.99)(q) AS Array(Float64)) AS quantiles_ns";
+
+/// The rows both statements merge: [`per_shard`] on the current database, or
+/// on one replica of every shard of `target`.
+fn source(
+    tenant: &TenantTerm,
+    w: GraphWindow,
+    step: Option<GraphStep>,
+    target: Option<&GraphTarget>,
+) -> String {
+    match target {
         None => format!(
             "(\n{}\n)",
             per_shard(
                 tenant,
                 w,
+                step,
                 &local_markers("service_edges"),
                 "service_edges",
                 "spans"
@@ -203,22 +306,14 @@ pub fn spans_graph_sql(
                 per_shard(
                     tenant,
                     w,
+                    step,
                     &cluster_markers(&cluster, &edges),
                     &edges,
                     &format!("{}.spans", t.database),
                 )
             )
         }
-    };
-    format!(
-        "SELECT client, server, conn_type, sum(calls) AS calls, sum(failed) AS failed,\n\
-        \x20      CAST(quantilesTDigestMerge(0.5, 0.95, 0.99)(q) AS Array(Float64)) AS quantiles_ns\n\
-        FROM {src}\n\
-        GROUP BY client, server, conn_type\n\
-        ORDER BY calls DESC, client ASC, server ASC, conn_type ASC\n\
-        LIMIT {limit}",
-        limit = max_edges + 1,
-    )
+    }
 }
 
 /// The statement that reads the routing table's definition, the target's

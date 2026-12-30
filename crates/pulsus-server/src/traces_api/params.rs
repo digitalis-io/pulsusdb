@@ -10,7 +10,7 @@
 use thiserror::Error;
 
 use pulsus_read::traces::spans::tags::ATTR_SCOPES;
-use pulsus_read::{FetchWindow, GraphStep};
+use pulsus_read::{FetchWindow, GraphStep, GraphWindow};
 
 use super::querytext::{QueryTextError, TraceQlText, validate_traceql_query};
 
@@ -698,10 +698,7 @@ fn whole_ms(total_ns: i128) -> Option<i64> {
 /// Errors from parsing `/api/traces/v1/service_graph` request parameters
 /// (issue #173, docs/api.md §4.5) — mapped to `400` by
 /// `error::ApiError`. Same window grammar as the metrics surface (`start`/
-/// `end`/`since`), minus `q`/`step` — the service graph is a fixed
-/// aggregation over a window, with no expression and no bucketing.
-// The variants keep the names their `MetricsParamError` twins carry.
-#[allow(clippy::enum_variant_names)]
+/// `end`/`since`) and `step` spelling, with no expression.
 #[derive(Debug, Error)]
 pub(crate) enum GraphParamError {
     #[error("invalid timestamp {0:?}: expected unix seconds, unix nanoseconds, or RFC3339")]
@@ -710,15 +707,26 @@ pub(crate) enum GraphParamError {
     InvalidRange { start: i64, end: i64 },
     #[error("invalid 'since' {0:?}: expected a duration such as 90s, 1h30m, 1d or 2w")]
     InvalidSince(String),
-    #[error("invalid 'step' {0:?}")]
+    #[error(
+        "invalid 'step' {0:?}: expected a positive whole number of minutes \
+         (e.g. 60, 1m, 5m, 1h30m)"
+    )]
     InvalidStep(String),
-    #[error("step {step_ns} is under {minimum_ns}")]
+    /// A window of more than [`MAX_GRAPH_STEPS`] steps (issue #870), in the
+    /// metrics route's words.
+    #[error(
+        "step of {} is too small, minimum step for given range is {}",
+        pulsus_read::go_duration_string(*step_ns),
+        pulsus_read::go_duration_string(*minimum_ns)
+    )]
     StepTooSmall { step_ns: i64, minimum_ns: i64 },
 }
 
-/// The parsed service-graph request: just the validated window (issue
-/// #173). No expression, no step — the read is a fixed
-/// `(client, server, conn_type)` aggregation over `[start_ns, end_ns)`.
+/// The most steps a service-graph window may span (issue #870).
+const MAX_GRAPH_STEPS: i64 = 1_500;
+
+/// The parsed service-graph request: the validated window (issue #173) and,
+/// when sent, the step (issue #870).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct RawGraphParams {
     pub start_ns: i64,
@@ -726,9 +734,28 @@ pub(crate) struct RawGraphParams {
     pub step: Option<GraphStep>,
 }
 
+/// The service graph's `step`: [`parse_step_ms`]'s spelling, a whole number
+/// of minutes, and at most [`MAX_GRAPH_STEPS`] of them in the window. The
+/// smallest step a refusal names is the smallest accepted one.
+fn parse_graph_step(raw: &str, start_ns: i64, end_ns: i64) -> Result<GraphStep, GraphParamError> {
+    let step = parse_step_ms(raw)
+        .and_then(|step_ms| step_ms.checked_mul(NS_PER_MS as i64))
+        .and_then(GraphStep::from_ns)
+        .ok_or_else(|| GraphParamError::InvalidStep(raw.to_string()))?;
+    let smallest = GraphStep::smallest(GraphWindow { start_ns, end_ns }, MAX_GRAPH_STEPS);
+    if step < smallest {
+        return Err(GraphParamError::StepTooSmall {
+            step_ns: step.as_ns(),
+            minimum_ns: smallest.as_ns(),
+        });
+    }
+    Ok(step)
+}
+
 /// Parses the service-graph query string (docs/api.md §4.5): the metrics
 /// routes' window, [`parse_window`], with `now_ns` injected for
-/// testability. An invalid or inverted window is an explicit `400`.
+/// testability, then the `step` against it. An invalid or inverted window
+/// or an invalid `step` is an explicit `400`.
 pub(crate) fn parse_graph_params(
     raw: &str,
     now_ns: i64,
@@ -739,10 +766,14 @@ pub(crate) fn parse_graph_params(
         WindowFault::Since(raw) => GraphParamError::InvalidSince(raw),
         WindowFault::Range { start, end } => GraphParamError::InvalidRange { start, end },
     })?;
+    let step = get(&pairs, "step")
+        .filter(|s| !s.is_empty())
+        .map(|raw_step| parse_graph_step(raw_step, start_ns, end_ns))
+        .transpose()?;
     Ok(RawGraphParams {
         start_ns,
         end_ns,
-        step: None,
+        step,
     })
 }
 

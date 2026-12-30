@@ -321,9 +321,10 @@ pub struct SearchOutput {
 
 /// [`TraceEngine::service_graph`]'s output (issue #173): the aggregated
 /// service-graph edges, ordered `calls DESC, client ASC, server ASC`, at
-/// most [`SERVICE_GRAPH_MAX_EDGES`] of them; `truncated` is the
-/// non-silent cap indicator — `true` iff the `LIMIT cap + 1` probe row
-/// appeared (the search path's convention).
+/// most [`SERVICE_GRAPH_MAX_EDGES`] of them, or with a step (issue #870)
+/// [`GraphStep::edge_cap`]; `truncated` is the non-silent cap indicator —
+/// `true` iff the `LIMIT cap + 1` probe row appeared (the search path's
+/// convention).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServiceGraph<Edge = GraphEdgeRow> {
     pub edges: Vec<Edge>,
@@ -850,26 +851,6 @@ impl TraceEngine {
         }
     }
 
-    /// The service graph per step (issue #870). Not yet built: the edges
-    /// without their steps.
-    pub async fn service_graph_steps(
-        &self,
-        window: GraphWindow,
-        _step: GraphStep,
-    ) -> Result<ServiceGraph<GraphStepsRow>, ReadError> {
-        let whole = self.service_graph(window).await?;
-        let edges = whole.edges.into_iter().map(|edge| GraphStepsRow {
-            client: edge.client,
-            server: edge.server,
-            conn_type: edge.conn_type,
-            steps: Vec::new(),
-        });
-        Ok(ServiceGraph {
-            edges: edges.collect(),
-            truncated: whole.truncated,
-        })
-    }
-
     /// Executes the §4.5 service-graph read (issues #173 and #599): one
     /// statement over `service_edges` and `spans` (`spans::graph`) — the
     /// pairing of client and server halves and the
@@ -885,23 +866,49 @@ impl TraceEngine {
     /// dedup), so the result is byte-identical before and after
     /// `OPTIMIZE ... FINAL`.
     pub async fn service_graph(&self, window: GraphWindow) -> Result<ServiceGraph, ReadError> {
-        let cap = SERVICE_GRAPH_MAX_EDGES;
+        self.capped_graph(SERVICE_GRAPH_MAX_EDGES, |target, cap| {
+            super::spans::graph::spans_graph_sql(&self.tenant, window, target, cap)
+        })
+        .await
+    }
+
+    /// [`Self::service_graph`] with each edge's measures per `step` (issue
+    /// #870): one statement over the same rows, under the same settings.
+    pub async fn service_graph_steps(
+        &self,
+        window: GraphWindow,
+        step: GraphStep,
+    ) -> Result<ServiceGraph<GraphStepsRow>, ReadError> {
+        self.capped_graph(step.edge_cap(window), |target, cap| {
+            super::spans::graph::spans_graph_steps_sql(&self.tenant, window, step, target, cap)
+        })
+        .await
+    }
+
+    /// Runs one service-graph statement and frames at most `cap` of its
+    /// `cap + 1` edges.
+    async fn capped_graph<Edge>(
+        &self,
+        cap: u64,
+        statement: impl FnOnce(Option<&GraphTarget>, u64) -> String,
+    ) -> Result<ServiceGraph<Edge>, ReadError>
+    where
+        Edge: pulsus_clickhouse::ChRow,
+    {
         let settings = graph_settings(&self.config);
         let target = if self.config.distributed {
             Some(self.graph_target(&settings).await?)
         } else {
             None
         };
-        let sql = super::spans::graph::spans_graph_sql(&self.tenant, window, target, cap);
-        let mut edges: Vec<GraphEdgeRow> = Vec::new();
+        let sql = statement(target, cap);
+        let mut edges: Vec<Edge> = Vec::new();
         // Scoped stream (module convention): the pooled-connection lease
         // drops at return, after full consumption (≤ cap + 1 rows by the SQL
         // LIMIT).
         let mut stream = self
             .dispatch
-            .query_stream::<GraphEdgeRow, _>(&sql, &settings, |e| {
-                map_trace_read_error(e, &self.config)
-            })
+            .query_stream::<Edge, _>(&sql, &settings, |e| map_trace_read_error(e, &self.config))
             .await?;
         while let Some(row) = stream.next().await {
             edges.push(row.map_err(|e| map_trace_read_error(e, &self.config))?);

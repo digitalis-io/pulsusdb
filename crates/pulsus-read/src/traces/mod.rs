@@ -66,7 +66,8 @@ pub use rows::{
     GraphEdgeRow, GraphStepValues, GraphStepsRow, SpanNameRow, TagNameRow, TagValueRow,
 };
 pub use spans::graph::{
-    GraphStep, GraphWindow, SERVICE_GRAPH_MAX_EDGES, spans_graph_sql, spans_graph_steps_sql,
+    GraphStep, GraphWindow, SERVICE_GRAPH_MAX_EDGES, SERVICE_GRAPH_MAX_POINTS, spans_graph_sql,
+    spans_graph_steps_sql,
 };
 pub use spans::metrics::{RoutedMetricsPlan, StatementTables, plan_trace_metrics_routed};
 pub use spans::rows::{
