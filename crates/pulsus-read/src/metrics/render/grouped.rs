@@ -958,6 +958,7 @@ pub(super) fn agg_with_fact(op: RangeAggOp, told: impl std::fmt::Display) -> Str
 #[cfg(test)]
 mod tests {
     use super::super::super::grouped::{BuiltLeaves, OnHistogram, ScalarStep};
+    use super::super::super::series::tests::metrics_product;
     use super::super::stages::{FoldSql, PairSql, fold_statement};
     use super::*;
     use pulsus_promql::BinOp;
@@ -1776,6 +1777,33 @@ mod tests {
         let want = include_str!("../../../tests/golden/promql_compiler/p5c_numbers.txt");
         assert_eq!(got, want, "T-P5c-3: the statements' texts");
         assert_eq!(got.matches("\n-- ").count() + 1, 6);
+    }
+
+    /// **T-P8b2-4**: where number 0's facts begin is written once, in
+    /// `Facts`. The leaves that put a fact there, and the folds and the pair
+    /// that tell a fact's row from a step's, take it from there, so that they
+    /// can only move together.
+    #[test]
+    fn t_p8b2_4_where_the_facts_begin_is_written_once() {
+        let written = [
+            "gi = grid_n",
+            "gi >= grid_n",
+            "gi > grid_n",
+            "gi < grid_n",
+            "toUInt32(grid_n)]",
+            "toUInt32(grid_n), CAST(",
+            "0.), grid_n)]",
+            "grid_n + {",
+        ];
+        let mut found = Vec::new();
+        for (file, lines) in metrics_product() {
+            for line in &lines {
+                if written.iter().any(|by_hand| line.contains(by_hand)) {
+                    found.push(format!("{file}: {}", line.trim()));
+                }
+            }
+        }
+        assert!(found.is_empty(), "T-P8b2-4:\n{}", found.join("\n"));
     }
 
     // Issue #983 tests U1–U5: the level statement names its IDs once.
