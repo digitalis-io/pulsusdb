@@ -437,92 +437,99 @@ pub enum Arm {
     Level(super::rollup::Route),
 }
 
-/// What [`super::stage::Stage::of`] establishes for an aggregate over one
-/// selector: a leaf and a fold over it.
+/// One selector an aggregate reads, alone or on a side of a pair: what of it,
+/// at which steps, and the numbers applied to each of its values. The one
+/// place it is read from the query is `stage.rs`'s `leaf_of`.
 #[derive(Debug, Clone, PartialEq)]
-pub struct LeafShape {
-    pub op: RangeAggOp,
-    /// Step P5c: the numbers applied to each series' value before `op`.
-    pub steps: ScalarSteps,
+pub struct Leaf {
     pub value: LeafValue,
+    /// Step P5c: the numbers applied to a series' value before it is
+    /// aggregated or matched.
+    pub steps: ScalarSteps,
     pub selector: SelectorId,
     /// The selector's one concrete metric name, or `None` for a selector with
-    /// none (issue #579 part 2).
+    /// none (issue #579 part 2), which a side of a pair is not.
     pub metric_name: Option<String>,
-    pub grouping: Option<Grouping>,
-    /// The selector's grid.
-    pub grid: Grid,
     /// How far back a step's value reads: a range function's window, or the
     /// lookback.
     pub range_ms: i64,
     /// A rounded range's `asked / read` ([`range_scale`]).
     pub scale: Option<f64>,
-    /// Where the aggregated expression starts in the query
-    /// (`e.Expr.PositionRange()`), which a note about it names.
-    pub expr_pos: usize,
+    /// Its own grid (issue #989 step P7b).
+    pub grid: Grid,
     /// Part 4: the selector's arm. Issue #18 part 2a: any level (D5).
     pub arm: Arm,
 }
 
-impl LeafShape {
-    pub fn on_histogram(&self) -> OnHistogram {
-        OnHistogram::of(self.value, self.op, &self.steps, self.expr_pos)
-    }
-
+impl Leaf {
     /// Whether its series' metric name is no part of its answer: as its range
     /// function has it, or the numbers applied.
     pub fn drops_name(&self) -> bool {
-        self.value.windowed().is_some_and(PushedRangeFn::drops_name) || self.steps.drops_name()
+        let window = self.value.windowed().is_some_and(PushedRangeFn::drops_name);
+        window || self.steps.drops_name()
+    }
+
+    /// What it reads, as an explain entry says it.
+    fn told(&self) -> String {
+        let range = super::rollup::duration_text(self.range_ms);
+        let read = match self.value {
+            LeafValue::LastReading => format!("the last reading within {range}"),
+            LeafValue::Window(func) => format!("{}[{range}]", func.name()),
+        };
+        format!("{}{read}", self.steps.told())
+    }
+}
+
+/// What [`super::stage::Stage::of`] establishes for an aggregate over one
+/// selector: a leaf and a fold over it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LeafShape {
+    pub op: RangeAggOp,
+    pub grouping: Option<Grouping>,
+    pub leaf: Leaf,
+    /// Where the aggregated expression starts in the query
+    /// (`e.Expr.PositionRange()`), which a note about it names.
+    pub expr_pos: usize,
+}
+
+impl LeafShape {
+    pub fn on_histogram(&self) -> OnHistogram {
+        let leaf = &self.leaf;
+        OnHistogram::of(leaf.value, self.op, &leaf.steps, self.expr_pos)
     }
 
     /// The stages of its statement, as its explain entry begins with them,
     /// the last worked out first: `sum by (i); numbers applied: 1; rate[5m]`.
     pub fn stages(&self) -> String {
-        let grouping = self.grouping.as_ref().map_or_else(String::new, |clause| {
-            let word = if clause.without { "without" } else { "by" };
-            format!(" {word} ({})", clause.labels.join(", "))
-        });
-        let numbers = match self.steps.iter().count() {
-            0 => String::new(),
-            count => format!("; numbers applied: {count}"),
-        };
-        let range = super::rollup::duration_text(self.range_ms);
-        let leaf = match self.value {
-            LeafValue::LastReading => format!("the last reading within {range}"),
-            LeafValue::Window(func) => format!("{}[{range}]", func.name()),
-        };
-        format!("{}{grouping}{numbers}; {leaf}", self.op.name())
+        let fold = told_fold(self.op, self.grouping.as_ref());
+        format!("{fold}; {}", self.leaf.told())
     }
 }
 
-/// Issue #579 part 4: one side of a shape-C node, a pushed function of a
-/// plain concrete-name selector.
-#[derive(Debug, Clone, PartialEq)]
-pub struct JoinSide {
-    pub func: PushedRangeFn,
-    pub selector: SelectorId,
-    pub metric_name: String,
-    pub range_ms: i64,
-    /// A rounded range's `asked / read`, the evaluator's own factor
-    /// ([`range_scale`]).
-    pub scale: Option<f64>,
-    pub arm: Arm,
-    /// The side's own grid (issue #989 step P7b).
-    pub grid: Grid,
+/// An aggregation and its clause, as an explain entry says them.
+fn told_fold(op: RangeAggOp, grouping: Option<&Grouping>) -> String {
+    let clause = grouping.map_or_else(String::new, |grouping| {
+        let word = if grouping.without { "without" } else { "by" };
+        format!(" {word} ({})", grouping.labels.join(", "))
+    });
+    format!("{}{clause}", op.name())
 }
 
-/// Issue #579 part 4: shape C, an aggregation over a one-to-one `R1 op R2`.
+/// Issue #579 part 4: shape C, an aggregation over `R1 op R2`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct JoinShape {
     pub op: RangeAggOp,
     pub grouping: Option<Grouping>,
+    /// The numbers applied to a result.
+    pub steps: ScalarSteps,
+    /// The operator as the query has it: what it is called, and whether it
+    /// takes the type and the unit from its result.
+    pub operator: pulsus_promql::BinOp,
+    /// The same as the statement computes it.
     pub bin: JoinOp,
-    /// Whether the operator takes the type and the unit from its result
-    /// ([`pulsus_promql::BinOp::changes_metric_schema`]).
-    pub drops_metadata: bool,
     pub bool_modifier: bool,
-    pub lhs: JoinSide,
-    pub rhs: JoinSide,
+    pub lhs: Leaf,
+    pub rhs: Leaf,
     /// Part 5: `None` for the default matching (S3b); the node's `on`,
     /// `ignoring` and `group_*` otherwise (S3c).
     pub matching: Option<MatchSpec>,
@@ -531,7 +538,7 @@ pub struct JoinShape {
 impl JoinShape {
     /// Issue #989 step 9b-3: the operands in the order a join's sides are
     /// listed, staged and rendered in: left, then right.
-    pub fn sides(&self) -> [&JoinSide; 2] {
+    pub fn sides(&self) -> [&Leaf; 2] {
         [&self.lhs, &self.rhs]
     }
 
@@ -545,6 +552,28 @@ impl JoinShape {
             lhs
         }
     }
+
+    /// Whether its results' names are no part of its answer.
+    pub fn drops_name(&self) -> bool {
+        self.bool_modifier || self.steps.drops_name()
+    }
+
+    /// The stages of its statement, as its explain entry begins with them,
+    /// the last worked out first, then each side.
+    pub fn stages(&self) -> String {
+        let fold = told_fold(self.op, self.grouping.as_ref());
+        let modifier = if self.bool_modifier { " bool" } else { "" };
+        let matching = self
+            .matching
+            .as_ref()
+            .map_or_else(String::new, MatchSpec::told);
+        let [left, right] = self.sides().map(Leaf::told);
+        format!(
+            "{fold}; {}{}{modifier}{matching}; {left}; {right}",
+            self.steps.told(),
+            self.operator.item_type_str()
+        )
+    }
 }
 
 /// Issue #579 part 5: a C-match node's matching — `on` or `ignoring`, its
@@ -557,6 +586,17 @@ pub struct MatchSpec {
 }
 
 impl MatchSpec {
+    /// The match as an explain entry says it.
+    fn told(&self) -> String {
+        let word = if self.on { "on" } else { "ignoring" };
+        let group = match &self.group {
+            pulsus_promql::Group::OneToOne => String::new(),
+            pulsus_promql::Group::Left(copied) => format!(" group_left ({})", copied.join(", ")),
+            pulsus_promql::Group::Right(copied) => format!(" group_right ({})", copied.join(", ")),
+        };
+        format!(" {word} ({}){group}", self.labels.join(", "))
+    }
+
     /// Issue #989 step P2: the one owner of the node's orientation: under
     /// `group_right` the "one" side is the left operand, as the evaluator
     /// swaps them; otherwise the right.
@@ -570,7 +610,9 @@ impl MatchSpec {
     pub fn grouping(&self) -> Option<&Vec<String>> {
         match &self.group {
             pulsus_promql::Group::OneToOne => None,
-            pulsus_promql::Group::Left(i) | pulsus_promql::Group::Right(i) => Some(i),
+            pulsus_promql::Group::Left(copied) | pulsus_promql::Group::Right(copied) => {
+                Some(copied)
+            }
         }
     }
 }
@@ -680,6 +722,15 @@ impl ScalarSteps {
     /// Whether the evaluator drops the series' name for them.
     pub fn drops_name(&self) -> bool {
         self.iter().any(|step| step.drops_name)
+    }
+
+    /// How many there are, before what they are applied to, as an explain
+    /// entry says it; nothing for none.
+    fn told(&self) -> String {
+        match self.iter().count() {
+            0 => String::new(),
+            count => format!("numbers applied: {count}; "),
+        }
     }
 }
 
@@ -1182,22 +1233,24 @@ impl LeafShape {
     pub(super) fn for_test(grouping: Option<&Grouping>, name: Option<&str>) -> Self {
         LeafShape {
             op: RangeAggOp::Sum,
-            steps: ScalarSteps::NONE,
-            value: LeafValue::LastReading,
-            selector: 0,
-            metric_name: name.map(str::to_string),
             grouping: grouping.cloned(),
-            grid: Grid {
-                start_ms: 0,
-                step_ms: 1,
-                points: 1,
-                later_ms: Some(0),
-                one_window: true,
+            leaf: Leaf {
+                value: LeafValue::LastReading,
+                steps: ScalarSteps::NONE,
+                selector: 0,
+                metric_name: name.map(str::to_string),
+                range_ms: 300_000,
+                scale: None,
+                grid: Grid {
+                    start_ms: 0,
+                    step_ms: 1,
+                    points: 1,
+                    later_ms: Some(0),
+                    one_window: true,
+                },
+                arm: Arm::Raw,
             },
-            range_ms: 300_000,
-            scale: None,
             expr_pos: 0,
-            arm: Arm::Raw,
         }
     }
 }
@@ -1246,7 +1299,7 @@ mod tests {
         let mut plain: Vec<LeafShape> = pushed_nodes(&plan, &plan_params, on)
             .into_iter()
             .filter_map(|node| match node.kind {
-                Stage::Fold(shape) if shape.value == LeafValue::LastReading => Some(shape),
+                Stage::Fold(shape) if shape.leaf.value == LeafValue::LastReading => Some(shape),
                 Stage::Fold(_) | Stage::Join(_) => None,
             })
             .collect();
@@ -1301,7 +1354,7 @@ mod tests {
             let pushed =
                 shape(query, range_params(), true).unwrap_or_else(|| panic!("{query} declined"));
             assert_eq!(pushed.op, op, "{query}");
-            assert_eq!(pushed.metric_name.as_deref(), Some("m"), "{query}");
+            assert_eq!(pushed.leaf.metric_name.as_deref(), Some("m"), "{query}");
         }
     }
 
@@ -1373,7 +1426,7 @@ mod tests {
         let push = RangePush {
             grid,
             series: super::super::series_table::NodeSeries::One(numbering.finish()).into(),
-            drop_name: shape.drops_name(),
+            drop_name: shape.leaf.drops_name(),
             left_out: shape.on_histogram().left_out(),
         };
         let mut read = RangeRows::default();
@@ -1393,7 +1446,7 @@ mod tests {
     ) -> Result<PushedNode, PromqlError> {
         let shape = over_one(query);
         let rows = sent.into_iter().map(|(sn, points)| RunsRow { sn, points });
-        runs_answer(&shape, shape.grid, rows.collect(), cancel)
+        runs_answer(&shape, shape.leaf.grid, rows.collect(), cancel)
     }
 
     /// **T-P8a2-8**: a cancelled request ends before its groups are named, or
@@ -1445,7 +1498,7 @@ mod tests {
                 labels: Labels::new([("g".to_string(), "0".to_string())]),
                 metric_name: Some("m".to_string()),
                 drop_name: false,
-                t_ms: shape.grid.start_ms,
+                t_ms: shape.leaf.grid.start_ms,
                 v: if histogram.is_some() { 0.0 } else { 42.0 },
                 h: histogram.map(Box::new),
             };
@@ -1468,7 +1521,7 @@ mod tests {
             let mut sent = vec![(1, vec![(0, reference[0].v)])];
             let left_out = said != OnHistogram::Counted;
             if left_out {
-                let told = shape.grid.points + super::super::render::stages::NODE_HISTOGRAMS;
+                let told = shape.leaf.grid.points + super::super::render::stages::NODE_HISTOGRAMS;
                 sent.push((0, vec![(told, 1.)]));
             }
             let node = answered(&query, sent, &CancelToken::never()).expect("a node");
@@ -1570,18 +1623,21 @@ mod tests {
                     let offered = shape(&query, query_params, true)
                         .unwrap_or_else(|| panic!("{query} was declined"));
                     assert_eq!(offered.op, fold, "{query}");
-                    assert_eq!(steps_text(&offered.steps), want, "{query}");
-                    assert_eq!(offered.steps.drops_name(), drops_name, "{query}");
+                    assert_eq!(steps_text(&offered.leaf.steps), want, "{query}");
+                    assert_eq!(offered.leaf.steps.drops_name(), drops_name, "{query}");
                 }
                 let query = format!("{op} by (status) ({})", over("rate(m[5m])"));
                 let range = the_fold(nodes(&query, range_params()), &query);
-                assert_eq!((range.op, steps_text(&range.steps)), (fold, want.into()));
+                assert_eq!(
+                    (range.op, steps_text(&range.leaf.steps)),
+                    (fold, want.into())
+                );
             }
         }
         // With no number a node is what it was.
         let plain = shape("max(m)", range_params(), true).expect("eligible");
         assert_eq!(
-            (plain.op, plain.steps),
+            (plain.op, plain.leaf.steps),
             (RangeAggOp::Max, ScalarSteps::NONE)
         );
 
@@ -1615,12 +1671,8 @@ mod tests {
             ("sum(m * scalar(n))", NodeDecline::Parameter),
             ("sum(m * pi())", NodeDecline::Parameter),
             ("sum(abs(m) * 2)", NodeDecline::Function),
-            ("sum(m * 8 * n)", NodeDecline::Operator),
-            (
-                "sum((rate(m[5m]) / rate(n[5m])) * 100)",
-                NodeDecline::Operator,
-            ),
-            ("sum(rate(m[5m]) * 8 / rate(n[5m]))", NodeDecline::Operator),
+            ("sum(m * 8 * n * o)", NodeDecline::Operator),
+            ("sum(m * 8 / n % 2)", NodeDecline::Operator),
         ] {
             assert_eq!(
                 verdict_of_query(query, &[]).map(|_| ()),
@@ -1635,10 +1687,13 @@ mod tests {
         };
         let offered = shape("sum(m * step())", experimental, true).expect("eligible");
         let step_secs = experimental.step_ms as f64 / 1000.0;
-        assert_eq!(steps_text(&offered.steps), format!("Mul {step_secs:?}"));
+        assert_eq!(
+            steps_text(&offered.leaf.steps),
+            format!("Mul {step_secs:?}")
+        );
         // Outside the aggregate a number is the evaluator's.
         let outside = shape("sum(m) * 8", range_params(), true).expect("eligible");
-        assert!(outside.steps.is_empty());
+        assert!(outside.leaf.steps.is_empty());
     }
 
     /// **T-P6a-1**: `stddev`, `stdvar` and `quantile` are offered with their
@@ -1721,7 +1776,7 @@ mod tests {
     fn an_instant_query_is_a_one_point_grid() {
         let pushed = shape("max by (status) (m)", params(1_000, 1_000, 0), true).expect("eligible");
         assert_eq!(
-            pushed.grid,
+            pushed.leaf.grid,
             Grid {
                 start_ms: 1_000,
                 step_ms: 1,
@@ -1735,8 +1790,8 @@ mod tests {
     #[test]
     fn a_range_query_grid_counts_its_step_boundaries() {
         let pushed = shape("max by (status) (m)", range_params(), true).expect("eligible");
-        assert_eq!(pushed.grid.points, 241);
-        assert_eq!(pushed.grid.step_ms, 15_000);
+        assert_eq!(pushed.leaf.grid.points, 241);
+        assert_eq!(pushed.leaf.grid.step_ms, 15_000);
     }
 
     /// Criterion 8: the overflow boundary, at a request the API admits.
@@ -1901,9 +1956,9 @@ mod tests {
         assert_eq!(
             (
                 range_shape.op,
-                range_shape.value,
-                range_shape.selector,
-                range_shape.range_ms
+                range_shape.leaf.value,
+                range_shape.leaf.selector,
+                range_shape.leaf.range_ms
             ),
             (
                 RangeAggOp::Sum,
@@ -1913,17 +1968,17 @@ mod tests {
             )
         );
         assert_eq!(
-            range_shape.metric_name.as_deref(),
+            range_shape.leaf.metric_name.as_deref(),
             Some("node_cpu_seconds_total")
         );
-        assert_eq!(range_shape.grid, range_grid());
+        assert_eq!(range_shape.leaf.grid, range_grid());
         let inner = ISSUE_QUERY.find("count by (cpu)").expect("inner count");
         assert_eq!(got[1].self_pos, inner);
         let Stage::Fold(plain) = &got[1].kind else {
             panic!("the inner count is shape B: {got:?}");
         };
         assert_eq!(
-            (plain.op, plain.value, plain.selector),
+            (plain.op, plain.leaf.value, plain.leaf.selector),
             (RangeAggOp::Count, LeafValue::LastReading, 1)
         );
     }
@@ -1953,7 +2008,7 @@ mod tests {
                         panic!("{query}: {got:?}");
                     };
                     assert_eq!(
-                        (range_shape.op, range_shape.value),
+                        (range_shape.op, range_shape.leaf.value),
                         (op, LeafValue::Window(func)),
                         "{query}"
                     );
@@ -1971,7 +2026,10 @@ mod tests {
             node.kind,
             Stage::Fold(LeafShape {
                 op: RangeAggOp::Max,
-                value: LeafValue::LastReading,
+                leaf: Leaf {
+                    value: LeafValue::LastReading,
+                    ..
+                },
                 ..
             })
         )));
@@ -2000,7 +2058,7 @@ mod tests {
         let mut found = nodes(query, plan_params);
         assert_eq!(found.len(), 1, "{query}: {found:?}");
         match found.remove(0).kind {
-            Stage::Fold(shape) => (shape.grid, vec![shape.grid]),
+            Stage::Fold(shape) => (shape.leaf.grid, vec![shape.leaf.grid]),
             Stage::Join(join) => (join.grid(), join.sides().map(|side| side.grid).to_vec()),
         }
     }
@@ -2257,10 +2315,10 @@ mod tests {
                     else {
                         panic!("{query}: {got:?}");
                     };
-                    let func = range.value.windowed().expect("a range function");
+                    let func = range.leaf.value.windowed().expect("a range function");
                     assert_eq!(grid(func), (name, number), "{query}");
-                    assert_eq!(range.range_ms, 300_000, "{query}");
-                    let drops = range.drops_name();
+                    assert_eq!(range.leaf.range_ms, 300_000, "{query}");
+                    let drops = range.leaf.drops_name();
                     assert_eq!(drops, inside != "last_over_time(X)", "{query}");
                 }
                 for (query, side) in [
@@ -2277,7 +2335,16 @@ mod tests {
                     else {
                         panic!("{query}: {got:?}");
                     };
-                    assert_eq!(grid(join.sides()[side].func), (name, number), "{query}");
+                    assert_eq!(
+                        grid(
+                            join.sides()[side]
+                                .value
+                                .windowed()
+                                .expect("a range function")
+                        ),
+                        (name, number),
+                        "{query}"
+                    );
                 }
             }
         }
@@ -2359,8 +2426,8 @@ mod tests {
                 let given = match &nodes(&query, query_params)[..] {
                     [] => None,
                     [shape] => match &shape.kind {
-                        Stage::Fold(range) => range.value.windowed(),
-                        Stage::Join(join) => Some(join.rhs.func),
+                        Stage::Fold(range) => range.leaf.value.windowed(),
+                        Stage::Join(join) => join.rhs.value.windowed(),
                     },
                     other => panic!("{query}: {other:?}"),
                 };
@@ -2488,7 +2555,7 @@ mod tests {
             let got = nodes(query, plan_params);
             assert_eq!(got.len(), 1, "{query}: {got:?}");
             assert!(
-                matches!(&got[0].kind, Stage::Fold(shape) if shape.value == LeafValue::LastReading),
+                matches!(&got[0].kind, Stage::Fold(shape) if shape.leaf.value == LeafValue::LastReading),
                 "{query} is shape B: {got:?}"
             );
         }
@@ -2496,7 +2563,7 @@ mod tests {
         let got = nodes(query, plan_params);
         assert_eq!(got.len(), 1, "{query}: {got:?}");
         assert!(
-            matches!(&got[0].kind, Stage::Fold(shape) if shape.value != LeafValue::LastReading),
+            matches!(&got[0].kind, Stage::Fold(shape) if shape.leaf.value != LeafValue::LastReading),
             "{query} is shape A: {got:?}"
         );
         assert_declines(
@@ -2555,18 +2622,18 @@ mod tests {
         assert_eq!(
             (
                 join.lhs.selector,
-                join.lhs.metric_name.as_str(),
-                join.lhs.func
+                join.lhs.metric_name.as_deref(),
+                join.lhs.value
             ),
-            (0, "rx", PushedRangeFn::Rate)
+            (0, Some("rx"), LeafValue::Window(PushedRangeFn::Rate))
         );
         assert_eq!(
             (
                 join.rhs.selector,
-                join.rhs.metric_name.as_str(),
+                join.rhs.metric_name.as_deref(),
                 join.rhs.range_ms
             ),
-            (1, "tx", 300_000)
+            (1, Some("tx"), 300_000)
         );
         assert_eq!(
             (join.lhs.arm.clone(), join.rhs.arm.clone()),
@@ -2579,8 +2646,11 @@ mod tests {
         );
         assert!(join.bool_modifier);
         assert_eq!(
-            (join.lhs.func, join.rhs.func),
-            (PushedRangeFn::Irate, PushedRangeFn::Increase)
+            (join.lhs.value, join.rhs.value),
+            (
+                LeafValue::Window(PushedRangeFn::Irate),
+                LeafValue::Window(PushedRangeFn::Increase)
+            )
         );
         assert_eq!(
             (join.lhs.arm.clone(), join.rhs.arm.clone()),
@@ -2775,7 +2845,7 @@ mod tests {
     fn a_finest_level_arm_is_pushed() {
         let fine = level_arm(0, 60_000);
         match verdict_of_query("sum(rate(rx[5m]))", &[(0, fine.clone())]).map(|n| n.kind) {
-            Ok(Stage::Fold(shape)) => assert_eq!(shape.arm, fine),
+            Ok(Stage::Fold(shape)) => assert_eq!(shape.leaf.arm, fine),
             other => panic!("not shape A: {other:?}"),
         }
         let join = join_of(
@@ -2792,14 +2862,18 @@ mod tests {
     fn every_arm_is_pushable() {
         for arm in [level_arm(1, 720_000), level_arm(1, 60_000)] {
             match verdict_of_query("sum(rate(rx[1h]))", &[(0, arm.clone())]).map(|n| n.kind) {
-                Ok(Stage::Fold(shape)) => assert_eq!(shape.arm, arm, "shape A"),
+                Ok(Stage::Fold(shape)) => assert_eq!(shape.leaf.arm, arm, "shape A"),
                 other => panic!("sum(rate(rx[1h])) under {arm:?}: {other:?}"),
             }
             for side in [0, 1] {
                 let query = "sum(rate(rx[1h]) + rate(tx[1h]))";
                 match verdict_of_query(query, &[(side, arm.clone())]).map(|n| n.kind) {
-                    Ok(Stage::Join(j)) => {
-                        let carried = if side == 0 { j.lhs.arm } else { j.rhs.arm };
+                    Ok(Stage::Join(join)) => {
+                        let carried = if side == 0 {
+                            join.lhs.arm
+                        } else {
+                            join.rhs.arm
+                        };
                         assert_eq!(carried, arm, "{query}, side {side}");
                     }
                     other => panic!("{query} under {arm:?} on side {side}: {other:?}"),
@@ -2856,7 +2930,7 @@ mod tests {
         ];
         for (query, want) in cases {
             match verdict_of_query(query, &[]).map(|n| n.kind) {
-                Ok(Stage::Join(j)) => assert_eq!(j.matching, Some(want), "{query}"),
+                Ok(Stage::Join(join)) => assert_eq!(join.matching, Some(want), "{query}"),
                 other => panic!("{query}: {other:?}"),
             }
         }

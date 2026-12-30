@@ -2296,7 +2296,7 @@ impl MetricsEngine {
             plan: round.plan(cq),
             scope,
         };
-        let stages = explain.as_ref().and_then(|_| node.node.shape.stages());
+        let stages = explain.as_ref().map(|_| node.node.shape.stages());
         match self.stage_node(at, node) {
             Staging::Held(node) => {
                 if let Some(trace) = explain {
@@ -10910,7 +10910,7 @@ pub(super) mod verdict_tests {
             // A pair's operands, in order: its selectors, its two reads and
             // what is written of each.
             (product, ".sides()", &["read_selectors"]),
-            (shape, ".sides()", &["specs", "pair"]),
+            (shape, ".sides()", &["specs", "pair", "pair"]),
             // A join's side, kept until its node is staged.
             (product, "join_sides.push(", &["read_selectors"]),
             (product, ".into_lookup()", &["of"]),

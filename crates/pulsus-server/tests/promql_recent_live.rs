@@ -112,8 +112,8 @@ fn try_http(
     let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(120))).ok();
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
-    for (k, v) in headers {
-        req.push_str(&format!("{k}: {v}\r\n"));
+    for (name, value) in headers {
+        req.push_str(&format!("{name}: {value}\r\n"));
     }
     req.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
     let mut bytes = req.into_bytes();
@@ -151,11 +151,11 @@ fn try_http(
 
 fn encode(text: &str) -> String {
     let mut out = String::new();
-    for b in text.bytes() {
-        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-            out.push(b as char);
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+            out.push(byte as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            out.push_str(&format!("%{byte:02X}"));
         }
     }
     out
@@ -200,8 +200,8 @@ impl Server {
             .env("CLICKHOUSE_SERVER", live_db::ch_host())
             .env("CLICKHOUSE_HTTP_PORT", live_db::ch_http_port().to_string())
             .env("CLICKHOUSE_DB", db.name());
-        for (k, v) in env {
-            cmd.env(k, v);
+        for (name, value) in env {
+            cmd.env(name, value);
         }
         let child = cmd.spawn().expect("spawn pulsusdb");
         let mut server = Server {
@@ -238,10 +238,12 @@ impl Server {
     fn outcomes(&self) -> Vec<(String, u64)> {
         OUTCOMES
             .iter()
-            .map(|o| {
+            .map(|outcome| {
                 (
-                    o.to_string(),
-                    self.metric(&format!("pulsus_recent_requests_total{{outcome=\"{o}\"}}")),
+                    outcome.to_string(),
+                    self.metric(&format!(
+                        "pulsus_recent_requests_total{{outcome=\"{outcome}\"}}"
+                    )),
                 )
             })
             .collect()
@@ -302,16 +304,16 @@ fn remote_write(series: &[FloatSeries]) -> Vec<u8> {
             .map(|(labels, points)| TimeSeries {
                 labels: labels
                     .iter()
-                    .map(|(n, v)| Label {
-                        name: n.clone(),
-                        value: v.clone(),
+                    .map(|(name, value)| Label {
+                        name: name.clone(),
+                        value: value.clone(),
                     })
                     .collect(),
                 samples: points
                     .iter()
-                    .map(|(t, v)| Sample {
-                        value: *v,
-                        timestamp: *t,
+                    .map(|(time, value)| Sample {
+                        value: *value,
+                        timestamp: *time,
                     })
                     .collect(),
                 ..Default::default()
@@ -356,9 +358,9 @@ fn push_histogram(port: u16, labels: Vec<(String, String)>, at: i64, count: u64)
         timeseries: vec![TimeSeries {
             labels: labels
                 .iter()
-                .map(|(n, v)| Label {
-                    name: n.clone(),
-                    value: v.clone(),
+                .map(|(name, value)| Label {
+                    name: name.clone(),
+                    value: value.clone(),
                 })
                 .collect(),
             histograms: vec![Histogram {
@@ -565,7 +567,7 @@ async fn assert_pair(
     let za = statements_of(&rig.db, &query_id(&rz)).await.len();
     let aa = statements_of(&rig.db, &query_id(&ra)).await.len();
     match z_sent {
-        Some(n) => assert_eq!(za, n, "{query}: Z's statements"),
+        Some(count) => assert_eq!(za, count, "{query}: Z's statements"),
         None => assert!(za >= 1, "{query}: Z sent none"),
     }
     assert_eq!(aa, a_sent.unwrap_or(za), "{query}: A's statements");
@@ -670,6 +672,13 @@ async fn s1_an_instant_query_is_served_from_memory() {
     let rig = rig(db, a_port, z_port, &[], &[], WAIT_MS);
     let at = load_f50(&rig, &[]);
     assert_pair(&rig, S1_QUERY, at, "", "served", Some(0), Some(1)).await;
+    // Two plain readings paired: worked out in the database without the
+    // memory, and by the evaluator over the memory's samples with it.
+    let pair = "sum by (job) (100 * m / m offset 10s > 0)";
+    assert_pair(&rig, pair, at, "", "served", Some(0), Some(1)).await;
+    let paired = rig.plain.query(pair, at, "");
+    let sent = statements_of(&rig.db, &query_id(&paired)).await;
+    assert!(sent[0].contains("AS matched"), "{pair}: {sent:?}");
 }
 
 /// **S1b**: a cutting `limit` cuts the memory route's answer where it cuts
@@ -748,13 +757,13 @@ async fn s5_the_stale_marker_ends_the_series() {
     let stale: Vec<FloatSeries> = vec![(
         labels("stale_probe", &[("i", "0")]),
         (0..=8)
-            .map(|k| {
-                let value = if k == 8 {
+            .map(|step| {
+                let value = if step == 8 {
                     f64::from_bits(0x7FF0_0000_0000_0002)
                 } else {
-                    k as f64
+                    step as f64
                 };
-                (at - 40_000 + 5_000 * k, value)
+                (at - 40_000 + 5_000 * step, value)
             })
             .collect(),
     )];
@@ -984,11 +993,11 @@ impl Server {
     fn range_outcomes(&self) -> Vec<(String, u64)> {
         OUTCOMES
             .iter()
-            .map(|o| {
+            .map(|outcome| {
                 (
-                    o.to_string(),
+                    outcome.to_string(),
                     self.metric(&format!(
-                        "pulsus_recent_range_requests_total{{outcome=\"{o}\"}}"
+                        "pulsus_recent_range_requests_total{{outcome=\"{outcome}\"}}"
                     )),
                 )
             })

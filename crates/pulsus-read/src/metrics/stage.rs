@@ -10,8 +10,8 @@ use pulsus_promql::plan::{RangeSource, for_each_child};
 use pulsus_promql::{Grouping, PlanExpr, PlanParams, QueryPlan, SelectorId, SelectorSpec};
 
 use super::grouped::{
-    Arm, JoinOp, JoinShape, JoinSide, LeafShape, LeafValue, MatchSpec, PushedRangeFn, RangeAggOp,
-    RangeCall, ScalarStep, ScalarSteps, by_name, constant_of, grid_of, range_scale,
+    Arm, JoinOp, JoinShape, Leaf, LeafShape, LeafValue, MatchSpec, RangeAggOp, RangeCall,
+    ScalarStep, ScalarSteps, by_name, constant_of, grid_of, range_scale,
 };
 
 /// What the database works out for one aggregate. [`Stage::of`] is the one
@@ -22,9 +22,9 @@ use super::grouped::{
 pub enum Stage {
     /// An aggregate over one selector.
     Fold(LeafShape),
-    /// An aggregate over a pair of range functions: part 4. Boxed: each side
-    /// has its own grid (step P7b), and a node of another kind does not hold
-    /// it.
+    /// An aggregate over a pair, each side a range function or a plain
+    /// metric. Boxed: each side has its own grid (step P7b), and a node of
+    /// another kind does not hold it.
     Join(Box<JoinShape>),
 }
 
@@ -40,7 +40,7 @@ impl PushShape {
     /// The first selector under this node: shape C's left side.
     pub fn selector(&self) -> SelectorId {
         match &self.kind {
-            Stage::Fold(shape) => shape.selector,
+            Stage::Fold(shape) => shape.leaf.selector,
             Stage::Join(join) => join.lhs.selector,
         }
     }
@@ -82,8 +82,7 @@ pub enum NodeDecline {
     NameGrouping,
     /// The grid's arithmetic would overflow in the database.
     GridOverflow,
-    /// An operator no statement computes, or one between two vectors that
-    /// are not both a range function.
+    /// An operator no statement computes, or a third vector.
     Operator,
     /// `fill` in a vector match.
     Matching,
@@ -169,29 +168,114 @@ impl<'q> Asked<'q> {
     fn arm(&self, id: SelectorId) -> Arm {
         self.arms.get(&id).cloned().unwrap_or(Arm::Raw)
     }
+}
 
-    /// The plain selector a range function reads.
-    fn ranged(&self, source: &RangeSource) -> Result<Ranged<'q>, NodeDecline> {
+/// What an expression reads of a selector at each step.
+struct Read<'q> {
+    value: LeafValue,
+    selector: &'q SelectorSpec,
+    range_ms: i64,
+}
+
+/// What `expr` reads, if an aggregate over it, or over a pair of which it is
+/// a side, is worked out in the database; or why not. **No `_` arm**: what a
+/// new kind of expression is under an aggregate is said here before it
+/// compiles. A pair is no leaf.
+#[deny(clippy::wildcard_enum_match_arm)]
+fn read_of<'q>(expr: &PlanExpr, asked: &Asked<'q>) -> Result<Read<'q>, NodeDecline> {
+    if let Some(call) = RangeCall::of(expr) {
+        let (func, source) = call.parts();
+        let func = func.ok_or(NodeDecline::RangeFunction)?;
         let RangeSource::Selector(id) = source else {
             return Err(NodeDecline::Selector);
         };
-        let selector = &self.plan.selectors[*id];
-        let (metric_name, range_ms) = plain_metric_name(selector)
-            .zip(selector.range_ms)
-            .ok_or(NodeDecline::Selector)?;
-        Ok(Ranged {
+        let selector = &asked.plan.selectors[*id];
+        return Ok(Read {
+            value: LeafValue::Window(func),
             selector,
-            metric_name,
-            range_ms,
-        })
+            range_ms: selector.range_ms.ok_or(NodeDecline::Selector)?,
+        });
+    }
+    match expr {
+        PlanExpr::Selector(id) => {
+            let selector = &asked.plan.selectors[*id];
+            if selector.range_ms.is_some() {
+                return Err(NodeDecline::Selector);
+            }
+            Ok(Read {
+                value: LeafValue::LastReading,
+                selector,
+                range_ms: asked.params.lookback_ms,
+            })
+        }
+        PlanExpr::Binary {
+            scalar_operand: true,
+            ..
+        } => Err(NodeDecline::Parameter),
+        // A pair is worked out only right under an aggregate.
+        PlanExpr::Binary { .. } | PlanExpr::SetOp { .. } => Err(NodeDecline::Operator),
+        PlanExpr::Aggregate { .. } | PlanExpr::CountValues { .. } => Err(NodeDecline::Aggregation),
+        PlanExpr::Info { .. } => Err(NodeDecline::Selector),
+        PlanExpr::MathFn { .. }
+        | PlanExpr::DateFn { .. }
+        | PlanExpr::Timestamp { .. }
+        | PlanExpr::Absent { .. }
+        | PlanExpr::AbsentOverTime { .. }
+        | PlanExpr::VectorOf { .. }
+        | PlanExpr::Sort { .. }
+        | PlanExpr::SortByLabel { .. }
+        | PlanExpr::LabelReplace { .. }
+        | PlanExpr::LabelJoin { .. }
+        | PlanExpr::HistogramQuantile { .. }
+        | PlanExpr::HistogramQuantiles { .. }
+        | PlanExpr::HistogramAccessor { .. }
+        | PlanExpr::HistogramFraction { .. } => Err(NodeDecline::Function),
+        // Calls, which `RangeCall::of` has taken above.
+        PlanExpr::RangeFn { .. } | PlanExpr::OverTime { .. } | PlanExpr::OverTimeParam { .. } => {
+            Err(NodeDecline::RangeFunction)
+        }
+        // Numbers, a string and a bare range: the parser puts none of
+        // them under an aggregate.
+        PlanExpr::Scalar(_)
+        | PlanExpr::Time
+        | PlanExpr::ScalarFn { .. }
+        | PlanExpr::ScalarOf { .. }
+        | PlanExpr::StringLiteral(_)
+        | PlanExpr::RangeVector { .. } => Err(NodeDecline::Function),
     }
 }
 
-/// A plain selector under a range function.
-struct Ranged<'q> {
-    selector: &'q SelectorSpec,
-    metric_name: Option<String>,
-    range_ms: i64,
+/// The leaf `operand` is, of an aggregate alone or of a side of a pair: the
+/// one place it is decided. Its grid is given apart: one that would overflow
+/// is the last reason of all.
+fn leaf_of(operand: Operand<'_>, asked: &Asked<'_>) -> Result<Option<Leaf>, NodeDecline> {
+    let Read {
+        value,
+        selector,
+        range_ms,
+    } = read_of(operand.leaf, asked)?;
+    let metric_name = plain_metric_name(selector).ok_or(NodeDecline::Selector)?;
+    let steps = operand.steps?;
+    let Some(grid) = grid_of(selector, asked.params, range_ms) else {
+        return Ok(None);
+    };
+    let (value, scale) = match value {
+        LeafValue::Window(func) => {
+            let func = func.on(grid).ok_or(NodeDecline::RangeFunction)?;
+            (LeafValue::Window(func), range_scale(func, selector))
+        }
+        LeafValue::LastReading => (LeafValue::LastReading, None),
+    };
+    Ok(Some(Leaf {
+        value,
+        steps,
+        selector: selector.id,
+        metric_name,
+        range_ms,
+        scale,
+        grid,
+        arm: asked.arm(selector.id),
+    }))
 }
 
 impl Stage {
@@ -230,9 +314,7 @@ impl Stage {
         }
     }
 
-    /// `op` over `expr`. **No `_` arm**: what an aggregate over a new kind of
-    /// expression is, is said here before it compiles.
-    #[deny(clippy::wildcard_enum_match_arm)]
+    /// `op` over `expr`.
     fn over(
         op: RangeAggOp,
         expr: &PlanExpr,
@@ -240,167 +322,71 @@ impl Stage {
         expr_pos: usize,
         asked: &Asked<'_>,
     ) -> Result<Stage, NodeDecline> {
-        let params = asked.params;
-        let Operand { leaf, steps } = Operand::of(expr);
-        if let Some(call) = RangeCall::of(leaf) {
-            let (func, source) = call.parts();
-            let func = func.ok_or(NodeDecline::RangeFunction)?;
-            let Ranged {
-                selector,
-                metric_name,
-                range_ms,
-            } = asked.ranged(source)?;
-            // The output's name channel is the group key's, which the
-            // group's number does not carry.
-            if by_name(grouping) {
+        let operand = Operand::of(expr);
+        let PlanExpr::Binary {
+            scalar_operand: false,
+            op: operator,
+            lhs,
+            rhs,
+            bool_modifier,
+            matching,
+            group,
+            fill,
+            ..
+        } = operand.leaf
+        else {
+            let leaf = leaf_of(operand, asked)?;
+            // The output's name channel is the group key's: a range function
+            // gives no name to it.
+            let named = leaf
+                .as_ref()
+                .is_none_or(|leaf| leaf.value == LeafValue::LastReading);
+            if by_name(grouping) && !named {
                 return Err(NodeDecline::NameGrouping);
             }
-            let steps = steps?;
-            let grid = grid_of(selector, params, range_ms).ok_or(NodeDecline::GridOverflow)?;
-            let func = func.on(grid).ok_or(NodeDecline::RangeFunction)?;
             return Ok(Stage::Fold(LeafShape {
                 op,
-                steps,
-                value: LeafValue::Window(func),
-                selector: selector.id,
-                metric_name,
                 grouping: grouping.cloned(),
-                grid,
-                range_ms,
-                scale: range_scale(func, selector),
+                leaf: leaf.ok_or(NodeDecline::GridOverflow)?,
                 expr_pos,
-                arm: asked.arm(selector.id),
             }));
+        };
+        let side = |expr| {
+            let leaf = leaf_of(Operand::of(expr), asked)?;
+            match leaf {
+                // The match may be by the name, and one table holds its series.
+                Some(leaf) if leaf.metric_name.is_none() => Err(NodeDecline::Selector),
+                leaf => Ok(leaf),
+            }
+        };
+        let sides = (side(lhs)?, side(rhs)?);
+        if by_name(grouping) {
+            return Err(NodeDecline::NameGrouping);
         }
-        match leaf {
-            PlanExpr::Selector(id) => {
-                let selector = &asked.plan.selectors[*id];
-                let metric_name = plain_metric_name(selector)
-                    .filter(|_| selector.range_ms.is_none())
-                    .ok_or(NodeDecline::Selector)?;
-                let steps = steps?;
-                let range_ms = params.lookback_ms;
-                let grid = grid_of(selector, params, range_ms).ok_or(NodeDecline::GridOverflow)?;
-                Ok(Stage::Fold(LeafShape {
-                    op,
-                    steps,
-                    value: LeafValue::LastReading,
-                    selector: *id,
-                    metric_name,
-                    grouping: grouping.cloned(),
-                    grid,
-                    range_ms,
-                    scale: None,
-                    expr_pos,
-                    arm: asked.arm(*id),
-                }))
-            }
-            PlanExpr::Binary {
-                scalar_operand: true,
-                ..
-            } => Err(NodeDecline::Parameter),
-            PlanExpr::Binary {
-                op: operator,
-                lhs,
-                rhs,
-                bool_modifier,
-                matching,
-                group,
-                fill,
-                ..
-            } => {
-                // Two range functions, and no number applied to their result.
-                let (Some(lhs), Some(rhs), true) =
-                    (RangeCall::of(lhs), RangeCall::of(rhs), steps?.is_empty())
-                else {
-                    return Err(NodeDecline::Operator);
-                };
-                let ((lhs_func, lhs_source), (rhs_func, rhs_source)) = (lhs.parts(), rhs.parts());
-                let (lhs_func, rhs_func) =
-                    lhs_func.zip(rhs_func).ok_or(NodeDecline::RangeFunction)?;
-                // A side, or `None` where its grid would overflow: the last
-                // reason of all.
-                let side = |func: PushedRangeFn, source| {
-                    let Ranged {
-                        selector,
-                        metric_name,
-                        range_ms,
-                    } = asked.ranged(source)?;
-                    let metric_name = metric_name.ok_or(NodeDecline::Selector)?;
-                    let Some(grid) = grid_of(selector, params, range_ms) else {
-                        return Ok(None);
-                    };
-                    let func = func.on(grid).ok_or(NodeDecline::RangeFunction)?;
-                    Ok(Some(JoinSide {
-                        func,
-                        selector: selector.id,
-                        metric_name,
-                        range_ms,
-                        scale: range_scale(func, selector),
-                        arm: asked.arm(selector.id),
-                        grid,
-                    }))
-                };
-                let sides = (side(lhs_func, lhs_source)?, side(rhs_func, rhs_source)?);
-                if by_name(grouping) {
-                    return Err(NodeDecline::NameGrouping);
-                }
-                let bin = JoinOp::of(*operator)?;
-                if *fill != pulsus_promql::FillValues::default() {
-                    return Err(NodeDecline::Matching);
-                }
-                let (lhs, rhs) = sides.0.zip(sides.1).ok_or(NodeDecline::GridOverflow)?;
-                // `None` for the default matching.
-                let explicit = matching.on
-                    || !matching.labels.is_empty()
-                    || *group != pulsus_promql::Group::OneToOne;
-                Ok(Stage::Join(Box::new(JoinShape {
-                    op,
-                    grouping: grouping.cloned(),
-                    bin,
-                    drops_metadata: operator.changes_metric_schema(),
-                    bool_modifier: *bool_modifier,
-                    lhs,
-                    rhs,
-                    matching: explicit.then(|| MatchSpec {
-                        on: matching.on,
-                        labels: matching.labels.clone(),
-                        group: group.clone(),
-                    }),
-                })))
-            }
-            PlanExpr::Aggregate { .. } | PlanExpr::CountValues { .. } => {
-                Err(NodeDecline::Aggregation)
-            }
-            PlanExpr::SetOp { .. } => Err(NodeDecline::Operator),
-            PlanExpr::Info { .. } => Err(NodeDecline::Selector),
-            PlanExpr::MathFn { .. }
-            | PlanExpr::DateFn { .. }
-            | PlanExpr::Timestamp { .. }
-            | PlanExpr::Absent { .. }
-            | PlanExpr::AbsentOverTime { .. }
-            | PlanExpr::VectorOf { .. }
-            | PlanExpr::Sort { .. }
-            | PlanExpr::SortByLabel { .. }
-            | PlanExpr::LabelReplace { .. }
-            | PlanExpr::LabelJoin { .. }
-            | PlanExpr::HistogramQuantile { .. }
-            | PlanExpr::HistogramQuantiles { .. }
-            | PlanExpr::HistogramAccessor { .. }
-            | PlanExpr::HistogramFraction { .. } => Err(NodeDecline::Function),
-            // Calls, which `RangeCall::of` has taken above.
-            PlanExpr::RangeFn { .. }
-            | PlanExpr::OverTime { .. }
-            | PlanExpr::OverTimeParam { .. } => Err(NodeDecline::RangeFunction),
-            // Numbers, a string and a bare range: the parser puts none of
-            // them under an aggregate.
-            PlanExpr::Scalar(_)
-            | PlanExpr::Time
-            | PlanExpr::ScalarFn { .. }
-            | PlanExpr::ScalarOf { .. }
-            | PlanExpr::StringLiteral(_)
-            | PlanExpr::RangeVector { .. } => Err(NodeDecline::Function),
+        let bin = JoinOp::of(*operator)?;
+        let steps = operand.steps?;
+        if *fill != pulsus_promql::FillValues::default() {
+            return Err(NodeDecline::Matching);
         }
+        let (lhs, rhs) = sides.0.zip(sides.1).ok_or(NodeDecline::GridOverflow)?;
+        // `None` for the default matching.
+        let explicit =
+            matching.on || !matching.labels.is_empty() || *group != pulsus_promql::Group::OneToOne;
+        Ok(Stage::Join(Box::new(JoinShape {
+            op,
+            grouping: grouping.cloned(),
+            steps,
+            bin,
+            operator: *operator,
+            bool_modifier: *bool_modifier,
+            lhs,
+            rhs,
+            matching: explicit.then(|| MatchSpec {
+                on: matching.on,
+                labels: matching.labels.clone(),
+                group: group.clone(),
+            }),
+        })))
     }
 }
 
@@ -485,7 +471,7 @@ mod tests {
         node_verdicts(&plan, &plan.params, true, arms)
             .into_iter()
             .map(|verdict| match verdict.map(|node| node.kind) {
-                Ok(Stage::Fold(shape)) => match shape.value {
+                Ok(Stage::Fold(shape)) => match shape.leaf.value {
                     LeafValue::Window(_) => "range".to_string(),
                     LeafValue::LastReading => "plain".to_string(),
                 },
@@ -493,6 +479,45 @@ mod tests {
                 Err(refused) => format!("{:?}", refused.why),
             })
             .collect()
+    }
+
+    /// **T-P8b2-3**: an explain entry says every part of a pair: the fold and
+    /// its clause, the numbers, the operator, `bool`, the match, each side.
+    #[test]
+    fn t_p8b2_3_an_explain_entry_says_every_part_of_a_pair() {
+        const LAST: &str = "the last reading within 5m";
+        for (query, want) in [
+            ("sum(m / n)", format!("sum; /; {LAST}; {LAST}")),
+            (
+                "max without (i) (m > bool ignoring (a, b) group_right (c) n)",
+                format!("max without (i); > bool ignoring (a, b) group_right (c); {LAST}; {LAST}"),
+            ),
+            (
+                "count(m == bool n)",
+                format!("count; == bool; {LAST}; {LAST}"),
+            ),
+            (
+                "count(rate(m[10m]) != on (i) n)",
+                format!("count; != on (i); rate[10m]; {LAST}"),
+            ),
+            (
+                "sum by (i) (m - on () group_left () (2 * n / 3) > 1)",
+                format!(
+                    "sum by (i); numbers applied: 1; - on () group_left (); {LAST}; numbers applied: 2; {LAST}"
+                ),
+            ),
+        ] {
+            let expr = pulsus_promql::parse(query).expect("parses");
+            let plan = pulsus_promql::plan(&expr, asked_at(END - HOUR, 60_000)).expect("plans");
+            let told: Vec<String> = node_verdicts(&plan, &plan.params, true, &HashMap::new())
+                .into_iter()
+                .map(|verdict| match verdict.map(|node| node.kind) {
+                    Ok(Stage::Join(pair)) => pair.stages(),
+                    _ => panic!("{query}: no pair"),
+                })
+                .collect();
+            assert_eq!(told, [want], "{query}");
+        }
     }
 
     /// The kind of each aggregate's operand under `parent`.
@@ -549,7 +574,8 @@ mod tests {
                 "sum(rate(m[5m]) / first_over_time(n[5m]))",
                 &["RangeFunction"],
             ),
-            ("sum(max_over_time(m[5m]) / n)", &["Operator"]),
+            ("sum(max_over_time(m[5m]) / n)", &["join"]),
+            ("sum(n - mad_over_time(m[5m]))", &["RangeFunction"]),
             // A function.
             ("sum(abs(m))", &["Function"]),
             ("sum(abs(m) * 8)", &["Function"]),
@@ -575,12 +601,40 @@ mod tests {
             // An operator, or what it stands between.
             ("sum(m % 2)", &["Operator"]),
             ("sum(rate(m[5m]) ^ rate(n[5m]))", &["Operator"]),
-            ("sum(m / n)", &["Operator"]),
-            ("sum(rate(m[5m]) / n)", &["Operator"]),
-            ("sum((rate(m[5m]) / rate(n[5m])) * 100)", &["Operator"]),
+            // Two results, of either kind, and numbers on a side and on both.
+            ("sum(m / n)", &["join"]),
+            ("sum(rate(m[5m]) / n)", &["join"]),
+            ("sum((rate(m[5m]) / rate(n[5m])) * 100)", &["join"]),
+            ("count(100 * m / (n > 0) > bool 90)", &["join"]),
+            ("sum(-m / n)", &["join"]),
+            ("sum(m + n + o)", &["Operator"]),
+            ("sum(m + (n + o))", &["Operator"]),
+            ("sum(m / n % 2)", &["Operator"]),
+            ("sum(m % 2 / n)", &["Operator"]),
+            ("sum(m ^ n)", &["Operator"]),
+            ("sum(m / scalar(n))", &["Parameter"]),
+            ("sum(m / (n * scalar(o)))", &["Parameter"]),
+            ("sum(time() - m / n)", &["Parameter"]),
+            ("sum(abs(m) / n)", &["Function"]),
+            ("sum(m / abs(n))", &["Function"]),
+            ("sum(abs(m / n))", &["Function"]),
+            (r#"sum({job="x"} / n)"#, &["Selector"]),
+            (r#"sum(m / {__name__=~"n|o"})"#, &["Selector"]),
+            ("sum(m / (n offset 5m))", &["join"]),
+            ("sum by (__name__) (m / n)", &["NameGrouping"]),
+            // Two reasons: the leaf's first.
+            ("sum by (__name__) (rate(m[5m]) % 2)", &["Operator"]),
+            ("sum(m / fill(0) n)", &["Matching"]),
+            ("sum(m / fill_left(0) n)", &["Matching"]),
+            ("sum(m / fill_right(0) n)", &["Matching"]),
+            ("sum(m atan2 n)", &["Operator"]),
+            ("sum(clamp_max(m / n, 1))", &["Function"]),
+            ("sum(sum by (i) (m) / n)", &["Aggregation", "plain"]),
+            ("topk(5, m / n)", &["Aggregation"]),
+            ("sum(rate(m[5m] smoothed) / n)", &["Selector"]),
             ("sum(m or n)", &["Operator"]),
             ("sum(m unless n)", &["Operator"]),
-            ("sum(m / on() group_left sum(n))", &["Operator", "plain"]),
+            ("sum(m / on() group_left sum(n))", &["Aggregation", "plain"]),
             ("sum(rate(m[5m]) + fill(0) rate(n[5m]))", &["Matching"]),
             // A number not worked out beforehand.
             ("sum(m * time())", &["Parameter"]),
@@ -602,7 +656,7 @@ mod tests {
             ("max_over_time(sum(m)[10m:1m])", &["Selector"]),
             ("rate(sum(rate(m[5m]))[10m:1m])", &["Selector"]),
             ("quantile_over_time(0.9, sum(m)[10m:1m])", &["Selector"]),
-            ("absent_over_time(sum(m / n)[10m:1m])", &["Operator"]),
+            ("absent_over_time(sum(m / n)[10m:1m])", &["Selector"]),
             (
                 "sum(max_over_time(topk(1, sum(m))[10m:1m]))",
                 &["Selector", "Aggregation", "Selector"],

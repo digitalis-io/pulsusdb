@@ -1,6 +1,8 @@
 //! Issue #989 step 6.3b: the tenant's SQL literal and the table reads
 //! that carry it, the only producers of a table read inside `render`.
 
+use super::routed::NONE_COUNTED;
+
 /// Issue #635 part 4: a [`pulsus_model::Tenant`] as SQL. The tenant
 /// reaches a statement only through [`TenantSql::sql_literal`].
 pub trait TenantSql {
@@ -177,7 +179,7 @@ pub(crate) fn level_rows(
     std::fmt::from_fn(move |f| {
         write!(
             f,
-            "kind = 0 AND {org} AND t_end > {lo} AND t_end <= {hi} AND {set} AND hist_n = 0"
+            "kind = 0 AND {org} AND t_end > {lo} AND t_end <= {hi} AND {set} AND {NONE_COUNTED}"
         )
     })
 }
@@ -190,7 +192,7 @@ pub(crate) fn level_markers(lo: i64, markers_hi: i64) -> impl std::fmt::Display 
     std::fmt::from_fn(move |f| {
         write!(
             f,
-            "{SHARED_MARKERS} AND t_end > {lo} AND t_last < {markers_hi} AND hist_n = 0"
+            "{SHARED_MARKERS} AND t_end > {lo} AND t_last < {markers_hi} AND {NONE_COUNTED}"
         )
     })
 }
@@ -258,8 +260,8 @@ mod tests {
         let long = "a".repeat(pulsus_model::MAX_TENANT_BYTES);
         let mut failures = Vec::new();
         for org in ["", "t2", "a.b-c_9", long.as_str()] {
-            let t = tenant(org);
-            if !TenantLit::is_of(&TenantLit::of(&t).0, &t) {
+            let named = tenant(org);
+            if !TenantLit::is_of(&TenantLit::of(&named).0, &named) {
                 failures.push(format!("`{org}`: its own literal is not its"));
             }
         }

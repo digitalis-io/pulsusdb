@@ -442,7 +442,7 @@ charge 1
 explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [a45ad8df6222b987] Some("the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [a45ad8df6222b987] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans f2741d72760c36a6
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (1, 0)
@@ -453,7 +453,7 @@ explain-only
   listed 5495 27f0f1b99ebf7d7f "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [a45ad8df6222b987] Some("the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [a45ad8df6222b987] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans f2741d72760c36a6
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (0, 0)
@@ -466,7 +466,7 @@ charge 1
 explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [2157d3981a95872c] Some("the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [2157d3981a95872c] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans f2741d72760c36a6
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (1, 0)
@@ -477,7 +477,7 @@ explain-only
   listed 5499 22c5592ce06d3cc7 "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [2157d3981a95872c] Some("the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [2157d3981a95872c] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans f2741d72760c36a6
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (0, 0)
@@ -527,7 +527,7 @@ explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, item
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
   stage series_resolution [label cache: 2 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-  stage pushed_aggregate [030395aaffa32df6] Some("the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [030395aaffa32df6] Some("sum; / on (job); rate[12m]; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup true started true plans 5319210a0fc63fb6
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (1, 0)
@@ -541,7 +541,7 @@ explain-only
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
   stage series_resolution [label cache: 2 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-  stage pushed_aggregate [030395aaffa32df6] Some("the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [030395aaffa32df6] Some("sum; / on (job); rate[12m]; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (0, 0)
@@ -557,7 +557,7 @@ explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, item
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
   stage series_resolution [label cache: 2 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-  stage pushed_aggregate [73b4e59c84e59e28] Some("the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [73b4e59c84e59e28] Some("sum; / on (job); rate[12m]; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup true started true plans 5319210a0fc63fb6
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (1, 0)
@@ -571,7 +571,7 @@ explain-only
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
   stage series_resolution [label cache: 2 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
-  stage pushed_aggregate [73b4e59c84e59e28] Some("the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [73b4e59c84e59e28] Some("sum; / on (job); rate[12m]; rate[12m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (0, 0)
@@ -767,7 +767,7 @@ explained ["[] [(19af16e2980, 401c000000000000)]", "[(\"i\", \"200\")] [(19af163
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage pushed_aggregate [3000263473967e71] Some("max by (i); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (2 rows)")
-  stage pushed_aggregate [a45ad8df6222b987] Some("the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [a45ad8df6222b987] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (2, 0)
@@ -781,7 +781,7 @@ explain-only
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage pushed_aggregate [3000263473967e71] Some("max by (i); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (2 rows)")
-  stage pushed_aggregate [a45ad8df6222b987] Some("the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [a45ad8df6222b987] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (0, 0)
@@ -797,7 +797,7 @@ explained ["[] [(19af16e2980, 401c000000000000)]", "[(\"i\", \"200\")] [(19af163
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage pushed_aggregate [fe924e11e2d41c8b] Some("max by (i); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (2 rows)")
-  stage pushed_aggregate [2157d3981a95872c] Some("the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [2157d3981a95872c] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (2, 0)
@@ -811,7 +811,7 @@ explain-only
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage pushed_aggregate [fe924e11e2d41c8b] Some("max by (i); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (2 rows)")
-  stage pushed_aggregate [2157d3981a95872c] Some("the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [2157d3981a95872c] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (0, 0)
@@ -827,7 +827,7 @@ explained ["[] [(19af16e2980, 401c000000000000)]", "[(\"i\", \"200\")] [(19af163
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage pushed_aggregate [3000263473967e71] Some("max by (i); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (2 rows)")
-  stage pushed_aggregate [a45ad8df6222b987] Some("the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [a45ad8df6222b987] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (2, 0)
@@ -841,7 +841,7 @@ explain-only
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage pushed_aggregate [3000263473967e71] Some("max by (i); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (2 rows)")
-  stage pushed_aggregate [a45ad8df6222b987] Some("the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [a45ad8df6222b987] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (0, 0)
@@ -857,7 +857,7 @@ explained ["[] [(19af16e2980, 401c000000000000)]", "[(\"i\", \"200\")] [(19af163
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage pushed_aggregate [fe924e11e2d41c8b] Some("max by (i); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (2 rows)")
-  stage pushed_aggregate [2157d3981a95872c] Some("the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [2157d3981a95872c] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (2, 0)
@@ -871,7 +871,7 @@ explain-only
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage pushed_aggregate [fe924e11e2d41c8b] Some("max by (i); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (2 rows)")
-  stage pushed_aggregate [2157d3981a95872c] Some("the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [2157d3981a95872c] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (0, 0)
@@ -891,7 +891,7 @@ explain-only
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage pushed_aggregate [3000263473967e71] Some("max by (i); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (2 rows)")
-  stage pushed_aggregate [a45ad8df6222b987] Some("the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [a45ad8df6222b987] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (0, 0)
@@ -911,7 +911,7 @@ explain-only
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage pushed_aggregate [fe924e11e2d41c8b] Some("max by (i); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (2 rows)")
-  stage pushed_aggregate [2157d3981a95872c] Some("the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [2157d3981a95872c] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 5d49d8a8074b364e
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (0, 0)
@@ -930,8 +930,8 @@ explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, item
   stage pushed_aggregate [fc0a4f3515194a8e] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (2 rows)")
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [a45ad8df6222b987] Some("the series are sent beside the statement as an external table: ids_lhs (4 rows)")
-  stage pushed_aggregate [6a5b4cf0c0de4d05] Some("the series are sent beside the statement as external tables: ids_lhs (2 rows), ids_rhs (2 rows)")
+  stage pushed_aggregate [a45ad8df6222b987] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [6a5b4cf0c0de4d05] Some("sum; * on (job); irate[5m]; rate[5m]; the series are sent beside the statement as external tables: ids_lhs (2 rows), ids_rhs (2 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans d134ccf5134066e7
   undetermined node 42: its selectors are read again if this statement's rows decline it
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -950,8 +950,8 @@ explain-only
   stage pushed_aggregate [fc0a4f3515194a8e] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (2 rows)")
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [a45ad8df6222b987] Some("the series are sent beside the statement as an external table: ids_lhs (4 rows)")
-  stage pushed_aggregate [6a5b4cf0c0de4d05] Some("the series are sent beside the statement as external tables: ids_lhs (2 rows), ids_rhs (2 rows)")
+  stage pushed_aggregate [a45ad8df6222b987] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [6a5b4cf0c0de4d05] Some("sum; * on (job); irate[5m]; rate[5m]; the series are sent beside the statement as external tables: ids_lhs (2 rows), ids_rhs (2 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans d134ccf5134066e7
   undetermined node 42: its selectors are read again if this statement's rows decline it
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -972,8 +972,8 @@ explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, item
   stage pushed_aggregate [70046c1da60dd939] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (2 rows)")
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [2157d3981a95872c] Some("the series are sent beside the statement as an external table: ids_lhs (4 rows)")
-  stage pushed_aggregate [3859a42a42f12b83] Some("the series are sent beside the statement as external tables: ids_lhs (2 rows), ids_rhs (2 rows)")
+  stage pushed_aggregate [2157d3981a95872c] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [3859a42a42f12b83] Some("sum; * on (job); irate[5m]; rate[5m]; the series are sent beside the statement as external tables: ids_lhs (2 rows), ids_rhs (2 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans d134ccf5134066e7
   undetermined node 42: its selectors are read again if this statement's rows decline it
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -992,8 +992,8 @@ explain-only
   stage pushed_aggregate [70046c1da60dd939] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (2 rows)")
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [2157d3981a95872c] Some("the series are sent beside the statement as an external table: ids_lhs (4 rows)")
-  stage pushed_aggregate [3859a42a42f12b83] Some("the series are sent beside the statement as external tables: ids_lhs (2 rows), ids_rhs (2 rows)")
+  stage pushed_aggregate [2157d3981a95872c] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [3859a42a42f12b83] Some("sum; * on (job); irate[5m]; rate[5m]; the series are sent beside the statement as external tables: ids_lhs (2 rows), ids_rhs (2 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans d134ccf5134066e7
   undetermined node 42: its selectors are read again if this statement's rows decline it
   undetermined node 0: its selectors are read again if this statement's rows decline it

@@ -981,6 +981,8 @@ mod tests {
             let paired = stages::FoldSql {
                 pair: Some(stages::PairSql {
                     second: leaf,
+                    sides: [&ScalarSteps::NONE; 2],
+                    steps: &ScalarSteps::NONE,
                     op: crate::metrics::grouped::JoinOp::of(pulsus_promql::BinOp::Add)
                         .expect("a pushed operator"),
                     bool_modifier: false,
@@ -1728,6 +1730,8 @@ mod tests {
                                                     &stages::FoldSql {
                                                         pair: Some(stages::PairSql {
                                                             second,
+                                                            sides: [&ScalarSteps::NONE; 2],
+                                                            steps: &ScalarSteps::NONE,
                                                             op:
                                                                 crate::metrics::grouped::JoinOp::of(
                                                                     bin,
@@ -2760,6 +2764,8 @@ mod tests {
             // Step P8a2: PromQL's names, for the stages an entry begins with.
             ("grouped.rs", "name"),
             ("grouped.rs", "stages"),
+            ("grouped.rs", "told"),
+            ("grouped.rs", "told_fold"),
             ("shape.rs", "stages"),
             // A pushed join's operator token, as `compile.rs`' `bin_op_name`.
             ("grouped.rs", "sql"),

@@ -67,6 +67,7 @@ static DB_Q14: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read
 static DB_Q15: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_q15");
 static DB_Q18: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_q18");
 static DB_P8B: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_p8b");
+static DB_P8B2: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_p8b2");
 static DB_W904: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_w904");
 static DB_O904: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_o904");
 
@@ -7345,9 +7346,40 @@ async fn t_p8d_1_one_window_at_a_level_ends_where_the_level_does() {
     }
     asks.push((
         "sum(last_over_time(clock[3h] @ NOW) - last_over_time(clock[3h]))".to_string(),
-        six,
+        six.clone(),
         every(|hours| Told::Clock((18 - hours) * 3_600 - 480)),
     ));
+    // Step P8b2: a plain metric in a pair ends its own window too, and beside
+    // one that moves with the steps those past the built time have no value.
+    let ends = |back: i64| (18 * 3_600 - back) as f64;
+    for (query, told) in [
+        (
+            "sum(clock @ NOW / clock @ NOW offset 10m)",
+            ends(480) / ends(600),
+        ),
+        ("sum(rate(c[10m] @ NOW) / (one @ NOW))", 100.0),
+    ] {
+        let steps = every(|_| Told::Nothing).into_iter();
+        let steps = steps.map(|(time, _)| (time, number(told)));
+        asks.push((query.to_string(), six.clone(), steps.collect()));
+    }
+    let to_now = (0..=4).rev().map(|ago| match ago {
+        0 => (now, Told::Nothing),
+        _ => (now - ago * HOUR, number(ends(ago * 3_600) / ends(480))),
+    });
+    asks.push((
+        "sum(clock / clock @ NOW)".to_string(),
+        steps(now - 4 * HOUR, now, HOUR),
+        to_now.collect(),
+    ));
+    // One step, in the bucket after the last one built, and an hour before.
+    for (time, told) in [(now - lag + MIN, Told::Nothing), (now - HOUR, number(1.0))] {
+        asks.push((
+            "sum(clock / clock)".to_string(),
+            steps(time, time + 4 * HOUR, 5 * HOUR),
+            vec![(time, told)],
+        ));
+    }
     // One step alone: a request of no length reads raw, one of four hours
     // reads the level, as the newest step of a panel refreshed from the read
     // cache does. A step past the built time has no value.
@@ -10874,6 +10906,7 @@ fn p8b_series() -> Vec<(&'static str, String, &'static str, i64, i64)> {
         ("z3", "plain", "five"),
         ("z4", "huge", "plain"),
         ("z5", "zero", "five"),
+        ("z6", "zero", "zero"),
     ] {
         add("a_total", &[("ns", pod), ("pod", pod)], left, 0, every);
         add("b_total", &[("ns", pod), ("pod", pod)], right, 0, every);
@@ -10913,6 +10946,26 @@ fn p8b_series() -> Vec<(&'static str, String, &'static str, i64, i64)> {
         0,
         every,
     );
+    // Replaced, the old one's last reading a stale marker.
+    for (node, kind, from, to) in [("k1", "stale", 0, mid), ("k2", "plain", mid, every)] {
+        add(
+            "swap_total",
+            &[("node", node), ("pod", "r0")],
+            kind,
+            from,
+            to,
+        );
+    }
+    // Replaced without one: both stand for five minutes.
+    for (node, from, to) in [("k1", 0, mid), ("k2", mid, every)] {
+        add(
+            "moved_total",
+            &[("node", node), ("pod", "r0")],
+            "plain",
+            from,
+            to,
+        );
+    }
     // Two of a match at one step from `mid` on; two nobody asks for; a side
     // that begins later; two told apart by `node` alone, in turn and together.
     add(
@@ -11021,6 +11074,8 @@ fn p8b_series() -> Vec<(&'static str, String, &'static str, i64, i64)> {
     add("x_total", &[("ns", "n0"), ("pod", "p0")], "plain", 0, every);
     add("x_total", &[("ns", "n9"), ("pod", "p9")], "both", 0, every);
     add("y_total", &[("ns", "n0"), ("pod", "p0")], "once", 0, every);
+    // And one within its window, a number read after it.
+    add("w_total", &[("ns", "n0"), ("pod", "p0")], "then", 0, every);
     series
 }
 
@@ -11067,7 +11122,7 @@ fn p8b_land(db: &str, end: i64) -> Vec<String> {
              SELECT '{tenant}', fp, toInt64({lo}) + {SCRAPE} * toInt64(n.number + 1), 0, 0., 0, 4 + n.number, \
                     5. + toFloat64(n.number), [0], [3], [1, 1, -1], [], [], [], [] \
              FROM {db}.p8b_series, numbers({}) AS n \
-             WHERE kind = 'histogram' OR kind = 'both' AND n.number % 2 = 1 OR kind = 'once' AND n.number = 3 * 240 - 13",
+             WHERE kind = 'histogram' OR kind = 'both' AND n.number % 2 = 1 OR kind = 'once' AND n.number = 3 * 240 - 13 OR kind = 'then' AND n.number = 3 * 240 + 7",
             5 * 240
         ));
     }
@@ -11091,15 +11146,18 @@ fn p8b_form(sql: &str) -> String {
     form.join(", ")
 }
 
-/// **T-P8b-1 (issue #989 step P8b): every way two results are combined
-/// answers as the evaluator does**, bit for bit and in its order, or fails
-/// with its error; and each query's statement has the form its labels call
-/// for.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_combination_of_two_results_answers_as_in_process() {
-    skip_unless_live!();
+/// Asks each of `rows`, a query and the form its statement has, of a node
+/// pushed and of the evaluator, `asked_of` telling what the evaluator is asked
+/// and whether it warns where the node does not: raw, at one point, at a level
+/// and filled from it; listed, looked up, and of a second tenant. Every answer
+/// is the same bits in the same order, or the same error.
+async fn p8b_compared(
+    test: &str,
+    db: &str,
+    rows: &[(String, &str)],
+    asked_of: impl Fn(&str, &str, &str) -> (String, bool) + Sync,
+) -> (usize, usize, usize) {
     let end = p_end();
-    let db = DB_P8B.name();
     let team = tenant("team-b");
     let built = build(
         db,
@@ -11138,6 +11196,124 @@ async fn a_combination_of_two_results_answers_as_in_process() {
             ),
         ),
     ];
+    let last = rows.len() / 4;
+    let mut failures = Vec::new();
+    let (mut answers, mut errors, mut empty) = (0, 0, 0);
+    let routes = [
+        (no_tenant(), "listed", &on),
+        (no_tenant(), "looked up", &looks_up),
+        (team, "team-b", &on),
+    ];
+    for (org, name, engine) in routes {
+        for (window, params) in &windows {
+            let rows = match name {
+                "listed" => rows,
+                _ => &rows[rows.len() - last..],
+            };
+            let asked: Vec<_> = rows.iter().collect();
+            let done = side_by_side(&asked, 4, async |(query, form)| {
+                let expr = parse(query).expect("parse");
+                let (asked, warned) = asked_of(query, window, name);
+                let evaluated = parse(&asked).expect("parse");
+                let (pushed, evaluated) = futures::join!(
+                    engine.query_explained(&org, &expr, params),
+                    off.query_explained(&org, &evaluated, params)
+                );
+                let at = format!("{name} {window}: {query}");
+                // At one point, a side pinned at the end is read as the other,
+                // where both are of one function.
+                let form = &match *window {
+                    "one point"
+                        if query.contains("@ end()") && query.matches("rate(").count() != 1 =>
+                    {
+                        form.replace("two reads", "one read")
+                    }
+                    _ => form.to_string(),
+                };
+                let (pushed, evaluated) = match (pushed, evaluated) {
+                    (Err(pushed), Err(evaluated)) => {
+                        let same = pushed.to_string() == evaluated.to_string();
+                        let told = format!("{at}: {pushed}, in process {evaluated}");
+                        return (1, (!same).then_some(told));
+                    }
+                    (Ok(pushed), Ok(evaluated)) => (pushed, evaluated),
+                    (pushed, evaluated) => {
+                        let (pushed, evaluated) = (pushed.map(|_| ()), evaluated.map(|_| ()));
+                        return (
+                            0,
+                            Some(format!("{at}: {pushed:?}, in process {evaluated:?}")),
+                        );
+                    }
+                };
+                let points = as_returned(&evaluated.0);
+                let mut wrong = String::new();
+                let given = as_returned(&pushed.0);
+                if given != points {
+                    let apart = given.iter().zip(&points).find(|(one, other)| one != other);
+                    wrong += &format!("differs: {apart:?}; ");
+                }
+                let (told, want) = (pushed.1.base_messages(), evaluated.1.base_messages());
+                // The one the evaluator gives is not told.
+                let unwarned =
+                    told.0.is_empty() && told.1.is_empty() && want.0.len() + want.1.len() == 1;
+                if !(if warned { unwarned } else { told == want }) {
+                    wrong += &format!("annotations {told:?}, in process {want:?}; ");
+                }
+                let declined = pushed.2.stages.iter();
+                let declined = declined.filter(|stage| stage.sql.starts_with("declined"));
+                let passed = query.contains("y_total") || query.contains("w_total");
+                if passed && *window == "one point" && declined.count() > 0 {
+                    wrong += "read in; ";
+                }
+                let sent = pushed
+                    .2
+                    .stages
+                    .iter()
+                    .filter(|stage| stage.name == "pushed_aggregate");
+                let forms: Vec<String> = sent
+                    .filter(|stage| stage.sql.contains(" AS matched"))
+                    .map(|stage| p8b_form(&stage.sql))
+                    .collect();
+                // Beside a histogram met at a level: there, then raw.
+                let met = query.contains("topk(1")
+                    || query.contains("sum(rate(a_total") && name != "looked up";
+                let twice = met
+                    && query.contains("on () group_left ()")
+                    && matches!(*window, "level" | "filled");
+                if forms.len() != 1 + usize::from(twice) {
+                    wrong += &format!("{} pushed; ", forms.len());
+                }
+                if !forms.is_empty() && forms.iter().any(|sent| sent != form) || forms.is_empty() {
+                    wrong += &format!("sent {forms:?}, want {form}");
+                }
+                let kind = if points.is_empty() { 2 } else { 0 };
+                (kind, (!wrong.is_empty()).then(|| format!("{at}: {wrong}")))
+            })
+            .await;
+            for (kind, failure) in done {
+                match kind {
+                    0 => answers += 1,
+                    1 => errors += 1,
+                    _ => empty += 1,
+                }
+                failures.extend(failure);
+            }
+        }
+    }
+    built.finish().await;
+    eprintln!("{test}: {} queries", rows.len());
+    eprintln!("{test}: {answers} answers, {empty} empty, {errors} errors");
+    assert!(failures.is_empty(), "{test}:\n{}", failures.join("\n"));
+    (answers, empty, errors)
+}
+
+/// **T-P8b-1 (issue #989 step P8b): every way two results are combined
+/// answers as the evaluator does**, bit for bit and in its order, or fails
+/// with its error; and each query's statement has the form its labels call
+/// for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_combination_of_two_results_answers_as_in_process() {
+    skip_unless_live!();
     const COMPARISONS: [&str; 6] = ["==", "!=", ">", "<", ">=", "<="];
     let (plain, checked, added) = ("one read", "one read, checked", "one read, checked, added");
     let mut rows: Vec<(String, &str)> = Vec::new();
@@ -11435,116 +11611,299 @@ async fn a_combination_of_two_results_answers_as_in_process() {
         let raw = !matches!(window, "level" | "filled") || query.contains("topk(1");
         (query.contains("x_total"), raw)
     };
-    let last = rows.len() / 4;
-    let mut failures = Vec::new();
-    let (mut answers, mut errors, mut empty) = (0, 0, 0);
-    let routes = [
-        (no_tenant(), "listed", &on),
-        (no_tenant(), "looked up", &looks_up),
-        (team, "team-b", &on),
-    ];
-    for (org, name, engine) in routes {
-        for (window, params) in &windows {
-            let rows = match name {
-                "listed" => &rows[..],
-                _ => &rows[rows.len() - last..],
-            };
-            let asked: Vec<_> = rows.iter().collect();
-            let done = side_by_side(&asked, 4, async |(query, form)| {
-                let expr = parse(query).expect("parse");
-                let mut asked = unmet(query, window, name);
-                let warned = match mixed(query, window) {
-                    (true, false) => {
-                        asked = asked.replace("x_total[", "x_total{ns=\"n0\"}[");
-                        false
-                    }
-                    (mixed, _) => mixed,
-                };
-                let evaluated = parse(&asked).expect("parse");
-                let (pushed, evaluated) = futures::join!(
-                    engine.query_explained(&org, &expr, params),
-                    off.query_explained(&org, &evaluated, params)
-                );
-                let at = format!("{name} {window}: {query}");
-                // At one point, a side pinned at the end is read as the other.
-                let form = match *window {
-                    "one point" if query.contains("@ end()") => &checked,
-                    _ => form,
-                };
-                let (pushed, evaluated) = match (pushed, evaluated) {
-                    (Err(pushed), Err(evaluated)) => {
-                        let same = pushed.to_string() == evaluated.to_string();
-                        let told = format!("{at}: {pushed}, in process {evaluated}");
-                        return (1, (!same).then_some(told));
-                    }
-                    (Ok(pushed), Ok(evaluated)) => (pushed, evaluated),
-                    (pushed, evaluated) => {
-                        let (pushed, evaluated) = (pushed.map(|_| ()), evaluated.map(|_| ()));
-                        return (
-                            0,
-                            Some(format!("{at}: {pushed:?}, in process {evaluated:?}")),
-                        );
-                    }
-                };
-                let points = as_returned(&evaluated.0);
-                let mut wrong = String::new();
-                let given = as_returned(&pushed.0);
-                if given != points {
-                    let apart = given.iter().zip(&points).find(|(one, other)| one != other);
-                    wrong += &format!("differs: {apart:?}; ");
-                }
-                let (told, want) = (pushed.1.base_messages(), evaluated.1.base_messages());
-                // The one the evaluator gives is not told.
-                let unwarned =
-                    told.0.is_empty() && told.1.is_empty() && want.0.len() + want.1.len() == 1;
-                if !(if warned { unwarned } else { told == want }) {
-                    wrong += &format!("annotations {told:?}, in process {want:?}; ");
-                }
-                let declined = pushed.2.stages.iter();
-                let declined = declined.filter(|stage| stage.sql.starts_with("declined"));
-                if query.contains("y_total") && *window == "one point" && declined.count() > 0 {
-                    wrong += "read in; ";
-                }
-                let sent = pushed
-                    .2
-                    .stages
-                    .iter()
-                    .filter(|stage| stage.name == "pushed_aggregate");
-                let forms: Vec<String> = sent
-                    .filter(|stage| stage.sql.contains(" AS matched"))
-                    .map(|stage| p8b_form(&stage.sql))
-                    .collect();
-                // Beside a histogram met at a level: there, then raw.
-                let met = query.contains("topk(1")
-                    || query.contains("sum(rate(a_total") && name != "looked up";
-                let twice = met
-                    && query.contains("on () group_left ()")
-                    && matches!(*window, "level" | "filled");
-                if forms.len() != 1 + usize::from(twice) {
-                    wrong += &format!("{} pushed; ", forms.len());
-                }
-                if !forms.is_empty() && forms.iter().any(|sent| sent != *form) || forms.is_empty() {
-                    wrong += &format!("sent {forms:?}, want {form}");
-                }
-                let kind = if points.is_empty() { 2 } else { 0 };
-                (kind, (!wrong.is_empty()).then(|| format!("{at}: {wrong}")))
-            })
-            .await;
-            for (kind, failure) in done {
-                match kind {
-                    0 => answers += 1,
-                    1 => errors += 1,
-                    _ => empty += 1,
-                }
-                failures.extend(failure);
+    let asked_of = |query: &str, window: &str, name: &str| {
+        let asked = unmet(query, window, name);
+        match mixed(query, window) {
+            (true, false) => (asked.replace("x_total[", "x_total{ns=\"n0\"}["), false),
+            (mixed, _) => (asked, mixed),
+        }
+    };
+    let (answers, _, errors) = p8b_compared("T-P8b-1", DB_P8B.name(), &rows, asked_of).await;
+    assert!(
+        answers > 300 && errors > 30,
+        "{answers} answers, {errors} errors"
+    );
+}
+
+/// **T-P8b2-1 (issue #989 step P8b2): a plain metric on either side of a
+/// pair, and numbers on a side and on the result, answer as the evaluator
+/// does**, bit for bit and in its order, or fail with its error; and each
+/// query's statement has the form its labels and its reads call for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_combination_with_a_plain_metric_answers_as_in_process() {
+    skip_unless_live!();
+    const COMPARISONS: [&str; 6] = ["==", "!=", ">", "<", ">=", "<="];
+    let (plain, checked, added) = ("one read", "one read, checked", "one read, checked, added");
+    let two = "two reads";
+    let mut rows: Vec<(String, &str)> = Vec::new();
+    let mut add = |form, query: String| rows.push((query, form));
+    for op in ["+", "-", "*", "/"].into_iter().chain(COMPARISONS) {
+        for query in [
+            format!("sum by (ns) (a_total {op} b_total)"),
+            format!("sum by (pod) (a_total {op} on (pod) b_total)"),
+        ] {
+            add(plain, query);
+        }
+        for query in [
+            format!("sum by (ns) (rate(a_total[5m]) {op} b_total)"),
+            format!("sum by (ns) (a_total {op} rate(b_total[10m]))"),
+        ] {
+            add(two, query);
+        }
+        for query in [
+            format!("sum by (node) (load_total {op} on (pod) group_left (node) seen_total)"),
+            format!("sum by (node, ns) (seen_total {op} on (pod) group_right (node) load_total)"),
+        ] {
+            add(added, query);
+        }
+        if COMPARISONS.contains(&op) {
+            for query in [
+                format!("sum by (ns) (a_total {op} bool b_total)"),
+                format!("sum by (ns) (a_total {op} bool 2 * b_total)"),
+            ] {
+                add(plain, query);
             }
         }
     }
-    built.finish().await;
-    eprintln!("T-P8b-1: {answers} answers, {empty} empty, {errors} errors");
-    assert!(failures.is_empty(), "T-P8b-1:\n{}", failures.join("\n"));
+    for agg in AGGREGATIONS {
+        for (form, clause, over) in [
+            (plain, "by (ns) ", "a_total / b_total"),
+            (two, "by (ns) ", "irate(a_total[5m]) - b_total"),
+            (
+                added,
+                "by (node) ",
+                "load_total * on (pod) group_left (node) seen_total",
+            ),
+        ] {
+            add(form, aggregated(agg, clause, over));
+        }
+    }
+    for (form, query) in [
+        // A3: times apart, a side pinned in a range, and both.
+        (two, "sum by (ns) (a_total offset 7s / b_total)"),
+        (two, "sum by (ns) (a_total / b_total offset 10m)"),
+        (two, "sum by (ns) (a_total offset 10m / b_total offset 7s)"),
+        (two, "sum by (ns) (a_total @ end() / b_total)"),
+        (two, "sum by (ns) (a_total / b_total @ end())"),
+        (plain, "sum by (ns) (a_total @ end() / b_total @ end())"),
+        (
+            two,
+            "sum by (ns) (rate(a_total[5m] @ end()) / (b_total @ end()))",
+        ),
+        // A2: a function of the database's own, which reads its own column of
+        // a level.
+        (two, "sum by (ns) (max_over_time(a_total[5m]) / b_total)"),
+        // A4, A5: one metric.
+        (plain, "sum by (ns) (a_total / a_total)"),
+        (plain, r#"sum by (ns) (load_total{cpu="x"} / load_total)"#),
+        (
+            plain,
+            r#"sum by (ns) (load_total{cpu="x"} / ignoring (cpu, node) load_total{cpu!="x"})"#,
+        ),
+        (two, "sum by (ns) (rate(a_total[5m]) / a_total)"),
+        // A6: the name in a match; the type and the unit.
+        (plain, "sum by (pod) (a_total + on (__name__, pod) a_total)"),
+        (
+            plain,
+            "sum by (pod) (100 * a_total + on (__name__, pod) a_total)",
+        ),
+        (plain, "sum by (__type__) (typed_total / typed_too_total)"),
+        (plain, "sum by (__type__) (typed_total >= typed_too_total)"),
+        (
+            plain,
+            "sum by (__type__) (typed_total * 2 >= typed_too_total)",
+        ),
+        (
+            plain,
+            "sum by (__type__) ((typed_total >= typed_too_total) * 2)",
+        ),
+        (plain, "sum without (pod) (a_total / b_total)"),
+        (plain, "sum(a_total / b_total)"),
+        // Matching and grouping.
+        (
+            checked,
+            "sum by (ns) (load_total * on (pod) group_left seen_total)",
+        ),
+        (
+            added,
+            "sum without (cpu) (load_total * on (pod) group_left (uid, node) seen_total)",
+        ),
+        (checked, "sum by (pod) (load_total * on () seen_total)"),
+        (
+            plain,
+            r#"sum by (ns) (load_total * on () group_left seen_total{uid="5"})"#,
+        ),
+        // C5: replaced after a stale marker, never two at a step.
+        (
+            checked,
+            "sum by (pod) (load_total * on (pod) group_left swap_total)",
+        ),
+        (
+            checked,
+            "sum by (pod) (same_total{node=\"x\"} / on (pod) swap_total)",
+        ),
+        // C6: a wrong match, for as long as both readings stand: at the one
+        // point, but not a minute later, when the old one is five minutes old.
+        (
+            checked,
+            "sum by (pod) (load_total * on (pod) group_left moved_total)",
+        ),
+        (
+            checked,
+            "sum by (pod) (load_total offset -1m * on (pod) group_left moved_total offset -1m)",
+        ),
+        (checked, "sum by (pod) (late_total / on (pod) twice_total)"),
+        (
+            checked,
+            "sum by (ns) (load_total > on (pod) group_left twice_total)",
+        ),
+        (checked, "sum by (pod) (turn_total / on (pod) seen_total)"),
+        (checked, "sum by (pod) (same_total > on (pod) late_total)"),
+        (checked, "sum by (pod) (late_total - on (pod) off_total)"),
+        (
+            added,
+            "sum by (pod) (turn_total > on (pod) group_left (node) seen_total)",
+        ),
+        (
+            added,
+            "sum by (node) (same_total * on (pod) group_left (node) seen_total)",
+        ),
+        (
+            "two reads, checked",
+            "sum by (pod) (late_total / on (pod) rate(twice_total[5m]))",
+        ),
+        (
+            "two reads, checked",
+            "sum by (pod) (rate(late_total[5m]) / on (pod) twice_total)",
+        ),
+        (
+            "two reads, checked",
+            "sum by (pod) (late_total / on (pod) (twice_total @ end()))",
+        ),
+        // D1 to D8: a native histogram that matches, and one that does not.
+        (plain, "sum by (ns) (h_total + b_total)"),
+        (plain, "sum by (ns) (b_total - h_total)"),
+        (plain, "sum by (ns) (g_total + b_total)"),
+        (two, "sum by (ns) (b_total + h_total @ end())"),
+        (two, "sum by (ns) (rate(h_total[5m]) + b_total)"),
+        (two, "sum by (ns) (rate(b_total[5m]) + h_total)"),
+        (two, "sum by (ns) (rate(h_total[5m]) + h_total)"),
+        (two, "sum by (ns) (irate(h_total[5m]) + b_total)"),
+        (two, "sum by (ns) (rate(b_total[5m]) + h_total offset 7s)"),
+        (two, "sum by (ns) (rate(b_total[5m]) + g_total offset 7s)"),
+        (plain, "sum by (ns) (x_total + b_total)"),
+        (plain, "sum by (ns) ((g_total > 0) / b_total)"),
+        (plain, "sum by (ns) (y_total + b_total)"),
+        (plain, "sum by (ns) (w_total + b_total)"),
+        (checked, "sum by (pod) (h_total * on () b_total)"),
+        // D4: in a third selector alone.
+        (
+            plain,
+            "sum by (ns) (a_total / b_total) + on () group_left () topk(1, max_over_time(h_total[5m]))",
+        ),
+        (
+            two,
+            "sum by (ns) (rate(a_total[4m]) / b_total) + on () group_left () topk(1, max_over_time(h_total[5m]))",
+        ),
+        // N1 to N7: numbers.
+        (plain, "sum by (ns) (100 * a_total / b_total)"),
+        (plain, "sum by (ns) (a_total / (b_total * 1024))"),
+        (plain, "sum by (ns) (-a_total / b_total)"),
+        // `z6`: 0 beside -0, and the other way round.
+        (plain, "count by (ns) (a_total == -1 * b_total)"),
+        (plain, "sum by (ns) (a_total / b_total * 100)"),
+        (plain, "sum by (ns) (1 - a_total / b_total)"),
+        (plain, "count by (ns) (a_total / b_total > 0.9)"),
+        (plain, "count by (ns) (0.9 < a_total / b_total)"),
+        (plain, "sum by (ns) (a_total / b_total > bool 0.9)"),
+        (plain, "sum by (ns) (a_total / (b_total > 0))"),
+        (plain, "sum by (ns) (a_total / (b_total != 0))"),
+        (plain, "sum by (ns) ((a_total > bool 1) * b_total)"),
+        (plain, "sum by (ns) ((a_total > 300) - (b_total < 900))"),
+        (plain, "avg by (ns) (100 * a_total / (b_total > 0) > 90)"),
+        (plain, "sum by (ns) ((a_total * 2) / a_total)"),
+        (plain, "sum by (ns) ((a_total > 300) / a_total)"),
+        (plain, "sum by (ns) ((a_total > b_total) / 3)"),
+        (plain, "sum by (ns) ((a_total > b_total) > 300)"),
+        (
+            plain,
+            "sum by (ns) (rate(a_total[5m]) / rate(b_total[5m]) * 100)",
+        ),
+        (
+            plain,
+            "sum by (ns) (100 * rate(a_total[5m]) / (rate(b_total[5m]) > 0))",
+        ),
+        (two, "sum by (ns) (rate(a_total[5m]) / b_total * 100 > 1)"),
+        (
+            two,
+            "sum by (ns) (8 * rate(a_total[5m]) - (b_total > 300) / 2)",
+        ),
+        (
+            added,
+            "sum by (node) (2 * load_total * on (pod) group_left (node) seen_total / 7)",
+        ),
+        (
+            added,
+            "sum by (node) (load_total * on (pod) group_left (node) (seen_total > 300) > 90)",
+        ),
+        (
+            added,
+            "sum by (node) ((seen_total > 300) * on (pod) group_right (node) load_total)",
+        ),
+        // An error, or a histogram, under a number.
+        (
+            checked,
+            "sum by (pod) (late_total / on (pod) twice_total * 100)",
+        ),
+        (
+            checked,
+            "sum by (pod) (late_total / on (pod) twice_total > 90)",
+        ),
+        (
+            checked,
+            "sum by (pod) (late_total / on (pod) twice_total > bool 1e300)",
+        ),
+        (
+            checked,
+            "sum by (pod) (late_total / on (pod) (twice_total > 1e300))",
+        ),
+        (
+            checked,
+            "sum by (pod) ((late_total > 1e300) / on (pod) twice_total)",
+        ),
+        (
+            checked,
+            "sum by (ns) (load_total * on (pod) group_left twice_total * 100 > 90)",
+        ),
+        (plain, "sum by (ns) (h_total * 2 + b_total)"),
+        (plain, "sum by (ns) (h_total + b_total > 1e300)"),
+        (plain, "stddev by (ns) (h_total + b_total)"),
+        (two, "stddev by (ns) (rate(b_total[5m]) + h_total)"),
+        // Unlike over `h_total` alone, none counts it or passes it over.
+        (plain, "count by (ns) (h_total * b_total)"),
+        (plain, "min by (ns) (h_total * 2 + b_total)"),
+        (plain, "max by (ns) (h_total != b_total)"),
+    ] {
+        add(form, query.to_string());
+    }
+    // A histogram in a series that matches nothing is not met, where the
+    // evaluator reads the metric raw for it: it is asked for the one that
+    // matches.
+    // Read raw it is asked all, and says of the histogram that `> 0` left it out.
+    let asked_of = |query: &str, window: &str, _: &str| {
+        if query.contains("(g_total > 0)") && !matches!(window, "level" | "filled") {
+            return (query.to_string(), true);
+        }
+        let matching = ["g_total", "x_total"]
+            .iter()
+            .fold(query.to_string(), |asked, name| {
+                asked.replace(name, &format!(r#"{name}{{ns="n0"}}"#))
+            });
+        (matching, false)
+    };
+    let (answers, _, errors) = p8b_compared("T-P8b2-1", DB_P8B2.name(), &rows, asked_of).await;
     assert!(
-        answers > 300 && errors > 30,
+        answers > 500 && errors > 30,
         "{answers} answers, {errors} errors"
     );
 }

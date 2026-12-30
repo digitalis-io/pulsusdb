@@ -1939,8 +1939,8 @@ mod split_lookup {
     #[tokio::test]
     async fn t_p8s_7_a_refusal_is_let_go_before_the_read() {
         for (query, most) in [
-            ("sum(m / n)", 14_593),
-            ("sum(rate(m[5m])) + sum(m / n)", 26_492),
+            ("sum(m or n)", 14_593),
+            ("sum(rate(m[5m])) + sum(m or n)", 26_492),
         ] {
             let held_series = (0..25).map(|k| ("m", k));
             let case = MeterCase {
@@ -3811,6 +3811,8 @@ mod split_lookup {
     // Step P8a2 records them again. (c), (d): the series of a plain metric are
     // numbered: 4,349 and 7,975 allocations, peaks 123,196 and 144,048 before;
     // (d) holds its numbers after the loop, 21,934 before.
+    // Step P8b2: a pair's node has three empty lists of numbers more, 24
+    // bytes: (b), (e), (g) and (h).
     const T4_3: [Phased; 8] = [
         Phased {
             count: 1_409,
@@ -3820,9 +3822,9 @@ mod split_lookup {
         },
         Phased {
             count: 2_470,
-            peak: 127_289,
-            phases: [65_541, 64_857, 127_289],
-            after_loop: 91_289,
+            peak: 127_313,
+            phases: [65_565, 64_881, 127_313],
+            after_loop: 91_313,
         },
         Phased {
             count: 1_712,
@@ -3840,9 +3842,9 @@ mod split_lookup {
         // 20 runs agreeing.
         Phased {
             count: 2_631,
-            peak: 134_347,
-            phases: [65_611, 75_933, 134_347],
-            after_loop: 96_379,
+            peak: 134_371,
+            phases: [65_635, 75_957, 134_371],
+            after_loop: 96_403,
         },
         // (f), step 4.2 review r1: recorded on 96a4aea1, 20 runs agreeing.
         Phased {
@@ -3860,15 +3862,15 @@ mod split_lookup {
         // 13,309 (each side's list held until the node is staged).
         Phased {
             count: 530,
-            peak: 36_972,
-            phases: [5_877, 5_969, 36_972],
-            after_loop: 7_569,
+            peak: 36_996,
+            phases: [5_901, 5_993, 36_996],
+            after_loop: 7_593,
         },
         Phased {
             count: 630,
-            peak: 41_612,
-            phases: [8_937, 8_989, 41_612],
-            after_loop: 11_869,
+            peak: 41_636,
+            phases: [8_961, 9_013, 41_636],
+            after_loop: 11_893,
         },
     ];
     /// T4-3 (c): the level node's statement.
@@ -4920,11 +4922,13 @@ mod split_lookup {
     /// stages: A and AS count +10, bytes +10,562 (+10,568 in `t2`); a node is
     /// smaller: the first two phases −32, live after the loop −352, A's peak
     /// −1,896.
+    /// Issue #989 step P8b2: A and AS bytes +72 over the whole request, in both
+    /// tenants; count, phases, peak and live after the loop unchanged.
     const WHOLE_A: [WholeWant; 2] = [
         want(
             None,
             15_854,
-            25_851_895,
+            25_851_967,
             3_862_097,
             [320_518, 312_634, 3_862_097],
             366_119,
@@ -4933,7 +4937,7 @@ mod split_lookup {
         want(
             Some("t2"),
             15_854,
-            25_851_931,
+            25_852_003,
             3_862_097,
             [320_518, 312_634, 3_862_097],
             366_123,
@@ -4944,7 +4948,7 @@ mod split_lookup {
         want(
             None,
             26_584,
-            12_368_695,
+            12_368_767,
             2_289_990,
             [217_618, 209_734, 2_289_990],
             334_419,
@@ -4953,7 +4957,7 @@ mod split_lookup {
         want(
             Some("t2"),
             26_584,
-            12_368_731,
+            12_368_803,
             2_289_990,
             [217_618, 209_734, 2_289_990],
             334_423,
@@ -6218,7 +6222,7 @@ mod split_lookup {
                     vec![of("Function")],
                 ),
                 (
-                    "topk(5, sum by (job) (m / n))",
+                    "topk(5, sum by (job) (m or n))",
                     grid(),
                     true,
                     200,
@@ -8968,8 +8972,8 @@ mod split_lookup {
                     labelled_index_at(&residents, &[("job", "x")], now());
             }
 
-            /// **T-P8b-6** (issue #989 step P8b): what an aggregate over two
-            /// range functions sends, by where each side's series come from:
+            /// **T-P8b-6** (issue #989 steps P8b and P8b2): what an aggregate
+            /// over a pair of range functions or plain metrics sends, by where each side's series come from:
             /// one statement with both sides' numbers beside it, and before
             /// it a lookup for each side the label cache does not list, both
             /// sent together. A side with no series: no statement, but at a
@@ -8978,7 +8982,8 @@ mod split_lookup {
             /// histogram met: two reads more. Without a run, a request whose
             /// series are not listed names its lookups alone. A statement
             /// over a table sent beside it keeps off a replica that lags (`*`);
-            /// one that finds its series itself does not.
+            /// one that finds its series itself does not. Its explain entry begins
+            /// with its stages.
             #[tokio::test]
             async fn t_p8b_6_a_pairs_statements_charge_and_stages() {
                 // Two groups, each 1 over five steps, then 2 over two: four
@@ -9017,6 +9022,12 @@ mod split_lookup {
                         (LOOKUP, lookup_rows(0..2, 0)),
                     ]
                 };
+                let neither = || {
+                    vec![
+                        ("AND metric_name = 'n'", lookup_rows(200..200, 0)),
+                        (LOOKUP, lookup_rows(0..0, 0)),
+                    ]
+                };
                 let one_read = "sum by (i) (rate(m[12m]) * on (job) group_left () rate(n[12m]))";
                 let two_reads = "sum by (i) (rate(m[24m]) * on (job) group_left () rate(n[12m]))";
                 let beside_raw = "sum by (i) (rate(m[12m]) * on (job) group_left () irate(n[12m]))";
@@ -9027,6 +9038,56 @@ mod split_lookup {
                 let no_right =
                     r#"sum by (i) (rate(m[12m]) * on (job) group_left () rate(n{i="9"}[12m]))"#;
                 let none = r#"sum by (i) (rate(m{i="9"}[12m]) * on (job) group_left () rate(n{i="9"}[12m]))"#;
+                // Step P8b2: plain metrics, one beside a range function, and
+                // numbers on a side and on the result.
+                let plain = "sum by (i) (m * on (job) group_left () n)";
+                let pinned = "sum by (i) (m @ end() * on (job) group_left () n @ end())";
+                let beside_a_sum =
+                    "sum by (i) (m offset 1h) + sum by (i) (m * on (job) group_left () n)";
+                let beside_two = "sum by (i) (m * on (job) group_left () n) + on (i) group_left () (m offset 1h + n offset 2h)";
+                let mixed = "sum by (i) (rate(m[12m]) * on (job) group_left () n)";
+                let of_grid = "sum by (i) (max_over_time(m[12m]) * on (job) group_left () n)";
+                let numbers = "sum by (i) (2 * m * on (job) group_left () (n > 0) * 100)";
+                let headings = [
+                    (one_read, "* on (job) group_left (); rate[12m]; rate[12m]"),
+                    (two_reads, "* on (job) group_left (); rate[24m]; rate[12m]"),
+                    (
+                        beside_raw,
+                        "* on (job) group_left (); rate[12m]; irate[12m]",
+                    ),
+                    (uneven, "* on (job) group_left (); rate[24m]; rate[12m]"),
+                    (one_right, "* on (zone) group_left (); rate[12m]; rate[12m]"),
+                    (no_right, "* on (job) group_left (); rate[12m]; rate[12m]"),
+                    (none, "* on (job) group_left (); rate[12m]; rate[12m]"),
+                    (
+                        plain,
+                        "* on (job) group_left (); the last reading within 5m; the last reading within 5m",
+                    ),
+                    (
+                        pinned,
+                        "* on (job) group_left (); the last reading within 5m; the last reading within 5m",
+                    ),
+                    (
+                        beside_a_sum,
+                        "* on (job) group_left (); the last reading within 5m; the last reading within 5m",
+                    ),
+                    (
+                        beside_two,
+                        "* on (job) group_left (); the last reading within 5m; the last reading within 5m",
+                    ),
+                    (
+                        mixed,
+                        "* on (job) group_left (); rate[12m]; the last reading within 5m",
+                    ),
+                    (
+                        of_grid,
+                        "* on (job) group_left (); max_over_time[12m]; the last reading within 5m",
+                    ),
+                    (
+                        numbers,
+                        "numbers applied: 1; * on (job) group_left (); numbers applied: 1; the last reading within 5m; numbers applied: 1; the last reading within 5m",
+                    ),
+                ];
                 /// How the series of a side are found.
                 #[derive(Clone, Copy, PartialEq)]
                 enum Found {
@@ -9077,6 +9138,147 @@ mod split_lookup {
                             Some("ids_lhs (2 rows), ids_rhs (2 rows)"),
                             "aggregate",
                         ),
+                    ),
+                    (
+                        "plain",
+                        plain,
+                        Found::Listed,
+                        false,
+                        vec![node()],
+                        ("aggregate*", 4, Some("ids_lhs (4 rows)"), "aggregate"),
+                    ),
+                    (
+                        "plain, level",
+                        plain,
+                        Found::Listed,
+                        true,
+                        vec![node()],
+                        ("aggregate*", 4, Some("ids_lhs (4 rows)"), "aggregate"),
+                    ),
+                    (
+                        "plain, looked up",
+                        plain,
+                        Found::LookedUp,
+                        false,
+                        [vec![node()], looked(2)].concat(),
+                        (
+                            "lookup, lookup, aggregate*",
+                            4,
+                            Some("ids_lhs (4 rows)"),
+                            "lookup, lookup",
+                        ),
+                    ),
+                    (
+                        "plain, a histogram",
+                        plain,
+                        Found::Listed,
+                        false,
+                        vec![met(), raw_read()],
+                        (
+                            "aggregate*, read*, read*",
+                            0,
+                            Some("ids_lhs (4 rows)"),
+                            "aggregate",
+                        ),
+                    ),
+                    (
+                        "plain, nothing found",
+                        plain,
+                        Found::LookedUp,
+                        false,
+                        neither(),
+                        ("lookup, lookup", 0, None, "lookup, lookup"),
+                    ),
+                    (
+                        "plain, nothing found, level",
+                        plain,
+                        Found::LookedUp,
+                        true,
+                        [vec![built()], neither()].concat(),
+                        ("lookup, lookup, read, read", 0, None, "lookup, lookup"),
+                    ),
+                    // Neither side tells what is built.
+                    (
+                        "plain, pinned, nothing found, level",
+                        pinned,
+                        Found::LookedUp,
+                        true,
+                        neither(),
+                        ("lookup, lookup", 0, None, "lookup, lookup"),
+                    ),
+                    // Each aggregate is one statement.
+                    (
+                        "plain, beside a sum",
+                        beside_a_sum,
+                        Found::Listed,
+                        false,
+                        vec![node()],
+                        (
+                            "aggregate*, aggregate*",
+                            8,
+                            Some("ids_lhs (4 rows)"),
+                            "aggregate, aggregate",
+                        ),
+                    ),
+                    (
+                        "plain, beside two selectors",
+                        beside_two,
+                        Found::Listed,
+                        false,
+                        vec![node(), raw_read()],
+                        (
+                            "aggregate*, read*, read*",
+                            4,
+                            Some("ids_lhs (4 rows)"),
+                            "read, read, aggregate",
+                        ),
+                    ),
+                    (
+                        "a range function beside a plain metric",
+                        mixed,
+                        Found::Listed,
+                        false,
+                        vec![node()],
+                        (
+                            "aggregate*",
+                            4,
+                            Some("ids_lhs (2 rows), ids_rhs (2 rows)"),
+                            "aggregate",
+                        ),
+                    ),
+                    (
+                        "a range function beside a plain metric, level",
+                        mixed,
+                        Found::Listed,
+                        true,
+                        vec![node()],
+                        (
+                            "aggregate*",
+                            4,
+                            Some("ids_lhs (2 rows), ids_rhs (2 rows)"),
+                            "aggregate",
+                        ),
+                    ),
+                    (
+                        "a function of the server's beside a plain metric",
+                        of_grid,
+                        Found::Listed,
+                        false,
+                        vec![node()],
+                        (
+                            "aggregate*",
+                            4,
+                            Some("ids_lhs (2 rows), ids_rhs (2 rows)"),
+                            "aggregate",
+                        ),
+                    ),
+                    (
+                        "numbers",
+                        numbers,
+                        Found::Listed,
+                        false,
+                        vec![node()],
+                        ("aggregate*", 4, Some("ids_lhs (4 rows)"), "aggregate"),
                     ),
                     // Both of `m`, beside `n` 200 alone.
                     (
@@ -9293,7 +9495,15 @@ mod split_lookup {
                                     key == "max_replica_delay_for_distributed_queries"
                                 });
                                 let mark = if guarded { "*" } else { "" };
-                                format!("{}{mark}", kind(&request.text()))
+                                // Asked for where it is called, and nowhere else.
+                                let asks = request.url_pairs().iter().any(|(key, _)| {
+                                    key == "allow_experimental_ts_to_grid_aggregate_function"
+                                });
+                                let text = request.text();
+                                if asks != text.contains("ToGrid") {
+                                    failures.push(format!("{name} {org:?}: asks {asks}: {text}"));
+                                }
+                                format!("{}{mark}", kind(&text))
                             })
                             .collect();
                         // The reads go in one round, so they arrive in any
@@ -9323,17 +9533,21 @@ mod split_lookup {
                             .stages
                             .iter()
                             .find(|stage| {
+                                // The pair's, of a query with another aggregate.
                                 stage.name == "pushed_aggregate"
+                                    && (query != beside_a_sum || stage.sql.contains(" AS matched"))
                                     && !stage.sql.starts_with("declined")
                             })
                             .and_then(|stage| stage.note.clone());
+                        let heading = headings.iter().find(|(of, _)| *of == query);
+                        let heading = heading.expect("a heading").1;
                         let told = tables.map(|names| {
                             let table = if names.contains(',') {
                                 "external tables"
                             } else {
                                 "an external table"
                             };
-                            format!("the series are sent beside the statement as {table}: {names}")
+                            format!("sum by (i); {heading}; the series are sent beside the statement as {table}: {names}")
                         });
                         let without = engine_at(None)
                             .await
@@ -10027,7 +10241,8 @@ mod split_lookup {
                 /// on a1f99e27; the list of verdicts, as in S3-10 (e). Step
                 /// P8b: a join raw is 8 to 18 % more, its series matched and
                 /// numbered, and a level's 33 % less. Step P8a2: every form less;
-                /// an instant without a name is looked up first.
+                /// an instant without a name is looked up first. Step P8b2: 24
+                /// bytes more a join, three empty lists of numbers.
                 #[test]
                 fn t9b3_6_no_form_holds_more() {
                     let mut failures = Vec::new();
@@ -10040,15 +10255,15 @@ mod split_lookup {
                         ("looked-up instant", 2, 27652),
                         ("raw range", 1, 70310),
                         ("raw range, a small text limit", 1, 70310),
-                        ("raw join", 1, 127307),
-                        ("level join kept", 1, 132961),
-                        ("a join before an instant", 2, 170204),
-                        ("a join before an instant, a small text limit", 2, 170204),
-                        ("two joins and a range", 3, 273822),
-                        ("four joins", 4, 437752),
-                        ("five joins", 5, 552337),
-                        ("nine joins", 9, 995106),
-                        ("a join, two ranges, four joins", 7, 653584),
+                        ("raw join", 1, 127331),
+                        ("level join kept", 1, 132985),
+                        ("a join before an instant", 2, 170228),
+                        ("a join before an instant, a small text limit", 2, 170228),
+                        ("two joins and a range", 3, 273870),
+                        ("four joins", 4, 437848),
+                        ("five joins", 5, 552457),
+                        ("nine joins", 9, 995322),
+                        ("a join, two ranges, four joins", 7, 653704),
                     ] {
                         let mut case = cases()
                             .into_iter()
@@ -10348,7 +10563,7 @@ mod split_lookup {
                 /// more than recorded ([`held`]), to the byte. Past 30 the
                 /// nodes are awaited by another future. Step P8a2: an instant's
                 /// series are sent beside it: 193,376 bytes for twelve, 671,048
-                /// for forty, before.
+                /// for forty, before. Step P8b2: 24 more for each join.
                 #[test]
                 fn t9b4_2_many_nodes_hold_no_more() {
                     let instant = |k: usize| format!("max by (job) (m) * {}", k + 1);
@@ -10371,9 +10586,9 @@ mod split_lookup {
                         ("twelve looked up", of(12, &looked), 24, 181190),
                         ("twelve ranges", of(12, &range), 12, 229424),
                         ("forty ranges", of(40, &range), 40, 788108),
-                        ("twelve joins", of(12, &join), 12, 399856),
-                        ("forty joins", of(40, &join), 40, 1366860),
-                        ("thirty of three kinds", of(30, &any), 30, 714202),
+                        ("twelve joins", of(12, &join), 12, 400144),
+                        ("forty joins", of(40, &join), 40, 1367820),
+                        ("thirty of three kinds", of(30, &any), 30, 714442),
                     ] {
                         let case = Case {
                             series: 20,

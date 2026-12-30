@@ -2037,7 +2037,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "9a6bd0c73158\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (12 rows)",
+                "sum; /; rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (12 rows)",
             ),
         },
     ],
@@ -2211,7 +2211,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "b09955b71b15\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (14 rows)",
+                "sum; /; rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (14 rows)",
             ),
         },
     ],
@@ -5745,7 +5745,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "9a6bd0c73158\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (12 rows)",
+                "sum by (i); /; rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (12 rows)",
             ),
         },
     ],
@@ -5919,7 +5919,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "b09955b71b15\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (14 rows)",
+                "sum by (i); /; rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (14 rows)",
             ),
         },
     ],
@@ -6093,7 +6093,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "6cdaec8c262e\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (12 rows)",
+                "sum; * on (i); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (12 rows)",
             ),
         },
     ],
@@ -6267,7 +6267,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "2a62d913172d\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (14 rows)",
+                "sum; * on (i); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (14 rows)",
             ),
         },
     ],
@@ -6441,7 +6441,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "b33723084a26\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (12 rows)",
+                "sum; / ignoring (job) group_left (); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (12 rows)",
             ),
         },
     ],
@@ -6615,7 +6615,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "24cfef68cbe5\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (14 rows)",
+                "sum; / ignoring (job) group_left (); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (14 rows)",
             ),
         },
     ],
@@ -6789,7 +6789,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "9a6bd0c73158\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+                "sum; /; rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (300 rows)",
             ),
         },
     ],
@@ -6963,7 +6963,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "b09955b71b15\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+                "sum; /; rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (300 rows)",
             ),
         },
     ],
@@ -7141,7 +7141,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "9a6bd0c73158\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (12 rows)",
+                "sum; /; rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (12 rows)",
             ),
         },
     ],
@@ -7321,7 +7321,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "b09955b71b15\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (14 rows)",
+                "sum; /; rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (14 rows)",
             ),
         },
     ],
@@ -7497,7 +7497,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "9a6bd0c73158\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (10 rows)",
+                "sum; /; rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (10 rows)",
             ),
         },
     ],
@@ -7671,7 +7671,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "b09955b71b15\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (10 rows)",
+                "sum; /; rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (10 rows)",
             ),
         },
     ],
@@ -7845,7 +7845,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "9a6bd0c73158\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (1 rows)",
+                "sum; /; rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (1 rows)",
             ),
         },
         ExplainStage {
@@ -8038,7 +8038,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "b09955b71b15\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (1 rows)",
+                "sum; /; rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (1 rows)",
             ),
         },
         ExplainStage {
@@ -8238,7 +8238,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "c49c55cb548b\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as external tables: ids_lhs (6 rows), ids_rhs (6 rows)",
+                "sum; /; rate[12m]; irate[12m]; the series are sent beside the statement as external tables: ids_lhs (6 rows), ids_rhs (6 rows)",
             ),
         },
     ],
@@ -8352,7 +8352,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "ad809aad33fb\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as external tables: ids_lhs (7 rows), ids_rhs (7 rows)",
+                "sum; /; rate[12m]; irate[12m]; the series are sent beside the statement as external tables: ids_lhs (7 rows), ids_rhs (7 rows)",
             ),
         },
     ],
@@ -8575,7 +8575,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "44b41e2f3c1b\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (12 rows)",
+                "sum by (i); > bool; rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (12 rows)",
             ),
         },
     ],
@@ -8749,7 +8749,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "9a54d7cc973c\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (14 rows)",
+                "sum by (i); > bool; rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (14 rows)",
             ),
         },
     ],
@@ -8923,7 +8923,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "6cdaec8c262e\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+                "sum; * on (i); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (300 rows)",
             ),
         },
     ],
@@ -9097,7 +9097,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "2a62d913172d\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (300 rows)",
+                "sum; * on (i); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (300 rows)",
             ),
         },
     ],
@@ -9271,7 +9271,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "6cdaec8c262e\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (10 rows)",
+                "sum; * on (i); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (10 rows)",
             ),
         },
     ],
@@ -9445,7 +9445,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "2a62d913172d\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (10 rows)",
+                "sum; * on (i); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (10 rows)",
             ),
         },
     ],
@@ -9677,7 +9677,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "15fb79da8ffc\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (4 rows)",
+                "sum; * on (i) group_right (); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)",
             ),
         },
     ],
@@ -9851,7 +9851,7 @@ PlanExplain {
             name: "pushed_aggregate",
             sql: "fbfe5d151a21\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,   (SELECT arraySort(groupArra",
             note: Some(
-                "the series are sent beside the statement as an external table: ids_lhs (4 rows)",
+                "sum; * on (i) group_right (); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)",
             ),
         },
     ],

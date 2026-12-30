@@ -8,8 +8,8 @@ use pulsus_promql::SelectorId;
 
 use super::exec::{Fallback, NodeLeaf, PushSide, SideSpec};
 use super::grouped::{
-    Arm, BuiltLeaves, Grid, JoinShape, JoinSide, LeafShape, LeafValue, OnHistogram, RangeAggOp,
-    RangePush, ScalarSteps,
+    Arm, BuiltLeaves, Grid, JoinShape, Leaf, LeafShape, OnHistogram, RangeAggOp, RangePush,
+    ScalarSteps,
 };
 use super::labels::MetricGroups;
 use super::pair_table::{PairTable, SideRule};
@@ -130,7 +130,7 @@ impl<'n> FoldShape<'n> {
 
     pub(super) fn grid(self) -> Grid {
         match self {
-            FoldShape::One(shape) => shape.grid,
+            FoldShape::One(shape) => shape.leaf.grid,
             FoldShape::Pair(join) => join.grid(),
         }
     }
@@ -142,9 +142,11 @@ impl<'n> FoldShape<'n> {
         }
     }
 
+    /// The numbers applied to a member of a group: a pair's are applied where
+    /// its result is made.
     pub(super) fn steps(self) -> &'n ScalarSteps {
         match self {
-            FoldShape::One(shape) => &shape.steps,
+            FoldShape::One(shape) => &shape.leaf.steps,
             FoldShape::Pair(_) => &ScalarSteps::NONE,
         }
     }
@@ -153,21 +155,16 @@ impl<'n> FoldShape<'n> {
     /// pair's `bool` (part 4, plan section 5.3).
     pub(super) fn drops_name(self) -> bool {
         match self {
-            FoldShape::One(shape) => shape.drops_name(),
-            FoldShape::Pair(join) => join.bool_modifier,
+            FoldShape::One(shape) => shape.leaf.drops_name(),
+            FoldShape::Pair(join) => join.drops_name(),
         }
     }
 
     /// What each of its selectors works out, in written order.
     pub(super) fn specs(self) -> Vec<SideSpec> {
         match self {
-            FoldShape::One(shape) => vec![SideSpec {
-                value: shape.value,
-                range_ms: shape.range_ms,
-                scale: shape.scale,
-                grid: shape.grid,
-            }],
-            FoldShape::Pair(join) => join.sides().map(side_spec).to_vec(),
+            FoldShape::One(shape) => vec![spec_of(&shape.leaf)],
+            FoldShape::Pair(join) => join.sides().map(spec_of).to_vec(),
         }
     }
 
@@ -184,11 +181,11 @@ impl<'n> FoldShape<'n> {
         self.on_histogram().left_out()
     }
 
-    /// The stages its explain entry begins with; a pair's entry has none.
-    pub(super) fn stages(self) -> Option<String> {
+    /// The stages its explain entry begins with.
+    pub(super) fn stages(self) -> String {
         match self {
-            FoldShape::One(shape) => Some(shape.stages()),
-            FoldShape::Pair(_) => None,
+            FoldShape::One(shape) => shape.stages(),
+            FoldShape::Pair(join) => join.stages(),
         }
     }
 
@@ -199,13 +196,18 @@ impl<'n> FoldShape<'n> {
         self,
         series: &NodeSeries,
         second: Option<SideSql<'a>>,
-    ) -> Option<PairSql<'a>> {
+    ) -> Option<PairSql<'a>>
+    where
+        'n: 'a,
+    {
         let (FoldShape::Pair(join), NodeSeries::Pair(pair)) = (self, series) else {
             return None;
         };
         let matching = join.matching.as_ref();
         Some(PairSql {
             second,
+            sides: join.sides().map(|side| &side.steps),
+            steps: &join.steps,
             op: join.bin,
             bool_modifier: join.bool_modifier,
             one_is_left: matching
@@ -217,12 +219,14 @@ impl<'n> FoldShape<'n> {
     }
 }
 
-fn side_spec(side: &JoinSide) -> SideSpec {
+/// What a leaf reads, the numbers applied to it apart: two sides of one read
+/// can have different ones.
+fn spec_of(leaf: &Leaf) -> SideSpec {
     SideSpec {
-        value: LeafValue::Window(side.func),
-        range_ms: side.range_ms,
-        scale: side.scale,
-        grid: side.grid,
+        value: leaf.value,
+        range_ms: leaf.range_ms,
+        scale: leaf.scale,
+        grid: leaf.grid,
     }
 }
 
@@ -272,7 +276,7 @@ impl<'n> NodePlan<'n> {
     /// their series are matched, and the one that says whether one read gives
     /// both.
     pub(super) fn pair(node: &'n PushShape, join: &'n JoinShape, sides: [PushSide; 2]) -> Self {
-        let [left, right] = join.sides().map(side_spec);
+        let [left, right] = join.sides().map(spec_of);
         let alike = left == right && sides[0].leaf.reads_as(&sides[1].leaf);
         let found = sides.iter().map(|side| side.series.len()).sum();
         let mut leaves = Vec::with_capacity(sides.len());
@@ -725,11 +729,8 @@ mod tests {
     #[test]
     fn t_p8s_5_a_refused_aggregate_takes_no_room_in_the_read() {
         for (query, kept) in [
-            (
-                "sum(m) + sum(m / n) + sum(m or n) + sum(abs(m)) + sum(m * time())",
-                1,
-            ),
-            ("sum(m / n)", 0),
+            ("sum(m) + sum(m or n) + sum(abs(m)) + sum(m * time())", 1),
+            ("sum(m or n)", 0),
         ] {
             let params = pulsus_promql::PlanParams {
                 start_ms: 0,
@@ -754,8 +755,7 @@ mod tests {
 
     /// **T4-6**: the candidates answer ownership: a join's two sides are
     /// owned by its one node, and their series matched; two range nodes each
-    /// own their selector, its series grouped; a plain metric's are not
-    /// numbered.
+    /// own their selector, its series grouped, and so does a plain metric.
     #[test]
     fn the_candidates_answer_ownership() {
         use super::super::exec::MetricQueryParams;
@@ -805,6 +805,11 @@ mod tests {
         let candidates = candidates_of("sum(m)");
         assert!(candidates.owner(0).is_some());
         assert!(matches!(candidates.wanted(0), Some(Wanted::Group(_))));
+        // A plain metric beside a range function is a side as any other.
+        let candidates = candidates_of("sum(m / on(job) (2 * rate(n[5m])))");
+        for id in [0, 1] {
+            assert!(matches!(candidates.wanted(id), Some(Wanted::Side(_))));
+        }
     }
 
     /// **T4-2**: the read loop decides no selector's shape itself: it calls
