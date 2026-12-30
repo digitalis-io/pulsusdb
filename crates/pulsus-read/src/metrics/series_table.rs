@@ -226,10 +226,10 @@ impl NodeSeries {
 
     /// The labels of the group numbered `number`, and its series' metric name
     /// where the group keeps it, as no pair's does.
-    pub fn group(&self, number: u32) -> (Labels, Option<String>) {
+    pub fn told(&self, number: u32) -> (Labels, Option<String>) {
         match self {
-            NodeSeries::One(table) => table.group(number),
-            NodeSeries::Pair(pair) => (pair.group(number), None),
+            NodeSeries::One(table) => table.told(number),
+            NodeSeries::Pair(pair) => pair.told(number),
         }
     }
 
@@ -345,7 +345,7 @@ impl SeriesTable {
 
     /// The labels of the group numbered `number`, and its series' metric name
     /// where the group keeps it.
-    pub fn group(&self, number: u32) -> (Labels, Option<String>) {
+    pub fn told(&self, number: u32) -> (Labels, Option<String>) {
         let group = &self.groups[number as usize - 1];
         (group.labels(), group.name().map(str::to_string))
     }
@@ -361,6 +361,7 @@ impl SeriesTable {
 
 #[cfg(test)]
 mod tests {
+    use super::super::grouped::{OverGroup, Pick, PickBy};
     use super::*;
 
     fn labels(pairs: &[(&str, &str)]) -> Labels {
@@ -384,7 +385,7 @@ mod tests {
         }
         let table = numbering.finish();
         let numbers = 1..=table.groups.len() as u32;
-        let groups = numbers.map(|number| table.group(number)).collect();
+        let groups = numbers.map(|number| table.told(number)).collect();
         (table.ids, table.grouped, groups)
     }
 
@@ -471,6 +472,50 @@ mod tests {
         }
     }
 
+    /// **T-P6b-3: a kept series has its own labels and its metric's name**,
+    /// met in any order, one ID under two metrics; and the name the selector
+    /// writes, where its series are met without one.
+    #[test]
+    fn t_p6b_3_a_kept_series_has_its_labels_and_name() {
+        let clause = Grouping {
+            without: false,
+            labels: vec!["job".to_string()],
+        };
+        type Series = (&'static str, u128, [(&'static str, &'static str); 2]);
+        let kept = |metric, met: &[Series]| {
+            let mut shape = LeafShape::for_test(Some(&clause), metric);
+            let (by, keep) = (PickBy::First, 1);
+            shape.op = OverGroup::Pick(Pick { by, keep });
+            let wanted = Wanted::Group(&shape);
+            assert_eq!(
+                wanted.looked_up().as_deref(),
+                Some(&Grouping::every_label())
+            );
+            let mut meeting = wanted.numbering(met.len());
+            for (name, id, pairs) in met {
+                meeting.meet(name, Fingerprint::from_raw(*id), pairs.iter().copied());
+            }
+            let Numbered::Group(table) = meeting.finish() else {
+                panic!("a pick's series");
+            };
+            [1, 2, 3].map(|number| table.told(number))
+        };
+        let named = |pairs: &[(&str, &str)], name: &str| (labels(pairs), Some(name.to_string()));
+        let (ax, by, cx) = (
+            [("i", "a"), ("job", "x")],
+            [("i", "b"), ("job", "y")],
+            [("i", "c"), ("job", "x")],
+        );
+        assert_eq!(
+            kept(None, &[("n", 7, cx), ("m", 9, by), ("m", 7, ax)]),
+            [named(&ax, "m"), named(&by, "m"), named(&cx, "n")]
+        );
+        assert_eq!(
+            kept(Some("m"), &[("", 9, cx), ("", 1, ax), ("", 4, by)]),
+            [named(&ax, "m"), named(&by, "m"), named(&cx, "m")]
+        );
+    }
+
     /// **T-P8a-8: a group's key, its number and the lookup's SQL keep the
     /// same labels.** For no clause, `by` and `without`, over the same four
     /// series: the numbering's labels are the evaluator's key, and the
@@ -516,7 +561,7 @@ mod tests {
                 );
             }
             let table = numbering.finish();
-            let got: Vec<Labels> = table.grouped.iter().map(|at| table.group(*at).0).collect();
+            let got: Vec<Labels> = table.grouped.iter().map(|at| table.told(*at).0).collect();
             assert_eq!(got, want, "{grouping:?}");
             want.sort();
             want.dedup();

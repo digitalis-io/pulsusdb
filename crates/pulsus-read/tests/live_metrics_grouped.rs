@@ -2685,3 +2685,98 @@ async fn t_p4r_4_one_member_a_group_answers_as_the_samples_do() {
     assert_eq!(compared, 180, "T-P4r-4: the comparisons");
     assert!(failures.is_empty(), "T-P4r-4:\n{}", failures.join("\n"));
 }
+
+/// **T-P6b-2** (issue #989 step P6b): what `grouped::pick_expression` keeps
+/// is what the evaluator's own `aggregate` keeps of the same members, by
+/// number and bits: 2,000 lists of T9's generator, every second one of few
+/// values, zeros of both signs, infinities and NaN among them, for `k` from 1
+/// to past every list; the members arrive in no order.
+#[tokio::test]
+async fn t_p6b_2_a_pick_keeps_the_evaluators_members() {
+    skip_unless_live!();
+    use pulsus_promql::eval::aggregation::{AggPos, aggregate};
+    use pulsus_promql::{AggOp, Annotations, InstantSample, Labels};
+    use pulsus_read::metrics::grouped::{Pick, PickBy};
+
+    #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize, Debug)]
+    struct Kept {
+        numbers: Vec<u32>,
+        values: Vec<u64>,
+        kept: Vec<(u32, u64)>,
+    }
+
+    let client = ChClient::new(test_config("default"))
+        .await
+        .expect("connect");
+    let mut failures = Vec::new();
+    for (op, by) in [
+        (AggOp::Topk, PickBy::Largest),
+        (AggOp::Bottomk, PickBy::Smallest),
+        (AggOp::LimitK, PickBy::First),
+    ] {
+        for keep in [1, 3, 10, 1000, 9_223_372_036_854_774_784_u64] {
+            let sql = format!(
+                "SELECT ns AS numbers, arrayMap(x -> reinterpretAsUInt64(x), vs) AS values, \
+                        arrayMap(x -> (x.1, reinterpretAsUInt64(x.2)), kept) AS kept \
+                 FROM (SELECT ns, vs, {} FROM ( \
+                    SELECT arraySort(m -> cityHash64(m, length(lists.vs)), arrayEnumerate(lists.vs)) AS ns, \
+                           arrayMap(n -> if(length(lists.vs) % 2 = 0, lists.vs[n], \
+                               [0., -0., 1., -1., inf, -inf, nan, 2.][1 + cityHash64(n, length(lists.vs), lists.vs[1]) % if(length(lists.vs) % 3 = 0, 8, 4)]), ns) AS vs \
+                    FROM ({}) AS lists) AS shuffled) AS picked",
+                grouped::pick_expression(Pick { by, keep }),
+                fold_generator(40, 2_000)
+            );
+            let mut stream = client
+                .query_stream::<Kept>(&sql, &QuerySettings::new())
+                .await
+                .unwrap_or_else(|error| panic!("{op:?} {keep}: {error}"));
+            let (mut lists, mut differ) = (0, 0);
+            while let Some(row) = stream.next().await {
+                let row = row.expect("decode");
+                let mut members: Vec<(u32, f64)> = row
+                    .numbers
+                    .iter()
+                    .copied()
+                    .zip(row.values.iter().map(|bits| f64::from_bits(*bits)))
+                    .collect();
+                members.sort_by_key(|(number, _)| *number);
+                let vector: Vec<InstantSample> = members
+                    .iter()
+                    .map(|(number, value)| InstantSample {
+                        labels: Labels::new([("n".to_string(), number.to_string())]),
+                        metric_name: None,
+                        drop_name: false,
+                        t_ms: 0,
+                        v: *value,
+                        h: None,
+                    })
+                    .collect();
+                let at = AggPos {
+                    expr_pos: 0,
+                    param_pos: 0,
+                    self_pos: 0,
+                };
+                let limit = Some(keep as f64);
+                let want: Vec<(u32, u64)> =
+                    aggregate(op, &vector, None, limit, at, &mut Annotations::new())
+                        .expect("the evaluator")
+                        .iter()
+                        .map(|sample| {
+                            let number = sample.labels.get("n").expect("a number");
+                            (number.parse().expect("a number"), sample.v.to_bits())
+                        })
+                        .collect();
+                lists += 1;
+                if row.kept != want {
+                    differ += 1;
+                    if differ == 1 {
+                        failures.push(format!("{op:?} {keep}: {:?}, want {want:?}", row.kept));
+                    }
+                }
+            }
+            drop(stream);
+            assert_eq!(lists, 2_000, "{op:?} {keep}");
+        }
+    }
+    assert!(failures.is_empty(), "T-P6b-2:\n{}", failures.join("\n"));
+}

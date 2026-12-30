@@ -567,6 +567,14 @@ pub struct Grouping {
 }
 
 impl Grouping {
+    /// The clause that keeps all of a series' labels.
+    pub fn every_label() -> Self {
+        Grouping {
+            without: true,
+            labels: Vec::new(),
+        }
+    }
+
     /// `by (…)` naming `__name__`: the group key then carries the metric
     /// name. The one test of it, for the evaluator's key and the pushed
     /// reads' (issue #989 step P4a2).

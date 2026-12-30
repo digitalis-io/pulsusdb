@@ -194,7 +194,7 @@ impl<'q> SideNumbering<'q> {
 }
 
 /// One series of a leaf, its number its place in it.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PairRow {
     pub id: Fingerprint,
     /// Its match: the least number of the "many" side's series in it (the
@@ -325,7 +325,12 @@ pub struct PairTable {
     /// match with both sides are sent.
     pub checked: bool,
     groups: Groups,
+    results: Option<Box<Results>>,
 }
+
+/// Issue #989 step P6b: what a pick's results are told by.
+#[derive(Debug, Default)]
+struct Results;
 
 impl PairTable {
     /// `one_leaf`: both sides come from one read.
@@ -433,6 +438,7 @@ impl PairTable {
             leaves,
             checked,
             groups,
+            results: None,
         }
     }
 
@@ -457,11 +463,12 @@ impl PairTable {
     }
 
     /// The labels of the group numbered `number`.
-    pub fn group(&self, number: u32) -> Labels {
-        match &self.groups {
+    pub fn told(&self, number: u32) -> (Labels, Option<String>) {
+        let labels = match &self.groups {
             Groups::Listed(groups) => groups[number as usize - 1].labels(),
             Groups::Added(parts) => parts.group(number),
-        }
+        };
+        (labels, None)
     }
 
     /// The external table `name` its statement reads leaf `leaf`'s series
@@ -698,7 +705,7 @@ mod tests {
                 &[]
             };
             assert_eq!(
-                table(&query, [typed, typed], false).0.group(1),
+                table(&query, [typed, typed], false).0.told(1).0,
                 group(kept),
                 "{op}"
             );
@@ -716,7 +723,7 @@ mod tests {
         ];
         let query = "sum by (ns, node) (rate(a[5m]) * on (pod) group_left (node) rate(b[5m]))";
         let (table, _) = table(query, [load, seen], true);
-        let named = [1, 2, 4, 5, 7, 8].map(|number| table.group(number));
+        let named = [1, 2, 4, 5, 7, 8].map(|number| table.told(number).0);
         let want = [
             group(&[("node", "k1"), ("ns", "a")]),
             group(&[("node", "k1"), ("ns", "b")]),
@@ -733,6 +740,7 @@ mod tests {
     #[test]
     fn t_p8b_4_groups_past_a_number_are_refused() {
         let table = |many: usize, one: usize| PairTable {
+            results: None,
             leaves: Vec::new(),
             checked: true,
             groups: Groups::Added(AddedParts {
@@ -742,5 +750,21 @@ mod tests {
         };
         assert!(!table(65_534, 65_537).too_many(), "4,294,967,295 numbers");
         assert!(table(65_535, 65_536).too_many(), "4,294,967,296 numbers");
+        // A pick's results are told by a series of each side.
+        let row = PairRow {
+            id: Fingerprint::from_raw(1),
+            matched: 1,
+            side: 1,
+            grouped: 1,
+            copied: 0,
+            out: 0,
+        };
+        let kept = |series: usize| PairTable {
+            leaves: vec![vec![row.clone(); series]],
+            results: Some(Box::default()),
+            ..table(1, 1)
+        };
+        assert!(!kept(65_534).too_many(), "65,535 times 65,535 numbers");
+        assert!(kept(65_535).too_many(), "65,536 times 65,536 numbers");
     }
 }

@@ -184,6 +184,87 @@ pub enum RangeAggOp {
     Quantile(Phi),
 }
 
+/// Issue #989 step P6b: what becomes of a group's members at a step: one
+/// value, or some of them as they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverGroup {
+    Fold(RangeAggOp),
+    Pick(Pick),
+}
+
+/// Which members of a group are kept, and at most how many.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pick {
+    pub by: PickBy,
+    pub keep: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickBy {
+    Largest,
+    Smallest,
+    /// The first in series order.
+    First,
+}
+
+impl PickBy {
+    /// Its aggregation's name in PromQL.
+    fn name(self) -> &'static str {
+        match self {
+            PickBy::Largest => "topk",
+            PickBy::Smallest => "bottomk",
+            PickBy::First => "limitk",
+        }
+    }
+}
+
+impl Pick {
+    /// `number` as the evaluator reads it; `None` where it answers nothing or
+    /// an error without looking at a member.
+    fn of(_by: PickBy, _number: f64) -> Option<Self> {
+        None
+    }
+}
+
+impl OverGroup {
+    pub fn pick(self) -> Option<Pick> {
+        match self {
+            OverGroup::Fold(_) => None,
+            OverGroup::Pick(pick) => Some(pick),
+        }
+    }
+
+    /// The one owner of which aggregations, with which parameter, the
+    /// database computes: over a plain selector, a range function and a pair.
+    pub(super) fn of(op: AggOp, param: Option<&PlanExpr>) -> Option<Self> {
+        let number = || param.and_then(constant_of);
+        let pick = |by| number().and_then(|number| Pick::of(by, number));
+        Some(match op {
+            AggOp::Sum => OverGroup::Fold(RangeAggOp::Sum),
+            AggOp::Avg => OverGroup::Fold(RangeAggOp::Avg),
+            AggOp::Count => OverGroup::Fold(RangeAggOp::Count),
+            AggOp::Min => OverGroup::Fold(RangeAggOp::Min),
+            AggOp::Max => OverGroup::Fold(RangeAggOp::Max),
+            AggOp::Group => OverGroup::Fold(RangeAggOp::Group),
+            AggOp::Stddev => OverGroup::Fold(RangeAggOp::Stddev),
+            AggOp::Stdvar => OverGroup::Fold(RangeAggOp::Stdvar),
+            AggOp::Quantile => OverGroup::Fold(RangeAggOp::Quantile(number().and_then(Phi::of)?)),
+            AggOp::Topk => OverGroup::Pick(pick(PickBy::Largest)?),
+            AggOp::Bottomk => OverGroup::Pick(pick(PickBy::Smallest)?),
+            AggOp::LimitK => OverGroup::Pick(pick(PickBy::First)?),
+            _ => return None,
+        })
+    }
+
+    /// As an explain entry says it.
+    fn told(self) -> String {
+        match self {
+            OverGroup::Fold(op) => op.name().to_string(),
+            OverGroup::Pick(Pick { by, keep }) => format!("{} {keep}", by.name()),
+        }
+    }
+}
+
 /// Issue #989 step P6a: a `quantile`'s parameter where the database answers
 /// it: from 0 to 1. Any other (NaN among them) is the evaluator's, which
 /// answers it without reading the members and warns.
@@ -386,33 +467,35 @@ impl LeafValue {
 pub enum OnHistogram {
     /// It counts as a reading.
     Counted,
-    /// It is passed over, and the answer says so, naming the aggregation and
-    /// where the expression it is over starts in the query.
+    /// It is passed over, and the answer says so, naming the aggregation, at
+    /// a place in the query.
     LeftOut {
         aggregation: &'static str,
-        expr_pos: usize,
+        noted_at: usize,
     },
     /// The database has no answer: the selector is read in instead.
     ReadIn,
 }
 
 impl OnHistogram {
-    /// The one place that says it, for `op` over `value`, at `expr_pos` in the
-    /// query, with the numbers `steps` applied. A number applied first may drop a histogram, scale it
-    /// or raise an annotation, so such an aggregate answers over numbers
-    /// alone, as one over a range function does.
-    pub fn of(value: LeafValue, op: RangeAggOp, steps: &ScalarSteps, expr_pos: usize) -> Self {
-        match (value, op) {
-            (LeafValue::LastReading, RangeAggOp::Count | RangeAggOp::Group) if steps.is_empty() => {
-                OnHistogram::Counted
-            }
-            (LeafValue::LastReading, RangeAggOp::Min | RangeAggOp::Max) if steps.is_empty() => {
-                OnHistogram::LeftOut {
-                    aggregation: op.name(),
-                    expr_pos,
-                }
-            }
-            _ => OnHistogram::ReadIn,
+    /// The one place that says it, for `op` over `value`, with the numbers
+    /// `steps` applied, a note about it at `noted_at` in the query. A number
+    /// applied first may drop a histogram, scale it or raise an annotation, so
+    /// such an aggregate answers over numbers alone, as one over a range
+    /// function does. Members kept by their value leave one out, as `min` and
+    /// `max` do; one kept by its place would be a member.
+    pub fn of(value: LeafValue, op: OverGroup, steps: &ScalarSteps, noted_at: usize) -> Self {
+        if value != LeafValue::LastReading || !steps.is_empty() {
+            return OnHistogram::ReadIn;
+        }
+        let left_out = |aggregation| OnHistogram::LeftOut {
+            aggregation,
+            noted_at,
+        };
+        match op {
+            OverGroup::Fold(RangeAggOp::Count | RangeAggOp::Group) => OnHistogram::Counted,
+            OverGroup::Fold(op @ (RangeAggOp::Min | RangeAggOp::Max)) => left_out(op.name()),
+            OverGroup::Fold(_) | OverGroup::Pick(_) => OnHistogram::ReadIn,
         }
     }
 
@@ -421,8 +504,8 @@ impl OnHistogram {
         match self {
             OnHistogram::LeftOut {
                 aggregation,
-                expr_pos,
-            } => Some((aggregation, expr_pos)),
+                noted_at,
+            } => Some((aggregation, noted_at)),
             OnHistogram::Counted | OnHistogram::ReadIn => None,
         }
     }
@@ -484,18 +567,18 @@ impl Leaf {
 /// selector: a leaf and a fold over it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LeafShape {
-    pub op: RangeAggOp,
+    pub op: OverGroup,
     pub grouping: Option<Grouping>,
     pub leaf: Leaf,
-    /// Where the aggregated expression starts in the query
-    /// (`e.Expr.PositionRange()`), which a note about it names.
-    pub expr_pos: usize,
+    /// Where in the query a note about its members points
+    /// ([`AggOp::noted_at`]).
+    pub noted_at: usize,
 }
 
 impl LeafShape {
     pub fn on_histogram(&self) -> OnHistogram {
         let leaf = &self.leaf;
-        OnHistogram::of(leaf.value, self.op, &leaf.steps, self.expr_pos)
+        OnHistogram::of(leaf.value, self.op, &leaf.steps, self.noted_at)
     }
 
     /// The stages of its statement, as its explain entry begins with them,
@@ -507,18 +590,18 @@ impl LeafShape {
 }
 
 /// An aggregation and its clause, as an explain entry says them.
-fn told_fold(op: RangeAggOp, grouping: Option<&Grouping>) -> String {
+fn told_fold(op: OverGroup, grouping: Option<&Grouping>) -> String {
     let clause = grouping.map_or_else(String::new, |grouping| {
         let word = if grouping.without { "without" } else { "by" };
         format!(" {word} ({})", grouping.labels.join(", "))
     });
-    format!("{}{clause}", op.name())
+    format!("{}{clause}", op.told())
 }
 
 /// Issue #579 part 4: shape C, an aggregation over `R1 op R2`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct JoinShape {
-    pub op: RangeAggOp,
+    pub op: OverGroup,
     pub grouping: Option<Grouping>,
     /// The numbers applied to a result.
     pub steps: ScalarSteps,
@@ -753,13 +836,15 @@ pub(super) fn constant_of(expr: &PlanExpr) -> Option<f64> {
 pub struct RangePush {
     pub grid: Grid,
     /// Issue #989 steps P8a and P8b: the series its statement numbers, whose
-    /// groups its rows' numbers are of.
+    /// groups, or for a pick its results, its rows' numbers are of.
     pub series: std::sync::Arc<super::series_table::NodeSeries>,
     /// The output's delayed name drop.
     pub drop_name: bool,
     /// The note a native histogram its rows tell of raises, and where; `None`
     /// where it raises none, the node being read in or counting it.
     pub left_out: Option<(&'static str, usize)>,
+    /// How many members of a group it keeps, where it does.
+    pub kept: Option<f64>,
 }
 
 /// D4: `by (__name__)`: the one test of whether a group has its series'
@@ -946,9 +1031,9 @@ fn until_cancelled<T>(items: Vec<T>, cancel: &CancelToken) -> impl Iterator<Item
     items.take_while(|_| !cancel.is_cancelled())
 }
 
-/// The node's answer from its rows, its groups in label order: their numbers'
-/// order, but where two parts of a number make a group ([`NodeSeries`]). A
-/// request cancelled meanwhile has none: it is asked before each group is
+/// The node's answer from its rows, its groups in label order and a pick's
+/// results in series order: their numbers' order, but where two parts of a
+/// number make a group ([`NodeSeries`]). A request cancelled meanwhile has none: it is asked before each group is
 /// named.
 ///
 /// [`NodeSeries`]: super::series_table::NodeSeries
@@ -970,7 +1055,7 @@ pub fn range_rows_node(
     places.sort_unstable_by_key(|(number, _)| *number);
     spans.shrink_to_fit();
     let groups = until_cancelled(places, cancel).map(|(number, place)| {
-        let (labels, name) = push.series.group(number);
+        let (labels, name) = push.series.told(number);
         (labels, name, push.drop_name, place)
     });
     let answer = if push.series.in_label_order() {
@@ -1006,26 +1091,6 @@ impl RangeAggOp {
             RangeAggOp::Stddev => "stddev",
             RangeAggOp::Stdvar => "stdvar",
             RangeAggOp::Quantile(_) => "quantile",
-        }
-    }
-
-    /// The one owner of which aggregations, with which parameter, the
-    /// database computes: over a plain selector, a range function and a join.
-    pub(super) fn of(op: AggOp, param: Option<&PlanExpr>) -> Option<Self> {
-        match op {
-            AggOp::Sum => Some(RangeAggOp::Sum),
-            AggOp::Avg => Some(RangeAggOp::Avg),
-            AggOp::Count => Some(RangeAggOp::Count),
-            AggOp::Min => Some(RangeAggOp::Min),
-            AggOp::Max => Some(RangeAggOp::Max),
-            AggOp::Group => Some(RangeAggOp::Group),
-            AggOp::Stddev => Some(RangeAggOp::Stddev),
-            AggOp::Stdvar => Some(RangeAggOp::Stdvar),
-            AggOp::Quantile => param
-                .and_then(constant_of)
-                .and_then(Phi::of)
-                .map(RangeAggOp::Quantile),
-            _ => None,
         }
     }
 }
@@ -1232,7 +1297,7 @@ impl LeafShape {
     /// `sum <grouping>` over a plain metric `name`, at one step.
     pub(super) fn for_test(grouping: Option<&Grouping>, name: Option<&str>) -> Self {
         LeafShape {
-            op: RangeAggOp::Sum,
+            op: OverGroup::Fold(RangeAggOp::Sum),
             grouping: grouping.cloned(),
             leaf: Leaf {
                 value: LeafValue::LastReading,
@@ -1250,7 +1315,7 @@ impl LeafShape {
                 },
                 arm: Arm::Raw,
             },
-            expr_pos: 0,
+            noted_at: 0,
         }
     }
 }
@@ -1353,7 +1418,7 @@ mod tests {
         ] {
             let pushed =
                 shape(query, range_params(), true).unwrap_or_else(|| panic!("{query} declined"));
-            assert_eq!(pushed.op, op, "{query}");
+            assert_eq!(pushed.op, OverGroup::Fold(op), "{query}");
             assert_eq!(pushed.leaf.metric_name.as_deref(), Some("m"), "{query}");
         }
     }
@@ -1376,7 +1441,7 @@ mod tests {
     fn everything_out_of_scope_declines() {
         for query in [
             // not one the database computes
-            "topk(3, m)",
+            "limit_ratio(0.5, m)",
             "quantile(2, m)",
             "count_values(\"v\", m)",
             // the child is not the selector
@@ -1428,6 +1493,7 @@ mod tests {
             series: super::super::series_table::NodeSeries::One(numbering.finish()).into(),
             drop_name: shape.leaf.drops_name(),
             left_out: shape.on_histogram().left_out(),
+            kept: None,
         };
         let mut read = RangeRows::default();
         for row in rows {
@@ -1480,7 +1546,7 @@ mod tests {
         // `m` stands at 12 in `max by (g) (m)`.
         let left_out = |aggregation| OnHistogram::LeftOut {
             aggregation,
-            expr_pos: 12,
+            noted_at: 12,
         };
         for (op, agg_op, said) in [
             ("max", AggOp::Max, left_out("max")),
@@ -1509,7 +1575,7 @@ mod tests {
                 shape.grouping.as_ref(),
                 None,
                 pulsus_promql::eval::aggregation::AggPos {
-                    expr_pos: shape.expr_pos,
+                    expr_pos: shape.noted_at,
                     param_pos: 0,
                     self_pos: 0,
                 },
@@ -1539,6 +1605,61 @@ mod tests {
         assert_eq!(on_histogram("quantile(0.9, m)"), OnHistogram::ReadIn);
     }
 
+    /// **T-P8a2-6**, step P6b: members kept by their value leave a histogram
+    /// out; one kept by its place would be a member, so the evaluator answers.
+    /// The note, and the place it points at in the query, are the
+    /// evaluator's: the whole aggregate for `topk` and `bottomk`, its operand
+    /// for `max` beside them.
+    #[test]
+    fn t_p8a2_6_a_pick_does_what_the_evaluator_does_with_a_histogram() {
+        for (op, agg_op, keep) in [
+            ("topk", AggOp::Topk, Some(3.)),
+            ("bottomk", AggOp::Bottomk, Some(3.)),
+            ("limitk", AggOp::LimitK, Some(3.)),
+            ("max", AggOp::Max, None),
+        ] {
+            let query = match keep {
+                Some(keep) => format!("1 + {op}({keep}, m)"),
+                None => format!("1 + {op}(m)"),
+            };
+            let place = |text: &str| query.find(text).expect("in the query");
+            let mut want = Annotations::new();
+            pulsus_promql::eval::aggregation::aggregate(
+                agg_op,
+                &[InstantSample {
+                    labels: Labels::default(),
+                    metric_name: Some("m".to_string()),
+                    drop_name: false,
+                    t_ms: 1_000,
+                    v: 0.,
+                    h: Some(Box::new(one_histogram())),
+                }],
+                None,
+                keep,
+                pulsus_promql::eval::aggregation::AggPos {
+                    expr_pos: place("m)"),
+                    param_pos: 0,
+                    self_pos: place(op),
+                },
+                &mut want,
+            )
+            .expect("aggregate");
+            let mut got = Annotations::new();
+            if let Some((aggregation, at)) = on_histogram(&query).left_out() {
+                use pulsus_promql::annotations::messages::histogram_ignored_in_aggregation_info;
+                got.info_at(at, histogram_ignored_in_aggregation_info(aggregation));
+            }
+            let told = |notes: &Annotations| notes.as_strings(&query, 0, 0);
+            assert_eq!(told(&got), told(&want), "{query}");
+            assert_eq!(told(&want).1.len(), usize::from(op != "limitk"), "{query}");
+        }
+        for op in ["topk", "bottomk", "limitk"] {
+            for read_in in [format!("{op}(3, m * 2)"), format!("{op}(3, rate(m[5m]))")] {
+                assert_eq!(on_histogram(&read_in), OnHistogram::ReadIn, "{read_in}");
+            }
+        }
+    }
+
     /// **T-P5a-1**: `sum` and `avg` over a plain selector are offered with
     /// their op, over a range and at an instant.
     #[test]
@@ -1552,7 +1673,7 @@ mod tests {
             for query_params in [range_params(), params(1_000, 1_000, 0)] {
                 let offered = shape(query, query_params, true)
                     .unwrap_or_else(|| panic!("{query} was declined"));
-                assert_eq!(offered.op, op, "{query}");
+                assert_eq!(offered.op, OverGroup::Fold(op), "{query}");
             }
         }
         // Not a plain selector: declined for that, as `max` is.
@@ -1622,7 +1743,7 @@ mod tests {
                 for query_params in [range_params(), params(1_000, 1_000, 0)] {
                     let offered = shape(&query, query_params, true)
                         .unwrap_or_else(|| panic!("{query} was declined"));
-                    assert_eq!(offered.op, fold, "{query}");
+                    assert_eq!(offered.op, OverGroup::Fold(fold), "{query}");
                     assert_eq!(steps_text(&offered.leaf.steps), want, "{query}");
                     assert_eq!(offered.leaf.steps.drops_name(), drops_name, "{query}");
                 }
@@ -1630,7 +1751,7 @@ mod tests {
                 let range = the_fold(nodes(&query, range_params()), &query);
                 assert_eq!(
                     (range.op, steps_text(&range.leaf.steps)),
-                    (fold, want.into())
+                    (OverGroup::Fold(fold), want.into())
                 );
             }
         }
@@ -1638,7 +1759,7 @@ mod tests {
         let plain = shape("max(m)", range_params(), true).expect("eligible");
         assert_eq!(
             (plain.op, plain.leaf.steps),
-            (RangeAggOp::Max, ScalarSteps::NONE)
+            (OverGroup::Fold(RangeAggOp::Max), ScalarSteps::NONE)
         );
 
         for (queries, want) in [
@@ -1652,7 +1773,7 @@ mod tests {
                 NodeDecline::Operator,
             ),
             (
-                &["quantile(2, m * 2)", "topk(3, m * 2)"],
+                &["quantile(2, m * 2)", "topk(0, m * 2)"],
                 NodeDecline::Aggregation,
             ),
             (
@@ -1717,15 +1838,15 @@ mod tests {
             for grouping in ["", "by (job) ", "without (i) "] {
                 let query = |over: &str| format!("{name} {grouping}({param}{over})");
                 let plain = the_fold(nodes(&query("m"), range_params()), &query("m"));
-                assert_eq!(plain.op, op, "{}", query("m"));
+                assert_eq!(plain.op, OverGroup::Fold(op), "{}", query("m"));
                 for over in ["rate(m[5m])", "irate(m[5m])", "increase(m[5m])"] {
                     let query = query(over);
                     let range = the_fold(nodes(&query, params(1_000, 1_000, 0)), &query);
-                    assert_eq!(range.op, op, "{query}");
+                    assert_eq!(range.op, OverGroup::Fold(op), "{query}");
                 }
                 let joined = query("rate(m[5m]) / on (i) rate(n[5m])");
                 let join = join_of(&joined, &[]);
-                assert_eq!(join.op, op, "{joined}");
+                assert_eq!(join.op, OverGroup::Fold(op), "{joined}");
             }
         }
         // The evaluator answers these: a number out of range without the
@@ -1961,7 +2082,7 @@ mod tests {
                 range_shape.leaf.range_ms
             ),
             (
-                RangeAggOp::Sum,
+                OverGroup::Fold(RangeAggOp::Sum),
                 LeafValue::Window(PushedRangeFn::Rate),
                 0,
                 300_000
@@ -1979,7 +2100,11 @@ mod tests {
         };
         assert_eq!(
             (plain.op, plain.leaf.value, plain.leaf.selector),
-            (RangeAggOp::Count, LeafValue::LastReading, 1)
+            (
+                OverGroup::Fold(RangeAggOp::Count),
+                LeafValue::LastReading,
+                1
+            )
         );
     }
 
@@ -2009,7 +2134,7 @@ mod tests {
                     };
                     assert_eq!(
                         (range_shape.op, range_shape.leaf.value),
-                        (op, LeafValue::Window(func)),
+                        (OverGroup::Fold(op), LeafValue::Window(func)),
                         "{query}"
                     );
                 }
@@ -2025,7 +2150,7 @@ mod tests {
         assert!(got.iter().all(|node| matches!(
             node.kind,
             Stage::Fold(LeafShape {
-                op: RangeAggOp::Max,
+                op: OverGroup::Fold(RangeAggOp::Max),
                 leaf: Leaf {
                     value: LeafValue::LastReading,
                     ..
@@ -2231,10 +2356,10 @@ mod tests {
         assert_declines(
             &[
                 "quantile by (mode) (2, rate(m[5m]))",
-                "topk by (mode) (3, rate(m[5m]))",
-                "bottomk by (mode) (3, rate(m[5m]))",
+                "limit_ratio by (mode) (0.5, rate(m[5m]))",
+                "topk by (mode) (0, rate(m[5m]))",
                 "quantile by (mode) (2, m)",
-                "topk by (mode) (3, m)",
+                "limitk by (mode) (0, m)",
             ],
             NodeDecline::Aggregation,
         );
@@ -2357,9 +2482,9 @@ mod tests {
     fn t_p7a_2_the_other_conditions_hold_for_each_range_function() {
         assert_declines(
             &[
-                "topk(3, max_over_time(m[5m]))",
+                "limit_ratio(0.5, max_over_time(m[5m]))",
                 "quantile(2, delta(m[5m]))",
-                "topk(3, first_over_time(m[5m]) - rate(n[5m]))",
+                "limitk(0, first_over_time(m[5m]) - rate(n[5m]))",
             ],
             NodeDecline::Aggregation,
         );
@@ -2617,7 +2742,7 @@ mod tests {
         let join = join_of("sum by (instance) (rate(rx[5m]) + rate(tx[5m]))", &[]);
         assert_eq!(
             (join.op, join.bin, join.bool_modifier),
-            (RangeAggOp::Sum, JoinOp::Add, false)
+            (OverGroup::Fold(RangeAggOp::Sum), JoinOp::Add, false)
         );
         assert_eq!(
             (
@@ -2738,7 +2863,7 @@ mod tests {
         assert_part4_declines(
             &[
                 "quantile(2, rate(rx[5m]) + rate(tx[5m]))",
-                "topk(3, rate(rx[5m]) + rate(tx[5m]))",
+                "limit_ratio(0.5, rate(rx[5m]) + rate(tx[5m]))",
             ],
             &[],
             NodeDecline::Aggregation,

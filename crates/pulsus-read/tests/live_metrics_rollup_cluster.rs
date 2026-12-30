@@ -386,12 +386,15 @@ async fn level_engine(
     push: bool,
     comment: Option<&str>,
 ) -> MetricsEngine {
+    // `limitk` is an experimental function.
+    let mut config = engine_config(&fixture.db);
+    config.experimental_functions = true;
     let mut engine = MetricsEngine::new(
         ChClient::new(shard1_config(&fixture.db))
             .await
             .expect("connect"),
         Arc::clone(cache),
-        engine_config(&fixture.db),
+        config,
     )
     .with_rollup_levels(Arc::clone(slot));
     if !push {
@@ -1539,6 +1542,26 @@ async fn t_p8b_8_a_pair_answers_on_two_shards() {
             40,
         ),
         ("sum by (s) (m - rate(n[10m]))", &fine, (2, 0), behind, 40),
+        // Step P6b: the members kept, of both shards.
+        ("topk(40, rate(m[5m]))", &fine, (1, 0), behind, 40),
+        (
+            "sum(topk(1, rate(m[5m]) / rate(n[5m] offset 1h)))",
+            &fine,
+            (2, 0),
+            behind,
+            1,
+        ),
+        ("sum(bottomk(7, rate(m[5m])))", &fine, (1, 0), behind, 1),
+        (
+            "sum(topk(7, rate(m[12m]) / rate(n[5m])))",
+            &wide,
+            (0, 2),
+            coarse,
+            1,
+        ),
+        ("topk(40, m)", &fine, (1, 0), behind, 40),
+        ("sum(limitk(7, m))", &fine, (1, 0), behind, 1),
+        ("sum(bottomk(7, m / rate(n[5m])))", &fine, (2, 0), behind, 1),
     ] {
         let expr = parse(query).expect("parse");
         for org in CC_TENANTS {
@@ -1571,6 +1594,8 @@ async fn t_p8b_8_a_pair_answers_on_two_shards() {
                     .into_iter()
                     .filter(|(name, _)| name == "pushed_aggregate")
                     .map(|(_, sql)| sql)
+                    // What explain says of the aggregate around a pick.
+                    .filter(|sql| !sql.starts_with("declined: "))
                     .collect();
                 let read = |level: u32| {
                     let table = format!("FROM metric_samples_{level}s_dist\n");

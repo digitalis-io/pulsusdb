@@ -7276,6 +7276,9 @@ mod split_lookup {
                 /// left out: a round starts when the one before has
                 /// answered.
                 rounds: &'static [usize],
+                /// How many bytes of label text each series has beside its own
+                /// label. Where any, `n` has one series and `m` the others.
+                text: usize,
             }
 
             fn case(
@@ -7299,6 +7302,7 @@ mod split_lookup {
                         n if n.ends_with("the query raw") || query.contains(" or ") => &[2],
                         _ => &[1],
                     },
+                    text: 0,
                 }
             }
 
@@ -7699,11 +7703,24 @@ mod split_lookup {
                 if let Some(cap) = max_samples {
                     config.max_samples = cap;
                 }
-                let mut engine = MetricsEngine::new(
-                    client,
-                    cache(cache_server, case.cache, case.series).await,
-                    config,
-                );
+                let label_cache = match case.text {
+                    0 => cache(cache_server, case.cache, case.series).await,
+                    text => {
+                        let value = "v".repeat(text / 12);
+                        let names: Vec<String> =
+                            (0..12).map(|at| format!("label_{at:02}")).collect();
+                        let labels: Vec<(&str, &str)> = names
+                            .iter()
+                            .map(|name| (name.as_str(), value.as_str()))
+                            .collect();
+                        let residents: Vec<(&str, usize)> = (0..case.series)
+                            .map(|series| ("m", series))
+                            .chain([("n", case.series)])
+                            .collect();
+                        cache_labelled(cache_server, &residents, case.cache, &labels).await
+                    }
+                };
+                let mut engine = MetricsEngine::new(client, label_cache, config);
                 if let Some(cap) = case.cap {
                     engine = engine.with_statement_cap(cap);
                 }
@@ -8366,6 +8383,19 @@ mod split_lookup {
                         "max by (i) (m)",
                         r#"max by (i) (m{i="0"})"#,
                         "max by (i); the last reading within 5m",
+                        "metric_samples_720s.last served (1764984660000, 1764999360000], built to 1764984660000",
+                    ),
+                    // Step P6b: the members kept, one a group.
+                    (
+                        "topk by (i) (3, rate(m[12m]))",
+                        r#"topk by (i) (3, rate(m{i="0"}[12m]))"#,
+                        "topk 3 by (i); rate[12m]",
+                        "metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764983940000",
+                    ),
+                    (
+                        "bottomk by (i) (3, m)",
+                        r#"bottomk by (i) (3, m{i="0"})"#,
+                        "bottomk 3 by (i); the last reading within 5m",
                         "metric_samples_720s.last served (1764984660000, 1764999360000], built to 1764984660000",
                     ),
                 ] {
@@ -11804,6 +11834,260 @@ mod split_lookup {
                     is_a_sum_with_its_value_changed(("quantile", "0.9, "), op).await;
                 }
 
+                /// **T-P6b-5** (issue #989 step P6b): a pick is `sum`'s request
+                /// over the same but for its last stage and the labels a
+                /// lookup brings: as many statements, each naming the same
+                /// tables with the same conditions, under the same settings,
+                /// over `rate` and over a function ClickHouse computes.
+                #[tokio::test]
+                async fn t_p6b_5_a_pick_is_sent_as_a_sum_is() {
+                    let told = |sent: &[String]| {
+                        let mut told: Vec<(Vec<String>, String)> = sent
+                            .iter()
+                            .map(|one| {
+                                let (text, settings) =
+                                    one.rsplit_once('\n').expect("text and settings");
+                                let read = |line: &&str| {
+                                    line.contains("FROM metric_") || line.contains("org_id = ")
+                                };
+                                let reads = text.lines().filter(read);
+                                let reads = reads.map(|line| line.trim().to_string()).collect();
+                                (reads, settings.to_string())
+                            })
+                            .collect();
+                        told.sort();
+                        told
+                    };
+                    let mut failures = Vec::new();
+                    let (mut compared, mut picks) = (0, 0);
+                    for (org, clustered) in ENGINES {
+                        let all = super::cases()
+                            .into_iter()
+                            .chain(super::s9b3::cases())
+                            .chain(super::s9b7::cases())
+                            .chain(more());
+                        for case in all.filter(|case| {
+                            case.cap.is_none()
+                                && case.query.contains("sum(rate(")
+                                && !case.query.contains("sum(m")
+                        }) {
+                            for function in ["rate(", "max_over_time("] {
+                                let sum =
+                                    case.query.replace("sum(rate(", &format!("sum({function}"));
+                                let pick = sum.replace(
+                                    &format!("sum({function}"),
+                                    &format!("topk(5, {function}"),
+                                );
+                                let (sums, _) = whole(&case, &sum, org, clustered).await;
+                                let (sent, _) = whole(&case, &pick, org, clustered).await;
+                                compared += 1;
+                                picks +=
+                                    sent.iter().filter(|one| one.contains(" AS kept,")).count();
+                                if told(&sent) != told(&sums) {
+                                    failures.push(format!(
+                                        "{} {org:?} {pick}: {:?}\n{:?}",
+                                        case.name,
+                                        told(&sent),
+                                        told(&sums)
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    assert!(
+                        failures.is_empty(),
+                        "{}\n{}",
+                        failures.len(),
+                        failures.join("\n")
+                    );
+                    assert!(
+                        compared > 40 && picks > 40,
+                        "{compared} requests, {picks} picks"
+                    );
+                }
+
+                /// **T-P6b-6** (issue #989 step P6b): over more than 128
+                /// series the label cache knows of, a pick's lookup is sent
+                /// before its statement; read in, it stands inside the read.
+                /// A statement with a lookup has none of the three settings
+                /// about a replica that lags, any other all three.
+                /// Explain-only sends no lookup, so it lists the lookup where
+                /// it listed the read.
+                #[tokio::test]
+                async fn t_p6b_6_the_settings_beside_a_lookup() {
+                    const LAG: [&str; 3] = [
+                        "fallback_to_stale_replicas_for_distributed_queries=1",
+                        "max_replica_delay_for_distributed_queries=5",
+                        "prefer_localhost_replica=1",
+                    ];
+                    let known = Case {
+                        series: 300,
+                        cache: 1,
+                        levels: false,
+                        rounds: &[],
+                        ..case(
+                            "too many known to look up first",
+                            "",
+                            vec![("SELECT fingerprint, any(name)", lookup_rows(0..2, 0))],
+                        )
+                    };
+                    // Whether it looks series up, whether it reads samples,
+                    // whether it keeps members, and how many of the three it
+                    // has.
+                    let told = |text: &str, settings: &str| {
+                        (
+                            text.contains("FROM metric_series"),
+                            text.contains("FROM metric_samples"),
+                            text.contains(" AS kept,"),
+                            LAG.iter().filter(|set| settings.contains(**set)).count(),
+                        )
+                    };
+                    let lookup = (true, false, false, 0);
+                    let read = (true, true, false, 0);
+                    for (org, clustered) in ENGINES {
+                        for (query, sent, listed) in [
+                            // k of 0 is read in, as every pick was.
+                            (r#"topk(0, m{job="x"})"#, vec![read], vec![read]),
+                            (
+                                r#"topk(3, m{job="x"})"#,
+                                vec![lookup, (false, true, true, 3)],
+                                vec![lookup],
+                            ),
+                        ] {
+                            let (server, cache_server) =
+                                (stub(&known), StubServer::start(Mode::Code(60)));
+                            let engine = engine_as(&server, &cache_server, &known, clustered).await;
+                            let expr = pulsus_promql::parse(query).expect("parses");
+                            // The statement after the lookup fails: it was sent.
+                            let _ = engine.query(&tenant(org), &expr, &grid()).await;
+                            let settings = |params: &[(String, String)]| {
+                                let texts =
+                                    params.iter().map(|(key, value)| format!("{key}={value}"));
+                                texts.collect::<Vec<_>>().join("&")
+                            };
+                            let requests = server.recorded();
+                            let got: Vec<_> = requests
+                                .iter()
+                                .map(|one| told(&one.text(), &settings(&one.url_pairs())))
+                                .collect();
+                            assert_eq!(got, sent, "{org:?} {query}: sent");
+                            let only = engine_as(&server, &cache_server, &known, clustered)
+                                .await
+                                .explain_only()
+                                .query_explain_only(&tenant(org), &expr, &grid(), None, false)
+                                .await
+                                .expect("explained");
+                            let got: Vec<_> = only
+                                .statements
+                                .iter()
+                                .map(|one| told(&one.sql, &settings(&one.params)))
+                                .collect();
+                            assert_eq!(got, listed, "{org:?} {query}: listed");
+                        }
+                    }
+                }
+
+                /// **T-P6b-7** (issue #989 step P6b): what a pick holds where
+                /// 10,000 series are asked for and none has a sample: every
+                /// series' labels, for any may be kept. Listed by the label
+                /// cache they stand beside its list, as they do read in, where
+                /// the statement names each series too. Looked up, a read with
+                /// its lookup inside holds none. The most a request holds over
+                /// what it holds read in (`k` of 0), in bytes a series, by the
+                /// length of a series' labels.
+                #[test]
+                fn t_p6b_7_what_a_pick_holds_where_no_series_has_a_sample() {
+                    let rows = vec![
+                        ("sn", "UInt32"),
+                        ("points", "Array(Tuple(UInt32, Float64))"),
+                    ];
+                    let mut failures = Vec::new();
+                    // `without ()`: each series is a group of its own.
+                    for (grouping, inner, limit) in [
+                        ("", "m", -524),
+                        ("", "rate(m[5m])", -524),
+                        ("", "m / on (label_00) group_left () n", -327),
+                        ("without ()", "m", -490),
+                        ("without ()", "m / on (label_00) group_left () n", -204),
+                    ] {
+                        for text in [120, 480, 1_200] {
+                            let asked = |keep: usize| {
+                                let query = format!("topk {grouping} ({keep}, {inner})");
+                                let case = Case {
+                                    series: 10_000,
+                                    cache: 100_000,
+                                    levels: false,
+                                    text,
+                                    ..case(
+                                        "none has a sample",
+                                        Box::leak(query.into_boxed_str()),
+                                        vec![
+                                            (" AS grid_start", Reply::Empty(rows.clone())),
+                                            ("SELECT", Reply::Empty(paired_header())),
+                                        ],
+                                    )
+                                };
+                                held(&case, &grid())
+                            };
+                            let (before, after) = (asked(0), asked(3));
+                            let more = (after.peak - before.peak) / 10_000;
+                            println!(
+                                "T-P6b-7 {grouping} {inner}, {text}: {} → {}, {more} a series; {} → {} statements",
+                                before.peak, after.peak, before.statements, after.statements
+                            );
+                            if more > limit {
+                                failures.push(format!("{grouping} {inner}, {text}: {more} bytes a series, want {limit}"));
+                            }
+                        }
+                    }
+                    // Not listed: read in, the lookup stands inside the read,
+                    // and no series without a sample is answered.
+                    let groupings = [
+                        ("", [400, 1_150, 2_700]),
+                        ("without ()", [480, 1_230, 2_780]),
+                    ];
+                    for (grouping, text, limit) in
+                        groupings.into_iter().flat_map(|(grouping, limits)| {
+                            let texts = [120, 480, 1_200].into_iter().zip(limits);
+                            texts.map(move |(text, limit)| (grouping, text, limit))
+                        })
+                    {
+                        let asked = |keep: usize| {
+                            let query = format!(r#"topk {grouping} ({keep}, m{{job="x"}})"#);
+                            let case = Case {
+                                series: 10_000,
+                                cache: 1,
+                                levels: false,
+                                ..case(
+                                    "none has a sample, looked up",
+                                    Box::leak(query.into_boxed_str()),
+                                    vec![
+                                        (" AS grid_start", Reply::Empty(rows.clone())),
+                                        ("FROM metric_samples", Reply::Empty(labelled_header())),
+                                        (
+                                            "SELECT fingerprint, any(name)",
+                                            lookup_rows(0..10_000, text),
+                                        ),
+                                    ],
+                                )
+                            };
+                            held(&case, &grid())
+                        };
+                        let (before, after) = (asked(0), asked(3));
+                        let more = (after.peak - before.peak) / 10_000;
+                        println!(
+                            "T-P6b-7 {grouping} looked up, {text}: {} → {}, {more} a series; {} → {} statements",
+                            before.peak, after.peak, before.statements, after.statements
+                        );
+                        if more > limit {
+                            failures.push(format!(
+                                "{grouping} looked up, {text}: {more} bytes a series, want {limit}"
+                            ));
+                        }
+                    }
+                    assert!(failures.is_empty(), "T-P6b-7:\n{}", failures.join("\n"));
+                }
+
                 /// **T-P7a-5** (issue #989 step P7a): a function ClickHouse
                 /// computes is `rate`'s request but for the stage that works
                 /// out a series' steps: as many statements, each naming the
@@ -12372,7 +12656,7 @@ mod split_lookup {
                         ),
                         plain(
                             "nodes the planner declines",
-                            "quantile by (job) (2, m) or max by (job) ({__name__=\"m\",__name__!=\"n\"}) or topk(1, m) \
+                            "quantile by (job) (2, m) or max by (job) ({__name__=\"m\",__name__!=\"n\"}) or topk(0, m) \
                              or sum by (__name__) (rate(m[5m]))",
                             1_000,
                             vec![("WITH CAST([", Reply::Empty(paired_header()))],

@@ -395,8 +395,12 @@ WHERE {kept}
 /// under number 0 the facts its readings tell; and what the statement's head
 /// has for them. Over several steps a group's only series is gathered whole,
 /// its stretches as they are, and sent so ([`Points::Stretches`]).
-pub(super) fn rows(fold: &FoldSql<'_>, number: &str) -> (String, Option<&'static str>) {
-    let gather = Gather::of(fold.op);
+pub(super) fn rows(
+    fold: &FoldSql<'_>,
+    op: RangeAggOp,
+    number: &str,
+) -> (String, Option<&'static str>) {
+    let gather = Gather::of(op);
     let alone = (!fold.side.grid.one_step()).then_some(Alone {
         test: "sizes[grouped[sn]] = 1",
     });
@@ -457,8 +461,9 @@ pub(super) fn rows(fold: &FoldSql<'_>, number: &str) -> (String, Option<&'static
     (sent(Points::Stretches, &agg, &groups, ""), Some(SIZES))
 }
 
-/// The leaf of `side`, one of a pair of `fold`, as rows `sn, gi, v`. A run row
-/// of its level gives its time, `ahead_ms` later, and its `shard`.
+/// The leaf of `side`, one of a pair of `fold` or a pick's, as rows `sn, gi,
+/// v`. A run row of its level gives its time, `ahead_ms` later, and its
+/// `shard`.
 pub(super) fn steps(fold: &FoldSql<'_>, side: &SideSql<'_>, number: &str, ahead_ms: i64) -> String {
     let Leaf { rows, built, .. } = leaf(fold, side, number, None, None);
     let (value, shard) = match built {
@@ -476,7 +481,7 @@ mod tests {
     use pulsus_model::Tenant;
 
     use super::super::super::grouped::{
-        BuiltLeaves, Grid, JoinOp, LeafValue, Phi, ScalarStep, ScalarSteps,
+        BuiltLeaves, Grid, JoinOp, LeafValue, OverGroup, Phi, ScalarStep, ScalarSteps,
     };
     use super::super::grouped::LevelRead;
     use super::super::names::TableName;
@@ -539,10 +544,10 @@ mod tests {
             grid,
             side,
             pair: None,
-            op,
+            op: OverGroup::Fold(op),
             steps,
             hist_samples_table: "metric_hist_samples",
-            on_histogram: OnHistogram::of(LeafValue::LastReading, op, steps, 0),
+            on_histogram: OnHistogram::of(LeafValue::LastReading, OverGroup::Fold(op), steps, 0),
             hist_parts: level.map(|_| "PARTS"),
             built: BuiltLeaves::of_sides(grid, &[Some(side)]),
         }

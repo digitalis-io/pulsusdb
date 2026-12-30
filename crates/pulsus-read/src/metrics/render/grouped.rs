@@ -23,7 +23,8 @@ use pulsus_promql::{Grouping, KeptLabels};
 use crate::logql::escape::ch_string;
 
 use super::super::grouped::{
-    Grid, GridCall, JoinOp, LeafValue, Parameter, PushedRangeFn, RangeAggOp, ScalarSteps, WindowEnd,
+    Grid, GridCall, JoinOp, LeafValue, Parameter, Pick, PushedRangeFn, RangeAggOp, ScalarSteps,
+    WindowEnd,
 };
 use super::names::{Col, Set, TableName, member};
 use super::stages::Facts;
@@ -503,6 +504,16 @@ pub(super) fn number_before_nan(op: RangeAggOp, members: Members) -> String {
     }
 }
 
+/// Issue #989 step P6b: the members kept at a step, `kept`, over `vs`, the
+/// members' values, and `ns`, their numbers in the same order: `(number,
+/// value)`, in the order the evaluator chooses them: by value, NaN last and
+/// equal values by number, or by number alone. By value, the last one kept is
+/// found among the values alone, and only the members that reach it are put
+/// in that order: 25,010 series sorted whole take ClickHouse twice the CPU.
+pub fn pick_expression(_pick: Pick) -> String {
+    "  emptyArrayToSingle(arrayResize(arrayZip(ns, vs), 0)) AS kept".to_string()
+}
+
 /// The evaluator's Welford fold: `m` is the count, the mean and the sum of
 /// the squared differences; `value` reads `agg` from it.
 fn deviation(value: &str) -> String {
@@ -960,7 +971,7 @@ pub(super) fn agg_with_fact(op: RangeAggOp, told: impl std::fmt::Display) -> Str
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::grouped::{BuiltLeaves, OnHistogram, ScalarStep};
+    use super::super::super::grouped::{BuiltLeaves, OnHistogram, OverGroup, PickBy, ScalarStep};
     use super::super::super::series::tests::metrics_product;
     use super::super::stages::{FoldSql, PairSql, fold_statement};
     use super::*;
@@ -1075,9 +1086,9 @@ mod tests {
             side,
             built: BuiltLeaves::of_sides(grid, &[Some(side)]),
             pair: None,
-            op,
+            op: OverGroup::Fold(op),
             steps,
-            on_histogram: OnHistogram::of(value, op, steps, 0),
+            on_histogram: OnHistogram::of(value, OverGroup::Fold(op), steps, 0),
             hist_samples_table: "metric_hist_samples",
             hist_parts: level.map(|_| "P"),
         })
@@ -1182,7 +1193,12 @@ mod tests {
     /// place of `rate` on both sides (`plain`) or one (`plain_left`,
     /// `plain_right`), the right one pinned by `@` (`pinned`), and numbers
     /// (`numbers`, and on the right a comparison, `filter`).
-    fn pair_sql<'a>(tenant: &'a Tenant, key: &str) -> String {
+    fn pair_sql(tenant: &Tenant, key: &str) -> String {
+        over_sql(tenant, OverGroup::Fold(RangeAggOp::Sum), key)
+    }
+
+    /// `op` over the pair, or, `alone`, over its left side.
+    fn over_sql<'a>(tenant: &'a Tenant, op: OverGroup, key: &str) -> String {
         let has = |word: &str| key.split(' ').any(|part| part == word);
         let grid = plan_grid();
         let level = || has("level").then(|| fold_level(grid));
@@ -1230,7 +1246,8 @@ mod tests {
         };
         let result = numbered(JoinOp::Gt, 90., false);
         let first = plain(side(TableName::Lhs, 300_000), "plain_left");
-        let second = has("two").then_some(second);
+        let alone = has("alone");
+        let second = (has("two") && !alone).then_some(second);
         let pair = PairSql {
             second,
             sides: [&left, &right],
@@ -1248,13 +1265,14 @@ mod tests {
             },
             checked: has("checked"),
             adds: has("added"),
+            apart: op.pick().filter(|_| has("added")).map(|_| 65),
         };
         fold_statement(&FoldSql {
             grid,
             side: first,
             built: BuiltLeaves::of_sides(grid, &[Some(first), second]),
-            pair: Some(pair),
-            op: RangeAggOp::Sum,
+            pair: (!alone).then_some(pair),
+            op,
             steps: &ScalarSteps::NONE,
             on_histogram: OnHistogram::ReadIn,
             hist_samples_table: "metric_hist_samples",
@@ -1348,6 +1366,69 @@ mod tests {
             std::fs::write(path, &got).expect("write the statements");
         }
         assert_eq!(got, PLAIN_PAIRS);
+    }
+
+    /// **T-P6b-4** (issue #989 step P6b): the statement of each pick, over a
+    /// plain metric, a range function and a pair, raw and at a level, is the
+    /// recorded one, byte for byte; what it reads and how it pairs is what a
+    /// sum does over the same, and another tenant's differs in the tenant
+    /// alone.
+    #[test]
+    fn t_p6b_4_every_pick_renders_its_golden() {
+        let mut got = String::new();
+        let sum = OverGroup::Fold(RangeAggOp::Sum);
+        for (by, keys) in [
+            (
+                PickBy::Largest,
+                &[
+                    "one raw plain alone",
+                    "one level plain alone",
+                    "one raw alone",
+                    "one level alone",
+                    "one raw",
+                    "one raw plain checked",
+                    "one raw plain group_left checked added",
+                    "two level group_right checked added",
+                    "two level mixed plain_left",
+                ][..],
+            ),
+            (PickBy::Smallest, &["one raw plain alone"][..]),
+            (PickBy::First, &["one raw plain alone", "two raw"][..]),
+        ] {
+            let pick = OverGroup::Pick(Pick { by, keep: 5 });
+            for key in keys {
+                let text = over_sql(&no_tenant(), pick, key);
+                let other = over_sql(&tenant_named("t2"), pick, key);
+                // A level's run rows are every tenant's.
+                let shared = "kind = 1 AND org_id = ''";
+                let same = text
+                    .replace(shared, "RUNS")
+                    .replace("org_id = ''", "org_id = 't2'")
+                    .replace("RUNS", shared);
+                assert_eq!(other, same, "{by:?} {key}");
+                // The reads, to the last condition.
+                let reads = |text: &str| -> Vec<String> {
+                    let lines = text.lines().map(str::trim);
+                    lines
+                        .filter(|line| {
+                            line.starts_with("FROM metric_") || line.starts_with("WHERE org_id")
+                        })
+                        .map(str::to_string)
+                        .collect()
+                };
+                assert_eq!(
+                    reads(&text),
+                    reads(&over_sql(&no_tenant(), sum, key)),
+                    "{by:?} {key}"
+                );
+                got.push_str(&format!("-- golden[{by:?} {key}]\n{text}\n"));
+            }
+        }
+        if let Ok(path) = std::env::var("P6B_WRITE") {
+            std::fs::write(path, &got).expect("write the statements");
+        }
+        let want = include_str!("../../../tests/golden/promql_compiler/p6b_picks.txt");
+        assert_eq!(got, want);
     }
 
     /// The window is `(grid start - range, grid end]` on both tables, and
@@ -1552,8 +1633,9 @@ mod tests {
                 one_is_left: None,
                 checked: false,
                 adds: false,
+                apart: None,
             }),
-            op: RangeAggOp::Sum,
+            op: OverGroup::Fold(RangeAggOp::Sum),
             steps: &ScalarSteps::NONE,
             on_histogram: OnHistogram::ReadIn,
             hist_samples_table: "metric_hist_samples",
@@ -1607,7 +1689,7 @@ mod tests {
                 grid: grid(),
                 side: side(TableName::Lhs, level),
                 pair,
-                op: RangeAggOp::Sum,
+                op: OverGroup::Fold(RangeAggOp::Sum),
                 steps: &ScalarSteps::NONE,
                 on_histogram: OnHistogram::ReadIn,
                 hist_samples_table: "metric_hist_samples",
@@ -1635,6 +1717,7 @@ mod tests {
                             one_is_left: None,
                             checked: false,
                             adds: false,
+                            apart: None,
                         }),
                         Some("P"),
                     ),

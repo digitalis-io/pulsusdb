@@ -5,7 +5,8 @@
 //! told apart by their `gi`.
 
 use super::super::grouped::{
-    BuiltLeaves, Grid, JoinOp, LeafValue, OnHistogram, PushedRangeFn, RangeAggOp, ScalarSteps,
+    BuiltLeaves, Grid, JoinOp, LeafValue, OnHistogram, OverGroup, PushedRangeFn, RangeAggOp,
+    ScalarSteps,
 };
 use super::grouped::{
     self, RangeWindows, SideSql, Stepped, agg_with_fact, binary_value, built_point_sql,
@@ -53,6 +54,9 @@ pub struct PairSql<'a> {
     pub checked: bool,
     /// Whether a group is two parts that add up.
     pub adds: bool,
+    /// How far apart the numbers of a pick's results are, where each is two
+    /// series'.
+    pub apart: Option<u64>,
 }
 
 /// One aggregate over one leaf, or over two results combined.
@@ -64,7 +68,7 @@ pub struct FoldSql<'a> {
     /// statement ([`Self::lists`]).
     pub side: SideSql<'a>,
     pub pair: Option<PairSql<'a>>,
-    pub op: RangeAggOp,
+    pub op: OverGroup,
     pub steps: &'a ScalarSteps,
     pub hist_samples_table: &'a str,
     /// What a native histogram does to the aggregate.
@@ -240,13 +244,16 @@ fn points_told(side: &SideSql<'_>) -> u32 {
 /// first where a leaf does not tell of its own, and nothing is read where
 /// there are any.
 pub fn fold_statement(fold: &FoldSql<'_>) -> String {
+    let OverGroup::Fold(op) = fold.op else {
+        return String::new();
+    };
     let (rows, beside) = match (&fold.pair, fold.side.value) {
-        (None, LeafValue::LastReading) => last::rows(fold, &number(SERIES_IDS)),
-        (None, LeafValue::Window(_)) => (folded(&leaves(fold), fold, fold.facts()), None),
+        (None, LeafValue::LastReading) => last::rows(fold, op, &number(SERIES_IDS)),
+        (None, LeafValue::Window(_)) => (folded(&leaves(fold), fold, op, fold.facts()), None),
         (Some(pair), _) => {
             let facts = fold.facts();
             let rows = paired(&leaves(fold), pair, facts.as_ref());
-            (folded(&rows, fold, facts), None)
+            (folded(&rows, fold, op, facts), None)
         }
     };
     match fold.counted().next() {
@@ -630,7 +637,7 @@ GROUP BY k, gi{having}
 /// each `op` over the group's values in number order. With `facts`, number
 /// 0's least value is passed on; where a pair is checked, number 0 holds 1 at
 /// each step at which a match is wrong, and no other step of the grid.
-fn folded(rows: &str, fold: &FoldSql<'_>, facts: Option<Facts>) -> String {
+fn folded(rows: &str, fold: &FoldSql<'_>, op: RangeAggOp, facts: Option<Facts>) -> String {
     let pair = fold.pair.as_ref();
     let checked = pair.is_some_and(|pair| pair.checked);
     let (value, kept) = grouped_value(fold.steps, facts.is_some());
@@ -640,11 +647,11 @@ fn folded(rows: &str, fold: &FoldSql<'_>, facts: Option<Facts>) -> String {
             true => format!("if({}, {wrong}, arrayMin(vs))", Facts::ON_A_STEP),
             false => wrong.to_string(),
         };
-        agg_with_fact(fold.op, format_args!("if(g = 0, {of_facts}, agg0)"))
+        agg_with_fact(op, format_args!("if(g = 0, {of_facts}, agg0)"))
     } else {
         match &facts {
-            Some(facts) => agg_with_fact(fold.op, pick("agg0", "arrayMin(vs)", facts.at)),
-            None => range_agg_expression(fold.op),
+            Some(facts) => agg_with_fact(op, pick("agg0", "arrayMin(vs)", facts.at)),
+            None => range_agg_expression(op),
         }
     };
     let group = if pair.is_some_and(|pair| pair.adds) {

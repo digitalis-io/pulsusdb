@@ -8,7 +8,7 @@ use pulsus_promql::SelectorId;
 
 use super::exec::{Fallback, NodeLeaf, PushSide, SideSpec};
 use super::grouped::{
-    Arm, BuiltLeaves, Grid, JoinShape, Leaf, LeafShape, OnHistogram, RangeAggOp, RangePush,
+    Arm, BuiltLeaves, Grid, JoinShape, Leaf, LeafShape, OnHistogram, OverGroup, RangePush,
     ScalarSteps,
 };
 use super::labels::MetricGroups;
@@ -135,7 +135,7 @@ impl<'n> FoldShape<'n> {
         }
     }
 
-    pub(super) fn op(self) -> RangeAggOp {
+    pub(super) fn op(self) -> OverGroup {
         match self {
             FoldShape::One(shape) => shape.op,
             FoldShape::Pair(join) => join.op,
@@ -215,6 +215,7 @@ impl<'n> FoldShape<'n> {
                 .map(|spec| spec.one_is_left()),
             checked: pair.checked,
             adds: pair.adds(),
+            apart: None,
         })
     }
 }
