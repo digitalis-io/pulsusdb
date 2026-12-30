@@ -637,6 +637,11 @@ pub struct ReaderConfig {
     /// ClickHouse's *unlimited* sentinel). Default 8 GiB — the value the
     /// sliding range read already shipped before this knob existed.
     pub logql_read_max_memory_bytes: u64,
+    /// Issue #1025: the most log lines one request may ask for — `limit` on
+    /// a log query, `line_limit` on the detected-fields routes. A larger
+    /// value is a `400`; a request that sends none gets 100, or this if it
+    /// is lower. A metric query returns no log lines and is not held to it.
+    /// `1..=`[`crate::LOGQL_MAX_ENTRIES_LIMIT_CEILING`], default 5000.
     pub logql_max_entries_limit: u32,
     /// Issue #398: the same per-query memory ceiling on every **PromQL**
     /// read (including the background label-cache refresh sweep, which
@@ -769,7 +774,7 @@ impl Default for ReaderConfig {
             // so the default is behaviourally unchanged there and merely
             // extended to every other read.
             logql_read_max_memory_bytes: 8 * 1024 * 1024 * 1024,
-            logql_max_entries_limit: 0,
+            logql_max_entries_limit: 5_000,
             promql_read_max_memory_bytes: 8 * 1024 * 1024 * 1024,
             traceql_read_max_memory_bytes: 8 * 1024 * 1024 * 1024,
             query_eval_concurrency: 256,

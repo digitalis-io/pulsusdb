@@ -1048,6 +1048,18 @@ pub fn validate(cfg: &Config) -> Result<(), ConfigError> {
         ));
     }
     positive_u64(
+        "reader.logql_max_entries_limit",
+        u64::from(cfg.reader.logql_max_entries_limit),
+    )?;
+    if cfg.reader.logql_max_entries_limit > LOGQL_MAX_ENTRIES_LIMIT_CEILING {
+        return Err(ceiling_err(
+            "reader.logql_max_entries_limit",
+            u64::from(LOGQL_MAX_ENTRIES_LIMIT_CEILING),
+            1,
+            "the log line limit",
+        ));
+    }
+    positive_u64(
         "reader.promql_read_max_memory_bytes",
         cfg.reader.promql_read_max_memory_bytes,
     )?;

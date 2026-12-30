@@ -1259,13 +1259,13 @@ const fn leaf_retained_bytes() -> u64 {
 // Issue #312 — the STREAMS retention ledger.
 //
 // Every other cap in this module bounds a METRIC evaluation. A streams
-// response reached none of them: `MAX_LIMIT` (5 000) bounds ENTRIES, and
-// bytes per entry are bounded only by the 64 MiB decompressed ingest cap
-// (`pulsus-write/src/ingest/decompress.rs:16`), so the enforceable
-// figures were 5 000 x 64 MiB = 320 GiB staged on the non-dropping path
-// and 50 000 x 64 MiB = 3.1 TiB for one page of the dropping path. This
-// ledger closes that, and the paths that used to stage a whole response
-// were rewritten to stream rather than merely priced.
+// response reached none of them: `reader.logql_max_entries_limit` (5 000
+// by default) bounds ENTRIES, and bytes per entry are bounded only by the
+// 64 MiB decompressed ingest cap (`pulsus-write/src/ingest/decompress.rs:16`),
+// so at that default the figures were 5 000 x 64 MiB = 320 GiB staged on
+// the non-dropping path and 50 000 x 64 MiB = 3.1 TiB for one page of the
+// dropping path. This ledger closes that, and the paths that used to stage
+// a whole response were rewritten to stream rather than merely priced.
 // =====================================================================
 
 /// The per-query ceiling on the bytes a STREAMS query retains at its

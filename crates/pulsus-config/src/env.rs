@@ -115,6 +115,7 @@ pub const ALL_ENV_VARS: &[&str] = &[
     "PULSUS_PROFILES_MAX_NODES_DEFAULT",
     "PULSUS_PROFILES_MAX_NODES_MAX",
     "PULSUS_LOGQL_READ_MAX_MEMORY_BYTES",
+    "PULSUS_LOGQL_MAX_ENTRIES_LIMIT",
     "PULSUS_PROMQL_READ_MAX_MEMORY_BYTES",
     "PULSUS_PROMQL_MAX_REPLICA_DELAY",
     "PULSUS_TRACEQL_READ_MAX_MEMORY_BYTES",
@@ -565,6 +566,9 @@ pub fn apply_env(cfg: &mut Config) -> Result<(), ConfigError> {
     if let Some(v) = read("PULSUS_LOGQL_READ_MAX_MEMORY_BYTES") {
         cfg.reader.logql_read_max_memory_bytes =
             parse_int("PULSUS_LOGQL_READ_MAX_MEMORY_BYTES", &v)?;
+    }
+    if let Some(v) = read("PULSUS_LOGQL_MAX_ENTRIES_LIMIT") {
+        cfg.reader.logql_max_entries_limit = parse_int("PULSUS_LOGQL_MAX_ENTRIES_LIMIT", &v)?;
     }
     if let Some(v) = read("PULSUS_PROMQL_READ_MAX_MEMORY_BYTES") {
         cfg.reader.promql_read_max_memory_bytes =

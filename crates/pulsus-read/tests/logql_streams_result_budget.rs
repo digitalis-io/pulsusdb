@@ -1,11 +1,12 @@
 //! Issue #312 — the streams retention ledger, driven through the SHIPPED
 //! retention paths rather than through transcriptions of them.
 //!
-//! `MAX_LIMIT` (5,000) bounds a streams response's ENTRIES and nothing
-//! bounded its BYTES: the enforceable figures were `5,000 × 64 MiB` =
-//! 320 GiB staged on the non-dropping path and `50,000 × 64 MiB` =
-//! 3.1 TiB for one page of the dropping path, because bytes per row are
-//! bounded only by the 64 MiB decompressed ingest cap. Every test here
+//! `reader.logql_max_entries_limit` (5,000 by default) bounds a streams
+//! response's ENTRIES and nothing bounded its BYTES: at that default the
+//! enforceable figures were `5,000 × 64 MiB` = 320 GiB staged on the
+//! non-dropping path and `50,000 × 64 MiB` = 3.1 TiB for one page of the
+//! dropping path, because bytes per row are bounded only by the 64 MiB
+//! decompressed ingest cap. Every test here
 //! goes through `StreamsFastPathProbe` / `StreamAccumulator` /
 //! `StreamsPagedProbe`, each of which is the production body behind a
 //! `#[doc(hidden)]` seam.

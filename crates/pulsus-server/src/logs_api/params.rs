@@ -19,20 +19,16 @@ use pulsus_read::{Direction, VolumeAggregateBy};
 
 /// Default `limit` when the param is absent (docs/api.md §2.1).
 pub(crate) const DEFAULT_LIMIT: u32 = 100;
-/// Hard cap on `limit`; values above this are rejected with `400`, never
-/// silently clamped (task-manager resolution #6 on issue #13).
-///
-/// This governs the **entry** axis only — how many log lines a request may
-/// return or sample. It explicitly does **not** apply to
-/// `/detected_fields`' field-name `limit`, which has no ceiling at all
-/// ([`parse_field_limit`], issue #253).
-pub(crate) const MAX_LIMIT: u32 = 5000;
+/// The most groups `/volume` returns: a `limit` above it is a `400`, never
+/// clamped. It counts groups, so `reader.logql_max_entries_limit`, which
+/// counts log lines, does not apply to it.
+pub(crate) const MAX_VOLUME_LIMIT: u32 = 5000;
 /// Cap on the POST-DEDUPE `targetLabels` count (issue #169 plan v2,
 /// docs/api.md §2.6): each target injects at most one `.+` matcher before
 /// planning, so this bounds the injected matchers/stage-1 OR-branches at
 /// 32 on top of the parsed selector — far beyond any real aggregation-key
 /// dimensionality, and trivial against the 8 MiB rendered-SQL admission
-/// envelope. Rejected `400`, never clamped (the `MAX_LIMIT` discipline);
+/// envelope. Rejected `400`, never clamped (as [`MAX_VOLUME_LIMIT`]);
 /// a deliberate deviation from the cap-less oracle (grafana/loki:3.4.2).
 pub(crate) const MAX_TARGET_LABELS: usize = 32;
 /// Per-entry byte-length cap on a `targetLabels` label name
@@ -77,11 +73,15 @@ pub(crate) enum ParamError {
     InvalidSince(String),
     #[error("invalid 'limit' {0:?}: expected a non-negative integer")]
     InvalidLimit(String),
+    /// `/volume`'s `limit` above [`MAX_VOLUME_LIMIT`].
     #[error("'limit' {limit} exceeds the maximum of {max}")]
     LimitTooLarge { limit: u64, max: u32 },
-    /// Issue #1025: a log query asks for more lines than the setting allows.
-    #[allow(dead_code)]
-    #[error("'limit' {limit} exceeds the maximum of {max}")]
+    /// Issue #1025: a request asks for more log lines than
+    /// `reader.logql_max_entries_limit` allows, in the reference's words.
+    #[error(
+        "max entries limit per query exceeded, limit > max_entries_limit_per_query \
+         ({limit} > {max})"
+    )]
     EntriesLimit { limit: u64, max: u32 },
     #[error("invalid 'direction' {0:?}: expected 'forward' or 'backward'")]
     InvalidDirection(String),
@@ -144,8 +144,8 @@ pub(crate) enum ParamError {
     TargetLabelTooLong { len: usize, max: usize },
     /// Issue #170: `/detected_fields`' `line_limit` (sampled entries) —
     /// default 100 (the reference's `defaultQueryLimit`); zero or
-    /// non-numeric input is a 400 (the house no-clamp rule; the cap
-    /// breach reuses [`ParamError::LimitTooLarge`]).
+    /// non-numeric input is a 400 (never clamped; one above the setting is
+    /// [`ParamError::EntriesLimit`]).
     #[error("invalid 'line_limit' {0:?}: expected a positive integer")]
     InvalidLineLimit(String),
     /// Issue #170: `/detected_fields`' field-count cap — `limit` with the
@@ -327,39 +327,56 @@ pub(crate) fn parse_since(raw: Option<&str>) -> Result<i64, ParamError> {
     i64::try_from(ns).map_err(|_| ParamError::InvalidSince(raw.to_string()))
 }
 
-/// `limit`: default 100, hard cap 5000 — values above the cap are a `400`,
-/// never silently clamped (task-manager resolution #6).
-pub(crate) fn parse_limit(raw: Option<&str>) -> Result<u32, ParamError> {
-    let Some(raw) = raw else {
-        return Ok(DEFAULT_LIMIT);
+/// `limit` as a number, `None` when it was not sent. Which maximum applies
+/// is the caller's: [`query_limit`] or [`parse_volume_limit`].
+fn parse_limit(raw: Option<&str>) -> Result<Option<u64>, ParamError> {
+    raw.map(|text| {
+        text.parse()
+            .map_err(|_| ParamError::InvalidLimit(text.to_string()))
+    })
+    .transpose()
+}
+
+/// The log lines a request may ask for: the requested count, or the default
+/// when none was sent. `max` is `reader.logql_max_entries_limit`.
+fn entries_within(requested: Option<u64>, default: u32, max: u32) -> Result<u32, ParamError> {
+    let Some(requested) = requested else {
+        return Ok(default.min(max));
     };
-    let n: u64 = raw
-        .parse()
-        .map_err(|_| ParamError::InvalidLimit(raw.to_string()))?;
-    if n > u64::from(MAX_LIMIT) {
-        return Err(ParamError::LimitTooLarge {
-            limit: n,
-            max: MAX_LIMIT,
-        });
+    match u32::try_from(requested) {
+        Ok(entries) if entries <= max => Ok(entries),
+        _ => Err(ParamError::EntriesLimit {
+            limit: requested,
+            max,
+        }),
     }
-    // `n <= MAX_LIMIT` (a `u32`) was just checked above, so this narrowing
-    // conversion is always exact.
-    Ok(n as u32)
 }
 
 /// `limit` on `query_range` and `query`.
-pub(crate) fn query_limit(raw: Option<&str>, _expr: &Expr, _max: u32) -> Result<u32, ParamError> {
-    parse_limit(raw)
+pub(crate) fn query_limit(raw: Option<&str>, expr: &Expr, max: u32) -> Result<u32, ParamError> {
+    let requested = parse_limit(raw)?;
+    match expr {
+        Expr::Log(_) => entries_within(requested, DEFAULT_LIMIT, max),
+        // A metric query returns no log lines, and its plan reads no limit.
+        Expr::Metric(_) => Ok(DEFAULT_LIMIT),
+    }
 }
 
 /// The volume `limit` (issue #169, docs/api.md §2.6): absent **or 0** →
 /// [`DEFAULT_LIMIT`] (the oracle's `volumeLimit` resets 0 to its default,
-/// unlike [`parse_limit`], where 0 is taken literally); above
-/// [`MAX_LIMIT`] → 400, never clamped; non-numeric → 400.
+/// unlike [`query_limit`], where 0 is taken literally); above
+/// [`MAX_VOLUME_LIMIT`] → 400, never clamped; non-numeric → 400.
 pub(crate) fn parse_volume_limit(raw: Option<&str>) -> Result<u32, ParamError> {
-    match parse_limit(raw)? {
-        0 => Ok(DEFAULT_LIMIT),
-        n => Ok(n),
+    let requested = match parse_limit(raw)? {
+        None | Some(0) => return Ok(DEFAULT_LIMIT),
+        Some(requested) => requested,
+    };
+    match u32::try_from(requested) {
+        Ok(groups) if groups <= MAX_VOLUME_LIMIT => Ok(groups),
+        _ => Err(ParamError::LimitTooLarge {
+            limit: requested,
+            max: MAX_VOLUME_LIMIT,
+        }),
     }
 }
 
@@ -416,35 +433,30 @@ pub(crate) const DEFAULT_LINE_LIMIT: u32 = 100;
 pub(crate) const DEFAULT_FIELD_LIMIT: u32 = 1000;
 
 /// `/detected_fields`' `line_limit` — the ENTRY axis (issues #170, #253,
-/// docs/api.md §2.6.3). Absent **or empty** → [`DEFAULT_LINE_LIMIT`]: the
-/// reference's `parseInt(value, def)` returns `def` for `""`
-/// (`pkg/loghttp/params.go:154-159 @ v3.7.4 b318f282`) and Go's
-/// `r.Form.Get` cannot tell an absent key from an empty one, so empty
+/// #1025, docs/api.md §2.6.3). Absent **or empty** → [`DEFAULT_LINE_LIMIT`],
+/// or `max` if it is lower: the reference's `parseInt(value, def)` returns
+/// `def` for `""` (`pkg/loghttp/params.go:154-159 @ v3.7.4 b318f282`) and
+/// Go's `r.Form.Get` cannot tell an absent key from an empty one, so empty
 /// **is** absent there. Outside `i64::from_str` → 400 — that is exactly
 /// `strconv.Atoi`'s accepted set, established by measurement in
-/// [`parse_field_limit`]. `n <= 0` → 400. `n > MAX_LIMIT` → 400.
+/// [`parse_field_limit`]. Zero or below → 400. Above `max`, the setting
+/// `reader.logql_max_entries_limit` → 400 ([`entries_within`]).
 ///
-/// **This function never converts an out-of-range value; it refuses it.**
-/// `n` is compared against [`MAX_LIMIT`] as an `i64` and the `as u32`
-/// below is reached only on `0 < n <= 5000`. So there is no clamp, no
-/// saturation and no cast to wrap on this axis, at any magnitude — the
-/// only outcomes are a value in `1..=5000` or a 400.
+/// **An out-of-range value is refused, never converted**: no clamp, no
+/// saturation and no cast to wrap on this axis, at any magnitude.
 ///
-/// The 5000 is **parity, not a house cap**: the reference answers
-/// `line_limit=5001` with a 400 reading `max entries limit per query
-/// exceeded, limit > max_entries_limit_per_query (5001 > 5000)`, from
+/// The setting's default of 5000 is the reference's: it answers
+/// `line_limit=5001` with a 400 in the same words, from
 /// `validateMaxEntriesLimits` (`pkg/querier/queryrange/limits.go:767-780`,
 /// called at `pkg/querier/queryrange/detected_fields.go:189`) against
 /// `validation.max-entries-limit`, default 5000
 /// (`pkg/validation/limits.go:355`). Container-measured against
-/// `grafana/loki:3.7.4`, 2026-08-07. At that boundary only the 400's
-/// message text differs, which the owner ruling on #253 puts below the
-/// parity bar.
+/// `grafana/loki:3.7.4`, 2026-08-07.
 ///
 /// The two statuses agree over the whole of `[1, 2^32)`, which follows
-/// from the two implementations rather than from the probe: we compare `n`
-/// to 5000 directly, while the reference feeds `uint32(l)` — the identity
-/// on that range — to a check against the same 5000. Above `2^32` its cast
+/// from the two implementations rather than from the probe: we compare the
+/// parsed value directly, while the reference feeds `uint32(l)` — the
+/// identity on that range — to its check. Above `2^32` its cast
 /// (`pkg/loghttp/params.go:38-46`) stops being the identity and it accepts
 /// what it should reject: measured discriminatingly on a 30-entry fixture,
 /// `line_limit=4294967297` returns the same per-field cardinality 1 as
@@ -454,26 +466,18 @@ pub(crate) const DEFAULT_FIELD_LIMIT: u32 = 1000;
 /// `detected-fields-limit-saturates-not-wraps` ledger row, which names
 /// both parameters and the different way each of ours avoids the wrap.
 /// Pinned by `parse_line_limit_matches_the_reference_atoi_surface`.
-pub(crate) fn parse_line_limit(raw: Option<&str>, _max: u32) -> Result<u32, ParamError> {
-    let Some(text) = raw.filter(|s| !s.is_empty()) else {
-        return Ok(DEFAULT_LINE_LIMIT);
-    };
-    let n: i64 = text
-        .parse()
-        .map_err(|_| ParamError::InvalidLineLimit(text.to_string()))?;
-    if n <= 0 {
-        return Err(ParamError::InvalidLineLimit(text.to_string()));
-    }
-    if n > i64::from(MAX_LIMIT) {
-        return Err(ParamError::LimitTooLarge {
-            // `n > MAX_LIMIT > 0` here, so the widening is exact.
-            limit: n as u64,
-            max: MAX_LIMIT,
-        });
-    }
-    // `0 < n <= MAX_LIMIT` (a `u32`) was just checked, so this narrowing
-    // conversion is always exact.
-    Ok(n as u32)
+pub(crate) fn parse_line_limit(raw: Option<&str>, max: u32) -> Result<u32, ParamError> {
+    let requested = raw
+        .filter(|text| !text.is_empty())
+        .map(|text| {
+            text.parse::<i64>()
+                .ok()
+                .and_then(|lines| u64::try_from(lines).ok())
+                .filter(|lines| *lines > 0)
+                .ok_or_else(|| ParamError::InvalidLineLimit(text.to_string()))
+        })
+        .transpose()?;
+    entries_within(requested, DEFAULT_LINE_LIMIT, max)
 }
 
 /// `/detected_fields`' field-name `limit`, legacy alias `field_limit` —
@@ -2198,9 +2202,8 @@ mod tests {
         }
     }
 
-    /// The same accepted set on the entry axis, where [`MAX_LIMIT`] then
-    /// applies. The reference rejects everything above 5000 too — this is
-    /// parity, not a house cap (`validation.max-entries-limit`, default
+    /// The same accepted set on the entry axis, where the setting then
+    /// applies. The reference holds this parameter to its own setting (`validation.max-entries-limit`, default
     /// 5000, `pkg/validation/limits.go:355`, enforced by
     /// `validateMaxEntriesLimits`, `pkg/querier/queryrange/limits.go:767-780`).
     #[test]
@@ -2256,7 +2259,7 @@ mod tests {
         // what it actually SAMPLES was measured on a per-entry-varying
         // field's cardinality: `4294967297` -> 1, like `line_limit=1`;
         // `4294967326` -> 30, like `line_limit=30`. `parse_line_limit`
-        // performs no such cast — it compares the `i64` to MAX_LIMIT and
+        // performs no such cast — it compares the value to the setting and
         // REJECTS, at every magnitude — so these stay 400 here. The
         // `detected-fields-limit-saturates-not-wraps` ledger row.
         for raw in ["4294967296", "4294967396", "8589934692"] {
@@ -2279,8 +2282,7 @@ mod tests {
     ///
     /// Also states the range invariant the doc comment claims — every
     /// accepted `line_limit`, including the absent/empty default, lands in
-    /// `1..=MAX_LIMIT` — which holds because the `as u32` in
-    /// [`parse_line_limit`] is reachable only under `0 < n <= MAX_LIMIT`.
+    /// the setting's range, `1..=5000` at its default.
     #[test]
     fn parse_line_limit_refuses_out_of_range_rather_than_saturating() {
         for (raw, want) in [

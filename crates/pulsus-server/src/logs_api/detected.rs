@@ -567,7 +567,7 @@ mod tests {
     }
 
     /// The reject surface that stays: values `<= 0`, spellings outside
-    /// `i64::from_str`, and `line_limit` past `MAX_LIMIT` are all still
+    /// `i64::from_str`, and `line_limit` past the entries limit are all still
     /// a `400`, on both parameters. The reference answers `400` to each of
     /// these too (measured).
     #[tokio::test]
