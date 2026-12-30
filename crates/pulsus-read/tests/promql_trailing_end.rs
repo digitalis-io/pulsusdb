@@ -44,7 +44,7 @@ const MINUTE: i64 = 60_000;
 const HOUR: i64 = 3_600_000;
 const SCRAPE: i64 = 15_000;
 /// The samples per series: every 15 s through two hours.
-const N: i64 = 2 * HOUR / SCRAPE;
+const SAMPLES: i64 = 2 * HOUR / SCRAPE;
 const STEP: i64 = 24 * MINUTE;
 
 /// Today's answers (plan section 5).
@@ -141,7 +141,8 @@ async fn exec(client: &ChClient, sql: &str) {
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct NowRow {
-    t: i64,
+    #[serde(rename = "t")]
+    now_ms: i64,
 }
 
 async fn server_now_ms(client: &ChClient) -> i64 {
@@ -150,12 +151,17 @@ async fn server_now_ms(client: &ChClient) -> i64 {
         .query_stream::<NowRow>(sql, &QuerySettings::new())
         .await
         .expect("read the server clock");
-    stream.next().await.expect("one row").expect("decode").t
+    stream
+        .next()
+        .await
+        .expect("one row")
+        .expect("decode")
+        .now_ms
 }
 
-/// The time of sample `k`, `k` from 0: every sample lies in `(T − 2 h, T]`.
-fn at(t: i64, k: i64) -> i64 {
-    t - 2 * HOUR + SCRAPE * (k + 1)
+/// The time of `sample`, counted from 0: every sample lies in `(T − 2 h, T]`.
+fn at(end: i64, sample: i64) -> i64 {
+    end - 2 * HOUR + SCRAPE * (sample + 1)
 }
 
 /// The fixture: `w{job="x", i}` for 300 `i` and `v{job="x", i}` for 200,
@@ -163,7 +169,8 @@ fn at(t: i64, k: i64) -> i64 {
 /// hour it has samples in; and the label cache, refreshed once.
 struct Fixture {
     db: String,
-    t: i64,
+    /// `T`.
+    end: i64,
     cache: Arc<LabelCache>,
 }
 
@@ -185,11 +192,11 @@ async fn release() {
     let mut guard = FIXTURE.lock().await;
     guard.1 += 1;
     if guard.1 == READERS
-        && let Some(f) = guard.0.take()
+        && let Some(built) = guard.0.take()
     {
         exec(
-            &f.client().await,
-            &format!("DROP DATABASE IF EXISTS {}", f.db),
+            &built.client().await,
+            &format!("DROP DATABASE IF EXISTS {}", built.db),
         )
         .await;
     }
@@ -206,14 +213,14 @@ async fn build() -> Fixture {
         .expect("run_init");
     let client = ChClient::new(test_config(&db)).await.expect("connect");
     let now = server_now_ms(&client).await;
-    let t = now.div_euclid(HOUR) * HOUR - HOUR;
+    let end = now.div_euclid(HOUR) * HOUR - HOUR;
     let org: Arc<str> = Arc::from("");
     let mut rows = Vec::new();
     for (name, n_series) in [("w", 300usize), ("v", 200usize)] {
         let mname: Arc<str> = Arc::from(name);
-        for i in 0..n_series {
+        for series_index in 0..n_series {
             let (labels, _) = LabelSet::from_normalized(
-                [("job", "x".to_string()), ("i", i.to_string())]
+                [("job", "x".to_string()), ("i", series_index.to_string())]
                     .into_iter()
                     .map(|(k, v)| (k.to_string(), v)),
             );
@@ -223,24 +230,24 @@ async fn build() -> Fixture {
                 fingerprint,
                 labels,
             };
-            let times: Vec<i64> = (0..N).map(|k| at(t, k)).collect();
+            let times: Vec<i64> = (0..SAMPLES).map(|k| at(end, k)).collect();
             let mut buckets: Vec<i64> = times
                 .iter()
                 .map(|x| x.div_euclid(ACTIVITY_BUCKET_MS) * ACTIVITY_BUCKET_MS)
                 .collect();
             buckets.dedup();
-            for &b in &buckets {
-                rows.push(MetricLandingRow::series(&org, now, &series, b, 0));
+            for &bucket in &buckets {
+                rows.push(MetricLandingRow::series(&org, now, &series, bucket, 0));
             }
-            for (k, &x) in times.iter().enumerate() {
+            for (sample, &at_ms) in times.iter().enumerate() {
                 rows.push(MetricLandingRow::float_sample(
                     &org,
                     now,
                     &MetricPoint {
                         metric_name: mname.clone(),
                         fingerprint,
-                        unix_milli: x,
-                        value: (i as f64 + 1.0) * k as f64,
+                        unix_milli: at_ms,
+                        value: (series_index as f64 + 1.0) * sample as f64,
                     },
                 ));
             }
@@ -259,7 +266,7 @@ async fn build() -> Fixture {
         cache_config(&db),
     ));
     cache.refresh_tenant(&tenant()).await.expect("refresh");
-    Fixture { db, t, cache }
+    Fixture { db, end, cache }
 }
 
 impl Fixture {
@@ -273,8 +280,8 @@ impl Fixture {
 
     fn request(&self) -> MetricQueryParams {
         MetricQueryParams {
-            start_ms: self.t - 75 * STEP,
-            end_ms: self.t,
+            start_ms: self.end - 75 * STEP,
+            end_ms: self.end,
             step_ms: STEP,
             peer_view: None,
         }
@@ -328,24 +335,24 @@ fn run_id() -> u128 {
 /// An answer's lines as the golden file has them: per series in the order
 /// returned, each point's step index, bits and value; a point off the grid
 /// is a line no golden line matches.
-fn lines(tag: &str, r: &QueryResult, start: i64) -> Vec<String> {
-    let index = |t: i64| {
-        if (t - start).rem_euclid(STEP) == 0 {
-            ((t - start) / STEP).to_string()
+fn lines(tag: &str, result: &QueryResult, start: i64) -> Vec<String> {
+    let index = |at_ms: i64| {
+        if (at_ms - start).rem_euclid(STEP) == 0 {
+            ((at_ms - start) / STEP).to_string()
         } else {
-            format!("off the grid: {t}")
+            format!("off the grid: {at_ms}")
         }
     };
     let mut out = Vec::new();
-    match r {
-        QueryResult::Matrix(m) => {
-            for s in m {
-                for (t, v) in &s.points {
+    match result {
+        QueryResult::Matrix(matrix) => {
+            for series in matrix {
+                for (at_ms, value) in &series.points {
                     out.push(format!(
-                        "{tag}\t{:?}\t{}\t{:016x}\t{v:?}",
-                        s.labels,
-                        index(*t),
-                        v.to_bits()
+                        "{tag}\t{:?}\t{}\t{:016x}\t{value:?}",
+                        series.labels,
+                        index(*at_ms),
+                        value.to_bits()
                     ));
                 }
             }
@@ -369,26 +376,30 @@ fn golden(tag: &str) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn every_answer_is_todays() {
     skip_unless_live!();
-    let f = fixture().await;
-    let p = f.request();
+    let built = fixture().await;
+    let params = built.request();
     let run = run_id();
     let mut failures = Vec::new();
-    for (qn, q) in QUERIES {
+    for (query_name, query) in QUERIES {
         for (route, push) in [("pushed", true), ("inproc", false)] {
-            let tag = format!("q={qn}\troute={route}");
-            let e = f
-                .engine(&f.cache, push, &format!("{}_l1_{run}_{qn}_{route}", f.db))
+            let tag = format!("q={query_name}\troute={route}");
+            let engine = built
+                .engine(
+                    &built.cache,
+                    push,
+                    &format!("{}_l1_{run}_{query_name}_{route}", built.db),
+                )
                 .await;
-            match e
-                .query_with_facts(&tenant(), &parse(q).expect("parse"), &p)
+            match engine
+                .query_with_facts(&tenant(), &parse(query).expect("parse"), &params)
                 .await
             {
                 Err(err) => failures.push(format!("{tag}: {err:?}")),
                 Ok((result, annotations, facts)) => {
-                    let mut got = lines(&tag, &result, p.start_ms);
+                    let mut got = lines(&tag, &result, params.start_ms);
                     got.push(format!(
                         "{tag}\tannotations\t{:?}",
-                        annotations.as_strings(q, 10, 10)
+                        annotations.as_strings(query, 10, 10)
                     ));
                     got.push(format!("{tag}\tfacts\tcharged {}", facts.charged_samples));
                     let want = golden(&tag);
@@ -417,22 +428,30 @@ async fn every_answer_is_todays() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_spent_lookup_is_not_sent() {
     skip_unless_live!();
-    let f = fixture().await;
-    let p = f.request();
+    let built = fixture().await;
+    let params = built.request();
     let run = run_id();
-    let q = parse(QUERIES[0].1).expect("parse");
+    let query = parse(QUERIES[0].1).expect("parse");
     let cold = Arc::new(LabelCache::new(
-        ChClient::new(test_config(&f.db)).await.expect("connect"),
-        cache_config(&f.db),
+        ChClient::new(test_config(&built.db))
+            .await
+            .expect("connect"),
+        cache_config(&built.db),
     ));
-    let today_comment = format!("{}_l2_{run}_today", f.db);
-    let today = f.engine(&cold, false, &today_comment).await;
-    today.query(&tenant(), &q, &p).await.expect("today's route");
-    let today = f.sent(&today_comment).await;
-    let comment = format!("{}_l2_{run}", f.db);
-    let e = f.engine(&f.cache, false, &comment).await;
-    e.query(&tenant(), &q, &p).await.expect("the request");
-    let sent = f.sent(&comment).await;
+    let today_comment = format!("{}_l2_{run}_today", built.db);
+    let today = built.engine(&cold, false, &today_comment).await;
+    today
+        .query(&tenant(), &query, &params)
+        .await
+        .expect("today's route");
+    let today = built.sent(&today_comment).await;
+    let comment = format!("{}_l2_{run}", built.db);
+    let engine = built.engine(&built.cache, false, &comment).await;
+    engine
+        .query(&tenant(), &query, &params)
+        .await
+        .expect("the request");
+    let sent = built.sent(&comment).await;
     release().await;
     assert_eq!(today.len(), 2, "today's route: {today:#?}");
     assert!(today[0].ends_with("LIMIT 257"), "{}", today[0]);
@@ -448,25 +467,28 @@ async fn the_spent_lookup_is_not_sent() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lookup_that_is_used_is_still_sent() {
     skip_unless_live!();
-    let f = fixture().await;
-    let p = f.request();
+    let built = fixture().await;
+    let params = built.request();
     let run = run_id();
     let mut failures = Vec::new();
-    for (qn, q) in [QUERIES[2], QUERIES[1]] {
-        let comment = format!("{}_l3_{run}_{qn}", f.db);
-        let e = f.engine(&f.cache, false, &comment).await;
-        if let Err(err) = e.query(&tenant(), &parse(q).expect("parse"), &p).await {
-            failures.push(format!("{qn}: {err:?}"));
+    for (query_name, query) in [QUERIES[2], QUERIES[1]] {
+        let comment = format!("{}_l3_{run}_{query_name}", built.db);
+        let engine = built.engine(&built.cache, false, &comment).await;
+        if let Err(err) = engine
+            .query(&tenant(), &parse(query).expect("parse"), &params)
+            .await
+        {
+            failures.push(format!("{query_name}: {err:?}"));
             continue;
         }
-        let sent = f.sent(&comment).await;
+        let sent = built.sent(&comment).await;
         if sent.len() != 2
             || !sent[0].ends_with("LIMIT 257")
             || sent[1].contains("metric_series")
             || sent[1].contains("metric_labels")
         {
             failures.push(format!(
-                "{qn}: {} statements, want statement 1 then the listed read: {:#?}",
+                "{query_name}: {} statements, want statement 1 then the listed read: {:#?}",
                 sent.len(),
                 sent.iter()
                     .map(|s| s.lines().next().unwrap_or(""))

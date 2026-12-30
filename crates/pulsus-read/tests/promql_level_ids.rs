@@ -166,7 +166,8 @@ async fn exec(client: &ChClient, sql: &str) {
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct Text {
-    s: String,
+    #[serde(rename = "s")]
+    text: String,
 }
 
 /// One string per row of `sql`'s column `s`.
@@ -177,15 +178,15 @@ async fn texts(client: &ChClient, sql: &str) -> Vec<String> {
         .unwrap_or_else(|e| panic!("{e}\n{sql}"));
     let mut out = Vec::new();
     while let Some(row) = stream.next().await {
-        out.push(row.expect("decode").s);
+        out.push(row.expect("decode").text);
     }
     out
 }
 
 /// The fixture's landing statements: `derive_l1.rs`'s `d983_land`,
 /// verbatim. [`land`] sends them through the cluster's tables.
-fn d983_land(db: &str, t: i64) -> Vec<String> {
-    let lo = t - 32 * HOUR;
+fn d983_land(db: &str, end: i64) -> Vec<String> {
+    let lo = end - 32 * HOUR;
     let fp = "bitOr(bitShiftLeft(toUInt128(bitShiftRight(cityHash64(metric), 32)), 96), \
               bitAnd(bitOr(bitShiftLeft(toUInt128(cityHash64(buf)), 64), toUInt128(xxHash64(buf))), \
                      toUInt128('79228162514264337593543950335')))";
@@ -232,8 +233,8 @@ fn d983_land(db: &str, t: i64) -> Vec<String> {
 
 /// [`d983_land`] on the cluster: each row through the `_dist` table, so
 /// every series lands on the shard its ID hashes to.
-fn land(db: &str, t: i64) -> Vec<String> {
-    d983_land(db, t)
+fn land(db: &str, end: i64) -> Vec<String> {
+    d983_land(db, end)
         .into_iter()
         .map(|mut sql| {
             for table in ["metric_landing", "metric_hist_samples"] {
@@ -276,10 +277,10 @@ fn first_level_insert(ctx: &RenderCtx, lo: i64, hi: i64) -> String {
 }
 
 /// Runs level `r`'s view on `node` until a run writes no run row there.
-async fn until_idle_on(node: &ChClient, db: &str, r: u32) {
-    let view = format!("{db}.metric_samples_{r}s_mv");
+async fn until_idle_on(node: &ChClient, db: &str, level: u32) {
+    let view = format!("{db}.metric_samples_{level}s_mv");
     let runs =
-        format!("SELECT toString(count()) AS s FROM {db}.metric_samples_{r}s WHERE kind = 1");
+        format!("SELECT toString(count()) AS s FROM {db}.metric_samples_{level}s WHERE kind = 1");
     let mut before = texts(node, &runs).await;
     for _ in 0..4000 {
         for verb in ["START", "REFRESH", "WAIT", "STOP"] {
@@ -291,14 +292,15 @@ async fn until_idle_on(node: &ChClient, db: &str, r: u32) {
         }
         before = now;
     }
-    panic!("level {r}s still writes run rows after 4000 runs");
+    panic!("level {level}s still writes run rows after 4000 runs");
 }
 
 /// The built fixture: its database, `T`, and the label cache
 /// and level slot every engine reads.
 struct Fixture {
     db: String,
-    t: i64,
+    /// `T`.
+    end: i64,
     cache: Arc<LabelCache>,
     slot: Arc<LevelSlot>,
 }
@@ -341,11 +343,11 @@ impl Fixture {
     }
 
     /// The window: A is `[T − 20 h, T]`, B `[T − 30 h, T]`, at 1440 s.
-    fn window(&self, w: &str) -> MetricQueryParams {
-        let back = if w == "A" { 20 * HOUR } else { 30 * HOUR };
+    fn window(&self, name: &str) -> MetricQueryParams {
+        let back = if name == "A" { 20 * HOUR } else { 30 * HOUR };
         MetricQueryParams {
-            start_ms: self.t - back,
-            end_ms: self.t,
+            start_ms: self.end - back,
+            end_ms: self.end,
             step_ms: STEP,
             peer_view: None,
         }
@@ -396,13 +398,13 @@ async fn release() {
     let mut guard = FIXTURE.lock().await;
     guard.1 += 1;
     if guard.1 == READERS
-        && let Some(f) = guard.0.take()
+        && let Some(built) = guard.0.take()
     {
         exec(
-            &f.shard1().await,
+            &built.shard1().await,
             &format!(
                 "DROP DATABASE IF EXISTS {} ON CLUSTER '{CLUSTER_NAME}' SYNC",
-                f.db
+                built.db
             ),
         )
         .await;
@@ -434,28 +436,32 @@ async fn build() -> Fixture {
     let shard2 = ChClient::new(shard2_config(&db)).await.expect("shard2");
     let shard1b = ChClient::new(shard1b_config(&db)).await.expect("shard1b");
     for node in [&shard1, &shard2, &shard1b] {
-        for r in &ctx.rollup_levels {
-            let view = format!("{db}.metric_samples_{r}s_mv");
+        for level in &ctx.rollup_levels {
+            let view = format!("{db}.metric_samples_{level}s_mv");
             exec(node, &format!("SYSTEM WAIT VIEW {view}")).await;
             exec(node, &format!("SYSTEM STOP VIEW {view}")).await;
         }
     }
     for node in [&shard1, &shard2] {
-        for r in &ctx.rollup_levels {
-            exec(node, &format!("TRUNCATE TABLE {db}.metric_samples_{r}s")).await;
+        for level in &ctx.rollup_levels {
+            exec(
+                node,
+                &format!("TRUNCATE TABLE {db}.metric_samples_{level}s"),
+            )
+            .await;
         }
     }
     for node in [&shard1, &shard2, &shard1b] {
-        for r in &ctx.rollup_levels {
+        for level in &ctx.rollup_levels {
             exec(
                 node,
-                &format!("TRUNCATE TABLE IF EXISTS {db}.metric_samples_{r}s_stage"),
+                &format!("TRUNCATE TABLE IF EXISTS {db}.metric_samples_{level}s_stage"),
             )
             .await;
         }
     }
     // T: the database clock floored to the hour, minus 1 h, read once.
-    let t: i64 = texts(
+    let end: i64 = texts(
         &shard1,
         &format!(
             "SELECT toString(intDiv(toUnixTimestamp64Milli(now64(3)), {HOUR}) * {HOUR} - {HOUR}) AS s"
@@ -465,25 +471,25 @@ async fn build() -> Fixture {
     .remove(0)
     .parse()
     .expect("T");
-    for sql in land(&db, t) {
+    for sql in land(&db, end) {
         exec(&shard1, &sql).await;
     }
     // The 60 s level over (T − 32 h, T] on both shards, then the 720 s
     // level from it, and shard 1's second replica caught up.
-    let mut a = t - 32 * HOUR;
-    while a < t {
+    let mut from = end - 32 * HOUR;
+    while from < end {
         for node in [&shard1, &shard2] {
-            exec(node, &first_level_insert(&ctx, a, a + HOUR)).await;
+            exec(node, &first_level_insert(&ctx, from, from + HOUR)).await;
         }
-        a += HOUR;
+        from += HOUR;
     }
     for node in [&shard1, &shard2] {
         until_idle_on(node, &db, 720).await;
     }
-    for r in [60, 720] {
+    for level in [60, 720] {
         exec(
             &shard1b,
-            &format!("SYSTEM SYNC REPLICA {db}.metric_samples_{r}s"),
+            &format!("SYSTEM SYNC REPLICA {db}.metric_samples_{level}s"),
         )
         .await;
     }
@@ -502,7 +508,12 @@ async fn build() -> Fixture {
         .await
         .expect("level discovery");
     assert_eq!(slot.get().expect("levels").shards, 2);
-    Fixture { db, t, cache, slot }
+    Fixture {
+        db,
+        end,
+        cache,
+        slot,
+    }
 }
 
 /// An answer's lines as the golden file has them: per series in the order
@@ -515,35 +526,35 @@ fn lines(
     annotations: &pulsus_promql::Annotations,
     start: i64,
 ) -> Vec<String> {
-    let index = |t: i64| {
-        if (t - start).rem_euclid(STEP) == 0 {
-            ((t - start) / STEP).to_string()
+    let index = |at_ms: i64| {
+        if (at_ms - start).rem_euclid(STEP) == 0 {
+            ((at_ms - start) / STEP).to_string()
         } else {
-            format!("off the grid: {t}")
+            format!("off the grid: {at_ms}")
         }
     };
     let mut out = Vec::new();
     match result {
-        QueryResult::Matrix(m) => {
-            for s in m {
-                let mut l = s.labels.clone();
-                l.sort();
-                for (t, v) in &s.points {
+        QueryResult::Matrix(matrix) => {
+            for series in matrix {
+                let mut labels = series.labels.clone();
+                labels.sort();
+                for (at_ms, value) in &series.points {
                     out.push(format!(
-                        "{tag}\t{l:?}\t{}\t{:016x}\t{v:?}",
-                        index(*t),
-                        v.to_bits()
+                        "{tag}\t{labels:?}\t{}\t{:016x}\t{value:?}",
+                        index(*at_ms),
+                        value.to_bits()
                     ));
                 }
             }
         }
-        QueryResult::MatrixHist(m) => {
-            for s in m {
-                let mut l = s.labels.clone();
-                l.sort();
-                for (t, v) in &s.points {
-                    let v: &HistOrFloat = v;
-                    out.push(format!("{tag}\t{l:?}\t{}\t{v:?}", index(*t)));
+        QueryResult::MatrixHist(matrix) => {
+            for series in matrix {
+                let mut labels = series.labels.clone();
+                labels.sort();
+                for (at_ms, value) in &series.points {
+                    let value: &HistOrFloat = value;
+                    out.push(format!("{tag}\t{labels:?}\t{}\t{value:?}", index(*at_ms)));
                 }
             }
         }
@@ -580,13 +591,13 @@ const QUERIES: [(&str, &str); 9] = [
 fn pushes(explain: &pulsus_read::logql::PlanExplain) -> (usize, Vec<String>) {
     let mut pushed = 0;
     let mut declines = Vec::new();
-    for s in explain
+    for stage in explain
         .stages
         .iter()
         .filter(|s| s.name == "pushed_aggregate")
     {
-        if s.sql.starts_with("declined:") {
-            declines.push(s.sql.clone());
+        if stage.sql.starts_with("declined:") {
+            declines.push(stage.sql.clone());
         } else {
             pushed += 1;
         }
@@ -603,39 +614,39 @@ fn pushes(explain: &pulsus_read::logql::PlanExplain) -> (usize, Vec<String>) {
 #[tokio::test(flavor = "multi_thread")]
 async fn every_answer_is_todays() {
     skip_unless_live!();
-    let f = fixture().await;
-    let run = format!("{}_l1_{}", f.db, run_id());
+    let built = fixture().await;
+    let run = format!("{}_l1_{}", built.db, run_id());
     let mut failures = Vec::new();
-    let h983 = f.list("", "h983").await;
+    let h983 = built.list("", "h983").await;
     for org in ["", "t2"] {
         let te = tenant(org);
-        let m983 = f.list(org, "m983_total").await;
-        let g983 = f.list(org, "g983").await;
-        for w in ["A", "B"] {
-            let p = f.window(w);
-            for (qn, q) in QUERIES {
-                if org == "t2" && qn.starts_with('8') {
+        let m983 = built.list(org, "m983_total").await;
+        let g983 = built.list(org, "g983").await;
+        for window in ["A", "B"] {
+            let params = built.window(window);
+            for (query_name, query) in QUERIES {
+                if org == "t2" && query_name.starts_with('8') {
                     continue;
                 }
-                let tag = format!("org={org}\twin={w}\tq={qn}");
+                let tag = format!("org={org}\twin={window}\tq={query_name}");
                 let want = golden(&tag);
                 assert!(!want.is_empty(), "{tag}: no golden lines");
                 for (route, push) in [("inproc", false), ("pushed", true)] {
                     let comment = format!(
-                        "{run}_{}_{w}_{qn}_{route}",
+                        "{run}_{}_{window}_{query_name}_{route}",
                         if org.is_empty() { "e" } else { org }
                     );
-                    let e = f.engine(push, 50_000_000, &comment).await;
-                    let expr = parse(q).expect("parse");
+                    let engine = built.engine(push, 50_000_000, &comment).await;
+                    let expr = parse(query).expect("parse");
                     let (result, annotations, explain) =
-                        match e.query_explained(&te, &expr, &p).await {
+                        match engine.query_explained(&te, &expr, &params).await {
                             Ok(x) => x,
                             Err(err) => {
                                 failures.push(format!("{tag} {route}: {err:?}"));
                                 continue;
                             }
                         };
-                    let got = lines(&tag, &result, &annotations, p.start_ms);
+                    let got = lines(&tag, &result, &annotations, params.start_ms);
                     if got != want {
                         let first = got.iter().zip(&want).position(|(a, b)| a != b);
                         failures.push(format!(
@@ -647,8 +658,8 @@ async fn every_answer_is_todays() {
                         ));
                     }
                     let (pushed, declines) = pushes(&explain);
-                    let histogram = qn.starts_with('8');
-                    let want_push = match (push, qn) {
+                    let histogram = query_name.starts_with('8');
+                    let want_push = match (push, query_name) {
                         (false, _) => (0, Vec::new()),
                         (true, "8") => (2, vec!["declined: HistogramSamples".to_string()]),
                         (true, "8h") => (1, vec!["declined: HistogramSamples".to_string()]),
@@ -659,8 +670,8 @@ async fn every_answer_is_todays() {
                             "{tag} {route}: {pushed} pushed, declines {declines:?}; want {want_push:?}"
                         ));
                     }
-                    if qn == "8" {
-                        let (warnings, infos) = annotations.as_strings(q, 10, 10);
+                    if query_name == "8" {
+                        let (warnings, infos) = annotations.as_strings(query, 10, 10);
                         let info = "PromQL info: incompatible sample types encountered for binary \
                                     operator \"+\": float + histogram (1:1)";
                         if !warnings.is_empty() || infos != [info] {
@@ -676,36 +687,37 @@ async fn every_answer_is_todays() {
                     // one ID in its body (after `hist_n`), listed in both
                     // windows (in B by the split lookup), and the large
                     // selector's, every other.
-                    let sent: Vec<String> = f
+                    let sent: Vec<String> = built
                         .sent(&comment)
                         .await
                         .into_iter()
-                        .filter(|s| {
-                            s.contains("FROM metric_samples_720s_dist")
-                                && s.contains("AS grid_start")
-                                && s.contains("AS hist_n")
+                        .filter(|statement| {
+                            statement.contains("FROM metric_samples_720s_dist")
+                                && statement.contains("AS grid_start")
+                                && statement.contains("AS hist_n")
                         })
                         .collect();
-                    let small_of = |s: &&String| {
-                        s[s.find("AS hist_n").expect("hist_n")..].contains(h983.as_str())
+                    let small_of = |statement: &&String| {
+                        statement[statement.find("AS hist_n").expect("hist_n")..]
+                            .contains(h983.as_str())
                     };
-                    let list = if qn == "7" { &g983 } else { &m983 };
+                    let list = if query_name == "7" { &g983 } else { &m983 };
                     let big: Vec<&String> = sent.iter().filter(|s| !small_of(s)).collect();
-                    if qn != "8h" && big.len() != 1 {
+                    if query_name != "8h" && big.len() != 1 {
                         failures.push(format!(
                             "{tag}: {} level statements for the large selector, want 1",
                             big.len()
                         ));
                     }
-                    if w == "A" {
-                        for s in &big {
-                            if s.matches("AS level_ids").count() != 1
-                                || s.matches(list.as_str()).count() != 1
+                    if window == "A" {
+                        for statement in &big {
+                            if statement.matches("AS level_ids").count() != 1
+                                || statement.matches(list.as_str()).count() != 1
                             {
                                 failures.push(format!(
                                     "{tag}: the level statement has `AS level_ids` {} times and the list {} times, want 1 and 1",
-                                    s.matches("AS level_ids").count(),
-                                    s.matches(list.as_str()).count()
+                                    statement.matches("AS level_ids").count(),
+                                    statement.matches(list.as_str()).count()
                                 ));
                             }
                         }
@@ -719,13 +731,13 @@ async fn every_answer_is_todays() {
                             ));
                         }
                     }
-                    if qn == "8" && big.len() == 1 {
+                    if query_name == "8" && big.len() == 1 {
                         let cond = &big[0][..big[0].find("AS hist_n").unwrap_or(0)];
-                        if cond.contains(h983.as_str()) != (w == "A") {
+                        if cond.contains(h983.as_str()) != (window == "A") {
                             failures.push(format!(
                                 "{tag}: h983's ID in the m983 statement's hist_n condition: {}, want {}",
                                 cond.contains(h983.as_str()),
-                                w == "A"
+                                window == "A"
                             ));
                         }
                     }
@@ -744,28 +756,28 @@ async fn every_answer_is_todays() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_sample_limit_charges_the_same_rows() {
     skip_unless_live!();
-    let f = fixture().await;
+    let built = fixture().await;
     let expr = parse("sum(rate(m983_total[24m]))").expect("parse");
     let mut failures = Vec::new();
-    for (w, limit) in [("A", 53u64), ("B", 78)] {
-        let p = f.window(w);
-        let comment = format!("{}_l2_{}_{w}", f.db, run_id());
-        let ok = f.engine(true, limit, &comment).await;
-        if let Err(e) = ok.query_explained(&tenant(""), &expr, &p).await {
-            failures.push(format!("{w}: at {limit}: {e:?}"));
+    for (window, limit) in [("A", 53u64), ("B", 78)] {
+        let params = built.window(window);
+        let comment = format!("{}_l2_{}_{window}", built.db, run_id());
+        let ok = built.engine(true, limit, &comment).await;
+        if let Err(e) = ok.query_explained(&tenant(""), &expr, &params).await {
+            failures.push(format!("{window}: at {limit}: {e:?}"));
         }
-        let under = f.engine(true, limit - 1, &comment).await;
-        match under.query_explained(&tenant(""), &expr, &p).await {
+        let under = built.engine(true, limit - 1, &comment).await;
+        match under.query_explained(&tenant(""), &expr, &params).await {
             Err(e @ ReadError::QueryTooBroad(TooBroadReason::MetricSamples { cap }))
                 if cap == limit - 1 =>
             {
                 let text = format!("query would fetch more than {} samples", limit - 1);
                 if !e.to_string().contains(&text) {
-                    failures.push(format!("{w}: at {}: {e}", limit - 1));
+                    failures.push(format!("{window}: at {}: {e}", limit - 1));
                 }
             }
             other => failures.push(format!(
-                "{w}: at {}: {:?}, want the sample budget's error",
+                "{window}: at {}: {:?}, want the sample budget's error",
                 limit - 1,
                 other.map(|_| "an answer")
             )),
@@ -788,20 +800,21 @@ struct LookupRow {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_lookup_is_read_once() {
     skip_unless_live!();
-    let f = fixture().await;
-    let p = f.window("B");
+    let built = fixture().await;
+    let params = built.window("B");
     let mut failures = Vec::new();
-    for (q, lookups, sets) in [
+    for (query, lookups, sets) in [
         ("sum(rate(m983_total[24m]))", 1u64, 4u64),
         ("sum by (k) (rate(m983_total[24m]))", 2, 6),
     ] {
-        let comment = format!("{}_l3_{}_{lookups}", f.db, run_id());
-        let e = f.engine(true, 50_000_000, &comment).await;
-        e.query_explained(&tenant(""), &parse(q).expect("parse"), &p)
+        let comment = format!("{}_l3_{}_{lookups}", built.db, run_id());
+        let engine = built.engine(true, 50_000_000, &comment).await;
+        engine
+            .query_explained(&tenant(""), &parse(query).expect("parse"), &params)
             .await
-            .unwrap_or_else(|err| panic!("{q}: {err:?}"));
-        f.sent(&comment).await;
-        let shard1 = f.shard1().await;
+            .unwrap_or_else(|err| panic!("{query}: {err:?}"));
+        built.sent(&comment).await;
+        let shard1 = built.shard1().await;
         let mut stream = shard1
             .query_stream::<LookupRow>(
                 &format!(
@@ -820,12 +833,12 @@ async fn the_lookup_is_read_once() {
             rows.push(row.expect("decode"));
         }
         if rows.len() != 1 {
-            failures.push(format!("{q}: {} level statements, want 1", rows.len()));
+            failures.push(format!("{query}: {} level statements, want 1", rows.len()));
             continue;
         }
         if rows[0].lookups != lookups || rows[0].sets > sets {
             failures.push(format!(
-                "{q}: {} lookups and {} sets from subqueries; want {lookups} and at most {sets}",
+                "{query}: {} lookups and {} sets from subqueries; want {lookups} and at most {sets}",
                 rows[0].lookups, rows[0].sets
             ));
         }
@@ -845,13 +858,13 @@ async fn the_lookup_is_read_once() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refresh_tail_names_its_ids_once() {
     skip_unless_live!();
-    let f = fixture().await;
-    let t = f.t;
-    let q = "sum(rate(m983_total[24m]))";
-    let expr = parse(q).expect("parse");
-    let p = f.window("A");
+    let built = fixture().await;
+    let end = built.end;
+    let query = "sum(rate(m983_total[24m]))";
+    let expr = parse(query).expect("parse");
+    let params = built.window("A");
     let te = tenant("");
-    let now = t + 10 * MIN;
+    let now = end + 10 * MIN;
     let cache = ReadCache::new(ReadCacheConfig {
         budget_bytes: 64 << 20,
         tenant_share_pct: 100,
@@ -860,30 +873,39 @@ async fn a_refresh_tail_names_its_ids_once() {
     .with_clock(move || now);
     cache.commit_poll(PollRead {
         lag: None,
-        watermarks: Some((now - 5_000, vec![(720_000, t)])),
+        watermarks: Some((now - 5_000, vec![(720_000, end)])),
         shard_watermarks: Vec::new(),
-        identity: (now - 5_000, vec![f.db.clone()]),
+        identity: (now - 5_000, vec![built.db.clone()]),
     });
-    let run = format!("{}_l5_{}", f.db, run_id());
-    let engine = |limit: u64, n: u32| {
-        let comment = format!("{run}_{n}");
-        let f = Arc::clone(&f);
-        let p = p.clone();
+    let run = format!("{}_l5_{}", built.db, run_id());
+    let engine = |limit: u64, request_number: u32| {
+        let comment = format!("{run}_{request_number}");
+        let built = Arc::clone(&built);
+        let params = params.clone();
         async move {
             (
-                f.engine(true, limit, &comment).await.with_request(p),
+                built
+                    .engine(true, limit, &comment)
+                    .await
+                    .with_request(params),
                 comment,
             )
         }
     };
-    let request = |e: &MetricsEngine| {
-        let key = CacheKey::new(te.clone(), q, &p, e.lookback_ms(), e.resolution_ms(&p))
-            .with_levels_id(e.levels_id());
+    let request = |engine: &MetricsEngine| {
+        let key = CacheKey::new(
+            te.clone(),
+            query,
+            &params,
+            engine.lookback_ms(),
+            engine.resolution_ms(&params),
+        )
+        .with_levels_id(engine.levels_id());
         RangeRequest {
             key,
-            query: q,
-            params: p.clone(),
-            facts: e.plan_facts(&expr, &p).expect("plan facts"),
+            query,
+            params: params.clone(),
+            facts: engine.plan_facts(&expr, &params).expect("plan facts"),
             retention_floor_ms: Some(now - 6 * 86_400_000),
             sweep_time_ms: None,
         }
@@ -895,7 +917,7 @@ async fn a_refresh_tail_names_its_ids_once() {
     let first = answer_range_on(&cache, &e1, &te, &expr, request(&e1))
         .await
         .expect("request 1");
-    if first.header != Header::Miss || first.through_ms != Some(t - 24 * MIN) {
+    if first.header != Header::Miss || first.through_ms != Some(end - 24 * MIN) {
         failures.push(format!(
             "request 1: {:?} through {:?}, want a miss through T − 24 min",
             first.header, first.through_ms
@@ -912,17 +934,17 @@ async fn a_refresh_tail_names_its_ids_once() {
                 failures.push(format!("request 2: {:?}, want a hit", second.header));
             }
             let tag = "org=\twin=A\tq=1";
-            let got = lines(tag, &second.result, &second.annotations, p.start_ms);
+            let got = lines(tag, &second.result, &second.annotations, params.start_ms);
             if got != golden(tag) {
                 failures.push("request 2: not the golden lines".to_string());
             }
-            if lines(tag, &first.result, &first.annotations, p.start_ms) != got {
+            if lines(tag, &first.result, &first.annotations, params.start_ms) != got {
                 failures.push("request 2: not request 1's answer".to_string());
             }
         }
     }
-    let list = f.list("", "m983_total").await;
-    let sent = f.sent(&c2).await;
+    let list = built.list("", "m983_total").await;
+    let sent = built.sent(&c2).await;
     let level: Vec<&String> = sent
         .iter()
         .filter(|s| s.contains("FROM metric_samples_720s_dist"))
